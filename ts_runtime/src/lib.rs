@@ -75,6 +75,7 @@ mod peerapi_doh;
 #[cfg(feature = "portmapper")]
 mod portmap;
 mod proxymap;
+mod reply;
 mod route_updater;
 pub mod routecheck;
 mod security;
@@ -174,9 +175,6 @@ pub struct Runtime {
     /// this the strong ref would drop after startup (it is cloned into the direct manager + route
     /// updater) and the region-code map would be unreachable.
     multiderp: ActorRef<Multiderp>,
-    /// `Some` in TUN mode. [`Runtime::graceful_shutdown`] waits for its host teardown.
-    #[cfg(feature = "tun")]
-    tun: Option<WeakActorRef<tun_actor::TunActor>>,
     env: Env,
     /// Shared live VIP-service registry, cloned from `ts_control::Config::hosted_services` so
     /// `Device::listen_service` can advertise and withdraw service ports dynamically.
@@ -209,19 +207,6 @@ pub struct Runtime {
     /// toggle it; the MagicDNS responder re-reads it via [`Env::accept_dns`] when it rebuilds its
     /// view (the republish that `set_accept_dns` triggers).
     accept_dns_tx: watch::Sender<bool>,
-    /// The runtime's own hold on its profile directory's lease (design F2a-3), so the directory
-    /// stays this runtime's for its whole lifetime, even when the control runner has stopped (a
-    /// registration that failed). `None` without a configured directory.
-    profile_lease: Option<Arc<tka_chain::ProfileLease>>,
-    /// Fails `changed` once the lease is released by every holder: this runtime, the control
-    /// runner's authority and a chain write it admitted.
-    lease_released: Option<watch::Receiver<()>>,
-    /// The runtime's hold on its chain store's owner token, in memory as on disk; `None` once a
-    /// shutdown has dropped it.
-    store_owner: Option<Arc<tka_chain::StoreOwner>>,
-    /// Fails `changed` once the chain store has been dropped by the control runner (its stop
-    /// joined the authority task) and the runtime has dropped its own hold.
-    store_released: Option<watch::Receiver<()>>,
     /// Receiver mirroring the *active* (resolved + fail-closed) exit node's stable id, fed by the
     /// route updater. Read by [`Runtime::status`] / [`Runtime::active_exit_node`] to report which
     /// exit node traffic is actually egressing through (vs. the merely-configured selector).
@@ -269,14 +254,6 @@ pub struct Runtime {
     route_check: Arc<routecheck::RouteCheck>,
     /// The background routecheck refresh; aborted on [`Drop`] like `taildrop_reaper`.
     routecheck_task: Option<tokio::task::JoinHandle<()>>,
-    /// The opt-in OS network-link-change supervisor (`network-monitor` feature + the
-    /// `Config::network_monitor` flag). Retained so the actor — and thus the
-    /// `LinkMonitorHandle` it holds, which aborts the monitor's watcher task on drop — lives for the
-    /// device's life and is torn down when the runtime drops. `None` when the flag is off. Only
-    /// present when built with the `network-monitor` feature.
-    #[cfg(feature = "network-monitor")]
-    #[allow(dead_code)]
-    netmon_supervisor: Option<ActorRef<netmon::NetmonSupervisor>>,
     /// The NAT port mapper's client, when it runs, behind its release guard:
     /// [`graceful_shutdown`](Self::graceful_shutdown) closes it (bounded, deletes acknowledged),
     /// and dropping the guard, which every drop of the runtime does, sends one unacknowledged
@@ -290,6 +267,118 @@ pub struct Runtime {
     /// DERP latency & full netcheck actor (`DerpLatencyMeasurer`), kept so
     /// [`Runtime::run_netcheck`] can trigger on-demand probes with custom bind options.
     latency: ActorRef<derp_latency::DerpLatencyMeasurer>,
+    /// What [`stop`](Self::stop) hands to the task that ends the runtime; `None` once it did.
+    teardown: std::sync::Mutex<Option<Teardown>>,
+    /// That task. Aborted on [`Drop`].
+    teardown_task: std::sync::OnceLock<tokio::task::AbortHandle>,
+    /// `true` once the teardown has finished.
+    ended: watch::Receiver<bool>,
+    /// Where the teardown runs: [`stop`](Self::stop) may be called from any thread.
+    tokio: tokio::runtime::Handle,
+}
+
+/// What ends a [`Runtime`] without owning it, so a caller that still holds the runtime keeps
+/// neither its actors nor its profile directory.
+struct Teardown {
+    control: ActorRef<ControlRunner>,
+    dataplane: ActorRef<DataplaneActor>,
+    bus: ActorRef<kameo_actors::message_bus::MessageBus>,
+    peer_tracker: WeakActorRef<PeerTracker>,
+    /// `Some` in TUN mode: its host teardown is waited for.
+    #[cfg(feature = "tun")]
+    tun: Option<WeakActorRef<tun_actor::TunActor>>,
+    #[cfg(feature = "portmapper")]
+    portmap: Option<Arc<dyn ts_portmapper::PortMapper>>,
+    /// Ends every other actor.
+    failure: Arc<security::FailureState>,
+    /// The opt-in OS network-link-change supervisor (`network-monitor` feature + the
+    /// `Config::network_monitor` flag). Retained so the actor, and thus the `LinkMonitorHandle` it
+    /// holds, which aborts the monitor's watcher task on drop, lives until the teardown or the
+    /// runtime's drop. `None` when the flag is off.
+    #[cfg(feature = "network-monitor")]
+    netmon_supervisor: Option<ActorRef<netmon::NetmonSupervisor>>,
+    /// The runtime's own hold on its profile directory's lease (design F2a-3), so the directory
+    /// stays this runtime's until it is torn down, even when the control runner has stopped (a
+    /// registration that failed). `None` without a configured directory.
+    profile_lease: Option<Arc<tka_chain::ProfileLease>>,
+    /// Fails `changed` once the lease is released by every holder: this runtime, the control
+    /// runner's authority and a chain write it admitted.
+    lease_released: Option<watch::Receiver<()>>,
+    /// The runtime's hold on its chain store's owner token, in memory as on disk.
+    store_owner: Arc<tka_chain::StoreOwner>,
+    /// Fails `changed` once the chain store has been dropped by the control runner (its stop
+    /// joined the authority task) and the runtime has dropped its own hold.
+    store_released: watch::Receiver<()>,
+    ended: watch::Sender<bool>,
+}
+
+impl Teardown {
+    /// End the runtime. `timeout` bounds only the port mapper's share ([`close_portmap`]).
+    async fn run(self, timeout: Option<Duration>) {
+        // Lookups that wait for a first netmap get their error now, not after the steps below. A
+        // tracker too busy to take the message drops them when it ends.
+        if let Some(tracker) = self.peer_tracker.upgrade() {
+            let _ignore = tracker.tell(peer_tracker::ReleaseLookups).try_send();
+        }
+
+        // The port mapper's `close` stops new mapping work before it awaits anything, then deletes
+        // its router rules over its own LAN sockets (never the underlay socket). Its budget is at
+        // most 1 s and never more than `timeout`.
+        #[cfg(feature = "portmapper")]
+        let portmap = close_portmap(self.portmap.as_ref(), timeout);
+        #[cfg(not(feature = "portmapper"))]
+        let portmap = async {
+            let _ = timeout;
+        };
+        // See the note in the runtime's `Drop` for why these actors come first.
+        tokio::join!(portmap, async {
+            let _ignore = self.control.stop_gracefully().await;
+            let _ignore = self.dataplane.stop_gracefully().await;
+            let _ignore = self.bus.stop_gracefully().await;
+            tokio::join![
+                self.control.wait_for_shutdown(),
+                self.dataplane.wait_for_shutdown(),
+                self.bus.wait_for_shutdown(),
+            ];
+        });
+
+        // The removal of the host's routes and DNS settings has ended when this returns.
+        #[cfg(feature = "tun")]
+        if let Some(tun) = self.tun.as_ref().and_then(WeakActorRef::upgrade) {
+            tun_actor::TunActor::stop(&tun).await;
+        }
+
+        // Nothing feeds the peer tracker now, and every update the bus handed it is ahead of this
+        // message: wait for the netmap cache writes and removals it queued. The cache lives in the
+        // profile directory, so this comes before the lease below is released and a new runtime can
+        // take the directory.
+        if let Some(tracker) = self.peer_tracker.upgrade() {
+            let _ignore = tracker.ask(peer_tracker::FlushNetmapCache).await;
+        }
+
+        // The other actors serve nobody now, and a caller that waits for one gets its error.
+        self.failure.stop();
+        #[cfg(feature = "network-monitor")]
+        if let Some(netmon) = &self.netmon_supervisor {
+            netmon.kill();
+            netmon.wait_for_shutdown_with_result(|_| ()).await;
+        }
+        // Their sockets are closed when this returns.
+        self.failure.ended().await;
+
+        // An actor's mailbox closes before its `on_stop` has run, so the control runner may still
+        // be joining its Tailnet-Lock task here. It is done when it has dropped the chain store, in
+        // memory as on disk; the profile is handed on when its lease is released after that, by a
+        // chain write the task was admitted to last. The runtime's own holds go first.
+        drop(self.store_owner);
+        drop(self.profile_lease);
+        let mut released = self.store_released;
+        while released.changed().await.is_ok() {}
+        if let Some(mut released) = self.lease_released {
+            while released.changed().await.is_ok() {}
+        }
+        self.ended.send_replace(true);
+    }
 }
 
 /// The port mapper's state, for status lines (Go's netcheck `portmap=` plus the mapping).
@@ -324,7 +413,7 @@ fn portmap_budget(timeout: Option<Duration>) -> Duration {
     timeout.map_or(PORTMAP_RELEASE_BUDGET, |t| t.min(PORTMAP_RELEASE_BUDGET))
 }
 
-/// The first step of [`Runtime::graceful_shutdown`]: close the port mapper within its budget.
+/// The port mapper's part of a [`Teardown`]: close it within its budget.
 #[cfg(feature = "portmapper")]
 async fn close_portmap(pm: Option<&Arc<dyn ts_portmapper::PortMapper>>, timeout: Option<Duration>) {
     if let Some(pm) = pm {
@@ -886,6 +975,26 @@ impl Runtime {
             });
         }
 
+        let (ended_tx, ended) = watch::channel(false);
+        let teardown = Teardown {
+            control: control.clone(),
+            dataplane: dataplane.clone(),
+            bus: env.bus.clone(),
+            peer_tracker: peer_tracker.downgrade(),
+            #[cfg(feature = "tun")]
+            tun,
+            #[cfg(feature = "portmapper")]
+            portmap: portmap.get().cloned(),
+            failure: security.failure(),
+            #[cfg(feature = "network-monitor")]
+            netmon_supervisor,
+            profile_lease,
+            lease_released,
+            store_owner,
+            store_released,
+            ended: ended_tx,
+        };
+
         Ok(Self {
             control,
             dataplane,
@@ -896,8 +1005,6 @@ impl Runtime {
             forwarder,
             multiderp,
             netstack,
-            #[cfg(feature = "tun")]
-            tun,
             env,
             hosted_services,
             ssh_servers,
@@ -925,17 +1032,15 @@ impl Runtime {
             taildrop_reaper,
             route_check,
             routecheck_task,
-            #[cfg(feature = "network-monitor")]
-            netmon_supervisor,
             #[cfg(feature = "portmapper")]
             portmap,
             #[cfg(feature = "acme")]
             cert_cache,
             latency,
-            profile_lease,
-            lease_released,
-            store_owner: Some(store_owner),
-            store_released: Some(store_released),
+            teardown: std::sync::Mutex::new(Some(teardown)),
+            teardown_task: Default::default(),
+            ended,
+            tokio: tokio::runtime::Handle::current(),
         })
     }
 
@@ -2101,21 +2206,23 @@ impl Runtime {
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
         // Caller timeout covers the whole call including self/peer/route lookups.
-        match tokio::time::timeout(
+        let (control, dataplane) = (self.control.downgrade(), self.dataplane.downgrade());
+        let ping = ping_disco(
+            &control,
+            &self.peer_tracker,
+            &dataplane,
+            &self.direct,
+            dst,
             timeout,
-            ping_disco(
-                &self.control.downgrade(),
-                &self.peer_tracker,
-                &self.dataplane.downgrade(),
-                &self.direct,
-                dst,
-                timeout,
-            ),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => Ok(None),
+        );
+        match self.until_stop(tokio::time::timeout(timeout, ping)).await {
+            Some(Ok(res)) => res,
+            Some(Err(_)) => Ok(None),
+            None => Err(Error {
+                kind: ErrorKind::ActorGone,
+                target_actor: None,
+                message_ty: None,
+            }),
         }
     }
 
@@ -2688,78 +2795,70 @@ impl Runtime {
         ))
     }
 
+    /// Stop this runtime without waiting, and without owning it: Go's `tsnet.Server.Close` also
+    /// works while other callers still use the server (`tsnet/tsnet.go:667-721`).
+    ///
+    /// The control client ends at once, so a registration in progress is dropped, and so do the
+    /// requests to control that callers wait for. The rest follows in the background, as in
+    /// [`graceful_shutdown`](Self::graceful_shutdown), also while other callers hold the runtime:
+    /// every call that waits gets an error, and the profile directory is free for a new runtime
+    /// once a chain write in progress has finished. [`stopped`](Self::stopped) waits for that.
+    /// Dropping the runtime earlier ends what is left at once. A second stop does nothing.
+    pub fn stop(&self) {
+        self.begin_teardown(None);
+    }
+
+    /// Wait until the runtime has ended after a [`stop`](Self::stop), for at most `timeout`. `true`
+    /// means what it means for [`graceful_shutdown`](Self::graceful_shutdown). This stops nothing
+    /// itself, and `false` leaves the teardown running.
+    pub async fn stopped(&self, timeout: Option<Duration>) -> bool {
+        let mut ended = self.ended.clone();
+        let ended = async { ended.wait_for(|ended| *ended).await.is_ok() };
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, ended).await.unwrap_or(false),
+            None => ended.await,
+        }
+    }
+
+    /// `call`, or `None` when the runtime stops first or has stopped. For a call that waits for
+    /// something other than an actor, whose end would answer it.
+    pub async fn until_stop<F: Future>(&self, call: F) -> Option<F::Output> {
+        let mut stopping = self.shutdown.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => None,
+            answer = call => Some(answer),
+        }
+    }
+
+    /// Set the shutdown and start the [`Teardown`], once. Its parts tell whether it has started: the
+    /// shutdown can also be set by the security guard, which ends the actors only.
+    fn begin_teardown(&self, timeout: Option<Duration>) {
+        self.shutdown.send_replace(true);
+        let teardown = self
+            .teardown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(teardown) = teardown {
+            let task = self.tokio.spawn(teardown.run(timeout));
+            let _ignore = self.teardown_task.set(task.abort_handle());
+        }
+    }
+
     /// Attempt to shut down the runtime gracefully.
     ///
     /// Returns false if the shutdown timed out. It is still shut down if it timed out, just
     /// more violently and with possible resource leaks. `true` also means the control runner has
     /// stopped and joined its Tailnet-Lock task, and, with a profile directory, that its lease has
     /// been released, any chain write that task was admitted to finished, so a new runtime can take
-    /// the directory at once. In TUN mode it also means that the removal of the host's routes and DNS
-    /// settings has ended; what could not be removed is logged. On macOS that can wait 30 seconds for
-    /// another process. After a timeout the lease is released when the last of those ends.
+    /// the directory at once, and that the actors have closed their sockets, so it can also bind the
+    /// same ports. In TUN mode it also means that the removal of the host's routes and DNS settings
+    /// has ended; what could not be removed is logged. On macOS that can wait 30 seconds for another
+    /// process. After a timeout the lease is released when the last of those ends.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
-        self.shutdown.send_replace(true);
-        // The port mapper's release is the first step of the timed shutdown (`close_portmap`):
-        // `close` stops new mapping work before it awaits anything, then deletes its router rules
-        // over its own LAN sockets (never the underlay socket). Its budget is at most 1 s and
-        // never more than `timeout`, so the whole shutdown stays within `timeout`.
-        async fn _shutdown_all(mut runtime: Runtime, timeout: Option<Duration>) {
-            #[cfg(feature = "portmapper")]
-            runtime.portmap.close(timeout).await;
-            #[cfg(not(feature = "portmapper"))]
-            let _ = timeout;
-
-            // See the note in `Drop` for why we only need to stop these actors to bring down the
-            // whole runtime.
-
-            let _ignore = runtime.control.stop_gracefully().await;
-            let _ignore = runtime.dataplane.stop_gracefully().await;
-            let _ignore = runtime.env.bus.stop_gracefully().await;
-
-            tokio::join![
-                runtime.control.wait_for_shutdown(),
-                runtime.dataplane.wait_for_shutdown(),
-                runtime.env.bus.wait_for_shutdown(),
-            ];
-
-            // The removal of the host's routes and DNS settings has ended when this returns.
-            #[cfg(feature = "tun")]
-            if let Some(tun) = runtime.tun.as_ref().and_then(WeakActorRef::upgrade) {
-                tun_actor::TunActor::stop(&tun).await;
-            }
-
-            // Nothing feeds the peer tracker now, and every update the bus handed it is ahead of
-            // this message: wait for the netmap cache writes and removals it queued. The cache
-            // lives in the profile directory, so this comes before the lease below is released and
-            // a new runtime can take the directory.
-            if let Some(tracker) = runtime.peer_tracker.upgrade() {
-                let _ignore = tracker.ask(peer_tracker::FlushNetmapCache).await;
-            }
-
-            // An actor's mailbox closes before its `on_stop` has run, so the control runner may
-            // still be joining its Tailnet-Lock task here. It is done when it has dropped the
-            // chain store, in memory as on disk; the profile is handed on when its lease is
-            // released after that, by a chain write the task was admitted to last. This runtime's
-            // own holds go first.
-            drop(runtime.store_owner.take());
-            drop(runtime.profile_lease.take());
-            if let Some(mut released) = runtime.store_released.take() {
-                while released.changed().await.is_ok() {}
-            }
-            if let Some(mut released) = runtime.lease_released.take() {
-                while released.changed().await.is_ok() {}
-            }
-        }
-
-        let fut = _shutdown_all(self, timeout);
-
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, fut).await.is_ok(),
-            None => {
-                fut.await;
-                true
-            }
-        }
+        self.begin_teardown(timeout);
+        self.stopped(timeout).await
     }
 }
 
@@ -2781,8 +2880,13 @@ impl Drop for Runtime {
             task.abort();
         }
 
-        // We must have already run `graceful_shutdown`: on the happy path, this does nothing, but
-        // if it timed out, we need to make sure the actors are dead so we don't leak them and their
+        // A teardown that has not finished ends here, with the holds on the profile it still has.
+        if let Some(task) = self.teardown_task.get() {
+            task.abort();
+        }
+
+        // We must have already run `stop` or `graceful_shutdown`: on the happy path, this does
+        // nothing, but if it has not finished, we need to make sure the actors are dead so we don't leak them and their
         // dependents.
         if *self.shutdown.borrow() {
             self.control.kill();
@@ -4183,7 +4287,7 @@ mod tests {
             .unwrap();
         for dir in unusable {
             let runtime = runtime_at(refused, &dir).await;
-            assert!(runtime.profile_lease.is_none(), "no lease on {dir:?}");
+            assert!(holds(&runtime).0.is_none(), "no lease on {dir:?}");
             assert!(
                 runtime
                     .graceful_shutdown(Some(Duration::from_secs(10)))
@@ -4242,6 +4346,195 @@ mod tests {
         dir
     }
 
+    /// The runtime's own holds on its profile: the lease and the chain store's owner token.
+    fn holds(
+        runtime: &Runtime,
+    ) -> (
+        Option<Arc<tka_chain::ProfileLease>>,
+        Arc<tka_chain::StoreOwner>,
+    ) {
+        let teardown = runtime.teardown.lock().unwrap();
+        let teardown = teardown.as_ref().expect("not stopped yet");
+        (teardown.profile_lease.clone(), teardown.store_owner.clone())
+    }
+
+    /// Keeps the control runner in a handler until the sender goes.
+    struct Busy(tokio::sync::oneshot::Receiver<()>);
+    impl kameo::message::Message<Busy> for control_runner::ControlRunner {
+        type Reply = ();
+        async fn handle(&mut self, busy: Busy, _: &mut kameo::message::Context<Self, ()>) {
+            busy.0.await.ok();
+        }
+    }
+
+    /// A stop ends the whole runtime while other callers still hold it: a lookup that waits for the
+    /// first netmap gets its error at once, also when another actor is slow to stop. Then no actor
+    /// stays, and a new runtime can take the profile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_a_runtime_that_a_waiting_caller_holds() {
+        // Control accepts the connection and never answers, so no netmap comes.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("stop-shared");
+        let runtime = Arc::new(runtime_at(silent.local_addr().unwrap(), &dir).await);
+        let mut whois = Box::pin(runtime.whois("100.64.0.7:80".parse().unwrap()));
+        assert!(futures::poll!(&mut whois).is_pending());
+        // The tracker has handled the lookup when it answers this.
+        let tracker = runtime.peer_tracker.upgrade().unwrap();
+        tracker.ask(peer_tracker::GetStatus).await.unwrap();
+        assert!(futures::poll!(&mut whois).is_pending());
+
+        assert!(
+            !runtime.stopped(Some(Duration::ZERO)).await,
+            "it still runs"
+        );
+        let (free, busy) = tokio::sync::oneshot::channel();
+        runtime.control.tell(Busy(busy)).await.unwrap();
+        runtime.stop();
+        runtime.stop();
+        let answer = tokio::time::timeout(Duration::from_secs(5), &mut whois).await;
+        drop(free);
+        let ended = runtime.stopped(Some(Duration::from_secs(10))).await;
+        let next = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tracker.wait_for_shutdown().await;
+            runtime.direct.wait_for_shutdown().await;
+            runtime.multiderp.wait_for_shutdown().await;
+        })
+        .await
+        .expect("no actor stays");
+        drop(whois);
+        drop(runtime);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(answer.expect("the lookup ends").is_err());
+        assert!(ended, "the teardown ends");
+        assert!(next.is_ok(), "the profile is free: {next:?}");
+    }
+
+    /// The sockets of a stopped runtime are closed, so the next one can take its pinned ports. A
+    /// socket that closes a moment later does so in some of the rounds only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_runtime_has_closed_its_sockets() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Held together, so that they differ.
+        let free = [(); 2].map(|()| std::net::UdpSocket::bind("0.0.0.0:0").unwrap());
+        let [underlay, relay] = free.map(|socket| socket.local_addr().unwrap());
+        let config = ts_control::Config {
+            server_url: format!("http://{}", silent.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            wireguard_listen_port: Some(underlay.port()),
+            relay_server_port: Some(relay.port()),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        for round in 0..100 {
+            let keys = ts_keys::NodeState::generate();
+            let runtime = Runtime::spawn(config.clone(), None, keys).await.unwrap();
+            for port in [underlay, relay] {
+                let bound = std::net::UdpSocket::bind(port);
+                assert!(bound.is_err(), "round {round}: the runtime has {port}");
+            }
+            runtime.stop();
+            assert!(runtime.stopped(Some(Duration::from_secs(10))).await);
+            for port in [underlay, relay] {
+                let bound = std::net::UdpSocket::bind(port);
+                assert!(bound.is_ok(), "round {round}: {port}: {bound:?}");
+            }
+        }
+    }
+
+    /// The profile of a stopped runtime is free only once a chain write it admitted has finished.
+    /// Until then a bounded wait for the end says so, and the teardown goes on after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_frees_the_profile_after_the_last_admitted_write() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("stop-write");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let write = holds(&runtime).0.expect("a lease");
+        runtime.stop();
+        let early = runtime.stopped(Some(Duration::from_millis(200))).await;
+        let while_writing = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
+        drop(write);
+        let ended = runtime.stopped(Some(Duration::from_secs(10))).await;
+        let after = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
+        drop(runtime);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(!early, "a write holds the profile");
+        assert!(while_writing.is_err(), "nobody else takes it");
+        assert!(ended, "the write has finished");
+        assert!(after.is_ok(), "the profile is free: {after:?}");
+    }
+
+    /// A request to control does not outlive its caller, nor the runtime: it could otherwise write
+    /// for the old node after a new one has started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_control_request_ends_with_its_caller_and_with_a_stop() {
+        use tokio::io::AsyncReadExt as _;
+
+        // Not the IPv4 loopback: tests that use a refused port there keep dialing it, and it could
+        // now be this one.
+        let silent = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let dir = profile_dir("stop-request");
+        let config = ts_control::Config {
+            server_url: format!("http://{}", silent.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            netmap_cache_dir: Some(dir.clone()),
+            disable_port_mapper: true,
+            // TLS to an IPv6 address fails before it asks anything.
+            allow_http_key_fetch: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts");
+        // Every request opens one connection for itself and one to fetch control's key.
+        let accept = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let own = silent.accept().await.unwrap().0;
+                [own, silent.accept().await.unwrap().0]
+            })
+            .await
+            .expect("two connections")
+        };
+        let closed = async |conns: [tokio::net::TcpStream; 2]| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for mut conn in conns {
+                    drop(conn.read_to_end(&mut Vec::new()).await);
+                }
+            })
+            .await
+            .is_ok()
+        };
+        let _registration = accept().await;
+
+        let mut abandoned = Box::pin(runtime.set_dns("a.example".into(), "1".into()));
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        let conns = accept().await;
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
+        let ended_with_caller = closed(conns).await;
+
+        let mut request = Box::pin(runtime.set_dns("a.example".into(), "2".into()));
+        assert!(futures::poll!(&mut request).is_pending());
+        let conns = accept().await;
+        assert!(futures::poll!(&mut request).is_pending());
+        runtime.stop();
+        let answer = tokio::time::timeout(Duration::from_secs(5), &mut request).await;
+        let ended_with_stop = closed(conns).await;
+        drop(request);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(ended_with_caller, "the caller has gone");
+        assert!(answer.expect("the caller gets an answer").is_err());
+        assert!(ended_with_stop, "the runtime has stopped");
+    }
+
     /// Review 93 R1-B1/B2: the runtime holds its profile's lease for its whole lifetime, even
     /// after its control runner stopped on a failed registration, and a graceful shutdown reports
     /// success only once the lease is released, a chain write still holding it included; one that
@@ -4266,7 +4559,7 @@ mod tests {
         .unwrap();
         let while_failed = tka_chain::ProfileLease::acquire(&dir).await.err();
         // A chain write the control runner admitted holds the lease past the runner.
-        let write = runtime.profile_lease.clone().expect("a lease");
+        let write = holds(&runtime).0.expect("a lease");
         let finishing = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(write);
@@ -4281,7 +4574,7 @@ mod tests {
         let after_shutdown = tka_chain::ProfileLease::try_acquire(&dir).await.map(drop);
 
         let runtime = runtime_at(refused, &dir).await;
-        let write = runtime.profile_lease.clone().expect("a lease");
+        let write = holds(&runtime).0.expect("a lease");
         let timed_out = !runtime
             .graceful_shutdown(Some(Duration::from_millis(200)))
             .await;
@@ -4424,7 +4717,7 @@ mod tests {
 
         let runtime = start().await;
         // The runner still stopping, holding its store.
-        let stopping = runtime.store_owner.clone().expect("the store's owner");
+        let stopping = holds(&runtime).1;
         let finishing = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(stopping);
@@ -4437,7 +4730,7 @@ mod tests {
         finishing.await.unwrap();
 
         let runtime = start().await;
-        let stuck = runtime.store_owner.clone().expect("the store's owner");
+        let stuck = holds(&runtime).1;
         let timed_out = !runtime
             .graceful_shutdown(Some(Duration::from_millis(200)))
             .await;
@@ -4863,6 +5156,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(shut_down, "the shutdown completes");
         assert!(after.is_ok(), "and releases the lease: {after:?}");
+    }
+
+    /// The shutdown signal alone ends a registration in progress. The control runner still has its
+    /// queue to work through at that time, and the registration must not finish meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shutdown_signal_ends_the_registration_before_the_runner_stops() {
+        use tokio::io::AsyncReadExt as _;
+
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("signal");
+        let runtime = runtime_at(control.local_addr().unwrap(), &dir).await;
+        let mut registering = control.accept().await.unwrap().0;
+        runtime.shutdown.send_replace(true);
+        let mut sent = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            // A reset ends it as well as a close does.
+            registering.read_to_end(&mut sent).await.ok();
+        })
+        .await;
+        let runs = runtime.control.is_alive();
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(ended.is_ok(), "the registration ends");
+        assert!(runs, "the runner has not stopped");
+    }
+
+    /// A stop needs no ownership: with another caller waiting on the runtime, it drops the
+    /// registration that control has not answered yet, and it answers the caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_the_registration_while_another_caller_holds_the_runtime() {
+        use futures::FutureExt as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("stop");
+        let runtime = Arc::new(runtime_at(control.local_addr().unwrap(), &dir).await);
+        let first = control.accept().await.unwrap().0;
+        let caller = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                let node = runtime.control.ask(control_runner::SelfNode).await;
+                node.ok().flatten()
+            }
+        });
+
+        runtime.stop();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            runtime.control.wait_for_shutdown().await;
+            // Every connection to control ends, whether it was made before the stop or beside it.
+            let mut next = Some(first);
+            while let Some(mut connection) = next {
+                let mut sent = Vec::new();
+                // A reset ends it as well as a close does.
+                connection.read_to_end(&mut sent).await.ok();
+                next = control.accept().now_or_never().map(|c| c.unwrap().0);
+            }
+            caller.await.unwrap()
+        })
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(ended.expect("the registration ends").is_none());
     }
 
     /// `None` must leave the netstack's own default TCP window in place (the 256 KiB throughput

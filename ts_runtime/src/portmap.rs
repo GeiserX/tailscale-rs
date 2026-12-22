@@ -117,8 +117,7 @@ impl PortmapHandle {
     }
 }
 
-/// The runtime's hold on the port mapper for shutdown: [`close`](Self::close) within the shutdown
-/// budget, and on drop the best-effort release (one unacknowledged delete per rule, no runtime
+/// The runtime's hold on the port mapper for shutdown: on drop the best-effort release (one unacknowledged delete per rule, no runtime
 /// needed; a no-op after the close). Holding the client only through this guard means no way of
 /// dropping the runtime can skip the release.
 pub(crate) struct PortmapRelease(Option<Arc<dyn PortMapper>>);
@@ -128,14 +127,9 @@ impl PortmapRelease {
         Self(mapper)
     }
 
-    /// The client, for status.
+    /// The client, for status and for the close of a shutdown.
     pub(crate) fn get(&self) -> Option<&Arc<dyn PortMapper>> {
         self.0.as_ref()
-    }
-
-    /// The first step of a graceful shutdown: close within [`crate::portmap_budget`].
-    pub(crate) async fn close(&self, timeout: Option<Duration>) {
-        crate::close_portmap(self.0.as_ref(), timeout).await;
     }
 
     /// The `Drop`-path release, now.
@@ -836,7 +830,7 @@ pub(crate) mod tests {
             let guard = PortmapRelease::new(Some(Arc::new(client.clone()) as Arc<dyn PortMapper>));
             assert!(guard.get().is_some());
             if close_first {
-                guard.close(Some(Duration::from_millis(500))).await;
+                crate::close_portmap(guard.get(), Some(Duration::from_millis(500))).await;
                 assert!(router.mappings().is_empty(), "closed: deleted");
             }
             drop(guard);

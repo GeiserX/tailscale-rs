@@ -278,6 +278,8 @@ pub extern "C" fn ts_deinit(dev: Box<device>) {
         for server in ssh.into_inner().unwrap_or_else(|e| e.into_inner()) {
             server.abort();
         }
+        // An SSH session may hold the device past the limit. The device ends all the same.
+        inner.stop();
         let deadline = tokio::time::Instant::now() + DEINIT_SHUTDOWN_TIMEOUT;
         let shutdown = async move {
             // A stopped SSH server lets go of the device once the runtime has dropped its tasks.

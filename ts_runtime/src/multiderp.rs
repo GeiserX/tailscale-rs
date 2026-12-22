@@ -1722,6 +1722,16 @@ impl kameo::Actor for Multiderp {
             current_home_derp: None,
         })
     }
+
+    /// The region workers own the DERP connections.
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.tasks.shutdown().await;
+        Ok(())
+    }
 }
 
 impl Message<crate::control_runner::LinkState> for Multiderp {

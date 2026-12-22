@@ -8,6 +8,7 @@ use kameo::{
     actor::{ActorRef, WeakActorRef},
     message::Context,
     prelude::Message,
+    reply::ReplySender,
 };
 use tokio::sync::watch;
 use ts_control::{
@@ -23,6 +24,7 @@ use crate::{
     derp_latency::DerpLatencyMeasurement,
     direct::EndpointAdvertisement,
     peer_tracker::{Block, Install, LegacyBits, Reset, local_now},
+    reply::Waiting,
     tka_chain::{AuthorityChange, ChainState, SyncKind, SyncOutcome, TkaAuthority, TkaChainStore},
 };
 
@@ -387,13 +389,16 @@ impl kameo::Actor for ControlRunner {
             epoch,
             login_gen,
         );
-        let (client, statuses, sideband) = started.map_err(|e| {
+        let (mut client, statuses, sideband) = started.map_err(|e| {
             // This node's own configuration is wrong, so no retry can succeed. Go rejects it
             // before `authRoutine` starts (`controlclient.NewDirect`).
             tracing::error!(error = %e, "invalid configuration; control runner stopping");
             backend.on_startup(StartupEvent::Failed(crate::RegistrationError::from(&e)));
             e
         })?;
+        // The shutdown ends the client itself: messages queued ahead of this actor's stop must not
+        // give a registration the time to finish.
+        client.stop_on(params.env.shutdown.clone());
         backend.on_started(epoch, login_gen);
         subscribe_inputs(&params.env, &slf).await?;
 
@@ -639,6 +644,37 @@ impl ControlRunner {
         if let Some(self_node) = self.self_node.borrow().as_ref() {
             log_self_lockout(self_node, &authority);
         }
+    }
+
+    /// Run a control request a caller asked for outside the mailbox. It ends unanswered, which the
+    /// caller sees as an error, when the runtime shuts down: nothing may write to control for this
+    /// node after its stop. It also ends when the caller stops waiting, as Go's requests end with
+    /// their context.
+    fn spawn_request<R: kameo::Reply>(
+        &self,
+        replier: ReplySender<R>,
+        request: impl Future<Output = R> + Send + 'static,
+    ) {
+        let mut waiting = Waiting::from(replier);
+        self.spawn_until_shutdown(async move {
+            tokio::select! {
+                biased;
+                () = waiting.gone() => {}
+                reply = request => waiting.send(reply),
+            }
+        });
+    }
+
+    /// Run `task` until it ends or the runtime shuts down.
+    fn spawn_until_shutdown(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut shutdown = self.params.env.shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = async { drop(shutdown.wait_for(|stopping| *stopping).await) } => {}
+                () = task => {}
+            }
+        });
     }
 
     /// `f` of the self node, waiting for the first netmap while one is on its way. `None` when the
@@ -895,10 +931,7 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let fut = self.with_self_node(|node| node.tailnet_address.ipv4.addr());
 
-                tokio::spawn(async move {
-                    let ip = fut.await;
-                    replier.send(ip);
-                });
+                self.spawn_request(replier, fut);
             }
 
             deleg
@@ -915,10 +948,7 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let fut = self.with_self_node(|node| node.tailnet_address.ipv6.addr());
 
-                tokio::spawn(async move {
-                    let ip = fut.await;
-                    replier.send(ip);
-                });
+                self.spawn_request(replier, fut);
             }
 
             deleg
@@ -935,10 +965,7 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let node = self.with_self_node(|node| node.clone());
 
-                tokio::spawn(async move {
-                    let node = node.await;
-                    replier.send(node)
-                });
+                self.spawn_request(replier, node);
             }
 
             deleg
@@ -975,7 +1002,7 @@ mod msg_impl {
         ) {
             let config = self.params.config.clone();
             let keys = self.handoff.keys().clone();
-            tokio::spawn(async move {
+            self.spawn_until_shutdown(async move {
                 let request = ts_control::fetch_ssh_action(&config, &keys, &target);
                 reply_to_ssh_check(reply, request).await;
             });
@@ -1030,7 +1057,7 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
+                self.spawn_request(replier, async move {
                     // Sign the node key with our network-lock key, then submit the raw-CBOR NKS.
                     let nks = ts_tka::NodeKeySignature::sign_direct(
                         &node_key,
@@ -1042,15 +1069,14 @@ mod msg_impl {
                         node_key: keys.node_keys.public,
                         signature: nks.serialize(),
                     };
-                    let result = tka_submit_signature(
+                    tka_submit_signature(
                         &config.server_url,
                         &keys,
                         req,
                         config.allow_http_key_fetch,
                     )
                     .await
-                    .map(|_response| ());
-                    replier.send(result);
+                    .map(|_response| ())
                 });
             }
 
@@ -1083,8 +1109,8 @@ mod msg_impl {
                 let head = self.tka.borrow().as_ref().map(|s| s.head.clone());
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = match head {
+                self.spawn_request(replier, async move {
+                    match head {
                         Some(head) => {
                             let req = ts_control::TkaDisableRequest {
                                 // node_key + version are stamped by the RPC client from `keys`.
@@ -1098,8 +1124,7 @@ mod msg_impl {
                                 .map(|_response| ())
                         }
                         None => Err(TkaSyncError::Unsupported),
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1172,9 +1197,8 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = tka_init_run(&config, &keys, disablement_secret).await;
-                    replier.send(result);
+                self.spawn_request(replier, async move {
+                    tka_init_run(&config, &keys, disablement_secret).await
                 });
             }
 
@@ -1196,16 +1220,15 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = crate::tka_sync::tka_init_with_keys_run(
+                self.spawn_request(replier, async move {
+                    crate::tka_sync::tka_init_with_keys_run(
                         &config,
                         &keys,
                         trusted_keys,
                         disablement_values,
                         support_disablement,
                     )
-                    .await;
-                    replier.send(result);
+                    .await
                 });
             }
 
@@ -1231,8 +1254,8 @@ mod msg_impl {
                     .map(|s| Arc::clone(&s.authority));
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = match authority {
+                self.spawn_request(replier, async move {
+                    match authority {
                         Some(authority) => {
                             crate::tka_sync::tka_sign_with_rotation_run(
                                 &config,
@@ -1244,8 +1267,7 @@ mod msg_impl {
                             .await
                         }
                         None => Err(crate::tka_sync::TkaWriteError::NotActive),
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1266,8 +1288,8 @@ mod msg_impl {
                 let synced = self.authority.chain().verified().cloned();
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = match synced {
+                self.spawn_request(replier, async move {
+                    match synced {
                         Some(synced) => {
                             crate::tka_sync::tka_modify_run(
                                 &config,
@@ -1279,8 +1301,7 @@ mod msg_impl {
                             .await
                         }
                         None => Err(crate::tka_sync::TkaWriteError::NotActive),
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1303,14 +1324,13 @@ mod msg_impl {
                 let authority_rx = self.tka_authority.subscribe();
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = if active {
+                self.spawn_request(replier, async move {
+                    if active {
                         crate::tka_sync::tka_affected_sigs_run(&config, &keys, authority_rx, key_id)
                             .await
                     } else {
                         Err(crate::tka_sync::TkaWriteError::NotActive)
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1353,8 +1373,8 @@ mod msg_impl {
                     .map(|n| n.stable_id.0.clone());
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = match synced {
+                self.spawn_request(replier, async move {
+                    match synced {
                         Some(synced) => {
                             crate::tka_sync::tka_sign_auth_key_run(
                                 &config,
@@ -1366,8 +1386,7 @@ mod msg_impl {
                             .await
                         }
                         None => Err(crate::tka_sync::TkaWriteError::NotActive),
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1423,14 +1442,13 @@ mod msg_impl {
                 let active = self.authority.chain().verified().is_some();
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = if active {
+                self.spawn_request(replier, async move {
+                    if active {
                         crate::tka_sync::submit_recovery_aum_run(&config, &keys, &recovery_aum)
                             .await
                     } else {
                         Err(crate::tka_sync::TkaWriteError::NotActive)
-                    };
-                    replier.send(result);
+                    }
                 });
             }
 
@@ -1534,9 +1552,8 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = ts_control::fetch_id_token(&config, &keys, &audience).await;
-                    replier.send(result);
+                self.spawn_request(replier, async move {
+                    ts_control::fetch_id_token(&config, &keys, &audience).await
                 });
             }
 
@@ -1560,7 +1577,7 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
+                self.spawn_until_shutdown(async move {
                     tokio::select! {
                         biased;
                         _ = cancel => {}
@@ -1599,7 +1616,7 @@ mod msg_impl {
                 };
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(run_cancellable_web_client(
+                self.spawn_until_shutdown(run_cancellable_web_client(
                     cancel,
                     move |result| replier.send(result),
                     async move { ts_control::web_client_init(&config, &keys, src, dst).await },
@@ -1636,7 +1653,7 @@ mod msg_impl {
                 };
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(run_cancellable_web_client(
+                self.spawn_until_shutdown(run_cancellable_web_client(
                     cancel,
                     move |result| replier.send(result),
                     async move {
@@ -1728,7 +1745,7 @@ mod msg_impl {
                         self.enter_epoch().await;
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
-                        tokio::spawn(async move {
+                        self.spawn_until_shutdown(async move {
                             replier.send(ts_control::logout(&config, &keys).await);
                         });
                     }
@@ -1758,9 +1775,8 @@ mod msg_impl {
             if let Some(replier) = replier {
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
-                tokio::spawn(async move {
-                    let result = ts_control::set_dns(&config, &keys, &name, "TXT", &value).await;
-                    replier.send(result);
+                self.spawn_request(replier, async move {
+                    ts_control::set_dns(&config, &keys, &name, "TXT", &value).await
                 });
             }
 
@@ -1817,12 +1833,11 @@ mod msg_impl {
                     keys: Arc::clone(&self.cert_keys),
                     scope: self.cert_scope.subscribe(),
                 };
-                tokio::spawn(async move {
-                    let result = cache
+                self.spawn_request(replier, async move {
+                    cache
                         .get_or_issue(&name, None, &issuer)
                         .await
-                        .map(|bundle| (*bundle.certified).clone());
-                    replier.send(result);
+                        .map(|bundle| (*bundle.certified).clone())
                 });
             }
 
@@ -1854,12 +1869,11 @@ mod msg_impl {
                     keys: Arc::clone(&self.cert_keys),
                     scope: self.cert_scope.subscribe(),
                 };
-                tokio::spawn(async move {
-                    let result = cache
+                self.spawn_request(replier, async move {
+                    cache
                         .get_or_issue(&name, None, &issuer)
                         .await
-                        .and_then(|_| cache.resolver_for(&name));
-                    replier.send(result);
+                        .and_then(|_| cache.resolver_for(&name))
                 });
             }
 
@@ -1893,12 +1907,11 @@ mod msg_impl {
                     keys: Arc::clone(&self.cert_keys),
                     scope: self.cert_scope.subscribe(),
                 };
-                tokio::spawn(async move {
-                    let result = cache
+                self.spawn_request(replier, async move {
+                    cache
                         .get_or_issue(&name, min_validity, &issuer)
                         .await
-                        .map(|bundle| (bundle.cert_chain_pem, bundle.key_pem));
-                    replier.send(result);
+                        .map(|bundle| (bundle.cert_chain_pem, bundle.key_pem))
                 });
             }
 

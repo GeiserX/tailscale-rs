@@ -6,23 +6,33 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use kameo::{Actor, actor::ActorRef};
 use tokio::{sync::watch, task::JoinSet};
 
 use crate::{Error, ErrorKind};
 
-struct FailureState {
+pub(crate) struct FailureState {
     shutdown: watch::Sender<bool>,
     stops: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+    ends: Mutex<Vec<BoxFuture<'static, ()>>>,
 }
 
 impl FailureState {
-    fn stop(&self) {
+    /// Set the shutdown and end every watched actor.
+    pub(crate) fn stop(&self) {
         self.shutdown.send_replace(true);
         // Only nonblocking kill/abort callbacks. No actor messaging or asynchronous locks.
         for stop in self.stops.lock().unwrap().iter() {
             stop();
         }
+    }
+
+    /// Wait until the [`Actor::on_stop`] of every watched actor has returned, where the actors
+    /// close their sockets. [`stop`](Self::stop) only asks them to end.
+    pub(crate) async fn ended(&self) {
+        let ends = std::mem::take(&mut *self.ends.lock().unwrap());
+        futures::future::join_all(ends).await;
     }
 }
 
@@ -37,6 +47,7 @@ impl SecurityGuard {
             failure: Arc::new(FailureState {
                 shutdown,
                 stops: Mutex::new(Vec::new()),
+                ends: Mutex::new(Vec::new()),
             }),
             monitors: JoinSet::new(),
         }
@@ -51,6 +62,9 @@ impl SecurityGuard {
             .lock()
             .unwrap()
             .push(Box::new(move || stop_actor.kill()));
+        let ending = actor.clone();
+        let end = async move { ending.wait_for_shutdown_with_result(|_| ()).await };
+        self.failure.ends.lock().unwrap().push(Box::pin(end));
         let failure = self.failure.clone();
         let mut shutdown = failure.shutdown.subscribe();
         let actor = actor.clone();
@@ -73,6 +87,11 @@ impl SecurityGuard {
         if stopping {
             self.failure.stop();
         }
+    }
+
+    /// What ends the watched actors, for a teardown that does not own the runtime.
+    pub(crate) fn failure(&self) -> Arc<FailureState> {
+        self.failure.clone()
     }
 
     pub(crate) fn packet_pump(&mut self, abort: tokio::task::AbortHandle) {

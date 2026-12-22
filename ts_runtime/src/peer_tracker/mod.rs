@@ -9,7 +9,6 @@ use std::{
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
-    reply::ReplySender,
 };
 use tokio::sync::watch;
 use ts_control::{ExpiryManager, FoldedMap, Node, SessionOpen, UserId, UserProfile};
@@ -21,6 +20,7 @@ use crate::{
     dataplane::PeerDiscoKeyAdvertisement,
     direct::DiscoKeyObserved,
     env::Env,
+    reply::Waiting,
     status::{StatusNode, StatusSnapshot},
 };
 
@@ -1029,12 +1029,41 @@ impl kameo::Actor for PeerTracker {
     }
 }
 
+/// The most lookups that wait for the first netmap at once. Registration can take as long as a
+/// person needs to log in, and a serving program looks peers up all that time.
+const MAX_PENDING: usize = 1024;
+
+/// A lookup that waits for the first netmap. Dropping it gives its caller an error.
 enum Pending {
-    PeerByName(PeerByName, ReplySender<Option<Node>>),
-    AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
-    TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
-    WhoIs(Whois, ReplySender<Option<crate::status::WhoIs>>),
-    WhoIsNodeKey(WhoisNodeKey, ReplySender<Option<crate::status::WhoIs>>),
+    PeerByName(PeerByName, Waiting<Option<Node>>),
+    AcceptedRoute(PeerByAcceptedRoute, Waiting<Vec<Node>>),
+    TailnetIp(PeerByTailnetIp, Waiting<Option<Node>>),
+    WhoIs(Whois, Waiting<Option<crate::status::WhoIs>>),
+    WhoIsNodeKey(WhoisNodeKey, Waiting<Option<crate::status::WhoIs>>),
+}
+
+impl Pending {
+    /// Whether the caller has stopped waiting.
+    fn is_gone(&self) -> bool {
+        match self {
+            Self::PeerByName(_, reply) | Self::TailnetIp(_, reply) => reply.is_gone(),
+            Self::AcceptedRoute(_, reply) => reply.is_gone(),
+            Self::WhoIs(_, reply) | Self::WhoIsNodeKey(_, reply) => reply.is_gone(),
+        }
+    }
+}
+
+/// Give every lookup that waits for the first netmap an error: the runtime is stopping. A later one
+/// is refused, because the shutdown is already set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReleaseLookups;
+
+impl Message<ReleaseLookups> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, _: ReleaseLookups, _: &mut Context<Self, Self::Reply>) {
+        self.pending_requests.clear();
+    }
 }
 
 /// Answered once the tracker has handled every message ahead of it.
@@ -1110,8 +1139,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = name, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::PeerByName(PeerByName { name }, sender));
+                self.park(Pending::PeerByName(PeerByName { name }, sender.into()));
 
                 return deleg;
             }
@@ -1147,8 +1175,10 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, sender));
+                self.park(Pending::AcceptedRoute(
+                    PeerByAcceptedRoute { ip },
+                    sender.into(),
+                ));
 
                 return deleg;
             }
@@ -1177,8 +1207,7 @@ mod msg_impl {
             if !self.seen_state_update {
                 tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
 
-                self.pending_requests
-                    .push(Pending::TailnetIp(PeerByTailnetIp { ip }, sender));
+                self.park(Pending::TailnetIp(PeerByTailnetIp { ip }, sender.into()));
 
                 return deleg;
             }
@@ -1318,8 +1347,7 @@ mod msg_impl {
 
             if !self.seen_state_update {
                 tracing::debug!(query = %addr, "no peer state seen yet, queueing whois request");
-                self.pending_requests
-                    .push(Pending::WhoIs(Whois { addr }, sender));
+                self.park(Pending::WhoIs(Whois { addr }, sender.into()));
                 return deleg;
             }
 
@@ -1343,8 +1371,7 @@ mod msg_impl {
             let Some(sender) = sender else { return deleg };
 
             if !self.seen_state_update {
-                self.pending_requests
-                    .push(Pending::WhoIsNodeKey(WhoisNodeKey { key }, sender));
+                self.park(Pending::WhoIsNodeKey(WhoisNodeKey { key }, sender.into()));
                 return deleg;
             }
 
@@ -2154,8 +2181,8 @@ impl Message<TkaAuthorityChanged> for PeerTracker {
 }
 
 /// Wait until the netmap cache's ordered worker has performed every operation the peer tracker
-/// handed it, so the cache on disk matches the netmap installed last. Sent by
-/// [`Runtime::graceful_shutdown`](crate::Runtime::graceful_shutdown) once the actors that feed the
+/// handed it, so the cache on disk matches the netmap installed last. Sent by the
+/// runtime's teardown once the actors that feed the
 /// tracker have stopped: a queued write or removal is lost when the Tokio runtime ends, and the next
 /// cold start would replay an older netmap, one that may still hold a removed peer.
 #[derive(Debug, Clone, Copy)]
@@ -2680,6 +2707,22 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 }
 
 impl PeerTracker {
+    /// Keep a lookup until the first netmap. With the list full, forget the lookups whose callers
+    /// are gone, and refuse this one if none is.
+    fn park(&mut self, lookup: Pending) {
+        if *self.env.shutdown.borrow() {
+            return;
+        }
+        if self.pending_requests.len() >= MAX_PENDING {
+            self.pending_requests.retain(|lookup| !lookup.is_gone());
+        }
+        if self.pending_requests.len() >= MAX_PENDING {
+            tracing::warn!(MAX_PENDING, "too many lookups wait for the first netmap");
+            return;
+        }
+        self.pending_requests.push(lookup);
+    }
+
     fn service_pending_requests(&mut self) {
         if self.seen_state_update {
             return;
@@ -3494,6 +3537,43 @@ pub(crate) mod tka_tests {
             .expect("the lookup still waits after a self-only netmap")
             .expect("peer tracker is alive");
         assert!(peer.is_none());
+    }
+
+    /// The list of lookups that wait for the first netmap is bounded. Lookups whose callers are gone
+    /// make room, a waiting one is never dropped for a new one, and none is added after a shutdown.
+    #[tokio::test]
+    async fn waiting_lookups_are_bounded() {
+        fn lookup() -> (Pending, tokio::sync::oneshot::Receiver<impl Sized>) {
+            let (waiting, caller) = Waiting::for_test();
+            (
+                Pending::PeerByName(PeerByName { name: "a".into() }, waiting),
+                caller,
+            )
+        }
+        let (env, shutdown) = test_env_with_shutdown();
+        let (mut tracker, _tka) = PeerTracker::for_test(env, None);
+        let mut callers = Vec::new();
+        for _ in 0..MAX_PENDING {
+            let (pending, caller) = lookup();
+            tracker.park(pending);
+            callers.push(caller);
+        }
+
+        let (refused, mut caller) = lookup();
+        tracker.park(refused);
+        assert_eq!(tracker.pending_requests.len(), MAX_PENDING);
+        assert!(caller.try_recv().is_err(), "a full list refuses");
+        assert!(tracker.pending_requests.iter().all(|p| !p.is_gone()));
+
+        callers.truncate(1);
+        let (kept, _kept) = lookup();
+        tracker.park(kept);
+        assert_eq!(tracker.pending_requests.len(), 2, "gone callers make room");
+
+        shutdown.send_replace(true);
+        let (late, _late) = lookup();
+        tracker.park(late);
+        assert_eq!(tracker.pending_requests.len(), 2, "the runtime is stopping");
     }
 
     /// End-to-end through the LIVE actor, which is the only thing that proves the wiring: the peer

@@ -162,6 +162,12 @@ impl RelayServerController {
         self.port.is_some() && !self.disable_relay_server
     }
 
+    /// Stop the server for good: a later allocation request starts no other one.
+    pub(super) async fn close(&mut self) {
+        self.port = None;
+        self.stop().await;
+    }
+
     async fn stop(&mut self) {
         self.bind_warned = false;
         if let Some(server) = self.active.take() {

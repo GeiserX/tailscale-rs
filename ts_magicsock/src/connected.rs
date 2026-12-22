@@ -326,13 +326,19 @@ impl ConnectedSockets {
     }
 
     /// Drop every connected socket (the shared socket was rebound; they're on the old port).
-    pub(crate) fn clear(&mut self) {
-        for (_, e) in self.entries.drain() {
-            if let Entry::Ready { pump, .. } = e {
-                pump.abort();
-            }
-        }
+    /// Returns them: each closes when its pump, a send in progress and the caller have let go of it.
+    pub(crate) fn clear(&mut self) -> Vec<Arc<UdpSocket>> {
         self.ready = 0;
+        self.entries
+            .drain()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Ready { sock, pump, .. } => {
+                    pump.abort();
+                    Some(sock)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     #[cfg(test)]
