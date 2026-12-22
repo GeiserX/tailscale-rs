@@ -383,11 +383,11 @@ pub struct StatusNode {
     /// `ipn/ipnlocal/local.go:1704`). `None` when the node declared none, which is the common case
     /// outside exit nodes. Go's `exit-node list` groups, ranks and filters exit nodes by it.
     pub location: Option<Location>,
-    /// Whether WireGuard data was exchanged with this peer in the last 45 s (Go
+    /// Whether this node sent the peer a WireGuard packet in the last 45 s (Go
     /// `ipnstate.PeerStatus.Active`, `wgengine/magicsock/endpoint.go:2272`, with
-    /// `sessionActiveTimeout`). Go counts only sends; this crate counts data either way, as its
-    /// session-activity tracking does. Filled by [`Runtime::status`](crate::Runtime::status) for
-    /// peers; always `false` for the self node, a whois lookup and the
+    /// `sessionActiveTimeout`). Received packets do not count. A disco ping does not count either,
+    /// unlike in Go. Filled by [`Runtime::status`](crate::Runtime::status) for peers; always
+    /// `false` for the self node, a whois lookup and the
     /// [`watch_netmap`](crate::Runtime::watch_netmap) view.
     pub active: bool,
     /// Bytes received from the peer (Go `ipnstate.PeerStatus.RxBytes`). See
