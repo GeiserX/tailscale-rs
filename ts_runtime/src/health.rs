@@ -379,6 +379,22 @@ pub static NODE_REMOVED: Warnable = Warnable {
     time_to_visible: Duration::ZERO,
 };
 
+/// No network interface is up (Go `health/warnings.go:71-80`, set by `SetAnyInterfaceUp`,
+/// `health/health.go:888-897,1093-1097`). While it is unhealthy, [`NOT_IN_MAP_POLL`] and
+/// [`DNS_SET_OS_CONFIG_FAILED`], which depend on it, stay hidden.
+pub static NETWORK_STATUS: Warnable = Warnable {
+    code: codes::NETWORK_STATUS,
+    title: "Network down",
+    severity: Severity::Medium,
+    text: |_| {
+        "Tailscale cannot connect because the network is down. Check your Internet connection."
+            .to_string()
+    },
+    depends_on: &[],
+    impacts_connectivity: true,
+    time_to_visible: Duration::from_secs(5),
+};
+
 /// Client is not in an active map poll with the coordination server
 /// (Go `health/warnings.go:123-133`, `health/health.go:1177-1182`).
 pub static NOT_IN_MAP_POLL: Warnable = Warnable {
@@ -802,6 +818,17 @@ impl HealthTracker {
         }
     }
 
+    /// Record whether any network interface is up: set or clear [`NETWORK_STATUS`]
+    /// (Go `health/health.go:888-897`, called on every link change by
+    /// `wgengine/userspace.go:1176`).
+    pub fn set_any_interface_up(&self, up: bool) {
+        if up {
+            self.set_healthy(&NETWORK_STATUS);
+        } else {
+            self.set_unhealthy(&NETWORK_STATUS, Args::new());
+        }
+    }
+
     /// Record whether the control client is currently in a live streaming map poll
     /// (Go `health/health.go:708-736`).
     pub fn set_in_map_poll(&self, in_map_poll: bool) {
@@ -1217,6 +1244,46 @@ mod tests {
         let warming = tracker.current_state();
         assert_eq!(warming.warnings.len(), 1);
         assert!(warming.warnings.contains_key(codes::WARMING_UP));
+    }
+
+    /// A link that goes down raises `network-status` after its 5 s grace and hides
+    /// `not-in-map-poll`, which depends on it (Go `health/warnings.go:71-80,123-133`). A link that
+    /// comes back clears it and reveals `not-in-map-poll` again.
+    #[test]
+    fn link_down_hides_not_in_map_poll() {
+        let clock = Arc::new(ManualClock::new());
+        let tracker = HealthTracker::with_clock(clock.clone());
+        tracker.set_in_map_poll(true);
+        tracker.set_in_map_poll(false);
+        clock.advance(NOT_IN_MAP_POLL_TIME_TO_VISIBLE + Duration::from_secs(10));
+        assert!(
+            tracker
+                .current_state()
+                .warnings
+                .contains_key(codes::NOT_IN_MAP_POLL)
+        );
+
+        tracker.set_any_interface_up(false);
+        let state = tracker.current_state();
+        assert!(!state.warnings.contains_key(codes::NOT_IN_MAP_POLL));
+        assert!(
+            !state.warnings.contains_key(codes::NETWORK_STATUS),
+            "hidden for 5 s"
+        );
+        clock.advance(Duration::from_secs(5));
+        let state = tracker.current_state();
+        let entry = state
+            .warnings
+            .get(codes::NETWORK_STATUS)
+            .expect("network-status visible after 5 s");
+        assert_eq!(entry.title, "Network down");
+        assert!(entry.impacts_connectivity);
+        assert!(!state.warnings.contains_key(codes::NOT_IN_MAP_POLL));
+
+        tracker.set_any_interface_up(true);
+        let state = tracker.current_state();
+        assert!(!state.warnings.contains_key(codes::NETWORK_STATUS));
+        assert!(state.warnings.contains_key(codes::NOT_IN_MAP_POLL));
     }
 
     #[test]
