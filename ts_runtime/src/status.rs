@@ -49,12 +49,13 @@ pub struct Status {
     pub self_node: Option<StatusNode>,
     /// Every peer currently known in the netmap.
     pub peers: Vec<StatusNode>,
-    /// The stable id of the exit node traffic is **currently** egressing through, if any (Go's
-    /// `Status.ExitNodeStatus.ID`). This is the *resolved + fail-closed* answer from the route
-    /// updater — `None` when no exit node is configured, the configured selector matches no peer, or
-    /// the matched peer no longer advertises a default route — so it reflects what is actually
-    /// engaged, not merely what [`Config::exit_node`](ts_control::Config) requested. Find the peer's
-    /// details by matching this id against [`peers`](Status::peers).
+    /// The stable id of the selected exit node that advertises a default route, if any (Go's
+    /// `Status.ExitNodeStatus.ID`). This is `None` when no exit node is configured, the configured
+    /// selector matches no peer, or the matched peer no longer advertises a default route. It stays
+    /// `Some` while the matched exit peer is expired, unreachable (no disco key and no home DERP),
+    /// or withheld due to a duplicate node key; internet-bound traffic is dropped (fail-closed)
+    /// while its route is withheld. Match this id against [`peers`](Status::peers) and check
+    /// [`StatusNode::expired`] and [`StatusNode::online`] to see whether the peer is currently usable.
     pub active_exit_node: Option<StableNodeId>,
     /// The tailnet's MagicDNS suffix (e.g. `"tail0123.ts.net"`) — Go `ipnstate.Status.MagicDNSSuffix`.
     /// Derived (like Go's `NetworkMap.MagicDNSSuffix`) from the self node's FQDN minus its host label,
@@ -367,9 +368,11 @@ pub struct StatusNode {
     /// Whether the node is here only because its owner was given access to a node of this tailnet
     /// (Go `ipnstate.PeerStatus.ShareeNode`). Go's CLI hides such nodes by default.
     pub sharee_node: bool,
-    /// Whether internet traffic goes through this node now, that is, whether it is
-    /// [`Status::active_exit_node`] (Go `ipnstate.PeerStatus.ExitNode`). Filled by
-    /// [`Runtime::status`](crate::Runtime::status) for peers.
+    /// Whether this peer is the selected exit node that advertises a default route, that is,
+    /// whether it is [`Status::active_exit_node`] (Go `ipnstate.PeerStatus.ExitNode`). Filled by
+    /// [`Runtime::status`](crate::Runtime::status) for peers. Stays `true` while the peer is
+    /// expired, unreachable, or withheld due to a duplicate node key (traffic is dropped while
+    /// withheld); check [`expired`](Self::expired) and [`online`](Self::online) for its live state.
     pub exit_node: bool,
 }
 

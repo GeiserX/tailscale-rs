@@ -151,7 +151,7 @@ mod tests {
                 "192.168.1.0/24".parse().unwrap(),
             ],
             underlay_addresses: vec![],
-            derp_region: None,
+            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap())),
             cap: Default::default(),
             cap_map: Default::default(),
             peerapi_port: None,
@@ -492,5 +492,140 @@ mod tests {
             Some(&ExitNodeSelector::Ip("100.64.0.99".parse().unwrap())),
         );
         assert_eq!(by_wrong_ip.lookup(arbitrary_internet_ip), None);
+    }
+
+    /// Overlapping-prefix eligibility (Go `net/routemanager/routemanager.go:416-421`):
+    /// - an unusable router (no disco key, no home DERP, not WireGuard-only) advertising
+    ///   `10.99.0.0/16` must not shadow a working exit node's `/0` for `10.99.1.2` in either
+    ///   outbound routing or inbound source attribution;
+    /// - a WireGuard-only router keeps its prefixes;
+    /// - a delta that adds disco key or home DERP restores the peer's routes immediately, and a
+    ///   reverse delta that clears both removes them immediately.
+    #[test]
+    fn unreachable_router_does_not_shadow_exit_node_and_tracks_deltas() {
+        let mut router = subnet_router_node();
+        router.id = 10;
+        router.stable_id = StableNodeId("r-unusable".into());
+        router.node_key = ts_keys::NodePrivateKey::random().public_key();
+        router.addresses = vec![
+            "100.64.0.10/32".parse().unwrap(),
+            "fd7a::10/128".parse().unwrap(),
+        ];
+        router.tailnet_address = TailnetAddress {
+            ipv4: "100.64.0.10/32".parse().unwrap(),
+            ipv6: "fd7a::10/128".parse().unwrap(),
+        };
+        router.accepted_routes = vec![
+            "100.64.0.10/32".parse().unwrap(),
+            "fd7a::10/128".parse().unwrap(),
+            "10.99.0.0/16".parse().unwrap(),
+        ];
+        router.disco_key = None;
+        router.derp_region = None;
+        router.is_wireguard_only = false;
+
+        let mut exit = exit_router_node_2();
+        exit.id = 20;
+        exit.stable_id = StableNodeId("exit-ok".into());
+        exit.node_key = ts_keys::NodePrivateKey::random().public_key();
+        exit.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+
+        let target: core::net::IpAddr = "10.99.1.2".parse().unwrap();
+
+        let make_db = |r: &Node, e: &Node| -> (PeerDb, PeerId, PeerId) {
+            let mut db = PeerDb::default();
+            db.upsert(r);
+            db.upsert(e);
+            let r_id = db.get(&r.id).unwrap().0;
+            let e_id = db.get(&e.id).unwrap().0;
+            (db, r_id, e_id)
+        };
+
+        let out_peer = |t: &Table<ts_overlay_router::outbound::RouteAction>, ip| match t.lookup(ip)
+        {
+            Some(ts_overlay_router::outbound::RouteAction::Wireguard(id)) => Some(*id),
+            _ => None,
+        };
+
+        // 1. Unusable router: both outbound routing and source attribution fall through to exit.
+        let (db, _, exit_id) = make_db(&router, &exit);
+        let (out, has_default) =
+            crate::route_updater::overlay_routes(&db, true, Some(&exit.stable_id));
+        let src = source_filter(&db, true, Some(&exit.stable_id));
+        assert!(has_default);
+        assert_eq!(out_peer(&out, target), Some(exit_id));
+        assert_eq!(src.lookup(target), Some(&exit_id));
+        // Own /32 and /128 of unreachable peer are also absent (Go `peerViewOf`).
+        assert_eq!(
+            out_peer(&out, "100.64.0.10".parse().unwrap()),
+            Some(exit_id)
+        );
+        assert_eq!(src.lookup("100.64.0.10".parse().unwrap()), Some(&exit_id));
+
+        // 2. WireGuard-only router without disco/DERP keeps its routes in both tables.
+        let mut wg_only = router.clone();
+        wg_only.is_wireguard_only = true;
+        let (db_wg, router_id, _) = make_db(&wg_only, &exit);
+        let (out_wg, _) = crate::route_updater::overlay_routes(&db_wg, true, Some(&exit.stable_id));
+        let src_wg = source_filter(&db_wg, true, Some(&exit.stable_id));
+        assert_eq!(out_peer(&out_wg, target), Some(router_id));
+        assert_eq!(src_wg.lookup(target), Some(&router_id));
+
+        // 3. Delta adding disco key restores routes immediately.
+        let mut with_disco = router.clone();
+        let patch = ts_control::PeerChange {
+            id: router.id,
+            derp_region: None,
+            cap: None,
+            cap_map: None,
+            underlay_addresses: None,
+            node_key: None,
+            key_signature: None,
+            disco_key: Some(ts_keys::DiscoPrivateKey::random().public_key()),
+            node_key_expiry: None,
+            online: None,
+            last_seen: None,
+        };
+        patch.apply_to(&mut with_disco);
+        let (db_disco, router_id, _) = make_db(&with_disco, &exit);
+        let (out_disco, _) =
+            crate::route_updater::overlay_routes(&db_disco, true, Some(&exit.stable_id));
+        let src_disco = source_filter(&db_disco, true, Some(&exit.stable_id));
+        assert_eq!(out_peer(&out_disco, target), Some(router_id));
+        assert_eq!(src_disco.lookup(target), Some(&router_id));
+
+        // 4. Delta adding home DERP restores routes immediately.
+        let mut with_derp = router.clone();
+        let patch_derp = ts_control::PeerChange {
+            id: router.id,
+            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(2).unwrap())),
+            cap: None,
+            cap_map: None,
+            underlay_addresses: None,
+            node_key: None,
+            key_signature: None,
+            disco_key: None,
+            node_key_expiry: None,
+            online: None,
+            last_seen: None,
+        };
+        patch_derp.apply_to(&mut with_derp);
+        let (db_derp, router_id, _) = make_db(&with_derp, &exit);
+        let (out_derp, _) =
+            crate::route_updater::overlay_routes(&db_derp, true, Some(&exit.stable_id));
+        let src_derp = source_filter(&db_derp, true, Some(&exit.stable_id));
+        assert_eq!(out_peer(&out_derp, target), Some(router_id));
+        assert_eq!(src_derp.lookup(target), Some(&router_id));
+
+        // 5. Reverse delta clearing both removes routes immediately (falls back to exit).
+        let mut cleared = with_derp.clone();
+        cleared.disco_key = None;
+        cleared.derp_region = None;
+        let (db_cleared, _, exit_id) = make_db(&cleared, &exit);
+        let (out_cleared, _) =
+            crate::route_updater::overlay_routes(&db_cleared, true, Some(&exit.stable_id));
+        let src_cleared = source_filter(&db_cleared, true, Some(&exit.stable_id));
+        assert_eq!(out_peer(&out_cleared, target), Some(exit_id));
+        assert_eq!(src_cleared.lookup(target), Some(&exit_id));
     }
 }
