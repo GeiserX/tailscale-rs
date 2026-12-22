@@ -24,11 +24,14 @@ use crate::{
 
 mod key_change;
 mod keypairs;
+mod session_state;
 mod stats;
 
 use key_change::Identity;
 pub use key_change::KeyChanged;
 use keypairs::Keypairs;
+pub use session_state::PeerWireGuardState;
+use session_state::SessionState;
 pub use stats::PeerStats;
 
 const MAX_QUEUED_PER_PEER: usize = 32;
@@ -191,6 +194,8 @@ struct Peer {
     /// Bytes each way and the last handshake, from when the peer last became active
     /// ([`Endpoint::peer_stats`]).
     stats: PeerStats,
+    /// What the session state hook last heard ([`Endpoint::set_session_state_hook`]).
+    session_state: SessionState,
 }
 
 impl Peer {
@@ -210,6 +215,7 @@ impl Peer {
             retry_owed: false,
             handshake_attempts: 0,
             stats: PeerStats::default(),
+            session_state: SessionState::default(),
         }
     }
 
@@ -256,6 +262,7 @@ impl Peer {
         self.retry_owed = false;
         self.handshake_attempts = 0;
         self.stats = PeerStats::default();
+        self.note_keys_zeroed(endpoint);
     }
 
     /// Arm the "stopped hearing back" timer (wireguard-go `timersDataSent`): after an authenticated
@@ -572,7 +579,7 @@ impl Peer {
         };
         self.stats.received_handshake(len);
         self.stats.last_handshake = Some(SystemTime::now());
-        self.arm_zero_key_material(&mut endpoint.scheduler);
+        self.note_session_derived(endpoint);
         // The initiation's session id is now the keypair's receive id (Go `SwapIndexForKeypair`).
         // `next`, if any, moves to `previous` and can no longer be promoted.
         self.initiation_superseded = false;
@@ -763,7 +770,7 @@ impl Peer {
         // Past the guard `now` is later than `last`, so the time only moves forward.
         self.last_initiation_consumption = Some(now);
         self.stats.received_handshake(len);
-        self.arm_zero_key_material(&mut endpoint.scheduler);
+        self.note_session_derived(endpoint);
 
         // An authenticated handshake INITIATION from the peer is "hearing back" too (Go
         // `timersAnyAuthenticatedPacketReceived` fires on a verified initiation, not only data /
@@ -849,6 +856,7 @@ impl Peer {
             // handshake to it (which would partially defeat the give-up bound). The next outbound
             // packet re-arms it after a fresh send, as intended.
             self.cancel_new_handshake();
+            self.note_handshake_stopped(endpoint);
             return;
         }
 
@@ -917,6 +925,7 @@ impl Peer {
         // `timersStop` on peer removal. An event already taken out for dispatch is refused by the
         // gate in any case: no other peer, including one that reuses this id, owns it.
         self.timers.cancel_all();
+        self.note_keys_zeroed(endpoint);
     }
 
     /// Drop the initiation in flight, if any, and free its session id.
@@ -1019,6 +1028,7 @@ impl Peer {
         // initiation lives in `next` and is not affected. No answer has superseded this one yet.
         self.handshake.set_initiated(handshake, mac);
         self.initiation_superseded = false;
+        self.note_handshake_started(endpoint);
     }
 }
 
@@ -1038,6 +1048,8 @@ struct EndpointState {
     ids: IdMap,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
+    /// Hears each change of a peer's session state, if set.
+    session_state_hook: Option<session_state::Hook>,
 }
 
 impl Endpoint {
@@ -1050,6 +1062,7 @@ impl Endpoint {
                 ids: Default::default(),
                 timestamps: Default::default(),
                 scheduler: Default::default(),
+                session_state_hook: None,
             },
             peers: HashMap::new(),
         }
@@ -1479,6 +1492,7 @@ impl Endpoint {
             TimerKind::Keepalive => peer.send_keepalive(&mut self.state, out),
             TimerKind::PersistentKeepalive => peer.send_persistent_keepalive(&mut self.state, out),
             TimerKind::NewHandshake => peer.new_handshake_timeout(&mut self.state, out),
+            TimerKind::SessionExpired => peer.session_expired(&self.state),
             TimerKind::ZeroKeyMaterial => peer.zero_key_material(&mut self.state),
         }
     }
@@ -1622,6 +1636,9 @@ pub enum Event {
     /// We sent data but heard nothing authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`;
     /// re-initiate the handshake (wireguard-go `newHandshake` / `expiredNewHandshake`).
     NewHandshakeTimeout(PeerId),
+    /// 180 s passed since the last keypair was derived: the session is expired (wireguard-go
+    /// `sessionExpired` / `expiredSession`).
+    SessionExpired(PeerId),
     /// No keypair was derived for 540 s: drop everything the peer holds (wireguard-go
     /// `zeroKeyMaterial` / `expiredZeroKeyMaterial`).
     ZeroKeyMaterial(PeerId),
@@ -1634,6 +1651,7 @@ impl Event {
             TimerKind::Keepalive => Event::MaybeSendKeepalive(peer),
             TimerKind::PersistentKeepalive => Event::PersistentKeepalive(peer),
             TimerKind::NewHandshake => Event::NewHandshakeTimeout(peer),
+            TimerKind::SessionExpired => Event::SessionExpired(peer),
             TimerKind::ZeroKeyMaterial => Event::ZeroKeyMaterial(peer),
         }
     }
@@ -1645,6 +1663,7 @@ impl Event {
             Event::MaybeSendKeepalive(peer) => (peer, TimerKind::Keepalive),
             Event::PersistentKeepalive(peer) => (peer, TimerKind::PersistentKeepalive),
             Event::NewHandshakeTimeout(peer) => (peer, TimerKind::NewHandshake),
+            Event::SessionExpired(peer) => (peer, TimerKind::SessionExpired),
             Event::ZeroKeyMaterial(peer) => (peer, TimerKind::ZeroKeyMaterial),
         }
     }
@@ -1662,17 +1681,20 @@ enum TimerKind {
     PersistentKeepalive,
     /// "Stopped hearing back" re-initiation (`newHandshake`); see [`new_handshake_delay`].
     NewHandshake,
+    /// The end of the session of the last keypair derived (`sessionExpired`).
+    SessionExpired,
     /// The end of an idle peer (`zeroKeyMaterial`); see [`ZERO_KEY_MATERIAL_TIME`]. Pending exactly
     /// while the peer is active ([`Endpoint::peer_stats`]).
     ZeroKeyMaterial,
 }
 
 impl TimerKind {
-    const ALL: [TimerKind; 5] = [
+    const ALL: [TimerKind; 6] = [
         TimerKind::Retransmit,
         TimerKind::Keepalive,
         TimerKind::PersistentKeepalive,
         TimerKind::NewHandshake,
+        TimerKind::SessionExpired,
         TimerKind::ZeroKeyMaterial,
     ];
 }
@@ -1886,6 +1908,9 @@ mod timer_tests;
 
 #[cfg(test)]
 mod stats_tests;
+
+#[cfg(test)]
+mod session_state_tests;
 
 #[cfg(test)]
 mod keypair_tests;

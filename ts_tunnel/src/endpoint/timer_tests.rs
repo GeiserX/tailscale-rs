@@ -134,7 +134,9 @@ impl Pair {
                 assert!(!self.a.recv(data).to_local.is_empty());
             }
             // Armed when the session became active.
-            TimerKind::PersistentKeepalive | TimerKind::ZeroKeyMaterial => {}
+            TimerKind::PersistentKeepalive
+            | TimerKind::SessionExpired
+            | TimerKind::ZeroKeyMaterial => {}
             TimerKind::NewHandshake => {
                 assert!(!self.a_sends().is_empty());
             }
@@ -302,6 +304,7 @@ fn removing_a_peer_unqueues_its_timers() {
             TimerKind::PersistentKeepalive,
             TimerKind::NewHandshake,
             TimerKind::Retransmit,
+            TimerKind::SessionExpired,
             TimerKind::ZeroKeyMaterial,
         ],
         &[

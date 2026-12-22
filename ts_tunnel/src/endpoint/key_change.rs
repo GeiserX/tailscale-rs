@@ -124,7 +124,8 @@ impl Endpoint {
     /// - Every other peer's keypairs are expired (Go `ExpireCurrentKeypairs`,
     ///   `device/peer.go:395-417`): an initiation in flight is taken out into the returned
     ///   [`KeyChanged`]; `current` and a `next` waiting for confirmation may no longer send; every
-    ///   keypair stays receivable until it is retired as usual.
+    ///   keypair stays receivable until it is retired as usual. The session state hook hears
+    ///   [`PeerWireGuardState::Expired`](crate::PeerWireGuardState::Expired) for each active peer.
     /// - As in Go, the retired initiation's retransmit timer stays armed. When it fires it sends a
     ///   retry under the new key and counts the attempt, if attempts remain; if the retired
     ///   initiation already used them all, it gives up at that deadline and drops the staged
@@ -153,6 +154,7 @@ impl Endpoint {
         for peer in self.peers.values_mut() {
             retired.extend(peer.retire_initiation(&mut self.state.ids));
             peer.keypairs.expire_send();
+            peer.note_keypairs_expired(&self.state);
         }
         #[cfg(test)]
         self.assert_slot_index_invariant();
