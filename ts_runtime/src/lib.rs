@@ -4647,6 +4647,21 @@ mod tests {
                     addr: "192.0.2.7".parse().unwrap(),
                 }],
                 exit_node_filtered_set: vec![".corp.example".into()],
+                resolvers: vec![
+                    ts_control::DnsResolver {
+                        transport: ts_control::ResolverTransport::Doh {
+                            url: "https://dns.corp.example/dns-query".into(),
+                            bootstrap_resolution: vec!["192.0.2.53".parse().unwrap()],
+                        },
+                        use_with_exit_node: true,
+                    },
+                    ts_control::DnsResolver {
+                        transport: ts_control::ResolverTransport::Udp(
+                            "192.0.2.54:53".parse().unwrap(),
+                        ),
+                        use_with_exit_node: false,
+                    },
+                ],
                 ..Default::default()
             });
         }
@@ -4657,6 +4672,19 @@ mod tests {
         assert!(!nm_str.contains(&priv_lock));
         assert_eq!(nm["NodeKey"], env.keys.node_keys.public.to_string());
         assert_eq!(nm["MachineKey"], env.keys.machine_keys.public.to_string());
+
+        // An encrypted resolver is listed by its URL, with its bootstrap addresses.
+        assert_eq!(
+            nm["DNS"]["Resolvers"],
+            serde_json::json!([
+                {
+                    "Addr": "https://dns.corp.example/dns-query",
+                    "BootstrapResolution": ["192.0.2.53"],
+                    "UseWithExitNode": true,
+                },
+                { "Addr": "192.0.2.54:53", "UseWithExitNode": false },
+            ])
+        );
 
         assert_eq!(
             nm["DNS"]["ExtraRecords"],
