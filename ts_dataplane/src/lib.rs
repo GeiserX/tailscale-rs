@@ -6993,6 +6993,117 @@ mod tests {
         assert!(!a.process_outbound(vec![fits]).to_peers.is_empty());
     }
 
+    /// A batch read from the local stack is split per peer packet by packet, as wireguard-go's TUN
+    /// reader does (`device/send.go:424-471`): each peer gets its own packets in their original
+    /// order, and a packet with no route, or whose route still names a peer WireGuard no longer
+    /// has, is dropped without touching the rest. A route swap takes effect from the next batch,
+    /// and a removed peer's traffic is refused inbound as well.
+    #[test]
+    fn mixed_peer_batches_follow_route_swaps_and_peer_removal() {
+        let (mut a, mut b, mut c) = three_nodes();
+        let (a_addr, b_addr, c_addr) = node_addrs();
+        let subnet_host = std::net::IpAddr::from([10, 9, 0, 5]);
+        let unrouted = std::net::IpAddr::from([198, 51, 100, 7]);
+        for (node, addr) in [(&mut b, b_addr), (&mut c, c_addr)] {
+            let mut in_routes = ts_bart::Table::default();
+            for local in [ipnet::IpNet::from(addr), "10.9.0.0/24".parse().unwrap()] {
+                in_routes.insert(
+                    local,
+                    or::inbound::RouteAction::ToOverlay(OverlayTransportId(0)),
+                );
+            }
+            node.or_in.swap(in_routes);
+        }
+        let routes_with_subnet_on = |subnet_peer: PeerId| {
+            let mut t = ts_bart::Table::default();
+            t.insert(
+                ipnet::IpNet::from(b_addr),
+                or::outbound::RouteAction::Wireguard(PeerId(1)),
+            );
+            t.insert(
+                ipnet::IpNet::from(c_addr),
+                or::outbound::RouteAction::Wireguard(PeerId(2)),
+            );
+            t.insert(
+                "10.9.0.0/24".parse().unwrap(),
+                or::outbound::RouteAction::Wireguard(subnet_peer),
+            );
+            t
+        };
+        let deliver = |a: &mut DataPlane, b: &mut DataPlane, c: &mut DataPlane, batch| {
+            let out = a.process_outbound(batch).to_peers;
+            assert!(
+                out.keys().all(|(_, p)| *p == PeerId(1) || *p == PeerId(2)),
+                "nothing goes anywhere but the two peers"
+            );
+            (
+                delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(1)))),
+                delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(2)))),
+            )
+        };
+
+        // Interleaved peers, an unrouted destination and a subnet routed to C.
+        a.or_out.swap(routes_with_subnet_on(PeerId(2)));
+        let p = |to, tag: &[u8]| udp(a_addr, to, tag);
+        let (at_b, at_c) = deliver(
+            &mut a,
+            &mut b,
+            &mut c,
+            vec![
+                p(b_addr, b"b1"),
+                p(c_addr, b"c1"),
+                p(unrouted, b"nowhere"),
+                p(subnet_host, b"s1"),
+                p(b_addr, b"b2"),
+                p(c_addr, b"c2"),
+            ],
+        );
+        assert_eq!(at_b, vec![p(b_addr, b"b1"), p(b_addr, b"b2")]);
+        assert_eq!(
+            at_c,
+            vec![p(c_addr, b"c1"), p(subnet_host, b"s1"), p(c_addr, b"c2")]
+        );
+
+        // The subnet moves to B between two batches.
+        a.or_out.swap(routes_with_subnet_on(PeerId(1)));
+        let (at_b, at_c) = deliver(
+            &mut a,
+            &mut b,
+            &mut c,
+            vec![p(subnet_host, b"s2"), p(c_addr, b"c3")],
+        );
+        assert_eq!(at_b, vec![p(subnet_host, b"s2")]);
+        assert_eq!(at_c, vec![p(c_addr, b"c3")]);
+
+        // C's traffic still reaches A while C is a peer.
+        let from_c = c
+            .process_outbound(vec![udp(c_addr, a_addr, b"from c")])
+            .to_peers;
+        let from_c = to_peer(&from_c, PeerId(1));
+        assert_eq!(
+            delivered(&a.process_inbound_from(Some(PeerId(2)), from_c)),
+            vec![udp(c_addr, a_addr, b"from c")]
+        );
+
+        // WireGuard drops C before the route update that follows it lands: the stale route to C
+        // loses only C's packets.
+        assert!(a.wireguard.remove_peer(ts_tunnel::PeerId(2)));
+        let (at_b, at_c) = deliver(
+            &mut a,
+            &mut b,
+            &mut c,
+            vec![p(c_addr, b"c4"), p(b_addr, b"b3"), p(subnet_host, b"s3")],
+        );
+        assert_eq!(at_b, vec![p(b_addr, b"b3"), p(subnet_host, b"s3")]);
+        assert!(at_c.is_empty(), "nothing is sealed for a removed peer");
+
+        // And what C sends now is refused: A has no session to open it with.
+        let more = c.process_outbound(vec![udp(c_addr, a_addr, b"after removal")]);
+        let at_a = a.process_inbound_from(Some(PeerId(2)), to_peer(&more.to_peers, PeerId(1)));
+        assert!(delivered(&at_a).is_empty());
+        assert!(at_a.to_peers.is_empty(), "and nothing is sent back to it");
+    }
+
     /// A peer's TSMP ping to this node's accepted IPv4/IPv6 address is answered with exactly one
     /// TSMP pong carrying swapped addresses, flipped IP ID, echoed data, and PeerAPI port (v4) or
     /// 0 (v6), and is never delivered to the local stack (Go `net/tstun/wrap.go:1154-1160,

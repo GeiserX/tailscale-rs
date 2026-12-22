@@ -5,7 +5,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use itertools::Itertools;
 use ts_bart::{RoutingTable, Table};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId};
@@ -68,16 +67,18 @@ impl Router {
     /// address (`100.100.100.100` or `fd7a:115c:a1e0::53`), before the route lookup: those are
     /// handled on this node, and a selected exit node's default route would otherwise match them
     /// and send them to that peer.
+    ///
+    /// Each next hop gets its packets in the order they were given, also when they have different
+    /// destinations, as behind a subnet router or an exit node (wireguard-go
+    /// `device/send.go:423-471`).
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
         let mut ret = Result::default();
-        let by_dest = packets
-            .into_iter()
-            .filter_map(|packet| Some((packet.get_dst_addr()?, packet)))
-            .into_group_map();
 
-        for (addr, packets) in by_dest {
-            let _span =
-                tracing::trace_span!("route_by_addr", %addr, n_packets = packets.len()).entered();
+        for packet in packets {
+            let Some(addr) = packet.get_dst_addr() else {
+                continue;
+            };
+            let _span = tracing::trace_span!("route_by_addr", %addr, len = packet.len()).entered();
 
             if is_service_addr(addr) {
                 tracing::trace!("tailscale service address; never routed");
@@ -87,11 +88,11 @@ impl Router {
             match self.table.lookup(addr) {
                 Some(RouteAction::Wireguard(peer)) => {
                     tracing::trace!(%peer, "wireguard");
-                    ret.to_wireguard.entry(*peer).or_default().extend(packets);
+                    ret.to_wireguard.entry(*peer).or_default().push(packet);
                 }
                 Some(RouteAction::Loopback(id)) => {
                     tracing::trace!(overlay_id = ?id, "loopback");
-                    ret.loopback.entry(*id).or_default().extend(packets);
+                    ret.loopback.entry(*id).or_default().push(packet);
                 }
                 Some(RouteAction::Drop) => {
                     tracing::trace!("explicit drop");
@@ -178,6 +179,45 @@ mod tests {
             loopback: HashMap::from([(magicdns, vec![pkt_magicdns])]),
         };
         assert_eq!(got, want);
+    }
+
+    /// A peer that carries many destinations gets their packets in the order they were written,
+    /// interleaved with another peer's and with loopback traffic (wireguard-go `device/send.go:
+    /// 424-471` appends each packet to its peer's queue as it reads it).
+    #[test]
+    fn each_next_hop_keeps_the_order_packets_were_written_in() {
+        let (exit, other, local) = (PeerId(1), PeerId(2), OverlayTransportId(3));
+        let mut routes = Table::default();
+        routes.insert("0.0.0.0/0".parse().unwrap(), RouteAction::Wireguard(exit));
+        routes.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            RouteAction::Wireguard(other),
+        );
+        routes.insert(
+            "100.100.100.101/32".parse().unwrap(),
+            RouteAction::Loopback(local),
+        );
+        let mut router = Router::default();
+        router.swap(routes);
+
+        // 32 distinct internet destinations behind the exit peer, each followed by a packet to the
+        // other peer and one to the loopback transport.
+        let mut packets = Vec::new();
+        let (mut want_exit, mut want_other, mut want_local) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0u8..32 {
+            let to_exit = v4_packet(Ipv4Addr::new(198, 51, 100, i), &[i]);
+            let to_other = v4_packet(Ipv4Addr::new(100, 64, 0, 2), &[i]);
+            let to_local = v4_packet(Ipv4Addr::new(100, 100, 100, 101), &[i]);
+            packets.extend([to_exit.clone(), to_other.clone(), to_local.clone()]);
+            want_exit.push(to_exit);
+            want_other.push(to_other);
+            want_local.push(to_local);
+        }
+
+        let got = router.route(packets);
+        assert_eq!(got.to_wireguard[&exit], want_exit);
+        assert_eq!(got.to_wireguard[&other], want_other);
+        assert_eq!(got.loopback[&local], want_local);
     }
 
     /// Build a minimal IPv6 packet with the given destination.
