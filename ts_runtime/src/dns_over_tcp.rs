@@ -515,6 +515,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         }
     }

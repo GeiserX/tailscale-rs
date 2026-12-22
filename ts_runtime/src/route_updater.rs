@@ -1609,6 +1609,7 @@ mod tests {
             exit_node_configured: true,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
         let resolvers = [ts_control::DnsResolver {
