@@ -1809,13 +1809,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// Happy Eyeballs advances past a refused port at once and sends ONE HTTP query, over real
+    /// loopback sockets.
+    #[tokio::test(start_paused = true)]
     async fn production_host_dialer_and_happy_eyeballs_skip_refused_port_with_single_query() {
-        // Bind a real loopback listener and allocate a closed port (bind + drop) to prove
-        // Happy Eyeballs advances past the refused port immediately and sends ONE HTTP query.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
+        // The local port of an open connection: nobody listens there, so the kernel refuses new
+        // connections, and while it is open no other test or process can take the port. (macOS
+        // does not refuse a port that is only bound; it drops the SYN.)
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = tokio::net::TcpStream::connect(peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let closed_addr = refusing.local_addr().unwrap();
+        assert_eq!(
+            tokio::net::TcpStream::connect(closed_addr)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+
+        // A paused clock jumps to the next timer when the runtime only waits for a socket. A
+        // running blocking task prevents that, so the clock stands still and the fallback timer
+        // cannot start the second dial. The limit only ends a run where the refusal does not
+        // start it: the clock then moves and the elapsed-time assertion below fails.
+        let (release_clock, clock_held) = std::sync::mpsc::channel::<()>();
+        let clock_hold = tokio::task::spawn_blocking(move || {
+            let _ = clock_held.recv_timeout(Duration::from_secs(30));
+        });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = listener.local_addr().unwrap();
@@ -1830,20 +1851,28 @@ mod tests {
         reply[2] = 0x81;
         reply[3] = 0x80;
 
-        let req_count = Arc::new(AtomicUsize::new(0));
-        let req_count_srv = req_count.clone();
-        let reply_srv = reply.clone();
+        let (reply_srv, query_srv) = (reply.clone(), query.clone());
         let srv = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            req_count_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await.unwrap();
+            // Read the whole request. The client writes head and body separately, and closing a
+            // socket with unread data resets the connection, which can destroy the reply.
+            let mut request = Vec::new();
+            let body = loop {
+                assert_ne!(sock.read_buf(&mut request).await.unwrap(), 0);
+                if let Some(end) = find_header_end(&request)
+                    && request.len() >= end + query_srv.len()
+                {
+                    break request.split_off(end);
+                }
+            };
+            assert_eq!(body, query_srv);
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
                 reply_srv.len()
             );
             sock.write_all(hdr.as_bytes()).await.unwrap();
             sock.write_all(&reply_srv).await.unwrap();
+            listener
         });
 
         // Production transport selection via DnsView (no tailnet route for 127.0.0.1 -> Host). Only
@@ -1875,14 +1904,22 @@ mod tests {
         let (got, dialed) = ask_encrypted_upstream_with(None, &up, &query)
             .await
             .unwrap();
-        srv.await.unwrap();
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "a refused connection must start the next dial without the fallback timer"
+        );
         assert_eq!(got, reply);
         assert_eq!(dialed, live_addr);
-        assert_eq!(req_count.load(Ordering::SeqCst), 1);
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "Happy Eyeballs must advance immediately on connection refused without waiting 300ms"
+        // A second dial would wait in the listener's queue.
+        let listener = srv.await.unwrap().into_std().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
+        drop(release_clock);
+        clock_hold.await.unwrap();
+        drop((refusing, peer));
     }
 
     #[tokio::test(start_paused = true)]
