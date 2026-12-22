@@ -4250,6 +4250,8 @@ mod key_commit_tests {
     /// here touches the parent's. The control URL is a loopback listener that accepts connections and
     /// never answers, and the port mapper is off; the cached DERP map has no nodes, so nothing else is dialled.
     mod real_device {
+        use ts_netstack_smoltcp::netcore::Channel;
+
         use super::*;
 
         /// Printed by the child after its last scenario; the parent requires it.
@@ -4452,6 +4454,100 @@ mod key_commit_tests {
             drop(retained);
         }
 
+        /// Two overlay stacks wired to each other, at `a` and `b`. They run until the set is dropped.
+        async fn wired_stacks(
+            a: std::net::Ipv4Addr,
+            b: std::net::Ipv4Addr,
+        ) -> (Channel, Channel, tokio::task::JoinSet<()>) {
+            use ts_netstack_smoltcp::{HasChannel, netcore::NetstackControl};
+
+            let (mut stack_a, mut stack_b) = ts_netstack_smoltcp::piped_pair(Default::default());
+            let (chan_a, chan_b) = (stack_a.command_channel(), stack_b.command_channel());
+            let mut stacks = tokio::task::JoinSet::new();
+            stacks.spawn(async move {
+                let _ = stack_a.run_tokio().await;
+            });
+            stacks.spawn(async move {
+                let _ = stack_b.run_tokio().await;
+            });
+            chan_a.set_ips([a.into()]).await.unwrap();
+            chan_b.set_ips([b.into()]).await.unwrap();
+            (chan_a, chan_b, stacks)
+        }
+
+        /// The backend of a forwarded port asks the public `Device::whois` who is calling. The
+        /// caller is a peer the device knows from its netmap cache.
+        async fn whois_names_the_caller_of_a_forwarded_port(dir: &std::path::Path) {
+            use ts_netstack_smoltcp::CreateSocket;
+            use ts_runtime::serve::{ResolvedPort, ServeManager};
+
+            let store = Arc::new(RecordingStore::default());
+            let boot = server_on(&store).build_config().await.unwrap().key_state;
+            std::fs::remove_dir_all(dir.join(NETMAP_CACHE_DIR)).ok();
+            write_cache(&dir.join(NETMAP_CACHE_DIR), boot.node_key.public_key()).await;
+            let mut srv = offline(&store, dir);
+            // WhoIs reads the caller's grants too, which needs a registered node unless the shields
+            // are up.
+            srv.configure(|c| {
+                c.disable_port_mapper = true;
+                c.block_incoming = true;
+            });
+            let dev = srv.device().await.expect("the device starts offline");
+            let caller = std::net::Ipv4Addr::new(100, 64, 0, 2);
+            let peer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(who) = dev.whois((caller, 0).into()).await.unwrap() {
+                        return who.node.stable_id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the cached peer is known");
+
+            // This device is offline, so its Serve runs on a stack wired to the caller's.
+            let me = std::net::Ipv4Addr::new(100, 64, 0, 1);
+            let (srv_stack, cli_stack, _stacks) = wired_stacks(me, caller).await;
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = backend.local_addr().unwrap().to_string();
+            let manager = ServeManager::new(srv_stack, me).with_whois(&dev.runtime);
+            let _accepted = manager.set(
+                Default::default(),
+                std::collections::BTreeMap::from([(
+                    5432,
+                    ResolvedPort {
+                        target: crate::ServeTarget::TcpForward { to },
+                        acceptor: None,
+                    },
+                )]),
+            );
+            // The port binds in its own task, so the first dials may be refused.
+            let _conn = tokio::time::timeout(Duration::from_secs(10), async {
+                for port in 40000.. {
+                    let dial = cli_stack.tcp_connect((caller, port).into(), (me, 5432).into());
+                    if let Ok(conn) = dial.await {
+                        return conn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                unreachable!()
+            })
+            .await
+            .expect("the serve port accepts");
+            let (_inbound, seen) = tokio::time::timeout(Duration::from_secs(10), backend.accept())
+                .await
+                .expect("the forward dials its backend")
+                .unwrap();
+
+            let id = |who: Option<crate::WhoIs>| who.map(|who| who.node.stable_id);
+            assert_eq!(id(dev.whois(seen).await.unwrap()), Some(peer.clone()));
+            let tcp = dev.whois_proto(crate::WhoIsProto::Tcp, seen).await.unwrap();
+            assert_eq!(id(tcp), Some(peer));
+            let udp = dev.whois_proto(crate::WhoIsProto::Udp, seen).await.unwrap();
+            assert_eq!(id(udp), None, "a UDP socket on that port is someone else");
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
         /// Change the working directory only in this isolated child. A relative FileStore
         /// must commit a rotation to the file it read at boot, even after a directory change.
         async fn relative_file_store_keeps_its_boot_path(dir: &std::path::Path) {
@@ -4511,6 +4607,7 @@ mod key_commit_tests {
                     hook_identity_does_not_get_the_store_writer(&dir).await;
                     close_ends_the_writer_of_a_started_device(&dir).await;
                     close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
+                    whois_names_the_caller_of_a_forwarded_port(&dir).await;
                 });
             println!("{CHILD_DONE}");
         }

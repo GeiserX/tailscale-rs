@@ -227,7 +227,7 @@ pub use ts_runtime::{
     NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
     PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, Severity,
     Status, StatusNode, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
-    UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
+    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1814,8 +1814,14 @@ impl Device {
 
     /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).
     ///
-    /// Only the IP of `addr` is used; the port is ignored. Returns `Ok(None)` if no tailnet node
-    /// owns that address.
+    /// Returns `Ok(None)` if no tailnet node owns that address.
+    ///
+    /// A backend behind a `TCPForward` port of [`Device::set_serve_config`] sees its connections
+    /// come from this host. Pass the source `ip:port` it sees, while the connection is open, and
+    /// the answer is the peer that opened it, as with Go's proxy mapper. The port only matters for
+    /// that lookup: a tailnet IP resolves whatever its port is. An address that matches nothing
+    /// can take 360 ms to answer; port 0 skips the lookup. Use [`Device::whois_proto`] when you know
+    /// the protocol.
     ///
     /// This is how an application authorises an inbound tailnet connection by who opened it. The
     /// result carries the owning user's whole profile ([`WhoIs::user_profile`]), including the
@@ -1823,6 +1829,21 @@ impl Device {
     /// node cannot re-derive from the rest of the netmap.
     pub async fn whois(&self, addr: SocketAddr) -> Result<Option<WhoIs>, Error> {
         self.runtime.whois(addr).await.map_err(Into::into)
+    }
+
+    /// Like [`Device::whois`], for the source address of a TCP connection or a UDP socket (like
+    /// `tsnet`'s `LocalClient.WhoIsProto`). Both can use one local port for different peers, so this
+    /// only looks up a forwarded connection of the protocol `proto`. An address that matches
+    /// nothing can take 180 ms to answer.
+    pub async fn whois_proto(
+        &self,
+        proto: WhoIsProto,
+        addr: SocketAddr,
+    ) -> Result<Option<WhoIs>, Error> {
+        self.runtime
+            .whois_proto(proto, addr)
+            .await
+            .map_err(Into::into)
     }
 
     /// Map a node key to the node, a peer or this node, that holds it (like `tsnet`'s
@@ -2409,7 +2430,8 @@ impl Device {
     /// IPv4:
     /// - an `HTTPS` port terminates TLS with the certificate for its `Web` entry's host and routes
     ///   each request by mount point to a `Proxy` backend (a local host socket) or a `Redirect`;
-    /// - a `TCPForward` port forwards the **raw** (non-TLS) stream to a local host backend.
+    /// - a `TCPForward` port forwards the **raw** (non-TLS) stream to a local host backend, which
+    ///   can ask [`Device::whois`] who is calling.
     ///
     /// **Refusals.** First Go's own `validateServeConfigUpdate` checks against the stored config
     /// (notably: a port that stays configured may not change its serve type in one update). Then

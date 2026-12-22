@@ -69,6 +69,7 @@ mod peerapi;
 mod peerapi_doh;
 #[cfg(feature = "portmapper")]
 mod portmap;
+mod proxymap;
 mod route_updater;
 pub mod routecheck;
 mod security;
@@ -98,6 +99,7 @@ pub use health::{
 pub use ipn_bus::{
     IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
 };
+pub use proxymap::WhoIsProto;
 pub use status::{
     FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };
@@ -239,6 +241,9 @@ pub struct Runtime {
     /// suggestion. Held behind a `Mutex` (same rationale as [`advertise`](Self::advertise): a
     /// cheap, infrequently-touched bit of mutable runtime state, not worth an actor round-trip).
     prev_suggestion: std::sync::Mutex<Option<ts_control::StableNodeId>>,
+    /// The peers behind the connections Serve proxies to local backends, for
+    /// [`whois`](Self::whois) (Go `sys.ProxyMapper()`).
+    proxy_map: proxymap::ProxyMapper,
     /// Background task that periodically reaps abandoned taildrop `.partial` files (Go
     /// `feature/taildrop/delete.go` `fileDeleter`). `None` when no taildrop store is configured.
     /// Aborted on [`Drop`] so it cannot outlive the runtime (the `reauth_bridge` pattern).
@@ -854,6 +859,7 @@ impl Runtime {
             advertise,
             hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
+            proxy_map: Default::default(),
             taildrop_reaper,
             route_check,
             routecheck_task,
@@ -1796,6 +1802,12 @@ impl Runtime {
     /// Maps the IP of `addr` to its owning node, a peer or this node itself. Mirrors tsnet's
     /// `LocalClient::WhoIs`. Returns `None` if no node holds that tailnet IP.
     ///
+    /// When no node holds the IP and the port is not 0, `addr` is looked up as the local end of a
+    /// connection that Serve is forwarding to a local backend, and the answer is the peer it is
+    /// forwarded for (Go `ProxyMapper().WhoIsIPPort`, `ipn/ipnlocal/local.go:1816-1843`). TCP is
+    /// tried first, then UDP. An address that matches nothing takes up to 360 ms to answer, as in
+    /// Go, because a backend can ask before the forward is registered.
+    ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
     /// application rules authorize for traffic from the looked-up node (the flow source) to THIS
@@ -1804,16 +1816,31 @@ impl Runtime {
     /// Empty when no grant matches, this node lacks that address family, shields are up, or
     /// the packet filter was rejected. Node attributes are in [`WhoIs::capabilities`].
     pub async fn whois(&self, addr: core::net::SocketAddr) -> Result<Option<WhoIs>, Error> {
-        let whois = self
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error {
-                kind: ErrorKind::ActorGone,
-                target_actor: None,
-                message_ty: None,
-            })?
-            .ask(peer_tracker::Whois { addr })
-            .await?;
+        self.whois_any(None, addr).await
+    }
+
+    /// Like [`whois`](Self::whois), for a connection of the protocol `proto`: a TCP connection never
+    /// answers for a UDP socket on the same port (Go `LocalClient.WhoIsProto`). An address that
+    /// matches nothing takes up to 180 ms.
+    pub async fn whois_proto(
+        &self,
+        proto: WhoIsProto,
+        addr: core::net::SocketAddr,
+    ) -> Result<Option<WhoIs>, Error> {
+        self.whois_any(Some(proto), addr).await
+    }
+
+    async fn whois_any(
+        &self,
+        proto: Option<WhoIsProto>,
+        addr: core::net::SocketAddr,
+    ) -> Result<Option<WhoIs>, Error> {
+        let tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let whois = self.proxy_map.whois(&tracker, proto, addr).await?;
         self.with_cap_map(whois).await
     }
 
