@@ -293,9 +293,8 @@ no home region in the netmap is the region multiderp saw it on, else our own hom
 the region it saw the peer on has no live DERP connection (withdrawn, or not up yet), there is no
 copy and our home region is not tried (`resolve_region_for_peer` in `ts_runtime/src/multiderp.rs`)
 until that region is live again or a frame from the peer arrives on another one. Go mirrors only
-to the netmap home region (`de.derpAddr`) and sends no copy without one. Not done:
-Go's send to an untrusted UDP address next to DERP (an untrusted peer goes over DERP only here),
-and a copy for a peer on a peer-relay path, which waits for relay routing. Only hybrid retries
+to the netmap home region (`de.derpAddr`) and sends no copy without one. Not done: a copy for a
+peer on a peer-relay path, which waits for relay routing. Only hybrid retries
 carry the bit. Classic handshakes never trigger this extra copy.
 
 Go's `Config.serviceIPs` (`net/dns/config.go:79-94`) checks for IPv6-only self before
@@ -2392,8 +2391,9 @@ the page.
   on a new TUN fails, `ts_runtime::tun_actor` logs `"host route programming failed; stopping the
   runtime"`, tears the host state down and stops, and the runtime shuts down as it does when the
   TUN itself cannot be created (Go `cmd/tailscaled/tailscaled.go:900-905`), so the interface never
-  carries traffic it cannot route. A later failed update keeps the last good routes and DNS and
-  reports router health. Pointing the host resolver at
+  carries traffic it cannot route. A later failed update keeps the last good routes and reports
+  router health; host DNS is still reconciled on its own (`reconcile_host_dns`), so that update
+  can still change or withdraw DNS. Pointing the host resolver at
   `100.100.100.100` while the TUN is being torn down would point it at an address nothing answers
   on. The fail-closed invariant outranks parity here — see the quality bar's rule 5 — and the
   Linux half of the same commit (per-interface IPv6 gating in `wgengine/router/osrouter`) is

@@ -2295,7 +2295,24 @@ impl MagicSock {
     /// no route change. Go `endpoint.send` likewise returns nil when the DERP send succeeds,
     /// whatever the UDP send did (`endpoint.go:1189-1200`). A send error still marks a bad
     /// endpoint, which clears the address as Go's `noteBadEndpoint` does.
+    ///
+    /// Being optional, the copy never waits for an underlay socket: with none published (a failed
+    /// rebind) or once the socket goes away mid-send, the rest is skipped, so the caller's DERP
+    /// hand-off and the receives that share its task are not held up until a rebind succeeds.
     pub async fn send_wireguard_untrusted<P: AsRef<[u8]>>(
+        &self,
+        peer: &DiscoPublicKey,
+        pkts: &[P],
+    ) -> Result<(), Error> {
+        let mut sock = self.sock.subscribe();
+        tokio::select! {
+            biased;
+            _ = sock.wait_for(Option::is_none) => Ok(()),
+            r = self.send_untrusted_copies(peer, pkts) => r,
+        }
+    }
+
+    async fn send_untrusted_copies<P: AsRef<[u8]>>(
         &self,
         peer: &DiscoPublicKey,
         pkts: &[P],
@@ -2306,6 +2323,9 @@ impl MagicSock {
                 self.send_wireguard(peer, p.as_ref()).await
             } else if let Some(addr) = self.untrusted_direct_addr(peer) {
                 self.send_direct(peer, addr, p.as_ref()).await
+            } else if self.has_send_path(peer) {
+                // Trust came back between the two lookups: the trusted path takes the packet.
+                self.send_wireguard(peer, p.as_ref()).await
             } else {
                 return first_err.map_or(Ok(()), Err);
             };
@@ -9615,6 +9635,45 @@ mod tests {
                 .is_err(),
             "nothing was sent"
         );
+    }
+
+    /// The UDP copy is optional, so it never waits for an underlay socket: with none published
+    /// (a failed rebind) both the copy and the lapsed batch return at once, and the batch still
+    /// goes to the DERP hand-off.
+    #[tokio::test]
+    async fn the_udp_copy_does_not_wait_for_a_missing_socket() {
+        let a = MagicSock::bind(
+            localhost(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let b = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+        let peer = DiscoPrivateKey::random().public_key();
+        a.confirm_direct_path_for_test(peer, b.local_addr().unwrap());
+        a.lapse_direct_trust_for_test(&peer);
+        assert!(a.untrusted_direct_addr(&peer).is_some());
+        let mut derp = a.subscribe_derp_handoff(4);
+        a.sock.send_replace(None);
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            a.send_wireguard_untrusted(&peer, &[b"z"]),
+        )
+        .await
+        .expect("the copy does not wait for a socket")
+        .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            a.send_wireguard_batch(&peer, &[b"x"]),
+        )
+        .await
+        .expect("the lapsed batch does not wait for a socket")
+        .unwrap_err();
+        assert!(matches!(err, Error::NoPath), "got {err:?}");
+        let (to, pkts) = derp.try_recv().expect("the batch goes over DERP");
+        assert_eq!((to, pkts[0].as_ref()), (peer, &b"x"[..]));
     }
 
     /// A trusted peer-relay path wins over a lapsed direct address, as it does for a send.
