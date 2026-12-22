@@ -661,10 +661,12 @@ impl kameo::Actor for ControlRunner {
 
         #[cfg(feature = "acme")]
         let cert_keys = Arc::new(std::sync::RwLock::new(handoff.keys().clone()));
+        let cert_domains = watch::Sender::new(Vec::new());
         #[cfg(feature = "acme")]
         let cert_renewal = cert_cache.spawn_renewal_loop(Arc::new(AcmeSetDnsIssuer {
             config: params.config.clone(),
             keys: Arc::clone(&cert_keys),
+            domains: cert_domains.subscribe(),
         }));
 
         let mut runner = Self {
@@ -676,7 +678,7 @@ impl kameo::Actor for ControlRunner {
             tka: Default::default(),
             authority,
             tka_authority,
-            cert_domains: Default::default(),
+            cert_domains,
             dns_config: Default::default(),
             pop_browser_url,
             netcheck: Default::default(),
@@ -1611,6 +1613,7 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -1647,6 +1650,7 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -1685,6 +1689,7 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -1794,6 +1799,9 @@ async fn tka_init_run(
 struct AcmeSetDnsIssuer {
     config: ts_control::Config,
     keys: Arc<std::sync::RwLock<Arc<ts_keys::NodeState>>>,
+    /// This runtime's `CertDomains` from control, so its renewal loop leaves another runtime's
+    /// domains in a shared cache alone.
+    domains: watch::Receiver<Vec<String>>,
 }
 
 #[cfg(feature = "acme")]
@@ -1814,6 +1822,17 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
             let issued = issue_cert_pair_inner(&self.config, &keys, &domain).await?;
             Ok(ts_control::CertBundle::from(issued))
         })
+    }
+
+    /// A domain control lists in this node's `CertDomains`, or the wildcard over one (Go checks a
+    /// name against them before it issues, `resolveCertDomain`, `feature/acme/cert.go:736-774`).
+    fn owns(&self, domain: &str) -> bool {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let base = domain.strip_prefix("*.").unwrap_or(&domain);
+        self.domains
+            .borrow()
+            .iter()
+            .any(|d| d.trim_end_matches('.').eq_ignore_ascii_case(base))
     }
 }
 
@@ -3522,6 +3541,41 @@ mod startup_rate_limit_tests {
             assert!(outcome.is_ok());
             assert_eq!(start.elapsed(), Duration::from_secs(want));
         }
+    }
+}
+
+#[cfg(all(test, feature = "acme"))]
+mod cert_owner_tests {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+    use ts_control::CertIssuer as _;
+
+    use super::AcmeSetDnsIssuer;
+
+    /// The runtime's issuer owns its `CertDomains` and the wildcard over each (Go
+    /// `resolveCertDomain`, `feature/acme/cert.go:736-774`), so its renewal loop leaves another
+    /// runtime's domains in a shared cache alone.
+    #[test]
+    fn the_issuer_owns_only_this_nodes_cert_domains() {
+        let (domains_tx, domains) = watch::channel(Vec::new());
+        let issuer = AcmeSetDnsIssuer {
+            config: ts_control::Config::default(),
+            keys: Arc::new(std::sync::RwLock::new(Arc::new(
+                ts_keys::NodeState::generate(),
+            ))),
+            domains,
+        };
+        assert!(
+            !issuer.owns("me.tail.ts.net"),
+            "nothing before control's DNS config"
+        );
+        domains_tx.send_replace(vec!["me.tail.ts.net".to_owned()]);
+        assert!(issuer.owns("me.tail.ts.net"));
+        assert!(issuer.owns("ME.tail.ts.net."));
+        assert!(issuer.owns("*.me.tail.ts.net"));
+        assert!(!issuer.owns("other.tail.ts.net"));
+        assert!(!issuer.owns("sub.me.tail.ts.net"));
     }
 }
 
