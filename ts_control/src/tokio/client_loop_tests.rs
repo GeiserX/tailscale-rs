@@ -4222,6 +4222,81 @@ async fn services_hash_changes_during_an_update_in_flight_all_reach_control() {
     assert_eq!(sent(&b_again), hash_b, "B again reaches control");
 }
 
+/// A subscriber that runs `hook` at the `at`-th warning about an invalid service name since it was
+/// armed. Every read of the services to advertise starts with that warning when the config holds
+/// such a name, so the hook runs just before that read.
+struct BeforeServicesRead {
+    reads: Arc<AtomicUsize>,
+    at: usize,
+    hook: Box<dyn Fn() + Send + Sync>,
+}
+
+impl tracing::Subscriber for BeforeServicesRead {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target().ends_with("::config")
+            && event.metadata().fields().field("service").is_some()
+            && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.at
+        {
+            (self.hook)();
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The hosted services change after the loop read the hash for an update and before it built the
+/// request. The update carries the hash the loop recorded, and the change goes out in one update of
+/// its own: with a second read the first request would carry the new hash, and the dedup, which
+/// recorded the old one, would send it again.
+#[tokio::test(start_paused = true)]
+async fn a_services_change_between_the_hash_read_and_the_request_is_sent_once() {
+    let mut setup = Setup::default();
+    setup.config.advertise_services = vec!["not a service".to_owned()];
+    let cfg_ref = setup.config.clone();
+    let hosted = setup.config.hosted_services.clone();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    drop(client.next_update().await);
+    // Let the update finish, so that the next one starts as soon as the services change.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let _first = hosted.register("svc:samba", 445).expect("register 445");
+    let hash_first = crate::services_hash(&cfg_ref.advertised_vip_services());
+    let second = Arc::new(Mutex::new(None));
+    let reads = Arc::new(AtomicUsize::new(0));
+    // The loop reads the services to see whether the hash changed, for the hash of the update, and
+    // while it builds the request.
+    let _subscriber = tracing::subscriber::set_default(BeforeServicesRead {
+        reads: reads.clone(),
+        at: 3,
+        hook: Box::new({
+            let (hosted, second) = (hosted.clone(), second.clone());
+            move || *second.lock().unwrap() = hosted.register("svc:samba", 446).ok()
+        }),
+    });
+
+    let (update, _) = client.next_update().await;
+    assert!(
+        second.lock().unwrap().is_some(),
+        "the change landed before the first update was sent"
+    );
+    assert_eq!(update["Hostinfo"]["ServicesHash"], hash_first);
+    let (update, _) = client.next_update().await;
+    assert_eq!(
+        update["Hostinfo"]["ServicesHash"],
+        crate::services_hash(&cfg_ref.advertised_vip_services())
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new(), "sent once");
+}
+
 /// The host keys of the running SSH servers go out when a server starts or stops, and on every
 /// register and map request while it runs (Go `ipn/ipnlocal/local.go:7087-7100`). A change that
 /// leaves the keys as they were sends nothing.
