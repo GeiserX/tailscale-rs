@@ -153,6 +153,18 @@ fn search_candidates(host: &str, cfg: &crate::DnsConfig, suffix: Option<&str>) -
     names
 }
 
+/// Outcome of one MagicDNS lookup during dial search expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DnsLookupOutcome {
+    /// A usable address was returned.
+    Address(IpAddr),
+    /// No address was returned, and search expansion may continue.
+    Miss,
+    /// MagicDNS kept this name local (authoritative NXDOMAIN/NODATA, negative split-DNS route,
+    /// `.onion`, Bonjour browse, or refused). Do not search-expand the original name past this.
+    LocalNoForward,
+}
+
 /// After a peer/self miss, check exact service records before search expansion (Go v1.106.0
 /// `ipn/ipnlocal/resolve.go:59-75`, `net/tsdial/tsdial.go:448-470`). All subsequent queries
 /// stay inside MagicDNS, even on NXDOMAIN, SERVFAIL or a transport failure.
@@ -162,7 +174,7 @@ pub(crate) async fn lookup_dns(
     enable_ipv6: bool,
     cfg: &crate::DnsConfig,
     suffix: Option<&str>,
-    query: impl AsyncFn(&str, u16) -> Result<Option<IpAddr>, Error>,
+    query: impl AsyncFn(&str, u16) -> Result<DnsLookupOutcome, Error>,
 ) -> Result<Option<IpAddr>, Error> {
     let name = host.strip_suffix('.').unwrap_or(host);
     // Keep .onion local even during search expansion. The responder rejects the
@@ -204,21 +216,36 @@ pub(crate) async fn lookup_dns(
     // a usable answer in the other. The socket API consumes the first address only.
     let mut last = Ok(None);
     for candidate in search_candidates(host, cfg, suffix) {
-        last = match (want4, want6) {
+        let is_original = candidate.eq_ignore_ascii_case(name);
+        match (want4, want6) {
             (true, true) => {
                 let (a, aaaa) = tokio::join!(query(&candidate, 1), query(&candidate, 28));
                 match (a, aaaa) {
-                    (Ok(Some(ip)), _) | (_, Ok(Some(ip))) => Ok(Some(ip)),
-                    (Err(e), _) | (_, Err(e)) => Err(e),
-                    _ => Ok(None),
+                    (Ok(DnsLookupOutcome::Address(ip)), _)
+                    | (_, Ok(DnsLookupOutcome::Address(ip))) => return Ok(Some(ip)),
+                    (Ok(DnsLookupOutcome::LocalNoForward), _)
+                    | (_, Ok(DnsLookupOutcome::LocalNoForward))
+                        if is_original =>
+                    {
+                        return Ok(None);
+                    }
+                    (Err(e), _) | (_, Err(e)) => last = Err(e),
+                    _ => last = Ok(None),
                 }
             }
-            (true, false) => query(&candidate, 1).await,
-            (false, true) => query(&candidate, 28).await,
+            (true, false) => match query(&candidate, 1).await {
+                Ok(DnsLookupOutcome::Address(ip)) => return Ok(Some(ip)),
+                Ok(DnsLookupOutcome::LocalNoForward) if is_original => return Ok(None),
+                Ok(DnsLookupOutcome::LocalNoForward | DnsLookupOutcome::Miss) => last = Ok(None),
+                Err(e) => last = Err(e),
+            },
+            (false, true) => match query(&candidate, 28).await {
+                Ok(DnsLookupOutcome::Address(ip)) => return Ok(Some(ip)),
+                Ok(DnsLookupOutcome::LocalNoForward) if is_original => return Ok(None),
+                Ok(DnsLookupOutcome::LocalNoForward | DnsLookupOutcome::Miss) => last = Ok(None),
+                Err(e) => last = Err(e),
+            },
             (false, false) => return Ok(None),
-        };
-        if matches!(last, Ok(Some(_))) {
-            break;
         }
     }
     last
@@ -386,8 +413,10 @@ mod tests {
                 async |name, ty| {
                     calls.borrow_mut().push((name.to_owned(), ty));
                     match name {
-                        "db.corp.test" => Ok(None),
-                        "db.tail.test" => Ok(Some(if ty == 1 { v4 } else { v6 })),
+                        "db.corp.test" => Ok(DnsLookupOutcome::Miss),
+                        "db.tail.test" => {
+                            Ok(DnsLookupOutcome::Address(if ty == 1 { v4 } else { v6 }))
+                        }
                         _ => panic!("must stop before querying the bare name"),
                     }
                 },
@@ -412,16 +441,71 @@ mod tests {
             if ty == 1 {
                 Err(Error::Timeout)
             } else {
-                Ok(Some(v6))
+                Ok(DnsLookupOutcome::Address(v6))
             }
         })
         .await;
         assert_eq!(result, Ok(Some(v6)));
         let result = lookup_dns("localhost.", Family::Any, true, &cfg, None, async |_, _| {
-            Ok(None)
+            Ok(DnsLookupOutcome::Miss)
         })
         .await;
         assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn dns_search_stops_when_original_name_is_kept_local() {
+        let cfg = crate::DnsConfig {
+            search_domains: vec!["corp.test".into()],
+            ..Default::default()
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = lookup_dns(
+            "secret.private",
+            Family::Any,
+            true,
+            &cfg,
+            Some("tail.test"),
+            async |name, ty| {
+                calls.borrow_mut().push((name.to_owned(), ty));
+                if name == "secret.private" {
+                    Ok(DnsLookupOutcome::LocalNoForward)
+                } else {
+                    panic!("must not search-expand {name} after original name was kept local")
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(None));
+        let mut observed = calls.into_inner();
+        observed.sort();
+        assert_eq!(
+            observed,
+            vec![("secret.private".into(), 1), ("secret.private".into(), 28)]
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_search_continues_after_non_original_local_nxdomain() {
+        let cfg = crate::DnsConfig {
+            search_domains: vec!["local.test".into()],
+            ..Default::default()
+        };
+        let v4: IpAddr = "192.0.2.15".parse().unwrap();
+        let result = lookup_dns(
+            "db",
+            Family::V4,
+            false,
+            &cfg,
+            Some("tail.test"),
+            async |name, _| match name {
+                "db.local.test" => Ok(DnsLookupOutcome::LocalNoForward),
+                "db.tail.test" => Ok(DnsLookupOutcome::Address(v4)),
+                _ => panic!("unexpected query {name}"),
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(Some(v4)));
     }
 
     #[test]
