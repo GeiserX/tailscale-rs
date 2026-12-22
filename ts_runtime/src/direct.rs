@@ -985,17 +985,12 @@ struct DerpHandoffBridge {
 }
 
 impl DerpHandoffBridge {
-    /// Pass what the send to `peer` handed off on to DERP. A retried handshake is left out: the
-    /// dataplane already copied it to the peer's DERP transport when it routed it direct
-    /// (`DataPlane::route_mirroring_retries`), and Go sends one packet to DERP once
-    /// (`endpoint.go:638-651,1192-1196`).
+    /// Pass what the send to `peer` handed off on to DERP. The dataplane leaves out a retried
+    /// handshake it already copied to DERP when it routed it direct
+    /// ([`send_via_derp`](ts_dataplane::async_tokio::DataPlane::send_via_derp)).
     fn forward(&mut self, peer: PeerId) {
         while let Ok((_, packets)) = self.from_sock.try_recv() {
-            let packets: Vec<_> = packets
-                .into_iter()
-                .filter(|p| !ts_tunnel::is_retry(p.as_ref()))
-                .collect();
-            if !packets.is_empty() && self.to_derp.try_send((peer, packets)).is_err() {
+            if self.to_derp.try_send((peer, packets)).is_err() {
                 tracing::debug!(?peer, "DERP hand-off queue full, dropping a lapsed batch");
             }
         }
@@ -2803,8 +2798,8 @@ mod tests {
 
     /// A lapsed batch goes to DERP under the peer it was sent for, even when its disco key is one
     /// the peer db elects for another node: two node keys can share a disco key, and Go sends under
-    /// the endpoint's own public key (`endpoint.go:1192-1196`). A retried handshake is not sent
-    /// again, as the dataplane already copied it to DERP (`endpoint.go:638-651`).
+    /// the endpoint's own public key (`endpoint.go:1192-1196`). A retried handshake goes along: only
+    /// the dataplane knows whether it already copied it to DERP.
     #[tokio::test]
     async fn a_lapsed_batch_goes_to_derp_under_the_peer_it_was_sent_for() {
         let shared = DiscoPrivateKey::random().public_key();
@@ -2861,7 +2856,7 @@ mod tests {
         let data = ts_packet::PacketMut::from(vec![4u8; 48]);
         tx.send((
             sent_for,
-            vec![ts_packet::PacketMut::from(retry), data.clone()],
+            vec![ts_packet::PacketMut::from(retry.clone()), data.clone()],
         ))
         .unwrap();
         let (peer, packets) = tokio::time::timeout(Duration::from_secs(5), derp.recv())
@@ -2874,8 +2869,8 @@ mod tests {
                 .iter()
                 .map(|p| p.as_ref().to_vec())
                 .collect::<Vec<_>>(),
-            vec![data.as_ref().to_vec()],
-            "the retry already has its DERP copy"
+            vec![retry, data.as_ref().to_vec()],
+            "the dataplane decides about the retry"
         );
         task.abort();
     }

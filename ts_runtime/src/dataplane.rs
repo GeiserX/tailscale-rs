@@ -852,7 +852,7 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
 fn install_peer_routes(dp: &mut ts_dataplane::DataPlane, routes: &PeerRoutesInner) {
     dp.or_out.swap(routes.overlay_out_routes.clone());
     dp.ur_out.table = routes.underlay_routes.clone();
-    dp.derp_routes = routes.derp_routes.clone();
+    dp.set_derp_routes(routes.derp_routes.clone());
     dp.udp_mirror_routes = routes.udp_mirror_routes.clone();
 }
 
@@ -1072,7 +1072,7 @@ fn apply_snapshot(
             *withheld = Withheld::default();
             dp.or_out.swap(Default::default());
             dp.ur_out.table = Default::default();
-            dp.derp_routes = Default::default();
+            dp.set_derp_routes(Default::default());
             dp.udp_mirror_routes = Default::default();
             tracing::warn!(
                 "the tunnel is withdrawn: this node logged out, its key expired or it was removed"

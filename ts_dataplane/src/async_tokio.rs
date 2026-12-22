@@ -641,13 +641,18 @@ impl DataPlane {
     ///
     /// For packets another transport accepted but could not send because the peer's trusted path
     /// lapsed between the route decision and the send: Go chooses DERP for that very send
-    /// (`wgengine/magicsock/endpoint.go:635-652`).
-    pub async fn send_via_derp(&self, peer: PeerId, packets: Vec<PacketMut>) -> bool {
+    /// (`wgengine/magicsock/endpoint.go:635-652`). A retried handshake that was copied to DERP when
+    /// it was routed is not sent again.
+    pub async fn send_via_derp(&self, peer: PeerId, mut packets: Vec<PacketMut>) -> bool {
         let core = self.core_state.lock().await;
         let Some(&derp) = core.sync.derp_routes.get(&peer) else {
             return false;
         };
-        write_to_underlay(&core, [((derp, peer), packets)]).await;
+        let copied = core.sync.copied_retries.get(&peer);
+        packets.retain(|p| Some(p) != copied);
+        if !packets.is_empty() {
+            write_to_underlay(&core, [((derp, peer), packets)]).await;
+        }
         true
     }
 
@@ -930,6 +935,63 @@ mod tests {
             assert_eq!(rx.recv().await, Some((peer, vec![packet])));
         }
         assert_eq!(rx.recv().await, None);
+    }
+
+    /// A retried handshake handed back by the direct transport goes over DERP once: not again when
+    /// it was copied there as it was routed, but it does go when the peer got its DERP transport
+    /// only after that (Go picks the DERP address for the send itself, `endpoint.go:635-652`).
+    #[tokio::test]
+    async fn a_handed_back_retry_reaches_derp_once() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (direct, _direct_up, _direct_down) = dp.new_underlay_transport().await;
+        let (derp, mut derp_rx, _derp_down) = dp.new_underlay_transport().await;
+        let peer = PeerId(1);
+        let retry = |n: u8| PacketMut::from(&[1u8, 0, 0, 0x80, n][..]);
+        let data = PacketMut::from(&[4u8, 0, 0, 0][..]);
+        let route = async |packet: PacketMut| {
+            let mut core = dp.inner().await;
+            core.ur_out.table.insert(peer, direct);
+            core.route_mirroring_retries([(peer, vec![packet])])
+        };
+
+        // Routed before the peer has a DERP transport: nothing copied it.
+        assert_eq!(route(retry(1)).await.len(), 1);
+        dp.inner().await.derp_routes.insert(peer, derp);
+        assert!(dp.send_via_derp(peer, vec![retry(1), data.clone()]).await);
+        assert_eq!(
+            derp_rx.try_recv().unwrap(),
+            (peer, vec![retry(1), data.clone()])
+        );
+
+        // Routed after: the copy is made there, so only the data still has to go.
+        assert_eq!(route(retry(2)).await.len(), 2, "routed and copied");
+        assert!(dp.send_via_derp(peer, vec![retry(2), data.clone()]).await);
+        assert_eq!(derp_rx.try_recv().unwrap(), (peer, vec![data]));
+        assert!(dp.send_via_derp(peer, vec![retry(2)]).await);
+        assert!(derp_rx.try_recv().is_err(), "an empty batch is not sent");
+    }
+
+    /// The dataplane keeps the last copied retry of a peer only while that peer has a DERP
+    /// transport: not when the peer is removed, and none when the tunnel is withdrawn.
+    #[tokio::test]
+    async fn a_copied_retry_goes_with_its_peer() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (direct, _direct_up, _direct_down) = dp.new_underlay_transport().await;
+        let (derp, _derp_rx, _derp_down) = dp.new_underlay_transport().await;
+        let mut core = dp.inner().await;
+        let peers = [PeerId(1), PeerId(2)];
+        core.set_derp_routes(peers.map(|p| (p, derp)).into());
+        for peer in peers {
+            core.ur_out.table.insert(peer, direct);
+            let retry = PacketMut::from(&[1u8, 0, 0, 0x80][..]);
+            core.route_mirroring_retries([(peer, vec![retry])]);
+        }
+        assert_eq!(core.copied_retries.len(), 2);
+
+        core.set_derp_routes([(PeerId(2), derp)].into());
+        assert!(core.copied_retries.keys().eq([&PeerId(2)]));
+        core.set_derp_routes(HashMap::new());
+        assert!(core.copied_retries.is_empty());
     }
 
     /// The same holds towards the overlay: an overlay transport whose receiver is gone (a netstack or

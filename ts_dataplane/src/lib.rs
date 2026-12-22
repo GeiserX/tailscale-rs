@@ -1832,6 +1832,10 @@ pub struct DataPlane {
     /// copied here, so it gets through even when that path cannot carry the larger hybrid messages
     /// (Go `Conn.SendTo` with `forceMirror`, tailscale `ee54083f3`). Empty: nothing is copied.
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
+    /// The last retried handshake of each peer that was copied to its
+    /// [`derp_routes`](Self::derp_routes) transport. Go sends one packet to DERP once
+    /// (`wgengine/magicsock/endpoint.go:638-651,1192-1196`).
+    copied_retries: HashMap<PeerId, PacketMut>,
     /// Peers whose direct or peer-relay path is no longer trusted but still has a last address,
     /// each with the transport that sends to that address.
     ///
@@ -1922,6 +1926,7 @@ impl DataPlane {
             or_out: Default::default(),
             ur_out: Default::default(),
             derp_routes: Default::default(),
+            copied_retries: Default::default(),
             udp_mirror_routes: Default::default(),
             src_filter_in: Default::default(),
             or_in: Default::default(),
@@ -2296,7 +2301,7 @@ impl DataPlane {
     /// only, which are never marked, so there only the untrusted-path copy applies. The routed
     /// vectors are left as they are and the copies keep their relative order.
     fn route_mirroring_retries(
-        &self,
+        &mut self,
         batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
     ) -> HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>> {
         let mut routed = self.ur_out.route(batches);
@@ -2313,6 +2318,7 @@ impl DataPlane {
                     && derp != transport
                 {
                     copies.push(((derp, peer), packet.clone()));
+                    self.copied_retries.insert(peer, packet.clone());
                 }
             }
         }
@@ -2320,6 +2326,13 @@ impl DataPlane {
             routed.entry(key).or_default().push(packet);
         }
         routed
+    }
+
+    /// Replace [`derp_routes`](Self::derp_routes), and forget the peers that are no longer in it.
+    pub fn set_derp_routes(&mut self, routes: HashMap<PeerId, UnderlayTransportId>) {
+        self.copied_retries
+            .retain(|peer, _| routes.contains_key(peer));
+        self.derp_routes = routes;
     }
 
     /// Queue the WireGuard endpoint's next event, in place of the one queued before. An unchanged
