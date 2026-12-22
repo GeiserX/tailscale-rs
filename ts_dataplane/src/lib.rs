@@ -11,7 +11,9 @@ use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::{Endpoint, NodeKeyPair};
 use ts_underlay_router as ur;
 
+#[cfg(feature = "async_tokio")]
 pub mod async_tokio;
+#[cfg(feature = "async_tokio")]
 pub mod drop_oldest;
 
 mod flowtrack;
