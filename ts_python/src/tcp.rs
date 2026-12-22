@@ -8,14 +8,32 @@ use crate::{PyFut, awaitable::Awaitable, py_value_err, recv::Reader, sockaddr_as
 /// A TCP listen socket.
 #[pyclass(frozen, module = "_internal")]
 pub struct TcpListener {
-    pub(crate) listener: Arc<ts::netstack::TcpListener>,
+    listener: Arc<ts::netstack::TcpListener>,
+    pub(crate) accepted: Arc<Reader<TcpStream>>,
+}
+
+impl TcpListener {
+    pub(crate) fn new(listener: ts::netstack::TcpListener) -> Self {
+        let listener = Arc::new(listener);
+        let accepted = Reader::new({
+            let listener = Arc::clone(&listener);
+            move || {
+                let listener = Arc::clone(&listener);
+                async move {
+                    let stream = listener.accept().await.map_err(|e| e.to_string())?;
+                    Ok(TcpStream::new(stream))
+                }
+            }
+        });
+        Self { listener, accepted }
+    }
 }
 
 /// An established TCP stream.
 #[pyclass(frozen, module = "_internal")]
 pub struct TcpStream {
     sock: Arc<ts::netstack::TcpStream>,
-    reader: Arc<Reader>,
+    reader: Arc<Reader<Vec<u8>>>,
 }
 
 impl TcpStream {
@@ -41,15 +59,10 @@ impl TcpStream {
 impl TcpListener {
     /// Accept a new incoming connection.
     ///
-    /// Blocks indefinitely until a connection is ready to be accepted.
-    pub fn accept<'p>(&self, py: Python<'p>) -> PyFut<'p> {
-        let sock = Arc::clone(&self.listener);
-
-        future_into_py(py, async move {
-            let stream = sock.accept().await.map_err(py_value_err)?;
-
-            Ok(TcpStream::new(stream))
-        })
+    /// Blocks indefinitely until a connection is ready to be accepted. Cancelling it loses no
+    /// connection: the next `accept` gets it.
+    pub fn accept(&self) -> Awaitable {
+        Awaitable::new(self.accepted.clone())
     }
 
     /// Get the local endpoint this TCP listener is listening on.
