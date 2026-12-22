@@ -111,7 +111,14 @@ impl HostNet for WindowsHostNet {
                 guid: guid_of(luid).map_err(failed)?,
                 have: families(luid).map_err(failed)?,
             });
-            apply_dns(&mut self.dns, &Tun(luid), adapter, dns, new_guid)
+            apply_dns(
+                &mut self.dns,
+                &Tun(luid),
+                adapter,
+                dns,
+                self.routes.has_v6_address(),
+                new_guid,
+            )
         };
         // A failed apply removed the settings, which Windows must notice too.
         self.announce_dns();
@@ -119,7 +126,7 @@ impl HostNet for WindowsHostNet {
     }
 
     fn reachable_dns(&self, dns: &HostDns) -> HostDns {
-        dns.reachable(false)
+        dns.reachable(self.routes.has_v6_address())
     }
 
     fn teardown(&mut self) {
