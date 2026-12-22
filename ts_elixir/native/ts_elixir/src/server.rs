@@ -140,7 +140,7 @@ fn server_local_client(env: rustler::Env<'_>, srv: ResourceArc<ServerResource>) 
 }
 
 /// `GET /localapi/v0/status` over the loopback (Go `LocalClient().Status`): the node + peer status
-/// as a JSON string. `{:error, _}` if the server answered non-`200`.
+/// as a string with the JSON of Go's `ipnstate.Status`. `{:error, _}` if the server answered non-`200`.
 #[rustler::nif(schedule = "DirtyIo")]
 fn local_client_status(
     env: rustler::Env<'_>,

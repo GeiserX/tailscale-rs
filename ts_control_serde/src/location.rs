@@ -1,25 +1,29 @@
+use alloc::borrow::Cow;
+
 /// Represents geographical location data about a Tailscale node. Location is optional and only set
 /// if explicitly declared by a node.
+///
+/// A name can hold a JSON escape (Go writes `&` as `\u0026`), which a `&str` could not decode.
 #[serde_with::apply(
-    &str => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
+    Cow<'a, str> => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
     Option => #[serde(skip_serializing_if = "Option::is_none")],
      _ => #[serde(default)],
 )]
-#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Location<'a> {
     /// User friendly country name, with proper capitalization (e.g. "Canada").
-    pub country: &'a str,
+    pub country: Cow<'a, str>,
     /// ISO 3166-1 alpha-2 in upper case (e.g. "CA").
-    pub country_code: &'a str,
+    pub country_code: Cow<'a, str>,
     /// User friendly city name, with proper capitalization (e.g. "Squamish").
-    pub city: &'a str,
+    pub city: Cow<'a, str>,
     /// A short code representing the city in upper case. Used to disambiguate a city from
     /// another location with the same city name. It uniquely identifies a particular
     /// geographical location within the same Tailnet.
     ///
     /// IATA, ICAO or ISO 3166-2 codes (e.g. "YSE") are recommended.
-    pub city_code: &'a str,
+    pub city_code: Cow<'a, str>,
     /// The optional geographical latitude coordinate of the node, in degrees. No particular
     /// accuracy level is promised; the coordinates may simply be the center of the city or
     /// country.

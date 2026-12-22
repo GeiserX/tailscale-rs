@@ -909,8 +909,8 @@ pub struct LocalClient {
 
 #[pymethods]
 impl LocalClient {
-    /// `GET /localapi/v0/status` — the node + peer status as a JSON `str` (Go
-    /// `LocalClient().Status`, over the loopback). Raises if the server answers non-`200`.
+    /// `GET /localapi/v0/status` — the node + peer status as a `str` with the JSON of
+    /// Go's `ipnstate.Status` (Go `LocalClient().Status`, over the loopback). Raises if the server answers non-`200`.
     pub fn status<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let lc = self.inner.clone();
 

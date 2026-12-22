@@ -13,8 +13,8 @@ use tokio::sync::watch;
 use ts_control::{ControlTimeSample, Epoch, FoldedMap, Node, SessionOpen};
 
 use super::{
-    Block, ControlTimeChanged, Install, LegacyBits, PeerState, PeerTracker, RepublishState, Reset,
-    local_now, test_clock,
+    Block, ControlTimeChanged, GetStatus, Install, LegacyBits, PeerState, PeerTracker,
+    RepublishState, Reset, local_now, test_clock,
     tka_tests::{peer_node, test_env},
 };
 use crate::{dataplane::PeerDiscoKeyAdvertisement, env::Env};
@@ -644,4 +644,28 @@ async fn republish_state_propagates_bus_publish_failure() {
         .expect_err("RepublishState must return Err when bus publication fails");
     let runtime_err: crate::Error = err.into();
     assert_eq!(runtime_err.kind, crate::ErrorKind::ReplyErr);
+}
+
+/// A status takes its peers, the map's facts and whether the map is usable from one moment: a block
+/// leaves the peers listed on a map that no longer works, and a reset leaves neither.
+#[tokio::test]
+async fn a_status_snapshot_says_whether_its_map_is_usable() {
+    let rig = Rig::start().await;
+    let mut msg = install(Epoch::initial(), false, &[node("a", 2, 2)]);
+    Arc::make_mut(&mut msg.map).domain = Some("example.com".into());
+    rig.tracker.ask(msg).await.unwrap();
+    let read = async || {
+        let snapshot = rig.tracker.ask(GetStatus).await.unwrap();
+        (snapshot.usable, snapshot.peers.len(), snapshot.facts.domain)
+    };
+    let domain = Some("example.com".to_string());
+    assert_eq!(read().await, (true, 1, domain.clone()));
+
+    let epoch = Epoch::initial();
+    rig.tracker.ask(Block { epoch }).await.unwrap();
+    assert_eq!(read().await, (false, 1, domain));
+
+    let (epoch, blocked) = (epoch.next(), false);
+    rig.tracker.ask(Reset { epoch, blocked }).await.unwrap();
+    assert_eq!(read().await, (false, 0, None));
 }

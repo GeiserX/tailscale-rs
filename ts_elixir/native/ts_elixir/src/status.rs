@@ -172,10 +172,11 @@ mod tests {
     fn tailnet_status_mirrors_the_stable_id() {
         let populated = TailnetStatus::from(tailscale::TailnetStatus {
             stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+            ..Default::default()
         });
         assert_eq!(populated.stable_id.as_deref(), Some("tailnet-abcd"));
 
-        let missing = TailnetStatus::from(tailscale::TailnetStatus { stable_id: None });
+        let missing = TailnetStatus::from(tailscale::TailnetStatus::default());
         assert_eq!(missing.stable_id, None);
     }
 }

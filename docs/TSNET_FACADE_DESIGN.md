@@ -400,7 +400,7 @@ the loopback). This closes the gap the parity matrix flagged (matrix §5.1, `tsr
 - **LocalAPI half** — `Server::loopback` layers a facade-owned HTTP/1.1 server on a **second**
   `127.0.0.1:0` listener, gated by a **separate** `local_api_cred` (HTTP Basic-auth password; any
   username, matching Go). It serves `GET /localapi/v0/status` backed by `Device::status`, returning
-  its JSON. The server is hand-rolled over `tokio` TCP — the crate's `hyper` is HTTP/2-**client**-only
+  it as Go's `ipnstate.Status` JSON (`src/tsnet/ipnstate.rs`). The server is hand-rolled over `tokio` TCP — the crate's `hyper` is HTTP/2-**client**-only
   (`Cargo.toml`), so there is no ready-made HTTP server to reuse; this mirrors how the SOCKS5 half
   hand-rolls its own protocol in `src/loopback.rs`. The `tsnet` feature adds one new *optional,
   direct* dependency edge — `base64` (Basic-auth decode; `tsnet = ["dep:base64"]`) — while `rand`

@@ -222,7 +222,7 @@ pub use ts_runtime::routecheck::{ReachableRouter, RouteCheckReport};
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    BindParseError, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget,
+    BackendState, BindParseError, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget,
     FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location, NetcheckReport,
     NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
     PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, Severity,
@@ -1405,11 +1405,11 @@ impl Device {
 
     /// Snapshot of this device and its tailnet peers (like `tailscale status`).
     ///
-    /// Combines this node's self info with the current peer set: each [`StatusNode`] reports the
-    /// stable id, display name, tailnet IPs, advertised routes, and exit-node flag. (Per-peer
-    /// `online`/user/capabilities are honestly `None`/empty in this fork — the domain node model
-    /// does not yet carry the wire-level liveness/login fields; see `ts_runtime::status` docs.)
-    /// [`Status::current_tailnet`] carries the tailnet's stable id once control sends it.
+    /// Combines what this node is doing ([`Status::state`]) with its own entry, its peers, its
+    /// tailnet and the users in it. Go's byte counts and last-handshake times are not tracked here.
+    ///
+    /// Waits for the first netmap, with one exception: while the first registration waits for a
+    /// person or an admin, it answers at once, and [`DeviceState::auth_url`] has the URL to visit.
     pub async fn status(&self) -> Result<Status, Error> {
         self.runtime.status().await.map_err(Into::into)
     }

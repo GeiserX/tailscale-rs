@@ -17,8 +17,11 @@ use ts_keys::DiscoPublicKey;
 use ts_transport::PeerId;
 
 use crate::{
-    Error, dataplane::PeerDiscoKeyAdvertisement, direct::DiscoKeyObserved, env::Env,
-    status::StatusNode,
+    Error,
+    dataplane::PeerDiscoKeyAdvertisement,
+    direct::DiscoKeyObserved,
+    env::Env,
+    status::{StatusNode, StatusSnapshot},
 };
 
 #[cfg(test)]
@@ -503,7 +506,7 @@ impl PeerTracker {
     ///
     /// Connectivity fields (`cur_addr`/`peer_relay`/`relay`) are left at their `from_node` defaults (`None`) here:
     /// this is the live-watch/hot path and must stay magicsock-free and synchronous. The explicit
-    /// [`GetStatus`] snapshot enriches them ([`status_peers_with_ids`](Self::status_peers_with_ids)).
+    /// [`GetStatus`] snapshot enriches them ([`status_snapshot`](Self::status_snapshot)).
     fn status_peers(&self) -> Vec<StatusNode> {
         self.node
             .peers()
@@ -515,14 +518,21 @@ impl PeerTracker {
 
     /// Like [`status_peers`](Self::status_peers) but pairs each entry with its [`PeerId`], so the
     /// caller can join per-peer connectivity (the direct manager's `best_addrs`, keyed by `PeerId`)
-    /// onto the `StatusNode` before returning it. Order is unspecified (a `HashMap` walk).
-    fn status_peers_with_ids(&self) -> Vec<(PeerId, StatusNode)> {
-        self.node
-            .peers()
-            .peers()
-            .iter()
-            .map(|(id, node)| (*id, StatusNode::from_node(node)))
-            .collect()
+    /// onto the `StatusNode` before returning it, and adds what else a status takes from the same
+    /// map. Order is unspecified (a `HashMap` walk).
+    fn status_snapshot(&self) -> StatusSnapshot {
+        let map = self.node.map();
+        StatusSnapshot {
+            peers: self
+                .node
+                .peers()
+                .peers()
+                .iter()
+                .map(|(id, node)| (*id, StatusNode::from_node(node)))
+                .collect(),
+            facts: map.map(|map| (&**map).into()).unwrap_or_default(),
+            usable: map.is_some() && !self.blocked,
+        }
     }
 
     fn whois_opt(&self, addr: std::net::SocketAddr) -> Option<crate::status::WhoIs> {
@@ -1015,7 +1025,7 @@ enum Pending {
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
-    Status(ReplySender<Vec<(PeerId, StatusNode)>>),
+    Status(ReplySender<StatusSnapshot>),
     WhoIs(Whois, ReplySender<Option<crate::status::WhoIs>>),
     WhoIsNodeKey(WhoisNodeKey, ReplySender<Option<crate::status::WhoIs>>),
 }
@@ -1136,8 +1146,8 @@ mod msg_impl {
         #[message(ctx)]
         pub fn get_status(
             &mut self,
-            ctx: &mut Context<Self, DelegatedReply<Vec<(PeerId, StatusNode)>>>,
-        ) -> DelegatedReply<Vec<(PeerId, StatusNode)>> {
+            ctx: &mut Context<Self, DelegatedReply<StatusSnapshot>>,
+        ) -> DelegatedReply<StatusSnapshot> {
             let (deleg, sender) = ctx.reply_sender();
             let Some(sender) = sender else { return deleg };
 
@@ -1147,7 +1157,7 @@ mod msg_impl {
                 return deleg;
             }
 
-            sender.send(self.status_peers_with_ids());
+            sender.send(self.status_snapshot());
 
             deleg
         }
@@ -2650,7 +2660,7 @@ impl PeerTracker {
                     );
                 }
                 Pending::Status(reply) => {
-                    reply.send(self.status_peers_with_ids());
+                    reply.send(self.status_snapshot());
                 }
                 Pending::WhoIs(Whois { addr }, reply) => {
                     reply.send(self.whois_opt(addr));
@@ -3427,7 +3437,7 @@ pub(crate) mod tka_tests {
             .expect("status query still waiting after a self-only netmap")
             .unwrap()
             .expect("peer tracker is alive");
-        assert!(status.is_empty());
+        assert!(status.peers.is_empty());
     }
 
     /// End-to-end through the LIVE actor, which is the only thing that proves the wiring: the peer
@@ -5973,7 +5983,7 @@ pub(crate) mod tka_tests {
             tracker.ask(AllPeers).await.unwrap().is_empty(),
             "self is not a peer"
         );
-        assert!(tracker.ask(GetStatus).await.unwrap().is_empty());
+        assert!(tracker.ask(GetStatus).await.unwrap().peers.is_empty());
     }
 
     #[tokio::test]

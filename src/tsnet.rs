@@ -111,7 +111,9 @@ use ts_keys::PersistState;
 
 use crate::config::Config;
 use crate::netstack;
-use crate::{Device, RegistrationError, ServiceError, ServiceMode, Status, StatusNode};
+use crate::{Device, RegistrationError, ServiceError, ServiceMode, Status};
+
+mod ipnstate;
 
 // ---------------------------------------------------------------------------------------------
 // State store — the `Dir` / `Store` design (Go `ipn.StateStore` + `FileStore`), over `key_state`.
@@ -571,8 +573,8 @@ impl LocalClient {
         &self.cred
     }
 
-    /// `GET /localapi/v0/status` — the node + peer status as raw JSON bytes (Go
-    /// `LocalClient().Status`, over the loopback). Errors if the server answers non-`200`.
+    /// `GET /localapi/v0/status` — the node + peer status as the JSON of Go's
+    /// `ipnstate.Status` (Go `LocalClient().Status`, over the loopback). Errors if the server answers non-`200`.
     pub async fn status(&self) -> Result<Vec<u8>, Error> {
         match self.get("/localapi/v0/status").await? {
             (200, body) => Ok(body),
@@ -1983,7 +1985,7 @@ fn device_status_fn(weak: Weak<Device>) -> localapi::StatusFn {
                 Some(dev) => dev
                     .status()
                     .await
-                    .map(|s| status_json(&s))
+                    .map(|s| ipnstate::status_json(&s))
                     .map_err(|e| e.to_string()),
                 None => Err("device has shut down".to_string()),
             }
@@ -2026,51 +2028,6 @@ async fn build_loopback_rt(device: Arc<Device>) -> Result<LoopbackRt, Error> {
 fn gen_cred() -> String {
     let bytes: [u8; 16] = rand::random();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Serialize a [`StatusNode`] into a JSON value using explicit conversions (the fork's status types
-/// are not `serde` types, and their field crates don't enable serde features here).
-fn status_node_json(n: &StatusNode) -> serde_json::Value {
-    serde_json::json!({
-        "stable_id": n.stable_id.0,
-        "display_name": n.display_name,
-        "ipv4": n.ipv4.to_string(),
-        "ipv6": n.ipv6.to_string(),
-        "online": n.online,
-        // Unix seconds — a feature-free encoding (chrono is `default-features = false` here, so the
-        // `to_rfc3339`/`Display` formatters are unavailable; `timestamp()` is always present).
-        "last_seen": n.last_seen.map(|t| t.timestamp()),
-        "allowed_routes": n.allowed_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
-        "is_exit_node": n.is_exit_node,
-        "cur_addr": n.cur_addr.map(|a| a.to_string()),
-        "peer_relay": n.peer_relay,
-        "relay": n.relay,
-        "ssh_host_keys": n.ssh_host_keys,
-        // Go `ipnstate.PeerStatus.Expired`. An expired peer is still listed — that is the whole
-        // point of keeping it in the netmap — so a watcher needs this to tell it apart from a live
-        // one.
-        "expired": n.expired,
-    })
-}
-
-/// Serialize a [`Status`] snapshot into the LocalAPI `/status` JSON body.
-fn status_json(s: &Status) -> Vec<u8> {
-    let value = serde_json::json!({
-        "self": s.self_node.as_ref().map(status_node_json),
-        "peers": s.peers.iter().map(status_node_json).collect::<Vec<_>>(),
-        "active_exit_node": s.active_exit_node.as_ref().map(|id| id.0.clone()),
-        "magic_dns_suffix": s.magic_dns_suffix,
-        // Go `ipnstate.Status.CurrentTailnet`: `null` for a snapshot without a self node;
-        // `stable_id` is `null` when control sent no `StableTailnetID` (Go's empty string). The
-        // live `/status` never returns the first case: `Runtime::status` waits for the first self
-        // node.
-        "current_tailnet": s.current_tailnet.as_ref().map(|t| serde_json::json!({
-            "stable_id": t.stable_id.as_ref().map(|id| id.0.clone()),
-        })),
-        // Go `ipnstate.Status.Health`: empty means no known problem.
-        "health": s.health,
-    });
-    serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())
 }
 
 /// Find the first occurrence of `needle` in `hay` (splits an HTTP head from its body — no dep).
@@ -3909,119 +3866,6 @@ mod tests {
         assert!(!localapi::cred_ok("", "x"));
     }
 
-    #[test]
-    fn status_json_serializes_status_snapshot() {
-        // Build a snapshot and assert the emitted JSON reflects it (the fork's `Status` is not a
-        // serde type, so `status_json` builds the object by hand — this pins that mapping).
-        use crate::StableNodeId;
-        let node = StatusNode {
-            stable_id: StableNodeId("nabc123".to_string()),
-            display_name: "web.tail0.ts.net".to_string(),
-            ipv4: "100.64.0.1".parse().unwrap(),
-            ipv6: "fd7a:115c:a1e0::1".parse().unwrap(),
-            tailscale_ips: vec![
-                "100.64.0.1".parse().unwrap(),
-                "fd7a:115c:a1e0::1".parse().unwrap(),
-            ],
-            online: Some(true),
-            last_seen: None,
-            allowed_routes: vec![],
-            is_exit_node: false,
-            cur_addr: None,
-            peer_relay: Some("192.0.2.9:7777:vni:42".to_string()),
-            relay: Some("nyc".to_string()),
-            ssh_host_keys: vec![],
-            expired: false,
-            primary_routes: Vec::new(),
-            location: None,
-            active: false,
-        };
-        let status = Status {
-            self_node: Some(node),
-            peers: vec![],
-            active_exit_node: None,
-            magic_dns_suffix: Some("tail0.ts.net".to_string()),
-            current_tailnet: None,
-            health: vec!["warning text".to_string()],
-        };
-        let bytes = status_json(&status);
-        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
-        assert_eq!(v["self"]["stable_id"], "nabc123");
-        assert_eq!(v["self"]["display_name"], "web.tail0.ts.net");
-        assert_eq!(v["self"]["ipv4"], "100.64.0.1");
-        assert_eq!(v["self"]["online"], true);
-        assert_eq!(v["self"]["relay"], "nyc");
-        assert_eq!(v["self"]["peer_relay"], "192.0.2.9:7777:vni:42");
-        assert_eq!(v["magic_dns_suffix"], "tail0.ts.net");
-        assert!(v["peers"].as_array().unwrap().is_empty());
-        assert!(v["active_exit_node"].is_null());
-        assert_eq!(v["health"], serde_json::json!(["warning text"]));
-        assert!(v["current_tailnet"].is_null());
-    }
-
-    /// LocalAPI `/status` carries Go's `CurrentTailnet.StableID` (capability version 148) as
-    /// `current_tailnet.stable_id`: the id when control sent one, `null` when it sent none, and
-    /// `current_tailnet` itself `null` for a snapshot without a self node.
-    #[test]
-    fn status_json_carries_the_current_tailnet_stable_id() {
-        use crate::{StableTailnetId, TailnetStatus};
-        let status = |current_tailnet| Status {
-            self_node: None,
-            peers: vec![],
-            active_exit_node: None,
-            magic_dns_suffix: None,
-            current_tailnet,
-            health: vec![],
-        };
-        let json = |s: &Status| -> serde_json::Value {
-            serde_json::from_slice(&status_json(s)).expect("valid JSON")
-        };
-
-        let populated = json(&status(Some(TailnetStatus {
-            stable_id: Some(StableTailnetId("tailnet-abcd".to_string())),
-        })));
-        assert_eq!(
-            populated["current_tailnet"],
-            serde_json::json!({"stable_id": "tailnet-abcd"})
-        );
-
-        let missing = json(&status(Some(TailnetStatus { stable_id: None })));
-        assert_eq!(
-            missing["current_tailnet"],
-            serde_json::json!({"stable_id": null})
-        );
-
-        assert!(json(&status(None))["current_tailnet"].is_null());
-    }
-
-    /// Go `TestLogUploadAuthNotPublished`'s status-JSON check, for the LocalAPI `/status` body: a
-    /// self node decoded by the live map poll's frame decoder from a node carrying the log-upload
-    /// token (capability version 151) does not put the token in the JSON.
-    #[test]
-    fn status_json_omits_the_log_upload_token() {
-        const TOK: &str = "super-secret-log-token";
-        let frame = format!(
-            r#"{{"Node": {{"ID": 7, "StableID": "nself", "Name": "self.example.com.",
-                "Addresses": ["192.0.2.7/32"], "Capabilities": ["log-upload-auth"],
-                "CapMap": {{"log-upload-auth": ["{TOK}"]}}}}}}"#
-        );
-        let update = ts_control::NetmapFrameDecoder::default()
-            .state_update(frame.as_bytes())
-            .expect("a decodable frame");
-        let self_node = update.node.expect("self node");
-        let status = Status {
-            self_node: Some(StatusNode::from_node(&self_node)),
-            peers: vec![],
-            active_exit_node: None,
-            magic_dns_suffix: None,
-            current_tailnet: None,
-            health: vec![],
-        };
-        let json = String::from_utf8(status_json(&status)).expect("UTF-8 JSON");
-        assert!(json.contains("nself"), "the self node is in the body");
-        assert!(!json.contains(TOK));
-    }
-
     #[tokio::test]
     async fn localapi_server_authenticates_and_routes_over_real_socket() {
         // Bind the real in-process LocalAPI server on 127.0.0.1 with a mock status backend, then
@@ -4109,7 +3953,7 @@ mod tests {
         let task = tokio::spawn(localapi::serve(
             listener,
             cred.clone(),
-            mock_status(br#"{"self":null,"peers":[]}"#),
+            mock_status(br#"{"Self":{},"Peer":null}"#),
         ));
 
         let client = LocalClient {
@@ -4120,7 +3964,7 @@ mod tests {
         assert_eq!(client.credential(), cred);
 
         let body = client.status().await.unwrap();
-        assert_eq!(body, br#"{"self":null,"peers":[]}"#);
+        assert_eq!(body, br#"{"Self":{},"Peer":null}"#);
 
         let (code, _) = client.get("/localapi/v0/status").await.unwrap();
         assert_eq!(code, 200);
