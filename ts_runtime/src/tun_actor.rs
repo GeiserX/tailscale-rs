@@ -782,8 +782,7 @@ fn has_default_resolvers(
                             if routed(ip) {
                                 ip.is_ipv4() || enable_ipv6
                             } else {
-                                up.scheme == crate::dns_forward_encrypted::EncryptedScheme::Https
-                                    && exit_node.is_none()
+                                exit_node.is_none()
                             }
                         })
                     }
