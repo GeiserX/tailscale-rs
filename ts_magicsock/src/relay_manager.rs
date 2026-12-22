@@ -304,14 +304,22 @@ impl RelayManager {
         endpoint: RelayServerEndpoint,
         now: Instant,
     ) -> Option<Allocated> {
-        self.expire(now);
         let [a, b] = endpoint.client_disco;
         let key = (*server_node, sorted_pair(a, b));
         let work = self.work.get(&key)?;
-        if work.generation != generation || work.server.disco_key != *sender {
+        // Only the matched request's own deadline is checked here, as Go times each request on
+        // its own (`relaymanager.go:1066-1085`); sweeping every request per reply would make a
+        // burst of replies cost quadratic work. [`poll`](Self::poll) prunes the rest.
+        let timed_out = now.saturating_duration_since(work.started) >= ALLOCATE_REQUEST_TIMEOUT;
+        if !timed_out && (work.generation != generation || work.server.disco_key != *sender) {
             return None;
         }
         let work = self.work.remove(&key)?;
+        if timed_out {
+            tracing::debug!(server = %work.server.node_key, "relay allocation request timed out");
+            release(&mut self.work_per_peer, &work.peer_disco);
+            return None;
+        }
         release(&mut self.work_per_peer, &work.peer_disco);
         if endpoint.server_disco == DiscoPublicKey::default() {
             tracing::debug!(
@@ -572,6 +580,35 @@ mod tests {
             .is_none()
         );
         assert!(!m.has_work_for(&peer), "the timed-out request is gone");
+    }
+
+    /// A reply checks only its own request's deadline: another peer's timed-out request stays
+    /// until the next [`RelayManager::poll`], so a burst of replies does no sweep each
+    /// (`relaymanager.go:1066-1085`).
+    #[test]
+    fn a_reply_checks_only_its_own_request_deadline() {
+        let mut m = RelayManager::default();
+        let s = server();
+        m.set_servers([s]);
+        let (us, stale, fresh) = (disco(), disco(), disco());
+        let t0 = Instant::now();
+        m.start_discovery(stale, node(), us, t0, false);
+        let t1 = t0 + Duration::from_secs(5);
+        let req = m.start_discovery(fresh, node(), us, t1, false)[0];
+        let late = t0 + ALLOCATE_REQUEST_TIMEOUT;
+        assert!(
+            m.on_response(
+                &s.node_key,
+                &s.disco_key,
+                req.generation,
+                endpoint_for([us, fresh]),
+                late
+            )
+            .is_some()
+        );
+        assert!(m.has_work_for(&stale), "no sweep on a reply");
+        m.poll(late);
+        assert!(!m.has_work_for(&stale), "the tick prunes it");
     }
 
     /// Go counts bind handshakes as active work for the endpoint too

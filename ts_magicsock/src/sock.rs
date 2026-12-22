@@ -27,7 +27,7 @@ use crate::{
     error::Error,
     path::PeerPaths,
     reflexive::{ReflexiveSet, ReflexiveSource},
-    relay::{HandshakeState, RelayBinding, RelayPaths, RelayServerEndpoint},
+    relay::{HandshakeState, PathKey, RelayPaths, RelayServerEndpoint},
     relay_manager::{PeerPathState, RelayManager, RelayServer},
 };
 
@@ -2473,7 +2473,8 @@ impl MagicSock {
                     // Attribute by (relay address, VNI): a relay endpoint is only ever
                     // confirmed for one peer, and an unrecognized pair is dropped rather than
                     // guessed at.
-                    let from_disco = lock(&self.relay_paths).peer_for_addr(from, vni);
+                    let from_disco =
+                        lock(&self.relay_paths).peer_for_addr(from, vni, Instant::now());
                     let Some(from_disco) = from_disco else {
                         tracing::trace!(
                             %from,
@@ -2941,11 +2942,18 @@ impl MagicSock {
 
         let answer = {
             let mut relay = lock(&self.relay_paths);
-            let Some((peer, slot)) = relay.handshake_for_server(&server, vni) else {
+            let Some((peer, key)) = relay.handshake_for_server(&server, vni) else {
                 tracing::trace!(%from, "dropping relay challenge for an unknown handshake");
                 return Ok(());
             };
-            let Some(path) = relay.slot_mut(&peer, slot) else {
+            // Another handshake already owns `(from, vni)`: Go leaves both alone and discards the
+            // challenge (`relaymanager.go:625-631`), since a ping or pong from there could then
+            // belong to either.
+            if relay.bound_elsewhere(from, vni, key) {
+                tracing::debug!(%from, vni, "dropping relay challenge: source bound to another handshake");
+                return Ok(());
+            }
+            let Some(path) = relay.path_mut(&peer, key) else {
                 return Ok(());
             };
             if challenge.remote_key != peer {
@@ -2957,7 +2965,7 @@ impl MagicSock {
             }
             path.note_answered(from);
             (
-                peer,
+                (peer, key),
                 RelayHandshakeCommon {
                     vni,
                     generation: path.generation,
@@ -2966,7 +2974,7 @@ impl MagicSock {
                 },
             )
         };
-        let (peer, common) = answer;
+        let ((peer, key), common) = answer;
 
         let frame = disco::seal_relay_bind_answer(&self.our_disco, &server, common)?;
         let wire = disco::geneve_encap_disco(vni, true, &frame);
@@ -2974,7 +2982,7 @@ impl MagicSock {
 
         // The binding is now established as far as the server is concerned; a ping/pong with the
         // peer through it is what proves the whole path actually carries traffic.
-        self.send_relay_ping(peer, from, vni).await?;
+        self.send_relay_ping(peer, key, from).await?;
         Ok(())
     }
 
@@ -2995,7 +3003,7 @@ impl MagicSock {
     /// [`relay_reply_target_allowed`](Self::relay_reply_target_allowed), this fork's own
     /// restriction on reply targets, applied by the caller. The **ping back** is the outstanding
     /// handshake's, which upstream reaches only under its `addrPortVNI` key (`:653-657`), and so
-    /// goes out only when `from` is the address that handshake is bound to. See [`RelayBinding`]
+    /// goes out only when `from` is the address that handshake is bound to. See [`RelayBinding`](crate::relay::RelayBinding)
     /// for the rule and [`handle_relay_pong`](Self::handle_relay_pong) for its other half.
     async fn handle_relay_ping(
         &self,
@@ -3006,13 +3014,14 @@ impl MagicSock {
         vni: u32,
     ) -> Result<(), Error> {
         let m = crate::metrics::metrics();
-        let binding = {
+        let (known, ping_back) = {
             let relay = lock(&self.relay_paths);
-            relay
-                .find(&sender, vni, from)
-                .map(|(_, path)| path.binding())
+            (
+                relay.knows(&sender, from, vni),
+                relay.handshake_bound_to(&sender, from, vni),
+            )
         };
-        let Some(binding) = binding else {
+        if !known {
             tracing::trace!(%from, "dropping relayed ping: no handshake with this peer on this VNI");
             m.disco_ping_recv_rejected.inc();
             return Ok(());
@@ -3056,13 +3065,12 @@ impl MagicSock {
         // by this node's own refresh pings, not by the peer's. Pinging an address that never
         // challenged us would put an in-flight ping on it, and the pong answering that ping would
         // then confirm a path there.
-        if binding == RelayBinding::Handshake(from) {
-            self.send_relay_ping(sender, from, vni).await?;
+        if let Some(key) = ping_back {
+            self.send_relay_ping(sender, key, from).await?;
         } else {
             tracing::trace!(
                 %from,
                 vni,
-                ?binding,
                 "relayed ping ponged but not pinged back: no handshake bound to this source"
             );
         }
@@ -3103,23 +3111,20 @@ impl MagicSock {
         m.disco_pong_recv.inc();
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
-        let Some((slot, _)) = relay.find(&sender, vni, from) else {
-            return;
-        };
-        let Some(path) = relay.slot_mut(&sender, slot) else {
-            return;
-        };
-        // Gate on the source before the transaction id, not after: a pong that is not this
-        // handshake's must not consume the in-flight record of a ping that is still waiting for
-        // its real answer.
-        if !path.accepts_pong_from(from, &tx_id) {
+        // The path that sent this ping and accepts its answer from `from`. Gate on the source
+        // before consuming the transaction id, not after: a pong that is not this handshake's must
+        // not consume the in-flight record of a ping that is still waiting for its real answer.
+        let Some(key) = relay.pong_owner(&sender, &tx_id, from, vni) else {
             tracing::debug!(
                 %from,
                 vni,
-                "dropping relayed pong: no outstanding handshake bound to this source"
+                "dropping relayed pong: no ping of ours awaits it from this source"
             );
             return;
-        }
+        };
+        let Some(path) = relay.path_mut(&sender, key) else {
+            return;
+        };
         let Some((to, latency)) = path.note_pong(tx_id, now) else {
             return;
         };
@@ -3129,12 +3134,19 @@ impl MagicSock {
         // whether or not it changes which address is in use.
         m.disco_pong_recv_solicited.inc();
         // A candidate handshake just proved itself: it takes over the path in use only if Go would
-        // install it (`endpoint.udpRelayEndpointReady`), and is dropped otherwise.
-        if let crate::relay::Slot::Candidate(i) = slot
-            && !relay.promote(&sender, i, now)
-        {
-            tracing::debug!(%to, vni, "relay candidate confirmed but the path in use is kept");
-            return;
+        // install it (`endpoint.udpRelayEndpointReady`). If not, the peer may still send through
+        // it, so it keeps attributing inbound data.
+        if !relay.is_current(&sender, key) {
+            match relay.promote(&sender, key, [to, from], now) {
+                crate::relay::Promotion::Installed => {}
+                crate::relay::Promotion::ReceiveOnly => {
+                    drop(relay);
+                    m.peer_relay_bound.inc();
+                    tracing::debug!(%to, vni, "relay candidate confirmed; kept for receiving only");
+                    return;
+                }
+                crate::relay::Promotion::Gone => return,
+            }
         }
         let Some(path) = relay.get_mut(&sender) else {
             return;
@@ -3161,7 +3173,7 @@ impl MagicSock {
         // WireGuard data is attributed by observed source. Set, not add — this runs on every
         // refresh pong for as long as the path lives, so accumulating would let one peer's relay
         // grow the attribution map without bound by varying its source port.
-        relay.set_confirmed_addrs(sender, [addr, from], vni);
+        relay.set_confirmed_addrs(sender, key.0, [addr, from], vni);
         drop(relay);
         m.peer_relay_bound.inc();
         tracing::debug!(
@@ -3179,17 +3191,16 @@ impl MagicSock {
     async fn send_relay_ping(
         &self,
         peer: DiscoPublicKey,
+        key: PathKey,
         addr: SocketAddr,
-        vni: u32,
     ) -> Result<bool, Error> {
+        let vni = key.1;
         let tx_id = disco::random_tx_id();
-        let recorded = {
-            let mut relay = lock(&self.relay_paths);
-            let slot = relay.find(&peer, vni, addr).map(|(slot, _)| slot);
-            match slot.and_then(|slot| relay.slot_mut(&peer, slot)) {
-                Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
-                None => false,
-            }
+        // Recorded on the path of this relay server, never just any path on the VNI: two servers
+        // may use the same VNI, and the pong must come back to the handshake that sent the ping.
+        let recorded = match lock(&self.relay_paths).path_mut(&peer, key) {
+            Some(path) => path.note_ping_sent(tx_id, addr, Instant::now()),
+            None => false,
         };
         if !recorded {
             return Ok(false);
@@ -3217,8 +3228,8 @@ impl MagicSock {
             relay.wanting_ping(Instant::now(), RELAY_REFRESH_LEAD)
         };
         let mut sent = 0;
-        for (peer, addr, vni) in due {
-            match self.send_relay_ping(peer, addr, vni).await {
+        for (peer, key, addr) in due {
+            match self.send_relay_ping(peer, key, addr).await {
                 Ok(true) => sent += 1,
                 Ok(false) => {}
                 Err(e) => tracing::debug!(error = %e, %addr, "relay refresh ping failed"),
@@ -3283,8 +3294,9 @@ impl MagicSock {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn confirm_relay_path_for_test(&self, peer: DiscoPublicKey, relay: SocketAddr, vni: u32) {
+        let server = DiscoPrivateKey::random().public_key();
         let endpoint = RelayServerEndpoint {
-            server_disco: DiscoPrivateKey::random().public_key(),
+            server_disco: server,
             client_disco: [self.our_disco.public_key(), peer],
             lamport_id: 1,
             vni,
@@ -3303,7 +3315,7 @@ impl MagicSock {
         path.note_answered(relay);
         path.note_ping_sent(tx_id, relay, now);
         path.note_pong(tx_id, now);
-        relay_paths.set_confirmed_addrs(peer, [relay], vni);
+        relay_paths.set_confirmed_addrs(peer, server, [relay], vni);
     }
 
     /// The one place the peer-relay leg writes to the socket.
@@ -3440,7 +3452,7 @@ impl MagicSock {
     /// relay message belongs to. While a bind handshake is still outstanding, both the pong branch
     /// and the ping-back half of the ping branch are keyed on the address whose challenge this node
     /// answered, which is upstream's own rule rather than this fork's — see
-    /// [`RelayBinding`] and [`handle_relay_pong`](Self::handle_relay_pong).
+    /// [`RelayBinding`](crate::relay::RelayBinding) and [`handle_relay_pong`](Self::handle_relay_pong).
     ///
     /// The interop cost of what is kept is nil in practice: the handshake only exists because a bind
     /// message already went to a routable address that passed `relay_addr_allowed`, so a real relay
@@ -6385,6 +6397,189 @@ mod tests {
         assert_eq!(to, fx.addr);
     }
 
+    /// The same peer behind another relay server, at `port` on loopback with `vni`.
+    fn other_server(fx: &RelayFixture, vni: u32, port: u16) -> RelayFixture {
+        RelayFixture {
+            server: DiscoPrivateKey::random(),
+            peer: fx.peer.clone(),
+            peer_node: fx.peer_node,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            vni,
+        }
+    }
+
+    /// Offer `fx`'s endpoint with `lamport` and return the generation of the bind it starts.
+    async fn offer_endpoint(
+        a: &MagicSock,
+        fx: &RelayFixture,
+        us: &DiscoPrivateKey,
+        sends: &mut RelaySendTapRx,
+        lamport: u64,
+    ) -> u32 {
+        let mut ep = fx.endpoint(us.public_key());
+        ep.lamport_id = lamport;
+        let mut offer = disco::seal_call_me_maybe_via(&fx.peer, &us.public_key(), &ep).unwrap();
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+        let (to, wire) = sends.try_recv().expect("a bind message must be sent");
+        assert_eq!(to, fx.addr);
+        let mut bind = expect_relay_frame(&wire, fx.vni, true);
+        match disco::open(&fx.server, &mut bind).unwrap() {
+            Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+            other => panic!("expected a bind message, got {other:?}"),
+        }
+    }
+
+    /// The rest of `fx`'s handshake: challenge, answer, relayed ping and its pong.
+    async fn finish_handshake(
+        a: &MagicSock,
+        fx: &RelayFixture,
+        us: &DiscoPrivateKey,
+        sends: &mut RelaySendTapRx,
+        generation: u32,
+    ) {
+        let mut challenge = fx.challenge(us.public_key(), fx.vni, generation, 0);
+        a.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+            .await;
+        drop(sends.try_recv().expect("an answer must be sent"));
+        let (to, wire) = sends.try_recv().expect("a relayed ping must be sent");
+        assert_eq!(to, fx.addr);
+        let mut ping = expect_relay_frame(&wire, fx.vni, false);
+        let tx_id = match disco::open(&fx.peer, &mut ping).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected a ping, got {other:?}"),
+        };
+        let mut pong = disco::seal_pong(&fx.peer, &us.public_key(), tx_id, fx.addr).unwrap();
+        a.handle_relay_disco(&mut pong, fx.addr, fx.vni, false)
+            .await;
+    }
+
+    /// Re-measure the path in use (`fx`'s) at `latency`.
+    fn measure_relay(a: &MagicSock, fx: &RelayFixture, tx: u8, latency: Duration) {
+        let now = Instant::now();
+        let mut relay = lock(&a.relay_paths);
+        let path = relay.get_mut(&fx.peer.public_key()).expect("a relay path");
+        assert!(path.note_ping_sent([tx; 12], fx.addr, now - latency));
+        assert!(path.note_pong([tx; 12], now).is_some());
+    }
+
+    /// The relay server of `peer`'s path in use.
+    fn relay_server_in_use(a: &MagicSock, peer: &DiscoPublicKey) -> Option<DiscoPublicKey> {
+        lock(&a.relay_paths)
+            .get(peer)
+            .map(|p| p.endpoint.server_disco)
+    }
+
+    /// Which peer relayed WireGuard data from `addr` on `vni` is handed up as.
+    async fn relayed_data_from(
+        a: &MagicSock,
+        addr: SocketAddr,
+        vni: u32,
+    ) -> Option<DiscoPublicKey> {
+        let wire = disco::geneve_encap_wireguard(vni, b"wireguard");
+        a.demux_datagram((PacketMut::from(&wire[..]), addr))
+            .await
+            .unwrap()
+            .map(|d| d.from_disco)
+    }
+
+    /// Codex review Major (round 2): two relay servers that hand out the same VNI. Go keys
+    /// handshake work by server and VNI and matches pongs by transaction id
+    /// (`relaymanager.go:759-775,658-663`, `magicsock.go:2425-2437`), so B's ping and pong belong
+    /// to B's handshake even while A, on the same VNI, is the path in use. B is faster, so it is
+    /// installed with its own server key and address; A keeps receiving. Before the fix B's
+    /// probes were recorded on A, so A's server key ended up paired with B's address.
+    #[tokio::test]
+    async fn two_relay_servers_on_the_same_vni_keep_their_own_handshakes() {
+        let us = DiscoPrivateKey::random();
+        let fx_a = RelayFixture::new(0x60);
+        let peer = fx_a.peer.public_key();
+        let (a, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&a, &fx_a, &us, &mut sends).await;
+        measure_relay(&a, &fx_a, 0xA1, Duration::from_millis(200));
+        while sends.try_recv().is_ok() {}
+
+        let fx_b = other_server(&fx_a, fx_a.vni, 41643);
+        let generation = offer_endpoint(&a, &fx_b, &us, &mut sends, 9).await;
+        finish_handshake(&a, &fx_b, &us, &mut sends, generation).await;
+
+        assert_eq!(
+            relay_server_in_use(&a, &peer),
+            Some(fx_b.server.public_key())
+        );
+        assert_eq!(a.relay_path(&peer), Some((fx_b.addr, fx_b.vni)));
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, Some(peer));
+        assert_eq!(
+            relayed_data_from(&a, fx_a.addr, fx_a.vni).await,
+            Some(peer),
+            "the peer may still send through A"
+        );
+    }
+
+    /// Codex review Major (round 2): each side picks its outbound relay on its own, so the peer
+    /// may send through a relay this node does not. Go hands such data to WireGuard to identify
+    /// (`magicsock.go:1984-2004`); here the relay path stays attributed instead. Both orders:
+    /// this node keeps A while the peer uses B, and this node moves to B while the peer stays on
+    /// A. Before the fix the path this node did not pick lost its attribution and the peer's
+    /// data through it was dropped.
+    #[tokio::test]
+    async fn peers_on_opposite_relays_still_receive_each_others_data() {
+        // This node keeps A (it measured A faster); the peer sends through B.
+        let us = DiscoPrivateKey::random();
+        let fx_a = RelayFixture::new(0x61);
+        let peer = fx_a.peer.public_key();
+        let (a, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&a, &fx_a, &us, &mut sends).await;
+        measure_relay(&a, &fx_a, 0xA1, Duration::ZERO);
+        while sends.try_recv().is_ok() {}
+        let fx_b = other_server(&fx_a, 0x62, 41644);
+        let generation = offer_endpoint(&a, &fx_b, &us, &mut sends, 9).await;
+        finish_handshake(&a, &fx_b, &us, &mut sends, generation).await;
+        assert_eq!(
+            a.relay_path(&peer),
+            Some((fx_a.addr, fx_a.vni)),
+            "we send through A"
+        );
+        assert_eq!(relayed_data_from(&a, fx_a.addr, fx_a.vni).await, Some(peer));
+        assert_eq!(
+            relayed_data_from(&a, fx_b.addr, fx_b.vni).await,
+            Some(peer),
+            "the peer's data through B is still delivered"
+        );
+        // The peer keeps B alive with its own pings; they are answered through B.
+        while sends.try_recv().is_ok() {}
+        let mut ping =
+            disco::seal_ping(&fx_b.peer, fx_b.peer_node, &us.public_key(), [0x77; 12]).unwrap();
+        a.handle_relay_disco(&mut ping, fx_b.addr, fx_b.vni, false)
+            .await;
+        let (to, _) = sends
+            .try_recv()
+            .expect("the peer's ping through B is ponged");
+        assert_eq!(to, fx_b.addr);
+
+        // This node moves to B (A measured slow); the peer stays on A.
+        let us = DiscoPrivateKey::random();
+        let fx_a = RelayFixture::new(0x63);
+        let peer = fx_a.peer.public_key();
+        let (a, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&a, &fx_a, &us, &mut sends).await;
+        measure_relay(&a, &fx_a, 0xA1, Duration::from_millis(200));
+        while sends.try_recv().is_ok() {}
+        let fx_b = other_server(&fx_a, 0x64, 41645);
+        let generation = offer_endpoint(&a, &fx_b, &us, &mut sends, 9).await;
+        finish_handshake(&a, &fx_b, &us, &mut sends, generation).await;
+        assert_eq!(
+            a.relay_path(&peer),
+            Some((fx_b.addr, fx_b.vni)),
+            "we send through B"
+        );
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, Some(peer));
+        assert_eq!(
+            relayed_data_from(&a, fx_a.addr, fx_a.vni).await,
+            Some(peer),
+            "the peer's data through A is still delivered"
+        );
+    }
+
     /// End-to-end peer relay: a `CallMeMaybeVia` over DERP, the 3-way bind handshake with the
     /// relay server, a relayed ping/pong with the peer, and then WireGuard data taking the relay
     /// path — asserted on the exact bytes this node puts on the wire at every step.
@@ -6605,7 +6800,7 @@ mod tests {
         let (a, mut sends) = relay_client(&our_disco).await;
 
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni, Instant::now()),
             None,
             "an unconfirmed endpoint attributes nothing"
         );
@@ -6613,11 +6808,11 @@ mod tests {
         confirm_relay_path(&a, &fx, &our_disco, &mut sends).await;
 
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni, Instant::now()),
             Some(peer_pub)
         );
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni + 1),
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni + 1, Instant::now()),
             None,
             "the VNI is part of the attribution key"
         );
@@ -7164,7 +7359,9 @@ mod tests {
 
         // A refresh ping through the confirmed address...
         assert!(
-            a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+                .await
+                .unwrap(),
             "the refresh ping must go out"
         );
         let (ping_to, wire) = sends.try_recv().expect("a relayed ping must be sent");
@@ -7194,14 +7391,14 @@ mod tests {
             "the refresh pong confirms the path it answers, whatever address it arrived from"
         );
         {
-            let relay = lock(&a.relay_paths);
+            let mut relay = lock(&a.relay_paths);
             assert_eq!(
-                relay.peer_for_addr(observed, fx.vni),
+                relay.peer_for_addr(observed, fx.vni, Instant::now()),
                 Some(peer_pub),
                 "the observed source attributes inbound relayed data"
             );
             assert_eq!(
-                relay.peer_for_addr(fx.addr, fx.vni),
+                relay.peer_for_addr(fx.addr, fx.vni, Instant::now()),
                 Some(peer_pub),
                 "so does the address we send through"
             );
@@ -7261,7 +7458,7 @@ mod tests {
             "a pong from an address that did not challenge us must not complete the handshake"
         );
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(stranger, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(stranger, fx.vni, Instant::now()),
             None,
             "and must attribute no inbound data to itself"
         );
@@ -7278,9 +7475,9 @@ mod tests {
             .await;
         assert_eq!(a.relay_path(&peer_pub), None, "it confirms nothing either");
         {
-            let relay = lock(&a.relay_paths);
-            assert_eq!(relay.peer_for_addr(imposter, fx.vni), None);
-            assert_eq!(relay.peer_for_addr(fx.addr, fx.vni), None);
+            let mut relay = lock(&a.relay_paths);
+            assert_eq!(relay.peer_for_addr(imposter, fx.vni, Instant::now()), None);
+            assert_eq!(relay.peer_for_addr(fx.addr, fx.vni, Instant::now()), None);
         }
 
         // The challenger's own pong, with the same transaction id, still completes it: the stray
@@ -7421,7 +7618,9 @@ mod tests {
             // A refresh ping through the confirmed address, answered from a fresh source port.
             let observed: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             assert!(
-                a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap(),
+                a.send_relay_ping(peer, (fx.server.public_key(), fx.vni), fx.addr)
+                    .await
+                    .unwrap(),
                 "the refresh ping must go out"
             );
             let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
@@ -7435,20 +7634,20 @@ mod tests {
             a.handle_relay_disco(&mut pong, observed, fx.vni, false)
                 .await;
 
-            let relay = lock(&a.relay_paths);
+            let mut relay = lock(&a.relay_paths);
             assert_eq!(
-                relay.peer_for_addr(observed, fx.vni),
+                relay.peer_for_addr(observed, fx.vni, Instant::now()),
                 Some(peer),
                 "the source we just observed must attribute"
             );
             assert_eq!(
-                relay.peer_for_addr(fx.addr, fx.vni),
+                relay.peer_for_addr(fx.addr, fx.vni, Instant::now()),
                 Some(peer),
                 "so must the address we send through"
             );
             if let Some(stale) = previous.replace(observed) {
                 assert_eq!(
-                    relay.peer_for_addr(stale, fx.vni),
+                    relay.peer_for_addr(stale, fx.vni, Instant::now()),
                     None,
                     "a source port the relay has stopped using must stop attributing"
                 );
@@ -8005,7 +8204,9 @@ mod tests {
         // the observed source is attributed separately.
         let incumbent_src: SocketAddr = "127.0.0.1:50001".parse().unwrap();
         assert!(
-            a.send_relay_ping(peer, fx.addr, fx.vni).await.unwrap(),
+            a.send_relay_ping(peer, (fx.server.public_key(), fx.vni), fx.addr)
+                .await
+                .unwrap(),
             "the refresh ping must go out"
         );
         let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
@@ -8018,7 +8219,7 @@ mod tests {
         a.handle_relay_disco(&mut pong, incumbent_src, fx.vni, false)
             .await;
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(incumbent_src, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(incumbent_src, fx.vni, Instant::now()),
             Some(peer),
             "the confirmed path's observed source attributes"
         );
@@ -8046,20 +8247,20 @@ mod tests {
             Some((fx.addr, fx.vni)),
             "a slower rival must not take over the path"
         );
-        let relay = lock(&a.relay_paths);
+        let mut relay = lock(&a.relay_paths);
         assert_eq!(
-            relay.peer_for_addr(incumbent_src, fx.vni),
+            relay.peer_for_addr(incumbent_src, fx.vni, Instant::now()),
             Some(peer),
             "the confirmed path's observed source must survive a rival's pong: it is where the \
              relayed WireGuard actually arrives"
         );
         assert_eq!(
-            relay.peer_for_addr(fx.addr, fx.vni),
+            relay.peer_for_addr(fx.addr, fx.vni, Instant::now()),
             Some(peer),
             "so must the address we send through"
         );
         assert_eq!(
-            relay.peer_for_addr(rival_src, fx.vni),
+            relay.peer_for_addr(rival_src, fx.vni, Instant::now()),
             None,
             "the source of a pong for an address we do not send through carries no data"
         );
@@ -8110,10 +8311,16 @@ mod tests {
             "a relayed pong that matched an outstanding ping is solicited"
         );
         assert_eq!(a.relay_path(&peer), Some((rival, fx.vni)));
-        let relay = lock(&a.relay_paths);
-        assert_eq!(relay.peer_for_addr(rival, fx.vni), Some(peer));
-        assert_eq!(relay.peer_for_addr(rival_src, fx.vni), Some(peer));
-        assert_eq!(relay.peer_for_addr(fx.addr, fx.vni), None);
+        let mut relay = lock(&a.relay_paths);
+        assert_eq!(
+            relay.peer_for_addr(rival, fx.vni, Instant::now()),
+            Some(peer)
+        );
+        assert_eq!(
+            relay.peer_for_addr(rival_src, fx.vni, Instant::now()),
+            Some(peer)
+        );
+        assert_eq!(relay.peer_for_addr(fx.addr, fx.vni, Instant::now()), None);
     }
 
     /// Re-date the relay path's confirmation to `at`, so its trust runs `TRUST_DURATION` from there
@@ -8254,11 +8461,17 @@ mod tests {
         assert_eq!(a.relay_path(&peer), Some((relay, 7)));
         assert_eq!(a.best_addr(&peer), None);
         assert!(a.has_send_path(&peer));
-        assert_eq!(lock(&a.relay_paths).peer_for_addr(relay, 7), Some(peer));
+        assert_eq!(
+            lock(&a.relay_paths).peer_for_addr(relay, 7, Instant::now()),
+            Some(peer)
+        );
 
         a.confirm_relay_path_for_test(peer, relay, 8);
         assert_eq!(a.relay_path(&peer), Some((relay, 8)), "a reseed replaces");
-        assert_eq!(lock(&a.relay_paths).peer_for_addr(relay, 7), None);
+        assert_eq!(
+            lock(&a.relay_paths).peer_for_addr(relay, 7, Instant::now()),
+            None
+        );
 
         a.confirm_direct_path_for_test(peer, direct);
         assert_eq!(a.best_addr(&peer), Some(direct));
@@ -8283,7 +8496,7 @@ mod tests {
         a.retain_peers(&std::collections::HashSet::from([peer]));
         assert!(a.has_send_path(&peer), "a live key keeps its relay entry");
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni, Instant::now()),
             Some(peer)
         );
 
@@ -8292,7 +8505,7 @@ mod tests {
         assert!(!a.has_send_path(&peer));
         assert!(lock(&a.relay_paths).get(&peer).is_none());
         assert_eq!(
-            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni),
+            lock(&a.relay_paths).peer_for_addr(fx.addr, fx.vni, Instant::now()),
             None,
             "the (addr, VNI) attribution is retired with the path"
         );
@@ -12127,7 +12340,9 @@ mod tests {
         let (to, _) = sends.try_recv().expect("the relay path must carry data");
         assert_eq!(to, fx.addr, "data goes through the relay server");
         assert!(
-            a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+                .await
+                .unwrap(),
             "precondition: the relay refresh ping goes out with no attribute set"
         );
         drop(sends.try_recv().expect("that refresh ping is on the wire"));
@@ -12143,7 +12358,9 @@ mod tests {
         );
 
         assert!(
-            !a.send_relay_ping(peer_pub, fx.addr, fx.vni).await.unwrap(),
+            !a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+                .await
+                .unwrap(),
             "and the relay refresh ping reports 'not sent' rather than erroring or counting itself"
         );
         assert!(
@@ -12363,9 +12580,13 @@ mod tests {
         let new = ts_keys::NodePrivateKey::random().public_key();
         a.set_node_key(new);
         assert!(
-            a.send_relay_ping(fx.peer.public_key(), fx.addr, fx.vni)
-                .await
-                .unwrap()
+            a.send_relay_ping(
+                fx.peer.public_key(),
+                (fx.server.public_key(), fx.vni),
+                fx.addr
+            )
+            .await
+            .unwrap()
         );
         let (_, wire) = sends.try_recv().expect("a relayed ping must be sent");
         let ping = expect_relay_frame(&wire, fx.vni, false);
