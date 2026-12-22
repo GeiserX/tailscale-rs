@@ -361,12 +361,22 @@ ts_tls_util.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 
-# The control server of `tests/server_listen.rs`: the responder side of the Noise handshake. All
-# are already in the graph, as dependencies of `ts_control`.
+# The fake servers of `tests/e2e` and `tests/server_listen.rs`: the responder's half of the Noise
+# handshake, a TLS listener with a self-signed certificate, and the DERP key exchange. All of these
+# are already in the workspace graph, and none reaches a shipped build.
+base64.workspace = true
+bytes.workspace = true
+crypto_box.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 noise-protocol = "0.2"
 noise-rust-crypto = "0.6"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+sha2.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-util = { workspace = true, features = ["codec", "io", "io-util"] }
 ts_control_noise.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

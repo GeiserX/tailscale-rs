@@ -315,6 +315,8 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
 
     env:
+      # The tests start devices, which need this acknowledgement.
+      TS_RS_EXPERIMENT: this_is_unstable_software
       COMMON_FLAGS: --all-features --workspace
       CARGO_BUILD_TARGET: ${{ matrix.target.triple }}
       is_windows_gnu: ${{ endsWith(matrix.target.triple, '-windows-gnu') }}

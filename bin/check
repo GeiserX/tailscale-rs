@@ -14,6 +14,9 @@ set -euo pipefail
 SCOPE_NO_WS=${SCOPE:-}
 readonly SCOPE=${@:---workspace}
 
+# Some tests start devices, which need this acknowledgement.
+export TS_RS_EXPERIMENT=this_is_unstable_software
+
 # Format with the SAME toolchain the gating CI job uses (the `rust` workflow's hosted-test job,
 # which runs `cargo fmt --all -- --check` under the `rust-toolchain.toml` channel) — never the
 # ambient `+nightly`. `.rustfmt.toml` sets nightly-only options (`imports_granularity`,

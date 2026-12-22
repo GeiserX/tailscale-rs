@@ -1,0 +1,29 @@
+//! End-to-end tests of whole [`tailscale::Device`]s inside one process.
+//!
+//! Each test starts a fake control server ([`control`]) and a fake DERP server ([`derp`]) on
+//! 127.0.0.1, then joins real devices to them. Nothing leaves the machine. The fakes speak the wire
+//! protocols with their own code, so a mistake in the client's framing cannot hide itself.
+//!
+//! Like every program that uses the engine, they need `TS_RS_EXPERIMENT=this_is_unstable_software` in
+//! the environment.
+//!
+//! The tests wait for events. [`within`] only stops a broken test from hanging.
+
+// Later tests use the rest of the fakes.
+#[allow(dead_code)]
+mod control;
+#[allow(dead_code)]
+mod derp;
+mod nodes;
+
+use core::{future::Future, time::Duration};
+
+/// The limit for one step. It is a hang guard: no test depends on how long a step takes.
+const HANG: Duration = Duration::from_secs(60);
+
+/// Wait for `step`, and fail with `what` if it hangs.
+async fn within<F: Future>(what: &str, step: F) -> F::Output {
+    tokio::time::timeout(HANG, step)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
