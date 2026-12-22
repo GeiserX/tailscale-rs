@@ -790,8 +790,7 @@ impl Node {
     /// `tailcfg.CapabilityFileSharing`). Gates [`Node::can_share_files`].
     const CAP_FILE_SHARING: &'static str = "https://tailscale.com/cap/file-sharing";
 
-    /// The capability marking a **peer** as an explicit Taildrop send target even across owners (Go
-    /// `tailcfg.PeerCapabilityFileSharingTarget`). Checked by [`Node::is_file_sharing_target`].
+    /// The node attribute read by the deprecated [`Node::is_file_sharing_target`].
     const CAP_FILE_SHARING_TARGET: &'static str = "tailscale.com/cap/file-sharing-target";
 
     /// Report whether this node may send Taildrop files — i.e. the admin has enabled file sharing for
@@ -801,9 +800,15 @@ impl Node {
         self.has_node_attr(Self::CAP_FILE_SHARING)
     }
 
-    /// Report whether this **peer** is an explicit Taildrop send target via ACL caps (Go
-    /// `PeerHasCap(p, PeerCapabilityFileSharingTarget)`) — the cross-owner path that lets a peer owned
-    /// by a different user still be a valid target.
+    /// Report whether this peer's node attributes hold `tailscale.com/cap/file-sharing-target`.
+    ///
+    /// Go does not read a node attribute here: `PeerHasCap(p, PeerCapabilityFileSharingTarget)`
+    /// asks the packet filter for the peer capability `https://tailscale.com/cap/file-sharing-target`
+    /// from each of the peer's addresses (`ipn/ipnlocal/node_backend.go:531-548`). The runtime's
+    /// `file_targets` now does that.
+    #[deprecated(
+        note = "Taildrop targets come from the packet filter's peer capability, not a node attribute; use the runtime's file_targets"
+    )]
     pub fn is_file_sharing_target(&self) -> bool {
         self.has_node_attr(Self::CAP_FILE_SHARING_TARGET)
     }
@@ -2948,6 +2953,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn is_file_sharing_target_gated_on_peer_capability() {
         let mut n = node("peer", Some("ts.net"));
         assert!(
