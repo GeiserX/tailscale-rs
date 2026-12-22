@@ -523,6 +523,31 @@ impl DataplaneActor {
         self.dataplane.send_via_derp(peer, packets).await
     }
 
+    /// Register a waiter for a TSMP pong authenticated from `peer_id` with `pong.src == expected_src`,
+    /// `pong.dst == expected_dst`, and `pong.data == data` (Go `setTSMPPongCallback`,
+    /// `wgengine/userspace.go:1426-1436`). Dropping the returned waiter frees the entry.
+    #[message]
+    pub fn register_tsmp_ping(
+        &self,
+        peer_id: PeerId,
+        expected_src: core::net::IpAddr,
+        expected_dst: core::net::IpAddr,
+        data: [u8; 8],
+    ) -> (ts_dataplane::async_tokio::TsmpPingWaiter,) {
+        (self
+            .dataplane
+            .register_tsmp_ping(peer_id, expected_src, expected_dst, data),)
+    }
+
+    /// Inject an engine-generated outbound IP packet directly into WireGuard routing (Go
+    /// `tstun.Wrapper.InjectOutbound`, `net/tstun/wrap.go:1512-1520`), counting it as datapath
+    /// activity (Go `net/tstun/wrap.go:1144`).
+    #[message]
+    pub async fn inject_outbound(&self, packet: PacketMut) {
+        self.datapath_activity.note_send();
+        self.dataplane.inject_outbound(packet).await;
+    }
+
     /// Look up the WireGuard peer that currently routes outbound packets to `ip`, if any
     /// (Go `routeMgr.Outbound().LookupPrefixLPM`, used by `LocalBackend.PeerForIP`,
     /// `ipn/ipnlocal/resolve.go:183-196`).
@@ -554,6 +579,15 @@ impl kameo::Actor for DataplaneActor {
         let persistent_keepalive_interval = env.persistent_keepalive_interval;
         let datapath_activity = env.datapath_activity.clone();
         let peer_activity = env.peer_activity.clone();
+
+        // Go `tstun.Wrapper.noteActivity` (`net/tstun/wrap.go:1154`): an automatic TSMP pong
+        // counts as datapath activity.
+        {
+            let act = datapath_activity.clone();
+            dataplane
+                .set_activity_hook(Arc::new(move || act.note_send()))
+                .await;
+        }
 
         // Go `tstun.Wrapper.PeerAPIPort`. The dataplane reads it for one thing: an inbound SYN to
         // the peerAPI port that the ACL drops must not be answered with a TSMP rejected-connection
@@ -746,12 +780,18 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
         };
 
         let self_addrs = advertisement_self_addrs(node);
+        let peerapi_addrs: Vec<core::net::IpAddr> = node
+            .addresses
+            .iter()
+            .filter(|p| p.prefix_len() == p.max_prefix_len())
+            .map(|p| p.addr())
+            .collect();
+        let mut dp = self.dataplane.inner().await;
+        dp.peerapi_addrs = peerapi_addrs;
         if self_addrs == self.disco_advertisement.self_addrs {
             return;
         }
         self.disco_advertisement.self_addrs = self_addrs;
-
-        let mut dp = self.dataplane.inner().await;
         dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
 
         tracing::trace!("applied self addresses for TSMP disco-key advertisement");

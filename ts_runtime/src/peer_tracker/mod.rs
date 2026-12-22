@@ -1193,6 +1193,12 @@ mod msg_impl {
                 .map(|(_id, node)| node.clone())
         }
 
+        /// Look up a peer's dataplane [`PeerId`] by its control node ID.
+        #[message]
+        pub fn peer_id_by_control_id(&self, id: ts_control::NodeId) -> Option<PeerId> {
+            self.node.peers().get(&id).map(|(pid, _)| pid)
+        }
+
         /// Look up a peer by its dataplane [`PeerId`]. Answers immediately, with `None` when no
         /// live peer holds `id`.
         #[message]

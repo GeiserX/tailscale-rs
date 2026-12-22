@@ -54,6 +54,11 @@ impl Router {
             .into_group_map()
     }
 
+    /// Whether `addr` is routed to a local overlay transport.
+    pub fn accepts(&self, addr: std::net::IpAddr) -> bool {
+        matches!(self.table.lookup(addr), Some(RouteAction::ToOverlay(_)))
+    }
+
     /// Replaces the router's current routes with the provided ones.
     ///
     /// Returns the previous set of routes.

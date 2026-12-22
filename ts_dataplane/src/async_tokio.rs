@@ -1,8 +1,18 @@
 //! The packet processing dataplane, as a tokio task.
 
-use std::{collections::HashMap, convert::Infallible, ops::DerefMut, sync::atomic::AtomicU32};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::IpAddr,
+    ops::DerefMut,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
@@ -27,6 +37,51 @@ pub type DataplaneToUnderlay = mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>;
 
 /// Queue for packets entering the data plane "up" from an underlay transport.
 pub type DataplaneFromUnderlay = mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>)>;
+
+/// Key binding an in-flight TSMP ping waiter to its authenticated peer, both endpoints, and
+/// token.
+type TsmpWaiterKey = (PeerId, IpAddr, IpAddr, [u8; 8]);
+type TsmpWaiterMap =
+    std::sync::Mutex<HashMap<TsmpWaiterKey, (u64, oneshot::Sender<ts_packet::tsmp::TsmpPong>)>>;
+
+/// Waiter for an in-flight TSMP ping ([`DataPlane::register_tsmp_ping`]).
+///
+/// Holds a [`Weak`] reference to the dataplane's waiter table so dropping [`DataPlane`]
+/// immediately drops all pending senders and wakes every waiter. Dropping this handle
+/// removes only its own registration token, so a later registration under the same key is never
+/// evicted.
+pub struct TsmpPingWaiter {
+    waiters: Weak<TsmpWaiterMap>,
+    count: Weak<AtomicUsize>,
+    key: TsmpWaiterKey,
+    token: u64,
+    rx: oneshot::Receiver<ts_packet::tsmp::TsmpPong>,
+}
+
+impl TsmpPingWaiter {
+    /// Await the matching TSMP pong, bounded by `timeout`.
+    pub async fn wait(mut self, timeout: Duration) -> Option<ts_packet::tsmp::TsmpPong> {
+        match tokio::time::timeout(timeout, &mut self.rx).await {
+            Ok(Ok(pong)) => Some(pong),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for TsmpPingWaiter {
+    fn drop(&mut self) {
+        if let Some(waiters) = self.waiters.upgrade()
+            && let Ok(mut map) = waiters.lock()
+        {
+            let removed = matches!(map.get(&self.key), Some((t, _)) if *t == self.token)
+                && map.remove(&self.key).is_some();
+            drop(map);
+            if removed && let Some(count) = self.count.upgrade() {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 /// A disco key a peer advertised over TSMP, paired with the WireGuard peer that sent it. See
 /// [`crate::InboundResult::learned_disco_keys`].
@@ -55,6 +110,11 @@ pub struct DataPlane {
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
+
+    /// Waiters for in-flight TSMP pings, keyed by `(peer_id, expected_src, expected_dst, data)`.
+    tsmp_waiters: Arc<TsmpWaiterMap>,
+    tsmp_waiter_count: Arc<AtomicUsize>,
+    next_waiter_token: AtomicU64,
 }
 
 struct CoreState {
@@ -94,7 +154,23 @@ impl DataPlane {
             mpsc::channel(BOUNDED_OVERLAY_INPUT_CAPACITY);
         let (underlay_down, underlay_up) = mpsc::unbounded_channel();
 
-        let sync = crate::DataPlane::new(my_key);
+        let mut sync = crate::DataPlane::new(my_key);
+        let tsmp_waiters: Arc<TsmpWaiterMap> = Default::default();
+        let tsmp_waiter_count = Arc::new(AtomicUsize::new(0));
+        let hook_waiters = Arc::downgrade(&tsmp_waiters);
+        let hook_count = Arc::clone(&tsmp_waiter_count);
+        sync.tsmp_pong_hook = Some(Arc::new(move |peer_id, pong| {
+            if hook_count.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            if let Some(waiters) = hook_waiters.upgrade()
+                && let Ok(mut map) = waiters.lock()
+                && let Some((_, tx)) = map.remove(&(peer_id, pong.src, pong.dst, pong.data))
+            {
+                hook_count.fetch_sub(1, Ordering::Relaxed);
+                let _ = tx.send(pong);
+            }
+        }));
 
         Self {
             underlay_down,
@@ -105,6 +181,10 @@ impl DataPlane {
             next_underlay_transport: Default::default(),
 
             transports_changed: tokio::sync::Notify::new(),
+
+            tsmp_waiters,
+            tsmp_waiter_count,
+            next_waiter_token: AtomicU64::new(1),
 
             core_state: Mutex::new(CoreState {
                 sync,
@@ -312,6 +392,64 @@ impl DataPlane {
         };
 
         dispatch(&core, to_peers, to_local, learned_disco_keys).await;
+    }
+
+    /// Register a waiter for a TSMP pong authenticated from `peer_id` with `pong.src == expected_src`,
+    /// `pong.dst == expected_dst`, and `pong.data == data`.
+    ///
+    /// Register before calling [`inject_outbound`](Self::inject_outbound) so a fast pong cannot
+    /// race ahead of registration. Dropping the returned [`TsmpPingWaiter`] frees only its own
+    /// registration token, and dropping this [`DataPlane`] immediately wakes the waiter.
+    #[doc(hidden)]
+    pub fn register_tsmp_ping(
+        &self,
+        peer_id: PeerId,
+        expected_src: IpAddr,
+        expected_dst: IpAddr,
+        data: [u8; 8],
+    ) -> TsmpPingWaiter {
+        let (tx, rx) = oneshot::channel();
+        let key = (peer_id, expected_src, expected_dst, data);
+        let token = self.next_waiter_token.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.tsmp_waiters.lock()
+            && map.insert(key, (token, tx)).is_none()
+        {
+            self.tsmp_waiter_count.fetch_add(1, Ordering::Relaxed);
+        }
+        TsmpPingWaiter {
+            waiters: Arc::downgrade(&self.tsmp_waiters),
+            count: Arc::downgrade(&self.tsmp_waiter_count),
+            key,
+            token,
+            rx,
+        }
+    }
+
+    /// Whether the TSMP ping waiter registry is empty. Test-observability only.
+    #[doc(hidden)]
+    pub fn tsmp_waiters_is_empty(&self) -> bool {
+        self.tsmp_waiters
+            .lock()
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Install a callback invoked when the dataplane automatically injects an outbound TSMP pong
+    /// (Go `net/tstun/wrap.go:1154`).
+    #[doc(hidden)]
+    pub async fn set_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.core_state.lock().await.sync.set_activity_hook(hook);
+    }
+
+    /// Inject an engine-generated outbound IP packet (such as a TSMP ping or ICMP echo request)
+    /// directly into WireGuard routing (Go `tstun.Wrapper.InjectOutbound`).
+    #[doc(hidden)]
+    pub async fn inject_outbound(&self, packet: PacketMut) {
+        let mut core = self.core_state.lock().await;
+        let OutboundResult { to_peers, loopback } = core.sync.inject_outbound(packet);
+        dispatch(&core, Some(to_peers), Some(loopback), Vec::new()).await;
+        drop(core);
+        self.transports_changed.notify_one();
     }
 
     /// Process WireGuard packets an underlay received from a source it could not attribute to
@@ -685,5 +823,45 @@ mod tests {
         for _ in 0..4 {
             assert!(unbounded_tx.send(batch()).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn tsmp_waiter_timeout_cancel_duplicate_and_drop_owner() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let src: IpAddr = "100.64.0.1".parse().unwrap();
+        let dst: IpAddr = "100.64.0.2".parse().unwrap();
+
+        let w1 = dp.register_tsmp_ping(PeerId(1), dst, src, *b"timeout1");
+        assert!(!dp.tsmp_waiters_is_empty());
+        assert!(w1.wait(Duration::from_millis(15)).await.is_none());
+        assert!(dp.tsmp_waiters_is_empty());
+
+        let w2 = dp.register_tsmp_ping(PeerId(1), dst, src, *b"cancel02");
+        assert!(!dp.tsmp_waiters_is_empty());
+        drop(w2);
+        assert!(dp.tsmp_waiters_is_empty());
+
+        // Duplicate key registration followed by dropping the first guard must NOT evict the
+        // second waiter.
+        let first = dp.register_tsmp_ping(PeerId(1), dst, src, *b"dupkey01");
+        let second = dp.register_tsmp_ping(PeerId(1), dst, src, *b"dupkey01");
+        drop(first);
+        assert!(
+            !dp.tsmp_waiters_is_empty(),
+            "dropping older guard must not remove newer registration"
+        );
+        drop(second);
+        assert!(dp.tsmp_waiters_is_empty());
+
+        // Dropping DataPlane immediately wakes pending waiters.
+        let pending = dp.register_tsmp_ping(PeerId(1), dst, src, *b"dropownr");
+        drop(dp);
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            pending.wait(Duration::from_secs(60)),
+        )
+        .await
+        .expect("TSMP waiter must wake promptly when DataPlane is dropped");
+        assert!(res.is_none());
     }
 }

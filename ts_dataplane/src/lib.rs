@@ -708,7 +708,16 @@ struct InboundHarvest {
     /// IP packets, each addressed to the peer whose packet was dropped. The caller encrypts and
     /// queues them (Go `tstun.Wrapper.InjectOutbound`).
     rejects_to_send: Vec<(PeerId, PacketMut)>,
+    /// TSMP pong replies *this* node is sending back for inbound TSMP pings (Go
+    /// `tstun.Wrapper.injectOutboundPong`, `net/tstun/wrap.go:1154-1160, 1490-1510`).
+    tsmp_pongs_to_send: Vec<(PeerId, PacketMut)>,
 }
+
+/// Internal callback invoked when a valid inbound TSMP pong arrives (Go `OnTSMPPongReceived`,
+/// `net/tstun/wrap.go:1165-1169`). Delivered internally without adding a public field to
+/// [`InboundResult`].
+pub(crate) type TsmpPongHook =
+    Arc<dyn Fn(PeerId, ts_packet::tsmp::TsmpPong) + Send + Sync>;
 
 /// The TSMP rejected-connection message to send back for an inbound packet the filter just
 /// dropped, marshalled into a complete IP packet — or `None` when this drop must stay silent.
@@ -826,9 +835,35 @@ fn tsmp_reject_for_drop(
 /// Go reaches the same peer the long way round, looking the advertisement's source IP up in the
 /// netmap (`wgengine.userspaceEngine.peerForIP`). Either way a peer can only advertise a key for
 /// *itself*: it cannot speak for another peer.
+#[cfg(test)]
 fn filter_inbound_from_peer(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
     flows: &mut flowtrack::FlowCache,
+    peer_id: PeerId,
+    packets: &mut Vec<PacketMut>,
+    reject_cfg: RejectConfig,
+    harvest: &mut InboundHarvest,
+) {
+    filter_inbound_from_peer_with_router(
+        filter,
+        flows,
+        None,
+        &[],
+        None,
+        peer_id,
+        packets,
+        reject_cfg,
+        harvest,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_inbound_from_peer_with_router(
+    filter: &(dyn ts_packetfilter::Filter + Send + Sync),
+    flows: &mut flowtrack::FlowCache,
+    or_in: Option<&or::inbound::Router>,
+    peerapi_addrs: &[std::net::IpAddr],
+    tsmp_pong_hook: Option<&TsmpPongHook>,
     peer_id: PeerId,
     packets: &mut Vec<PacketMut>,
     reject_cfg: RejectConfig,
@@ -1087,6 +1122,47 @@ fn filter_inbound_from_peer(
                 _ => (0, 0),
             },
         };
+
+        // TSMP ping & pong (Go `tstun.Wrapper.filterPacketInboundFromWireGuard`,
+        // `net/tstun/wrap.go:1154-1169, 1490-1510`). Both are checked against `or_in` (this node's
+        // accepted local destinations) and `inbound_filter_verdict` (rejecting multicast,
+        // link-local and fragmented packets); `src_filter_in` has already verified `src` belongs
+        // to `peer_id`. Each ping yields at most one pong and is consumed silently.
+        //
+        // PeerAPI port is included ONLY when `dst` is an exact own address in `peerapi_addrs`
+        // (Go `LocalBackend.GetPeerAPIPort`, `ipn/ipnlocal/local.go:5968-5973`); forwarded subnet
+        // addresses still answer the TSMP ping as Go does, with `peer_api_port = 0`.
+        if proto == IpProto::TSMP {
+            if let Some(ping) = ts_packet::tsmp::TsmpPing::parse(bytes) {
+                let src_sa = std::net::SocketAddr::new(src, 0);
+                let dst_sa = std::net::SocketAddr::new(dst, 0);
+                if or_in.is_some_and(|r| r.accepts(dst))
+                    && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                {
+                    let port = if dst.is_ipv4() && peerapi_addrs.contains(&dst) {
+                        reject_cfg.peerapi_port.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Ok(wire) = ping.pong(port).marshal() {
+                        harvest.tsmp_pongs_to_send.push((peer_id, wire.into()));
+                    }
+                }
+                return false;
+            }
+            if let Some(pong) = ts_packet::tsmp::TsmpPong::parse(bytes) {
+                if let Some(hook) = tsmp_pong_hook {
+                    let src_sa = std::net::SocketAddr::new(src, 0);
+                    let dst_sa = std::net::SocketAddr::new(dst, 0);
+                    if or_in.is_some_and(|r| r.accepts(dst))
+                        && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                    {
+                        hook(peer_id, pong);
+                    }
+                }
+                return false;
+            }
+        }
 
         // TSMP disco-key advertisement (Go `packet.TSMPDiscoKeyAdvertisement`,
         // upstream capability version 144). Go handles TSMP in
@@ -1612,10 +1688,23 @@ pub struct DataPlane {
     /// dataplane actor.
     pub peerapi_port: Option<u16>,
 
+    /// Exact own tailnet addresses on which this node serves PeerAPI (Go `LocalBackend.peerAPIPorts`,
+    /// `ipn/ipnlocal/local.go:5968-5973`). A TSMP pong includes `peerapi_port` only when the
+    /// ping's destination is in this list; forwarded subnet addresses report `0`.
+    pub peerapi_addrs: Vec<std::net::IpAddr>,
+
     /// Go `tstun.Wrapper.disableTSMPRejected`: when `true`, an ACL drop tells the peer nothing.
     /// `false` (the default) is upstream's default and the interoperable one — a Go peer expects
     /// to be told.
     pub disable_tsmp_rejected: bool,
+
+    /// Internal hook for delivering inbound TSMP pongs without adding a public field to
+    /// [`InboundResult`].
+    pub(crate) tsmp_pong_hook: Option<TsmpPongHook>,
+
+    /// Optional hook stamped when the dataplane automatically injects an outbound TSMP pong
+    /// (Go `tstun.Wrapper.noteActivity`, `net/tstun/wrap.go:1154`).
+    pub(crate) activity_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DataPlane {
@@ -1636,8 +1725,18 @@ impl DataPlane {
             flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
             peerapi_port: None,
+            peerapi_addrs: Vec::new(),
             disable_tsmp_rejected: false,
+            tsmp_pong_hook: None,
+            activity_hook: None,
         }
+    }
+
+    /// Install a callback invoked when the dataplane automatically injects an outbound TSMP pong
+    /// (Go `net/tstun/wrap.go:1154`).
+    #[doc(hidden)]
+    pub fn set_activity_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.activity_hook = Some(hook);
     }
 
     /// Processes packets originating from the local device.
@@ -1683,6 +1782,38 @@ impl DataPlane {
             to_wireguard,
             loopback,
         } = self.or_out.route(packets);
+
+        let to_wireguard = to_wireguard
+            .into_iter()
+            .map(|(k, v)| (ts_tunnel::PeerId(k.0), v))
+            .collect::<Vec<_>>();
+
+        let ts_tunnel::SendResult {
+            to_peers: encrypted,
+        } = self.wireguard.send(to_wireguard);
+
+        let to_peers =
+            self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+
+        if let Some(next) = self.wireguard.next_event()
+            && let Some(prev) = self
+                .wg_next
+                .replace(self.events.add(next, Subsystem::Wireguard))
+        {
+            prev.cancel();
+        }
+
+        OutboundResult { to_peers, loopback }
+    }
+
+    /// Inject an engine-generated outbound IP packet (such as a TSMP ping or ICMP echo request)
+    /// directly into WireGuard routing, bypassing `process_outbound`'s host-TSMP drop (Go
+    /// `tstun.Wrapper.InjectOutbound`, `net/tstun/wrap.go:1512-1520`, `wgengine/userspace.go:1422`).
+    pub fn inject_outbound(&mut self, packet: PacketMut) -> OutboundResult {
+        let or::outbound::Result {
+            to_wireguard,
+            loopback,
+        } = self.or_out.route([packet]);
 
         let to_wireguard = to_wireguard
             .into_iter()
@@ -1832,9 +1963,12 @@ impl DataPlane {
                 )
                 .entered();
 
-                filter_inbound_from_peer(
+                filter_inbound_from_peer_with_router(
                     self.packet_filter.as_ref(),
                     &mut self.flows,
+                    Some(&self.or_in),
+                    &self.peerapi_addrs,
+                    self.tsmp_pong_hook.as_ref(),
                     peer_id,
                     &mut v,
                     reject_cfg,
@@ -1867,9 +2001,17 @@ impl DataPlane {
         // These deliberately bypass `process_outbound`'s TSMP refusal: that refusal exists to stop
         // a *host process* writing TSMP into the tun, and upstream's injected packets skip the
         // outbound filter for the same reason.
-        if !harvest.rejects_to_send.is_empty() {
+        if !harvest.rejects_to_send.is_empty() || !harvest.tsmp_pongs_to_send.is_empty() {
+            if !harvest.tsmp_pongs_to_send.is_empty()
+                && let Some(hook) = &self.activity_hook
+            {
+                hook();
+            }
             let mut by_peer: HashMap<ts_tunnel::PeerId, Vec<PacketMut>> = HashMap::new();
-            for (peer, packet) in std::mem::take(&mut harvest.rejects_to_send) {
+            for (peer, packet) in std::mem::take(&mut harvest.rejects_to_send)
+                .into_iter()
+                .chain(std::mem::take(&mut harvest.tsmp_pongs_to_send))
+            {
                 by_peer
                     .entry(ts_tunnel::PeerId(peer.0))
                     .or_default()
@@ -3621,11 +3763,11 @@ mod tests {
         assert_eq!(learned[0].1.key, key, "the advertised disco key is learned");
         assert_eq!(learned[0].1.src, std::net::IpAddr::from(src));
 
-        // A TSMP message that is NOT an advertisement stays in the batch (Go leaves the types it
-        // does not consume to the filter, which accepts TSMP) and teaches us nothing.
-        let mut ping = vec![ts_packet::tsmp::TSMP_TYPE_PING];
-        ping.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut packets = vec![tsmp_packet4(src, dst, &ping)];
+        // A TSMP message that is NOT consumed stays in the batch (Go leaves the types it does not
+        // consume to the filter, which accepts TSMP) and teaches us nothing.
+        let mut unknown = vec![b'?'];
+        unknown.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut packets = vec![tsmp_packet4(src, dst, &unknown)];
         let mut harvest = InboundHarvest::default();
         filter_inbound_from_peer(
             &DenyAll,
@@ -3635,10 +3777,14 @@ mod tests {
             RejectConfig::default(),
             &mut harvest,
         );
-        assert_eq!(packets.len(), 1, "a TSMP ping still bypasses the ACL");
+        assert_eq!(
+            packets.len(),
+            1,
+            "an unconsumed TSMP type still bypasses the ACL"
+        );
         assert!(
             harvest.learned_disco_keys.is_empty(),
-            "a ping advertises no disco key"
+            "an unknown TSMP message advertises no disco key"
         );
     }
 
@@ -6277,5 +6423,242 @@ mod tests {
         drop(a.process_outbound(vec![mirror_test_datagram(b_addr)]));
         let retry = a.process_events_at(Instant::now() + RETRY_DUE).to_peers;
         assert_eq!(wire(&retry), [(1, 1348, true)]);
+    }
+
+    /// A peer's TSMP ping to this node's accepted IPv4/IPv6 address is answered with exactly one
+    /// TSMP pong carrying swapped addresses, flipped IP ID, echoed data, and PeerAPI port (v4) or
+    /// 0 (v6), and is never delivered to the local stack (Go `net/tstun/wrap.go:1154-1160,
+    /// 1490-1510`).
+    #[test]
+    fn tsmp_ping_is_answered_with_single_pong_in_dataplane() {
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let a_addr: std::net::IpAddr = [192, 0, 2, 1].into();
+        let mut src_in = ts_bart::Table::default();
+        src_in.insert(ipnet::IpNet::from(a_addr), PeerId(1));
+        b.src_filter_in = src_in.into();
+        let mut or_in = ts_bart::Table::default();
+        or_in.insert(
+            ipnet::IpNet::from(b_addr),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        b.or_in.swap(or_in);
+        b.peerapi_port = Some(41234);
+        b.peerapi_addrs = vec![b_addr];
+
+        // Complete the WireGuard handshake A -> B -> A.
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        let resp = b.process_inbound(over_paths(init, usize::MAX)).to_peers;
+        drop(a.process_inbound(over_paths(resp, usize::MAX)));
+
+        // Inject a TSMP ping from A to B via `inject_outbound` (which bypasses host-TSMP drop).
+        let ping = ts_packet::tsmp::TsmpPing {
+            src: a_addr,
+            dst: b_addr,
+            ip_id: 0x1234,
+            data: *b"12345678",
+        };
+        let sealed = a
+            .inject_outbound(ping.marshal().unwrap().into())
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(sealed.len(), 1);
+
+        let inbound = b.process_inbound(sealed);
+        assert!(
+            inbound.to_local.is_empty(),
+            "TSMP ping must be consumed, not delivered to the local stack"
+        );
+        let reply_pkts: Vec<PacketMut> = inbound.to_peers.into_values().flatten().collect();
+        assert_eq!(
+            reply_pkts.len(),
+            1,
+            "peer must receive exactly one TSMP pong"
+        );
+
+        // A also accepts its own address and attributes B as PeerId(1) so it harvests the pong.
+        let mut a_src_in = ts_bart::Table::default();
+        a_src_in.insert(ipnet::IpNet::from(b_addr), PeerId(1));
+        a.src_filter_in = a_src_in.into();
+        let mut a_or_in = ts_bart::Table::default();
+        a_or_in.insert(
+            ipnet::IpNet::from(a_addr),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        a.or_in.swap(a_or_in);
+
+        let seen_pongs = Arc::new(Mutex::new(Vec::new()));
+        let seen_pongs_c = Arc::clone(&seen_pongs);
+        a.tsmp_pong_hook = Some(Arc::new(move |pid, pong| {
+            seen_pongs_c.lock().unwrap().push((pid, pong));
+        }));
+
+        let a_in = a.process_inbound(reply_pkts);
+        assert!(
+            a_in.to_local.is_empty(),
+            "TSMP pong must be consumed, not delivered to the local stack"
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen_pongs.lock().unwrap()),
+            vec![(PeerId(1), ping.pong(41234))]
+        );
+
+        // A forwarded subnet address accepted in `or_in` (not in `peerapi_addrs`) still
+        // answers TSMP as Go does, but with `peer_api_port = 0` (`local.go:5968-5973`).
+        let subnet_dst: std::net::IpAddr = [10, 77, 0, 5].into();
+        let mut or_in_sub = ts_bart::Table::default();
+        or_in_sub.insert(
+            ipnet::IpNet::from(b_addr),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        or_in_sub.insert(
+            "10.77.0.0/24".parse().unwrap(),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(1)),
+        );
+        b.or_in.swap(or_in_sub);
+        let sub_ping = ts_packet::tsmp::TsmpPing {
+            src: a_addr,
+            dst: subnet_dst,
+            ip_id: 0x2222,
+            data: *b"subnping",
+        };
+        let sealed_sub = a
+            .wireguard
+            .send(HashMap::from([(
+                ts_tunnel::PeerId(1),
+                vec![sub_ping.marshal().unwrap().into()],
+            )]))
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect::<Vec<_>>();
+        let b_in_sub = b.process_inbound(sealed_sub);
+        let sub_replies: Vec<PacketMut> = b_in_sub.to_peers.into_values().flatten().collect();
+        assert_eq!(sub_replies.len(), 1);
+        let mut a_src_sub = ts_bart::Table::default();
+        a_src_sub.insert(ipnet::IpNet::from(b_addr), PeerId(1));
+        a_src_sub.insert(ipnet::IpNet::from(subnet_dst), PeerId(1));
+        a.src_filter_in = a_src_sub.into();
+        drop(a.process_inbound(sub_replies));
+        assert_eq!(
+            std::mem::take(&mut *seen_pongs.lock().unwrap()),
+            vec![(PeerId(1), sub_ping.pong(0))],
+            "forwarded subnet TSMP pong must report peer_api_port = 0"
+        );
+
+        // Spoofed source IP (not owned by PeerId(1)): rejected by src_filter_in, no pong.
+        let spoofed_src = ts_packet::tsmp::TsmpPing {
+            src: [198, 51, 100, 99].into(),
+            dst: b_addr,
+            ip_id: 1,
+            data: *b"spoofsrc",
+        };
+        let sealed = a
+            .wireguard
+            .send(HashMap::from([(
+                ts_tunnel::PeerId(1),
+                vec![spoofed_src.marshal().unwrap().into()],
+            )]))
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(b.process_inbound(sealed).to_peers.is_empty());
+
+        // Unowned destination IP, multicast, and link-local destinations: no pong.
+        for bad_dst in [
+            std::net::IpAddr::from([198, 51, 100, 7]),
+            std::net::IpAddr::from([224, 0, 0, 1]),
+            std::net::IpAddr::from([169, 254, 1, 1]),
+        ] {
+            let bad = ts_packet::tsmp::TsmpPing {
+                src: a_addr,
+                dst: bad_dst,
+                ip_id: 2,
+                data: *b"baddst00",
+            };
+            let sealed = a
+                .wireguard
+                .send(HashMap::from([(
+                    ts_tunnel::PeerId(1),
+                    vec![bad.marshal().unwrap().into()],
+                )]))
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(
+                b.process_inbound(sealed).to_peers.is_empty(),
+                "must not answer TSMP ping to rejected dst {bad_dst}"
+            );
+        }
+
+        // Malformed / truncated TSMP packet and truncated IP header: no panic, no pong.
+        let short_tsmp = tsmp_packet4([192, 0, 2, 1], [192, 0, 2, 2], &[ts_packet::tsmp::TSMP_TYPE_PING, 1]);
+        let truncated_ip = PacketMut::from(&[0x45, 0x00, 0x00][..]);
+        for bad_pkt in [short_tsmp, truncated_ip] {
+            let sealed = a
+                .wireguard
+                .send(HashMap::from([(ts_tunnel::PeerId(1), vec![bad_pkt])]))
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(b.process_inbound(sealed).to_peers.is_empty());
+        }
+
+        // IPv6 TSMP ping -> single IPv6 TSMP pong with peerapi_port = 0.
+        let a_v6: std::net::IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let b_v6: std::net::IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+        let mut src_in_v6 = ts_bart::Table::default();
+        src_in_v6.insert(ipnet::IpNet::from(a_v6), PeerId(1));
+        b.src_filter_in = src_in_v6.into();
+        let mut or_in_v6 = ts_bart::Table::default();
+        or_in_v6.insert(
+            ipnet::IpNet::from(b_v6),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        b.or_in.swap(or_in_v6);
+        let mut a_or_out = ts_bart::Table::default();
+        a_or_out.insert(
+            ipnet::IpNet::from(b_v6),
+            or::outbound::RouteAction::Wireguard(PeerId(1)),
+        );
+        a.or_out.swap(a_or_out);
+        let mut a_src_v6 = ts_bart::Table::default();
+        a_src_v6.insert(ipnet::IpNet::from(b_v6), PeerId(1));
+        a.src_filter_in = a_src_v6.into();
+        let mut a_or_in_v6 = ts_bart::Table::default();
+        a_or_in_v6.insert(
+            ipnet::IpNet::from(a_v6),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        a.or_in.swap(a_or_in_v6);
+
+        let ping6 = ts_packet::tsmp::TsmpPing {
+            src: a_v6,
+            dst: b_v6,
+            ip_id: 0x05_4321,
+            data: *b"ipv6ping",
+        };
+        let sealed6 = a
+            .inject_outbound(ping6.marshal().unwrap().into())
+            .to_peers
+            .into_values()
+            .flatten()
+            .collect::<Vec<_>>();
+        let b_in6 = b.process_inbound(sealed6);
+        assert!(b_in6.to_local.is_empty());
+        let reply6: Vec<PacketMut> = b_in6.to_peers.into_values().flatten().collect();
+        assert_eq!(reply6.len(), 1);
+        let a_in6 = a.process_inbound(reply6);
+        assert!(a_in6.to_local.is_empty());
+        assert_eq!(
+            std::mem::take(&mut *seen_pongs.lock().unwrap()),
+            vec![(PeerId(1), ping6.pong(0))]
+        );
     }
 }

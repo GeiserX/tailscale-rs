@@ -1,10 +1,6 @@
-//! The runtime's [`ts_control::Pinger`]: it runs the disco, ICMP and PeerAPI pings control asks
-//! for in a `PingRequest`, as Go's `LocalBackend.Ping` does for `controlclient`
+//! The runtime's [`ts_control::Pinger`]: it runs the disco, TSMP, ICMP and PeerAPI pings control
+//! asks for in a `PingRequest`, as Go's `LocalBackend.Ping` does for `controlclient`
 //! (`ipn/ipnlocal/local.go:5046-5081`).
-//!
-//! TSMP pings are not run yet: the codec exists (`ts_packet::tsmp::TsmpPing`), but the dataplane
-//! has no path to send one and match its pong. A TSMP ping fails with an error, so the control
-//! client logs it and posts nothing, as Go does when its pinger fails.
 
 use core::{net::IpAddr, time::Duration};
 use std::sync::{Arc, OnceLock};
@@ -42,6 +38,10 @@ pub(crate) struct ControlPinger {
     pub(crate) netstack: Option<WeakActorRef<NetstackActor>>,
     /// The control runner, set once it is spawned (it is spawned with this pinger in its config).
     pub(crate) control: Arc<OnceLock<WeakActorRef<ControlRunner>>>,
+    /// Whether IPv6 tailnet addresses are enabled (`Env::enable_ipv6`).
+    pub(crate) enable_ipv6: bool,
+    #[cfg(test)]
+    pub(crate) test_self_node: Option<Node>,
 }
 
 /// How a ping target resolved: Go `userspaceEngine.peerForIP` (`wgengine/userspace.go:1282-1297`).
@@ -99,6 +99,10 @@ pub(crate) async fn resolve_ping_target(
 
 impl ControlPinger {
     async fn self_node(&self) -> Result<Option<Node>, String> {
+        #[cfg(test)]
+        if let Some(own) = &self.test_self_node {
+            return Ok(Some(own.clone()));
+        }
         let control = self
             .control
             .get()
@@ -195,8 +199,8 @@ impl ControlPinger {
         };
         match ping_type {
             PingType::Disco => self.ping_disco(&peer, res, timeout).await,
+            PingType::Tsmp => self.ping_tsmp(ip, &peer, res, timeout).await,
             PingType::Icmp => self.ping_icmp(ip, &peer, res, timeout).await,
-            PingType::Tsmp => Err("TSMP ping is not supported yet".into()),
             other => Err(format!("unsupported ping type {other:?}")),
         }
     }
@@ -363,6 +367,91 @@ impl ControlPinger {
             }
             None => Err("no disco pong on direct or DERP path".into()),
         }
+    }
+
+    /// Go `userspaceEngine.mySelfIPMatchingFamily` (`wgengine/userspace.go:1310-1327`): return
+    /// this node's own single-host address matching `dst`'s IP family (IPv4 or IPv6), respecting
+    /// `enable_ipv6`.
+    async fn self_ip_matching_family(&self, dst: IpAddr) -> Result<IpAddr, String> {
+        if dst.is_ipv6() && !self.enable_ipv6 {
+            return Err("no self address matching address family".into());
+        }
+        let Some(own) = self.self_node().await? else {
+            return Err("no self node".into());
+        };
+        if own.addresses.is_empty() {
+            return Err("no self address".into());
+        }
+        own.addresses
+            .iter()
+            .filter(|p| p.prefix_len() == p.max_prefix_len())
+            .map(|p| p.addr())
+            .find(|a| a.is_ipv4() == dst.is_ipv4())
+            .ok_or_else(|| "no self address matching address family".into())
+    }
+
+    async fn peer_id_for_node(&self, peer: &Node) -> Result<ts_transport::PeerId, String> {
+        let tracker = self.peer_tracker.upgrade().ok_or("peer tracker gone")?;
+        tracker
+            .ask(peer_tracker::PeerIdByControlId { id: peer.id })
+            .await
+            .map_err(|e| format!("peer id lookup: {e}"))?
+            .ok_or_else(|| "unknown peer".into())
+    }
+
+    /// Go `userspaceEngine.sendTSMPPing` (`wgengine/userspace.go:1378-1424`): inject a TSMP ping
+    /// (IPv4 or IPv6) directly into the dataplane and await the matching TSMP pong.
+    async fn ping_tsmp(
+        &self,
+        ip: IpAddr,
+        peer: &Node,
+        mut res: PingResult,
+        timeout: Duration,
+    ) -> Result<PingResult, String> {
+        let src = match self.self_ip_matching_family(ip).await {
+            Ok(src) => src,
+            Err(err) => {
+                res.err = err;
+                return Ok(res);
+            }
+        };
+        let peer_id = self.peer_id_for_node(peer).await?;
+        let dataplane = self.dataplane.upgrade().ok_or("dataplane gone")?;
+        let mut data = [0u8; ts_packet::tsmp::PING_DATA_LEN];
+        rand::fill(&mut data);
+        let (waiter,) = dataplane
+            .ask(dataplane::RegisterTsmpPing {
+                peer_id,
+                expected_src: ip,
+                expected_dst: src,
+                data,
+            })
+            .await
+            .map_err(|e| format!("TSMP waiter: {e}"))?;
+        let wire = ts_packet::tsmp::TsmpPing {
+            src,
+            dst: ip,
+            ip_id: 0,
+            data,
+        }
+        .marshal()
+        .map_err(|e| format!("TSMP marshal: {e}"))?;
+        let start = tokio::time::Instant::now();
+        dataplane
+            .ask(dataplane::InjectOutbound {
+                packet: wire.into(),
+            })
+            .await
+            .map_err(|e| format!("TSMP inject: {e}"))?;
+        let pong = waiter
+            .wait(timeout)
+            .await
+            .ok_or_else(|| "TSMP ping timed out".to_string())?;
+        res.latency_seconds = start.elapsed().as_secs_f64();
+        res.node_ip = ip.to_string();
+        res.node_name = peer.hostname.clone();
+        res.peer_api_port = pong.peer_api_port;
+        Ok(res)
     }
 
     /// Go `userspaceEngine.sendICMPEchoRequest` (`wgengine/userspace.go:1330-1376`): an echo from
@@ -568,6 +657,8 @@ mod tests {
             multiderp: multiderp.downgrade(),
             netstack: None,
             control: Arc::new(OnceLock::new()),
+            enable_ipv6: false,
+            test_self_node: None,
         };
         (pinger, tracker, dataplane, direct)
     }
@@ -692,23 +783,22 @@ mod tests {
         assert_eq!(expired.err, "peer's node key has expired");
     }
 
-    /// No TSMP path exists yet, so a TSMP ping is a pinger error: control is not told anything
-    /// false, as Go posts nothing when its pinger fails.
+    /// When no self node is available (control runner not attached), TSMP ping reports the error
+    /// cleanly in `PingResult::err`, matching Go `sendTSMPPing` (`wgengine/userspace.go:1380-1383`).
     #[tokio::test]
-    async fn tsmp_ping_to_a_peer_is_an_error_for_now() {
+    async fn tsmp_ping_without_self_node_reports_err() {
         let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let ip: IpAddr = PEER_IP.parse().unwrap();
-        assert!(
-            pinger
-                .ping_target(
-                    ip,
-                    PingType::Tsmp,
-                    Target::Peer(Box::new(peer())),
-                    PING_TIMEOUT,
-                )
-                .await
-                .is_err()
-        );
+        let res = pinger
+            .ping_target(
+                ip,
+                PingType::Tsmp,
+                Target::Peer(Box::new(peer())),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.err, "control runner gone");
     }
 
     /// Go `pingPeerAPI`'s refusals (`ipn/ipnlocal/local.go:5092-5105`) reach control in the
@@ -987,6 +1077,8 @@ mod tests {
             multiderp: multiderp.downgrade(),
             netstack: None,
             control: Arc::new(OnceLock::new()),
+            enable_ipv6: false,
+            test_self_node: None,
         };
 
         let res = tokio::time::timeout(
@@ -1000,5 +1092,327 @@ mod tests {
         .await
         .expect("caller timeout must bound lookup wait");
         assert!(res.is_err());
+    }
+
+    /// With `enable_ipv6 = false` an IPv6 target is refused even if self has an IPv6 address,
+    /// and a non-single-host prefix (e.g. `/24`) is never picked as the ping source (Go
+    /// `userspace.go:1321`).
+    #[tokio::test]
+    async fn self_ip_matching_family_respects_enable_ipv6_and_single_host_prefix() {
+        let (mut pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
+        let mut own = peer();
+        own.addresses = vec![
+            "100.64.0.0/24".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ];
+        pinger.test_self_node = Some(own);
+        pinger.enable_ipv6 = false;
+
+        assert_eq!(
+            pinger
+                .self_ip_matching_family("100.64.0.2".parse().unwrap())
+                .await
+                .unwrap_err(),
+            "no self address matching address family"
+        );
+        assert_eq!(
+            pinger
+                .self_ip_matching_family("fd7a:115c:a1e0::2".parse().unwrap())
+                .await
+                .unwrap_err(),
+            "no self address matching address family"
+        );
+        pinger.enable_ipv6 = true;
+        assert_eq!(
+            pinger
+                .self_ip_matching_family("fd7a:115c:a1e0::2".parse().unwrap())
+                .await
+                .unwrap(),
+            "fd7a:115c:a1e0::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    /// Real dataplane-pair end-to-end TSMP ping (IPv4 & IPv6) through `ControlPinger`, proving a
+    /// real TSMP packet is injected, encrypted over WireGuard, answered by the peer `DataPlane`,
+    /// matched back to the bound waiter, and stamps `datapath_activity`.
+    #[tokio::test]
+    async fn tsmp_ping_end_to_end_over_real_dataplane_pair() {
+        use std::collections::HashMap;
+        use ts_bart::RoutingTable;
+
+        let self_keys = ts_keys::NodeKeyPair::new();
+        let peer_keys = ts_keys::NodeKeyPair::new();
+        let self_v4: IpAddr = "100.64.0.1".parse().unwrap();
+        let self_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let peer_v4: IpAddr = "100.64.0.2".parse().unwrap();
+        let peer_v6: IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+
+        let mut env = test_env();
+        env.enable_ipv6 = true;
+        env.datapath_activity =
+            crate::dataplane::DatapathActivity::idle_for(Duration::from_secs(60));
+
+        let mut p = peer_node("tsmp-peer", [7; 32], vec![]);
+        p.id = 42;
+        p.node_key = peer_keys.public;
+        p.addresses = vec![
+            "100.64.0.2/32".parse().unwrap(),
+            "fd7a:115c:a1e0::2/128".parse().unwrap(),
+        ];
+        p.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+        p.tailnet_address.ipv6 = "fd7a:115c:a1e0::2/128".parse().unwrap();
+
+        let mut own = peer_node("self-node", [8; 32], vec![]);
+        own.id = 1;
+        own.node_key = self_keys.public;
+        own.addresses = vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ];
+
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp =
+            crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+
+        dataplane
+            .ask(crate::dataplane::SetPrivateKey {
+                keys: Arc::new(self_keys.clone()),
+            })
+            .await
+            .unwrap();
+        let (utid, mut from_dp, to_dp) = dataplane
+            .ask(crate::dataplane::NewUnderlayTransport)
+            .await
+            .unwrap();
+        let (otid, _ov_to_dp, _ov_from_dp) = dataplane
+            .ask(crate::dataplane::NewOverlayTransport)
+            .await
+            .unwrap();
+
+        let map = ts_control::FoldedMap {
+            peers: Arc::new(std::collections::BTreeMap::from([(
+                p.id,
+                Arc::new(p.clone()),
+            )])),
+            ..Default::default()
+        };
+        let opening = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+        let peer_pid = tracker
+            .ask(peer_tracker::PeerIdByControlId { id: p.id })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut or_out = ts_bart::Table::default();
+        or_out.insert(
+            ipnet::IpNet::from(peer_v4),
+            ts_overlay_router::outbound::RouteAction::Wireguard(peer_pid),
+        );
+        or_out.insert(
+            ipnet::IpNet::from(peer_v6),
+            ts_overlay_router::outbound::RouteAction::Wireguard(peer_pid),
+        );
+        dataplane
+            .tell(crate::route_updater::PeerRouteUpdate {
+                inner: Arc::new(crate::route_updater::PeerRoutesInner {
+                    overlay_out_routes: or_out,
+                    underlay_routes: HashMap::from([(peer_pid, utid)]),
+                    derp_routes: Default::default(),
+                    udp_mirror_routes: Default::default(),
+                }),
+            })
+            .await
+            .unwrap();
+        let mut or_in = ts_bart::Table::default();
+        or_in.insert(
+            ipnet::IpNet::from(self_v4),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
+        or_in.insert(
+            ipnet::IpNet::from(self_v6),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
+        dataplane
+            .tell(crate::route_updater::SelfRouteUpdate {
+                overlay_in_routes: Arc::new(or_in),
+            })
+            .await
+            .unwrap();
+        let mut src_in = ts_bart::Table::default();
+        src_in.insert(ipnet::IpNet::from(peer_v4), peer_pid);
+        src_in.insert(ipnet::IpNet::from(peer_v6), peer_pid);
+        dataplane
+            .tell(crate::src_filter::SourceFilterState(Arc::new(src_in)))
+            .await
+            .unwrap();
+        drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);
+
+        // Stand up a real peer DataPlane wired to `from_dp` / `to_dp`.
+        let mut peer_dp = ts_dataplane::DataPlane::new(peer_keys);
+        peer_dp.wireguard.upsert_peer(
+            ts_tunnel::PeerId(1),
+            ts_tunnel::PeerConfig {
+                key: self_keys.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            },
+        );
+        peer_dp
+            .ur_out
+            .table
+            .insert(ts_transport::PeerId(1), ts_transport::UnderlayTransportId(0));
+        let mut p_src_in = ts_bart::Table::default();
+        p_src_in.insert(ipnet::IpNet::from(self_v4), ts_transport::PeerId(1));
+        p_src_in.insert(ipnet::IpNet::from(self_v6), ts_transport::PeerId(1));
+        peer_dp.src_filter_in = p_src_in.into();
+        let mut p_or_in = ts_bart::Table::default();
+        p_or_in.insert(
+            ipnet::IpNet::from(peer_v4),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        p_or_in.insert(
+            ipnet::IpNet::from(peer_v6),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        peer_dp.or_in.swap(p_or_in);
+        peer_dp.peerapi_port = Some(41234);
+        peer_dp.peerapi_addrs = vec![peer_v4];
+        let peer_activity_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&peer_activity_hits);
+            peer_dp.set_activity_hook(Arc::new(move || {
+                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+        }
+
+        let (spoof_tx, mut spoof_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ts_packet::PacketMut>();
+        let peer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some((_pid, pkts)) = from_dp.recv() => {
+                        let res = peer_dp.process_inbound(pkts);
+                        let reply: Vec<_> = res.to_peers.into_values().flatten().collect();
+                        if !reply.is_empty() {
+                            drop(to_dp.send((peer_pid, reply)));
+                        }
+                    }
+                    Some(pkt) = spoof_rx.recv() => {
+                        let sealed: Vec<_> = peer_dp
+                            .wireguard
+                            .send([(ts_tunnel::PeerId(1), vec![pkt])])
+                            .to_peers
+                            .into_values()
+                            .flatten()
+                            .collect();
+                        if !sealed.is_empty() {
+                            drop(to_dp.send((peer_pid, sealed)));
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        let pinger = ControlPinger {
+            peer_tracker: tracker.downgrade(),
+            dataplane: dataplane.downgrade(),
+            direct: direct.downgrade(),
+            multiderp: multiderp.downgrade(),
+            netstack: None,
+            control: Arc::new(OnceLock::new()),
+            enable_ipv6: true,
+            test_self_node: Some(own),
+        };
+
+        let res4 = pinger
+            .ping_with_timeout(peer_v4, PingType::Tsmp, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(res4.err.is_empty(), "IPv4 TSMP ping failed: {:?}", res4.err);
+        assert_eq!(res4.node_ip, peer_v4.to_string());
+        assert_eq!(res4.node_name, "tsmp-peer");
+        assert_eq!(res4.peer_api_port, 41234);
+        assert!(
+            env.datapath_activity.idle_duration() < Duration::from_secs(5),
+            "inject_outbound must stamp datapath_activity"
+        );
+
+        let res6 = pinger
+            .ping_with_timeout(peer_v6, PingType::Tsmp, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(res6.err.is_empty(), "IPv6 TSMP ping failed: {:?}", res6.err);
+        assert_eq!(res6.node_ip, peer_v6.to_string());
+        assert_eq!(res6.peer_api_port, 0);
+        assert_eq!(
+            peer_activity_hits.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "automatic TSMP pongs must update the responder's activity clock"
+        );
+
+        // Negative cases over the live, authenticated WireGuard session:
+        // 1) Wrong destination (only `dst` differs) must NOT satisfy the waiter.
+        let (waiter_dst,) = dataplane
+            .ask(crate::dataplane::RegisterTsmpPing {
+                peer_id: peer_pid,
+                expected_src: peer_v4,
+                expected_dst: self_v4,
+                data: [0x55; 8],
+            })
+            .await
+            .unwrap();
+        let wrong_dst_pong = ts_packet::tsmp::TsmpPong {
+            src: peer_v4,
+            dst: "100.64.0.99".parse().unwrap(),
+            data: [0x55; 8],
+            peer_api_port: 41234,
+            ip_id: 0,
+        }
+        .marshal()
+        .unwrap();
+        spoof_tx.send(wrong_dst_pong.into()).unwrap();
+        assert!(
+            waiter_dst.wait(Duration::from_millis(50)).await.is_none(),
+            "TSMP pong with wrong destination must not satisfy waiter"
+        );
+
+        // 2) Wrong peer (only `peer_id` differs) must NOT satisfy the waiter.
+        let (waiter_peer,) = dataplane
+            .ask(crate::dataplane::RegisterTsmpPing {
+                peer_id: ts_transport::PeerId(999),
+                expected_src: peer_v4,
+                expected_dst: self_v4,
+                data: [0x66; 8],
+            })
+            .await
+            .unwrap();
+        let wrong_peer_pong = ts_packet::tsmp::TsmpPong {
+            src: peer_v4,
+            dst: self_v4,
+            data: [0x66; 8],
+            peer_api_port: 41234,
+            ip_id: 0,
+        }
+        .marshal()
+        .unwrap();
+        spoof_tx.send(wrong_peer_pong.into()).unwrap();
+        assert!(
+            waiter_peer.wait(Duration::from_millis(50)).await.is_none(),
+            "TSMP pong from wrong authenticated peer must not satisfy waiter"
+        );
+
+        peer_task.abort();
     }
 }
