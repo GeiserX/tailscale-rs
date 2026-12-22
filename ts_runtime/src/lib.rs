@@ -4005,9 +4005,9 @@ async fn peer_path_state(
         (relay_codes, peer_relays)
     };
 
-    // Go `PeerStatus.Active`: traffic within `sessionActiveTimeout`
+    // Go `PeerStatus.Active`: a send within `sessionActiveTimeout`
     // (`wgengine/magicsock/endpoint.go:2272`).
-    let active = activity.active_within(ts_magicsock::SESSION_ACTIVE_TIMEOUT);
+    let active = activity.sent_within(ts_magicsock::SESSION_ACTIVE_TIMEOUT);
     status::join_path_state(
         peers_with_ids,
         &best_addrs,

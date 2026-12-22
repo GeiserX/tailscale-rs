@@ -189,6 +189,9 @@ pub type OverlayFromDataplane = mpsc::UnboundedReceiver<Vec<PacketMut>>;
 /// data with data or a keepalive of its own, so in Go received data keeps a session active too.
 /// This tree's tunnel does not always answer, so received data is counted directly.
 ///
+/// Received data is counted before WireGuard has accepted it, so it can keep paths alive but must
+/// not make a peer look active: [`sent_within`](Self::sent_within) looks at sends only.
+///
 /// Only transport data with a payload counts. Go stamps `lastSendExt` for every packet
 /// WireGuard sends, handshakes included (wgengine/magicsock/endpoint.go:1026,1134, v1.106.0).
 /// Like Go v1.106.0 (wgengine/wgcfg/config.go:28-39), the engine leaves persistent
@@ -199,8 +202,8 @@ pub type OverlayFromDataplane = mpsc::UnboundedReceiver<Vec<PacketMut>>;
 ///
 /// The direct manager takes the peers with new traffic ([`next`](Self::next)) and marks them
 /// active on the magicsock, which starts discovery for a peer that was idle. A peer is reported at
-/// most once per [`PEER_ACTIVITY_REPORT_INTERVAL`], which bounds the hot-path cost to one lock and
-/// one map lookup per batch; the activity window it feeds is 45s.
+/// most once per [`PEER_ACTIVITY_REPORT_INTERVAL`], which bounds the hot-path cost to short
+/// locks and map lookups per batch; the activity window it feeds is 45s.
 #[derive(Debug, Clone, Default)]
 pub struct PeerActivity(Arc<PeerActivityInner>);
 
@@ -216,6 +219,8 @@ struct PeerActivityInner {
 struct PeerActivityState {
     /// When each peer's traffic was last reported.
     reported: HashMap<PeerId, tokio::time::Instant>,
+    /// When a WireGuard packet of any kind last left for each peer (Go `endpoint.lastSendExt`).
+    sent: HashMap<PeerId, tokio::time::Instant>,
     /// Peers reported but not yet taken by [`PeerActivity::next`].
     pending: Vec<PeerId>,
 }
@@ -230,6 +235,13 @@ impl PeerActivity {
         if packets.iter().any(|p| is_wireguard_data(p.as_ref())) {
             self.note_data(peer);
         }
+    }
+
+    /// Record WireGuard packets that leave for `peer`. Go stamps `lastSendExt` for each of them,
+    /// handshakes and keepalives included (`endpoint.send`, `wgengine/magicsock/endpoint.go:1134`).
+    fn note_sent(&self, peer: PeerId, packets: &[PacketMut]) {
+        self.lock().sent.insert(peer, tokio::time::Instant::now());
+        self.note(peer, packets);
     }
 
     /// Record WireGuard data with `peer` that the caller already knows carried a payload.
@@ -265,13 +277,12 @@ impl PeerActivity {
         }
     }
 
-    /// The peers whose traffic was reported less than `window` ago, for `ipnstate.PeerStatus.Active`
-    /// (Go `wgengine/magicsock/endpoint.go:2272`). A report is made at most once per
-    /// [`PEER_ACTIVITY_REPORT_INTERVAL`], so this can trail the last packet by that much.
-    pub fn active_within(&self, window: std::time::Duration) -> HashSet<PeerId> {
+    /// The peers that this node sent a WireGuard packet to less than `window` ago, for
+    /// `ipnstate.PeerStatus.Active` (Go `wgengine/magicsock/endpoint.go:2272`).
+    pub fn sent_within(&self, window: std::time::Duration) -> HashSet<PeerId> {
         let now = tokio::time::Instant::now();
         self.lock()
-            .reported
+            .sent
             .iter()
             .filter(|(_, at)| now.saturating_duration_since(**at) < window)
             .map(|(peer, _)| *peer)
@@ -282,11 +293,12 @@ impl PeerActivity {
     pub fn retain(&self, live: impl Fn(PeerId) -> bool) {
         let mut state = self.lock();
         state.reported.retain(|peer, _| live(*peer));
+        state.sent.retain(|peer, _| live(*peer));
         state.pending.retain(|peer| live(*peer));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PeerActivityState> {
-        // The state is two independent collections with no invariant a panicking writer could
+        // The state is independent collections with no invariant a panicking writer could
         // break, so a poisoned lock is safe to keep using.
         self.0
             .state
@@ -379,7 +391,7 @@ impl UnderlayFromDataplane {
 
     /// Note a batch from [`recv_queued`](Self::recv_queued) as traffic to `peer`.
     pub(crate) fn note_sent(&self, peer: PeerId, packets: &[PacketMut]) {
-        self.activity.note(peer, packets);
+        self.activity.note_sent(peer, packets);
     }
 
     /// Whether the dataplane end has gone away.
@@ -449,7 +461,7 @@ impl UnderlayFromDataplane {
         if let UnderlayQueue::DropOldest(rx) = &self.rx {
             rx.for_each_queued(|at, peer, packets| {
                 if after.is_none_or(|after| at > after) {
-                    self.activity.note(*peer, packets);
+                    self.activity.note_sent(*peer, packets);
                 }
             });
         }
@@ -1476,24 +1488,71 @@ mod tests {
         assert_eq!(reported(&activity).await, Some(vec![peer]));
     }
 
-    /// A peer is active for 45 s after its last data and inactive after (Go `PeerStatus.Active`,
-    /// `wgengine/magicsock/endpoint.go:2272`); a keepalive does not make it active.
+    /// A peer is active for 45 s after the last WireGuard packet this node sent it, a handshake or
+    /// keepalive too, and inactive after (Go `PeerStatus.Active`, from `lastSendExt`,
+    /// `wgengine/magicsock/endpoint.go:1134,2272`). Data that arrived does not make it active:
+    /// nothing has authenticated it yet. It still counts as traffic, which keeps paths alive.
     #[tokio::test(start_paused = true)]
-    async fn peer_activity_reports_active_within_the_session_window() {
+    async fn a_peer_is_active_only_while_this_node_sends_to_it() {
         let window = ts_magicsock::SESSION_ACTIVE_TIMEOUT;
         let activity = PeerActivity::default();
-        let (data_peer, idle_peer) = (PeerId(7), PeerId(8));
-        let packet = |len: usize| PacketMut::from([vec![4u8, 0, 0, 0], vec![0; len - 4]].concat());
+        let (to_dataplane, _received) = UnderlayToDataplane::for_test(activity.clone());
+        let (mut from_dataplane, to_underlay) = UnderlayFromDataplane::for_test(activity.clone());
+        let (receives_from, sends_to, shakes_hands) = (PeerId(7), PeerId(8), PeerId(9));
+        let data = || PacketMut::from([vec![4u8, 0, 0, 0], vec![0; 44]].concat());
 
-        activity.note(idle_peer, &[packet(32)]);
-        activity.note(data_peer, &[packet(48)]);
-        assert_eq!(activity.active_within(window), HashSet::from([data_peer]));
+        to_dataplane.send((receives_from, vec![data()])).unwrap();
+        assert!(activity.sent_within(window).is_empty(), "nothing was sent");
+        assert_eq!(activity.next().await, [receives_from], "paths are kept");
+
+        // A receipt just before a send to the same peer does not hide the send.
+        to_dataplane.send((sends_to, vec![data()])).unwrap();
+        to_underlay.send((sends_to, vec![data()])).unwrap();
+        let handshake = PacketMut::from(vec![1u8; 148]);
+        to_underlay.send((shakes_hands, vec![handshake])).unwrap();
+        for _ in 0..2 {
+            from_dataplane.recv().await.unwrap();
+        }
+        let active = HashSet::from([sends_to, shakes_hands]);
+        assert_eq!(activity.sent_within(window), active);
+        assert_eq!(activity.next().await, [sends_to], "a handshake is no data");
 
         tokio::time::advance(window - std::time::Duration::from_millis(1)).await;
-        assert_eq!(activity.active_within(window), HashSet::from([data_peer]));
-
+        to_dataplane.send((sends_to, vec![data()])).unwrap();
+        assert_eq!(activity.sent_within(window), active);
         tokio::time::advance(std::time::Duration::from_millis(1)).await;
-        assert!(activity.active_within(window).is_empty(), "idle for 45 s");
+        assert!(activity.sent_within(window).is_empty(), "no send for 45 s");
+    }
+
+    /// A packet that waits for a DERP connection makes its peer active before it is taken, as Go
+    /// stamps `lastSendExt` before the DERP queue. One noted before is not noted again.
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_queued_for_derp_makes_its_peer_active() {
+        let window = ts_magicsock::SESSION_ACTIVE_TIMEOUT;
+        let activity = PeerActivity::default();
+        let (from_dataplane, to_underlay) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let handshake = PacketMut::from(vec![1u8; 148]);
+        to_underlay.send((PeerId(7), vec![handshake])).unwrap();
+        assert!(activity.sent_within(window).is_empty(), "not noted yet");
+
+        from_dataplane.note_queued(None);
+        assert_eq!(activity.sent_within(window), HashSet::from([PeerId(7)]));
+
+        tokio::time::advance(window).await;
+        from_dataplane.note_queued(from_dataplane.newest_queued());
+        assert!(activity.sent_within(window).is_empty(), "noted once");
+    }
+
+    /// A peer that left the netmap is forgotten.
+    #[test]
+    fn a_departed_peer_is_not_active() {
+        let activity = PeerActivity::default();
+        let packet = [PacketMut::from(vec![1u8; 148])];
+        activity.note_sent(PeerId(1), &packet);
+        activity.note_sent(PeerId(2), &packet);
+        activity.retain(|peer| peer == PeerId(2));
+        let window = ts_magicsock::SESSION_ACTIVE_TIMEOUT;
+        assert_eq!(activity.sent_within(window), HashSet::from([PeerId(2)]));
     }
 
     #[test]
