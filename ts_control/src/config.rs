@@ -473,8 +473,8 @@ pub struct Config {
     /// ephemeral port (Go `tailscaled --port` / `ListenPort`). Defaults to `None`.
     ///
     /// Like the other dataplane fields, this is a client-side preference not read inside
-    /// `ts_control`; it is carried here only to be threaded into the runtime's *initial* underlay
-    /// socket bind. `None` binds `0.0.0.0:0` (ephemeral, today's behavior); `Some(p)` pins port `p`
+    /// `ts_control`; it is carried here only to be threaded into the runtime's underlay socket bind,
+    /// at the start and when control's `randomize-client-port` attribute goes away. `None` binds `0.0.0.0:0` (ephemeral, today's behavior); `Some(p)` pins port `p`
     /// with an ephemeral fallback if it is already taken (a port collision never fails bring-up).
     /// Governs only the bound port, never the bind family — the IPv4-only-by-default, fail-closed
     /// underlay posture is unchanged.

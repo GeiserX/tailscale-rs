@@ -360,6 +360,10 @@ pub struct DirectManager {
     /// [`should_do_periodic_restun`]). An `AtomicBool` rather than a bus message or an actor `ask`
     /// because the reader is a plain task and the value is one independent bit.
     force_background_stun: Arc<AtomicBool>,
+    /// The UDP port to be on, `0` for one that the OS picks (Go magicsock's `Conn.port`):
+    /// [`Config::wireguard_listen_port`](ts_control::Config::wireguard_listen_port), or `0` while
+    /// control's `randomize-client-port` is on.
+    preferred_port: u16,
     /// Which peers have had traffic lately (`Env::peer_activity`). Read by the
     /// [`run_discovery_on_traffic`] task; held here so departed peers can be pruned from it on each
     /// netmap.
@@ -536,6 +540,37 @@ impl DirectManager {
     /// a manual embedder's rebind stays a first-class, probe-free socket swap.
     #[message]
     pub async fn rebind_and_reprobe(&self) -> Result<(), ts_magicsock::Error> {
+        self.reprobe_after(MagicSock::rebind).await
+    }
+
+    /// Move the underlay socket to the port that the self node's `randomize-client-port` calls for,
+    /// if it is another than now (Go `userspaceEngine.Reconfig`, `wgengine/userspace.go:840-843,
+    /// 891`, and `SetPreferredPort`, `wgengine/magicsock/magicsock.go:2862-2873`). As in Go, a port
+    /// that cannot be bound is not tried again by the next map.
+    async fn follow_client_port(&mut self, self_node: &ts_control::Node) {
+        let port = if self_node.has_node_attr(NODE_ATTR_RANDOMIZE_CLIENT_PORT) {
+            0
+        } else {
+            self.env.wireguard_listen_port.unwrap_or(0)
+        };
+        if std::mem::replace(&mut self.preferred_port, port) == port {
+            return;
+        }
+        tracing::info!(random = port == 0, "control changed the UDP port to use");
+        let moved = self
+            .reprobe_after(async |sock| sock.rebind_to_port(port).await)
+            .await;
+        if let Err(e) = moved {
+            tracing::warn!(error = %e, "moving the underlay socket to another port failed");
+        }
+    }
+
+    /// The body of [`rebind_and_reprobe`](Self::rebind_and_reprobe), with `rebind` to swap the
+    /// socket.
+    async fn reprobe_after(
+        &self,
+        rebind: impl AsyncFnOnce(&MagicSock) -> Result<(), ts_magicsock::Error>,
+    ) -> Result<(), ts_magicsock::Error> {
         let Some(sock) = self.sock.as_ref() else {
             // Inert / DERP-only: no UDP socket to rebind, but active DERP connections still need
             // the post-rebind check.
@@ -546,7 +581,7 @@ impl DirectManager {
         // 1. Swap the socket + reset stale local mapping (clears best paths, keeps candidates).
         //    The port mapping is invalidated (or, same network and port, re-installed) before
         //    anything else runs.
-        let rebound = sock.rebind().await;
+        let rebound = rebind(sock).await;
         self.portmap_note_rebind(sock);
         rebound?;
 
@@ -1753,6 +1788,7 @@ impl kameo::Actor for DirectManager {
                     multiderp,
                     stun_cursor,
                     force_background_stun,
+                    preferred_port: env.wireguard_listen_port.unwrap_or(0),
                     peer_activity: env.peer_activity.clone(),
                     #[cfg(feature = "portmapper")]
                     portmap: None,
@@ -1968,6 +2004,7 @@ impl kameo::Actor for DirectManager {
             multiderp: multiderp_for_field,
             stun_cursor,
             force_background_stun,
+            preferred_port: env.wireguard_listen_port.unwrap_or(0),
             peer_activity: env.peer_activity.clone(),
             #[cfg(feature = "portmapper")]
             portmap,
@@ -2208,10 +2245,18 @@ fn netmap_endpoints(db: &PeerDb) -> HashMap<DiscoPublicKey, &[SocketAddr]> {
     endpoints
 }
 
+/// The node attribute that turns the port mapper's UPnP off (Go `nodecap.DisableUPnP`).
+#[cfg(feature = "portmapper")]
+const NODE_ATTR_DISABLE_UPNP: &str = "debug-disable-upnp";
+
+/// The node attribute that makes the underlay socket use a random port, also when a fixed one is
+/// configured (Go `nodecap.RandomizeClientPort`).
+const NODE_ATTR_RANDOMIZE_CLIENT_PORT: &str = "randomize-client-port";
+
 impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     type Reply = ();
 
-    /// Track the two node attributes control aims at this node's UDP underlay, both refreshed from
+    /// Track the node attributes control aims at this node's UDP underlay, both refreshed from
     /// `nm.SelfNode`'s cap map on every netmap exactly as Go refreshes its `controlknobs.Knobs`:
     ///
     /// * `debug-always-stun` (Go `Knobs.ForceBackgroundSTUN`) — the only override on the periodic
@@ -2222,8 +2267,11 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     ///   [`MagicSock`] here because that is the chokepoint the refusal lives at; when the underlay
     ///   bind failed (`sock == None`) the node is already DERP-only and there is nothing to silence.
     ///   It stops the peer relay server as well ([`relay_server::disabled_by_control`]).
+    /// * `randomize-client-port` (Go `Knobs.RandomizeClientPort`) — a random UDP port in place of
+    ///   the configured one.
+    /// * `debug-disable-upnp` (Go `Knobs.DisableUPnP`) — no UPnP in the port mapper.
     ///
-    /// A response that carries no self node leaves both flags alone rather than clearing them:
+    /// A response that carries no self node leaves the flags alone rather than clearing them:
     /// control sends field-level and peer-only updates on the same stream, and reading "this
     /// response had no self node" as "control withdrew the attribute" would silently flip a knob off
     /// mid-session — for `only-tcp-443` that would put UDP back on a network that alarms on it. A
@@ -2264,7 +2312,11 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         // it on Close.
         #[cfg(feature = "portmapper")]
         if let (Some(node), Some(pm)) = (msg.node.as_ref(), &self.portmap) {
+            pm.set_upnp_disabled(node.has_node_attr(NODE_ATTR_DISABLE_UPNP));
             pm.set_only_tcp_443(node.only_tcp_443());
+        }
+        if let Some(node) = msg.node.as_ref() {
+            self.follow_client_port(node).await;
         }
     }
 }
@@ -4900,6 +4952,7 @@ mod tests {
             multiderp,
             stun_cursor: Arc::default(),
             force_background_stun: Arc::default(),
+            preferred_port: 0,
             peer_activity: env.peer_activity.clone(),
             #[cfg(feature = "portmapper")]
             portmap: None,
@@ -4920,6 +4973,119 @@ mod tests {
         manager.rebind_and_reprobe().await.unwrap();
         assert_eq!(discovering.try_recv(), Ok(vec![active]));
         assert!(discovering.try_recv().is_err(), "one round");
+    }
+
+    /// A map update with `self_node`, or with none.
+    fn self_update(self_node: Option<&ts_control::Node>) -> Arc<ts_control::StateUpdate> {
+        let map = ts_control::FoldedMap {
+            self_node: self_node.cloned().map(Arc::new),
+            ..Default::default()
+        };
+        Arc::new(map.state_update())
+    }
+
+    /// `randomize-client-port` puts a random port in place of the configured one while it is on
+    /// (Go `wgengine/userspace.go:840-843,891`). A map that changes nothing, or that has no self
+    /// node, leaves the socket alone.
+    #[tokio::test]
+    async fn randomize_client_port_moves_the_socket_off_the_fixed_port_and_back() {
+        use kameo::actor::Spawn as _;
+        let (mut env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let fixed = ping_sink().local_addr().unwrap().port();
+        env.wireguard_listen_port = Some(fixed);
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env, dataplane, multiderp));
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        let port = || sock.local_addr().unwrap().port();
+        assert_eq!(port(), fixed);
+
+        let plain = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        let mut random = plain.clone();
+        random
+            .cap_map
+            .insert("randomize-client-port".to_string(), Vec::new());
+
+        direct.ask(self_update(Some(&random))).await.unwrap();
+        let moved = port();
+        assert_ne!(moved, fixed);
+        for same in [None, Some(&random)] {
+            direct.ask(self_update(same)).await.unwrap();
+            assert_eq!(port(), moved);
+        }
+        direct.ask(Rebind).await.unwrap();
+        assert_eq!(port(), moved, "a rebind keeps the random port");
+
+        direct.ask(self_update(Some(&plain))).await.unwrap();
+        assert_eq!(port(), fixed);
+    }
+
+    /// Without a configured port the socket is on a random one already.
+    #[tokio::test]
+    async fn randomize_client_port_without_a_fixed_port_changes_nothing() {
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let stun = ping_sink();
+        let (direct, _multiderp) = manager_with_peer(&env, &stun, 1).await;
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        let before = sock.local_addr().unwrap();
+        let mut node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        node.cap_map
+            .insert("randomize-client-port".to_string(), Vec::new());
+        direct.ask(self_update(Some(&node))).await.unwrap();
+        assert_eq!(sock.local_addr().unwrap(), before);
+    }
+
+    /// `debug-disable-upnp` turns the port mapper's UPnP off, and its withdrawal turns it on again
+    /// (Go `Knobs.DisableUPnP`). The mapper hears of changes only.
+    #[cfg(feature = "portmapper")]
+    #[tokio::test]
+    async fn disable_upnp_reaches_the_port_mapper_live() {
+        use kameo::actor::Spawn as _;
+
+        use crate::portmap::tests::{Counting, harness_client};
+
+        let (_router, client, _lookup, _clock) = harness_client(Default::default(), true).await;
+        let mapper = Arc::new(Counting::new(Arc::new(client)));
+        let (mut env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        env.port_mapper = Some(crate::env::PortMapperSettings {
+            options: Default::default(),
+            factory: Some(Arc::new({
+                let mapper = mapper.clone();
+                move || mapper.clone() as Arc<dyn ts_portmapper::PortMapper>
+            })),
+        });
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env, dataplane, multiderp));
+
+        let plain = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        let mut off = plain.clone();
+        off.cap_map
+            .insert("debug-disable-upnp".to_string(), Vec::new());
+        for (node, heard) in [
+            (Some(&plain), &[][..]),
+            (Some(&off), &[false]),
+            (Some(&off), &[false]),
+            (None, &[false]),
+            (Some(&plain), &[false, true]),
+        ] {
+            direct.ask(self_update(node)).await.unwrap();
+            assert_eq!(mapper.upnp_calls(), heard);
+        }
     }
 
     /// A map update with one DERP region: `n` nodes whose STUN server is `stun`.

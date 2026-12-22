@@ -23,6 +23,8 @@ behind a hard NAT can reach it directly instead of over DERP. NAT-PMP (RFC 6886)
 | `Config::disable_port_mapper` (Go `DisablePortMapper`) | No client, no driver, no socket; NetInfo facets unset |
 | `TS_DISABLE_PORTMAPPER` (Go name), read once at startup | No client, no driver, no socket; NetInfo facets unset. Go keeps the client and reports `UPnP`/`PMP`/`PCP` as false |
 | Control `only-tcp-443` | Live: every LAN send stops at once, deletes included; facets `PMP`/`PCP` are false. Go only blocks new creates and probes (see Deviations) |
+| Control `debug-disable-upnp` | Live: UPnP only. An active UPnP mapping is withdrawn and deleted, and NAT-PMP and PCP go on. Go stops new UPnP probes and mappings and keeps the mapping it has until it runs out |
+| `TS_DISABLE_UPNP` (Go name), read once at startup and when control turns UPnP on again | UPnP only |
 | Cargo feature `portmapper` off | Not compiled; facets unset |
 
 The feature is on by default, as in Go. Tests keep it off: every shared runtime test configuration

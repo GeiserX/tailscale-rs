@@ -149,7 +149,8 @@ pub struct ForwarderConfig {
     /// See [`Config::wireguard_listen_port`](ts_control::Config::wireguard_listen_port). Read once at
     /// `Runtime::spawn` to choose the *initial* underlay bind port: `Some(p)` pins port `p` (with an
     /// ephemeral fallback if taken), `None` binds `0`. Governs only the port — never the bind family
-    /// (the IPv4-only-by-default posture is unchanged).
+    /// (the IPv4-only-by-default posture is unchanged). Control's `randomize-client-port` replaces it
+    /// with a random port while it is on.
     pub wireguard_listen_port: Option<u16>,
 
     /// Whether to run the internal OS network-link monitor (`NetmonSupervisor`). Defaults to
