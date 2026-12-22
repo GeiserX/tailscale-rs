@@ -153,6 +153,7 @@ struct Rig {
     tracker: ActorRef<PeerTracker>,
     _gate: ActorRef<Gate>,
     env: crate::Env,
+    health: crate::health::HealthTracker,
     state: watch::Receiver<DeviceState>,
     states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
     blocks: Arc<std::sync::atomic::AtomicUsize>,
@@ -288,6 +289,7 @@ impl Rig {
             )
         };
         let (state_tx, state) = watch::channel(DeviceState::Connecting);
+        let health = crate::health::HealthTracker::new();
         let runner = ControlRunner::spawn_with_mailbox(
             Params {
                 config,
@@ -305,7 +307,7 @@ impl Rig {
                 dataplane: dataplane.clone(),
                 registered: Some((registered.0, registered.1, registered.2, setup.hold)),
                 key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
-                health: crate::health::HealthTracker::new(),
+                health: health.clone(),
             },
             kameo::mailbox::unbounded(),
         );
@@ -320,6 +322,7 @@ impl Rig {
             tracker,
             _gate: gate,
             env,
+            health,
             state,
             states,
             blocks,
@@ -1288,6 +1291,43 @@ async fn a_removal_during_a_held_map_withdraws_at_once() {
     rig.state(DeviceState::NodeRemoved).await;
     assert!(rig.down("a", 2).await);
     assert_eq!(rig.blocks().await, 1);
+}
+
+/// Go `setNetMapLocked` gives health the messages of every netmap, and none when a logout drops the
+/// netmap (`ipn/ipnlocal/local.go:7805-7816,8864`).
+#[tokio::test]
+async fn health_shows_the_messages_of_the_latest_map_until_a_logout() {
+    let rig = Rig::start().await;
+    let live = Some(local_now() + TimeDelta::hours(1));
+    let with_problems = |problems: &[&str]| {
+        let mut status = map_status(E0, rig.self_node(rig.own, live), &[], None);
+        let Some(MapUpdate {
+            change: MapChange::Rebuild { map, .. },
+            ..
+        }) = &mut status.map
+        else {
+            unreachable!("map_status sends a map")
+        };
+        let problems = problems.iter().map(|p| p.to_string()).collect();
+        Arc::make_mut(map).health = Some(problems);
+        status
+    };
+    let line = |problem| {
+        format!(
+            "Coordination server reports an issue: The coordination server is reporting a health \
+             issue: {problem}"
+        )
+    };
+
+    rig.status(with_problems(&["one", "two"])).await;
+    assert_eq!(rig.health.strings(), [line("one"), line("two")]);
+    rig.status(with_problems(&[])).await;
+    assert!(rig.health.strings().is_empty());
+
+    rig.status(with_problems(&["one"])).await;
+    assert_eq!(rig.health.strings(), [line("one")]);
+    let _ = rig.runner.ask(Logout).await;
+    assert!(rig.health.strings().is_empty());
 }
 
 /// A logout after a removal keeps the tunnel withdrawn until a map with a self node says
