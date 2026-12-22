@@ -42,6 +42,7 @@ use crate::{
     control_runner::LinkState,
     derp_latency::MeasureNow,
     direct::{DirectManager, ReStun, RebindAndReprobe},
+    health::HealthTracker,
 };
 
 /// Minimum wall-clock interval between two rebinds. An event arriving within this window of the
@@ -62,8 +63,8 @@ pub struct NetmonSupervisor {
     _reaction: LinkMonitorHandle,
 }
 
-/// Construction args: the link monitor to watch, the direct manager to drive, and the env (bus +
-/// shutdown).
+/// Construction args: the link monitor to watch, the direct manager to drive, the env (bus +
+/// shutdown) and the health tracker that shows a lost network.
 pub struct NetmonSupervisorArgs {
     /// The OS or synthetic link-change source.
     pub monitor: Arc<dyn LinkMonitor>,
@@ -71,6 +72,9 @@ pub struct NetmonSupervisorArgs {
     pub direct: ActorRef<DirectManager>,
     /// Bus + shutdown signal. `MeasureNow` is published here; the loop exits when `shutdown` flips.
     pub env: Env,
+    /// Told on every link event whether any interface is up, from the first event on: control
+    /// registration may still be retrying, so health cannot wait for the runner.
+    pub health: HealthTracker,
 }
 
 /// Snapshot the current default-route interface's IP addresses, or `None` when unavailable
@@ -95,14 +99,15 @@ pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
     None
 }
 
-// Production startup supplies just the direct manager and env. Tests can still inject
+// Production startup supplies the direct manager, env and health. Tests can still inject
 // a manual source using the full args struct.
-impl From<(ActorRef<DirectManager>, Env)> for NetmonSupervisorArgs {
-    fn from((direct, env): (ActorRef<DirectManager>, Env)) -> Self {
+impl From<(ActorRef<DirectManager>, Env, HealthTracker)> for NetmonSupervisorArgs {
+    fn from((direct, env, health): (ActorRef<DirectManager>, Env, HealthTracker)) -> Self {
         Self {
             monitor: Arc::new(SystemLinkMonitor),
             direct,
             env,
+            health,
         }
     }
 }
@@ -116,6 +121,7 @@ impl kameo::Actor for NetmonSupervisor {
             monitor,
             direct,
             env,
+            health,
         } = args;
 
         // Watch failures remain non-fatal. Keep the same actor lifetime on unsupported targets.
@@ -126,7 +132,7 @@ impl kameo::Actor for NetmonSupervisor {
                 .expect("noop monitor watch is infallible")
         });
         let reaction = tokio::spawn(async move {
-            run(&mut events, &direct, &env).await;
+            run(&mut events, &direct, &env, &health).await;
         });
         Ok(Self {
             _handle: handle,
@@ -140,6 +146,7 @@ async fn run<A>(
     events: &mut tokio::sync::mpsc::Receiver<LinkChangeEvent>,
     direct: &ActorRef<A>,
     env: &Env,
+    health: &HealthTracker,
 ) where
     A: kameo::Actor
         + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>
@@ -149,7 +156,7 @@ async fn run<A>(
     tokio::select! {
         biased;
         _ = shutdown.wait_for(|stop| *stop) => {}
-        () = reactions(events, direct, env) => {}
+        () = reactions(events, direct, env, health) => {}
     }
 }
 
@@ -157,6 +164,7 @@ async fn reactions<A>(
     events: &mut tokio::sync::mpsc::Receiver<LinkChangeEvent>,
     direct: &ActorRef<A>,
     env: &Env,
+    health: &HealthTracker,
 ) where
     A: kameo::Actor
         + Message<RebindAndReprobe, Reply = Result<(), ts_magicsock::Error>>
@@ -207,6 +215,10 @@ async fn reactions<A>(
             biased;
             event = events.recv() => {
                 let action = event.map(LinkChangeEvent::action);
+                // Go `linkChange` sets health first (`wgengine/userspace.go:1176`).
+                if let Some(action) = action {
+                    health.set_any_interface_up(action != LinkAction::Offline);
+                }
                 // Go `pauseOrResumeControlClientLocked` on a network change: down only when no
                 // path is up, which is `Offline`. Published before any await below.
                 if let Some(action) = action
@@ -402,7 +414,9 @@ mod tests {
 
         // Drive the production reaction loop directly against the stand-in ref.
         let loop_env = env.clone();
-        let loop_task = tokio::spawn(async move { run(&mut events, &direct, &loop_env).await });
+        let loop_task = tokio::spawn(async move {
+            run(&mut events, &direct, &loop_env, &HealthTracker::new()).await
+        });
 
         // Fire ONE synthetic link change (a small burst that coalesces to one event).
         for _ in 0..4 {
@@ -444,7 +458,9 @@ mod tests {
         let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(30));
         let (mut events, _handle) = monitor.watch(env.shutdown.clone()).unwrap();
         let loop_env = env.clone();
-        let loop_task = tokio::spawn(async move { run(&mut events, &direct, &loop_env).await });
+        let loop_task = tokio::spawn(async move {
+            run(&mut events, &direct, &loop_env, &HealthTracker::new()).await
+        });
 
         // First coalesced event → rebind #1 (completes immediately; nothing pending yet).
         trigger.trigger();
@@ -497,7 +513,9 @@ mod tests {
         let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(30));
         let (mut events, _handle) = monitor.watch(env.shutdown.clone()).unwrap();
         let loop_env = env.clone();
-        let loop_task = tokio::spawn(async move { run(&mut events, &direct, &loop_env).await });
+        let loop_task = tokio::spawn(async move {
+            run(&mut events, &direct, &loop_env, &HealthTracker::new()).await
+        });
 
         // First coalesced event → rebind #1.
         trigger.trigger();
@@ -546,7 +564,9 @@ mod tests {
             let tap = MeasureNowTap::spawn(measures.clone());
             env.subscribe::<MeasureNow>(&tap).await.unwrap();
             let (tx, mut events) = tokio::sync::mpsc::channel(4);
-            let task = tokio::spawn(async move { run(&mut events, &direct, &env).await });
+            let task = tokio::spawn(async move {
+                run(&mut events, &direct, &env, &HealthTracker::new()).await
+            });
             for event in [Major, Major, change] {
                 tx.try_send(event.into()).unwrap();
             }
@@ -593,12 +613,42 @@ mod tests {
         env.subscribe::<LinkState>(&tap).await.unwrap();
         let direct = RebindCounter::spawn(Default::default());
         let (tx, mut events) = tokio::sync::mpsc::channel(8);
-        let task = tokio::spawn(async move { run(&mut events, &direct, &env).await });
+        let task =
+            tokio::spawn(
+                async move { run(&mut events, &direct, &env, &HealthTracker::new()).await },
+            );
         for event in [Offline, Offline, Major, Minor { viable: false }, Offline] {
             tx.send(event.into()).await.unwrap();
             tokio::time::sleep(MIN_REBIND_INTERVAL * 2).await;
         }
         assert_eq!(*seen.lock().unwrap(), [false, false, true, true, false]);
+        drop(sd_tx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The monitor itself tells health when every link is down, so an outage shows while control
+    /// registration is still retrying and the runner is not yet listening (Go subscribes the
+    /// engine before the monitor starts, `wgengine/userspace.go:585-596`).
+    #[tokio::test(start_paused = true)]
+    async fn a_link_down_reaches_health_with_no_control_runner() {
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let env = test_env(sd_rx);
+        let health = HealthTracker::new();
+        let direct = RebindCounter::spawn(Default::default());
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn({
+            let health = health.clone();
+            async move { run(&mut events, &direct, &env, &health).await }
+        });
+        tx.send(LinkAction::Offline.into()).await.unwrap();
+        tokio::time::sleep(MIN_REBIND_INTERVAL).await;
+        assert!(health.is_unhealthy(crate::health::codes::NETWORK_STATUS));
+        tx.send(LinkAction::Major.into()).await.unwrap();
+        tokio::time::sleep(MIN_REBIND_INTERVAL).await;
+        assert!(!health.is_unhealthy(crate::health::codes::NETWORK_STATUS));
         drop(sd_tx);
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -619,9 +669,12 @@ mod tests {
         let env = test_env(sd_rx);
         let direct = RebindCounter::spawn(Default::default());
         let (_tx, mut events) = tokio::sync::mpsc::channel(1);
-        tokio::time::timeout(Duration::from_secs(1), run(&mut events, &direct, &env))
-            .await
-            .expect("already true must stop the reaction loop");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run(&mut events, &direct, &env, &HealthTracker::new()),
+        )
+        .await
+        .expect("already true must stop the reaction loop");
     }
 
     /// A shutdown flip ends the reaction loop even with the monitor still alive (no events fired).
@@ -637,7 +690,9 @@ mod tests {
         let (monitor, _trigger) = ManualLinkMonitor::new();
         let (mut events, _handle) = monitor.watch(env.shutdown.clone()).unwrap();
         let loop_env = env.clone();
-        let loop_task = tokio::spawn(async move { run(&mut events, &direct, &loop_env).await });
+        let loop_task = tokio::spawn(async move {
+            run(&mut events, &direct, &loop_env, &HealthTracker::new()).await
+        });
 
         sd_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), loop_task)
@@ -731,6 +786,7 @@ mod tests {
             monitor,
             direct: direct.clone(),
             env: env.clone(),
+            health: HealthTracker::new(),
         });
 
         // Fire ONE synthetic link change (a small burst → one coalesced event).
