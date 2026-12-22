@@ -1162,7 +1162,8 @@ mod msg_impl {
         }
 
         /// The DERP map of the netmap the runtime last published (Go `LocalBackend.DERPMap`,
-        /// `ipn/ipnlocal/local.go:8256-8258`): `None` before the first netmap and after a logout.
+        /// `ipn/ipnlocal/local.go:8256-8258`): `None` before the first live netmap (a replay of the
+        /// cached one does not set it) and after a logout.
         /// A pure read; answers at once.
         #[message]
         pub fn current_derp_map(&self) -> Option<Arc<ts_control::FoldedDerpMap>> {
