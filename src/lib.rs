@@ -217,7 +217,7 @@ pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
     BindParseError, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget,
-    FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, NetcheckReport,
+    FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location, NetcheckReport,
     NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
     PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, Severity,
     Status, StatusNode, TailnetStatus, TkaLogEntry, UnhealthyState, UnhealthyStateAction,

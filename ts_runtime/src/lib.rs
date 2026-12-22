@@ -97,7 +97,7 @@ pub use ipn_bus::{
     IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
 };
 pub use status::{
-    FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
+    FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };
 pub use tka_sync::TkaLogEntry;
 pub use ts_control::{PortMapFacets, StunFacts};
@@ -1079,7 +1079,13 @@ impl Runtime {
             .ask(peer_tracker::GetStatus)
             .await?;
 
-        let peers = peer_path_state(&self.direct, &self.multiderp, peers_with_ids).await;
+        let peers = peer_path_state(
+            &self.direct,
+            &self.multiderp,
+            &self.env.peer_activity,
+            peers_with_ids,
+        )
+        .await;
 
         Ok(Status::from_parts(
             self_node_domain.as_ref(),
@@ -3150,6 +3156,7 @@ fn flatten_cert_send_err<M>(
 async fn peer_path_state(
     direct_manager: &ActorRef<DirectManager>,
     derp: &ActorRef<Multiderp>,
+    activity: &dataplane::PeerActivity,
     peers_with_ids: Vec<(ts_transport::PeerId, status::StatusNode)>,
 ) -> Vec<status::StatusNode> {
     // Join per-peer connectivity (Go `PeerStatus.CurAddr`): one batched query to the direct
@@ -3194,7 +3201,16 @@ async fn peer_path_state(
         (relay_codes, peer_relays)
     };
 
-    status::join_path_state(peers_with_ids, &best_addrs, &peer_relays, &relay_codes)
+    // Go `PeerStatus.Active`: traffic within `sessionActiveTimeout`
+    // (`wgengine/magicsock/endpoint.go:2272`).
+    let active = activity.active_within(ts_magicsock::SESSION_ACTIVE_TIMEOUT);
+    status::join_path_state(
+        peers_with_ids,
+        &best_addrs,
+        &peer_relays,
+        &relay_codes,
+        &active,
+    )
 }
 
 #[cfg(test)]

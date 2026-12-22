@@ -908,6 +908,9 @@ mod tests {
             relay: None,
             ssh_host_keys: Vec::new(),
             expired: false,
+            primary_routes: Vec::new(),
+            location: None,
+            active: false,
         }
     }
 

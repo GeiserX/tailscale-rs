@@ -1388,7 +1388,8 @@ mod tests {
                 (*id, entry)
             })
             .collect();
-        let out = crate::peer_path_state(&h.direct, &h.multiderp, peers).await;
+        let activity = crate::dataplane::PeerActivity::default();
+        let out = crate::peer_path_state(&h.direct, &h.multiderp, &activity, peers).await;
 
         assert_eq!(out[0].cur_addr, None);
         assert_eq!(out[0].peer_relay.as_deref(), Some("127.0.0.1:41641:vni:5"));

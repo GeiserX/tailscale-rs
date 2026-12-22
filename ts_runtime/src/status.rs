@@ -23,7 +23,7 @@
 //!   `online` stays tri-state (`None` = unknown), never fabricated to `false`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
 };
 
@@ -186,6 +186,116 @@ pub struct StatusNode {
     /// no endpoints, no home DERP, and a broken node key, so nothing routes to it and a peerAPI
     /// dial to it is refused ([`ts_control::PEER_KEY_EXPIRED`]).
     pub expired: bool,
+    /// The routes control made this node the primary router for (Go
+    /// `ipnstate.PeerStatus.PrimaryRoutes`, from `tailcfg.Node.PrimaryRoutes`,
+    /// `ipn/ipnlocal/local.go:1741-1744`). Of several routers advertising one subnet, only the
+    /// primary carries it, so this, not [`allowed_routes`](Self::allowed_routes), says which
+    /// router a subnet's traffic goes to. Empty when control sent none.
+    pub primary_routes: Vec<ipnet::IpNet>,
+    /// Where the node says it is (Go `ipnstate.PeerStatus.Location`, from `Hostinfo.Location`,
+    /// `ipn/ipnlocal/local.go:1704`). `None` when the node declared none, which is the common case
+    /// outside exit nodes. Go's `exit-node list` groups, ranks and filters exit nodes by it.
+    pub location: Option<Location>,
+    /// Whether WireGuard data was exchanged with this peer in the last 45 s (Go
+    /// `ipnstate.PeerStatus.Active`, `wgengine/magicsock/endpoint.go:2272`, with
+    /// `sessionActiveTimeout`). Go counts only sends; this crate counts data either way, as its
+    /// session-activity tracking does. Filled by [`Runtime::status`](crate::Runtime::status) for
+    /// peers; always `false` for the self node, a whois lookup and the
+    /// [`watch_netmap`](crate::Runtime::watch_netmap) view.
+    pub active: bool,
+}
+
+/// Where a node says it is: Go `tailcfg.Location` (`tailcfg/tailcfg.go`), owned. Set by the node
+/// itself in its Hostinfo; Go's `exit-node list` buckets exit nodes by country and city and keeps
+/// the highest [`priority`](Self::priority) per city (`cmd/tailscale/cli/exitnode.go`).
+#[derive(Debug, Clone, Default)]
+pub struct Location {
+    /// Country name, capitalized (Go `Country`, e.g. `"Canada"`).
+    pub country: String,
+    /// ISO 3166-1 alpha-2 code, upper case (Go `CountryCode`, e.g. `"CA"`).
+    pub country_code: String,
+    /// City name, capitalized (Go `City`, e.g. `"Squamish"`).
+    pub city: String,
+    /// Short city code, upper case (Go `CityCode`, e.g. `"YSE"`).
+    pub city_code: String,
+    /// Latitude in degrees, when the node gave one (Go `Latitude`).
+    pub latitude: Option<f64>,
+    /// Longitude in degrees, when the node gave one (Go `Longitude`).
+    pub longitude: Option<f64>,
+    /// Preference among exit nodes in one location: the highest wins, `0` for none (Go
+    /// `Priority`).
+    pub priority: usize,
+}
+
+/// Coordinates compare by bit pattern, so `Location` can be [`Eq`] like the [`StatusNode`] that
+/// holds it.
+impl PartialEq for Location {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |v: Option<f64>| v.map(f64::to_bits);
+        self.country == other.country
+            && self.country_code == other.country_code
+            && self.city == other.city
+            && self.city_code == other.city_code
+            && bits(self.latitude) == bits(other.latitude)
+            && bits(self.longitude) == bits(other.longitude)
+            && self.priority == other.priority
+    }
+}
+
+impl Eq for Location {}
+
+impl From<&ts_control_serde::Location<'_>> for Location {
+    fn from(l: &ts_control_serde::Location<'_>) -> Self {
+        Self {
+            country: l.country.to_string(),
+            country_code: l.country_code.to_string(),
+            city: l.city.to_string(),
+            city_code: l.city_code.to_string(),
+            latitude: l.latitude,
+            longitude: l.longitude,
+            priority: l.priority,
+        }
+    }
+}
+
+impl Location {
+    /// The location in a node's Hostinfo as control sent it ([`ts_control::NodeExtra::hostinfo`]),
+    /// or `None` when there is no Hostinfo, no `Location` member, or it does not decode. Go reads
+    /// `Hostinfo.Location().AsStruct()`, which is `nil` for an absent location.
+    ///
+    /// Decodes into owned strings, as Go does: a name with a JSON escape (`"Montr\u00e9al"`)
+    /// cannot borrow from the input, so the borrowed wire type would reject it. A `null` member
+    /// leaves its zero value, as Go's `encoding/json` does.
+    pub fn from_hostinfo(hostinfo: Option<&str>) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct OnlyLocation {
+            #[serde(rename = "Location", default)]
+            location: Option<WireLocation>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct WireLocation {
+            country: Option<String>,
+            country_code: Option<String>,
+            city: Option<String>,
+            city_code: Option<String>,
+            latitude: Option<f64>,
+            longitude: Option<f64>,
+            priority: Option<usize>,
+        }
+        let wire = serde_json::from_str::<OnlyLocation>(hostinfo?)
+            .ok()?
+            .location?;
+        Some(Self {
+            country: wire.country.unwrap_or_default(),
+            country_code: wire.country_code.unwrap_or_default(),
+            city: wire.city.unwrap_or_default(),
+            city_code: wire.city_code.unwrap_or_default(),
+            latitude: wire.latitude,
+            longitude: wire.longitude,
+            priority: wire.priority.unwrap_or_default(),
+        })
+    }
 }
 
 /// A peer-relay path in Go's `epAddr.String` form, `"{ip}:{port}:vni:{vni}"`
@@ -204,10 +314,12 @@ pub(crate) fn join_path_state(
     best_addrs: &HashMap<ts_transport::PeerId, SocketAddr>,
     peer_relays: &HashMap<ts_transport::PeerId, (SocketAddr, u32)>,
     relay_codes: &HashMap<ts_transport::PeerId, String>,
+    active: &HashSet<ts_transport::PeerId>,
 ) -> Vec<StatusNode> {
     peers
         .into_iter()
         .map(|(id, mut node)| {
+            node.active = active.contains(&id);
             match best_addrs.get(&id) {
                 Some(addr) => node.cur_addr = Some(*addr),
                 None => {
@@ -295,6 +407,10 @@ impl StatusNode {
             relay: None,
             ssh_host_keys: node.ssh_host_keys.clone(),
             expired: node.expired,
+            primary_routes: node.extra.primary_routes.clone(),
+            location: Location::from_hostinfo(node.extra.hostinfo.as_deref()),
+            // Traffic is runtime state a bare `Node` does not carry; `status` fills it for peers.
+            active: false,
         }
     }
 }
@@ -1030,8 +1146,10 @@ mod tests {
             &HashMap::from([(direct, direct_addr)]),
             &HashMap::from([(relay, (relay_addr, 42)), (direct, (relay_addr, 43))]),
             &codes,
+            &HashSet::from([relay]),
         );
 
+        assert!(!out[0].active && out[1].active && !out[2].active);
         assert_eq!(out[0].cur_addr, Some(direct_addr));
         assert_eq!(out[0].peer_relay, None, "a send prefers the direct address");
         assert_eq!(out[0].relay, None);
@@ -1040,6 +1158,81 @@ mod tests {
         assert_eq!(out[1].relay.as_deref(), Some("fra"));
         assert_eq!(out[2].peer_relay, None);
         assert_eq!(out[2].relay.as_deref(), Some("sea"));
+    }
+
+    /// `location` and `primary_routes` come from the node as control sent it: a real wire node
+    /// with a Hostinfo `Location` and `PrimaryRoutes` (Go `ipn/ipnlocal/local.go:1704,1741-1744`).
+    #[test]
+    fn status_node_carries_location_and_primary_routes_from_the_wire() {
+        let wire: ts_control_serde::Node<'_> = serde_json::from_str(
+            r#"{
+                "ID": 2,
+                "StableID": "exit-2",
+                "Name": "exit.example.ts.net.",
+                "Addresses": ["100.64.0.2/32"],
+                "AllowedIPs": ["100.64.0.2/32", "0.0.0.0/0", "10.0.0.0/24"],
+                "PrimaryRoutes": ["10.0.0.0/24"],
+                "Hostinfo": {
+                    "Hostname": "exit",
+                    "Location": {
+                        "Country": "Canada",
+                        "CountryCode": "CA",
+                        "City": "Squamish",
+                        "CityCode": "YSE",
+                        "Latitude": 49.7,
+                        "Priority": 100
+                    }
+                }
+            }"#,
+        )
+        .expect("a real node decodes");
+        let entry = StatusNode::from_node(&Node::from(&wire));
+
+        assert_eq!(entry.primary_routes, vec!["10.0.0.0/24".parse().unwrap()]);
+        assert_eq!(
+            entry.location,
+            Some(Location {
+                country: "Canada".into(),
+                country_code: "CA".into(),
+                city: "Squamish".into(),
+                city_code: "YSE".into(),
+                latitude: Some(49.7),
+                longitude: None,
+                priority: 100,
+            })
+        );
+        assert!(!entry.active, "a bare node carries no traffic state");
+
+        // No Location member, or no Hostinfo: `None`, never a fabricated empty location.
+        assert_eq!(Location::from_hostinfo(Some(r#"{"Hostname":"h"}"#)), None);
+        assert_eq!(Location::from_hostinfo(None), None);
+    }
+
+    /// Go decodes `Hostinfo.Location` into owned strings, so escaped names survive
+    /// (`tailcfg/tailcfg.go:884-909`, `ipn/ipnlocal/local.go:1704`). A borrowed decode drops the
+    /// whole location for `\u00e9` or `\/`.
+    #[test]
+    fn location_keeps_names_with_json_escapes() {
+        let hostinfo = r#"{"Location": {
+            "Country": "Brasil",
+            "City": "S\u00e3o Paulo",
+            "CityCode": "GRU\/1",
+            "Country\u0043ode": "BR",
+            "Latitude": null,
+            "Priority": 5
+        }}"#;
+        assert_eq!(
+            Location::from_hostinfo(Some(hostinfo)),
+            Some(Location {
+                country: "Brasil".into(),
+                country_code: "BR".into(),
+                city: "São Paulo".into(),
+                city_code: "GRU/1".into(),
+                latitude: None,
+                longitude: None,
+                priority: 5,
+            })
+        );
     }
 
     /// The peer-relay string is Go's `epAddr.String` for an address with a VNI.

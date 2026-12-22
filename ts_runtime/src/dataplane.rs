@@ -265,6 +265,19 @@ impl PeerActivity {
         }
     }
 
+    /// The peers whose traffic was reported less than `window` ago, for `ipnstate.PeerStatus.Active`
+    /// (Go `wgengine/magicsock/endpoint.go:2272`). A report is made at most once per
+    /// [`PEER_ACTIVITY_REPORT_INTERVAL`], so this can trail the last packet by that much.
+    pub fn active_within(&self, window: std::time::Duration) -> HashSet<PeerId> {
+        let now = tokio::time::Instant::now();
+        self.lock()
+            .reported
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(**at) < window)
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+
     /// Forget peers for which `live` is false, so a departed peer's entry does not linger.
     pub fn retain(&self, live: impl Fn(PeerId) -> bool) {
         let mut state = self.lock();
@@ -1227,6 +1240,26 @@ mod tests {
         tokio::time::advance(PEER_ACTIVITY_REPORT_INTERVAL).await;
         activity.note(peer, &[packet(48)]);
         assert_eq!(reported(&activity).await, Some(vec![peer]));
+    }
+
+    /// A peer is active for 45 s after its last data and inactive after (Go `PeerStatus.Active`,
+    /// `wgengine/magicsock/endpoint.go:2272`); a keepalive does not make it active.
+    #[tokio::test(start_paused = true)]
+    async fn peer_activity_reports_active_within_the_session_window() {
+        let window = ts_magicsock::SESSION_ACTIVE_TIMEOUT;
+        let activity = PeerActivity::default();
+        let (data_peer, idle_peer) = (PeerId(7), PeerId(8));
+        let packet = |len: usize| PacketMut::from([vec![4u8, 0, 0, 0], vec![0; len - 4]].concat());
+
+        activity.note(idle_peer, &[packet(32)]);
+        activity.note(data_peer, &[packet(48)]);
+        assert_eq!(activity.active_within(window), HashSet::from([data_peer]));
+
+        tokio::time::advance(window - std::time::Duration::from_millis(1)).await;
+        assert_eq!(activity.active_within(window), HashSet::from([data_peer]));
+
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(activity.active_within(window).is_empty(), "idle for 45 s");
     }
 
     #[test]

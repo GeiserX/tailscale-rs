@@ -47,6 +47,7 @@ pub use env_type::EnvType;
 pub use host_info::HostInfo;
 pub use hwattest::HardwareAttestationPublic;
 pub use id_token::{TokenRequest, TokenResponse};
+pub use location::Location;
 pub use net_info::{DerpLatencyMap, LinkType, NetInfo};
 pub use netmap::{
     DisplayMessage, DisplayMessageAction, Endpoint, EndpointType, MapRequest, MapResponse,
