@@ -39,7 +39,7 @@ pub struct ForwarderActor {
 /// Generic over the concrete [`RealDialer`] so the fail-closed [`DirectDialer`] and the opt-in
 /// [`HostExitDialer`] share one run-loop body — only the dialer type differs, so the two gate arms
 /// can't drift. When `all_ports` is set the explicit `tcp_ports`/`udp_ports` sets are ignored and
-/// the forwarder runs in gated all-port mode, returning the [`PortGate`] every inbound IPv4 packet
+/// the forwarder runs in gated all-port mode, returning the [`PortGate`] every inbound packet
 /// must be offered to (instead of writing it to `ingress`); otherwise it forwards exactly the
 /// configured port sets.
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +67,7 @@ fn spawn_forwarder<D: RealDialer>(
     };
     let syn_gate = forwarder.syn_gate_with_ping_replies(
         ingress,
-        tcp_reset_sender(replies.clone(), budget),
+        rejection_sender(replies.clone(), budget),
         ping_reply_sender(replies),
     );
     // Grab the live route-update handle BEFORE `run()` consumes the forwarder, so the actor can
@@ -82,16 +82,16 @@ fn spawn_forwarder<D: RealDialer>(
     (route_updater, syn_gate, gate)
 }
 
-/// The callback that sends the TCP reset for a refused IPv4 SYN. These resets skip the bounded
-/// netstack ingress, so they draw from the same budget as the IPv6 rejections. Over budget the SYN
-/// is still consumed, just not answered.
-fn tcp_reset_sender(
+/// The callback that sends the TCP reset for a refused SYN and the ICMPv6 error for a refused IPv6
+/// packet. They skip the bounded netstack ingress, so they draw from a budget. Over budget the
+/// packet is still consumed, just not answered.
+fn rejection_sender(
     replies: OverlayToDataplane,
     budget: SharedRejectBudget,
 ) -> impl Fn(Vec<u8>) + Send + Sync + 'static {
     move |packet| {
         if budget.take() {
-            send_reply(&replies, packet, "TCP rejection");
+            send_reply(&replies, packet, "rejection");
         }
     }
 }
@@ -148,8 +148,8 @@ impl RejectBudget {
     }
 }
 
-/// One [`RejectBudget`] shared by every rejection path of a forwarder (IPv4 SYN resets and IPv6
-/// rejections), so mixed traffic cannot double the allowance.
+/// One [`RejectBudget`] shared by every rejection path of a forwarder, so mixed traffic cannot
+/// double the allowance.
 #[derive(Clone)]
 struct SharedRejectBudget(std::sync::Arc<std::sync::Mutex<RejectBudget>>);
 
@@ -239,7 +239,7 @@ impl kameo::Actor for ForwarderActor {
         });
 
         // Pump packets emitted by the forwarder netstack down into the dataplane (out the overlay).
-        let reject_up = netstack_up.clone();
+        let replies = netstack_up.clone();
         joinset.spawn(crate::netstack_actor::pump_egress(
             netstack_down_rx,
             netstack_up,
@@ -265,9 +265,9 @@ impl kameo::Actor for ForwarderActor {
         // is the single anti-leak chokepoint, selected here by the `forward_exit_egress` gate plus
         // whether an upstream exit proxy is configured:
         //
-        // - `DirectDialer` (default, fail-closed): dials real sockets bound to 0.0.0.0:0 for subnet
-        //   routes and *structurally refuses* exit-node egress, so a 0.0.0.0/0 flow routed to this
-        //   netstack is dropped at dial time, never leaked out our real IP.
+        // - `DirectDialer` (default, fail-closed): dials real sockets for subnet routes and
+        //   *structurally refuses* exit-node egress, so a 0.0.0.0/0 or ::/0 flow routed to this
+        //   netstack is refused at dial time, never leaked out our real IP.
         // - `HostExitDialer` (explicit opt-in, no proxy configured): also egresses exit-node flows
         //   via this host's real IP. Chosen only when the operator set `forward_exit_egress`, which
         //   is an auditable, deliberate act (see its config docs).
@@ -307,8 +307,8 @@ impl kameo::Actor for ForwarderActor {
                     tcp_ports,
                     udp_ports,
                     netstack_down_tx.clone(),
-                    reject_up.clone(),
-                    reject_budget.clone(),
+                    replies,
+                    reject_budget,
                 )
             }
             DialerChoice::HostExit => spawn_forwarder(
@@ -320,8 +320,8 @@ impl kameo::Actor for ForwarderActor {
                 tcp_ports,
                 udp_ports,
                 netstack_down_tx.clone(),
-                reject_up.clone(),
-                reject_budget.clone(),
+                replies,
+                reject_budget,
             ),
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
@@ -332,16 +332,14 @@ impl kameo::Actor for ForwarderActor {
                 tcp_ports,
                 udp_ports,
                 netstack_down_tx.clone(),
-                reject_up.clone(),
-                reject_budget.clone(),
+                replies,
+                reject_budget,
             ),
         };
 
         // Pump packets the dataplane routed to this transport up into the forwarder netstack,
-        // dropping what its bounded ingress queue has no room for. This forwarder dials IPv4 only,
-        // so every IPv6 packet is answered here with a TCP RST / ICMPv6 prohibited (or dropped if
-        // it can't be answered safely) and never reaches the netstack, whose wildcard listeners
-        // would otherwise accept it. IPv4 goes through the port gate in all-port mode.
+        // dropping what its bounded ingress queue has no room for. In all-port mode they go through
+        // the port gate.
         joinset.spawn(async move {
             let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
                 ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
@@ -354,24 +352,6 @@ impl kameo::Actor for ForwarderActor {
                 }
             };
             let admit = |b: &[u8]| {
-                if b.first().is_some_and(|v| v >> 4 == 6) {
-                    // Replies skip the bounded netstack ingress, so cap their rate; over budget the
-                    // packet is still consumed, just not answered.
-                    if reject_budget.take()
-                        && let Some(reply) = ts_forwarder::reject_ipv6(b)
-                    {
-                        match reject_up.try_send(vec![reply.into()]) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                tracing::debug!("dataplane input full; IPv6 rejection dropped");
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                                tracing::debug!("dataplane gone; IPv6 rejection not sent");
-                            }
-                        }
-                    }
-                    return true;
-                }
                 if syn_gate.consume(b) {
                     return true;
                 }
@@ -469,7 +449,7 @@ impl kameo::message::Message<InstalledRoutes> for ForwarderActor {
 
 #[cfg(test)]
 mod tests {
-    /// The IPv6 rejection budget allows a burst of `PER_SEC`, then refuses until it refills.
+    /// The rejection budget allows a burst of `PER_SEC`, then refuses until it refills.
     #[test]
     fn reject_budget_caps_burst() {
         let mut b = super::RejectBudget::new();
@@ -477,7 +457,7 @@ mod tests {
         assert!((1000..1010).contains(&allowed), "allowed {allowed}");
     }
 
-    /// Clones share one bucket: the IPv4 SYN-reset path and the IPv6 path together get one burst.
+    /// Clones share one bucket: two rejection paths together get one burst.
     #[test]
     fn shared_reject_budget_is_one_bucket() {
         let syn = super::SharedRejectBudget::new();
@@ -504,7 +484,7 @@ mod tests {
             tokens: -1.0e9,
             last: std::time::Instant::now(),
         })));
-        let reset = tcp_reset_sender(up.clone(), budget.clone());
+        let reset = rejection_sender(up.clone(), budget.clone());
         let pong = ping_reply_sender(up);
 
         reset(vec![1]);
@@ -650,15 +630,10 @@ mod tests {
         );
     }
 
-    /// Inline IPv6 rejections in the forwarder ingress pump never block when the bounded
-    /// dataplane input is full, and handle a closed dataplane without panicking or stalling.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ipv6_reject_never_blocks_when_dataplane_input_is_full_or_closed() {
-        use kameo::actor::Spawn as _;
-
-        // Minimal IPv6 TCP SYN (40-byte IPv6 header + 20-byte TCP header) with valid checksum.
+    /// Minimal IPv6 TCP SYN (40-byte IPv6 header + 20-byte TCP header) with valid checksum.
+    fn ipv6_syn(to: core::net::SocketAddrV6) -> Vec<u8> {
         let src = core::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
-        let dst = core::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2);
+        let dst = *to.ip();
         let mut v6_syn = vec![0u8; 60];
         v6_syn[0] = 0x60; // version 6
         v6_syn[4..6].copy_from_slice(&20u16.to_be_bytes()); // payload len
@@ -670,16 +645,70 @@ mod tests {
             let mut tcp =
                 netstack::netcore::smoltcp::wire::TcpPacket::new_unchecked(&mut v6_syn[40..]);
             tcp.set_src_port(12345);
-            tcp.set_dst_port(80);
+            tcp.set_dst_port(to.port());
             tcp.set_header_len(20);
             tcp.set_syn(true);
             tcp.fill_checksum(&src.into(), &dst.into());
         }
+        v6_syn
+    }
+
+    /// The forwarder accepts an IPv6 connection to an advertised subnet, after it reached the real
+    /// destination. `enable_ipv6` is off: it says nothing about forwarded traffic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipv6_subnet_connection_is_forwarded() {
+        use kameo::actor::Spawn as _;
+        use netstack::netcore::smoltcp::wire::{Ipv6Packet, TcpPacket};
+
+        let backend = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let std::net::SocketAddr::V6(to) = backend.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig {
+                forward_routes: vec!["::1/128".parse().unwrap()],
+                ..cfg(true, false)
+            },
+        );
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+            crate::dataplane::DatapathActivity::new(),
+        );
+        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = ForwarderActor::spawn((env, Default::default(), up, down_rx));
+        down_tx
+            .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
+            .unwrap();
+
+        let limit = std::time::Duration::from_secs(10);
+        let answer = tokio::time::timeout(limit, rx.recv())
+            .await
+            .expect("the SYN was swallowed")
+            .unwrap();
+        let ip = Ipv6Packet::new_checked(answer[0].as_ref()).unwrap();
+        assert_eq!(ip.src_addr(), *to.ip());
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.syn() && tcp.ack(), "expected SYN|ACK, got {tcp}");
+        tokio::time::timeout(limit, backend.accept())
+            .await
+            .expect("the destination was not dialed")
+            .unwrap();
+        forwarder.kill();
+    }
+
+    /// Inline IPv6 rejections in the forwarder ingress pump never block when the bounded
+    /// dataplane input is full, and handle a closed dataplane without panicking or stalling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipv6_reject_never_blocks_when_dataplane_input_is_full_or_closed() {
+        use kameo::actor::Spawn as _;
+
+        let v6_syn = ipv6_syn("[2001:db8::2]:80".parse().unwrap());
         assert!(
             ts_forwarder::reject_ipv6(&v6_syn).is_some(),
             "precondition: test packet triggers an inline IPv6 rejection reply"
         );
-
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let env = Env::new(
             ts_keys::NodeState::generate(),

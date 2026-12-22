@@ -97,7 +97,7 @@ pub use net_facets::{Ipv6Facts, PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, HostFacts, Id as NodeId, Location, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES,
     NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, NodeExtra, PeerChange, StableId as StableNodeId,
-    StableTailnetId, TailnetAddress, UserProfile, is_tailscale_ip, validate_service_name,
+    StableTailnetId, TailnetAddress, UserProfile, is_4via6, is_tailscale_ip, validate_service_name,
 };
 pub use pinger::{PingResult, PingType, Pinger};
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
