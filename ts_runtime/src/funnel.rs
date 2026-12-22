@@ -383,10 +383,11 @@ impl AdvertisementGuard {
         {
             let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
             *held = Some(sink.clone());
-            active.store(true, Ordering::Relaxed);
+            // First, because the handle compares with the flag's previous value.
             if let Some(control) = &control {
                 control.set_ingress_enabled(true);
             }
+            active.store(true, Ordering::Relaxed);
         }
         Self {
             slot,
@@ -402,10 +403,10 @@ impl Drop for AdvertisementGuard {
         let mut held = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if held.as_ref().is_some_and(|s| s.same_channel(&self.sink)) {
             *held = None;
-            self.active.store(false, Ordering::Relaxed);
             if let Some(control) = &self.control {
                 control.set_ingress_enabled(false);
             }
+            self.active.store(false, Ordering::Relaxed);
         }
     }
 }
