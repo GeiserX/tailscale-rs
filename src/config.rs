@@ -387,6 +387,10 @@ pub struct Config {
     /// other preferences (c2n `/debug/prefs`).
     /// [`Device::set_auto_update_check`](crate::Device::set_auto_update_check) changes it on a
     /// running device; each start takes this value again. Go's default is `true`.
+    ///
+    /// Both compare versions of Tailscale: this one is the version that the node reports to control,
+    /// not the version of your program, as for a Go `tsnet` program (`health/health.go:1079`). Leave
+    /// this off in a program with its own releases.
     pub auto_update_check: bool,
 
     /// The OS username permitted to operate this node over a local management API

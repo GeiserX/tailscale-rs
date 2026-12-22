@@ -491,6 +491,11 @@ fn update_text(what: &str, args: &Args) -> String {
 
 /// Control offers a newer version (Go `health/warnings.go:26-40`). Set only while
 /// the update-check preference is on and `Config::auto_update_apply` is not.
+///
+/// The current version in the text is [`ts_control::TAILSCALE_VERSION`], which this node reports to
+/// control as its `IPNVersion`, and not the version of the program that embeds it. Go does the same
+/// for a `tsnet` program: the warning has `version.Short()` (`health/health.go:1079`) and `Hostinfo`
+/// has `version.Long()` (`hostinfo/hostinfo.go:49`), both of the Tailscale library.
 pub static UPDATE_AVAILABLE: Warnable = Warnable {
     code: codes::UPDATE_AVAILABLE,
     title: "Update available",
@@ -1511,6 +1516,25 @@ mod tests {
         assert_eq!(tracker.strings().len(), 1);
         cell.send_replace(Some(offer(r#"{"RunningLatest": true}"#)));
         assert!(tracker.strings().is_empty());
+    }
+
+    /// Control compares the version the node reports with the latest one, so the warning must name
+    /// that same version (Go `version.Short()` and `version.Long()`, one stamp).
+    #[test]
+    fn the_warning_names_the_version_the_node_reports_to_control() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let mut version = ts_control::ClientVersion::default();
+        version.latest_version = "999.0.0".to_string();
+        let cell = watch::Sender::new(Some(version));
+        tracker.attach_client_version(cell.subscribe(), watch::channel(true).1, false);
+        let reported = ts_control::HostInfoData::detect().ipn_version;
+        let state = tracker.current_state();
+        assert_eq!(
+            state.warnings[codes::UPDATE_AVAILABLE]
+                .args
+                .get(ARG_CURRENT_VERSION),
+            Some(&reported)
+        );
     }
 
     #[test]
