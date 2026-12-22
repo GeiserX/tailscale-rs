@@ -3082,7 +3082,7 @@ impl MagicSock {
         // Gate on the source before the transaction id, not after: a pong that is not this
         // handshake's must not consume the in-flight record of a ping that is still waiting for
         // its real answer.
-        if !path.accepts_pong_from(from) {
+        if !path.accepts_pong_from(from, &tx_id) {
             tracing::debug!(
                 %from,
                 vni,
