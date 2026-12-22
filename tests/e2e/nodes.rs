@@ -214,3 +214,21 @@ async fn nodes_come_back_after_control_drops_them() {
     sees_peer(&b, |p| p.display_name.starts_with("newcomer")).await;
     round_trip(&mut client, &mut server, b"after control came back").await;
 }
+
+/// A node asks the STUN servers for its public address as soon as it has a peer. Without that, its
+/// peers behind other NATs wait for the first periodic request, which is 20 s away at the earliest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_learns_its_public_address_at_its_first_peer() {
+    let net = Net::start().await;
+    let public_ip = [203, 0, 113, 7].into();
+    net.derp.put_behind_nat(public_ip);
+    net.control.add_peer("peer");
+    let started = async {
+        let _node = net.join("a").await;
+        let told = |c: &Control| c.node("a").reachable_at(public_ip);
+        net.control.wait_for(told).await;
+    };
+    tokio::time::timeout(core::time::Duration::from_secs(15), started)
+        .await
+        .expect("the public address before the first periodic request");
+}
