@@ -143,7 +143,8 @@ fn build_vip_services_response(config: &crate::Config) -> String {
 /// builds still declare 152 (`tailcfg.CurrentCapabilityVersion`). Control therefore already has
 /// to accept this 400 from a node that declares 127, 128, 138 and 146.
 async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -> String {
-    let c2n_request_path = request.uri().path();
+    // `parse_c2n_ping` refused a path that cannot be decoded; an empty one matches no route.
+    let c2n_request_path = &*c2n::url_path(request).unwrap_or_default();
     let c2n_request_method = request.method();
     // Exact-path handlers first, each matching on the method its upstream registration names.
     match c2n_request_path {
@@ -162,7 +163,7 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
         _ => {}
     }
     // The remaining exact-path routes (`c2n` module), with the same method rules.
-    if let Some(response) = c2n::answer(request, config) {
+    if let Some(response) = c2n::answer(request, c2n_request_path, config) {
         return response;
     }
     // Then prefix handlers, exactly as Go walks `c2nPrefixHandlers` after both exact-match lookups
@@ -210,7 +211,8 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
 ///
 /// Only then is the request handed to the LocalAPI. The query string rides along: Go rewrites
 /// `URL.Path` only, leaving `RawQuery` untouched, so a LocalAPI endpoint that reads query
-/// parameters still sees them.
+/// parameters still sees them. The checks run on the decoded path, and the target carries that path
+/// escaped again, so an escaped `?` cannot start a query.
 async fn handle_c2n_remote_api(
     request: &Request<String>,
     local_api: &dyn crate::LocalApi,
@@ -220,7 +222,7 @@ async fn handle_c2n_remote_api(
         tracing::debug!("refusing c2n remote-config request: pref not enabled by local machine");
         return C2N_REMOTE_CONFIG_DISABLED.to_string();
     }
-    let path = request.uri().path();
+    let path = &*c2n::url_path(request).unwrap_or_default();
     if !path.starts_with(C2N_PREFIX_REMOTE_API) {
         tracing::debug!(
             c2n_request_path = path,
@@ -238,10 +240,11 @@ async fn handle_c2n_remote_api(
         );
         return C2N_REMOTE_API_BAD_PATH.to_string();
     };
-    let target = match request.uri().query() {
-        Some(query) => format!("{local_api_path}?{query}"),
-        None => local_api_path.to_string(),
-    };
+    let mut target = c2n::escape_path(local_api_path);
+    if let Some(query) = request.uri().query() {
+        target.push('?');
+        target.push_str(query);
+    }
     local_api
         .serve(request.method().as_str(), &target, request.body())
         .await
@@ -279,9 +282,13 @@ impl From<url::ParseError> for PingError {
 }
 
 /// Parses the payload of a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] as an HTTP/1.1
-/// request, or returns an error.
+/// request, or returns an error. A path with a bad percent escape is one: Go's `http.ReadRequest`
+/// refuses it, and `answerC2NPing` then answers nothing (`feature/c2n/c2n.go`).
 fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     let req = ts_http_util::http1::parse_request(payload.as_bytes())?;
+    if c2n::url_path(&req).is_none() {
+        return Err(PingError::Url);
+    }
     tracing::trace!(
         payload_len = req.body().len(),
         payload = req.body(),
@@ -729,6 +736,63 @@ mod tests {
             ],
             "method, the `/remoteapi`-stripped target (query string kept) and body all cross intact"
         );
+    }
+
+    /// Every route matches the path decoded once, as Go's do on `URL.Path`: an escaped letter or
+    /// slash is the same route, a `+` stays a `+`, and an escaped `%` is not decoded again.
+    #[tokio::test]
+    async fn c2n_paths_are_percent_decoded_once() {
+        let (config, local_api) = config_with_local_api(true);
+        let answer = async |line: &str| {
+            let raw = format!("{line} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            build_c2n_response(&c2n_request(&raw), &config).await
+        };
+        for (escaped, plain) in [
+            ("GET /%65cho", "GET /echo"),
+            ("GET /vip%2dservices", "GET /vip-services"),
+            ("POST /%76ip-services", "POST /vip-services"),
+            ("POST /logtail%2Fflush", "POST /logtail/flush"),
+            ("GET /logtail/%66lush", "GET /logtail/flush"),
+        ] {
+            let plain = answer(plain).await;
+            assert_ne!(plain, GO_UNKNOWN_C2N_PATH);
+            assert_eq!(answer(escaped).await, plain, "{escaped}");
+        }
+        for unknown in [
+            "GET /%2565cho",
+            "GET /echo+",
+            "GET /echo%20",
+            "GET /echo%3Fa",
+            "GET /%FFecho",
+        ] {
+            assert_eq!(answer(unknown).await, GO_UNKNOWN_C2N_PATH, "{unknown}");
+        }
+
+        for line in [
+            "GET /remoteapi/localapi/v0/%73tatus?a=%62",
+            "GET /%72emoteapi%2Flocalapi/v0/a+b%3Fc%2541%20%C3%A9",
+        ] {
+            assert!(answer(line).await.starts_with("HTTP/1.1 200 OK"), "{line}");
+        }
+        let seen = local_api.seen.lock().unwrap().clone();
+        let targets: alloc::vec::Vec<&str> = seen.iter().map(|(_, target, _)| &**target).collect();
+        assert_eq!(
+            targets,
+            [
+                "/localapi/v0/status?a=%62",
+                "/localapi/v0/a+b%3Fc%2541%20%C3%A9"
+            ],
+            "the target stays escaped, so an escaped `?` starts no query"
+        );
+    }
+
+    /// Go's `http.ReadRequest` refuses a path with a bad percent escape, so the ping gets no answer.
+    #[test]
+    fn c2n_path_with_a_bad_escape_is_malformed() {
+        for path in ["/echo%", "/echo%4", "/%zzecho", "/%+1echo"] {
+            let raw = format!("GET {path} HTTP/1.1\r\nHost: c2n\r\n\r\n");
+            assert!(parse_c2n_ping(&raw).is_err(), "{path}");
+        }
     }
 
     /// The trust gate. Go checks `Prefs.RemoteConfig` *before* it looks at the path at all, and
