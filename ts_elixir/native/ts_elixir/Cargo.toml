@@ -20,7 +20,8 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [lib]
-name = "ts_elixir"
+# Rustler looks for a library with the name of the package.
+name = "geiserx_ts_elixir"
 crate-type = ["cdylib"]
 
 [lints]

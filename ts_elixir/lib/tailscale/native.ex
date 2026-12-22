@@ -1,7 +1,8 @@
 defmodule Tailscale.Native do
   use Rustler,
     otp_app: :tailscale,
-    crate: :ts_elixir
+    crate: :geiserx_ts_elixir,
+    path: "native/ts_elixir"
 
   @moduledoc false
 
