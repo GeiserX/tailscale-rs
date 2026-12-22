@@ -845,6 +845,7 @@ mod tests {
             silent_disco: false,
             withdrawn: false,
             self_key: Some(self_node.node_key),
+            map: None,
         });
         direct.ask(peer_state).await.unwrap();
 

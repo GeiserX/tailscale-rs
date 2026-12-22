@@ -753,6 +753,7 @@ pub(crate) mod tests {
                 silent_disco: false,
                 withdrawn: false,
                 self_key: None,
+                map: None,
             };
             self.dataplane.ask(Arc::new(state)).await.unwrap();
             self.remote
@@ -937,6 +938,7 @@ pub(crate) mod tests {
                 silent_disco: false,
                 withdrawn,
                 self_key: Some(a_key),
+                map: None,
             })
         };
         a.dataplane.ask(snapshot(true)).await.unwrap();

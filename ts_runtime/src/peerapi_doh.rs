@@ -83,7 +83,7 @@
 //! Requests are size-capped; one request is answered per connection then it is closed.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -99,10 +99,12 @@ use ts_dns_wire::{Rcode, decode_query, encode_response_with_query_flags};
 use ts_packetfilter::FilterExt;
 
 use crate::{
-    dns_forward_encrypted::plan_scheduled_upstreams,
+    dns_forward_encrypted::{
+        Attempt, DialTarget, DialTransport, LivePlan, QuestionPlan, Server, plan_scheduled_upstreams,
+    },
     magic_dns::{
-        ClientTransport, Decision, DnsView, cap_doh_response, decide, default_resolvers,
-        encode_formerr_header,
+        ClientTransport, Decision, DnsView, RecursivePlan, cap_doh_response, decide,
+        default_resolvers, encode_formerr_header,
     },
     packetfilter::LiveFilterRx,
 };
@@ -145,8 +147,8 @@ const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
 /// recursive path passes a SERVFAIL (a forward failure is soft, not a cacheable non-existence).
 ///
 /// Anti-leak: the connection is made over the overlay (`channel.tcp_connect(0.0.0.0:0, doh_addr)`),
-/// so it rides the encrypted WireGuard tunnel to the peer — never a host socket. IPv4-only:
-/// `doh_addr` is always the peer's tailnet IPv4 (see [`Node::peerapi_doh_addr`]).
+/// so it rides the encrypted WireGuard tunnel to the peer — never a host socket, and only while
+/// `plan` still names this exit node.
 ///
 /// When the delegated answer is relayed back to a **UDP** stub resolver it is marked truncated if
 /// it exceeds the buffer size `query` advertised (see [`check_response_size_and_set_tc`]), exactly
@@ -162,8 +164,20 @@ pub(crate) async fn forward_doh(
     query: &[u8],
     fallback: Vec<u8>,
     client: ClientTransport,
+    plan: &LivePlan,
 ) -> Vec<u8> {
-    match timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query)).await {
+    let attempt = Attempt {
+        server: Server::Proxy,
+        to: DialTarget {
+            addr: doh_addr,
+            transport: DialTransport::Overlay,
+        },
+    };
+    let ask = timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query));
+    let Some(asked) = plan.run(attempt, ask).await else {
+        return fallback;
+    };
+    match asked {
         Ok(Ok(resp)) if !resp.is_empty() => cap_doh_response(query, resp, client),
         Ok(Ok(_)) => {
             // A broken exit-node recursive resolver silently fails every delegated query, so
@@ -189,9 +203,12 @@ async fn doh_round_trip(
     doh_addr: SocketAddr,
     query: &[u8],
 ) -> std::io::Result<Vec<u8>> {
-    let local = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+    let local: IpAddr = match doh_addr {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
     let mut stream = channel
-        .tcp_connect(local, doh_addr)
+        .tcp_connect(SocketAddr::new(local, 0), doh_addr)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
@@ -363,7 +380,11 @@ pub(crate) async fn handle_conn(
     // resolving), dropping the watch borrow before any upstream I/O so `set_exit_node_dns(None)`
     // takes effect for requests sent on already-accepted connections.
     let host_resolver = *host_resolver_rx.borrow();
-    let response = resolve(&view, &query, channel, forward_exit_egress, host_resolver).await;
+    let asked = query.clone();
+    let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
+        server_plan(now, &asked, forward_exit_egress, host_resolver)
+    });
+    let response = resolve(&plan, &query, channel, forward_exit_egress, host_resolver).await;
     write_dns_response(&mut stream, &response).await
 }
 
@@ -473,13 +494,13 @@ pub(crate) fn dns_source_allowed(
 /// the check a no-op for it. Marking it here would set `TC` on an answer the peer's own client can
 /// receive, telling it to retry over a transport it has no reason to reach for.
 async fn resolve(
-    view: &DnsView,
+    plan: &LivePlan,
     query: &[u8],
     channel: &Channel,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
 ) -> Vec<u8> {
-    match server_decide(view, query, forward_exit_egress, host_resolver) {
+    match server_decide(plan.view(), query, forward_exit_egress, host_resolver) {
         ServerDecision::Reply(resp) => resp,
         // Go's exit-node DNS forwards to the exit host's own (OS) resolver; with one configured,
         // `server_decide` made it the only upstream, and we ask it over an ordinary host socket. The
@@ -510,7 +531,7 @@ async fn resolve(
                 &query,
                 servfail,
                 PEER_CLIENT_TRANSPORT,
-                view.upstream_tcp_retry(),
+                plan,
             )
             .await;
             resp
@@ -590,6 +611,24 @@ enum ServerDecision {
         /// soft failure, not a cacheable non-existence.
         servfail: Vec<u8>,
     },
+}
+
+/// What this node does now with a peer's question that it sends to the tailnet's resolvers.
+fn server_plan(
+    view: &DnsView,
+    query: &[u8],
+    forward_exit_egress: bool,
+    host_resolver: Option<SocketAddr>,
+) -> QuestionPlan {
+    let scheduled = match server_decide(view, query, forward_exit_egress, host_resolver) {
+        ServerDecision::Forward { scheduled, .. }
+            if !view.withdrawn && view.exit_node_is_current() =>
+        {
+            scheduled
+        }
+        _ => Vec::new(),
+    };
+    (RecursivePlan::Udp(Vec::new()), scheduled)
 }
 
 /// RCODE 2. [`decide`] answers it only for an off-tailnet name it has no upstream for.
@@ -688,8 +727,12 @@ fn server_decide(
                 // This node's own names go to the DNS proxy of its exit node, so there is no
                 // upstream. This server resolves by itself: it takes the tailnet's resolvers.
                 None if recursive && scheduled.is_empty() => {
-                    let resolvers =
-                        default_resolvers(&view.cfg, false, view.exit_node_is_selected());
+                    let resolvers = default_resolvers(
+                        &view.cfg,
+                        false,
+                        view.exit_node_is_selected(),
+                        &view.exit_node_dns_resolvers,
+                    );
                     let (scheduled, upstreams) =
                         plan_scheduled_upstreams(Some(view), resolvers.unwrap_or_default());
                     (upstreams, scheduled)
@@ -1162,6 +1205,7 @@ mod tests {
     #[test]
     fn an_exit_node_of_this_node_leaves_a_peer_the_tailnets_resolvers() {
         let mut v = view(&[]);
+        v.exit_proxies_dns = true;
         v.exit_doh = Some("100.64.0.9:8080".parse().unwrap());
         let q = query_for(0x9, &["example", "com"]);
         match server_decide(&v, &q, true, None) {
@@ -1208,8 +1252,31 @@ mod tests {
         use netstack::HasChannel;
 
         let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
-        let view = view_with_dead_tailnet_resolver();
-        resolve(&view, query, &netstack.command_channel(), true, Some(host)).await
+        let view = Arc::new(view_with_dead_tailnet_resolver());
+        let plan = LivePlan::new(
+            view.clone(),
+            tokio::sync::watch::channel(view).1,
+            query.to_vec(),
+        );
+        resolve(&plan, query, &netstack.command_channel(), true, Some(host)).await
+    }
+
+    /// What this node would no longer send to a tailnet resolver for a peer, it does not.
+    #[test]
+    fn a_peers_question_is_planned_again_by_the_rules_of_the_server() {
+        let query = query_for(0x50, &["example", "com"]);
+        let host = Some("127.0.0.1:53".parse().unwrap());
+        let planned =
+            |view: &DnsView, egress, host| server_plan(view, &query, egress, host).1.len();
+        let mut view = view_with_dead_tailnet_resolver();
+        assert_eq!(planned(&view, true, None), 1);
+        assert_eq!(planned(&view, true, host), 0, "the resolver of this host");
+        assert_eq!(planned(&view, false, None), 0, "no egress for peers");
+        view.withdrawn = true;
+        assert_eq!(planned(&view, true, None), 0, "withdrawn");
+        view.withdrawn = false;
+        view.cfg.resolvers.clear();
+        assert_eq!(planned(&view, true, None), 0, "no resolver");
     }
 
     /// The host resolver's UDP answer is what the asking peer gets.

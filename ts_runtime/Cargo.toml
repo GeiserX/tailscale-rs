@@ -72,7 +72,9 @@ base64.workspace = true
 etherparse = { version = "0.19", optional = true }
 futures.workspace = true
 httparse.workspace = true
-ipnet.workspace = true
+ipnet = { workspace = true, features = ["alloc"] }
+# The subnets of the host's interfaces, for DNS servers on the local network. Already in the graph.
+if-addrs = "0.15"
 kameo = "0.19"
 kameo_actors = "0.4"
 thiserror.workspace = true

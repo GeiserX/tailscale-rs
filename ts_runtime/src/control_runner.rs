@@ -2219,6 +2219,7 @@ async fn replay_netmap_cache(
         cache_ack: None,
         legacy,
         blocked: false,
+        update: None,
     };
 
     // The cache's own clock decides, as the first live map's self node would: an expired cached
@@ -2253,14 +2254,9 @@ async fn replay_netmap_cache(
 /// ([`crate::Runtime::derp_map`]) stay for as long as the task takes to end. Go resets the netmap
 /// with the profile (`ipn/ipnlocal/local.go:8859-8866`); disabling Tailnet Lock locally keeps it
 /// (`ipn/ipnlocal/tailnet-lock.go:813-834`), so the stop itself does not clear it.
-async fn end_epoch(
-    env: &crate::Env,
-    epoch: Epoch,
-    blocked: bool,
-    finish: impl Future<Output = ()>,
-) {
+async fn end_epoch(env: &crate::Env, epoch: Epoch, finish: impl Future<Output = ()>) {
     env.derp_map.send_replace(None);
-    if let Err(e) = env.publish(Reset { epoch, blocked }).await {
+    if let Err(e) = env.publish(Reset { epoch }).await {
         tracing::error!(error = %e, "publishing the end of the control epoch");
     }
     finish.await;
@@ -2986,7 +2982,11 @@ async fn publish_map(
     install: Install,
     blocked: bool,
 ) -> bool {
-    let install = Install { blocked, ..install };
+    let install = Install {
+        blocked,
+        update: Some(update.clone()),
+        ..install
+    };
     let _order = env.tracker_input_order().await;
     if let Err(e) = env.publish(update).await {
         tracing::error!(error = %e, "publishing netmap update");
@@ -3017,6 +3017,7 @@ pub(crate) fn map_messages(
         cache_ack,
         map,
         blocked: false,
+        update: None,
     };
     (update, install)
 }
@@ -3049,7 +3050,7 @@ fn forward_control_time(
 impl ControlRunner {
     /// Go `Logout`'s effect here, after [`Backend::logout`] moved to a new epoch with no login
     /// goal: every status, sideband value and TKA sync the client started before it is dropped on
-    /// arrival. The old session's peers are withdrawn first ([`end_epoch`]), then the running
+    /// arrival. The old session's peers and DNS are withdrawn first ([`end_epoch`]), then the running
     /// authority task is stopped and joined, so nothing of the old epoch writes the profile's
     /// chain after the logout returns.
     async fn enter_epoch(&mut self) {
@@ -3061,13 +3062,7 @@ impl ControlRunner {
         // so it never judges the old map.
         let env = self.params.env.clone();
         self.self_expiry.cancel();
-        end_epoch(
-            &env,
-            self.backend.epoch(),
-            self.backend.blocked(),
-            self.finish_tka_task(),
-        )
-        .await;
+        end_epoch(&env, self.backend.epoch(), self.finish_tka_task()).await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
@@ -7808,7 +7803,7 @@ mod first_sync_hold_tests {
         let logout = tokio::spawn({
             let env = rt.env.clone();
             async move {
-                super::end_epoch(&env, first.next(), false, async move {
+                super::end_epoch(&env, first.next(), async move {
                     // `end_epoch` publishes `Reset` before it first polls this future, so once
                     // the signal arrives the reset is on the bus.
                     entered_tx.send(()).ok();

@@ -908,10 +908,7 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
         let next = initial.next();
         epoch_tx.send_replace(next);
         tracker
-            .ask(super::Reset {
-                epoch: next,
-                blocked: false,
-            })
+            .ask(super::Reset { epoch: next })
             .await
             .expect("peer tracker is alive");
         time_tx.send_replace(sample(next, now));

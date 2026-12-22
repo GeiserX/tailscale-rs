@@ -49,13 +49,14 @@ use ts_transport_tun::{AsyncTunTransport, Config as TunDeviceConfig};
 use crate::{
     Error,
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
+    dns_forward_encrypted::LivePlan,
     env::Env,
     failure::{FailureTx, publish_failure},
     magic_dns::{
-        ClientTransport, Decision, DnsView, RecursivePlan, TcpRetry,
-        check_response_size_and_set_tc, decide, truncated_response,
+        ClientTransport, Decision, DnsView, RecursivePlan, check_response_size_and_set_tc, decide,
+        truncated_response,
     },
-    peer_tracker::PeerState,
+    peer_tracker::{MapInstalled, PeerState},
 };
 
 /// The MagicDNS service IP. Mirrors `magic_dns::MAGIC_DNS_IP` (kept private to that module). In TUN
@@ -97,9 +98,9 @@ pub struct TunActor {
     /// aborts them — the device handle they hold is then dropped, tearing down the interface.
     joinset: JoinSet<()>,
 
-    /// The runtime [`Env`], retained so the StateUpdate handler can resolve the configured exit
+    /// The runtime [`Env`], retained so that [`TunActor::take_in`] can resolve the configured exit
     /// node against the live peer set when rebuilding the MagicDNS [`DnsView`] (populating
-    /// `exit_doh` for recursive / exit-node-DoH forwarding). See [`build_dns_view`].
+    /// `exit_doh` for recursive / exit-node-DoH forwarding). See [`DnsView::refresh_exit`].
     env: Env,
 
     /// The control-supplied TUN knobs (name/MTU), used to build the device on the first
@@ -136,7 +137,7 @@ pub struct TunActor {
     self_node: Option<Arc<ts_control::Node>>,
 
     /// The latest control-pushed DNS config, retained across deltas even if it arrives before the
-    /// first self node (mirrors Go `ms.lastDNSConfig` and `rebuild_dns_view`). Used to compute the
+    /// first self node (mirrors Go `ms.lastDNSConfig` and [`DnsView::update`]). Used to compute the
     /// desired [`ts_host_net::HostDns`] on every state update and preference change.
     dns_config: Option<ts_control::DnsConfig>,
 
@@ -202,11 +203,10 @@ pub struct TunActor {
     /// the actor mailbox when cleanup succeeds or the tunnel becomes live is ignored.
     withdrawal_cleanup_gen: u64,
 
-    /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
-    /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
-    /// [`MagicDnsActor`](crate::magic_dns)'s view construction. The UP task holds the receiver and
+    /// The latest MagicDNS view, shared with the UP pump's in-datapath responder, kept as
+    /// [`MagicDnsActor`](crate::magic_dns) keeps its own. The UP task holds the receiver and
     /// reads it fresh for every intercepted query; `exit_doh` is populated from the active exit
-    /// peer (see [`build_dns_view`]) so recursive / exit-node-DoH forwarding works in TUN mode.
+    /// peer (see [`DnsView::refresh_exit`]) so recursive / exit-node-DoH forwarding works in TUN mode.
     dns_view: watch::Sender<Arc<DnsView>>,
 
     /// The overlay netstack `Channel` (the forwarder netstack's, reused — TUN mode has no
@@ -840,9 +840,19 @@ fn has_default_resolvers(
     routed: &dyn Fn(IpAddr) -> bool,
     view: Option<&DnsView>,
 ) -> bool {
-    host_default_resolvers(dns, exit_node, view).is_some_and(|resolvers| {
-        resolvers.is_empty() || can_reach(resolvers, exit_node, enable_ipv6, routed, view)
-    })
+    let exit_node_selected =
+        exit_node.is_some() || view.is_some_and(DnsView::exit_node_is_selected);
+    let Some(resolvers) = host_default_resolvers(dns, exit_node, view) else {
+        return false;
+    };
+    // With an exit node selected, stay primary whenever Go would set DefaultResolvers even if
+    // nothing is currently dialable (exit node gone, unmatched, expired, or IPv4-only): dropping
+    // to split DNS would leak all other names to the host's LAN resolver
+    // (Go `node_backend.go:1674-1730`, `net/dns/manager.go:394-400`).
+    if exit_node_selected {
+        return true;
+    }
+    resolvers.is_empty() || can_reach(resolvers, exit_node_selected, enable_ipv6, routed, view)
 }
 
 /// The names of the default resolvers of the tailnet if this node can use none of them, so the
@@ -854,8 +864,15 @@ fn unreachable_resolvers(
     routed: &dyn Fn(IpAddr) -> bool,
     view: Option<&DnsView>,
 ) -> Vec<String> {
+    let exit_node_selected =
+        exit_node.is_some() || view.is_some_and(DnsView::exit_node_is_selected);
+    // While an exit node is selected, the host stays on quad-100 rather than keeping its own
+    // resolver, so no "fell back to host resolver" warning is owed.
+    if exit_node_selected {
+        return Vec::new();
+    }
     let resolvers = host_default_resolvers(dns, exit_node, view).unwrap_or_default();
-    if can_reach(resolvers, exit_node, enable_ipv6, routed, view) {
+    if can_reach(resolvers, exit_node_selected, enable_ipv6, routed, view) {
         return Vec::new();
     }
     let name = |resolver: &ts_control::DnsResolver| match &resolver.transport {
@@ -870,13 +887,19 @@ fn unreachable_resolvers(
 
 fn host_default_resolvers<'a>(
     dns: &'a ts_control::DnsConfig,
-    exit_node: Option<&ts_control::Node>,
+    exit_node: Option<&'a ts_control::Node>,
     view: Option<&DnsView>,
 ) -> Option<&'a [ts_control::DnsResolver]> {
+    let wg_resolvers: &'a [ts_control::DnsResolver] = exit_node
+        .filter(|n| n.is_wireguard_only)
+        .map(|n| n.exit_node_dns_resolvers.as_slice())
+        .unwrap_or(&[]);
     crate::magic_dns::default_resolvers(
         dns,
-        exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some()),
+        // Go does not look at the expiry here (v1.106.0 `ipn/ipnlocal/local.go:8359-8416`).
+        exit_node.is_some_and(ts_control::Node::can_proxy_dns),
         exit_node.is_some() || view.is_some_and(DnsView::exit_node_is_selected),
+        wg_resolvers,
     )
 }
 
@@ -886,7 +909,7 @@ fn host_default_resolvers<'a>(
 /// that bypasses the TUN, but not past an exit node.
 fn can_reach(
     resolvers: &[ts_control::DnsResolver],
-    exit_node: Option<&ts_control::Node>,
+    exit_node_selected: bool,
     enable_ipv6: bool,
     routed: &dyn Fn(IpAddr) -> bool,
     view: Option<&DnsView>,
@@ -904,7 +927,7 @@ fn can_reach(
                     if routed(ip) {
                         ip.is_ipv4() || enable_ipv6
                     } else {
-                        exit_node.is_none()
+                        !exit_node_selected
                     }
                 })
             }
@@ -1692,79 +1715,6 @@ fn dns_reply_packet(dst: SocketAddr, dns_response: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// Build a fresh [`DnsView`] from the latest control `StateUpdate` and (optional) peer database,
-/// mirroring [`MagicDnsActor`](crate::magic_dns)'s view construction
-/// (`magic_dns::MagicDnsActor`'s `StateUpdate`/`PeerState` handlers). `enable_ipv6` comes from the
-/// runtime `Env`.
-///
-/// `exit_doh` is populated from the active exit peer's peerAPI DoH endpoint so recursive resolution
-/// egresses from the exit node (not this host) — same source as the netstack
-/// `MagicDnsActor`'s `ActiveExitNode` handler (`magic_dns.rs:751`:
-/// `active_exit_peer.and_then(|n| n.peerapi_doh_addr())`). The netstack path receives the
-/// already-resolved peer from the route updater's `ActiveExitNode` publication; the TunActor has no
-/// such subscription, so it resolves the exit peer locally — exactly as the route updater does
-/// (`route_updater.rs:191-272`): resolve [`Env::exit_node`](crate::env::Env::exit_node) against the
-/// live peer set to a [`StableId`](ts_control::StableId), then find that peer in the db. No exit
-/// node configured, an unmatched selector, or a peer that can't proxy DNS ⇒ `None` (recursion stays
-/// local — fail-closed, no leak).
-fn build_dns_view(
-    env: &Env,
-    update: &ts_control::StateUpdate,
-    peers: Option<Arc<crate::peer_tracker::PeerDb>>,
-    enable_ipv6: bool,
-) -> DnsView {
-    // Resolve the configured exit node to its peerAPI DoH address, mirroring the netstack path's
-    // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). The two-line peer
-    // resolution mirrors `route_updater.rs:191-272` (selector -> stable id -> peer); replicated
-    // locally (no shared-fn extraction) to keep S3 inside `tun_actor.rs`.
-    let exit_node_id = env.exit_node().as_ref().and_then(|sel| {
-        let peers = peers.as_ref()?;
-        sel.resolve(peers.peers().values())
-    });
-    let exit_doh = exit_node_id.as_ref().and_then(|id| {
-        let peers = peers.as_ref()?;
-        peers
-            .peers()
-            .values()
-            .find(|peer| &peer.stable_id == id)
-            .and_then(|n| n.peerapi_doh_addr())
-    });
-
-    DnsView {
-        cfg: update.dns_config.clone().unwrap_or_default(),
-        peers,
-        self_node: update.node.clone(),
-        exit_doh,
-        exit_node_id,
-        exit_node_configured: env.exit_node().is_some(),
-        accept_routes: env.accept_routes(),
-        enable_ipv6,
-        tailnet_ipv6: env.tailnet_ipv6,
-        // Re-read the live accept-dns cell on every view rebuild (it is runtime-settable via
-        // `Device::set_accept_dns`); the in-datapath responder's `decide` gate refuses every query
-        // when false. Same trap as the netstack `PeerState` site — read at rebuild, never snapshot.
-        accept_dns: env.accept_dns(),
-    }
-}
-
-/// Rebuild the [`DnsView`] for a control `StateUpdate`, keeping the peer db and IPv6 gate from
-/// `prev`, and also its DNS config and self node when the update leaves them out.
-///
-/// Most responses are deltas that carry neither; absent means "no change". Go keeps both in its
-/// netmap until a response replaces them (`ms.lastDNSConfig`, `ms.lastNode`), and the netstack
-/// `MagicDnsActor` does the same. Taking them from the update alone reset the view on every delta,
-/// so MagicDNS in TUN mode stopped answering after the first one.
-fn rebuild_dns_view(env: &Env, update: &ts_control::StateUpdate, prev: &DnsView) -> DnsView {
-    let mut next = build_dns_view(env, update, prev.peers.clone(), prev.enable_ipv6);
-    if update.dns_config.is_none() {
-        next.cfg = prev.cfg.clone();
-    }
-    if update.node.is_none() {
-        next.self_node = prev.self_node.clone();
-    }
-    next
-}
-
 /// Outcome of classifying an inbound TUN packet against the in-datapath MagicDNS responder.
 /// Produced by the PURE [`plan_intercept`] (no I/O, unit-testable without a TUN device) and acted on
 /// by the UP pump: the slow [`Decision::Forward`] path is handed back as [`Self::Forward`] for the
@@ -1827,10 +1777,6 @@ enum Intercept {
         /// forwarder couldn't reach is a soft failure, not a cacheable non-existence (carried over
         /// from [`Decision::Forward`]; matches Go forwarder.go:1297-1307).
         servfail: Vec<u8>,
-        /// Whether a truncated upstream answer may be re-asked over TCP
-        /// ([`DnsView::upstream_tcp_retry`]). Read here, while the view borrow is held, for the
-        /// same reason the plan is: the spawned forward no longer has the view.
-        retry: TcpRetry,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
         src: SocketAddr,
     },
@@ -1851,7 +1797,7 @@ enum Intercept {
 /// The SLOW path — [`Decision::Forward`] (recursive / split-DNS forwarding, a full overlay DNS
 /// round-trip bounded only by a ~5s timeout) — is NOT awaited here. It is returned as
 /// [`Intercept::Forward`] carrying the already-resolved [`RecursivePlan`] so the pump can SPAWN it
-/// onto a [`JoinSet`] (see the UP pump in the StateUpdate handler), mirroring the netstack serve
+/// onto a [`JoinSet`] (see [`up_pump`]), mirroring the netstack serve
 /// loop (`magic_dns.rs:598-632`): "a slow upstream never blocks other queries". Awaiting the forward
 /// inline (as this did historically) stalls the ENTIRE TUN uplink — all application traffic, not
 /// just DNS — for up to the forward timeout while the pump cannot pull the next packet.
@@ -1911,7 +1857,6 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
                 scheduled,
                 query,
                 servfail,
-                retry: view.upstream_tcp_retry(),
                 src,
             }
         }
@@ -1977,7 +1922,7 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 /// The upstreams are carried in `plan` (from `decide`/`recursive_plan`, already v4-only filtered);
 /// this fn never constructs an upstream `SocketAddr`, so the IPv4-only egress invariant is inherited.
 /// The TUN uplink pump: the highest-traffic datapath, run as a task spawned onto the actor's
-/// [`JoinSet`] when the device is built (see the StateUpdate handler). It moves application
+/// [`JoinSet`] when the device is built ([`TunActor::take_in`]). It moves application
 /// packets `device -> {in-datapath MagicDNS responder | dataplane}`:
 ///
 /// - For every received packet it runs the PURE [`plan_outbound`] against the latest MagicDNS
@@ -2043,7 +1988,12 @@ async fn up_pump(
                     // Everything else forwards to the overlay unchanged. The view is read
                     // fresh per packet (mirrors the netstack serve loop); the borrow guard
                     // is dropped at the end of this statement, never held across an `await`.
-                    let plan = plan_outbound(&dns_view_rx.borrow(), p.as_ref(), own_ip);
+                    let (plan, view) = {
+                        let view = dns_view_rx.borrow();
+                        let plan = plan_outbound(&view, p.as_ref(), own_ip);
+                        let planned = matches!(plan, Intercept::Forward { .. });
+                        (plan, planned.then(|| view.clone()))
+                    };
                     match plan {
                         Intercept::NotIntercepted => {
                             overlay.push(p);
@@ -2098,7 +2048,6 @@ async fn up_pump(
                             scheduled,
                             query,
                             servfail,
-                            retry,
                             src,
                         } => {
                             // At the cap, drop this query rather than wait for a forward:
@@ -2111,6 +2060,11 @@ async fn up_pump(
                                 );
                                 continue;
                             }
+                            let live = LivePlan::new(
+                                view.unwrap_or_default(),
+                                dns_view_rx.clone(),
+                                query.clone(),
+                            );
                             forwards.spawn(run_forward(
                                 dev_up.clone(),
                                 dns_channel.clone(),
@@ -2118,7 +2072,7 @@ async fn up_pump(
                                 scheduled,
                                 query,
                                 servfail,
-                                retry,
+                                live,
                                 src,
                             ));
                         }
@@ -2159,7 +2113,7 @@ async fn run_forward(
     scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
     query: Vec<u8>,
     servfail: Vec<u8>,
-    retry: TcpRetry,
+    live: LivePlan,
     src: SocketAddr,
 ) {
     let response = match plan {
@@ -2171,14 +2125,14 @@ async fn run_forward(
                 &query,
                 servfail,
                 ClientTransport::Udp,
-                retry,
+                &live,
             )
             .await;
             resp
         }
         RecursivePlan::Doh(addr) => {
-            crate::peerapi_doh::forward_doh(&channel, addr, &query, servfail, ClientTransport::Udp)
-                .await
+            let client = ClientTransport::Udp;
+            crate::peerapi_doh::forward_doh(&channel, addr, &query, servfail, client, &live).await
         }
     };
     if let Some(pkt) = dns_reply_packet(src, &response) {
@@ -2575,26 +2529,16 @@ impl kameo::Actor for TunActor {
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         // We need the tailnet /32 prefix to build the device, which control only assigns at
-        // runtime. Subscribe and build the device lazily on the first StateUpdate carrying a node.
-        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
-        // Also track peer state so the in-datapath MagicDNS responder can resolve peer names
-        // authoritatively — mirrors `MagicDnsActor`'s `PeerState` subscription.
+        // runtime. Subscribe and build the device lazily on the first map with a self node.
+        // The settings come with the peers they belong to, never on their own: with the peers of an
+        // earlier map, the host could be told to use its own resolver for a moment.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        env.subscribe::<MapInstalled>(&slf).await?;
         // Re-apply the last desired host DNS config on a major online link change (Go v1.106.0
         // `wgengine/userspace.go:1183-1215`).
         env.subscribe::<crate::MajorLinkChange>(&slf).await?;
 
-        // Seed the MagicDNS view with the runtime IPv6 gate (default off) + the current accept-dns
-        // value; control/peer updates clone-and-modify it (re-reading accept-dns live each time).
-        // Mirrors `MagicDnsActor::on_start`. The seed is moot (no query served before the first
-        // StateUpdate) but keeps the pre-update view internally consistent.
-        let (dns_view, _) = watch::channel(Arc::new(DnsView {
-            enable_ipv6: env.enable_ipv6,
-            tailnet_ipv6: env.tailnet_ipv6,
-            accept_dns: env.accept_dns(),
-            exit_node_configured: env.exit_node().is_some(),
-            ..DnsView::default()
-        }));
+        let (dns_view, _) = watch::channel(Arc::new(DnsView::new(&env, true)));
 
         Ok(Self {
             joinset: JoinSet::new(),
@@ -2676,54 +2620,85 @@ fn tun_if_index(_name: &str) -> Option<core::num::NonZeroU32> {
     None
 }
 
+impl Message<Arc<PeerState>> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, state: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
+        self.take_in(state.map.clone(), Some(state), ctx).await;
+    }
+}
+
+impl Message<MapInstalled> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, map: MapInstalled, ctx: &mut Context<Self, Self::Reply>) {
+        self.take_in(Some(map.0), None, ctx).await;
+    }
+}
+
+/// Test-only: a map that arrives on its own, as [`MapInstalled`] brings it.
+#[cfg(test)]
 impl Message<Arc<ts_control::StateUpdate>> for TunActor {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        msg: Arc<ts_control::StateUpdate>,
+        map: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
-        // Refresh the MagicDNS view from this control update (DNS config + self node), preserving
-        // the peer db and the IPv6 gate. Read by the UP pump's in-datapath responder. Done on EVERY
-        // update, including ones with no node (so a DNS-config-only update still lands). The exit
-        // node is re-resolved against the (preserved) peer db so `exit_doh` tracks the active exit,
-        // except while withdrawn (Go v1.106.0 ipn/ipnlocal/local.go:7199-7204 reconfigures DNS with
-        // an empty `dns.Config{}`).
-        let env = &self.env;
-        let withdrawn = self.withdrawn;
+        self.take_in(Some(map), None, ctx).await;
+    }
+}
+
+impl TunActor {
+    /// Take in the settings of a map, the peers it left installed, or both, and bring the MagicDNS
+    /// view and the host in line with them. The first map with a self node builds the device.
+    async fn take_in(
+        &mut self,
+        map: Option<Arc<ts_control::StateUpdate>>,
+        state: Option<Arc<PeerState>>,
+        ctx: &mut Context<Self, ()>,
+    ) {
         self.dns_view.send_modify(|view| {
-            let mut next = rebuild_dns_view(env, &msg, view);
-            if withdrawn {
-                next.exit_doh = None;
-                next.exit_node_id = None;
-            }
-            *view = Arc::new(next);
+            Arc::make_mut(view).update(&self.env, map.as_deref(), state.as_deref())
         });
 
         // Retain the latest DNS config across deltas, even before the first self node arrives.
-        if let Some(cfg) = &msg.dns_config {
+        if let Some(cfg) = map.as_ref().and_then(|map| map.dns_config.as_ref()) {
             self.dns_config = Some(cfg.clone());
         }
         // Keep self_node live on every update that carries one (e.g. key expiry / renewal).
-        if let Some(node) = &msg.node {
+        let new_self = map.as_ref().and_then(|map| map.node.as_ref());
+        if let Some(node) = new_self {
             self.self_node = Some(Arc::new(node.clone()));
             self.arm_self_expiry(ctx.actor_ref().downgrade());
         }
+        if let Some(state) = &state {
+            self.peers = Some(state.peers.clone());
+            self.withdrawn = state.withdrawn;
+        }
 
-        // If the device is already built, reconcile host DNS on every StateUpdate (Go v1.106.0
-        // ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,913-951) and return.
+        // On the built device, re-steer the host routes to the new peer set or a runtime
+        // `set_accept_routes` / `set_exit_node` toggle, and reconcile host DNS (Go v1.106.0
+        // ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,913-951), after a route error
+        // too, so that it never suppresses a DNS withdrawal or its health warning.
         if self.host_guard.is_some() {
+            let exit_node_configured = self.env.exit_node().is_some();
+            let routes = state.and_then(|_| self.apply_host_routes(exit_node_configured));
             self.reconcile_host_dns();
+            if let Some(Err(e)) = routes {
+                log_resteer_failure(&e);
+            }
+        }
+        if self.host_guard.is_some() || new_self.is_none() {
             self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             return;
         }
-
-        let Some(self_node) = &msg.node else {
+        let Some(self_node) = self.self_node.clone() else {
             return;
         };
 
-        // Build the device exactly once: the first StateUpdate with a node `.take()`s the overlay
+        // Build the device exactly once: the first map with a node `.take()`s the overlay
         // halves; subsequent updates find them gone and short-circuit.
         let (Some(up), Some(down)) = (
             self.overlay_to_dataplane.take(),
@@ -2736,7 +2711,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             tun_config_from_control(&self.tun_config, self_node.tailnet_address.ipv4);
 
         // The device cannot be created eagerly at spawn time (the tailnet prefix is unknown until
-        // this first StateUpdate), and a handler cannot return the error to `Runtime::spawn`. Go
+        // this first map), and a handler cannot return the error to `Runtime::spawn`. Go
         // fails tailscaled when the TUN cannot be created (v1.106.0
         // `cmd/tailscaled/tailscaled.go:900-905`), so stop this actor: the runtime's security guard
         // sees a watched actor stop and shuts the whole runtime down, instead of leaving a node
@@ -2817,75 +2792,6 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         });
 
         tracing::debug!(prefix = ?self_node.tailnet_address.ipv4, "TUN device created");
-    }
-}
-
-impl Message<Arc<PeerState>> for TunActor {
-    type Reply = ();
-
-    async fn handle(&mut self, state: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
-        // Store the latest peer db so the host-FIB peer-route fold can be (re)computed: on the next
-        // device build (if the device isn't up yet) and on this re-apply path (if it is).
-        self.peers = Some(state.peers.clone());
-        self.withdrawn = state.withdrawn;
-
-        // Snapshot the live exit-node preference once for this handler so MagicDNS DoH resolution
-        // and the host-FIB default-route decision see the same configuration.
-        let exit_node = self.env.exit_node();
-        let exit_node_configured = exit_node.is_some();
-
-        // Feed the peer database into the MagicDNS view so the in-datapath responder resolves peer
-        // names authoritatively. Mirrors `MagicDnsActor`'s `PeerState` handler. `exit_doh` is the
-        // resolved exit peer's peerAPI DoH endpoint (fail-closed `None` if it can't proxy DNS, or
-        // while withdrawn: Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947
-        // reconfigures DNS with an empty `dns.Config{}` on withdrawal, so retained peer rows must
-        // not drive exit-node DoH while withdrawn).
-        let (exit_node_id, exit_doh) = if state.withdrawn {
-            (None, None)
-        } else {
-            let exit_id = exit_node
-                .as_ref()
-                .and_then(|sel| sel.resolve(state.peers.peers().values()));
-            let doh = exit_id.as_ref().and_then(|id| {
-                state
-                    .peers
-                    .peers()
-                    .values()
-                    .find(|peer| &peer.stable_id == id)
-                    .and_then(|n| n.peerapi_doh_addr())
-            });
-            (exit_id, doh)
-        };
-        // Re-read the live accept-dns and accept-routes cells on this rebuild.
-        let accept_dns = self.env.accept_dns();
-        let accept_routes = self.env.accept_routes();
-        self.dns_view.send_modify(|view| {
-            let mut next = (**view).clone();
-            next.peers = Some(state.peers.clone());
-            next.exit_doh = exit_doh;
-            next.exit_node_id = exit_node_id;
-            next.exit_node_configured = exit_node_configured;
-            next.accept_dns = accept_dns;
-            next.accept_routes = accept_routes;
-            *view = Arc::new(next);
-        });
-
-        // Re-steer the host FIB and reconcile host DNS to reflect the new peer set or a runtime
-        // `set_accept_routes` / `set_accept_dns` / `set_exit_node` toggle. Only when the device is
-        // already built — before that, the build path will fold the now-stored peers and DNS itself.
-        if let Some(result) = self.apply_host_routes(exit_node_configured) {
-            let route_err = result.err();
-
-            // Reconcile host DNS even after a route error (Go v1.106.0
-            // wgengine/userspace.go:913-951), so a route failure never suppresses a DNS
-            // withdrawal or its health warning.
-            self.reconcile_host_dns();
-
-            if let Some(e) = route_err {
-                log_resteer_failure(&e);
-            }
-        }
-        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
 
@@ -3263,16 +3169,37 @@ mod tests {
 
     use super::{
         CGNAT_THRESHOLD, ExitNodeHostRoutes, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6,
-        MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes, default_tun_name,
+        MAGIC_DNS_PORT, cgnat_threshold, collapse_cgnat_routes, default_tun_name,
         host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for, plan_intercept,
-        plan_outbound, rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
-        tun_config_from_control,
+        plan_outbound, should_use_one_cgnat_route, spawn_dns_tcp_netstack, tun_config_from_control,
     };
     use crate::{
         env::{Env, ForwarderConfig},
         magic_dns::{Decision, DnsView, RecursivePlan, decide, recursive_plan},
         peer_tracker::PeerDb,
     };
+
+    /// The view after a first map.
+    fn build_dns_view(
+        env: &Env,
+        update: &ts_control::StateUpdate,
+        peers: Option<Arc<PeerDb>>,
+        enable_ipv6: bool,
+    ) -> DnsView {
+        let view = DnsView {
+            peers,
+            enable_ipv6,
+            ..DnsView::new(env, true)
+        };
+        rebuild_dns_view(env, update, &view)
+    }
+
+    /// The view after another map.
+    fn rebuild_dns_view(env: &Env, update: &ts_control::StateUpdate, prev: &DnsView) -> DnsView {
+        let mut view = prev.clone();
+        view.update(env, Some(update), None);
+        view
+    }
 
     /// Build a benign [`Env`] for `build_dns_view`. Only `exit_node` matters for these tests; every
     /// other forwarding preference is a default. `exit_node` is the caller-supplied selector.
@@ -4763,8 +4690,10 @@ mod tests {
         // 1. Control-pushed global resolvers:
         //    - Public DoH / upgraded public DNS (1.1.1.1, IPv6-only bootstrap DoH) is reachable
         //      through the host dialer when no exit node is active -> primary.
-        //    - An IPv6-only bootstrap DoH with an IPv4-only exit node has no dialable target
-        //      (must not bypass the exit node via the host) -> split.
+        //    - With an exit node selected, stay primary even when nothing is currently dialable
+        //      (IPv6-only DoH on an IPv4-only exit, or a gone/expired exit node with LAN access
+        //      on): dropping to split DNS would leak all other names to the host's LAN resolver
+        //      (Go `node_backend.go:1695-1696`, `net/dns/manager.go:394-400`).
         //    - Non-public UDP (198.51.100.53 or fd7a::53) requires an overlay route (and
         //      enable_ipv6=true for IPv6) -> primary when usable, split otherwise.
         let public_global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
@@ -4780,11 +4709,14 @@ mod tests {
             vec![],
         );
         assert_eq!(domains(&v6_bootstrap_doh, None), primary);
-        assert_eq!(domains(&v6_bootstrap_doh, Some(&plain_exit)), split);
+        assert_eq!(domains(&v6_bootstrap_doh, Some(&plain_exit)), primary);
         // Same check through the live DnsView path (as `reconcile_host_dns` calls it).
         let live_v4_exit_view = DnsView {
             peers: Some(peer_db_with(&plain_exit)),
             exit_node_id: Some(plain_exit.stable_id.clone()),
+            exit_selector: Some(ts_control::ExitNodeSelector::StableId(
+                ts_control::StableNodeId("gone".into()),
+            )),
             enable_ipv6: false,
             ..DnsView::default()
         };
@@ -4801,7 +4733,45 @@ mod tests {
         );
         assert_eq!(
             [live_dns.search_domains, live_dns.match_domains].concat(),
-            split
+            primary
+        );
+
+        // Selected exit node is gone from the netmap (or expired), with 1.1.1.1 pushed and LAN
+        // access on: nothing is dialable, yet host DNS must stay primary and report no
+        // unreachable-resolver fallback warning so queries die at quad-100 instead of leaking to
+        // the host's LAN resolver.
+        let gone_exit_view = DnsView {
+            exit_selector: Some(ts_control::ExitNodeSelector::StableId(
+                ts_control::StableNodeId("gone".into()),
+            )),
+            exit_node_allow_lan_access: true,
+            enable_ipv6: false,
+            ..DnsView::default()
+        };
+        let gone_dns = super::desired_host_dns(
+            Some(&public_global),
+            "tun0".into(),
+            true,
+            false,
+            None,
+            false,
+            &|_| false,
+            None,
+            Some(&gone_exit_view),
+        );
+        assert_eq!(
+            [gone_dns.search_domains, gone_dns.match_domains].concat(),
+            primary
+        );
+        assert!(
+            super::unreachable_resolvers(
+                &public_global,
+                None,
+                false,
+                &|_| false,
+                Some(&gone_exit_view)
+            )
+            .is_empty()
         );
 
         let private_global = cfg(vec![udp_resolver("198.51.100.53:53")], vec![]);
@@ -4838,21 +4808,39 @@ mod tests {
 
         // 2. An exit node that proxies DNS, even with no resolver configured.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
-        // 3. A WireGuard-only exit node's resolvers, when quad-100 has a fallback to use.
+        // 3. A WireGuard-only exit node's own resolvers promote quad-100 to primary even with no
+        //    tailnet global or fallback resolvers configured (Go `node_backend.go:1680-1686`).
+        assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), primary);
         let fallback = cfg(vec![], vec![udp_resolver("9.9.9.9:53")]);
         assert_eq!(domains(&fallback, Some(&wg_exit)), primary);
-        // 4. Any exit node plus fallback resolvers.
+        // 4. Any exit node plus fallback resolvers (including when the exit peer is gone).
         assert_eq!(domains(&fallback, Some(&plain_exit)), primary);
+        let gone_fallback_dns = super::desired_host_dns(
+            Some(&fallback),
+            "tun0".into(),
+            true,
+            false,
+            None,
+            false,
+            &|_| false,
+            None,
+            Some(&gone_exit_view),
+        );
+        assert_eq!(
+            [
+                gone_fallback_dns.search_domains,
+                gone_fallback_dns.match_domains
+            ]
+            .concat(),
+            primary
+        );
 
         // Split DNS stays when Go would not promote: no exit node, fallback resolvers only.
         assert_eq!(domains(&fallback, None), split);
         // ...and when the overlay has no route to a non-public UDP global resolver.
         assert_eq!(domains(&private_global, None), split);
         assert_eq!(domains_via(&private_global, None, &["10.0.0.0/8"]), split);
-        // ...and when quad-100 could not answer the other names: the WireGuard-only exit node's
-        // resolvers are not used by the responder, and an unrouted non-public IPv6 UDP upstream
-        // has no host-dialable DoH upgrade.
-        assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), split);
+        // ...and when an unrouted non-public IPv6 UDP upstream has no host-dialable DoH upgrade.
         assert_eq!(
             domains(
                 &cfg(vec![udp_resolver("[2606:4700::1111]:53")], vec![]),
@@ -5788,6 +5776,69 @@ mod tests {
         }
     }
 
+    /// With an exit node selected that no peer answers to, quad-100 stays the host's primary
+    /// resolver, although it cannot reach a public one: the host's own resolver would otherwise see
+    /// every query. Once the selection is cleared, a public DoH server is reachable again.
+    #[tokio::test]
+    async fn an_unresolved_exit_node_keeps_the_host_on_the_magic_dns_resolver() {
+        let gone = ts_control::StableNodeId("gone".into());
+        let selector = ts_control::ExitNodeSelector::StableId(gone);
+        let resolver = |addr: &str| ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
+            use_with_exit_node: false,
+        };
+        let globals = ts_control::DnsConfig {
+            magic_dns: true,
+            resolvers: vec![resolver("1.1.1.1:53")],
+            ..Default::default()
+        };
+        let fallback = ts_control::DnsConfig {
+            magic_dns: true,
+            fallback_resolvers: vec![resolver("198.51.100.53:53")],
+            ..Default::default()
+        };
+        let primary = |selected: bool, dns: &ts_control::DnsConfig| {
+            let env = test_env(selected.then(|| selector.clone()));
+            let view = build_dns_view(&env, &dns_update(vec![]), None, false);
+            super::has_default_resolvers(dns, None, false, &|_| false, Some(&view))
+        };
+        assert!(primary(true, &globals) && primary(true, &fallback));
+        assert!(primary(false, &globals));
+        assert!(
+            !primary(false, &fallback),
+            "no exit node: the host keeps its resolver"
+        );
+    }
+
+    /// The peer rows of an exit node decide that quad-100 is the host's only resolver, and an expired
+    /// key does not change that. No resolver of the tailnet is needed. Go does not look at the expiry
+    /// either (v1.106.0 `ipn/ipnlocal/local.go:8359-8416`).
+    #[tokio::test]
+    async fn an_expired_exit_node_keeps_the_host_on_the_magic_dns_resolver() {
+        let dns = ts_control::DnsConfig {
+            magic_dns: true,
+            ..Default::default()
+        };
+        let primary = |exit: &ts_control::Node| {
+            let selector = ts_control::ExitNodeSelector::StableId(exit.stable_id.clone());
+            let peers = Some(peer_db_with(exit));
+            let view = build_dns_view(&test_env(Some(selector)), &dns_update(vec![]), peers, false);
+            super::has_default_resolvers(&dns, Some(exit), false, &|_| false, Some(&view))
+        };
+        let live = exit_peer("exit1", "100.64.0.2", 41234);
+        let mut expired = live.clone();
+        expired.expired = true;
+        let mut no_port = live.clone();
+        no_port.peerapi_port = None;
+        let mut no_proxy = live.clone();
+        no_proxy.peerapi_dns_proxy = false;
+        no_proxy.cap = ts_capabilityversion::CapabilityVersion::V25;
+        assert!(primary(&live));
+        assert!(primary(&expired), "expired");
+        assert!(primary(&no_port), "no peerAPI port");
+        assert!(!primary(&no_proxy), "too old to proxy DNS");
+    }
+
     /// A delta carrying neither a DNS config nor the self node keeps both from the previous view
     /// (Go keeps them in its netmap until a response replaces them); a later full response still
     /// replaces them.
@@ -5864,7 +5915,7 @@ mod tests {
         );
         assert_eq!(view.exit_node_id, None);
         assert!(
-            view.exit_node_configured,
+            view.exit_node_is_selected(),
             "the exit node stays configured, so encrypted DNS never dials the host network"
         );
     }
@@ -7872,6 +7923,7 @@ mod tests {
                 silent_disco: false,
                 withdrawn: false,
                 self_key: None,
+                map: None,
             })
         }
 
@@ -8495,6 +8547,7 @@ mod tests {
                 silent_disco: false,
                 withdrawn: false,
                 self_key: None,
+                map: None,
             });
 
             actor
@@ -8533,6 +8586,337 @@ mod tests {
                 vec![ts_host_net::PRIMARY_RESOLVER_DOMAIN]
             );
             assert_eq!(dns_calls[2], dns_calls[0]);
+        }
+
+        // The host's resolver settings follow the selected exit node through the peer updates, with
+        // LAN access on, so a wrong answer would send names to the resolver of the local network.
+        //
+        // The host stays on quad-100 alone while the selection stands and Go has default resolvers
+        // (v1.106.0 ipn/ipnlocal/node_backend.go:1674-1730, net/dns/manager.go:394-400):
+        // the exit node's proxy (ipn/ipnlocal/local.go:8359-8416 looks neither at its routes nor at
+        // its expiry), the tailnet's resolvers, also while none can be reached, or the resolvers of
+        // a WireGuard-only exit node. Without any of these Go adds the fallback resolvers, and an
+        // empty list leaves the host on its own resolver (node_backend.go:1711-1729). That is also
+        // so when the exit node's proxy was the only default resolver and the peer disappears.
+        #[tokio::test]
+        async fn peer_updates_choose_the_host_resolver_for_the_selected_exit_node() {
+            let resolver = |addr: &str| ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
+                use_with_exit_node: false,
+            };
+            let proxy = super::exit_peer("exit1", "100.64.0.2", 41234);
+            let plain = super::tailnet_peer("exit1", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let lost_default = |exit: &ts_control::Node| ts_control::Node {
+                accepted_routes: vec![],
+                ..exit.clone()
+            };
+            let expired = |exit: &ts_control::Node| ts_control::Node {
+                expired: true,
+                ..exit.clone()
+            };
+            let wireguard = ts_control::Node {
+                is_wireguard_only: true,
+                exit_node_dns_resolvers: vec![resolver("10.0.0.53:53")],
+                ..plain.clone()
+            };
+            // Without an exit node, 1.1.1.1 is asked over DoH from the host and 198.51.100.53
+            // cannot be asked at all.
+            let public = vec![resolver("1.1.1.1:53")];
+            let unreachable = vec![resolver("198.51.100.53:53")];
+
+            for (resolvers, peers, cleared) in [
+                (
+                    vec![],
+                    vec![
+                        (Some(proxy.clone()), true),
+                        (Some(lost_default(&proxy)), true),
+                        (Some(expired(&proxy)), true),
+                        (Some(plain.clone()), false),
+                        (Some(wireguard), true),
+                        (None, false),
+                    ],
+                    false,
+                ),
+                (
+                    unreachable,
+                    vec![
+                        (Some(plain.clone()), true),
+                        (Some(lost_default(&plain)), true),
+                        (Some(expired(&plain)), true),
+                        (None, true),
+                    ],
+                    false,
+                ),
+                (
+                    public,
+                    vec![(Some(lost_default(&plain)), true), (None, true)],
+                    true,
+                ),
+            ] {
+                let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+                let (host, log) = FakeHostNet::pair();
+                let mut dns = dns_cfg(&["tailnet.ts.net"]);
+                dns.resolvers = resolvers;
+                actor.ask(state_update(None, Some(dns))).await.unwrap();
+                prefs.exit_node_allow_lan_access.send_replace(true);
+                prefs
+                    .exit_node
+                    .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                        ts_control::StableNodeId("exit1".into()),
+                    )));
+                actor
+                    .ask(AttachHostForTest {
+                        host,
+                        if_name: "tun0".into(),
+                        self_node: fixture_node(),
+                    })
+                    .await
+                    .unwrap();
+                let host_has_only_quad_100 = || {
+                    let dns = log.lock().unwrap().dns_calls.last().unwrap().clone();
+                    assert!(!dns.nameservers.is_empty(), "{dns:?}");
+                    dns.match_domains == [ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+                };
+
+                for (exit, primary) in &peers {
+                    let state = peer_state_with(&exit.iter().collect::<Vec<_>>());
+                    actor.ask(state).await.unwrap();
+                    assert_eq!(host_has_only_quad_100(), *primary, "{exit:?}");
+                    let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+                    let own = exit
+                        .as_ref()
+                        .map(|exit| exit.exit_node_dns_resolvers.clone());
+                    assert_eq!(view.exit_node_dns_resolvers, own.unwrap_or_default());
+                }
+                prefs.exit_node.send_replace(None);
+                actor.ask(peer_state_with(&[&plain])).await.unwrap();
+                assert_eq!(host_has_only_quad_100(), cleared, "selection cleared");
+            }
+        }
+
+        // The settings of a map and its peers reach the host in one step, as in Go, which builds both
+        // under one lock (v1.106.0 ipn/ipnlocal/node_backend.go:1247-1250,1674-1689). Every map here
+        // needs quad-100 as the primary resolver, for another reason than the one before it, and with
+        // LAN access on an ordinary name goes to the local network whenever the host leaves it.
+        #[tokio::test]
+        async fn the_host_never_leaves_quad_100_between_maps_that_need_it() {
+            use ts_control::{Epoch, FoldedMap, SessionOpen};
+
+            use crate::peer_tracker::{Install, LegacyBits, PeerTracker, RepublishState};
+
+            let (actor, env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let tracker = PeerTracker::spawn((
+                env.clone(),
+                watch::channel(None).1,
+                watch::channel(None).1,
+                watch::channel(Epoch::initial()).1,
+            ));
+            tracker.ask(RepublishState).await.unwrap();
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit1".into()),
+                )));
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let before = log.lock().unwrap().dns_calls.len();
+
+            let proxy = super::exit_peer("exit1", "100.64.0.2", 41234);
+            let plain = super::tailnet_peer("exit1", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let global = vec![super::udp_resolver("1.1.1.1:53")];
+            let no_global = Vec::new();
+            for (step, (exit, resolvers)) in [
+                (&proxy, &no_global), // the first map
+                (&plain, &global),
+                (&proxy, &no_global),
+                (&proxy, &no_global), // changes no peer and restates only the DNS config
+                (&plain, &global),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let suffix = format!("map{step}.ts.net");
+                let restates_nodes = step != 3;
+                let update = state_update(
+                    restates_nodes.then(fixture_node),
+                    Some(DnsConfig {
+                        resolvers: resolvers.clone(),
+                        ..dns_cfg(&[&suffix])
+                    }),
+                );
+                let install = Install {
+                    epoch: Epoch::initial(),
+                    open: match step {
+                        0 => SessionOpen::Fresh,
+                        _ => SessionOpen::Continuing,
+                    },
+                    blocked: false,
+                    map: Arc::new(FoldedMap {
+                        self_node: Some(Arc::new(fixture_node())),
+                        peers: Arc::new([(exit.id, Arc::new(exit.clone()))].into()),
+                        ..FoldedMap::default()
+                    }),
+                    cache_ack: None,
+                    legacy: LegacyBits {
+                        peers: restates_nodes,
+                        node: restates_nodes,
+                        whole_netmap: true,
+                        ..LegacyBits::default()
+                    },
+                    update: None,
+                };
+                assert!(
+                    crate::control_runner::test_support::publish_map(&env, update, install).await
+                );
+                let arrived = || {
+                    let log = log.lock().unwrap();
+                    let last = log.dns_calls.last();
+                    last.is_some_and(|dns| dns.search_domains == [suffix.as_str()])
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !arrived() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the host gets the settings of the map");
+            }
+            let calls = log.lock().unwrap().dns_calls.split_off(before);
+            assert_eq!(calls.len(), 5, "one call for each map: {calls:?}");
+            for dns in calls {
+                assert_eq!(dns.match_domains, [ts_host_net::PRIMARY_RESOLVER_DOMAIN]);
+                assert_eq!(dns.nameservers, magic_dns());
+            }
+        }
+
+        // Go leaves an empty DNS config behind a logout, until the next session has a netmap (v1.106.0
+        // ipn/ipnlocal/local.go:7194-7204,7491-7509,8890): the host gets its resolver back, and no
+        // query goes to a resolver of the old session, with and without a peer in it.
+        #[tokio::test]
+        async fn a_logout_takes_the_dns_settings_away() {
+            use ts_control::{Epoch, FoldedMap, SessionOpen};
+
+            use crate::{
+                magic_dns::plan_question,
+                peer_tracker::{Block, Install, LegacyBits, PeerTracker, RepublishState, Reset},
+            };
+
+            let exit = super::tailnet_peer("exit1", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            // The last node was already withdrawn, for an expired key.
+            for (exit, blocked) in [(None, false), (Some(exit), false), (None, true)] {
+                let (actor, env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+                let epoch = watch::Sender::new(Epoch::initial());
+                let tracker = PeerTracker::spawn((
+                    env.clone(),
+                    watch::channel(None).1,
+                    watch::channel(None).1,
+                    epoch.subscribe(),
+                ));
+                tracker.ask(RepublishState).await.unwrap();
+                prefs.exit_node_allow_lan_access.send_replace(true);
+                prefs
+                    .exit_node
+                    .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                        ts_control::StableNodeId("exit1".into()),
+                    )));
+                let (host, log) = FakeHostNet::pair();
+                actor
+                    .ask(AttachHostForTest {
+                        host,
+                        if_name: "tun0".into(),
+                        self_node: fixture_node(),
+                    })
+                    .await
+                    .unwrap();
+
+                let login = async |epoch| {
+                    let update = state_update(
+                        Some(fixture_node()),
+                        Some(DnsConfig {
+                            resolvers: vec![super::udp_resolver("127.0.0.53:53")],
+                            ..dns_cfg(&["tailnet.ts.net"])
+                        }),
+                    );
+                    let peers = exit.iter().map(|exit| (exit.id, Arc::new(exit.clone())));
+                    let install = Install {
+                        epoch,
+                        open: SessionOpen::Fresh,
+                        blocked: false,
+                        map: Arc::new(FoldedMap {
+                            self_node: Some(Arc::new(fixture_node())),
+                            peers: Arc::new(peers.collect()),
+                            ..FoldedMap::default()
+                        }),
+                        cache_ack: None,
+                        legacy: LegacyBits {
+                            peers: true,
+                            node: true,
+                            whole_netmap: true,
+                            ..LegacyBits::default()
+                        },
+                        update: None,
+                    };
+                    let publish = crate::control_runner::test_support::publish_map;
+                    assert!(publish(&env, update, install).await);
+                };
+                let host_uses_quad_100 = async |expected: bool| {
+                    let arrived = || {
+                        let log = log.lock().unwrap();
+                        let dns = log.dns_calls.last();
+                        dns.is_some_and(|dns| dns.nameservers.is_empty() != expected)
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !arrived() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the host follows");
+                };
+                let query = super::build_query(0x1234, &["example", "com"]);
+                let resolvers = async || {
+                    let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+                    plan_question(&view, &query).1.len()
+                };
+
+                login(Epoch::initial()).await;
+                host_uses_quad_100(true).await;
+                assert_eq!(resolvers().await, 1);
+
+                if blocked {
+                    let epoch = Epoch::initial();
+                    env.publish(Block { epoch }).await.unwrap();
+                }
+                let next = Epoch::initial().next();
+                epoch.send_replace(next);
+                env.publish(Reset { epoch: next }).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let view = async || actor.ask(super::super::DnsViewForTest).await.unwrap();
+                    while view().await.cfg != DnsConfig::default() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the settings go");
+                host_uses_quad_100(false).await;
+                assert_eq!(resolvers().await, 0);
+                tracker.ask(RepublishState).await.unwrap();
+                actor.ask(MajorLinkChange).await.unwrap();
+                host_uses_quad_100(false).await;
+                assert_eq!(resolvers().await, 0, "still logged out");
+
+                login(next).await;
+                host_uses_quad_100(true).await;
+                assert_eq!(resolvers().await, 1);
+            }
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204: on NeedsLogin (an expired key, a re-auth,
@@ -8649,6 +9033,24 @@ mod tests {
                 withdrawn_view.exit_doh, None,
                 "withdrawn PeerState must not populate exit_doh"
             );
+            let host_dials = |view: &crate::magic_dns::DnsView| {
+                let public = ts_control::DnsResolver {
+                    transport: ts_control::ResolverTransport::Udp("1.1.1.1:53".parse().unwrap()),
+                    use_with_exit_node: false,
+                };
+                let (scheduled, _) =
+                    crate::dns_forward_encrypted::plan_scheduled_upstreams(Some(view), &[public]);
+                scheduled.iter().any(|entry| {
+                    matches!(&entry.target, crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up)
+                        if up.dial_addrs.iter().any(|to| {
+                            to.transport == crate::dns_forward_encrypted::DialTransport::Host
+                        }))
+                })
+            };
+            assert!(
+                !host_dials(&withdrawn_view),
+                "the exit node is still selected: nothing may be dialed from the host"
+            );
             assert!(
                 matches!(
                     super::super::plan_intercept(&withdrawn_view, &pkt),
@@ -8664,6 +9066,17 @@ mod tests {
                 after_update_view.exit_doh, None,
                 "StateUpdate while withdrawn must not re-populate exit_doh"
             );
+            assert!(!host_dials(&after_update_view), "after a StateUpdate");
+            prefs.exit_node.send_replace(None);
+            assert!(
+                host_dials(&after_update_view),
+                "the user cleared the selection"
+            );
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
 
             // Recovery: a live snapshot restores exit_doh.
             actor.ask(live).await.unwrap();
@@ -8678,6 +9091,41 @@ mod tests {
                 Some(expected_doh),
                 "StateUpdate after recovery must keep exit_doh"
             );
+        }
+
+        // The same for the resolvers of a WireGuard-only exit node, through a withdrawn snapshot and
+        // through a map that arrives while withdrawn.
+        #[tokio::test]
+        async fn a_withdrawn_tunnel_clears_the_resolvers_of_the_exit_node_until_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let own = vec![super::udp_resolver("10.0.0.53:53")];
+            let live = peer_state_with(&[&ts_control::Node {
+                is_wireguard_only: true,
+                exit_node_dns_resolvers: own.clone(),
+                ..super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"])
+            }]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let resolvers = async || {
+                let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+                view.exit_node_dns_resolvers.clone()
+            };
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(resolvers().await, own);
+            actor.ask(withdrawn).await.unwrap();
+            assert_eq!(resolvers().await, []);
+            let map = state_update(None, Some(dns_cfg(&["tailnet.ts.net"])));
+            actor.ask(map).await.unwrap();
+            assert_eq!(resolvers().await, []);
+            actor.ask(live).await.unwrap();
+            assert_eq!(resolvers().await, own);
         }
 
         // A failed recovery keeps the withdrawn routes (the rollback of HostNet::apply_routes), so
@@ -10396,6 +10844,7 @@ mod tests {
                 silent_disco: false,
                 withdrawn: false,
                 self_key: None,
+                map: None,
             })
         }
 

@@ -241,6 +241,7 @@ mod tests {
                 deletions,
                 withdrawn: false,
                 self_key: None,
+                map: None,
                 peers: Arc::new(db),
                 silent_disco: false,
             })

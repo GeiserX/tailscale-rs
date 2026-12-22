@@ -18,7 +18,8 @@
 //!   `tsdial.go:645-674`): targets covered by a tailnet route (or when an exit node is active)
 //!   dial through the overlay netstack (`channel.tcp_connect`); public/unrouted `https://` targets
 //!   dial through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
-//!   `http://` and any target while an exit node is configured never use the host dialer.
+//!   `http://` never uses the host dialer. Nothing does while an exit node is selected, except for a
+//!   server on an attached subnet with LAN access on.
 //! - **Scheduling, delays, and deadlines** ([`plan_scheduled_upstreams`],
 //!   [`forward_scheduled`], Go `forwarder.go:403-453, 1438-1464`, `tsdns.go:426-446`):
 //!   - Each planned resolver races independently under a [`DNS_QUERY_TIMEOUT`] (10 s) total
@@ -34,22 +35,26 @@ use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
 use futures::{StreamExt, stream::FuturesUnordered};
+use ipnet::IpNet;
 use netstack::{CreateSocket, netcore::Channel};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::watch,
     time::{sleep, timeout},
 };
-use ts_control::{DnsResolver, ResolverTransport};
+use ts_control::{DnsResolver, ResolverTransport, is_tailscale_ip};
 use ts_tls_util::ServerName;
+use ts_transport::PeerId;
 use url::{Host, Url};
 
 use crate::magic_dns::{
-    ClientTransport, DnsView, TcpRetry, cap_doh_response, forward_query, is_soft_error,
-    response_matches_query, response_rcode,
+    ClientTransport, DnsView, RecursivePlan, cap_doh_response, forward_query, is_soft_error,
+    plan_question, response_matches_query, response_rcode,
 };
 
 /// RFC 8484 media type for DNS wire-format messages (`forwarder.go:639`).
@@ -431,6 +436,140 @@ pub(crate) struct EncryptedUpstream {
     pub(crate) dial_addrs: Vec<DialTarget>,
 }
 
+impl EncryptedUpstream {
+    fn attempt(&self, to: DialTarget) -> Attempt<'_> {
+        Attempt {
+            server: Server::Encrypted(&self.url),
+            to,
+        }
+    }
+}
+
+/// What the forwarder does with a question: the exit node's DNS proxy, or these resolvers.
+pub(crate) type QuestionPlan = (RecursivePlan, Vec<ScheduledUpstream>);
+
+/// The view a question was planned with, and how to plan it again.
+///
+/// A query can wait for its task, for its turn or for a retry after it was planned. Every connection
+/// and every packet of it goes out through [`run`](Self::run), which allows an [`Attempt`] only while
+/// the same question, planned with the current view, still gives it. Go looks the routes up at each
+/// dial (v1.106.0 `net/tsdial/tsdial.go:645-674`); ending work under way goes beyond Go.
+#[derive(Clone)]
+pub(crate) struct LivePlan {
+    planned: Arc<DnsView>,
+    live: watch::Receiver<Arc<DnsView>>,
+    replan: Arc<dyn Fn(&DnsView) -> QuestionPlan + Send + Sync>,
+}
+
+/// One server that a query is sent to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attempt<'a> {
+    pub(crate) server: Server<'a>,
+    pub(crate) to: DialTarget,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Server<'a> {
+    /// The DNS proxy of the exit node, always over the overlay.
+    Proxy,
+    /// A plain resolver, over UDP or TCP.
+    Plain,
+    /// The [`EncryptedUpstream`] with this URL.
+    Encrypted(&'a str),
+}
+
+impl Attempt<'_> {
+    fn is_in(&self, (plan, scheduled): &QuestionPlan, now: &DnsView) -> bool {
+        let DialTarget { addr, transport } = self.to;
+        match self.server {
+            Server::Proxy => *plan == RecursivePlan::Doh(addr),
+            Server::Plain => {
+                (scheduled.iter()).any(|s| s.target == UpstreamTarget::Udp(addr))
+                    && udp_transport(now, addr.ip()) == transport
+            }
+            Server::Encrypted(url) => scheduled.iter().any(|s| {
+                matches!(&s.target, UpstreamTarget::Encrypted(up)
+                    if up.url == url && up.dial_addrs.contains(&self.to))
+            }),
+        }
+    }
+}
+
+impl LivePlan {
+    /// The plan of a question that this node or its host asks.
+    pub(crate) fn new(
+        planned: Arc<DnsView>,
+        live: watch::Receiver<Arc<DnsView>>,
+        query: Vec<u8>,
+    ) -> Self {
+        Self::replanned_by(planned, live, move |now| plan_question(now, &query))
+    }
+
+    pub(crate) fn replanned_by(
+        planned: Arc<DnsView>,
+        live: watch::Receiver<Arc<DnsView>>,
+        replan: impl Fn(&DnsView) -> QuestionPlan + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            planned,
+            live,
+            replan: Arc::new(replan),
+        }
+    }
+
+    pub(crate) fn view(&self) -> &DnsView {
+        &self.planned
+    }
+
+    /// Whether the question still goes to this server, over this network and through this peer.
+    fn holds(&self, attempt: &Attempt<'_>) -> bool {
+        let now = self.live.borrow().clone();
+        let ip = attempt.to.addr.ip();
+        attempt.is_in(&(self.replan)(&now), &now)
+            && (attempt.to.transport == DialTransport::Host
+                || overlay_peer(&now, ip) == overlay_peer(&self.planned, ip))
+    }
+
+    /// Run `work`, which makes `attempt`, for as long as the plan holds. `None` once it does not.
+    pub(crate) async fn run<T>(
+        &self,
+        attempt: Attempt<'_>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.outdated(&attempt) => {
+                tracing::debug!("dns: the plan changed, dropping the query to this server");
+                None
+            }
+            res = work => Some(res),
+        }
+    }
+
+    async fn outdated(&self, attempt: &Attempt<'_>) {
+        /// Without a sender the value cannot change any more.
+        async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) {
+            let gone = match rx {
+                Some(rx) => rx.changed().await.is_err(),
+                None => true,
+            };
+            if gone {
+                std::future::pending::<()>().await;
+            }
+        }
+        let mut live = Some(self.live.clone());
+        let mut exit_node = self.planned.live_exit_node.clone();
+        let mut lan_access = self.planned.live_exit_node_allow_lan_access.clone();
+        while self.holds(attempt) {
+            tokio::select! {
+                () = changed(&mut live) => {}
+                () = changed(&mut exit_node) => {}
+                () = changed(&mut lan_access) => {}
+            }
+        }
+    }
+}
+
 /// One upstream in the per-query race schedule (Go `resolverAndDelay`, `forwarder.go:394-455`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScheduledUpstream {
@@ -446,67 +585,128 @@ pub(crate) struct ScheduledUpstream {
 pub(crate) enum UpstreamTarget {
     /// DNS-over-HTTPS or HTTP-over-WireGuard upstream.
     Encrypted(EncryptedUpstream),
-    /// Plaintext UDP (+ TCP race) upstream over the overlay netstack.
+    /// Plaintext UDP (+ TCP race) upstream ([`udp_transport`]).
     Udp(SocketAddr),
 }
 
-/// Whether `ip` is covered by an installed tailnet route in `view` — computed from the exact
-/// installed route set (`src_filter::peer_routes`, honoring `accept_routes`, `exit_node_id`
-/// including WireGuard-only exit nodes, peer expiry, and contested keys) plus `self_node`'s own
-/// tailnet addresses. Mirrors Go `tsdial.go:658-664` (`routes.Lookup`).
-pub(crate) fn is_tailnet_routed(view: &DnsView, ip: IpAddr) -> bool {
-    if let Some(self_node) = &view.self_node {
-        let v4 = self_node.tailnet_address.ipv4.addr();
-        let v6 = self_node.tailnet_address.ipv6.addr();
-        if (!v4.is_unspecified() && ip == IpAddr::V4(v4))
-            || (view.enable_ipv6 && !v6.is_unspecified() && ip == IpAddr::V6(v6))
-        {
-            return true;
-        }
-    }
-    if let Some(peers) = &view.peers {
-        for (_, route) in
-            crate::src_filter::peer_routes(peers, view.accept_routes, view.exit_node_id.as_ref())
-        {
-            if route.contains(&ip) {
-                return true;
-            }
-        }
-    }
-    false
+/// The longest installed tailnet route in `view` that covers `ip`: its length and the peer that has
+/// it, `None` for this node's own addresses. Computed from the exact installed route set
+/// (`src_filter::peer_routes`, honoring `accept_routes`, `exit_node_id` including WireGuard-only exit
+/// nodes, peer expiry, and contested keys) plus `self_node`'s own tailnet addresses. Mirrors Go
+/// `tsdial.go:658-664` (`routes.Lookup`).
+fn tailnet_route(view: &DnsView, ip: IpAddr) -> Option<(u8, Option<PeerId>)> {
+    let own = view.self_node.iter().flat_map(|node| {
+        let addrs = &node.tailnet_address;
+        let v6 = (view.enable_ipv6).then(|| IpAddr::from(addrs.ipv6.addr()));
+        [Some(IpAddr::from(addrs.ipv4.addr())), v6]
+    });
+    let own = (own.flatten())
+        .filter(|own| !own.is_unspecified())
+        .map(|own| (None, IpNet::from(own)));
+    let peers = view.peers.iter().flat_map(|peers| {
+        crate::src_filter::peer_routes(peers, view.accept_routes, view.exit_node_id.as_ref())
+            .map(|(id, route)| (Some(id), *route))
+    });
+    let covering = own.chain(peers).filter(|(_, route)| route.contains(&ip));
+    covering
+        .map(|(peer, route)| (route.prefix_len(), peer))
+        .max_by_key(|(len, _)| *len)
 }
 
-/// The network that carries `scheme` to `ip`, or `None` when none may.
-///
-/// `http://` has no TLS and relies on WireGuard, so it only ever uses the overlay: Go sends it
-/// through `PeerAPIHTTPClient`, which dials peers only (v1.106.0
-/// `net/dns/resolver/forwarder.go:720-731`, `net/tsdial/tsdial.go:726-746`).
-fn select_dial_transport(
+/// The peer that a packet for `ip` goes to.
+fn overlay_peer(view: &DnsView, ip: IpAddr) -> Option<&ts_control::StableNodeId> {
+    let (_, peer) = tailnet_route(view, ip)?;
+    Some(&view.peers.as_ref()?.peers().get(&peer?)?.stable_id)
+}
+
+/// The subnets of this host's interfaces, which stay reachable past an exit node with
+/// `ExitNodeAllowLANAccess` (`LocalRoutes`, Go v1.106.0 `ipn/ipnlocal/local.go:6978-6991`). An
+/// interface list that cannot be read gives none.
+fn attached_subnets() -> Vec<IpNet> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot read the interfaces: no DNS server counts as local");
+        Vec::new()
+    });
+    local_prefixes(&interfaces)
+}
+
+/// The subnets of `interfaces` as Go builds them (v1.106.0 `ipn/ipnlocal/local.go:3822-3866`): one
+/// canonical set for the loopback and one for the others, so a subnet inside another one or beside
+/// its other half has no prefix of its own. Tailscale's own addresses and single addresses do not
+/// count.
+fn local_prefixes(interfaces: &[if_addrs::Interface]) -> Vec<IpNet> {
+    let (loopback, others): (Vec<_>, Vec<_>) = (interfaces.iter()).partition(|i| i.is_loopback());
+    let canonical = |set: Vec<&if_addrs::Interface>| {
+        IpNet::aggregate(&set.into_iter().filter_map(subnet_of).collect())
+    };
+    [canonical(loopback), canonical(others)].concat()
+}
+
+fn subnet_of(interface: &if_addrs::Interface) -> Option<IpNet> {
+    let (ip, prefix_len) = match &interface.addr {
+        if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+        if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+    };
+    let subnet = IpNet::new(ip, prefix_len).ok()?;
+    let usable = (1..subnet.max_prefix_len()).contains(&prefix_len);
+    (usable && !is_tailscale_ip(ip)).then(|| subnet.trunc())
+}
+
+/// The overlay, if a tailnet route covers `ip` and the overlay can carry it. Its netstack only
+/// carries IPv6 when `enable_ipv6` is enabled.
+fn overlay_transport(view: &DnsView, ip: IpAddr) -> Option<DialTransport> {
+    tailnet_route(view, ip)?;
+    (ip.is_ipv4() || view.enable_ipv6).then_some(DialTransport::Overlay)
+}
+
+/// How this node reaches `ip` now, `None` if it must not or cannot. Not for `http://`, which only the
+/// overlay may carry.
+pub(crate) fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
+    select_dial_transport_with(view, ip, attached_subnets)
+}
+
+fn select_dial_transport_with(
     view: Option<&DnsView>,
-    scheme: EncryptedScheme,
     ip: IpAddr,
+    attached: impl Fn() -> Vec<IpNet>,
 ) -> Option<DialTransport> {
     let Some(view) = view else {
-        return (scheme == EncryptedScheme::Https).then_some(DialTransport::Host);
+        return Some(DialTransport::Host);
     };
-    if is_tailnet_routed(view, ip) {
-        // Overlay netstack only carries IPv6 when `enable_ipv6` is enabled.
-        if ip.is_ipv6() && !view.enable_ipv6 {
-            None
-        } else {
-            Some(DialTransport::Overlay)
-        }
-    } else if scheme == EncryptedScheme::Http {
-        None
-    } else if view.exit_node_configured || view.exit_node_id.is_some() {
-        // Deliberate stricter divergence from Go v1.106.0 `net/tsdial/tsdial.go:658-664`: Go's
-        // `dialOneUser` falls back to `SystemDial` for any address not matched by `routes.Lookup`,
-        // which would let an IPv6 DoH target bypass an IPv4-only exit node over the host network
-        // and leak the host's real origin IP. Fail closed for unrouted addresses while an exit node
-        // is configured, also when its selector matches no usable peer.
-        None
-    } else {
-        Some(DialTransport::Host)
+    let overlay = tailnet_route(view, ip).map(|(len, _)| len);
+    let exit_node_selected = view.exit_node_is_selected();
+    // With `ExitNodeAllowLANAccess` the attached subnets are Go's `LocalRoutes` (v1.106.0
+    // `ipn/ipnlocal/local.go:6978-6991`), even when the exit node is gone, unmatched, or lacks /0.
+    // `net/tsdial/tsdial.go:199-210,656-661` takes the longest prefix, and the local one of two
+    // equal ones. Without a TUN, Go asks for a peer route first, of any length
+    // (`cmd/tailscaled/tailscaled.go:771-776`, `tsnet/tsnet.go:967-971`).
+    if exit_node_selected
+        && view.exit_node_allows_lan_access()
+        && (view.tun || overlay.is_none())
+        && (attached().iter())
+            .any(|local| local.contains(&ip) && overlay.is_none_or(|len| local.prefix_len() >= len))
+    {
+        return Some(DialTransport::Host);
+    }
+    match overlay {
+        Some(_) => overlay_transport(view, ip),
+        // Fail closed for all non-LAN targets whenever any exit node is selected (even if gone
+        // from the netmap, unmatched, without /0, expired, unreachable, or IPv4-only for an IPv6
+        // target): never dial over the host network. Matches Go v1.106.0
+        // `net/routemanager/routemanager.go:115-123, 917-922` + `ipn/ipnlocal/node_backend.go:971-1006`
+        // + `wgengine/userspace.go:938` + `net/tsdial/tsdial.go:199-210, 658-664`.
+        None if exit_node_selected => None,
+        None => Some(DialTransport::Host),
+    }
+}
+
+/// How plain DNS reaches the resolver `ip`: over the overlay, except a resolver on an attached subnet
+/// past a selected exit node ([`select_dial_transport`]). Go uses the host's network for every
+/// resolver without a tailnet route; here such a query stays in the overlay, which drops it.
+fn udp_transport(view: &DnsView, ip: IpAddr) -> DialTransport {
+    match select_dial_transport(Some(view), ip) {
+        Some(DialTransport::Host) if view.exit_node_is_selected() => DialTransport::Host,
+        _ => DialTransport::Overlay,
     }
 }
 
@@ -577,7 +777,14 @@ fn build_encrypted_upstream(
     let dial_addrs: Vec<DialTarget> = candidate_ips
         .into_iter()
         .filter_map(|ip| {
-            let transport = select_dial_transport(view, scheme, ip)?;
+            let transport = match scheme {
+                EncryptedScheme::Https => select_dial_transport(view, ip),
+                // `http://` has no TLS and relies on WireGuard, so it only ever uses the overlay,
+                // also for an address on the local network: Go sends it through its
+                // client for peers (v1.106.0 `net/dns/resolver/forwarder.go:720-731`,
+                // `net/tsdial/tsdial.go:726-746`).
+                EncryptedScheme::Http => view.and_then(|view| overlay_transport(view, ip)),
+            }?;
             Some(DialTarget {
                 addr: SocketAddr::new(ip, port),
                 transport,
@@ -739,15 +946,16 @@ pub(crate) async fn forward_scheduled(
     query: &[u8],
     servfail: Vec<u8>,
     client: ClientTransport,
-    retry: TcpRetry,
+    plan: &LivePlan,
 ) -> (Vec<u8>, Vec<SocketAddr>) {
+    let retry = plan.view().upstream_tcp_retry();
     race_scheduled_upstreams(
         DNS_QUERY_TIMEOUT,
         scheduled,
         servfail,
         async |target| match target {
             UpstreamTarget::Encrypted(up) => {
-                match ask_encrypted_upstream(channel, up, query).await {
+                match ask_encrypted_upstream(channel, up, query, plan).await {
                     Ok((resp, addr)) => {
                         let resp = cap_doh_response(query, resp, client);
                         Ok((resp, addr))
@@ -757,8 +965,16 @@ pub(crate) async fn forward_scheduled(
             }
             UpstreamTarget::Udp(addr) => {
                 let udp_slice = [*addr];
-                let resp =
-                    forward_query(channel, &udp_slice, query, Vec::new(), client, retry).await;
+                let via = udp_transport(plan.view(), addr.ip());
+                let ask = forward_query(channel, via, &udp_slice, query, Vec::new(), client, retry);
+                let attempt = Attempt {
+                    server: Server::Plain,
+                    to: DialTarget {
+                        addr: *addr,
+                        transport: via,
+                    },
+                };
+                let resp = plan.run(attempt, ask).await.unwrap_or_default();
                 if resp.is_empty() {
                     Err(EncryptedAttemptError::Other)
                 } else if is_soft_error(&resp) {
@@ -916,6 +1132,16 @@ enum ConnectedStream {
 
 async fn dial_one_tcp(
     channel: Option<&Channel>,
+    attempt: Attempt<'_>,
+    plan: &LivePlan,
+) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
+    plan.run(attempt, connect_one_tcp(channel, attempt.to))
+        .await
+        .unwrap_or(Err(EncryptedAttemptError::Other))
+}
+
+async fn connect_one_tcp(
+    channel: Option<&Channel>,
     target: DialTarget,
 ) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
     match target.transport {
@@ -940,14 +1166,16 @@ async fn dial_one_tcp(
     }
 }
 
-/// Happy-Eyeballs TCP dial across `targets` (IPv6-first interleaved, 300 ms fallback delay,
-/// advancing immediately when a connection attempt fails, and cancelling losers at the first
+/// Happy-Eyeballs TCP dial across the addresses of `up` (IPv6-first interleaved, 300 ms fallback
+/// delay, advancing immediately when a connection attempt fails, and cancelling losers at the first
 /// successful TCP connection so only ONE DoH HTTP request is ever sent).
 async fn race_dial_tcp(
     channel: Option<&Channel>,
-    targets: &[DialTarget],
+    up: &EncryptedUpstream,
+    plan: &LivePlan,
 ) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
-    let ordered = interleave_happy_eyeballs(targets);
+    let ordered = interleave_happy_eyeballs(&up.dial_addrs);
+    let dial = |to| dial_one_tcp(channel, up.attempt(to), plan);
     if ordered.is_empty() {
         return Err(EncryptedAttemptError::Other);
     }
@@ -959,7 +1187,7 @@ async fn race_dial_tcp(
         if next_idx < ordered.len() && pending.is_empty() {
             let t = ordered[next_idx];
             next_idx += 1;
-            pending.push(dial_one_tcp(channel, t));
+            pending.push(dial(t));
         }
 
         if next_idx < ordered.len() {
@@ -974,7 +1202,7 @@ async fn race_dial_tcp(
                             // out the rest of USER_DIAL_FALLBACK_DELAY.
                             let t = ordered[next_idx];
                             next_idx += 1;
-                            pending.push(dial_one_tcp(channel, t));
+                            pending.push(dial(t));
                         }
                         None => return Err(EncryptedAttemptError::Other),
                     }
@@ -982,7 +1210,7 @@ async fn race_dial_tcp(
                 () = &mut fallback_timer => {
                     let t = ordered[next_idx];
                     next_idx += 1;
-                    pending.push(dial_one_tcp(channel, t));
+                    pending.push(dial(t));
                 }
             }
         } else {
@@ -1001,21 +1229,32 @@ async fn ask_encrypted_upstream(
     channel: &Channel,
     up: &EncryptedUpstream,
     query: &[u8],
+    plan: &LivePlan,
 ) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
-    ask_encrypted_upstream_with(Some(channel), up, query).await
+    ask_encrypted_upstream_with(Some(channel), up, query, plan).await
 }
 
 async fn ask_encrypted_upstream_with(
     channel: Option<&Channel>,
     up: &EncryptedUpstream,
     query: &[u8],
+    plan: &LivePlan,
 ) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
     let round_trip = async {
-        let (stream, addr) = race_dial_tcp(channel, &up.dial_addrs).await?;
-        let body = match stream {
-            ConnectedStream::Overlay(tcp) => doh_over_stream(tcp, up, query).await?,
-            ConnectedStream::Host(tcp) => doh_over_stream(tcp, up, query).await?,
+        let (stream, addr) = race_dial_tcp(channel, up, plan).await?;
+        let transport = match &stream {
+            ConnectedStream::Overlay(_) => DialTransport::Overlay,
+            ConnectedStream::Host(_) => DialTransport::Host,
         };
+        let exchange = async {
+            match stream {
+                ConnectedStream::Overlay(tcp) => doh_over_stream(tcp, up, query).await,
+                ConnectedStream::Host(tcp) => doh_over_stream(tcp, up, query).await,
+            }
+        };
+        let target = DialTarget { addr, transport };
+        let body = (plan.run(up.attempt(target), exchange).await)
+            .unwrap_or(Err(EncryptedAttemptError::Other))?;
         Ok::<_, EncryptedAttemptError>((body, addr))
     };
 
@@ -1325,6 +1564,24 @@ mod tests {
         }
     }
 
+    fn tailnet_routed(view: &DnsView, ip: IpAddr) -> bool {
+        tailnet_route(view, ip).is_some()
+    }
+
+    fn peer(id: u8, stable: &str, ip4: &str, routes: &[&str], expired: bool) -> ts_control::Node {
+        let v4: ipnet::Ipv4Net = format!("{ip4}/32").parse().unwrap();
+        let v6: ipnet::Ipv6Net = format!("fd7a::{id}/128").parse().unwrap();
+        let routes = routes.iter().map(|route| route.parse().unwrap());
+        ts_control::Node {
+            id: id.into(),
+            accepted_routes: [v4.into(), v6.into()].into_iter().chain(routes).collect(),
+            tailnet_address: ts_control::TailnetAddress { ipv4: v4, ipv6: v6 },
+            expired,
+            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::MIN)),
+            ..crate::peer_tracker::tka_tests::peer_node(stable, [id; 32], Vec::new())
+        }
+    }
+
     #[test]
     fn known_publicdns_table_matches_go_providers() {
         for (ip, expected_url) in [
@@ -1594,57 +1851,13 @@ mod tests {
     fn routing_uses_installed_peer_routes_for_wg_exit_subnets_and_expiry() {
         use std::sync::Arc;
 
-        use ts_control::{Node, StableNodeId, TailnetAddress};
-
         use crate::peer_tracker::PeerDb;
 
-        let make_peer =
-            |id: i64, stable: &str, ip4: &str, routes: &[&str], expired: bool| -> Node {
-                let v4: ipnet::Ipv4Net = format!("{ip4}/32").parse().unwrap();
-                let v6: ipnet::Ipv6Net = format!("fd7a::{id}/128").parse().unwrap();
-                let mut accepted_routes: Vec<ipnet::IpNet> =
-                    vec![ipnet::IpNet::V4(v4), ipnet::IpNet::V6(v6)];
-                accepted_routes.extend(routes.iter().map(|r| r.parse::<ipnet::IpNet>().unwrap()));
-                Node {
-                    id,
-                    stable_id: StableNodeId(stable.into()),
-                    hostname: stable.into(),
-                    user_id: 0,
-                    tailnet: Some("ts.net".into()),
-                    tags: vec![],
-                    addresses: vec![ipnet::IpNet::V4(v4), ipnet::IpNet::V6(v6)],
-                    tailnet_address: TailnetAddress { ipv4: v4, ipv6: v6 },
-                    node_key: [id as u8; 32].into(),
-                    node_key_expiry: None,
-                    expired,
-                    online: Some(true),
-                    last_seen: None,
-                    key_signature: vec![],
-                    machine_key: None,
-                    disco_key: None,
-                    accepted_routes,
-                    underlay_addresses: vec![],
-                    derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap())),
-                    cap: Default::default(),
-                    cap_map: Default::default(),
-                    peerapi_port: None,
-                    peerapi_dns_proxy: false,
-                    is_wireguard_only: false,
-                    exit_node_dns_resolvers: vec![],
-                    stable_tailnet_id: None,
-                    peer_relay: false,
-                    ssh_host_keys: vec![],
-                    service_vips: Default::default(),
-                    unsigned_peer_api_only: false,
-                    extra: Default::default(),
-                }
-            };
-
         let mut db = PeerDb::default();
-        let mut wg_exit = make_peer(1, "wg-exit", "100.64.0.10", &["0.0.0.0/0"], false);
+        let mut wg_exit = peer(1, "wg-exit", "100.64.0.10", &["0.0.0.0/0"], false);
         wg_exit.is_wireguard_only = true;
-        let subnet_router = make_peer(2, "router", "100.64.0.20", &["10.20.0.0/24"], false);
-        let expired_peer = make_peer(3, "expired", "100.64.0.30", &[], true);
+        let subnet_router = peer(2, "router", "100.64.0.20", &["10.20.0.0/24"], false);
+        let expired_peer = peer(3, "expired", "100.64.0.30", &[], true);
         db.upsert(&wg_exit);
         db.upsert(&subnet_router);
         db.upsert(&expired_peer);
@@ -1678,7 +1891,7 @@ mod tests {
             accept_routes: false,
             ..DnsView::default()
         };
-        assert!(!is_tailnet_routed(
+        assert!(!tailnet_routed(
             &view_no_routes,
             "10.20.0.53".parse().unwrap()
         ));
@@ -1687,18 +1900,18 @@ mod tests {
             accept_routes: true,
             ..DnsView::default()
         };
-        assert!(is_tailnet_routed(
+        assert!(tailnet_routed(
             &view_with_routes,
             "10.20.0.53".parse().unwrap()
         ));
 
         // 3. Expired peer's own IP is NOT routed over the overlay.
-        assert!(!is_tailnet_routed(
+        assert!(!tailnet_routed(
             &view_with_routes,
             "100.64.0.30".parse().unwrap()
         ));
         // Live peer's own IP IS routed over the overlay.
-        assert!(is_tailnet_routed(
+        assert!(tailnet_routed(
             &view_with_routes,
             "100.64.0.20".parse().unwrap()
         ));
@@ -1713,6 +1926,16 @@ mod tests {
             peer.unwrap().dial_addrs[0].transport,
             DialTransport::Overlay
         );
+        // A server on the local network is no exception, unlike for `https://`.
+        let view_lan = DnsView {
+            exit_selector: some_exit_node(),
+            exit_node_allow_lan_access: true,
+            tun: true,
+            ..view_no_routes.clone()
+        };
+        let on_lan = [doh_at("127.0.0.53:80".parse().unwrap()), http("127.0.0.53")];
+        let on_lan = on_lan.map(|r| resolve_encrypted_upstream(Some(&view_lan), &r).is_some());
+        assert_eq!(on_lan, [true, false]);
         for view in [Some(&view_no_routes), None] {
             assert_eq!(
                 resolve_encrypted_upstream(view, &http("203.0.113.53")),
@@ -1722,7 +1945,7 @@ mod tests {
 
         // 5. A configured exit node that matches no peer keeps public DNS off the host network.
         let view_unmatched_exit = DnsView {
-            exit_node_configured: true,
+            exit_selector: some_exit_node(),
             ..view_no_routes.clone()
         };
         let public = [udp_resolver("8.8.8.8:53")];
@@ -1900,8 +2123,17 @@ mod tests {
             },
         );
 
+        let as_planned = vec![ScheduledUpstream {
+            target: UpstreamTarget::Encrypted(up.clone()),
+            start_delay: Duration::ZERO,
+        }];
+        let view = Arc::new(view);
+        let plan = LivePlan::replanned_by(view.clone(), watch::channel(view).1, move |_| {
+            (RecursivePlan::Udp(vec![]), as_planned.clone())
+        });
+
         let started = Instant::now();
-        let (got, dialed) = ask_encrypted_upstream_with(None, &up, &query)
+        let (got, dialed) = ask_encrypted_upstream_with(None, &up, &query, &plan)
             .await
             .unwrap();
         assert_eq!(
@@ -2254,5 +2486,295 @@ mod tests {
             .unwrap();
         srv.await.unwrap();
         assert_eq!(got, body);
+    }
+
+    fn doh_at(server: SocketAddr) -> DnsResolver {
+        doh_resolver(&format!("https://{server}/dns-query"), Vec::new())
+    }
+
+    /// A plan for a DoH server on this host, made while no exit node is selected, and the cell that
+    /// selects one.
+    fn host_plan(
+        resolver: DnsResolver,
+    ) -> (
+        EncryptedUpstream,
+        LivePlan,
+        watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    ) {
+        let (select, selection) = watch::channel(None);
+        let mut peers = crate::peer_tracker::PeerDb::default();
+        peers.upsert(&peer(9, "peer", "100.64.0.9", &[], false));
+        let mut view = DnsView {
+            accept_dns: true,
+            peers: Some(Arc::new(peers)),
+            live_exit_node: Some(selection),
+            ..DnsView::default()
+        };
+        view.cfg.resolvers = vec![resolver.clone()];
+        let up = resolve_encrypted_upstream(Some(&view), &resolver).unwrap();
+        let last = up.dial_addrs.last().unwrap();
+        assert_eq!(last.transport, DialTransport::Host);
+        let view = Arc::new(view);
+        let plan = LivePlan::new(view.clone(), watch::channel(view).1, a_query());
+        (up, plan, select)
+    }
+
+    fn some_exit_node() -> Option<ts_control::ExitNodeSelector> {
+        let id = ts_control::StableNodeId("gone".into());
+        Some(ts_control::ExitNodeSelector::StableId(id))
+    }
+
+    fn a_query() -> Vec<u8> {
+        let name = ts_dns_wire::Name(vec!["example".into(), "com".into()]);
+        ts_dns_wire::encode_query(0x1337, &name, &ts_dns_wire::QType::A, 1)
+    }
+
+    /// Whether nobody has connected to `listener`.
+    fn untouched(listener: tokio::net::TcpListener) -> bool {
+        let accepted = listener.into_std().unwrap().accept();
+        accepted.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    /// A query planned before the user selected an exit node does not connect from the host after.
+    #[tokio::test]
+    async fn a_plan_older_than_the_exit_node_selection_does_not_dial_from_the_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (up, plan, select) = host_plan(doh_at(listener.local_addr().unwrap()));
+        select.send_replace(some_exit_node());
+        assert!(
+            ask_encrypted_upstream_with(None, &up, &a_query(), &plan)
+                .await
+                .is_err()
+        );
+        assert!(untouched(listener), "the host connected");
+    }
+
+    /// The selection is made while the first Happy Eyeballs attempt is still open: the next one,
+    /// from the host, is not started.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_happy_eyeballs_attempt_sees_a_new_exit_node_selection() {
+        use netstack::HasChannel as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The overlay address comes first.
+        let addrs = ["100.64.0.9", "127.0.0.1"].map(|ip| ip.parse().unwrap());
+        let url = format!("https://dns.example:{port}/dns-query");
+        let (up, plan, select) = host_plan(doh_resolver(&url, addrs.to_vec()));
+        // Nobody runs this netstack, so its dial stays open.
+        let (stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = stack.command_channel();
+        let query = a_query();
+        let mut ask = std::pin::pin!(ask_encrypted_upstream_with(
+            Some(&channel),
+            &up,
+            &query,
+            &plan
+        ));
+        assert!(futures::poll!(&mut ask).is_pending());
+        select.send_replace(some_exit_node());
+        assert!(ask.await.is_err());
+        assert!(untouched(listener), "the host connected");
+    }
+
+    /// A query that already waits for its answer over the host ends when an exit node is selected.
+    #[tokio::test]
+    async fn selecting_an_exit_node_ends_a_host_query_under_way() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (up, plan, select) = host_plan(doh_at(listener.local_addr().unwrap()));
+        let query = a_query();
+        let mut ask = std::pin::pin!(ask_encrypted_upstream_with(None, &up, &query, &plan));
+        // The server takes the connection and never answers.
+        let _connection = tokio::select! {
+            _ = &mut ask => panic!("no answer was sent"),
+            accepted = listener.accept() => accepted.unwrap(),
+        };
+        assert!(futures::poll!(&mut ask).is_pending());
+        select.send_replace(some_exit_node());
+        assert!(matches!(
+            futures::poll!(&mut ask),
+            std::task::Poll::Ready(Err(_))
+        ));
+    }
+
+    fn interface(ip: &str, prefixlen: u8) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: "en0".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: ip.parse().unwrap(),
+                netmask: Ipv4Addr::UNSPECIFIED,
+                prefixlen,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+
+    /// Go compares a peer route with the canonical local prefixes (v1.106.0
+    /// `ipn/ipnlocal/local.go:3822-3866`): a subnet inside another one, or beside its other half, is
+    /// part of the larger prefix.
+    #[test]
+    fn nested_and_adjacent_local_subnets_count_as_the_prefix_that_covers_them() {
+        use DialTransport::{Host, Overlay};
+        for (local, route, ip, expected) in [
+            (
+                &[("192.168.1.7", 24)][..],
+                "192.168.1.0/24",
+                "192.168.1.53",
+                Host,
+            ),
+            (
+                &[("192.168.0.7", 16), ("192.168.1.7", 24)],
+                "192.168.1.0/24",
+                "192.168.1.53",
+                Overlay,
+            ),
+            (
+                &[("192.168.0.7", 16), ("192.168.1.7", 24)],
+                "192.168.0.0/16",
+                "192.168.1.53",
+                Host,
+            ),
+            (
+                &[("192.168.0.7", 25), ("192.168.0.130", 25)],
+                "192.168.0.128/25",
+                "192.168.0.200",
+                Overlay,
+            ),
+        ] {
+            let mut peers = crate::peer_tracker::PeerDb::default();
+            peers.upsert(&peer(9, "router", "100.64.0.9", &[route], false));
+            let view = DnsView {
+                peers: Some(Arc::new(peers)),
+                exit_selector: some_exit_node(),
+                exit_node_allow_lan_access: true,
+                accept_routes: true,
+                tun: true,
+                ..DnsView::default()
+            };
+            let interfaces: Vec<_> = (local.iter())
+                .map(|(ip, len)| interface(ip, *len))
+                .collect();
+            let attached = || local_prefixes(&interfaces);
+            let got = select_dial_transport_with(Some(&view), ip.parse().unwrap(), attached);
+            assert_eq!(got, Some(expected), "{local:?} against {route}");
+        }
+
+        // The loopback is a set of its own.
+        let beside = [interface("127.0.0.1", 8), interface("126.0.0.1", 8)];
+        let expected = ["127.0.0.0/8", "126.0.0.0/8"].map(|net| net.parse().unwrap());
+        assert_eq!(local_prefixes(&beside), expected);
+    }
+
+    /// Only a subnet of one of this host's interfaces is local. Another private address could be
+    /// anywhere behind the host's default route.
+    #[test]
+    fn only_attached_subnets_are_dialed_past_a_selected_exit_node() {
+        let subnets = local_prefixes(&[
+            interface("192.168.1.7", 24),
+            interface("203.0.113.9", 28),
+            interface("10.9.9.9", 32),
+            interface("100.64.0.1", 10),
+        ]);
+
+        let view = DnsView {
+            exit_selector: Some(ts_control::ExitNodeSelector::StableId(
+                ts_control::StableNodeId("gone".into()),
+            )),
+            exit_node_allow_lan_access: true,
+            ..DnsView::default()
+        };
+        let dial = |ip: &str| {
+            select_dial_transport_with(Some(&view), ip.parse().unwrap(), || subnets.clone())
+        };
+        for local in ["192.168.1.53", "203.0.113.1"] {
+            assert_eq!(dial(local), Some(DialTransport::Host), "{local}");
+        }
+        for remote in [
+            "10.213.77.53",
+            "192.168.2.53",
+            "10.9.9.9",
+            "100.64.0.53",
+            "1.1.1.1",
+        ] {
+            assert_eq!(dial(remote), None, "{remote}");
+        }
+    }
+
+    #[test]
+    fn lan_doh_dials_host_only_when_lan_access_enabled_and_live_exit_pref_blocks_host_immediately()
+    {
+        let lan_doh = DnsResolver {
+            transport: ResolverTransport::Doh {
+                url: "https://127.0.0.53/dns-query".into(),
+                bootstrap_resolution: vec![],
+            },
+            use_with_exit_node: false,
+        };
+        let public_doh = udp_resolver("1.1.1.1:53");
+
+        // 127.0.0.0/8 is the one attached subnet that every test host has. Exit node gone (selected in prefs, no peer): LAN access ON allows LAN DoH directly over
+        // host (Go LocalRoutes, local.go:6978-6991) while public 1.1.1.1 still fails closed.
+        let view_lan_on = DnsView {
+            exit_selector: Some(ts_control::ExitNodeSelector::StableId(
+                ts_control::StableNodeId("gone".into()),
+            )),
+            exit_node_allow_lan_access: true,
+            ..DnsView::default()
+        };
+        let (lan_sched, _) =
+            plan_scheduled_upstreams(Some(&view_lan_on), std::slice::from_ref(&lan_doh));
+        assert!(matches!(
+            lan_sched.as_slice(),
+            [ScheduledUpstream {
+                target: UpstreamTarget::Encrypted(up),
+                ..
+            }] if up.dial_addrs.iter().any(|t| t.transport == DialTransport::Host)
+        ));
+        let (pub_sched, _) =
+            plan_scheduled_upstreams(Some(&view_lan_on), std::slice::from_ref(&public_doh));
+        assert!(
+            pub_sched
+                .iter()
+                .all(|s| !matches!(&s.target, UpstreamTarget::Encrypted(up) if up.dial_addrs.iter().any(|t| t.transport == DialTransport::Host))),
+            "public resolver must still fail closed even with LAN access on"
+        );
+
+        // LAN access OFF: LAN DoH also fails closed (no host dial).
+        let view_lan_off = DnsView {
+            exit_selector: Some(ts_control::ExitNodeSelector::StableId(
+                ts_control::StableNodeId("gone".into()),
+            )),
+            exit_node_allow_lan_access: false,
+            ..DnsView::default()
+        };
+        let (lan_sched_off, _) =
+            plan_scheduled_upstreams(Some(&view_lan_off), std::slice::from_ref(&lan_doh));
+        assert!(lan_sched_off.is_empty());
+
+        // Live exit-node watch cell mutated before DnsView is refreshed: select_dial_transport
+        // reads the live preference at dial-plan time and immediately stops host dials.
+        let (exit_tx, exit_rx) =
+            tokio::sync::watch::channel::<Option<ts_control::ExitNodeSelector>>(None);
+        let live_view = DnsView {
+            live_exit_node: Some(exit_rx),
+            ..DnsView::default()
+        };
+        assert_eq!(
+            select_dial_transport(Some(&live_view), "1.1.1.1".parse().unwrap()),
+            Some(DialTransport::Host)
+        );
+        exit_tx.send_replace(Some(ts_control::ExitNodeSelector::StableId(
+            ts_control::StableNodeId("n-exit".into()),
+        )));
+        assert_eq!(
+            select_dial_transport(Some(&live_view), "1.1.1.1".parse().unwrap()),
+            None,
+            "live preference flip must block host dials before view refresh"
+        );
     }
 }
