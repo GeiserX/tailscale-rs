@@ -65,7 +65,7 @@ fn udp_recv(env: rustler::Env, sock: ResourceArc<UdpSocket>) -> Term {
         atoms::ok(),
         ip_to_erl(env, who.ip()),
         who.port(),
-        msg.to_vec(),
+        crate::Bytes(msg.to_vec()),
     )
         .encode(env)
 }

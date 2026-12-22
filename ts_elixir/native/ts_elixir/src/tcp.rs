@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rustler::{Encoder, ResourceArc};
 
-use crate::{IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ok_arc};
+use crate::{Bytes, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ok_arc};
 
 pub(crate) struct TcpListener {
     inner: Arc<tailscale::netstack::TcpListener>,
@@ -104,10 +104,10 @@ fn tcp_accept(env: rustler::Env<'_>, sock: ResourceArc<TcpListener>) -> impl Enc
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn tcp_send(env: rustler::Env, sock: ResourceArc<TcpStream>, msg: Vec<u8>) -> rustler::Term {
+fn tcp_send(env: rustler::Env, sock: ResourceArc<TcpStream>, msg: Bytes) -> rustler::Term {
     let inner = sock.inner.clone();
 
-    match TOKIO_RUNTIME.block_on(async move { inner.send(&msg).await }) {
+    match TOKIO_RUNTIME.block_on(async move { inner.send(&msg.0).await }) {
         Ok(n) => (atoms::ok(), n).encode(env),
         Err(e) => (atoms::error(), e.to_string()).encode(env),
     }
@@ -119,7 +119,7 @@ fn tcp_recv(env: rustler::Env, sock: ResourceArc<TcpStream>) -> impl Encoder {
 
     let buf = TOKIO_RUNTIME.block_on(async move {
         let buf = inner.recv_bytes().await?;
-        Result::<_>::Ok(buf.to_vec())
+        Result::<_>::Ok(Bytes(buf.to_vec()))
     });
 
     erl_result(env, buf)

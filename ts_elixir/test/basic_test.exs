@@ -6,6 +6,27 @@ defmodule Tailscale.Test do
 
   @net_skip !Tailscale.Test.Helpers.enable_net_tests()
 
+  describe "keys" do
+    test "are binaries, and byte lists are still taken" do
+      dir = Path.join(System.tmp_dir!(), "tsrs_ex_keys_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      {:ok, keys} = Tailscale.Native.load_key_file(Path.join(dir, "keys.json"))
+      assert <<_::256>> = keys.machine
+      assert <<_::256>> = keys.node
+      assert <<_::256>> = keys.network_lock
+
+      {:ok, rotated} = Tailscale.Native.rotate_node_key(keys)
+      assert rotated.machine == keys.machine
+      assert <<_::256>> = rotated.node
+      refute rotated.node == keys.node
+
+      as_list = %{keys | machine: :binary.bin_to_list(keys.machine)}
+      assert {:ok, %{machine: machine}} = Tailscale.Native.rotate_node_key(as_list)
+      assert machine == keys.machine
+    end
+  end
+
   describe "client connect" do
     setup [:check_net, :auth_key, :state_file]
 
