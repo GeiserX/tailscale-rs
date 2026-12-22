@@ -340,9 +340,6 @@ fn ipt_batch(table: &str, live: &Live, new: Option<&Table>) -> String {
             lines.push(format!("-A {chain} {expr}"));
         }
     }
-    if new.is_none() {
-        lines.extend(live.chains.iter().map(|c| format!("-X {c}")));
-    }
     lines.push("COMMIT\n".into());
     lines.join("\n")
 }
@@ -386,14 +383,14 @@ fn nft_batch(family: Family, table: &str, live: &Live, new: Option<&Table>) -> S
             lines.push(format!("add rule {scope} {chain} {expr}"));
         }
     }
-    if new.is_none() {
-        lines.extend(
-            live.chains
-                .iter()
-                .map(|c| format!("delete chain {scope} {c}")),
-        );
-    }
     lines.join("\n") + "\n"
+}
+
+fn delete_chain(backend: Backend, family: Family, table: &str, chain: &str) -> String {
+    match backend {
+        Backend::Ipt => format!("*{table}\n-X {chain}\nCOMMIT\n"),
+        Backend::Nft => format!("delete chain {} {chain}\n", nft_scope(family, table)),
+    }
 }
 
 /// The host's packet filter through one backend. The host runs real commands; tests simulate.
@@ -423,7 +420,21 @@ fn commit(
     if new.is_none() && live.unhook.is_empty() && live.chains.is_empty() {
         return Ok(());
     }
-    kernel.run(family, &batch(backend, family, table, &live, new))
+    kernel.run(family, &batch(backend, family, table, &live, new))?;
+    if new.is_none() {
+        // The hooks are gone and the chains are empty, so nothing of ours acts on traffic. A chain
+        // cannot go while a rule of someone else jumps to it, and then only that chain stays. Go
+        // v1.106.0 removes the hooks first too, and ignores a chain it cannot delete
+        // (`util/linuxfw/iptables_runner.go:433-449`,
+        // `wgengine/router/osrouter/router_linux.go:776-792`).
+        for chain in &live.chains {
+            let script = delete_chain(backend, family, table, chain);
+            if let Err(error) = kernel.run(family, &script) {
+                tracing::warn!(%error, ?family, table, chain, "netfilter chain stays, empty");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The backends to search for rules of an earlier process once the rules of `used` are in. When
@@ -969,6 +980,60 @@ mod tests {
         }
     }
 
+    // Go v1.106.0 util/linuxfw/iptables_runner.go:433-449: the hooks go first, on their own.
+    #[test]
+    fn a_foreign_jump_keeps_only_the_chain_it_needs() {
+        let kernel = FakeKernel::default();
+        let mut firewall = Firewall::default();
+        let target = IPT.tables(&routes()).unwrap();
+        kernel.reconcile(&mut firewall, &target).unwrap();
+        let input = FakeKernel::key(Family::V4, "filter", "INPUT");
+        let rules = |key| kernel.chains.borrow()[key].clone();
+        kernel
+            .chains
+            .borrow_mut()
+            .get_mut(&input)
+            .unwrap()
+            .extend(ADMIN.map(String::from));
+
+        kernel.reconcile(&mut firewall, &[]).unwrap();
+        assert!(firewall.installed.is_empty());
+        assert_eq!(rules(&input), ADMIN, "our hook is gone, theirs is not");
+        let ours = FakeKernel::key(Family::V4, "filter", "ts-input");
+        let left: Vec<_> = kernel
+            .chains
+            .borrow()
+            .keys()
+            .filter(|k| k.2.starts_with("ts-"))
+            .cloned()
+            .collect();
+        assert_eq!(left, std::slice::from_ref(&ours));
+        assert_eq!(rules(&ours), [""; 0], "it holds no rule");
+
+        kernel.reconcile(&mut firewall, &target).unwrap();
+        assert!(!rules(&ours).is_empty(), "the chain is used again");
+        assert_eq!(rules(&input).len(), ADMIN.len() + 1);
+    }
+
+    #[test]
+    fn nft_deletes_chains_apart_from_the_hooks() {
+        let live = Live {
+            unhook: vec!["delete rule ip filter INPUT handle 7".into()],
+            chains: vec!["ts-input"],
+            ..Default::default()
+        };
+        assert_eq!(
+            nft_batch(Family::V4, "filter", &live, None),
+            "delete rule ip filter INPUT handle 7\n\
+             add chain ip filter ts-input\n\
+             flush chain ip filter ts-input\n"
+        );
+        assert_eq!(
+            delete_chain(Backend::Nft, Family::V4, "filter", "ts-input"),
+            "delete chain ip filter ts-input\n"
+        );
+    }
+
     // iptables quotes the comment on some versions.
     #[test]
     fn a_hook_is_ours_by_its_comment_only() {
@@ -1434,6 +1499,38 @@ flush chain ip filter ts-input
                         assert_eq!(rules(backend), [""; 0], "{backend:?} {mode:?} {n}");
                     }
                 }
+            }
+        }
+
+        // A rule that is not ours and jumps to one of our chains keeps that chain, and nothing else.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_foreign_jump_keeps_only_an_empty_chain() {
+            for backend in [Backend::Ipt, Backend::Nft] {
+                reset();
+                let mut firewall = firewall(backend);
+                firewall.apply(&with_mode(NetfilterMode::On), true).unwrap();
+                for family in Family::ALL {
+                    let scope = nft_scope(family, "filter");
+                    let rule = match backend {
+                        Backend::Ipt => "-A INPUT -j ts-input".to_owned(),
+                        Backend::Nft => format!("add rule {scope} INPUT jump ts-input"),
+                    };
+                    edit(backend, family, "filter", &[rule]);
+                }
+                firewall
+                    .apply(&with_mode(NetfilterMode::Off), true)
+                    .unwrap();
+                let left = rules(backend);
+                // For each family, the chain and the rule that jumps to it.
+                assert_eq!(left.len(), 4, "{backend:?}: {left:?}");
+                assert!(
+                    left.iter()
+                        .all(|r| r.contains("ts-input") && !r.contains(TAG))
+                );
+
+                firewall.apply(&with_mode(NetfilterMode::On), true).unwrap();
+                assert!(rules(backend).len() > left.len());
             }
         }
 
