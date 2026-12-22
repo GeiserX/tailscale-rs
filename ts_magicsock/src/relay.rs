@@ -1180,6 +1180,56 @@ impl RelayPaths {
         self.displaced.remove(peer);
     }
 
+    /// Move `peer`'s relay state from the disco key `previous` to `current`, as Go keeps it on the
+    /// endpoint when the active disco key changes (`endpoint.changedActiveDiscoLocked` and
+    /// `invalidateDiscoPathLocked`, `wgengine/magicsock/endpoint.go:1717-1724,2322-2338`).
+    ///
+    /// Go keeps `bestAddr`, a relay address included, so data is still copied to it, but ends its
+    /// trust, forgets the pings in flight and stops the relay handshakes of the endpoint
+    /// (`relayManager.stopWork`). So a confirmed path moves untrusted and is re-pinged at once,
+    /// while a path that was never confirmed and every candidate are dropped. Inbound attributions
+    /// follow the peer, which may still send through them.
+    ///
+    /// A path already tracked under `current` wins: the peer built it with the key it uses now.
+    /// Returns whether a confirmed path moved.
+    pub(crate) fn rekey(
+        &mut self,
+        previous: &DiscoPublicKey,
+        current: &DiscoPublicKey,
+        now: Instant,
+    ) -> bool {
+        self.candidates.remove(previous);
+        let displaced = self.displaced.remove(previous);
+        let old = self.by_peer.remove(previous);
+        let mut moved = false;
+        if let Some(cur) = self.by_peer.get(current) {
+            let new_server = cur.endpoint.server_disco;
+            if let Some(old) = &old {
+                let idle = old.endpoint.steady_state_lifetime;
+                self.release_addrs(previous, old.endpoint.server_disco, new_server, now, idle);
+            }
+        } else {
+            if let Some(mut path) = old
+                && let Some(c) = &mut path.confirmed
+            {
+                c.trust_until = c.trust_until.min(now);
+                path.in_flight.clear();
+                self.by_peer.insert(*current, path);
+                moved = true;
+            }
+            if let Some(displaced) = displaced {
+                self.displaced.insert(*current, displaced);
+            }
+        }
+        for a in self.by_addr_vni.values_mut() {
+            if a.peer == *previous {
+                a.peer = *current;
+            }
+        }
+        self.cap_receive_only(current);
+        moved
+    }
+
     /// [`RelayPath::invalidate_trust`] for every peer's path, on a rebind. Receive-only entries
     /// go too: the relay server bound this node's old source, so nothing arrives on them now.
     pub(crate) fn invalidate_trust(&mut self) {
@@ -2100,6 +2150,71 @@ mod tests {
             paths.peer_for_addr(addr, 8, now + MAX_STEADY_STATE_LIFETIME),
             None,
             "capped at the maximum lifetime"
+        );
+    }
+
+    /// Go `changedActiveDiscoLocked` (`endpoint.go:1721-1724,2322-2338`): the relay address stays,
+    /// untrusted, and the pings and handshakes under the old key end.
+    #[test]
+    fn a_disco_key_change_keeps_the_confirmed_relay_and_drops_running_binds() {
+        let now = Instant::now();
+        let (old, new) = (key(2), key(3));
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(old, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        let path = paths.get_mut(&old).unwrap();
+        assert!(path.note_ping_sent([1u8; 12], relay, now));
+        assert!(path.note_pong([1u8; 12], now).is_some());
+        assert!(path.note_ping_sent([2u8; 12], relay, now));
+        paths.set_confirmed_addrs(old, key(9), [relay], 7);
+        // A bind with a second relay server is running beside it.
+        assert!(paths.insert(old, endpoint_on(8, 1, 5, "192.0.2.20:41641"), 2));
+        assert!(paths.bind_running(&old, now));
+
+        assert!(paths.rekey(&old, &new, now));
+
+        assert!(paths.get(&old).is_none());
+        assert_eq!(paths.get(&new).unwrap().usable(now), None, "trust ends");
+        let last = paths.last_addr(&new, now).expect("still copied to");
+        assert_eq!((last.addr, last.vni), (relay, 7));
+        assert_eq!(paths.peer_for_addr(relay, 7, now), Some(new));
+        assert!(
+            !paths.bind_running(&new, now),
+            "the running bind is cancelled"
+        );
+        assert!(
+            paths
+                .get_mut(&new)
+                .unwrap()
+                .note_pong([2u8; 12], now)
+                .is_none(),
+            "a pong to a ping sealed to the old key counts for nothing"
+        );
+        assert_eq!(
+            paths.wanting_ping(now, Duration::ZERO),
+            vec![(new, (key(9), 7), relay)],
+            "the kept address is pinged again at once"
+        );
+    }
+
+    #[test]
+    fn a_disco_key_change_keeps_a_relay_already_built_under_the_new_key() {
+        let now = Instant::now();
+        let (old, new) = (key(2), key(3));
+        let old_relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(old, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        paths.set_confirmed_addrs(old, key(9), [old_relay], 7);
+        assert!(paths.insert(new, endpoint_on(8, 1, 5, "192.0.2.20:41641"), 2));
+
+        assert!(!paths.rekey(&old, &new, now));
+
+        assert_eq!(paths.get(&new).unwrap().key(), (key(8), 5));
+        assert!(paths.bind_running(&new, now), "its own bind goes on");
+        assert_eq!(
+            paths.peer_for_addr(old_relay, 7, now),
+            Some(new),
+            "the peer may still send through the old relay"
         );
     }
 

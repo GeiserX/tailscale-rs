@@ -336,6 +336,15 @@ impl RelayManager {
         })
     }
 
+    /// Drop the requests in flight for `peer` and its discovery time, so discovery can start again
+    /// at once under a new disco key (Go `relayManager.stopWork` and the
+    /// `lastUDPRelayPathDiscovery` reset, `wgengine/magicsock/endpoint.go:2322-2338`).
+    pub fn stop_work(&mut self, peer: &DiscoPublicKey) {
+        self.work.retain(|_, w| w.peer_disco != *peer);
+        self.work_per_peer.remove(peer);
+        self.last_discovery.remove(peer);
+    }
+
     /// Forget everything about peers not in `live`, so the maps cannot grow without bound.
     pub fn retain_peers(&mut self, live: &HashSet<DiscoPublicKey>) {
         self.work.retain(|_, w| live.contains(&w.peer_disco));
@@ -429,6 +438,35 @@ mod tests {
         // At 30s with a trusted relay path: not yet, the upgrade interval is a minute.
         assert!(!m.want_discovery(&peer, t0 + Duration::from_secs(30), relay));
         assert!(m.want_discovery(&peer, t0 + Duration::from_secs(60), relay));
+    }
+
+    #[test]
+    fn stop_work_drops_the_requests_and_allows_discovery_at_once() {
+        let mut m = RelayManager::default();
+        m.set_servers([server()]);
+        let (us, peer, other) = (disco(), disco(), disco());
+        let t0 = Instant::now();
+        let asked = m.start_discovery(peer, node(), us, t0, false);
+        m.start_discovery(other, node(), us, t0, false);
+        assert_eq!(asked.len(), 1);
+
+        m.stop_work(&peer);
+
+        assert!(!m.has_work_for(&peer));
+        assert!(m.has_work_for(&other), "another peer's request goes on");
+        assert!(m.want_discovery(&peer, t0, UNTRUSTED));
+        let req = asked[0];
+        assert!(
+            m.on_response(
+                &req.server.node_key,
+                &req.server.disco_key,
+                req.generation,
+                endpoint_for(req.client_disco),
+                t0,
+            )
+            .is_none(),
+            "an answer for the old key is ignored"
+        );
     }
 
     #[test]
