@@ -1028,6 +1028,7 @@ mod tests {
             assert_eq!(take(&mut rx), (DeviceState::Failed(refused()), true));
             for silent in [
                 StartupEvent::Failed(RegistrationError::NetworkUnreachable),
+                StartupEvent::Failed(RegistrationError::Control("HTTP status 500".into())),
                 StartupEvent::UrlGone,
             ] {
                 b.on_startup(silent.clone());

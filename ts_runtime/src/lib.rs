@@ -2729,6 +2729,8 @@ impl Runtime {
     /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
     /// - `NetworkUnreachable` — control unreachable. **Transient**: the runner keeps registering
     ///   with backoff and reaches `Running` once control can be reached.
+    /// - `Control`: control answered with an error, for example an HTTP 500. **Transient** like the
+    ///   one above.
     /// - `KeyExpired`: control says that the start-up key is no longer valid. **Permanent**. A key that
     ///   expires later shows in [`watch_state`](Self::watch_state).
     /// - `LoggedOut`: a [`logout`](Self::logout) ended the registration. **Permanent** for this
@@ -4980,6 +4982,23 @@ mod tests {
         assert_eq!(targets, Ok(0));
         assert_eq!(ping, Ok(None));
         assert!(watcher.is_ok());
+    }
+
+    /// A control URL that no retry can reach fails the start, instead of a runtime whose control
+    /// runner is gone while it reports an error that may clear.
+    #[tokio::test]
+    async fn an_unsupported_control_url_fails_the_start() {
+        let config = ts_control::Config {
+            server_url: "ftp://control.invalid".parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let started = Runtime::spawn(config, None, ts_keys::NodeState::generate()).await;
+        let refused = started.err().expect("the runtime does not start");
+        assert_eq!(
+            refused.kind,
+            ErrorKind::InvalidConfig(ts_control::ConfigError::ControlUrlUnsupported)
+        );
     }
 
     /// A logout between the registration and the first netmap ends the calls that wait for that

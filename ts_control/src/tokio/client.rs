@@ -354,10 +354,6 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
-        let url = &config.server_url;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err(Error::InvalidUrl(url.clone()));
-        }
         let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
         let mut started = ClientLoop::new(params);
         started.0.register_first();

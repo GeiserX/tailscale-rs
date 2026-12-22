@@ -132,6 +132,12 @@ pub enum RegistrationError {
     #[error("control plane unreachable")]
     NetworkUnreachable,
 
+    /// Control answered registration with an error that says nothing about the credentials, for
+    /// example an HTTP 500, or with an answer this node could not use. **Transient**: the runtime
+    /// tries again, as Go does after every registration error (`control/controlclient/auto.go:356-375`).
+    #[error("registration failed: {0}")]
+    Control(String),
+
     /// The device was logged out before control had authorized it. **Permanent**: this device does
     /// not register again. A new one is the way to log in.
     #[error("logged out while registering")]
@@ -186,10 +192,15 @@ impl From<&ts_control::Error> for RegistrationError {
             // reached; classifying it as `NetworkUnreachable` here keeps any other caller of this
             // conversion on the correct (non-permanent, retry-may-succeed) branch.
             ts_control::Error::NeedsMachineAuth => RegistrationError::NetworkUnreachable,
-            // InvalidUrl / Internal: not a transient network condition and not an auth decision —
-            // treat as a (permanent-ish) auth rejection carrying the display reason so the caller
-            // sees something actionable rather than an opaque "timeout".
-            other => RegistrationError::AuthRejected(other.to_string()),
+            ts_control::Error::Internal(ts_control::InternalErrorKind::NodeKeyExpired, _) => {
+                RegistrationError::KeyExpired
+            }
+            // The auth key carries a Tailnet Lock credential that cannot sign: another key is needed.
+            ts_control::Error::Internal(ts_control::InternalErrorKind::TailnetLock, _) => {
+                RegistrationError::AuthRejected(e.to_string())
+            }
+            // Nothing here judges the credentials, so none of it is a rejection.
+            other => RegistrationError::Control(other.to_string()),
         }
     }
 }
@@ -271,6 +282,7 @@ mod tests {
         assert!(!RegistrationError::NodeRemoved.is_permanent());
         assert!(!RegistrationError::NetworkUnreachable.is_permanent());
         assert!(!RegistrationError::Timeout.is_permanent());
+        assert!(!RegistrationError::Control("HTTP status 500".into()).is_permanent());
     }
 
     #[test]
@@ -297,6 +309,21 @@ mod tests {
             )),
             RegistrationError::NodeRemoved
         );
+        // Only a judgement of the credentials is permanent.
+        let internal = |kind| {
+            let operation = ts_control::Operation::Registration;
+            RegistrationError::from(&ts_control::Error::Internal(kind, operation))
+        };
+        assert_eq!(
+            internal(ts_control::InternalErrorKind::HttpStatus(500)),
+            RegistrationError::Control("HTTP status 500 error in registration".into())
+        );
+        assert!(!internal(ts_control::InternalErrorKind::SerDe).is_permanent());
+        assert_eq!(
+            internal(ts_control::InternalErrorKind::NodeKeyExpired),
+            RegistrationError::KeyExpired
+        );
+        assert!(internal(ts_control::InternalErrorKind::TailnetLock).is_permanent());
         // A 429 rate-limit is TRANSIENT and must map to a non-permanent state, never the
         // `AuthRejected` catch-all (which would wrongly stop the runtime). This pins the explicit
         // arm: if a refactor drops it and lets `RateLimited` fall into `other => AuthRejected`, this
