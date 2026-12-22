@@ -44,7 +44,7 @@ pub unsafe extern "C" fn ts_capture_pcap(dev: &device, dst_path: *const c_char) 
             }
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.capture_pcap(file)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.capture_pcap(file)) {
             Ok(()) => 0,
             Err(e) => {
                 tracing::error!(err = %e, "capture_pcap");
@@ -61,11 +61,13 @@ pub unsafe extern "C" fn ts_capture_pcap(dev: &device, dst_path: *const c_char) 
 /// a negative number on error (the dataplane actor being unreachable — logged via `tracing`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_stop_capture(dev: &device) -> ffi::c_int {
-    ffi_guard(move || match TOKIO_RUNTIME.block_on(dev.0.stop_capture()) {
-        Ok(()) => 0,
-        Err(e) => {
-            tracing::error!(err = %e, "stop_capture");
-            -1
-        }
-    })
+    ffi_guard(
+        move || match TOKIO_RUNTIME.block_on(dev.inner.stop_capture()) {
+            Ok(()) => 0,
+            Err(e) => {
+                tracing::error!(err = %e, "stop_capture");
+                -1
+            }
+        },
+    )
 }

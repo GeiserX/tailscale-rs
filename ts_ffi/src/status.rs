@@ -117,7 +117,7 @@ pub unsafe extern "C" fn ts_status(
             return 0;
         };
 
-        let status = match TOKIO_RUNTIME.block_on(dev.0.status()) {
+        let status = match TOKIO_RUNTIME.block_on(dev.inner.status()) {
             Ok(status) => status,
             Err(e) => {
                 tracing::error!(err = %e, "status");
@@ -180,7 +180,7 @@ pub unsafe extern "C" fn ts_current_tailnet_stable_id(
     out: *mut *mut c_char,
 ) -> ffi::c_int {
     // SAFETY: `out` is a valid writable pointer by precondition.
-    unsafe { current_tailnet_stable_id_with(out, || TOKIO_RUNTIME.block_on(dev.0.status())) }
+    unsafe { current_tailnet_stable_id_with(out, || TOKIO_RUNTIME.block_on(dev.inner.status())) }
 }
 
 /// [`ts_current_tailnet_stable_id`] around a source of the status. `*out` is `NULL` before the
@@ -255,7 +255,7 @@ pub unsafe extern "C" fn ts_whois(
             return -1;
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.whois(addr)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.whois(addr)) {
             Ok(Some(whois)) => {
                 if let Some(visit) = visit {
                     let node = tailscale::StatusNode::from_node(&whois.node);

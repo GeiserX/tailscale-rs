@@ -26,7 +26,7 @@ pub extern "C" fn ts_tcp_listen(
     ffi_guard(move || {
         let addr = addr.try_into().ok()?;
 
-        match TOKIO_RUNTIME.block_on(dev.0.tcp_listen(addr)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.tcp_listen(addr)) {
             Ok(sock) => Some(Box::new(tcp_listener(sock))),
             Err(e) => {
                 tracing::error!(err = %e, "tcp listen");
@@ -71,7 +71,7 @@ pub extern "C" fn ts_tcp_connect(
     ffi_guard(move || {
         let addr = remote.try_into().ok()?;
 
-        match TOKIO_RUNTIME.block_on(dev.0.tcp_connect(addr)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.tcp_connect(addr)) {
             Ok(sock) => Some(Box::new(tcp_stream(sock))),
             Err(e) => {
                 tracing::error!(err = %e, "binding sock");
@@ -100,7 +100,7 @@ pub unsafe extern "C" fn ts_connect_by_name(
         // SAFETY: ensured by function precondition
         let name = unsafe { util::str(name) }?;
 
-        match TOKIO_RUNTIME.block_on(dev.0.connect_by_name(name, port)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.connect_by_name(name, port)) {
             Ok(sock) => Some(Box::new(tcp_stream(sock))),
             Err(e) => {
                 tracing::error!(err = %e, "connect by name");

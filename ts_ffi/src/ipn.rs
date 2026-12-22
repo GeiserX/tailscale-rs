@@ -91,7 +91,7 @@ pub unsafe extern "C" fn ts_set_exit_node_id(
 
 fn set_exit_node(dev: Option<&device>, selector: Option<ExitNodeSelector>) -> ffi::c_int {
     let dev = non_null!(dev, "set_exit_node", -1);
-    match TOKIO_RUNTIME.block_on(dev.0.set_exit_node(selector)) {
+    match TOKIO_RUNTIME.block_on(dev.inner.set_exit_node(selector)) {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!(err = %e, "set_exit_node");
@@ -136,7 +136,7 @@ pub unsafe extern "C" fn ts_suggest_exit_node(
         let dev = non_null!(dev, "suggest_exit_node", -1);
         let out_id = non_null!(out_id, "suggest_exit_node", -1);
         let out_name = non_null!(out_name, "suggest_exit_node", -1);
-        match TOKIO_RUNTIME.block_on(dev.0.suggest_exit_node()) {
+        match TOKIO_RUNTIME.block_on(dev.inner.suggest_exit_node()) {
             Ok(Some(peer)) => write_both((out_id, peer.id.0), (out_name, peer.name)),
             Ok(None) => 1,
             Err(e) => {
@@ -175,7 +175,7 @@ fn write_both(a: (&mut *mut c_char, String), b: (&mut *mut c_char, String)) -> f
 pub extern "C" fn ts_logout(dev: Option<&device>) -> ffi::c_int {
     ffi_guard(move || {
         let dev = non_null!(dev, "logout", -1);
-        match TOKIO_RUNTIME.block_on(dev.0.logout()) {
+        match TOKIO_RUNTIME.block_on(dev.inner.logout()) {
             Ok(()) => 0,
             Err(e) => {
                 tracing::error!(err = %e, "logout");
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn ts_set_serve_config(
             }
         };
         let dev = non_null!(dev, "set_serve_config", -1);
-        match TOKIO_RUNTIME.block_on(dev.0.set_serve_config(state)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.set_serve_config(state)) {
             // The receiver is for accepted streams, which no Go-shaped config hands back.
             Ok(_receiver) => 0,
             Err(e) => {
@@ -268,7 +268,7 @@ pub extern "C" fn ts_watch_ipn_bus(
 ) -> Option<Box<ipn_bus_watcher>> {
     ffi_guard(move || {
         let dev = non_null!(dev, "watch_ipn_bus", None);
-        match TOKIO_RUNTIME.block_on(dev.0.watch_ipn_bus(watch_opts(mask))) {
+        match TOKIO_RUNTIME.block_on(dev.inner.watch_ipn_bus(watch_opts(mask))) {
             Ok(watcher) => Some(Box::new(ipn_bus_watcher(Mutex::new(watcher)))),
             Err(e) => {
                 tracing::error!(err = %e, "watch_ipn_bus");
@@ -552,10 +552,10 @@ mod tests {
         let dev = TOKIO_RUNTIME
             .block_on(tailscale::Device::new(&config, None))
             .expect("the device starts offline");
-        let dev = Box::new(device(dev, None));
+        let dev = Box::new(device::new(dev, None));
 
         // The exit node: by IP, by name, by stable id, refused, then cleared.
-        let exit_node = || dev.0.exit_node();
+        let exit_node = || dev.inner.exit_node();
         // SAFETY: the handle is live, and each string is null or a C literal.
         unsafe {
             // One slot for both outputs is refused. Asking the device would block, as it is offline.

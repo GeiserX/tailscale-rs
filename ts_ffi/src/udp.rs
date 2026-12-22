@@ -16,7 +16,7 @@ pub extern "C" fn ts_udp_bind(
     ffi_guard(move || {
         let addr = addr.try_into().ok()?;
 
-        match TOKIO_RUNTIME.block_on(dev.0.udp_bind(addr)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.udp_bind(addr)) {
             Ok(sock) => Some(Box::new(udp_socket(sock))),
             Err(e) => {
                 tracing::error!(error = %e, "binding udp socket");
