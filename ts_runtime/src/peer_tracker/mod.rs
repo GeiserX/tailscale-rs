@@ -1193,6 +1193,13 @@ mod msg_impl {
                 .map(|(_id, node)| node.clone())
         }
 
+        /// Look up a peer by its dataplane [`PeerId`]. Answers immediately, with `None` when no
+        /// live peer holds `id`.
+        #[message]
+        pub fn peer_by_id(&self, id: PeerId) -> Option<Node> {
+            self.node.peers().peers().get(&id).cloned()
+        }
+
         /// Look up a peer by its control node ID ([`Node::id`]): the current record of that one
         /// row, the one a caller holding its snapshot means.
         ///

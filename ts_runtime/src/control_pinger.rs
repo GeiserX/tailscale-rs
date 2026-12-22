@@ -16,6 +16,7 @@ use ts_control::{Node, PingResult, PingType};
 
 use crate::{
     control_runner::{self, ControlRunner},
+    dataplane::{self, DataplaneActor},
     direct::{self, DirectManager},
     netstack_actor::{self, NetstackActor},
     peer_tracker::{self, PeerTracker},
@@ -33,6 +34,7 @@ const MAX_PEERAPI_HEAD: usize = 8 * 1024;
 /// the control runner's config, so a strong reference would keep the actors alive past shutdown.
 pub(crate) struct ControlPinger {
     pub(crate) peer_tracker: WeakActorRef<PeerTracker>,
+    pub(crate) dataplane: WeakActorRef<DataplaneActor>,
     pub(crate) direct: WeakActorRef<DirectManager>,
     /// `None` in TUN mode, which has no application netstack.
     pub(crate) netstack: Option<WeakActorRef<NetstackActor>>,
@@ -41,13 +43,56 @@ pub(crate) struct ControlPinger {
 }
 
 /// How a ping target resolved: Go `userspaceEngine.peerForIP` (`wgengine/userspace.go:1282-1297`).
-enum Target {
+pub(crate) enum Target {
     /// One of this node's own addresses.
     SelfNode,
-    /// The peer that holds the address.
+    /// The peer that holds the address (or routes it as a subnet router / exit node).
     Peer(Box<Node>),
     /// No node holds it.
     None,
+}
+
+/// Shared ping target resolver for both control pings and `Device::ping_disco` (Go
+/// `LocalBackend.PeerForIP`, `ipn/ipnlocal/resolve.go:164-197`, and `userspaceEngine.Ping`,
+/// `wgengine/userspace.go:1284-1296`).
+///
+/// Checks `own` FIRST so an active exit node's `/0` route never matches this node's own tailnet
+/// IP, then direct tailnet peer IPs, then LPM lookup over the live outbound route table (which
+/// already excludes expired and unreachable peers via `Node::routes_to_install`).
+pub(crate) async fn resolve_ping_target(
+    own: Option<&Node>,
+    peer_tracker: &kameo::actor::ActorRef<PeerTracker>,
+    dataplane: &WeakActorRef<DataplaneActor>,
+    ip: IpAddr,
+) -> Result<Target, String> {
+    if is_own_address(own, ip) {
+        return Ok(Target::SelfNode);
+    }
+    if let Some(node) = peer_tracker
+        .ask(peer_tracker::PeerByTailnetIp { ip })
+        .await
+        .map_err(|e| format!("peer lookup: {e}"))?
+    {
+        return Ok(Target::Peer(Box::new(node)));
+    }
+    let Some(dataplane) = dataplane.upgrade() else {
+        return Ok(Target::None);
+    };
+    let Some(peer_id) = dataplane
+        .ask(dataplane::OutboundPeerForIp { ip })
+        .await
+        .map_err(|e| format!("route lookup: {e}"))?
+    else {
+        return Ok(Target::None);
+    };
+    let Some(node) = peer_tracker
+        .ask(peer_tracker::PeerById { id: peer_id })
+        .await
+        .map_err(|e| format!("peer lookup: {e}"))?
+    else {
+        return Ok(Target::None);
+    };
+    Ok(Target::Peer(Box::new(node)))
 }
 
 impl ControlPinger {
@@ -63,7 +108,9 @@ impl ControlPinger {
             .map_err(|e| format!("self node: {e}"))
     }
 
-    async fn peer(&self, ip: IpAddr) -> Result<Option<Node>, String> {
+    /// Look up the peer that directly owns Tailscale IP `ip` (Go `NodeByAddr`,
+    /// `ipn/ipnlocal/local.go:5090-5096`, used by PeerAPI ping).
+    async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<Node>, String> {
         let peer_tracker = self.peer_tracker.upgrade().ok_or("peer tracker gone")?;
         peer_tracker
             .ask(peer_tracker::PeerByTailnetIp { ip })
@@ -71,16 +118,23 @@ impl ControlPinger {
             .map_err(|e| format!("peer lookup: {e}"))
     }
 
+    /// Look up the peer responsible for `ip`: first by its Tailscale IP, then by LPM over the
+    /// live outbound route table for subnet-routed and exit-node addresses (Go
+    /// `LocalBackend.PeerForIP`, `ipn/ipnlocal/resolve.go:164-197`, called by
+    /// `userspaceEngine.peerForIP`, `wgengine/userspace.go:1470-1478`).
+    #[cfg(test)]
+    async fn peer(&self, ip: IpAddr) -> Result<Option<Node>, String> {
+        let peer_tracker = self.peer_tracker.upgrade().ok_or("peer tracker gone")?;
+        match resolve_ping_target(None, &peer_tracker, &self.dataplane, ip).await? {
+            Target::Peer(node) => Ok(Some(*node)),
+            Target::SelfNode | Target::None => Ok(None),
+        }
+    }
+
     async fn target(&self, ip: IpAddr) -> Result<Target, String> {
         let own = self.self_node().await?;
-        // A self address never reaches the peer tracker, as Go checks `IsSelf` first.
-        if is_own_address(own.as_ref(), ip) {
-            return Ok(Target::SelfNode);
-        }
-        Ok(match self.peer(ip).await? {
-            Some(node) => Target::Peer(Box::new(node)),
-            None => Target::None,
-        })
+        let peer_tracker = self.peer_tracker.upgrade().ok_or("peer tracker gone")?;
+        resolve_ping_target(own.as_ref(), &peer_tracker, &self.dataplane, ip).await
     }
 
     async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, String> {
@@ -211,7 +265,7 @@ impl ControlPinger {
 
     async fn head_peer_api(&self, ip: IpAddr) -> Result<Node, String> {
         let peer = self
-            .peer(ip)
+            .peer_by_tailnet_ip(ip)
             .await?
             .ok_or_else(|| format!("no peer found with Tailscale IP {ip}"))?;
         if peer.expired {
@@ -315,13 +369,14 @@ mod tests {
 
     const PEER_IP: &str = "192.0.2.1";
 
-    /// A pinger over a peer tracker that knows `peers` and a real direct manager, with no
-    /// netstack or control runner behind it.
+    /// A pinger over a peer tracker that knows `peers`, a real dataplane, and a real direct
+    /// manager, with no netstack or control runner behind it.
     async fn pinger_with(
         peers: Vec<Node>,
     ) -> (
         ControlPinger,
         kameo::actor::ActorRef<PeerTracker>,
+        kameo::actor::ActorRef<crate::dataplane::DataplaneActor>,
         kameo::actor::ActorRef<DirectManager>,
     ) {
         let env = test_env();
@@ -343,14 +398,15 @@ mod tests {
         let (_home_tx, home_rx) = watch::channel(None);
         let multiderp =
             crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
-        let direct = DirectManager::spawn((env, dataplane, multiderp));
+        let direct = DirectManager::spawn((env, dataplane.clone(), multiderp));
         let pinger = ControlPinger {
             peer_tracker: tracker.downgrade(),
+            dataplane: dataplane.downgrade(),
             direct: direct.downgrade(),
             netstack: None,
             control: Arc::new(OnceLock::new()),
         };
-        (pinger, tracker, direct)
+        (pinger, tracker, dataplane, direct)
     }
 
     fn peer() -> Node {
@@ -361,7 +417,7 @@ mod tests {
     /// no node holds (`wgengine/userspace.go:1284-1296`), and both answers go to control.
     #[tokio::test]
     async fn self_and_unknown_targets_answer_like_go() {
-        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let ip: IpAddr = "100.64.0.1".parse().unwrap();
         for ping_type in [PingType::Disco, PingType::Tsmp, PingType::Icmp] {
             let own = pinger
@@ -402,7 +458,7 @@ mod tests {
     /// the peer's first address and short name filled in (`magicsock.go:1209-1224`).
     #[tokio::test]
     async fn disco_ping_to_a_peer_without_disco_key_is_unknown_peer() {
-        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let ip: IpAddr = PEER_IP.parse().unwrap();
         let res = pinger
             .ping_target(ip, PingType::Disco, Target::Peer(Box::new(peer())))
@@ -417,7 +473,7 @@ mod tests {
     /// a pinger error and nothing is posted, as Go posts nothing when its ping times out.
     #[tokio::test]
     async fn disco_ping_without_a_direct_path_is_an_error() {
-        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let mut peer = peer();
         peer.disco_key = Some([9; 32].into());
         let ip: IpAddr = PEER_IP.parse().unwrap();
@@ -433,7 +489,7 @@ mod tests {
     /// false, as Go posts nothing when its pinger fails.
     #[tokio::test]
     async fn tsmp_ping_to_a_peer_is_an_error_for_now() {
-        let (pinger, _tracker, _direct) = pinger_with(vec![]).await;
+        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let ip: IpAddr = PEER_IP.parse().unwrap();
         assert!(
             pinger
@@ -454,7 +510,7 @@ mod tests {
         expired.tailnet_address.ipv4 = "192.0.2.2/32".parse().unwrap();
         expired.expired = true;
         expired.peerapi_port = Some(1234);
-        let (pinger, _tracker, _direct) = pinger_with(vec![peer(), expired]).await;
+        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![peer(), expired]).await;
 
         for (ip, want) in [
             ("192.0.2.9", "no peer found with Tailscale IP 192.0.2.9"),
@@ -480,5 +536,218 @@ mod tests {
         assert_eq!(parse_status(b"HTTP/2 200 OK\r\n\r\n"), None);
         assert_eq!(parse_status(b"HTTP/1.1 20 OK\r\n\r\n"), None);
         assert_eq!(parse_status(b"garbage"), None);
+    }
+
+    /// Go `LocalBackend.PeerForIP` (`ipn/ipnlocal/resolve.go:164-197`) resolves an address behind
+    /// a subnet router or active exit node through the outbound LPM route table, while leaving
+    /// Tailscale service addresses (`100.100.100.100` / `fd7a:115c:a1e0::53`) unrouted and
+    /// PeerAPI lookup limited to direct tailnet peers (`local.go:5090-5096`).
+    #[tokio::test]
+    async fn subnet_and_exit_node_targets_resolve_like_go() {
+        use ts_bart::RoutingTable;
+
+        let mut router = peer();
+        router.id = 10;
+        router.hostname = "subnet-router".into();
+        router.stable_id = ts_control::StableNodeId("router".into());
+        router.disco_key = Some([1; 32].into());
+
+        let mut exit = peer_node("exit-node", [8; 32], vec![]);
+        exit.id = 20;
+        exit.stable_id = ts_control::StableNodeId("exit".into());
+        exit.addresses = vec!["192.0.2.2/32".parse().unwrap()];
+        exit.tailnet_address.ipv4 = "192.0.2.2/32".parse().unwrap();
+        exit.disco_key = Some([2; 32].into());
+
+        let (pinger, tracker, dataplane, _direct) =
+            pinger_with(vec![router.clone(), exit.clone()]).await;
+        let status = tracker.ask(peer_tracker::GetStatus).await.unwrap();
+        let router_pid = status
+            .peers
+            .iter()
+            .find(|(_, s)| s.stable_id == router.stable_id)
+            .unwrap()
+            .0;
+        let exit_pid = status
+            .peers
+            .iter()
+            .find(|(_, s)| s.stable_id == exit.stable_id)
+            .unwrap()
+            .0;
+
+        let mut routes = ts_bart::Table::default();
+        routes.insert(
+            "10.99.0.0/16".parse().unwrap(),
+            ts_overlay_router::outbound::RouteAction::Wireguard(router_pid),
+        );
+        routes.insert(
+            "0.0.0.0/0".parse().unwrap(),
+            ts_overlay_router::outbound::RouteAction::Wireguard(exit_pid),
+        );
+        routes.insert(
+            "::/0".parse().unwrap(),
+            ts_overlay_router::outbound::RouteAction::Wireguard(exit_pid),
+        );
+        dataplane
+            .tell(crate::route_updater::PeerRouteUpdate {
+                inner: Arc::new(crate::route_updater::PeerRoutesInner {
+                    overlay_out_routes: routes,
+                    underlay_routes: Default::default(),
+                    derp_routes: Default::default(),
+                    udp_mirror_routes: Default::default(),
+                }),
+            })
+            .await
+            .unwrap();
+        // Flush actor mailbox before reading.
+        drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);
+
+        let subnet_ip: IpAddr = "10.99.1.2".parse().unwrap();
+        let resolved_subnet = pinger.peer(subnet_ip).await.unwrap();
+        assert_eq!(
+            resolved_subnet.as_ref().map(|n| n.id),
+            Some(router.id),
+            "subnet-routed IP must resolve to its subnet router"
+        );
+        // PeerAPI ping only resolves direct tailnet IPs, not subnet routes (Go local.go:5090-5096).
+        let peerapi_subnet = pinger.ping(subnet_ip, PingType::PeerApi).await.unwrap();
+        assert_eq!(
+            peerapi_subnet.err,
+            "no peer found with Tailscale IP 10.99.1.2"
+        );
+
+        let internet_ip: IpAddr = "8.8.8.8".parse().unwrap();
+        let resolved_exit = pinger.peer(internet_ip).await.unwrap();
+        assert_eq!(
+            resolved_exit.as_ref().map(|n| n.id),
+            Some(exit.id),
+            "internet IP must resolve to the active exit node"
+        );
+
+        let internet_v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+        let resolved_exit_v6 = pinger.peer(internet_v6).await.unwrap();
+        assert_eq!(
+            resolved_exit_v6.as_ref().map(|n| n.id),
+            Some(exit.id),
+            "IPv6 internet IP must resolve to the active exit node"
+        );
+
+        for svc in ["100.100.100.100", "fd7a:115c:a1e0::53"] {
+            let ip: IpAddr = svc.parse().unwrap();
+            assert!(
+                pinger.peer(ip).await.unwrap().is_none(),
+                "Tailscale service IP {svc} must never resolve to the exit node"
+            );
+        }
+
+        // The node's own tailnet IP must resolve to `SelfNode`, never to the exit node's `/0`.
+        let mut own = peer_node("self", [5; 32], vec![]);
+        own.addresses = vec!["100.64.0.42/32".parse().unwrap()];
+        let own_ip: IpAddr = "100.64.0.42".parse().unwrap();
+        assert!(matches!(
+            resolve_ping_target(Some(&own), &tracker, &dataplane.downgrade(), own_ip)
+                .await
+                .unwrap(),
+            Target::SelfNode
+        ));
+    }
+
+    /// Overlapping-prefix ping lookup (Go `net/routemanager/routemanager.go:416-421`):
+    /// an unusable router advertising `10.99.0.0/16` must be dropped before LPM so a ping to
+    /// `10.99.1.2` falls through to a working exit node's `/0`, while a WireGuard-only router
+    /// advertising `10.89.0.0/16` still resolves for `10.89.1.2`.
+    #[tokio::test]
+    async fn subnet_router_without_disco_and_derp_is_excluded_for_pings() {
+        let mut unreachable = peer();
+        unreachable.id = 30;
+        unreachable.stable_id = ts_control::StableNodeId("no-disco-derp".into());
+        unreachable.accepted_routes = vec![
+            unreachable.tailnet_address.ipv4.into(),
+            "10.99.0.0/16".parse().unwrap(),
+        ];
+        unreachable.disco_key = None;
+        unreachable.derp_region = None;
+        unreachable.is_wireguard_only = false;
+
+        let mut exit = peer_node("exit-ok", [8; 32], vec![]);
+        exit.id = 32;
+        exit.stable_id = ts_control::StableNodeId("exit-ok".into());
+        exit.addresses = vec!["100.64.0.32/32".parse().unwrap()];
+        exit.tailnet_address.ipv4 = "100.64.0.32/32".parse().unwrap();
+        exit.accepted_routes = vec![
+            "100.64.0.32/32".parse().unwrap(),
+            "0.0.0.0/0".parse().unwrap(),
+        ];
+        exit.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+
+        let mut wg_only = peer_node("wg-only", [9; 32], vec![]);
+        wg_only.id = 31;
+        wg_only.stable_id = ts_control::StableNodeId("wg-only".into());
+        wg_only.addresses = vec!["192.0.2.3/32".parse().unwrap()];
+        wg_only.tailnet_address.ipv4 = "192.0.2.3/32".parse().unwrap();
+        wg_only.accepted_routes = vec![
+            "192.0.2.3/32".parse().unwrap(),
+            "10.89.0.0/16".parse().unwrap(),
+        ];
+        wg_only.disco_key = None;
+        wg_only.derp_region = None;
+        wg_only.is_wireguard_only = true;
+
+        let (pinger, tracker, dataplane, _direct) =
+            pinger_with(vec![unreachable.clone(), wg_only.clone(), exit.clone()]).await;
+        let status = tracker.ask(peer_tracker::GetStatus).await.unwrap();
+        let pid_for = |sid: &ts_control::StableNodeId| {
+            status
+                .peers
+                .iter()
+                .find(|(_, s)| &s.stable_id == sid)
+                .unwrap()
+                .0
+        };
+        let mut live_db = crate::peer_tracker::PeerDb::default();
+        for n in [&unreachable, &wg_only, &exit] {
+            live_db.upsert(n);
+        }
+        let (routes, has_default) =
+            crate::route_updater::overlay_routes(&live_db, true, Some(&exit.stable_id));
+        assert!(has_default);
+        // Ensure `PeerDb` assigned the exact same PeerIds as `tracker` (both upsert in the same order).
+        assert_eq!(live_db.get(&exit.id).unwrap().0, pid_for(&exit.stable_id));
+        assert_eq!(
+            live_db.get(&wg_only.id).unwrap().0,
+            pid_for(&wg_only.stable_id)
+        );
+
+        dataplane
+            .tell(crate::route_updater::PeerRouteUpdate {
+                inner: Arc::new(crate::route_updater::PeerRoutesInner {
+                    overlay_out_routes: routes,
+                    underlay_routes: Default::default(),
+                    derp_routes: Default::default(),
+                    udp_mirror_routes: Default::default(),
+                }),
+            })
+            .await
+            .unwrap();
+        drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);
+
+        assert_eq!(
+            pinger
+                .peer("10.99.1.2".parse().unwrap())
+                .await
+                .unwrap()
+                .map(|n| n.id),
+            Some(exit.id),
+            "unusable router's 10.99.0.0/16 must not shadow the working exit node's /0"
+        );
+        assert_eq!(
+            pinger
+                .peer("10.89.1.2".parse().unwrap())
+                .await
+                .unwrap()
+                .map(|n| n.id),
+            Some(wg_only.id),
+            "wireguard-only router must still resolve for subnet pings"
+        );
     }
 }
