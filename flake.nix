@@ -145,6 +145,8 @@
         cargoExtraArgs = "--workspace --all-targets --all-features";
         env.PYO3_NO_PYTHON = 1;
         env.PYO3_BUILD_EXTENSION_MODULE = 1;
+        # The tests start devices.
+        env.TS_RS_EXPERIMENT = "this_is_unstable_software";
 
         # don't run benches as part of check
         checkPhaseCargoCommand = "cargo test --profile release --all-features --workspace --examples --bins --lib --tests";
@@ -219,6 +221,8 @@
 
           env.PYO3_NO_PYTHON = 1;
           env.PYO3_BUILD_EXTENSION_MODULE = 1;
+          # The tests start devices.
+          env.TS_RS_EXPERIMENT = "this_is_unstable_software";
         };
 
       in {

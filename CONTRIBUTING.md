@@ -37,7 +37,9 @@ $ bin/check-docs
 # Determine how many of our third-party dependencies have been audited:
 $ cargo vet --locked
 # Run all the tests in the codebase, including in doc comments:
+# (some start devices, which need `TS_RS_EXPERIMENT`)
 # NOTE: cargo nextest doesn't support doc tests at time of writing
+$ export TS_RS_EXPERIMENT=this_is_unstable_software
 $ cargo nextest run --locked --workspace --all-features && cargo test --locked --workspace --doc --all-features
 ```
 

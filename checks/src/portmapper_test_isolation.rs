@@ -8,8 +8,9 @@
 //! `shared_test_config_never_builds_a_client`). This check guards what code cannot:
 //!
 //! 1. **Integration tests that build devices** (`tests/*.rs` calling `Device::new` or
-//!    `Server::new`) must turn the mapper off with `TS_DISABLE_PORTMAPPER` (the env knob covers
-//!    every device the process builds, the facade server included).
+//!    `Server::new`) must turn the mapper off with `TS_DISABLE_PORTMAPPER`, which covers every
+//!    device the process builds. A test that builds only a `Device` can set
+//!    `disable_port_mapper: true` in its configuration instead; the facade server has no such field.
 //! 2. **Runtime sources** may enable the mapper (`port_mapper: Some(`) only in the production
 //!    conversion (`env.rs`) and the driver's own tests (`portmap.rs`), where a harness is injected
 //!    or the stub lookup is in place.
@@ -19,10 +20,10 @@
 
 use crate::{Args, BoxResult};
 
-/// What a device-building integration test must contain.
+/// Turns the mapper off for the whole process.
 const ENV_KNOB: &str = "TS_DISABLE_PORTMAPPER";
-/// Calls that build a device.
-const DEVICE_BUILDERS: &[&str] = &["Device::new(", "Server::new("];
+/// Turns the mapper off for one `Device`.
+const CONFIG_KNOB: &str = "disable_port_mapper: true";
 /// Runtime files allowed to enable the mapper.
 const ENABLE_ALLOWED: &[&str] = &["env.rs", "portmap.rs"];
 
@@ -64,13 +65,14 @@ pub fn run(_args: &Args) -> BoxResult<()> {
     Err("port mapper test isolation violated".into())
 }
 
-/// An integration test file that builds a device must set the env knob.
+/// An integration test file that builds a device must turn the mapper off.
 fn integration_test_problems(path: &str, contents: &str) -> Vec<String> {
-    let builds = DEVICE_BUILDERS.iter().any(|b| contents.contains(b));
-    if builds && !contents.contains(ENV_KNOB) {
+    let unguarded = contents.contains("Server::new(")
+        || contents.contains("Device::new(") && !contents.contains(CONFIG_KNOB);
+    if unguarded && !contents.contains(ENV_KNOB) {
         vec![format!(
-            "{path}: builds a device but never sets {ENV_KNOB}; set it (and `disable_port_mapper`) \
-             before the first device"
+            "{path}: builds a device with the port mapper on; set {ENV_KNOB} before the first \
+             device, or `{CONFIG_KNOB}` in the `Config` of a `Device`"
         )]
     } else {
         Vec::new()
@@ -114,13 +116,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_builders_need_the_env_knob() {
+    fn device_builders_turn_the_mapper_off() {
         let bad = "async fn t() { Device::new(&Config::default(), None).await; }";
         assert_eq!(integration_test_problems("tests/x.rs", bad).len(), 1);
         let bad = "let mut srv = Server::new();";
         assert_eq!(integration_test_problems("tests/x.rs", bad).len(), 1);
         let ok = "unsafe { std::env::set_var(\"TS_DISABLE_PORTMAPPER\", \"1\") }; Device::new(&c)";
         assert!(integration_test_problems("tests/x.rs", ok).is_empty());
+        let ok = "Device::new(&Config { disable_port_mapper: true, ..config }, None)";
+        assert!(integration_test_problems("tests/x.rs", ok).is_empty());
+        let bad = "disable_port_mapper: true; Server::new();";
+        assert_eq!(integration_test_problems("tests/x.rs", bad).len(), 1);
         assert!(integration_test_problems("tests/x.rs", "fn no_device() {}").is_empty());
     }
 

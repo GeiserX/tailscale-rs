@@ -1,0 +1,216 @@
+//! Two devices on one tailnet: they log in, talk over DERP, find a direct path, rotate a key and
+//! survive the loss of control.
+
+use std::net::{IpAddr, SocketAddr};
+
+use tailscale::{
+    Config, Device, Error, LoginEvent, LoginFlags, RegistrationError, netstack::TcpStream,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::{control::Control, derp::Derp, within};
+
+/// The fake servers of one test.
+pub struct Net {
+    pub control: Control,
+    pub derp: Derp,
+}
+
+impl Net {
+    pub async fn start() -> Self {
+        // `RUST_LOG` shows the engine's side of a failure. A later test finds it already set up.
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init()
+            .ok();
+        let derp = Derp::start().await;
+        let control = Control::start(derp.map.clone()).await;
+        Self { control, derp }
+    }
+
+    /// Everything a device needs to join this network, and nothing that looks at the real one.
+    pub fn config(&self, name: &str) -> Config {
+        Config {
+            control_server_url: self.control.url.clone(),
+            allow_http_key_fetch: true,
+            requested_hostname: Some(name.to_owned()),
+            disable_port_mapper: true,
+            ..Default::default()
+        }
+    }
+
+    /// Join a device named `name` and wait until it runs.
+    pub async fn join(&self, name: &str) -> Device {
+        self.join_with(self.config(name)).await
+    }
+
+    pub async fn join_with(&self, config: Config) -> Device {
+        let device = Device::new(&config, None).await.unwrap();
+        within("the login", device.wait_until_running(None))
+            .await
+            .unwrap();
+        device
+    }
+}
+
+/// Wait until `device` has a peer for which `f` holds.
+pub async fn sees_peer(device: &Device, f: impl Fn(&tailscale::StatusNode) -> bool) {
+    let mut netmap = device.watch_netmap().await.unwrap();
+    within(
+        "the peer in the netmap",
+        netmap.wait_for(|n| n.iter().any(&f)),
+    )
+    .await
+    .unwrap();
+}
+
+/// Connect `from` to a listener on `to`; both ends of the connection.
+async fn connect(from: &Device, to: &Device, port: u16) -> (TcpStream, TcpStream) {
+    let addr = SocketAddr::new(to.ipv4_addr().await.unwrap().into(), port);
+    let listener = to.tcp_listen(addr).await.unwrap();
+    within("the TCP connection", async {
+        tokio::try_join!(from.tcp_connect(addr), async {
+            Ok(listener.accept().await?)
+        })
+        .unwrap()
+    })
+    .await
+}
+
+/// Send `data` one way and the same number of bytes back.
+pub async fn round_trip(
+    a: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    b: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    data: &[u8],
+) {
+    async fn send(
+        from: &mut (impl AsyncWrite + Unpin),
+        to: &mut (impl AsyncRead + Unpin),
+        data: &[u8],
+    ) {
+        let mut got = vec![0; data.len()];
+        let (sent, read) = tokio::join!(from.write_all(data), to.read_exact(&mut got));
+        sent.unwrap();
+        read.unwrap();
+        assert!(got == data, "the data arrives intact");
+    }
+    within("the round trip", async {
+        send(a, b, data).await;
+        send(b, a, data).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_talk_over_derp_then_directly() {
+    let net = Net::start().await;
+    let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+    // The first map: each node has the address control gave it and sees the other.
+    assert_eq!(a.ipv4_addr().await.unwrap().octets()[..3], [100, 64, 0]);
+    sees_peer(&a, |p| p.display_name.starts_with('b')).await;
+    sees_peer(&b, |p| p.display_name.starts_with('a')).await;
+
+    // With no endpoints in the map and no disco through DERP, the relay is the only way.
+    let data = vec![42; 64 * 1024];
+    let (mut client, mut server) = connect(&a, &b, 80).await;
+    round_trip(&mut client, &mut server, &data).await;
+    let relayed = net.derp.relayed();
+    assert!(
+        relayed > 2 * data.len(),
+        "only {relayed} bytes went over DERP"
+    );
+    let b_ip = IpAddr::from(b.ipv4_addr().await.unwrap());
+    assert_eq!(a.direct_path(b_ip).await.unwrap(), None);
+
+    // A build sandbox has only loopback, and a node never offers a loopback address.
+    if ts_test_util::in_nix_build() {
+        return;
+    }
+    // Now the nodes may tell each other their addresses. The same connection moves to UDP.
+    net.derp.relay_disco(true);
+    net.control.hand_out_endpoints(true);
+    let a_ip = IpAddr::from(a.ipv4_addr().await.unwrap());
+    within("a direct path", async {
+        while a.direct_path(b_ip).await.unwrap().is_none()
+            || b.direct_path(a_ip).await.unwrap().is_none()
+        {
+            round_trip(&mut client, &mut server, b"still there?").await;
+        }
+    })
+    .await;
+    // The route follows the path a moment later. Then the relay carries no data any more.
+    within("the data to leave the relay", async {
+        loop {
+            let relayed = net.derp.relayed();
+            round_trip(&mut client, &mut server, &data).await;
+            if net.derp.relayed() - relayed < data.len() {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// A dial waits for the login. When control refuses the login for good, the dial fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_ends_a_waiting_dial() {
+    let net = Net::start().await;
+    net.control.refuse_logins("invalid key");
+    let device = Device::new(&net.config("a"), None).await.unwrap();
+    let dial = within("the dial", device.tcp_connect(([100, 64, 0, 9], 80).into())).await;
+    assert_eq!(dial.err(), Some(Error::NotConnected));
+    let login = within("the login", device.wait_until_running(None)).await;
+    assert_eq!(
+        login,
+        Err(RegistrationError::AuthRejected("invalid key".to_owned()))
+    );
+}
+
+/// A node that logs in again with a new key keeps its connections, and its peer follows the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotated_node_key_reaches_the_peer() {
+    let net = Net::start().await;
+    let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+    let (mut client, mut server) = connect(&a, &b, 80).await;
+    round_trip(&mut client, &mut server, b"with the first key").await;
+    let first = net.control.node("a");
+
+    let mut login = a.login(LoginFlags::INTERACTIVE).await.unwrap();
+    within(
+        "the new login",
+        login.wait_for(|e| matches!(e, Some(LoginEvent::Succeeded))),
+    )
+    .await
+    .unwrap();
+    let second = net.control.node("a");
+    assert_eq!(second.id, first.id);
+    assert_ne!(second.key, first.key);
+
+    round_trip(&mut client, &mut server, b"with the second key").await;
+}
+
+/// When control goes away, the nodes keep talking. Then they come back to control by themselves
+/// and learn what changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_come_back_after_control_drops_them() {
+    let net = Net::start().await;
+    let (a, b) = tokio::join!(net.join("a"), net.join("b"));
+    let (mut client, mut server) = connect(&a, &b, 80).await;
+    let ids = ["a", "b"].map(|name| net.control.node(name).id);
+    let polls = ids.map(|id| net.control.polls(id));
+
+    net.control.drop_connections();
+    round_trip(&mut client, &mut server, b"without control").await;
+
+    within(
+        "both nodes to poll control again",
+        net.control
+            .wait_for(|c| (0..2).all(|i| c.polls(ids[i]) > polls[i])),
+    )
+    .await;
+    net.control.add_peer("newcomer");
+    sees_peer(&a, |p| p.display_name.starts_with("newcomer")).await;
+    sees_peer(&b, |p| p.display_name.starts_with("newcomer")).await;
+    round_trip(&mut client, &mut server, b"after control came back").await;
+}

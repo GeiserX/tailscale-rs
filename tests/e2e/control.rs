@@ -1,0 +1,475 @@
+//! A fake control server: `GET /key`, the Noise upgrade at `/ts2021`, then registration and map
+//! polls over HTTP/2. It hands out what Go's `testcontrol` does
+//! (`tstest/integration/testcontrol/testcontrol.go`): every open map poll gets a full map response
+//! after each change.
+
+use core::{convert::Infallible, net::Ipv4Addr};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Frame, Incoming},
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use noise_protocol::{HandshakeStateBuilder, patterns::noise_ik};
+use noise_rust_crypto::{Blake2s, X25519, sensitive::Sensitive};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+use tokio_util::{
+    codec::Framed,
+    io::{CopyToBytes, SinkWriter, StreamReader},
+};
+use ts_control_noise::{BiCodec, ChaCha20Poly1305BigEndian};
+use ts_keys::{MachinePrivateKey, MachinePublicKey};
+
+/// A node as control knows it.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub id: u64,
+    /// The current node key, `nodekey:<hex>`.
+    pub key: String,
+    machine: String,
+    name: String,
+    disco: Value,
+    endpoints: Value,
+    home_derp: u64,
+}
+
+impl Node {
+    /// Whether the node told control that it can be reached at `ip`.
+    pub fn reachable_at(&self, ip: Ipv4Addr) -> bool {
+        let prefix = format!("{ip}:");
+        let mut all = self.endpoints.as_array().into_iter().flatten();
+        all.any(|e| e.as_str().unwrap().starts_with(&prefix))
+    }
+
+    fn ip(&self) -> Ipv4Addr {
+        Ipv4Addr::new(100, 64, 0, self.id as u8)
+    }
+
+    fn to_json(&self, with_endpoints: bool) -> Value {
+        let ip = format!("{}/32", self.ip());
+        json!({
+            "ID": self.id,
+            "StableID": format!("n{}", self.id),
+            "Name": format!("{}.example.ts.net.", self.name),
+            "User": 1,
+            "Key": self.key,
+            "Machine": self.machine,
+            "DiscoKey": self.disco,
+            "Addresses": [ip],
+            "AllowedIPs": [ip],
+            "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
+            "HomeDERP": self.home_derp,
+            "Created": "2026-01-01T00:00:00Z",
+            "MachineAuthorized": true,
+            "Online": true,
+        })
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// By machine key: a node keeps its identity when its node key changes.
+    nodes: BTreeMap<String, Node>,
+    with_endpoints: bool,
+    ssh_policy: Value,
+    /// Why control refuses every login, if it does.
+    refusal: String,
+    /// Tasks of the open connections.
+    conns: JoinSet<()>,
+    /// Map polls opened so far, by node ID.
+    polls: BTreeMap<u64, usize>,
+}
+
+struct Inner {
+    /// The `host:port` it listens on.
+    authority: String,
+    key: MachinePrivateKey,
+    derp_map: Value,
+    state: Mutex<State>,
+    /// Bumped on every change; every open poll then sends a new map response.
+    changed: watch::Sender<u64>,
+    ssh_holds: mpsc::UnboundedSender<SshHold>,
+}
+
+/// An SSH check that waits for this server's decision: the node asked for the next action and has
+/// no answer yet.
+pub struct SshHold {
+    /// The path and query the node asked for.
+    pub target: String,
+    /// The `Ts-Lb` header: the node key of the asking node.
+    pub node_key: String,
+    /// Takes the action, as JSON.
+    pub answer: oneshot::Sender<Value>,
+    /// Ends when the node drops the request.
+    pub dropped: oneshot::Receiver<Infallible>,
+}
+
+/// The fake control server. Dropping it closes every connection.
+pub struct Control {
+    pub url: url::Url,
+    inner: Arc<Inner>,
+    held: tokio::sync::Mutex<mpsc::UnboundedReceiver<SshHold>>,
+    _accept: JoinSet<()>,
+}
+
+impl Control {
+    pub async fn start(derp_map: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let url = format!("http://{authority}");
+        let (ssh_holds, held) = mpsc::unbounded_channel();
+        let inner = Arc::new(Inner {
+            authority,
+            key: MachinePrivateKey::random(),
+            derp_map,
+            state: Mutex::default(),
+            changed: watch::Sender::new(0),
+            ssh_holds,
+        });
+        let mut accept = JoinSet::new();
+        let server = inner.clone();
+        accept.spawn(async move {
+            loop {
+                let (conn, _) = listener.accept().await.unwrap();
+                let serve = server.clone().serve(conn);
+                server.lock().conns.spawn(serve);
+            }
+        });
+        Self {
+            url: url.parse().unwrap(),
+            inner,
+            held: held.into(),
+            _accept: accept,
+        }
+    }
+
+    /// Give every node this SSH policy.
+    pub fn set_ssh_policy(&self, policy: Value) {
+        self.inner.change(|s| s.ssh_policy = policy);
+    }
+
+    /// The next SSH check a node holds.
+    pub async fn ssh_hold(&self) -> SshHold {
+        self.held.lock().await.recv().await.unwrap()
+    }
+
+    /// Refuse every login from now on, with this reason.
+    pub fn refuse_logins(&self, reason: &str) {
+        self.inner.lock().refusal = reason.to_owned();
+    }
+
+    /// Whether peers learn each other's endpoints from the map.
+    pub fn hand_out_endpoints(&self, on: bool) {
+        self.inner.change(|s| s.with_endpoints = on);
+    }
+
+    /// The node named `name`.
+    pub fn node(&self, name: &str) -> Node {
+        let state = self.inner.lock();
+        let node = state.nodes.values().find(|n| n.name == name);
+        node.expect("a registered node").clone()
+    }
+
+    /// Add a peer that no device stands behind.
+    pub fn add_peer(&self, name: &str) {
+        let machine = MachinePrivateKey::random().public_key().to_string();
+        let key = ts_keys::NodePrivateKey::random().public_key().to_string();
+        self.inner.change(|s| s.register(machine, key, name));
+    }
+
+    /// Close every open connection, as a restart of control does.
+    pub fn drop_connections(&self) {
+        self.inner.lock().conns.abort_all();
+    }
+
+    /// How many map polls the node `id` has opened.
+    pub fn polls(&self, id: u64) -> usize {
+        self.inner.lock().polls.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Wait until `f` holds; checked after every change.
+    pub async fn wait_for(&self, f: impl Fn(&Self) -> bool) {
+        let mut changed = self.inner.changed.subscribe();
+        while !f(self) {
+            changed.changed().await.unwrap();
+        }
+    }
+}
+
+impl State {
+    fn register(&mut self, machine: String, key: String, name: &str) {
+        let id = self.nodes.len() as u64 + 1;
+        self.nodes
+            .entry(machine.clone())
+            .and_modify(|n| n.key.clone_from(&key))
+            .or_insert_with(|| Node {
+                id,
+                key,
+                machine,
+                name: name.to_owned(),
+                disco: Value::Null,
+                endpoints: Value::Null,
+                home_derp: 0,
+            });
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    fn change(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.lock());
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    /// Serve the HTTP/1.1 requests of one connection until it upgrades or closes.
+    async fn serve(self: Arc<Self>, mut conn: TcpStream) {
+        while let Some(head) = read_head(&mut conn).await {
+            let host = header(&head, "host");
+            assert_eq!(host, Some(self.authority.as_str()), "{head}");
+            let request = head.lines().next().unwrap();
+            let version = request.strip_prefix("GET /key?v=");
+            if let Some(version) = version.and_then(|rest| rest.strip_suffix(" HTTP/1.1")) {
+                version.parse::<u16>().expect("a capability version");
+                let key = self.key.public_key().to_string();
+                let body = json!({ "legacyPublicKey": key, "publicKey": key }).to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                conn.write_all((head + &body).as_bytes()).await.unwrap();
+                continue;
+            }
+            if request != "POST /ts2021 HTTP/1.1" {
+                conn.write_all(NOT_FOUND).await.unwrap();
+                continue;
+            }
+            expect_upgrade(&head, "tailscale-control-protocol");
+            let init = header(&head, "x-tailscale-handshake").expect("a handshake header");
+            conn.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\n\
+                  Connection: upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            return self.serve_noise(conn, STANDARD.decode(init).unwrap()).await;
+        }
+    }
+
+    /// The responder's half of Noise IK, then HTTP/2 inside it
+    /// (Go `control/controlbase/handshake.go`, `Server`).
+    async fn serve_noise(self: Arc<Self>, mut conn: TcpStream, init: Vec<u8>) {
+        // Version (2), type (1), length (2), payload (96).
+        let (head, payload) = init.split_at(5);
+        assert_eq!(head[2..], [1, 0, 96]);
+        let version = u16::from_be_bytes([head[0], head[1]]);
+        let mut hs = HandshakeStateBuilder::<X25519>::new();
+        hs.set_pattern(noise_ik());
+        hs.set_is_initiator(false);
+        let prologue = format!("Tailscale Control Protocol v{version}");
+        hs.set_prologue(prologue.as_bytes());
+        hs.set_s(Sensitive::from(zeroize::Zeroizing::new(
+            self.key.to_bytes(),
+        )));
+        let mut hs = hs.build_handshake_state::<ChaCha20Poly1305BigEndian, Blake2s>();
+        hs.read_message_vec(payload).expect("a valid initiation");
+        let machine = MachinePublicKey::from(hs.get_rs().unwrap()).to_string();
+        let response = hs.write_message_vec(&[]).unwrap();
+        let mut frame = vec![2, 0, response.len() as u8];
+        frame.extend(response);
+        conn.write_all(&frame).await.unwrap();
+
+        let (rx, tx) = hs.get_ciphers();
+        let codec = BiCodec {
+            tx: tx.into(),
+            rx: rx.into(),
+        };
+        let (sink, stream) = Framed::new(conn, codec).split::<Bytes>();
+        let io = tokio::io::join(
+            StreamReader::new(stream),
+            SinkWriter::new(CopyToBytes::new(sink)),
+        );
+        let service = hyper::service::service_fn(move |req| {
+            let (this, machine) = (self.clone(), machine.clone());
+            async move { Ok::<_, Infallible>(this.answer(machine, req).await) }
+        });
+        // An error here is the client hanging up.
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(io), service)
+            .await
+            .ok();
+    }
+
+    async fn answer(
+        self: Arc<Self>,
+        machine: String,
+        req: Request<Incoming>,
+    ) -> Response<BoxBody<Bytes, Infallible>> {
+        let path = req.uri().path_and_query().unwrap().to_string();
+        let is_get = req.method() == Method::GET;
+        if is_get && path.starts_with("/machine/ssh/action/") {
+            let (answer, decision) = oneshot::channel();
+            // Dropped with this future, which hyper does when the request is cancelled.
+            let (_held, dropped) = oneshot::channel();
+            let hold = SshHold {
+                target: path,
+                node_key: req.headers()["Ts-Lb"].to_str().unwrap().to_owned(),
+                answer,
+                dropped,
+            };
+            self.ssh_holds.send(hold).ok();
+            // A test that drops `answer` has ended.
+            let action = decision.await.unwrap_or_default();
+            return Response::new(full(action.to_string()));
+        }
+        if req.method() != Method::POST {
+            return not_found();
+        }
+        let Ok(body) = req.into_body().collect().await else {
+            return Response::new(full(String::new()));
+        };
+        let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        match path.as_str() {
+            "/machine/register" => {
+                let key = body["NodeKey"].as_str().unwrap().to_owned();
+                let name = body["Hostinfo"]["Hostname"].as_str().unwrap();
+                let refusal = self.lock().refusal.clone();
+                if refusal.is_empty() {
+                    self.change(|s| s.register(machine, key, name));
+                }
+                Response::new(full(
+                    json!({
+                        "User": { "ID": 1 },
+                        "Login": { "ID": 2, "Provider": "", "LoginName": "" },
+                        "NodeKeyExpired": false,
+                        "MachineAuthorized": refusal.is_empty(),
+                        "AuthURL": "",
+                        "Error": refusal,
+                    })
+                    .to_string(),
+                ))
+            }
+            "/machine/map" => self.map(machine, &body),
+            _ => not_found(),
+        }
+    }
+
+    fn map(self: Arc<Self>, machine: String, req: &Value) -> Response<BoxBody<Bytes, Infallible>> {
+        let stream = req["Stream"] == true;
+        let mut known = false;
+        self.change(|s| {
+            let Some(node) = s.nodes.get_mut(&machine) else {
+                return;
+            };
+            // A poll with a key that was replaced since is refused, as control does.
+            known = req["NodeKey"] == node.key.as_str();
+            if !known {
+                return;
+            }
+            node.disco = req["DiscoKey"].clone();
+            if req["Endpoints"].is_array() {
+                node.endpoints = req["Endpoints"].clone();
+            }
+            if let Some(region) = req["Hostinfo"]["NetInfo"]["PreferredDERP"].as_u64() {
+                node.home_derp = region;
+            }
+            if stream {
+                *s.polls.entry(node.id).or_default() += 1;
+            }
+        });
+        if !known {
+            return not_found();
+        }
+        if !stream {
+            return Response::new(full(String::new()));
+        }
+        let mut changed = self.changed.subscribe();
+        changed.mark_changed();
+        let maps = futures_util::stream::unfold(changed, move |mut changed| {
+            let (this, machine) = (self.clone(), machine.clone());
+            async move {
+                changed.changed().await.ok()?;
+                changed.borrow_and_update();
+                let map = this.map_response(&machine).to_string();
+                let mut frame = (map.len() as u32).to_le_bytes().to_vec();
+                frame.extend(map.into_bytes());
+                Some((Ok(Frame::data(frame.into())), changed))
+            }
+        });
+        Response::new(BoxBody::new(StreamBody::new(maps)))
+    }
+
+    fn map_response(&self, machine: &str) -> Value {
+        let s = self.lock();
+        let peers: Vec<_> = s
+            .nodes
+            .values()
+            .filter(|n| n.machine != machine)
+            .map(|n| n.to_json(s.with_endpoints))
+            .collect();
+        json!({
+            "Node": s.nodes[machine].to_json(true),
+            "DERPMap": self.derp_map,
+            "Domain": "example.com",
+            // MagicDNS for the names of the nodes.
+            "DNSConfig": { "Proxied": true, "Domains": ["example.ts.net"] },
+            "Peers": peers,
+            "PacketFilter": [{
+                "SrcIPs": ["*"],
+                "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],
+            }],
+            "UserProfiles": [{ "ID": 1, "LoginName": "user@example.com", "DisplayName": "User" }],
+            "SSHPolicy": s.ssh_policy,
+        })
+    }
+}
+
+fn full(body: String) -> BoxBody<Bytes, Infallible> {
+    Full::new(Bytes::from(body)).boxed()
+}
+
+fn not_found() -> Response<BoxBody<Bytes, Infallible>> {
+    let mut response = Response::new(full("not found\n".to_owned()));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
+}
+
+/// The answer to an HTTP/1.1 request for anything a fake server does not have.
+pub const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+
+/// Check the headers that ask to switch the connection to `protocol`.
+pub fn expect_upgrade(head: &str, protocol: &str) {
+    assert_eq!(header(head, "upgrade"), Some(protocol), "{head}");
+    let connection = header(head, "connection").unwrap_or_default();
+    assert!(connection.eq_ignore_ascii_case("upgrade"), "{head}");
+}
+
+/// Read an HTTP/1.1 request head, and nothing after it. `None` when the client hung up.
+pub async fn read_head(conn: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(conn.read_u8().await.ok()?);
+    }
+    Some(String::from_utf8(head).unwrap())
+}
+
+/// The value of the header `name` (lower case) in a request head.
+pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}

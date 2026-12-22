@@ -1841,6 +1841,8 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "crypto_box",
+ "futures-util",
  "geiserx_ts_control",
  "geiserx_ts_control_noise",
  "geiserx_ts_http_util",
@@ -1865,12 +1867,16 @@ dependencies = [
  "pty-process",
  "rand 0.10.4",
  "ratatui",
+ "rcgen",
  "russh",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tower-service",
  "tracing",
  "tracing-subscriber",
@@ -1878,6 +1884,7 @@ dependencies = [
  "ts_test_util",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
