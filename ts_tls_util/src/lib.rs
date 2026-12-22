@@ -113,5 +113,14 @@ where
 /// If possible, converts the host portion of the given [`Url`] to a [`ServerName`] for establishing
 /// TLS streams.
 pub fn server_name(url: &Url) -> Option<ServerName<'_>> {
-    ServerName::try_from(url.host_str()?).ok()
+    host_server_name(url.host_str()?)
+}
+
+/// The [`ServerName`] of a host as a URL has it. A URL puts an IPv6 address in brackets, which are
+/// not part of the TLS name (Go `url.URL.Hostname`).
+pub fn host_server_name(host: &str) -> Option<ServerName<'_>> {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
+    ServerName::try_from(address.unwrap_or(host)).ok()
 }

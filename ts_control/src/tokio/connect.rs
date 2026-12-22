@@ -350,6 +350,31 @@ mod tests {
 
     use super::*;
 
+    /// Control named by an IPv6 address gets a TLS handshake, for its key and for the connection.
+    #[tokio::test]
+    async fn control_can_have_an_ipv6_address() {
+        use tokio::io::AsyncReadExt as _;
+
+        let server = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let url: Url = format!("https://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let name = ts_tls_util::server_name(&url).unwrap();
+        assert_eq!(name.to_str(), "::1");
+        let hello = async {
+            let mut conn = server.accept().await.unwrap().0;
+            conn.read_u8().await.unwrap()
+        };
+        let first = tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            tokio::select! {
+                first = hello => Ok(first),
+                ended = fetch_control_key(&url, false) => Err(ended.map(drop)),
+            }
+        });
+        // 22 is a TLS handshake record.
+        assert_eq!(first.await.expect("in time"), Ok(22));
+    }
+
     /// Capture the HTTP requests from the real connector up to the Noise upgrade.
     #[tokio::test]
     async fn key_query_and_noise_initiation_declare_the_hybrid_release() {

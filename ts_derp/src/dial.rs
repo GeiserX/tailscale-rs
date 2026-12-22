@@ -100,27 +100,13 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {
-            ts_tls_util::connect(
-                ServerName::try_from(common_name.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp common name");
-                    Error::InvalidParam
-                })?,
-                conn,
-            )
-            .await?
+            ts_tls_util::connect(server_name(common_name)?, conn).await?
         }
         #[cfg(feature = "insecure-for-tests")]
         TlsValidationConfig::InsecureForTests => {
             tracing::warn!(%server.hostname, "using insecure TLS for tests");
 
-            ts_tls_util::connect_insecure(
-                ServerName::try_from(server.hostname.clone()).map_err(|e| {
-                    tracing::error!(error = %e, "derp hostname");
-                    Error::InvalidParam
-                })?,
-                conn,
-            )
-            .await?
+            ts_tls_util::connect_insecure(server_name(&server.hostname)?, conn).await?
         }
         TlsValidationConfig::SelfSigned { sha256 } => {
             // Self-hosted / self-signed DERP (e.g. embedded in a self-hosted control plane): accept
@@ -128,21 +114,20 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
             // SNI still uses the configured hostname (typically an IP literal),
             // but trust is the pin, not the public PKI. Fail-closed: a mismatched
             // cert is a hard handshake error, never a downgrade.
-            ts_tls_util::connect_pinned(
-                ServerName::try_from(server.hostname.clone())
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "derp self-signed hostname");
-                        Error::InvalidParam
-                    })?
-                    .to_owned(),
-                *sha256,
-                conn,
-            )
-            .await?
+            ts_tls_util::connect_pinned(server_name(&server.hostname)?.to_owned(), *sha256, conn)
+                .await?
         }
     };
 
     Ok(Some((tls_conn, server, remote_addr, local_addr)))
+}
+
+/// The TLS name of a DERP server's `host`, where an IPv6 address can be in brackets.
+fn server_name(host: &str) -> Result<ServerName<'_>, Error> {
+    ts_tls_util::host_server_name(host).ok_or_else(|| {
+        tracing::error!(host, "derp server name");
+        Error::InvalidParam
+    })
 }
 
 /// How long one server gets to accept a TCP connection before the next server is tried. This
@@ -384,6 +369,48 @@ mod tests {
         };
         assert!(dial(SocketAddr::is_ipv6).await.is_err());
         assert!(dial(SocketAddr::is_ipv4).await.unwrap().is_some());
+    }
+
+    /// A server named by an IPv6 address, in brackets as in a URL or without, gets a TLS handshake
+    /// under each way to check its certificate.
+    #[tokio::test]
+    async fn a_tls_dial_takes_an_ipv6_address() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("https://{address}").parse().unwrap();
+        let from_url = ServerConnInfo::default_from_url(&url).unwrap();
+        assert_eq!(from_url.https_url_ipv6().unwrap(), Some(url));
+        let pinned = ServerConnInfo {
+            tls_validation_config: TlsValidationConfig::SelfSigned { sha256: [0; 32] },
+            ..from_url.clone()
+        };
+        let plain = ServerConnInfo {
+            ipv6: IpUsage::FixedAddr(core::net::Ipv6Addr::LOCALHOST),
+            https_port: address.port(),
+            ..server("::1")
+        };
+        for server in [from_url, pinned, plain] {
+            let server = ServerConnInfo {
+                ipv4: IpUsage::Disable,
+                ..server
+            };
+            let hello = async {
+                let mut conn = listener.accept().await.unwrap().0;
+                let first = conn.read_u8().await;
+                first.expect("the client starts a handshake")
+            };
+            let dial = async {
+                let ended = dial_region_tls([&server]).await.map(|_| ());
+                panic!("the dial ended: {ended:?}")
+            };
+            let first = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! { biased; first = hello => first, never = dial => never }
+            });
+            // 22 is a TLS handshake record.
+            assert_eq!(first.await.expect("in time"), 22, "{server:?}");
+        }
     }
 
     /// A server that never answers the TCP dial is given up after Go's 1.5 s `dialNodeTimeout`,
