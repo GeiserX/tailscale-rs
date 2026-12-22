@@ -19,6 +19,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 // Compile both backends in unit tests. DNS tests inject command runners.
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
 // Linux also provides the route state shared by both platforms.
 mod linux;
@@ -242,6 +243,9 @@ pub trait HostNet: Send + Sync {
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError>;
 
     /// Reverse everything previously installed via `apply_*`.
+    ///
+    /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
+    /// do not call it on an async worker thread.
     fn teardown(&mut self);
 }
 
@@ -557,8 +561,11 @@ pub(crate) fn valid_if_name(s: &str) -> bool {
 /// `cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager.go:834-855`).
 ///
 /// Only macOS has such settings: the files in `/etc/resolver` and the primary resolver stay when
-/// the process and its interface are gone. Elsewhere this does nothing. Like the settings
-/// themselves, this is host-wide: it also removes those of another live process of this crate.
+/// the process and its interface are gone. Elsewhere this does nothing. The settings of a node that
+/// still runs stay: it holds a file lock that the system releases when its process ends.
+///
+/// On macOS it can wait a few seconds for another process that changes the DNS settings, so do not
+/// call it on an async worker thread.
 pub fn clean_up_dns() -> Result<(), HostNetError> {
     #[cfg(target_os = "macos")]
     macos::MacOsHostNet::new().clean_up_dns()?;

@@ -28,5 +28,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+# `O_NOFOLLOW` and `geteuid` for the lock files on macOS. Already there through `if-addrs`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -11,6 +11,8 @@ use kameo::{
 };
 use netstack::netcore::Channel;
 use tokio::sync::watch;
+#[cfg(feature = "tun")]
+pub use ts_host_net::{HostNetError, clean_up_dns};
 
 use crate::{
     control_runner::ControlRunner, dataplane::DataplaneActor, direct::DirectManager,
@@ -175,6 +177,9 @@ pub struct Runtime {
     /// this the strong ref would drop after startup (it is cloned into the direct manager + route
     /// updater) and the region-code map would be unreachable.
     multiderp: ActorRef<Multiderp>,
+    /// `Some` in TUN mode. [`Runtime::graceful_shutdown`] waits for its host teardown.
+    #[cfg(feature = "tun")]
+    tun: Option<WeakActorRef<tun_actor::TunActor>>,
     env: Env,
     /// Shared live VIP-service registry, cloned from `ts_control::Config::hosted_services` so
     /// `Device::listen_service` can advertise and withdraw service ports dynamically.
@@ -611,6 +616,8 @@ impl Runtime {
         //   no MagicDNS responder exist, and `netstack`/`fallback_tcp` are `None`.
         // - Tun requested but built without the `tun` feature: hard-error (a config/build
         //   mismatch knowable at spawn time). NEVER silently fall back to netstack.
+        #[cfg(feature = "tun")]
+        let mut tun = None;
         let (netstack, fallback_tcp, magic_dns) = match &config.transport_mode {
             ts_control::TransportMode::Netstack => {
                 let netstack = NetstackActor::spawn((
@@ -654,14 +661,18 @@ impl Runtime {
                 // `cmd/tailscaled/tailscaled.go:561-564`). Go only logs a failure too. Not in unit
                 // tests, which must leave the DNS settings of their machine alone.
                 #[cfg(not(test))]
-                if let Err(e) = ts_host_net::clean_up_dns() {
-                    tracing::warn!(error = %e, "could not remove the DNS settings of an earlier run");
+                match tokio::task::spawn_blocking(ts_host_net::clean_up_dns).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "could not remove the DNS settings of an earlier run");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "the DNS clean-up did not finish"),
                 }
 
                 // Reuse the same `netstack_up`/`netstack_down` overlay-transport pair that would
                 // have fed the netstack — it is just the application-side overlay seam (the name
                 // is historical). No NetstackActor / MagicDnsActor is spawned.
-                let tun = tun_actor::TunActor::spawn((
+                let actor = tun_actor::TunActor::spawn((
                     env.clone(),
                     tun_cfg.clone(),
                     netstack_up,
@@ -681,8 +692,9 @@ impl Runtime {
                     dns_health_tx,
                     router_health_tx,
                 ));
-                security.watch(&tun);
-                security.ready(&tun).await?;
+                security.watch(&actor);
+                security.ready(&actor).await?;
+                tun = Some(actor.downgrade());
 
                 (None, None, None)
             }
@@ -881,6 +893,8 @@ impl Runtime {
             forwarder,
             multiderp,
             netstack,
+            #[cfg(feature = "tun")]
+            tun,
             env,
             hosted_services,
             shutdown: shutdown_tx,
@@ -2699,7 +2713,8 @@ impl Runtime {
     /// more violently and with possible resource leaks. `true` also means the control runner has
     /// stopped and joined its Tailnet-Lock task, and, with a profile directory, that its lease has
     /// been released, any chain write that task was admitted to finished, so a new runtime can take
-    /// the directory at once. After a timeout the lease is released when the last of those ends.
+    /// the directory at once. In TUN mode it means that the host's routes and DNS settings are gone
+    /// too; on macOS that can wait 30 seconds for another process. After a timeout the lease is released when the last of those ends.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
         self.shutdown.send_replace(true);
         // The port mapper's release is the first step of the timed shutdown (`close_portmap`):
@@ -2724,6 +2739,12 @@ impl Runtime {
                 runtime.dataplane.wait_for_shutdown(),
                 runtime.env.bus.wait_for_shutdown(),
             ];
+
+            // The host's routes and DNS settings are gone when this returns.
+            #[cfg(feature = "tun")]
+            if let Some(tun) = runtime.tun.as_ref().and_then(WeakActorRef::upgrade) {
+                tun_actor::TunActor::stop(&tun).await;
+            }
 
             // Nothing feeds the peer tracker now, and every update the bus handed it is ahead of
             // this message: wait for the netmap cache writes and removals it queued. The cache

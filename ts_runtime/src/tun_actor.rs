@@ -363,6 +363,8 @@ impl HostGuard {
     }
 }
 
+// [`TunActor::on_stop`] drops the guard where waiting is allowed. This covers an actor whose task is
+// gone before that, with its Tokio runtime.
 impl Drop for HostGuard {
     fn drop(&mut self) {
         self.host.teardown();
@@ -2319,8 +2321,8 @@ impl TunActor {
     /// Take ownership of the host networking for a freshly built device and program its routes
     /// and DNS before any packet flows.
     ///
-    /// A first route apply that leaves the routes out is a start failure: the host state is torn
-    /// down and the error returned, so the caller stops the runtime. Go records a failed
+    /// A first route apply that leaves the routes out is a start failure: the error is returned, and
+    /// the caller stops the actor, which tears the host state down. Go records a failed
     /// `router.Set` as health and still configures DNS (v1.106.0 `wgengine/userspace.go:913-920`);
     /// this tree deliberately never points the host resolver at a TUN that routes nothing (see
     /// PORTING.md). Only a failed cleanup of old routes leaves the new ones in and continues.
@@ -2341,10 +2343,6 @@ impl TunActor {
         if let Some(applied) = self.apply_host_routes(exit_node_configured)
             && !routes_went_in(&applied)
         {
-            // Dropping the guard tears the host state down.
-            self.host_guard = None;
-            self.if_name = None;
-            self.route_apply_pending = false;
             return applied;
         }
         self.reconcile_host_dns();
@@ -2502,7 +2500,23 @@ impl kameo::Actor for TunActor {
         // Withdraw the active TUN interface identity as soon as the TUN actor stops so no later
         // PeerAPI ping can bind to a stale name/index.
         self.env.tun_iface.send_replace(None);
+        // The teardown can wait for another process (`ts_host_net` on macOS), which must not hold up
+        // an async worker thread. The interface stays until it is done: `self` has the device.
+        if let Some(guard) = self.host_guard.take()
+            && let Err(error) = tokio::task::spawn_blocking(move || drop(guard)).await
+        {
+            tracing::warn!(%error, "host networking teardown did not finish");
+        }
         Ok(())
+    }
+}
+
+impl TunActor {
+    /// Stop `actor` and wait for the host teardown in its [`Actor::on_stop`]. The mailbox closes
+    /// before that runs, so [`ActorRef::wait_for_shutdown`] would return too early.
+    pub(crate) async fn stop(actor: &ActorRef<Self>) {
+        actor.kill();
+        actor.wait_for_shutdown_with_result(|_| ()).await;
     }
 }
 
@@ -2614,7 +2628,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         };
         if let Err(e) = self.start_host(host, device.name(), ctx.actor_ref().downgrade()) {
             stop_on_start_failure(ctx, "host route programming failed", &e);
-            return; // device drops here -> interface torn down.
+            return;
         }
         let tun_name = device.name();
         let tun_identity = tun_if_index(&tun_name).map(|index| crate::env::TunInterface {
@@ -9861,9 +9875,81 @@ mod tests {
                 .await
                 .unwrap();
 
-            actor.kill();
-            actor.wait_for_shutdown().await;
+            TunActor::stop(&actor).await;
             assert_eq!(log.lock().unwrap().teardowns, 1);
+        }
+
+        /// Says that its teardown started, and then waits until it may finish.
+        struct SlowTeardown {
+            started: Option<tokio::sync::oneshot::Sender<()>>,
+            finish: Mutex<std::sync::mpsc::Receiver<()>>,
+            finished: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl HostNet for SlowTeardown {
+            fn apply_routes(&mut self, _routes: &HostRoutes) -> Result<(), HostNetError> {
+                Ok(())
+            }
+
+            fn apply_dns(&mut self, _dns: &HostDns) -> Result<(), HostNetError> {
+                Ok(())
+            }
+
+            fn teardown(&mut self) {
+                self.started.take().unwrap().send(()).unwrap();
+                let finish = self.finish.lock().unwrap();
+                let told = finish.recv_timeout(Duration::from_secs(10)).is_ok();
+                self.finished
+                    .store(told, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        // The teardown can wait for a lock. This test has one worker thread, so if the teardown ran
+        // on it, nobody could tell it to finish. A process may exit after the shutdown, so that has
+        // to wait for the teardown.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_shutdown_waits_for_the_teardown_and_does_not_block_a_worker() {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                    name: None,
+                    mtu: None,
+                }),
+                ..Default::default()
+            };
+            let runtime = crate::Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish) = std::sync::mpsc::channel();
+            let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tun = runtime.tun.as_ref().unwrap().upgrade().unwrap();
+            tun.ask(AttachHostForTest {
+                host: Box::new(SlowTeardown {
+                    started: Some(started_tx),
+                    finish: Mutex::new(finish),
+                    finished: finished.clone(),
+                }),
+                if_name: "tun0".into(),
+                self_node: fixture_node(),
+            })
+            .await
+            .unwrap();
+            drop(tun);
+            let finish = async {
+                started_rx.await.unwrap();
+                // Fails once the teardown gave up waiting.
+                drop(finish_tx.send(()));
+            };
+            let shutdown = async {
+                let in_time = runtime
+                    .graceful_shutdown(Some(Duration::from_secs(30)))
+                    .await;
+                (in_time, finished.load(std::sync::atomic::Ordering::Acquire))
+            };
+            let (result, ()) = tokio::join!(shutdown, finish);
+            assert_eq!(result, (true, true));
         }
 
         fn peer_state_with(peers: &[&ts_control::Node]) -> Arc<PeerState> {
@@ -10387,7 +10473,8 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), actor.wait_for_shutdown())
+            let stopped = actor.wait_for_shutdown_with_result(|_| ());
+            tokio::time::timeout(Duration::from_secs(10), stopped)
                 .await
                 .expect("a host that cannot take the routes stops the actor");
             assert_eq!(

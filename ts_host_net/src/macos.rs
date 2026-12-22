@@ -6,10 +6,43 @@
 //! Route programming uses the `-interface` form (point-to-point on the TUN).
 //! DNS follows Go v1.106.0 `net/dns/manager_darwin.go`: split DNS is one file per match domain
 //! in `/etc/resolver` (see `resolver(5)`), and a primary resolver is a
-//! `State:/Network/Service/tailscale-rs/DNS` dictionary set with `scutil`. All argv/script
+//! `State:/Network/Service/tailscale-rs-utunN/DNS` dictionary set with `scutil`. All argv/script
 //! construction is factored into pure free functions ([`route_add_argv`], [`route_del_argv`],
 //! [`scutil_set_script`], [`scutil_teardown_script`]), and the resolver directory and the
 //! `scutil` runner are parameters, so tests need no root and touch no system state.
+//!
+//! # Several nodes on one Mac
+//!
+//! Go does not support this: every `tailscaled` uses the same file header and the same `scutil` key
+//! (`manager_darwin.go:43-57,134`), so one that stops or starts takes away the DNS settings of the
+//! others. Here each setting names the TUN interface it belongs to:
+//!
+//! | Setting | Where | Owner |
+//! | --- | --- | --- |
+//! | primary resolver | the key `State:/Network/Service/tailscale-rs-utunN/DNS` | in the name |
+//! | one per match domain | `/etc/resolver/<domain>` | second line, `# Interface utunN` |
+//! | search domains | `/etc/resolver/utunN.search.tailscale` | the same second line |
+//!
+//! All files start with the line `# Added by tailscale-rs`; a file without it is never ours, whatever
+//! its name. Older versions wrote `State:/Network/Service/tailscale-rs/DNS` and resolver files
+//! without the second line; these have no owner.
+//!
+//! From its first settings until it stops, a node holds an exclusive `flock(2)` on
+//! `/var/run/tailscale-rs/node-utunN.lock`. The kernel releases it when the process ends, however it
+//! ends, so a setting is stale exactly when nobody holds the lock of its owner. A setting without an
+//! owner is always stale. An interface with that name proves nothing: macOS gives the name of a
+//! dead node's interface to the next program that asks. Every start and every stop removes what is
+//! stale. All changes, and the look at the locks before them, happen under a second lock,
+//! `dns.lock` in the same directory. A node takes its own lock first. The lock files stay; macOS
+//! empties `/var/run` when it boots.
+//!
+//! A node that stops waits longer for `dns.lock` ([`STOP_LOCK_WAIT`]), because nobody may be left to
+//! try again. The lock of a process that dies is free at once, so only a live process that is stuck
+//! can make it give up. It then still removes its own settings, and what other dead nodes left stays
+//! until the next start or [`clean_up_dns`](crate::clean_up_dns).
+//!
+//! New files are written in the lock directory, which only this user can write to, and renamed into
+//! `/etc/resolver`. Both are on the same file system on macOS.
 
 use core::net::Ipv4Addr;
 use std::{
@@ -18,13 +51,14 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
 
 use crate::{
     HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, primary_and_domains,
-    valid_dns_name,
+    valid_dns_name, valid_if_name,
 };
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
@@ -34,37 +68,211 @@ use crate::{
 const ROUTE_BIN: &str = "/sbin/route";
 /// `scutil(8)` binary path.
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
-/// SCDynamicStore DNS key owned by this fork.
-const DNS_KEY: &str = "State:/Network/Service/tailscale-rs/DNS";
+/// The SCDynamicStore DNS keys of this crate are `{DNS_KEY_PREFIX}-{interface}{DNS_KEY_SUFFIX}`.
+/// Versions before the interface was part of it used one key, without `-{interface}`.
+const DNS_KEY_PREFIX: &str = "State:/Network/Service/tailscale-rs";
+const DNS_KEY_SUFFIX: &str = "/DNS";
 /// Where macOS reads one resolver configuration per domain (`resolver(5)`).
 #[cfg(target_os = "macos")]
 const RESOLVER_DIR: &str = "/etc/resolver";
 /// First line of every resolver file this crate writes. A file without it belongs to someone else
 /// (an administrator, or Go's tailscaled with its `# Added by tailscaled`) and is never changed.
 const RESOLVER_FILE_HEADER: &str = "# Added by tailscale-rs\n";
-/// Made-up domain whose file only carries the search domains (Go `manager_darwin.go:91-107`).
-const SEARCH_FILE: &str = "search.tailscale";
-/// Written first, then renamed onto the real name. The leading dot keeps it apart from every
-/// name [`valid_dns_name`] accepts.
-const TEMP_FILE: &str = ".tailscale-rs.tmp";
+/// Start of the second line, which names the TUN interface the file belongs to. Versions before
+/// this line wrote files without it.
+const RESOLVER_FILE_OWNER: &str = "# Interface ";
+
+/// Where the lock files are, and new resolver files until they are complete. Only root can write
+/// here, or open what is in it.
+const LOCK_DIR: &str = "/var/run/tailscale-rs";
+/// Held for one change of the DNS settings.
+const DNS_LOCK: &str = "dns.lock";
+/// How long to wait for a lock. Another node holds [`DNS_LOCK`] for a few `scutil` calls.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a node that stops waits for [`DNS_LOCK`].
+const STOP_LOCK_WAIT: Duration = Duration::from_secs(30);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// The lock file that the node on `if_name` holds while it runs.
+fn node_lock(if_name: &str) -> String {
+    format!("node-{if_name}.lock")
+}
+
+/// The directory with the lock files, [`LOCK_DIR`] except in tests.
+struct Locks {
+    dir: PathBuf,
+    wait: Duration,
+    stop_wait: Duration,
+    /// Set once a lock was found held.
+    #[cfg(test)]
+    waited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Locks {
+    /// Create the directory, or check that nobody else can change what is in an existing one.
+    fn trusted_dir(&self) -> io::Result<()> {
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true);
+        // Who can open a lock file can hold its lock.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(&self.dir)?;
+        // Does not follow a symlink.
+        let found = fs::symlink_metadata(&self.dir)?;
+        let trusted = found.is_dir();
+        #[cfg(unix)]
+        let trusted = {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: always succeeds and touches no memory.
+            trusted && found.uid() == unsafe { libc::geteuid() } && found.mode() & 0o022 == 0
+        };
+        if trusted {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory that belongs to this user and that nobody else can write to",
+                self.dir.display()
+            ),
+        ))
+    }
+
+    /// How to open a lock file. It does not follow a symlink.
+    fn options() -> fs::OpenOptions {
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        options
+    }
+
+    /// Take the lock `name` within `wait`, and hold it until the returned file is dropped.
+    fn take(&self, name: &str, wait: Duration) -> io::Result<fs::File> {
+        self.trusted_dir()?;
+        let file = Self::options()
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(name))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    #[cfg(test)]
+                    self.waited
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(e) => return Err(io::Error::from(e)),
+            }
+        }
+    }
+
+    /// Whether the node on `if_name` runs. Call it with [`DNS_LOCK`] held. A lock that cannot be
+    /// looked at counts as held, so that no running node loses its settings.
+    fn node_runs(&self, if_name: &str) -> bool {
+        let path = self.dir.join(node_lock(if_name));
+        // Opened for writing, so that a directory is an error.
+        match Self::options().open(&path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(error)) => {
+                    tracing::warn!(path = %path.display(), %error, "could not look at a node lock");
+                    true
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "could not open a node lock");
+                true
+            }
+        }
+    }
+}
+
+/// The SCDynamicStore key for the primary resolver of the node on `if_name`.
+fn dns_key(if_name: &str) -> String {
+    format!("{DNS_KEY_PREFIX}-{if_name}{DNS_KEY_SUFFIX}")
+}
+
+/// Made-up domain whose file only carries the search domains of the node on `if_name` (Go
+/// `manager_darwin.go:91-107` has one, `search.tailscale`).
+fn search_file(if_name: &str) -> String {
+    format!("{if_name}.search.tailscale")
+}
+
+/// The file in [`LOCK_DIR`] that becomes a resolver file of the node on `if_name`.
+fn new_file(if_name: &str) -> String {
+    format!("resolver-{if_name}.new")
+}
+
+/// Which node a DNS setting of this crate belongs to: its TUN interface, or `None` for a setting
+/// written by a version that did not record it.
+type Owner = Option<String>;
+
+/// The owner in a resolver file, after [`RESOLVER_FILE_HEADER`].
+fn file_owner(after_header: &[u8]) -> Owner {
+    let line = after_header
+        .strip_prefix(RESOLVER_FILE_OWNER.as_bytes())?
+        .split(|b| *b == b'\n')
+        .next()?;
+    let name = std::str::from_utf8(line).ok()?;
+    valid_if_name(name).then(|| name.to_owned())
+}
+
+/// The keys of ours in the output of a `scutil` `list`, each with its owner. Its lines are
+/// `  subKey [0] = State:/...`, or `  no keys.`.
+fn listed_dns_keys(output: &str) -> Vec<(String, Owner)> {
+    let owner = |key: &str| -> Option<Owner> {
+        let name = key
+            .strip_prefix(DNS_KEY_PREFIX)?
+            .strip_suffix(DNS_KEY_SUFFIX)?;
+        if name.is_empty() {
+            return Some(None);
+        }
+        let if_name = name.strip_prefix('-')?;
+        valid_if_name(if_name).then(|| Some(if_name.to_owned()))
+    };
+    output
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .filter_map(|(_, key)| Some((key.to_owned(), owner(key)?)))
+        .collect()
+}
 
 /// macOS host-networking implementation.
 ///
 /// Routes are tracked, so [`HostNet::teardown`] (and rollback-on-partial-failure) reverses exactly
-/// what was installed. DNS state is recognised on the host itself, by [`DNS_KEY`] and
-/// [`RESOLVER_FILE_HEADER`], so what a crashed process left behind is removed too.
+/// what was installed. DNS state is recognised on the host itself; see the [module docs](self).
 pub(crate) struct MacOsHostNet {
     /// Route prefixes currently installed in the host FIB by this instance.
     installed_routes: InstalledRoutes,
     /// [`RESOLVER_DIR`], except in tests.
     resolver_dir: PathBuf,
+    locks: Locks,
+    /// Set from the first DNS settings until [`HostNet::teardown`].
+    node: Option<Node>,
+}
+
+/// The interface that this instance has DNS settings for, and its lock.
+struct Node {
+    if_name: String,
+    _lock: fs::File,
 }
 
 /// What is at a path in the resolver directory.
 enum ResolverFile {
     Absent,
     /// A regular file that starts with [`RESOLVER_FILE_HEADER`].
-    Ours(Vec<u8>),
+    Ours {
+        contents: Vec<u8>,
+        owner: Owner,
+    },
     /// Anything else, symlinks included.
     Foreign,
 }
@@ -77,11 +285,15 @@ impl ResolverFile {
                 return Ok(Self::Foreign);
             }
             let contents = fs::read(path)?;
-            Ok(if contents.starts_with(RESOLVER_FILE_HEADER.as_bytes()) {
-                Self::Ours(contents)
-            } else {
-                Self::Foreign
-            })
+            Ok(
+                match contents.strip_prefix(RESOLVER_FILE_HEADER.as_bytes()) {
+                    Some(rest) => Self::Ours {
+                        owner: file_owner(rest),
+                        contents,
+                    },
+                    None => Self::Foreign,
+                },
+            )
         };
         match read() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::Absent),
@@ -94,21 +306,74 @@ impl MacOsHostNet {
     /// Construct an instance that has installed nothing yet. Touches no system state.
     #[cfg(target_os = "macos")]
     pub(crate) fn new() -> Self {
-        Self::with_resolver_dir(RESOLVER_DIR.into())
+        Self::with_host(
+            RESOLVER_DIR.into(),
+            LOCK_DIR.into(),
+            LOCK_WAIT,
+            STOP_LOCK_WAIT,
+        )
     }
 
-    fn with_resolver_dir(resolver_dir: PathBuf) -> Self {
+    fn with_host(
+        resolver_dir: PathBuf,
+        lock_dir: PathBuf,
+        wait: Duration,
+        stop_wait: Duration,
+    ) -> Self {
         Self {
             installed_routes: InstalledRoutes::default(),
             resolver_dir,
+            locks: Locks {
+                dir: lock_dir,
+                wait,
+                stop_wait,
+                #[cfg(test)]
+                waited: Default::default(),
+            },
+            node: None,
         }
     }
 
-    /// Remove the primary resolver and every resolver file of ours, also those of an earlier
-    /// process.
+    /// Take [`DNS_LOCK`] for one change.
+    fn lock_dns(&self, wait: Duration) -> Result<fs::File, HostNetError> {
+        self.locks
+            .take(DNS_LOCK, wait)
+            .map_err(|e| HostNetError::Dns(format!("could not lock the DNS settings: {e}")))
+    }
+
+    /// Remove the DNS settings of every node that no longer runs.
     #[cfg(target_os = "macos")]
     pub(crate) fn clean_up_dns(&self) -> Result<(), HostNetError> {
-        self.remove_dns(&mut run_scutil)
+        self.clean_up_dns_with(run_scutil)
+    }
+
+    fn clean_up_dns_with(
+        &self,
+        mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let _dns_lock = self.lock_dns(self.locks.wait)?;
+        self.remove_stale_dns(&mut run)
+    }
+
+    /// Needs [`DNS_LOCK`]. A failure to remove one setting does not keep the others; the first error
+    /// is returned.
+    fn remove_stale_dns(
+        &self,
+        run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let stale = |owner: &Owner| owner.as_ref().is_none_or(|o| !self.locks.node_runs(o));
+        let keys = run(&scutil_list_script()).and_then(|out| {
+            if !out.status.success() {
+                return check_scutil(out, false);
+            }
+            listed_dns_keys(&String::from_utf8_lossy(&out.stdout))
+                .iter()
+                .filter(|(_, owner)| stale(owner))
+                .map(|(key, _)| remove_key(run, key))
+                .fold(Ok(()), Result::and)
+        });
+        let files = self.remove_resolver_files(stale, |_| false);
+        keys.and(files)
     }
 
     /// Go `manager_darwin.go:60-122`. Only an explicit root entry installs a primary resolver.
@@ -119,12 +384,20 @@ impl MacOsHostNet {
     /// and a newline-delimited `scutil` script. All of them are checked ([`valid_dns_name`]) before
     /// anything is changed. A later failure removes all our DNS settings.
     fn apply_dns_with(
-        &self,
+        &mut self,
         dns: &HostDns,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
         if dns.is_withdrawal() {
-            return self.remove_dns(&mut run);
+            // Not `dns.if_name`: a withdrawal need not name the interface.
+            return self.withdraw_dns(&mut run);
+        }
+        // The name ends up in keys, file names and file contents.
+        if !valid_if_name(&dns.if_name) {
+            return Err(HostNetError::Dns(format!(
+                "invalid interface name: {:?}",
+                dns.if_name
+            )));
         }
         let (primary, match_domains) = primary_and_domains(&dns.match_domains);
         for d in match_domains.iter().chain(&dns.search_domains) {
@@ -132,50 +405,114 @@ impl MacOsHostNet {
                 return Err(HostNetError::Dns(format!("invalid DNS domain: {d:?}")));
             }
         }
+        if self.node.as_ref().is_none_or(|n| n.if_name != dns.if_name) {
+            self.withdraw_dns(&mut run)?;
+            let lock = self
+                .locks
+                .take(&node_lock(&dns.if_name), self.locks.wait)
+                .map_err(|e| {
+                    HostNetError::Dns(format!("could not lock {} as our own: {e}", dns.if_name))
+                })?;
+            self.node = Some(Node {
+                if_name: dns.if_name.clone(),
+                _lock: lock,
+            });
+        }
+        let _dns_lock = self.lock_dns(self.locks.wait)?;
         let result = if primary {
-            run(&scutil_set_script(&dns.nameservers, &dns.search_domains))
+            run(&scutil_set_script(dns))
                 .and_then(|out| check_scutil(out, false))
-                .and_then(|()| self.remove_resolver_files(|_| false))
+                .and_then(|()| self.remove_files_of(&dns.if_name, |_| false))
         } else {
-            remove_primary(&mut run).and_then(|()| self.write_resolver_files(dns, &match_domains))
+            remove_key(&mut run, &dns_key(&dns.if_name))
+                .and_then(|()| self.write_resolver_files(dns, &match_domains))
         };
         if result.is_err()
-            && let Err(e) = self.remove_dns(&mut run)
+            && let Err(e) = self.remove_dns(&dns.if_name, &mut run)
         {
             tracing::warn!(error = %e, "could not remove the DNS settings of a failed apply");
         }
         result
     }
 
-    /// Remove all our DNS settings. A failure to remove one kind does not keep the other.
-    fn remove_dns(
+    /// Remove the DNS settings of this instance. It keeps its lock.
+    fn withdraw_dns(
         &self,
         run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
-        let primary = remove_primary(run);
-        let files = self.remove_resolver_files(|_| false);
+        let Some(node) = &self.node else {
+            return Ok(());
+        };
+        let _dns_lock = self.lock_dns(self.locks.wait)?;
+        self.remove_dns(&node.if_name, run)
+    }
+
+    /// Remove the DNS settings of this instance, and those of nodes that no longer run. Nothing
+    /// changes before [`DNS_LOCK`] is held or [`STOP_LOCK_WAIT`] is over.
+    fn stop_dns_with(
+        &mut self,
+        mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let dns_lock = self.lock_dns(self.locks.stop_wait);
+        if let Err(error) = &dns_lock {
+            tracing::warn!(
+                %error,
+                "removing only this node's DNS settings; call clean_up_dns() to remove \
+                 what nodes that no longer run left behind"
+            );
+        }
+        // Our own go even without the lock: this is the last chance.
+        let own = self
+            .node
+            .take()
+            .map_or(Ok(()), |node| self.remove_dns(&node.if_name, &mut run));
+        let stale = dns_lock.and_then(|_dns_lock| self.remove_stale_dns(&mut run));
+        own.and(stale)
+    }
+
+    /// Remove the DNS settings of the node on `if_name`. A failure to remove one kind does not keep
+    /// the other.
+    fn remove_dns(
+        &self,
+        if_name: &str,
+        run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let primary = remove_key(run, &dns_key(if_name));
+        let files = self.remove_files_of(if_name, |_| false);
         primary.and(files)
     }
 
-    /// Write one file per match domain, plus one for the search domains, and remove our files for
-    /// other domains (Go `manager_darwin.go:71-122`). Names are lowercased: the file system
+    /// Remove the resolver files of the node on `if_name` whose name `keep` does not accept.
+    fn remove_files_of(
+        &self,
+        if_name: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<(), HostNetError> {
+        self.remove_resolver_files(|owner| owner.as_deref() == Some(if_name), keep)
+    }
+
+    /// Write one file per match domain, plus one for the search domains, and remove this node's files
+    /// for other domains (Go `manager_darwin.go:71-122`). Names are lowercased: the file system
     /// ignores case, so two spellings of a domain are one file.
+    ///
+    /// A domain has one file, so the first node to claim it keeps it while that node runs.
     fn write_resolver_files(
         &self,
         dns: &HostDns,
         match_domains: &[String],
     ) -> Result<(), HostNetError> {
+        let head = format!(
+            "{RESOLVER_FILE_HEADER}{RESOLVER_FILE_OWNER}{}\n",
+            dns.if_name
+        );
         let mut files = BTreeMap::new();
         if !dns.search_domains.is_empty() {
             files.insert(
-                SEARCH_FILE.to_owned(),
-                format!(
-                    "{RESOLVER_FILE_HEADER}search {}\n",
-                    dns.search_domains.join(" ")
-                ),
+                search_file(&dns.if_name),
+                format!("{head}search {}\n", dns.search_domains.join(" ")),
             );
         }
-        let mut resolver = RESOLVER_FILE_HEADER.to_owned();
+        let mut resolver = head;
         for ip in &dns.nameservers {
             resolver.push_str(&format!("nameserver {ip}\n"));
         }
@@ -188,26 +525,48 @@ impl MacOsHostNet {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o755);
         dir.create(&self.resolver_dir)?;
+        let other_node = |owner: &Owner| {
+            owner
+                .as_ref()
+                .is_some_and(|o| *o != dns.if_name && self.locks.node_runs(o))
+        };
         for (name, contents) in &files {
-            self.write_resolver_file(name, contents)?;
+            self.write_resolver_file(&dns.if_name, name, contents, other_node)?;
         }
-        self.remove_resolver_files(|name| files.contains_key(&name.to_ascii_lowercase()))
+        self.remove_files_of(&dns.if_name, |name| {
+            files.contains_key(&name.to_ascii_lowercase())
+        })
     }
 
-    /// Put `contents` at `name` in one step: a new file is renamed into place, and neither the
-    /// exclusive create nor the rename follows a symlink. Something at `name` that is not ours
-    /// stays, and its domain keeps the resolver the administrator gave it (Go overwrites it).
-    fn write_resolver_file(&self, name: &str, contents: &str) -> Result<(), HostNetError> {
+    /// Put `contents` at `name` in one step: a new file is renamed into place, and the rename does
+    /// not follow a symlink. Needs [`DNS_LOCK`], and so its trusted directory. Something at `name` that is not ours
+    /// stays, and its domain keeps the resolver the administrator gave it (Go overwrites it). So
+    /// does a file whose owner is an `other_node`.
+    fn write_resolver_file(
+        &self,
+        if_name: &str,
+        name: &str,
+        contents: &str,
+        other_node: impl Fn(&Owner) -> bool,
+    ) -> Result<(), HostNetError> {
         let path = self.resolver_dir.join(name);
         match ResolverFile::at(&path)? {
-            ResolverFile::Ours(current) if current == contents.as_bytes() => return Ok(()),
-            ResolverFile::Ours(_) | ResolverFile::Absent => {}
+            ResolverFile::Ours { owner, .. } if other_node(&owner) => {
+                // Two tailnets always share the reverse zones, so this is not a warning.
+                tracing::debug!(path = %path.display(), ?owner, "another node resolves this domain");
+                return Ok(());
+            }
+            ResolverFile::Ours {
+                contents: current, ..
+            } if current == contents.as_bytes() => return Ok(()),
+            ResolverFile::Ours { .. } | ResolverFile::Absent => {}
             ResolverFile::Foreign => {
                 tracing::warn!(path = %path.display(), "keeping a resolver file that is not ours");
                 return Ok(());
             }
         }
-        let temp = self.resolver_dir.join(TEMP_FILE);
+        let temp = self.locks.dir.join(new_file(if_name));
+        // A process that was killed can have left one.
         remove_if_present(&temp)?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -218,16 +577,20 @@ impl MacOsHostNet {
             .and_then(|mut file| file.write_all(contents.as_bytes()))
             .and_then(|()| fs::rename(&temp, &path));
         if written.is_err() {
-            // Best effort: the rollback and the next write remove it too.
+            // Best effort: the next write removes it too.
             drop(fs::remove_file(&temp));
         }
         Ok(written?)
     }
 
-    /// Remove every resolver file of ours whose name `keep` does not accept
-    /// (Go `manager_darwin.go:258-297`). One that cannot be removed does not keep the others; the
-    /// first error is returned.
-    fn remove_resolver_files(&self, keep: impl Fn(&str) -> bool) -> Result<(), HostNetError> {
+    /// Remove every resolver file of ours whose owner is `removed` and whose name `keep` does not
+    /// accept (Go `manager_darwin.go:258-297`). One that cannot be removed does not keep the
+    /// others; the first error is returned.
+    fn remove_resolver_files(
+        &self,
+        removed: impl Fn(&Owner) -> bool,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<(), HostNetError> {
         let entries = match fs::read_dir(&self.resolver_dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             entries => entries?,
@@ -235,13 +598,13 @@ impl MacOsHostNet {
         let remove = |entry: io::Result<fs::DirEntry>| {
             let entry = entry?;
             let (name, path) = (entry.file_name(), entry.path());
-            let ours = name == TEMP_FILE
-                || (!name.to_str().is_some_and(&keep)
-                    && matches!(ResolverFile::at(&path)?, ResolverFile::Ours(_)));
-            if ours {
-                remove_if_present(&path)
-            } else {
-                Ok(())
+            let name = name.to_str();
+            if name.is_some_and(&keep) {
+                return Ok(());
+            }
+            match ResolverFile::at(&path)? {
+                ResolverFile::Ours { owner, .. } if removed(&owner) => remove_if_present(&path),
+                _ => Ok(()),
             }
         };
         Ok(entries.map(remove).fold(Ok(()), io::Result::and)?)
@@ -256,11 +619,12 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Remove the primary resolver, if there is one (Go `manager_darwin.go:169-180`).
-fn remove_primary(
+/// Remove a primary resolver, if there is one at `key` (Go `manager_darwin.go:169-180`).
+fn remove_key(
     run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
+    key: &str,
 ) -> Result<(), HostNetError> {
-    run(&scutil_teardown_script()).and_then(|out| check_scutil(out, true))
+    run(&scutil_remove_script(key)).and_then(|out| check_scutil(out, true))
 }
 
 /// Family flag for macOS `route(8)` (Go v1.106.0 `wgengine/router/osrouter/router_userspace_bsd.go:96-101`).
@@ -300,10 +664,11 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
 /// Build the `scutil` script that installs the primary resolver, with its search domains
 /// (Go `manager_darwin.go:130-167`).
 ///
-/// `search_domains` must have passed [`valid_dns_name`]: one with a newline could otherwise add
-/// a `scutil` verb of its own.
-fn scutil_set_script(nameservers: &[Ipv4Addr], search_domains: &[String]) -> String {
-    let servers = nameservers
+/// The search domains must have passed [`valid_dns_name`], and the interface name
+/// [`valid_if_name`]: one with a newline could otherwise add a `scutil` verb of its own.
+fn scutil_set_script(dns: &HostDns) -> String {
+    let servers = dns
+        .nameservers
         .iter()
         .map(Ipv4Addr::to_string)
         .collect::<Vec<_>>()
@@ -316,19 +681,24 @@ fn scutil_set_script(nameservers: &[Ipv4Addr], search_domains: &[String]) -> Str
     );
     // An empty SupplementalMatchDomains entry makes this a default resolver.
     script.push_str("d.add SupplementalMatchDomains * \"\"\n");
-    if !search_domains.is_empty() {
+    if !dns.search_domains.is_empty() {
         script.push_str(&format!(
             "d.add SearchDomains * {}\n",
-            search_domains.join(" ")
+            dns.search_domains.join(" ")
         ));
     }
-    script.push_str(&format!("set {DNS_KEY}\nquit\n"));
+    script.push_str(&format!("set {}\nquit\n", dns_key(&dns.if_name)));
     script
 }
 
-/// Build the `scutil` script that removes the DNS dictionary on teardown.
-pub(crate) fn scutil_teardown_script() -> String {
-    format!("open\nremove {DNS_KEY}\nquit\n")
+/// Build the `scutil` script that removes the DNS dictionary at `key`.
+fn scutil_remove_script(key: &str) -> String {
+    format!("open\nremove {key}\nquit\n")
+}
+
+/// Build the `scutil` script that lists our DNS dictionaries; see [`listed_dns_keys`].
+fn scutil_list_script() -> String {
+    format!("open\nlist {DNS_KEY_PREFIX}[^/]*{DNS_KEY_SUFFIX}\nquit\n")
 }
 
 /// Run `route(8)` with `argv`; see [`check_route`].
@@ -428,7 +798,7 @@ impl HostNet for MacOsHostNet {
         self.installed_routes
             .teardown(|iface, net| run_route(&route_del_argv(iface, net), true));
 
-        if let Err(e) = self.apply_dns(&HostDns::default()) {
+        if let Err(e) = self.stop_dns_with(run_scutil) {
             tracing::warn!(error = %e, "could not remove the host DNS settings");
         }
     }
@@ -484,8 +854,15 @@ mod tests {
             self.0.join("resolver")
         }
 
+        /// One node on this Mac. It gives up on a lock at once.
         fn host(&self) -> MacOsHostNet {
-            MacOsHostNet::with_resolver_dir(self.resolver_dir())
+            let locks = self.0.join("locks");
+            MacOsHostNet::with_host(self.resolver_dir(), locks, Duration::ZERO, Duration::ZERO)
+        }
+
+        /// Hold a lock, as another node would.
+        fn hold(&self, name: &str) -> fs::File {
+            self.host().locks.take(name, Duration::ZERO).unwrap()
         }
 
         /// Put a file in the resolver directory, as someone else or an earlier process.
@@ -515,8 +892,12 @@ mod tests {
         }
     }
 
-    const OURS: &str = "# Added by tailscale-rs\nnameserver 100.100.100.100\n";
+    const OURS: &str = "# Added by tailscale-rs\n# Interface utun9\nnameserver 100.100.100.100\n";
     const ADMIN: &str = "# not ours\nnameserver 192.0.2.1\n";
+
+    fn remove_own_key() -> String {
+        scutil_remove_script("State:/Network/Service/tailscale-rs-utun9/DNS")
+    }
 
     fn owned(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
@@ -553,7 +934,7 @@ mod tests {
     /// A `scutil` that has no key of ours and accepts everything.
     fn no_key(script: &str) -> Result<Output, HostNetError> {
         Ok(output(
-            if script == scutil_teardown_script() {
+            if script == remove_own_key() {
                 "No such key\n"
             } else {
                 ""
@@ -562,8 +943,12 @@ mod tests {
         ))
     }
 
+    fn withdrawal() -> HostDns {
+        dns(&[], &[])
+    }
+
     /// Apply `dns` and return the scripts `scutil` got.
-    fn apply(host: &MacOsHostNet, dns: &HostDns) -> Vec<String> {
+    fn apply(host: &mut MacOsHostNet, dns: &HostDns) -> Vec<String> {
         let mut scripts = Vec::new();
         host.apply_dns_with(dns, |script| {
             scripts.push(script.to_owned());
@@ -577,21 +962,24 @@ mod tests {
     #[test]
     fn split_dns_writes_one_file_per_match_domain_and_one_for_search() {
         let dir = TestDir::new();
-        let host = dir.host();
-        apply(&host, &dns(&[], &["example.com", "ts.net"]));
+        let mut host = dir.host();
+        apply(&mut host, &dns(&[], &["example.com", "ts.net"]));
         assert_eq!(
             dir.files(),
             files(&[("example.com", OURS), ("ts.net", OURS)])
         );
 
         // The search domains only expand bare names. The domain that is gone loses its file.
-        apply(&host, &dns(&["tail1.ts.net", "corp.example"], &["ts.net"]));
+        apply(
+            &mut host,
+            &dns(&["tail1.ts.net", "corp.example"], &["ts.net"]),
+        );
         assert_eq!(
             dir.files(),
             files(&[
                 (
-                    "search.tailscale",
-                    "# Added by tailscale-rs\nsearch tail1.ts.net corp.example\n"
+                    "utun9.search.tailscale",
+                    "# Added by tailscale-rs\n# Interface utun9\nsearch tail1.ts.net corp.example\n"
                 ),
                 ("ts.net", OURS),
             ])
@@ -605,7 +993,7 @@ mod tests {
         let mut config = dns(&[], &[]);
         config.match_domains = (0..200).map(|n| format!("d{n}.example")).collect();
         config.match_domains.extend(crate::tailnet_reverse_zones());
-        apply(&dir.host(), &config);
+        apply(&mut dir.host(), &config);
         let written: Vec<_> = dir.files().into_keys().collect();
         let mut want = config.match_domains;
         want.sort();
@@ -621,16 +1009,16 @@ mod tests {
         for config in [zones, dns(&["corp.example"], &[]), dns(&[], &["ts.net"])] {
             let dir = TestDir::new();
             // It only removes a primary resolver (Go TestSetDNSSplitRemovesGlobal).
-            assert_eq!(apply(&dir.host(), &config), [scutil_teardown_script()]);
+            assert_eq!(apply(&mut dir.host(), &config), [remove_own_key()]);
         }
         // A search domain alone gets no nameserver at all.
         let dir = TestDir::new();
-        apply(&dir.host(), &dns(&["corp.example"], &[]));
+        apply(&mut dir.host(), &dns(&["corp.example"], &[]));
         assert_eq!(
             dir.files(),
             files(&[(
-                "search.tailscale",
-                "# Added by tailscale-rs\nsearch corp.example\n"
+                "utun9.search.tailscale",
+                "# Added by tailscale-rs\n# Interface utun9\nsearch corp.example\n"
             )])
         );
     }
@@ -639,39 +1027,37 @@ mod tests {
     #[test]
     fn primary_dns_sets_the_key_and_removes_the_split_files() {
         let dir = TestDir::new();
-        let host = dir.host();
-        apply(&host, &dns(&["corp.example"], &["ts.net"]));
+        let mut host = dir.host();
+        apply(&mut host, &dns(&["corp.example"], &["ts.net"]));
         dir.put("other.example", ADMIN);
         assert_eq!(
-            apply(&host, &primary()),
+            apply(&mut host, &primary()),
             ["open\n\
               d.init\n\
               d.add SearchOrder # 100000\n\
               d.add ServerAddresses * 100.100.100.100\n\
               d.add SupplementalMatchDomains * \"\"\n\
               d.add SearchDomains * corp.example\n\
-              set State:/Network/Service/tailscale-rs/DNS\n\
+              set State:/Network/Service/tailscale-rs-utun9/DNS\n\
               quit\n"]
         );
         assert_eq!(dir.files(), files(&[("other.example", ADMIN)]));
     }
 
-    // Shutdown, and the next start after a crash: a fresh instance removes what an earlier process
-    // left, half-written file included, and nothing else (Go TestRemoveResolverFiles).
+    // Go TestRemoveResolverFiles. The empty config that names no interface counts too.
     #[test]
-    fn withdrawal_removes_only_our_settings_even_from_another_process() {
+    fn withdrawal_removes_only_our_settings() {
         let mut no_nameservers = dns(&["corp.example"], &["ts.net"]);
         no_nameservers.nameservers.clear();
-        for empty in [HostDns::default(), dns(&[], &[]), no_nameservers] {
+        for empty in [withdrawal(), no_nameservers, HostDns::default()] {
             let dir = TestDir::new();
             let go = "# Added by tailscaled\nnameserver 100.100.100.100\n";
-            dir.put("ts.net", OURS);
-            dir.put("search.tailscale", OURS);
-            dir.put(TEMP_FILE, "# Add");
+            let mut host = dir.host();
+            apply(&mut host, &dns(&["corp.example"], &["ts.net"]));
             dir.put("admin.example", ADMIN);
             dir.put("go.example", go);
             dir.put("empty.example", "");
-            assert_eq!(apply(&dir.host(), &empty), [scutil_teardown_script()]);
+            assert_eq!(apply(&mut host, &empty), [remove_own_key()]);
             assert_eq!(
                 dir.files(),
                 files(&[
@@ -686,7 +1072,10 @@ mod tests {
     #[test]
     fn withdrawal_does_not_need_the_resolver_directory() {
         let dir = TestDir::new();
-        apply(&dir.host(), &HostDns::default());
+        let mut host = dir.host();
+        assert!(apply(&mut host, &withdrawal()).is_empty());
+        apply(&mut host, &primary());
+        assert_eq!(apply(&mut host, &withdrawal()), [remove_own_key()]);
         assert!(!dir.resolver_dir().exists());
     }
 
@@ -694,8 +1083,8 @@ mod tests {
     fn a_domain_with_an_administrators_file_keeps_it() {
         let dir = TestDir::new();
         dir.put("corp.example", ADMIN);
-        let host = dir.host();
-        apply(&host, &dns(&[], &["corp.example", "ts.net"]));
+        let mut host = dir.host();
+        apply(&mut host, &dns(&[], &["corp.example", "ts.net"]));
         assert_eq!(
             dir.files(),
             files(&[("corp.example", ADMIN), ("ts.net", OURS)])
@@ -705,8 +1094,11 @@ mod tests {
     #[test]
     fn a_changed_file_is_replaced_and_domain_case_does_not_matter() {
         let dir = TestDir::new();
-        dir.put("ts.net", "# Added by tailscale-rs\nnameserver 192.0.2.7\n");
-        apply(&dir.host(), &dns(&[], &["TS.net", "ts.NET"]));
+        dir.put(
+            "ts.net",
+            "# Added by tailscale-rs\n# Interface utun9\nnameserver 192.0.2.7\n",
+        );
+        apply(&mut dir.host(), &dns(&[], &["TS.net", "ts.NET"]));
         assert_eq!(dir.files(), files(&[("ts.net", OURS)]));
     }
 
@@ -715,7 +1107,7 @@ mod tests {
     fn a_domain_with_an_underscore_gets_its_file() {
         let dir = TestDir::new();
         apply(
-            &dir.host(),
+            &mut dir.host(),
             &dns(&["_sites.corp.example"], &["_msdcs.corp.example"]),
         );
         assert_eq!(
@@ -723,8 +1115,8 @@ mod tests {
             files(&[
                 ("_msdcs.corp.example", OURS),
                 (
-                    "search.tailscale",
-                    "# Added by tailscale-rs\nsearch _sites.corp.example\n"
+                    "utun9.search.tailscale",
+                    "# Added by tailscale-rs\n# Interface utun9\nsearch _sites.corp.example\n"
                 ),
             ])
         );
@@ -735,23 +1127,26 @@ mod tests {
     #[test]
     fn a_dropped_domain_leaves_the_others_and_no_wider_resolver() {
         let dir = TestDir::new();
-        let host = dir.host();
+        let mut host = dir.host();
         let mut some = dns(&[], &["corp.example", "../evil", "ts.net"]);
         assert_eq!(some.drop_invalid_domains(), ["../evil"]);
-        assert_eq!(apply(&host, &some), [scutil_teardown_script()]);
+        assert_eq!(apply(&mut host, &some), [remove_own_key()]);
         assert_eq!(
             dir.files(),
             files(&[("corp.example", OURS), ("ts.net", OURS)])
         );
 
-        let search = "# Added by tailscale-rs\nsearch corp.example\n";
+        let search = "# Added by tailscale-rs\n# Interface utun9\nsearch corp.example\n";
         for (search_domains, left) in [
             (&[][..], files(&[])),
-            (&["corp.example"], files(&[("search.tailscale", search)])),
+            (
+                &["corp.example"],
+                files(&[("utun9.search.tailscale", search)]),
+            ),
         ] {
             let mut only = dns(search_domains, &["../evil"]);
             assert_eq!(only.drop_invalid_domains(), ["../evil"]);
-            assert_eq!(apply(&host, &only), [scutil_teardown_script()]);
+            assert_eq!(apply(&mut host, &only), [remove_own_key()]);
             assert_eq!(dir.files(), left);
         }
     }
@@ -773,7 +1168,7 @@ mod tests {
             "a..evil",
             "evil\0.example",
             "",
-            TEMP_FILE,
+            ".tailscale-rs.tmp",
             "x\nnameserver 192.0.2.66",
             "x\nd.add ServerAddresses * 192.0.2.66",
         ] {
@@ -806,15 +1201,18 @@ mod tests {
         let target = dir.0.join("target");
         fs::write(&target, OURS).unwrap();
         fs::create_dir(dir.resolver_dir()).unwrap();
-        // One in the way of a domain, one in the way of the temporary file, one that is stale.
-        for name in ["corp.example", TEMP_FILE, "old.example"] {
+        // One in the way of a domain, and one that looks stale.
+        for name in ["corp.example", "old.example"] {
             symlink(&target, dir.resolver_dir().join(name)).unwrap();
         }
+        // One in the way of the new file, which is in our own directory.
+        drop(dir.hold(DNS_LOCK));
+        symlink(&target, dir.0.join("locks").join(new_file("utun9"))).unwrap();
         let mut config = dns(&[], &["corp.example", "ts.net"]);
         config.nameservers = vec![Ipv4Addr::new(192, 0, 2, 1)];
-        let host = dir.host();
-        apply(&host, &config);
-        apply(&host, &HostDns::default());
+        let mut host = dir.host();
+        apply(&mut host, &config);
+        apply(&mut host, &withdrawal());
 
         assert_eq!(fs::read_to_string(&target).unwrap(), OURS);
         let mut left: Vec<_> = fs::read_dir(dir.resolver_dir())
@@ -831,12 +1229,12 @@ mod tests {
     #[test]
     fn a_file_is_replaced_not_rewritten() {
         use std::{io::Read as _, os::unix::fs::PermissionsExt as _};
-        let old = "# Added by tailscale-rs\nnameserver 192.0.2.7\n";
+        let old = "# Added by tailscale-rs\n# Interface utun9\nnameserver 192.0.2.7\n";
         let dir = TestDir::new();
         dir.put("ts.net", old);
         let path = dir.resolver_dir().join("ts.net");
         let mut reader = fs::File::open(&path).unwrap();
-        apply(&dir.host(), &dns(&[], &["ts.net"]));
+        apply(&mut dir.host(), &dns(&[], &["ts.net"]));
         let mut seen = String::new();
         reader.read_to_string(&mut seen).unwrap();
         assert_eq!(seen, old);
@@ -851,8 +1249,8 @@ mod tests {
     fn a_failed_primary_install_is_removed() {
         for (stdout, stderr) in [("No such key", ""), ("", "Access denied")] {
             let dir = TestDir::new();
-            let host = dir.host();
-            apply(&host, &dns(&[], &["ts.net"]));
+            let mut host = dir.host();
+            apply(&mut host, &dns(&[], &["ts.net"]));
             let mut scripts = Vec::new();
             let result = host.apply_dns_with(&primary(), |script| {
                 scripts.push(script.to_owned());
@@ -864,7 +1262,7 @@ mod tests {
             });
             assert!(matches!(result, Err(HostNetError::Dns(_))));
             assert_eq!(scripts.len(), 2);
-            assert_eq!(scripts[1], scutil_teardown_script());
+            assert_eq!(scripts[1], remove_own_key());
             assert!(dir.files().is_empty());
         }
     }
@@ -873,8 +1271,9 @@ mod tests {
     fn a_failed_split_install_is_removed() {
         let dir = TestDir::new();
         dir.put("a.example", OURS);
-        // A directory in the way of the temporary file: the write fails.
-        fs::create_dir(dir.resolver_dir().join(TEMP_FILE)).unwrap();
+        // A directory in the way of the new file: the write fails.
+        drop(dir.hold(DNS_LOCK));
+        fs::create_dir(dir.0.join("locks").join(new_file("utun9"))).unwrap();
         let mut scripts = 0;
         let result = dir
             .host()
@@ -892,15 +1291,12 @@ mod tests {
     #[test]
     fn a_failed_key_removal_is_reported_and_can_be_retried() {
         let dir = TestDir::new();
-        dir.put("ts.net", OURS);
-        let host = dir.host();
-        let result = host.apply_dns_with(&HostDns::default(), |_| Ok(output("Access denied", "")));
+        let mut host = dir.host();
+        apply(&mut host, &dns(&[], &["ts.net"]));
+        let result = host.apply_dns_with(&withdrawal(), |_| Ok(output("Access denied", "")));
         assert!(matches!(result, Err(HostNetError::Dns(_))));
         assert!(dir.files().is_empty());
-        assert_eq!(
-            apply(&host, &HostDns::default()),
-            [scutil_teardown_script()]
-        );
+        assert_eq!(apply(&mut host, &withdrawal()), [remove_own_key()]);
     }
 
     #[test]
@@ -969,10 +1365,390 @@ mod tests {
     }
 
     #[test]
-    fn scutil_teardown_script_exact() {
+    fn scutil_remove_script_exact() {
         assert_eq!(
-            scutil_teardown_script(),
-            "open\nremove State:/Network/Service/tailscale-rs/DNS\nquit\n"
+            scutil_remove_script(&dns_key("utun9")),
+            "open\nremove State:/Network/Service/tailscale-rs-utun9/DNS\nquit\n"
         );
+    }
+
+    const OTHER: &str = "# Added by tailscale-rs\n# Interface utun5\nnameserver 100.100.100.100\n";
+
+    fn on(if_name: &str, mut config: HostDns) -> HostDns {
+        config.if_name = if_name.to_owned();
+        config
+    }
+
+    // Two nodes on one Mac: each changes and removes only its own settings.
+    #[test]
+    fn one_nodes_stop_leaves_the_others_settings() {
+        let dir = TestDir::new();
+        let (mut five, mut nine) = (dir.host(), dir.host());
+        apply(
+            &mut five,
+            &on(
+                "utun5",
+                dns(&["five.example"], &["five.example", "shared.example"]),
+            ),
+        );
+        let of_five = files(&[
+            ("five.example", OTHER),
+            ("shared.example", OTHER),
+            (
+                "utun5.search.tailscale",
+                "# Added by tailscale-rs\n# Interface utun5\nsearch five.example\n",
+            ),
+        ]);
+        assert_eq!(dir.files(), of_five);
+
+        // The second node gets its own domains, and the first keeps the one both want.
+        apply(&mut nine, &dns(&[], &["nine.example", "shared.example"]));
+        let mut both = of_five.clone();
+        both.insert("nine.example".to_owned(), OURS.to_owned());
+        assert_eq!(dir.files(), both);
+
+        // A primary resolver, and then the stop, of the second node touch only its settings.
+        let scripts = apply(&mut nine, &primary());
+        assert!(scripts[0].ends_with("set State:/Network/Service/tailscale-rs-utun9/DNS\nquit\n"));
+        assert_eq!(dir.files(), of_five);
+        assert_eq!(
+            stop(&mut nine, &["utun5"]),
+            [remove_own_key(), scutil_list_script()]
+        );
+        assert_eq!(dir.files(), of_five);
+
+        // With the first node gone, its domains are free, although it never cleaned up.
+        drop(five);
+        apply(&mut nine, &dns(&[], &["shared.example"]));
+        assert_eq!(dir.files()["shared.example"], OURS);
+    }
+
+    /// Stop `host` while `scutil` has the keys of `interfaces`, and return the scripts it got.
+    fn stop(host: &mut MacOsHostNet, interfaces: &[&str]) -> Vec<String> {
+        let mut scripts = Vec::new();
+        host.stop_dns_with(|script| {
+            scripts.push(script.to_owned());
+            if script == scutil_list_script() {
+                let keys = interfaces.iter().enumerate();
+                let list = keys.map(|(n, i)| format!("  subKey [{n}] = {}\n", dns_key(i)));
+                return Ok(output(&list.collect::<String>(), ""));
+            }
+            Ok(output("", ""))
+        })
+        .unwrap();
+        scripts
+    }
+
+    // Two nodes, the first with a primary resolver. It is killed, and then the second stops: nobody
+    // is left to remove the settings of the first later.
+    #[test]
+    fn the_last_stop_removes_what_a_killed_node_left() {
+        let dir = TestDir::new();
+        let (mut five, mut nine) = (dir.host(), dir.host());
+        apply(&mut five, &on("utun5", primary()));
+        apply(&mut nine, &dns(&[], &["nine.example"]));
+        dir.put("five.example", OTHER);
+        let own = remove_own_key();
+        let list = scutil_list_script();
+        let killed = five.node.take();
+        drop(killed);
+        assert_eq!(
+            stop(&mut nine, &["utun5"]),
+            [own, list, scutil_remove_script(&dns_key("utun5"))]
+        );
+        assert!(dir.files().is_empty());
+        assert!(!nine.locks.node_runs("utun9"));
+    }
+
+    // While another node changes the settings, neither an install nor a clean-up touches them.
+    #[test]
+    fn changes_wait_for_each_other() {
+        let dir = TestDir::new();
+        dir.put("dead.example", OTHER);
+        let before = dir.files();
+        let mut host = dir.host();
+        apply(&mut host, &withdrawal());
+        let changing = dir.hold(DNS_LOCK);
+        let no_scutil = |script: &str| -> Result<Output, HostNetError> { panic!("ran {script}") };
+        assert!(host.clean_up_dns_with(no_scutil).is_err());
+        assert!(host.apply_dns_with(&primary(), no_scutil).is_err());
+        assert!(
+            host.apply_dns_with(&dns(&[], &["ts.net"]), no_scutil)
+                .is_err()
+        );
+        assert!(host.apply_dns_with(&withdrawal(), no_scutil).is_err());
+        assert_eq!(dir.files(), before);
+
+        // With time to wait, it goes on as soon as the other one is done.
+        host.locks.wait = LOCK_WAIT;
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| apply(&mut host, &dns(&[], &["ts.net"])));
+            drop(changing);
+            install.join().unwrap();
+        });
+        assert_eq!(dir.files()["ts.net"], OURS);
+    }
+
+    // A node was killed, and the last other one stops while a clean-up is under way. The stop changes
+    // nothing until that ends, and then finishes the work.
+    #[test]
+    fn the_last_stop_waits_for_a_change_by_another_process() {
+        let dir = TestDir::new();
+        let mut nine = dir.host();
+        apply(&mut nine, &dns(&[], &["nine.example"]));
+        dir.put("five.example", OTHER);
+        let before = dir.files();
+        nine.locks.stop_wait = STOP_LOCK_WAIT;
+        let waited = nine.locks.waited.clone();
+        let changing = dir.hold(DNS_LOCK);
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| stop(&mut nine, &["utun5"]));
+            while !waited.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(!stopping.is_finished(), "it did not wait");
+                std::thread::yield_now();
+            }
+            assert_eq!(dir.files(), before);
+            drop(changing);
+            assert_eq!(
+                stopping.join().unwrap(),
+                [
+                    remove_own_key(),
+                    scutil_list_script(),
+                    scutil_remove_script(&dns_key("utun5"))
+                ]
+            );
+        });
+        assert!(dir.files().is_empty());
+    }
+
+    // The other process is alive but stuck.
+    #[test]
+    fn a_stop_that_never_gets_the_lock_removes_its_own_settings() {
+        let dir = TestDir::new();
+        let mut nine = dir.host();
+        apply(&mut nine, &dns(&[], &["nine.example"]));
+        dir.put("five.example", OTHER);
+        let before = dir.files();
+        nine.locks.stop_wait = LOCK_RETRY * 3;
+        let _stuck = dir.hold(DNS_LOCK);
+        let started = Instant::now();
+        let mut scripts = Vec::new();
+        let result = nine.stop_dns_with(|script| {
+            assert!(started.elapsed() >= LOCK_RETRY * 3, "too early");
+            assert_eq!(dir.files(), before);
+            scripts.push(script.to_owned());
+            Ok(output("", ""))
+        });
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
+        assert_eq!(scripts, [remove_own_key()]);
+        assert_eq!(dir.files(), files(&[("five.example", OTHER)]));
+        assert!(!dir.host().locks.node_runs("utun9"));
+    }
+
+    // Only the header makes a file ours.
+    #[test]
+    fn a_file_is_not_ours_by_its_name() {
+        let dir = TestDir::new();
+        let names = [
+            ".tailscale-rs.tmp",
+            ".tailscale-rs.admin.tmp",
+            ".tailscale-rs.utun9.tmp",
+            "utun9.search.tailscale",
+        ];
+        for name in names {
+            dir.put(name, ADMIN);
+        }
+        let before = dir.files();
+        let mut host = dir.host();
+        host.clean_up_dns_with(|_| Ok(output("", ""))).unwrap();
+        apply(&mut host, &dns(&["corp.example"], &["ts.net"]));
+        stop(&mut host, &[]);
+        assert_eq!(dir.files(), before);
+    }
+
+    // Who can write to the lock directory can take away the settings of any node.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_directory_others_control_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let refused = |dir: &TestDir, what: &str| {
+            dir.put("dead.example", OTHER);
+            let before = dir.files();
+            let mut host = dir.host();
+            let no_scutil =
+                |script: &str| -> Result<Output, HostNetError> { panic!("ran {script}") };
+            let clean_up = host.clean_up_dns_with(no_scutil);
+            let install = host.apply_dns_with(&dns(&[], &["ts.net"]), no_scutil);
+            for result in [clean_up, install] {
+                let error = result.expect_err(what).to_string();
+                assert!(
+                    error.contains("nobody else can write to"),
+                    "{what}: {error}"
+                );
+            }
+            assert_eq!(dir.files(), before, "{what}");
+        };
+        for mode in [0o720, 0o702, 0o777] {
+            let dir = TestDir::new();
+            let locks = dir.0.join("locks");
+            fs::create_dir(&locks).unwrap();
+            fs::set_permissions(&locks, fs::Permissions::from_mode(mode)).unwrap();
+            refused(&dir, &format!("{mode:o}"));
+        }
+        let dir = TestDir::new();
+        let elsewhere = dir.0.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&elsewhere, dir.0.join("locks")).unwrap();
+        refused(&dir, "a symlink");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // The root directory belongs to somebody else, unless the tests run as root.
+        // SAFETY: always succeeds and touches no memory.
+        if unsafe { libc::geteuid() } != 0 {
+            let mut locks = dir.host().locks;
+            locks.dir = "/".into();
+            assert!(locks.trusted_dir().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_files_are_opened_without_following_a_symlink() {
+        let dir = TestDir::new();
+        let mut host = dir.host();
+        apply(&mut host, &withdrawal());
+        drop(dir.hold(DNS_LOCK));
+        let target = dir.0.join("target");
+        fs::write(&target, "").unwrap();
+        for name in ["node-utun5.lock", "node-utun9.lock"] {
+            std::os::unix::fs::symlink(&target, dir.0.join("locks").join(name)).unwrap();
+        }
+        // A node whose lock cannot be looked at keeps its settings.
+        assert!(host.locks.node_runs("utun5"));
+        let result = host.apply_dns_with(&dns(&[], &["ts.net"]), |script| panic!("ran {script}"));
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
+    }
+
+    // The old owner of an interface name may still be on its way out.
+    #[test]
+    fn settings_need_the_lock_of_the_interface() {
+        let dir = TestDir::new();
+        let mut host = dir.host();
+        let leaving = dir.hold(&node_lock("utun9"));
+        let result = host.apply_dns_with(&dns(&[], &["ts.net"]), |script| panic!("ran {script}"));
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
+        assert!(dir.files().is_empty());
+        drop(leaving);
+        apply(&mut host, &dns(&[], &["ts.net"]));
+        // Held from here on, also without settings.
+        apply(&mut host, &withdrawal());
+        assert!(host.locks.node_runs("utun9"));
+        drop(host);
+        assert!(!dir.host().locks.node_runs("utun9"));
+    }
+
+    #[test]
+    fn a_node_whose_lock_cannot_be_opened_counts_as_running() {
+        let dir = TestDir::new();
+        dir.put("ts.net", OTHER);
+        drop(dir.hold(DNS_LOCK));
+        fs::create_dir(dir.0.join("locks").join(node_lock("utun5"))).unwrap();
+        let mut host = dir.host();
+        apply(&mut host, &dns(&[], &["ts.net", "nine.example"]));
+        let both = files(&[("nine.example", OURS), ("ts.net", OTHER)]);
+        assert_eq!(dir.files(), both);
+        host.clean_up_dns_with(|_| Ok(output("", ""))).unwrap();
+        assert_eq!(dir.files(), both);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_open_the_locks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new();
+        let _held = dir.hold(DNS_LOCK);
+        for (path, want) in [("locks", 0o700), ("locks/dns.lock", 0o600)] {
+            let mode = fs::metadata(dir.0.join(path)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, want, "{path}");
+        }
+    }
+
+    // The next start after a crash: the settings of nodes that no longer run go, and so do those of
+    // versions that did not name the interface. A running node keeps its settings.
+    #[test]
+    fn clean_up_removes_only_the_settings_of_nodes_that_are_gone() {
+        let old = "# Added by tailscale-rs\nnameserver 100.100.100.100\n";
+        let odd = "# Added by tailscale-rs\n# Interface ../x\nnameserver 100.100.100.100\n";
+        let dir = TestDir::new();
+        for (name, contents) in [
+            ("live.example", OTHER),
+            ("dead.example", OURS),
+            ("old.example", old),
+            // Left by an older version that was killed.
+            (".tailscale-rs.tmp", old),
+            ("odd.example", odd),
+            ("admin.example", ADMIN),
+        ] {
+            dir.put(name, contents);
+        }
+        let _runs = dir.hold(&node_lock("utun5"));
+        // Its process ended, and the file stays.
+        drop(dir.hold(&node_lock("utun9")));
+        let mut scripts = Vec::new();
+        dir.host()
+            .clean_up_dns_with(|script| {
+                scripts.push(script.to_owned());
+                Ok(output(
+                    if script == scutil_list_script() {
+                        "  subKey [0] = State:/Network/Service/tailscale-rs/DNS\n  \
+                         subKey [1] = State:/Network/Service/tailscale-rs-utun5/DNS\n  \
+                         subKey [2] = State:/Network/Service/tailscale-rs-utun9/DNS\n  \
+                         subKey [3] = State:/Network/Service/tailscale-rsx/DNS\n"
+                    } else {
+                        ""
+                    },
+                    "",
+                ))
+            })
+            .unwrap();
+        assert_eq!(
+            scripts,
+            [
+                scutil_list_script(),
+                scutil_remove_script("State:/Network/Service/tailscale-rs/DNS"),
+                remove_own_key(),
+            ]
+        );
+        assert_eq!(
+            dir.files(),
+            files(&[("admin.example", ADMIN), ("live.example", OTHER),])
+        );
+    }
+
+    #[test]
+    fn clean_up_without_leftovers_only_looks() {
+        let dir = TestDir::new();
+        let mut scripts = Vec::new();
+        dir.host()
+            .clean_up_dns_with(|script| {
+                scripts.push(script.to_owned());
+                Ok(output("  no keys.\n", ""))
+            })
+            .unwrap();
+        assert_eq!(scripts, [scutil_list_script()]);
+    }
+
+    #[test]
+    fn an_interface_name_that_is_not_safe_is_refused() {
+        for name in ["", "../x", "utun9\nremove x"] {
+            let dir = TestDir::new();
+            let result = dir
+                .host()
+                .apply_dns_with(&on(name, dns(&[], &["ts.net"])), |script| {
+                    panic!("{name:?} ran scutil: {script}")
+                });
+            assert!(matches!(result, Err(HostNetError::Dns(_))), "{name:?}");
+            assert!(dir.files().is_empty());
+        }
     }
 }
