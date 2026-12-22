@@ -45,6 +45,8 @@ pub(crate) enum Retirement {
         gateway: Gateway,
         proto: Proto,
     },
+    /// A permanent UPnP rule on a gone or refusing router was parked outside `MAX_OWNED`.
+    ParkedPermanent,
 }
 
 #[derive(Debug)]
@@ -167,8 +169,12 @@ impl OwnershipModel {
                     }
                     Retirement::Delete { matched } => assert!(*matched, "unacknowledged delete"),
                     Retirement::Expiry { observed_at } => assert!(
-                        entry.router_expiry() <= *observed_at,
+                        !entry.is_permanent() && entry.router_expiry() <= *observed_at,
                         "requested lifetime/trust expiry is not proven router expiry"
+                    ),
+                    Retirement::ParkedPermanent => assert!(
+                        entry.is_permanent(),
+                        "only permanent UPnP rules may be parked outside admission slots"
                     ),
                     Retirement::Reset {
                         observation,

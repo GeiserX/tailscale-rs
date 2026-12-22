@@ -622,14 +622,31 @@ pub(crate) async fn map_upnp_with_evidence<T: PxpTransport>(
     })
 }
 
-/// Delete a UPnP-IGD UDP mapping via SOAP `DeletePortMapping`.
+/// Delete a UPnP-IGD UDP mapping via SOAP `DeletePortMapping` within `deadline`.
 pub(crate) async fn delete_upnp<T: PxpTransport>(
     t: &T,
     service: &upnp::ServiceEndpoint,
     external_port: NonZeroU16,
+    deadline: Instant,
 ) -> Result<(), MapError> {
-    let dl = Instant::now() + upnp::SOAP_TIMEOUT;
-    upnp::delete_mapping(t, service, external_port, dl)
+    upnp::delete_mapping(t, service, external_port, deadline)
+        .await
+        .map_err(|e| match e {
+            upnp::UpnpError::Cap(c) => MapError::Cap(c),
+            other => MapError::Upnp(other),
+        })
+}
+
+/// Verify ownership via `GetSpecificPortMappingEntry` and delete a non-current confirmed UPnP
+/// mapping within `deadline`.
+pub(crate) async fn verify_and_delete_upnp_specific<T: PxpTransport>(
+    t: &T,
+    service: &upnp::ServiceEndpoint,
+    external_port: NonZeroU16,
+    internal_port: NonZeroU16,
+    deadline: Instant,
+) -> Result<(), MapError> {
+    upnp::verify_and_delete_specific(t, service, external_port, internal_port, deadline)
         .await
         .map_err(|e| match e {
             upnp::UpnpError::Cap(c) => MapError::Cap(c),

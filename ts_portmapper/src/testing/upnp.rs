@@ -26,6 +26,7 @@ use crate::{
 };
 
 type SoapHandler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+type RuleTable = Arc<Mutex<Vec<(u16, u16, String, String)>>>;
 
 struct FakeUpnpServer {
     ssdp_addr: SocketAddr,
@@ -147,6 +148,15 @@ async fn handle_http_conn(
     } else {
         (404, "not found".to_owned())
     };
+    if status == 1 {
+        // Simulate a dead/hanging gateway without blocking a Tokio worker thread.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        return;
+    }
+    if status == 0 {
+        // Simulate a lost HTTP response (connection closed after the router handled the request).
+        return;
+    }
 
     let status_text = match status {
         200 => "OK",
@@ -843,5 +853,1127 @@ async fn select_best_service_matches_go_priority() {
         }
         pxp.shutdown().await;
         srv.shutdown();
+    }
+}
+
+fn resp_specific_entry(internal_port: u16, internal_client: &str, desc: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetSpecificPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{internal_client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{desc}</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse></s:Body></s:Envelope>"#
+    )
+}
+
+fn parse_xml_u16(body: &str, tag: &str) -> Option<u16> {
+    let open = format!("<{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find('<')?;
+    body[start..start + end].parse().ok()
+}
+
+async fn settle_client(c: &Client<TestCap>) {
+    wait_for("client tasks to settle", || {
+        !c.attempt_in_flight() && c.reap() == 0
+    })
+    .await;
+}
+
+/// Box 1: a router that only accepts permanent leases (SOAP 725 -> lease 0) must not have its
+/// ledger entry expire locally without sending `DeletePortMapping`.
+#[tokio::test]
+async fn permanent_lease_survives_local_expiry_and_is_deleted() {
+    let deleted_ports: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_ports_c = deleted_ports.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.77")),
+            "AddPortMapping" => {
+                if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                } else {
+                    (200, RESP_ADD_OK.to_owned())
+                }
+            }
+            "GetSpecificPortMappingEntry" => (
+                200,
+                resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap"),
+            ),
+            "DeletePortMapping" => {
+                if let Some(p) = parse_xml_u16(body, "NewExternalPort") {
+                    deleted_ports_c.lock().unwrap().push(p);
+                }
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected SOAP action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:perm-life::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+
+    let (client, rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    wait_for("permanent UPnP mapping", || rx.borrow().mapping.is_some()).await;
+    let mapped_port = rx.borrow().mapping.unwrap().external.port();
+
+    clock.advance(Duration::from_secs(7300));
+    assert!(client.expire_if_due());
+    assert!(rx.borrow().mapping.is_none());
+    assert_eq!(
+        client.owned_rules(),
+        1,
+        "permanent UPnP rule must not retire on local expiry without DeletePortMapping"
+    );
+
+    assert_eq!(client.cleanup().await, 1);
+    assert_eq!(*deleted_ports.lock().unwrap(), vec![mapped_port]);
+    assert_eq!(client.owned_rules(), 0);
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Box 5: a renewal that switches to another WAN service verifies and deletes the rule created on
+/// the first WAN service, and SOAP 714 (shared table already deleted) counts as acknowledged.
+#[tokio::test]
+async fn renewal_switching_wan_service_deletes_both_services() {
+    let prefer_second = Arc::new(AtomicBool::new(false));
+    let svc1_deleted: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let svc2_deleted: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let p1 = prefer_second.clone();
+    let d1 = svc1_deleted.clone();
+    let p2 = prefer_second.clone();
+    let d2 = svc2_deleted.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/upnp/control/yomkmsnooi/wanipconn-1".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetStatusInfo" => {
+                if p1.load(Ordering::SeqCst) {
+                    (200, resp_status("Disconnected"))
+                } else {
+                    (200, resp_status("Connected"))
+                }
+            }
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.11")),
+            "AddPortMapping" => (200, RESP_ADD_OK.to_owned()),
+            "GetSpecificPortMappingEntry" => (
+                200,
+                resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap"),
+            ),
+            "DeletePortMapping" => {
+                if let Some(port) = parse_xml_u16(body, "NewExternalPort") {
+                    d1.lock().unwrap().push(port);
+                }
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action on svc1: {other}"),
+        }),
+    );
+    control.insert(
+        "/upnp/control/xstnsgeuyh/wanipconn-7".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetStatusInfo" => {
+                if p2.load(Ordering::SeqCst) {
+                    (200, resp_status("Connected"))
+                } else {
+                    (200, resp_status("Disconnected"))
+                }
+            }
+            "GetExternalIPAddress" => (200, resp_ext_ip("203.0.113.22")),
+            "AddPortMapping" => (200, RESP_ADD_OK.to_owned()),
+            "DeletePortMapping" => {
+                if let Some(port) = parse_xml_u16(body, "NewExternalPort") {
+                    d2.lock().unwrap().push(port);
+                }
+                (500, resp_fault(714, "NoSuchEntryInArray"))
+            }
+            other => panic!("unexpected action on svc2: {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TWO_SVC_ROOT_DESC.to_owned(),
+        "uuid:dual-wan::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+
+    let (client, rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    wait_for("first WAN mapping", || rx.borrow().mapping.is_some()).await;
+    let first = rx.borrow().mapping.unwrap();
+    assert_eq!(*first.external.ip(), Ipv4Addr::new(198, 51, 100, 11));
+
+    prefer_second.store(true, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(3700));
+    let _ = client.tick().await;
+    wait_for("renewed on second WAN", || {
+        rx.borrow()
+            .mapping
+            .is_some_and(|m| *m.external.ip() == Ipv4Addr::new(203, 0, 113, 22))
+    })
+    .await;
+    let second = rx.borrow().mapping.unwrap();
+
+    client.close(Duration::from_secs(2)).await;
+    assert_eq!(*svc1_deleted.lock().unwrap(), vec![first.external.port()]);
+    assert_eq!(*svc2_deleted.lock().unwrap(), vec![second.external.port()]);
+    assert_eq!(client.owned_rules(), 0);
+
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Major 1 (`rv1`): permanent UPnP rules on four gone networks must be parked outside the four
+/// admission slots so a fifth network can still map.
+#[tokio::test]
+async fn parked_permanent_rules_do_not_starve_fifth_network() {
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(|action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                } else {
+                    (200, RESP_ADD_OK.to_owned())
+                }
+            }
+            "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rv1::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    let lookup = ScriptedLookup::new(test_gw());
+    let clock = ManualClock::new();
+    let (client, rx) = Client::new(Config {
+        lookup: lookup.clone(),
+        caps: caps.clone(),
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    for k in 1..=5u8 {
+        let gw = Gateway {
+            gw: Ipv4Addr::new(192, 168, k, 1),
+            self_ip: Ipv4Addr::new(192, 168, k, 20),
+            ..test_gw()
+        };
+        caps.add(gw.gw, pxp_router.endpoint());
+        caps.set_upnp_ssdp(gw.gw, Some(upnp_srv.ssdp_addr));
+        lookup.set(gw);
+        clock.advance(Duration::from_secs(700));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        assert!(
+            rx.borrow().mapping.is_some(),
+            "network {k} must obtain a mapping"
+        );
+        if k < 5 {
+            lookup.set_no_route();
+            let _ = client.check_network().await;
+        }
+    }
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Major 1 (`rv9`): a refusing permanent UPnP router must not block NAT-PMP after UPnP is turned
+/// off and fast delete retries are exhausted.
+#[tokio::test]
+async fn refusing_permanent_upnp_does_not_block_pmp_when_upnp_disabled() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let broken_c = broken.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                } else {
+                    (200, RESP_ADD_OK.to_owned())
+                }
+            }
+            _ if broken_c.load(Ordering::SeqCst) => (500, "oops".to_owned()),
+            "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rv9::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let quiet_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+    let pmp_router = FakeRouter::start(RouterOptions {
+        pmp: true,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, quiet_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps: caps.clone(),
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    assert_eq!(rx.borrow().mapping.unwrap().proto, Proto::Upnp);
+
+    // Router stops answering deletes; NAT-PMP becomes available; UPnP is turned off.
+    broken.store(true, Ordering::SeqCst);
+    caps.add(GW, pmp_router.endpoint());
+    client.drop_cached_net();
+    client.set_upnp_enabled(false);
+    // Force expiry of local UPnP trust (and orphan it) then run ticks until NAT-PMP maps.
+    clock.advance(Duration::from_secs(7300));
+    assert!(client.expire_if_due());
+    for _ in 0..8 {
+        clock.advance(Duration::from_secs(60));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        if rx.borrow().mapping.is_some_and(|m| m.proto == Proto::Pmp) {
+            break;
+        }
+    }
+    assert_eq!(
+        rx.borrow().mapping.map(|m| m.proto),
+        Some(Proto::Pmp),
+        "NAT-PMP must map once refusing permanent UPnP rule is parked"
+    );
+
+    client.close(Duration::from_secs(1)).await;
+    quiet_router.shutdown().await;
+    pmp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Major 2 (`rv8`): a finite UPnP target from before a network-down expires when its lease ends,
+/// so `close()` deletes our current mapping and never deletes another device's rule on the old
+/// port.
+#[tokio::test]
+async fn expired_finite_target_never_deletes_foreign_device_rule() {
+    let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+    let t_c = table.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                let int = parse_xml_u16(body, "NewInternalPort").unwrap();
+                let mut t = t_c.lock().unwrap();
+                t.retain(|x| x.0 != ext);
+                t.push((
+                    ext,
+                    int,
+                    "192.168.1.20".to_owned(),
+                    "tailscale-portmap".to_owned(),
+                ));
+                (200, RESP_ADD_OK.to_owned())
+            }
+            "GetSpecificPortMappingEntry" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                    Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                }
+            }
+            "DeletePortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| x.0 != ext);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rv8::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    let old_port = rx.borrow().mapping.unwrap().external.port();
+
+    // Network down and back up: creates a new mapping (new random port).
+    client.note_network_down();
+    clock.advance(Duration::from_secs(60));
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    let live_port = rx.borrow().mapping.unwrap().external.port();
+
+    // Advance well past old_port's 7200 s lease while renewing live_port.
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(3700));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+    }
+
+    // Another device ("console") takes old_port after our lease expired.
+    if old_port != live_port {
+        let mut t = table.lock().unwrap();
+        t.retain(|x| x.0 != old_port);
+        t.push((
+            old_port,
+            3074,
+            "192.168.1.99".to_owned(),
+            "console".to_owned(),
+        ));
+    }
+
+    client.close(Duration::from_secs(1)).await;
+    let remaining = table.lock().unwrap().clone();
+    assert!(
+        !remaining.iter().any(|x| x.3 == "tailscale-portmap"),
+        "our current mapping must be deleted on close"
+    );
+    if old_port != live_port {
+        assert!(
+            remaining.iter().any(|x| x.3 == "console"),
+            "console rule on expired old port must survive close"
+        );
+    }
+
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Major 3 & Minor 3 (`rw2`): `close()` deletes the current mapping first so a dead old WAN
+/// service cannot exhaust the shutdown budget, and a cleanup pass with multiple dead targets
+/// stays bounded to ~SOAP_TIMEOUT (3 s).
+#[tokio::test]
+async fn close_deletes_current_mapping_before_dead_old_service_and_bounds_cleanup() {
+    let ta: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let tb: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let up_a = Arc::new(AtomicBool::new(true));
+    let hang_a = Arc::new(AtomicBool::new(false));
+    let hang_b = Arc::new(AtomicBool::new(false));
+
+    let mk_svc = |t: Arc<Mutex<Vec<u16>>>, up: Arc<AtomicBool>, hang: Arc<AtomicBool>| -> SoapHandler {
+        Arc::new(move |action, body| match action {
+            "GetStatusInfo" => (
+                200,
+                resp_status(if up.load(Ordering::SeqCst) {
+                    "Connected"
+                } else {
+                    "Disconnected"
+                }),
+            ),
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                t.lock()
+                    .unwrap()
+                    .push(parse_xml_u16(body, "NewExternalPort").unwrap());
+                (200, RESP_ADD_OK.to_owned())
+            }
+            "GetSpecificPortMappingEntry" | "DeletePortMapping" => {
+                if hang.load(Ordering::SeqCst) {
+                    return (1, String::new());
+                }
+                let p = parse_xml_u16(body, "NewExternalPort").unwrap();
+                if action == "GetSpecificPortMappingEntry" {
+                    if t.lock().unwrap().contains(&p) {
+                        (
+                            200,
+                            resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap"),
+                        )
+                    } else {
+                        (500, resp_fault(714, "NoSuchEntryInArray"))
+                    }
+                } else {
+                    t.lock().unwrap().retain(|x| *x != p);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+            }
+            other => panic!("unexpected action {other}"),
+        })
+    };
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/upnp/control/yomkmsnooi/wanipconn-1".to_owned(),
+        mk_svc(ta.clone(), up_a.clone(), hang_a.clone()),
+    );
+    control.insert(
+        "/upnp/control/xstnsgeuyh/wanipconn-7".to_owned(),
+        mk_svc(tb.clone(), Arc::new(AtomicBool::new(true)), hang_b.clone()),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TWO_SVC_ROOT_DESC.to_owned(),
+        "uuid:rw2::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, _rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    // Map on svc1, then switch to svc2 on renewal.
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    up_a.store(false, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(3700));
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    assert_eq!(tb.lock().unwrap().len(), 1);
+
+    // Hang svc1 (the old service); close(1s) must still delete the live rule on svc2 first!
+    hang_a.store(true, Ordering::SeqCst);
+    client.close(Duration::from_secs(1)).await;
+    assert_eq!(
+        tb.lock().unwrap().len(),
+        0,
+        "live mapping on second service must be deleted first before dead old service"
+    );
+
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Minor 1 (`rv6`): across nine permanent network-down/up cycles, the current live mapping is
+/// never evicted when the 8-target cap is reached, and is deleted at `close()`.
+#[tokio::test]
+async fn ninth_permanent_target_keeps_current_mapping_and_deletes_it_at_close() {
+    let table: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_c = table.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") {
+                    return (500, resp_fault(725, "OnlyPermanentLeasesSupported"));
+                }
+                let p = parse_xml_u16(body, "NewExternalPort").unwrap();
+                let mut t = t_c.lock().unwrap();
+                if !t.contains(&p) {
+                    t.push(p);
+                }
+                (200, RESP_ADD_OK.to_owned())
+            }
+            "GetSpecificPortMappingEntry" => {
+                let p = parse_xml_u16(body, "NewExternalPort").unwrap();
+                if t_c.lock().unwrap().contains(&p) {
+                    (
+                        200,
+                        resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap"),
+                    )
+                } else {
+                    (500, resp_fault(714, "NoSuchEntryInArray"))
+                }
+            }
+            "DeletePortMapping" => {
+                let p = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| *x != p);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rv6::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    for i in 0..9 {
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        assert!(rx.borrow().mapping.is_some());
+        if i < 8 {
+            client.note_network_down();
+        }
+        clock.advance(Duration::from_secs(60));
+    }
+    let live = rx.borrow().mapping.unwrap().external.port();
+    client.close(Duration::from_secs(2)).await;
+    assert!(
+        !table.lock().unwrap().contains(&live),
+        "live mapping {live} must never be evicted and must be deleted at close"
+    );
+
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Blocking A (`rx1`): four direct network switches without a "no route" state in between park
+/// unreachable permanent UPnP rules via `defer_delete` so the fifth network still maps.
+#[tokio::test]
+async fn direct_network_switches_park_permanent_rules_and_fifth_maps() {
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(|action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" => {
+                if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                } else {
+                    (200, RESP_ADD_OK.to_owned())
+                }
+            }
+            "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rx1::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let lookup = ScriptedLookup::new(test_gw());
+    let clock = ManualClock::new();
+    let (client, rx) = Client::new(Config {
+        lookup: lookup.clone(),
+        caps: caps.clone(),
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    settle_client(&client).await;
+    assert!(rx.borrow().mapping.is_some());
+
+    for k in 2..=5u8 {
+        caps.set_present(Ipv4Addr::new(192, 168, k - 1, 1), false);
+        let next = Gateway {
+            gw: Ipv4Addr::new(192, 168, k, 1),
+            self_ip: Ipv4Addr::new(192, 168, k, 20),
+            ..test_gw()
+        };
+        caps.add(next.gw, pxp_router.endpoint());
+        caps.set_upnp_ssdp(next.gw, Some(upnp_srv.ssdp_addr));
+        caps.set_present(next.gw, true);
+        lookup.set(next);
+        let _ = client.check_network().await;
+        settle_client(&client).await;
+        clock.advance(Duration::from_secs(700));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        assert!(
+            rx.borrow().mapping.is_some(),
+            "network {k} must map after direct switches without no-route"
+        );
+    }
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Blocking B (`rx2`): a parked permanent rule (from a router that refused deletes for a minute)
+/// is retried every 10 minutes on the matching gateway and deleted once the router recovers.
+#[tokio::test]
+async fn parked_permanent_rule_is_retried_and_deleted_after_router_recovers() {
+    let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+    let broken = Arc::new(AtomicBool::new(false));
+    let t_c = table.clone();
+    let b_c = broken.clone();
+
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddPortMapping" if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") => {
+                (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+            }
+            "AddPortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                let int = parse_xml_u16(body, "NewInternalPort").unwrap();
+                let mut t = t_c.lock().unwrap();
+                t.retain(|x| x.0 != ext);
+                t.push((
+                    ext,
+                    int,
+                    "192.168.1.20".to_owned(),
+                    "tailscale-portmap".to_owned(),
+                ));
+                (200, RESP_ADD_OK.to_owned())
+            }
+            _ if b_c.load(Ordering::SeqCst) => (500, "oops".to_owned()),
+            "GetSpecificPortMappingEntry" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                    Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                }
+            }
+            "DeletePortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| x.0 != ext);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        TEST_ROOT_DESC.to_owned(),
+        "uuid:rx2::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, _rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    settle_client(&client).await;
+
+    // Router refuses deletes while local port changes -> rule hits MAX_DELETE_TRIES and parks.
+    broken.store(true, Ordering::SeqCst);
+    client.set_local_port(41643).unwrap();
+    settle_client(&client).await;
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(12));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+    }
+
+    // Router recovers -> 10-minute parked retry cleans up the old port 41642 rule!
+    broken.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(660));
+        let _ = client.tick().await;
+        settle_client(&client).await;
+    }
+    assert_eq!(
+        table
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.1 == 41642)
+            .count(),
+        0,
+        "parked permanent rule on port 41642 must be deleted once router recovers"
+    );
+
+    client.close(Duration::from_secs(1)).await;
+    assert!(table.lock().unwrap().is_empty());
+    assert_eq!(client.owned_rules(), 0);
+
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// Blocking C (`rx3b` + sleep at `close()`): returning to a network after 72 h away or waking
+/// from a 5 h sleep verifies ownership before deleting, so another device's replacement rule
+/// survives both `cleanup()` and `close()`.
+#[tokio::test]
+async fn stale_current_after_away_or_sleep_never_deletes_foreign_rule() {
+    // Part A: permanent rule, direct switch away for 72 h, console takes port, return & cleanup.
+    {
+        let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+        let refuse = Arc::new(AtomicBool::new(false));
+        let t_c = table.clone();
+        let r_c = refuse.clone();
+
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddPortMapping" if r_c.load(Ordering::SeqCst) => {
+                    (500, resp_fault(718, "Conflict"))
+                }
+                "AddPortMapping" if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") => {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                }
+                "AddPortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    t_c.lock().unwrap().push((
+                        ext,
+                        41642,
+                        "192.168.1.20".to_owned(),
+                        "tailscale-portmap".to_owned(),
+                    ));
+                    (200, RESP_ADD_OK.to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
+                "DeletePortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    t_c.lock().unwrap().retain(|x| x.0 != ext);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+
+        let upnp_srv = FakeUpnpServer::start(
+            TEST_ROOT_DESC.to_owned(),
+            "uuid:rx3b::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let lookup = ScriptedLookup::new(test_gw());
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: lookup.clone(),
+            caps: caps.clone(),
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        refuse.store(true, Ordering::SeqCst);
+
+        // Switch to network 2 for 72 h; router 1 gives the port to a console.
+        let net2 = Gateway {
+            gw: Ipv4Addr::new(192, 168, 2, 1),
+            self_ip: Ipv4Addr::new(192, 168, 2, 20),
+            ..test_gw()
+        };
+        caps.set_present(GW, false);
+        caps.add(net2.gw, pxp_router.endpoint());
+        caps.set_upnp_ssdp(net2.gw, Some(upnp_srv.ssdp_addr));
+        caps.set_present(net2.gw, true);
+        lookup.set(net2);
+        let _ = client.check_network().await;
+        settle_client(&client).await;
+
+        clock.advance(Duration::from_secs(72 * 3600));
+        for row in table.lock().unwrap().iter_mut() {
+            row.1 = 3074;
+            row.2 = "192.168.1.99".to_owned();
+            row.3 = "console".to_owned();
+        }
+
+        // Return to network 1 and run cleanup: must check ownership and preserve console rule!
+        caps.set_present(Ipv4Addr::new(192, 168, 2, 1), false);
+        caps.set_present(GW, true);
+        lookup.set(test_gw());
+        let _ = client.check_network().await;
+        settle_client(&client).await;
+        clock.advance(Duration::from_secs(700));
+        let _ = client.cleanup().await;
+        assert_eq!(
+            table.lock().unwrap().len(),
+            1,
+            "console rule after 72 h away must survive cleanup"
+        );
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+
+    // Part B: finite lease ends during 5 h host sleep, then close() runs immediately without an
+    // intervening check_clock(): console rule on the expired port must survive close().
+    {
+        let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+        let t_c = table.clone();
+
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddPortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    t_c.lock().unwrap().push((
+                        ext,
+                        41642,
+                        "192.168.1.20".to_owned(),
+                        "tailscale-portmap".to_owned(),
+                    ));
+                    (200, RESP_ADD_OK.to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
+                "DeletePortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    t_c.lock().unwrap().retain(|x| x.0 != ext);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+
+        let upnp_srv = FakeUpnpServer::start(
+            TEST_ROOT_DESC.to_owned(),
+            "uuid:rx3a::urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+
+        let _ = client.tick().await;
+        settle_client(&client).await;
+
+        // Host sleeps 5 h (wall clock advances, monotonic Instant pauses); console takes the port.
+        clock.suspend(Duration::from_secs(5 * 3600));
+        for row in table.lock().unwrap().iter_mut() {
+            row.1 = 3074;
+            row.2 = "192.168.1.99".to_owned();
+            row.3 = "console".to_owned();
+        }
+
+        // Immediate close() without prior check_clock() must NOT delete the console rule!
+        client.close(Duration::from_secs(1)).await;
+        assert_eq!(
+            table.lock().unwrap().len(),
+            1,
+            "console rule after 5 h sleep must survive close()"
+        );
+
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
     }
 }

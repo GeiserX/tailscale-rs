@@ -17,6 +17,101 @@ use crate::{
 
 /// The most rules one client tracks at once. New attempts are refused while it is full.
 pub(crate) const MAX_OWNED: usize = 4;
+/// Maximum distinct UPnP delete targets tracked for a single owned rule (bounds memory and
+/// shutdown work if renewals switch WAN services or external ports).
+pub(crate) const MAX_UPNP_TARGETS: usize = 8;
+/// Maximum unreachable or refusing permanent UPnP rules parked outside [`MAX_OWNED`] admission
+/// slots so permanent leases on gone networks cannot starve new mappings.
+pub(crate) const MAX_PARKED_PERMANENT: usize = 8;
+/// Delay before a second "not found" (SOAP 714/713) may retire an unconfirmed UPnP target,
+/// covering a slow router that installs a rule shortly after the client gave up or cancelled.
+#[allow(dead_code)]
+pub(crate) const UNCONFIRMED_RECHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lifecycle state of one UPnP `(service, external_port)` delete target.
+///
+/// Invariants:
+/// 1. **Only the mapping that is live on the present network is `Current`.** Non-closing cleanup
+///    demotes `Current` before deleting, and a sleep/clock jump ages and demotes `Current` so a
+///    stale mapping is always verified with the router before deletion.
+/// 2. **A permanent rule we cannot reach never holds an admission slot.** Network-down, failed
+///    validation (`defer_delete`), in-flight cancellation after network-down, and exhausted fast
+///    delete retries park permanent UPnP rules in `parked_permanent` outside [`MAX_OWNED`].
+/// 3. **Every parked rule has a next try.** Parked rules carry `retry_at` (`DELETE_RETRY_INTERVAL`,
+///    10 min) and are retried by `cleanup` (and `close`) whenever the current gateway matches.
+///
+/// Rules for when each state may be forgotten (retired without sending `DeletePortMapping`):
+/// - **`Current`**: the live mapping held by `Lifecycle::mapping`. Never evicted when the target
+///   list is full, deleted *first* on cleanup/close, and deleted directly while its lease is live.
+/// - **`ConfirmedFinite { expires_at }`**: a prior confirmed mapping with a finite router lease.
+///   Dropped automatically once `now >= expires_at` so cleanup never deletes a port another device
+///   later took. Before deleting while `now < expires_at`, ownership is verified via
+///   `GetSpecificPortMappingEntry` (exact match of ours).
+/// - **`ConfirmedPermanent`**: a prior confirmed permanent mapping (`NewLeaseDuration = 0`). Never
+///   expires on time; before deleting, ownership is verified via `GetSpecificPortMappingEntry`.
+/// - **`Unconfirmed { permanent, absent_since }`**: recorded before sending `AddPortMapping` or
+///   `AddAnyPortMapping`, never confirmed with 200 OK. Kept distinct from confirmed targets so a
+///   refused retry or lost V2 renewal never mutates or merges into a confirmed target. Before
+///   deleting, ownership is proven via `GetSpecificPortMappingEntry` (and bounded
+///   `GetGenericPortMappingEntry` on V2, skipping confirmed ports). A single early "absent"
+///   records `absent_since = Some(now)` and retries after [`UNCONFIRMED_RECHECK_DELAY`]; only a
+///   second "absent" after that delay retires it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpnpTargetKind {
+    /// The live mapping currently held by the client (`None` expiry = permanent lease).
+    Current { expires_at: Option<Instant> },
+    /// A previous confirmed mapping with a finite lease.
+    ConfirmedFinite { expires_at: Instant },
+    /// A previous confirmed permanent mapping (`NewLeaseDuration = 0`).
+    ConfirmedPermanent,
+    /// An in-flight or lost create whose reply never arrived.
+    #[allow(dead_code)]
+    Unconfirmed {
+        permanent: bool,
+        absent_since: Option<Instant>,
+    },
+}
+
+/// One UPnP service + port target to clean up for an [`OwnedRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpnpTarget {
+    /// The WAN connection service endpoint.
+    pub(crate) service: crate::upnp::ServiceEndpoint,
+    /// The external UDP port (confirmed after reply, or requested before reply).
+    pub(crate) external_port: std::num::NonZeroU16,
+    /// Lifecycle state governing ordering, expiry, and ownership verification.
+    pub(crate) kind: UpnpTargetKind,
+}
+
+impl UpnpTarget {
+    pub(crate) fn is_current(&self) -> bool {
+        matches!(self.kind, UpnpTargetKind::Current { .. })
+    }
+
+    pub(crate) fn is_permanent(&self) -> bool {
+        matches!(
+            self.kind,
+            UpnpTargetKind::Current { expires_at: None }
+                | UpnpTargetKind::ConfirmedPermanent
+                | UpnpTargetKind::Unconfirmed {
+                    permanent: true,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        match self.kind {
+            UpnpTargetKind::Current {
+                expires_at: Some(t),
+            }
+            | UpnpTargetKind::ConfirmedFinite { expires_at: t } => now >= t,
+            UpnpTargetKind::Current { expires_at: None }
+            | UpnpTargetKind::ConfirmedPermanent
+            | UpnpTargetKind::Unconfirmed { .. } => false,
+        }
+    }
+}
 /// Initial unacknowledged deletes before switching to infrequent recovery attempts.
 pub(crate) const MAX_DELETE_TRIES: u32 = 3;
 /// After the initial attempts, at most one delete per rule per ten minutes, with fresh gateway
@@ -63,9 +158,9 @@ pub(crate) struct OwnedRule {
     pub(crate) delete_tries: u32,
     /// Recovery/validation cooldown, independent of possible router expiry.
     pub(crate) retry_at: Option<Instant>,
-    /// For UPnP rules, the service endpoint and mapped external port needed by
-    /// `DeletePortMapping` (learned once the create commits; `rule` itself stays immutable).
-    pub(crate) upnp_target: Option<(crate::upnp::ServiceEndpoint, std::num::NonZeroU16)>,
+    /// For UPnP rules, the service endpoint(s) and external port(s) needed by
+    /// `DeletePortMapping`, ordered oldest-to-newest with any `Current` target at the back.
+    pub(crate) upnp_targets: Vec<UpnpTarget>,
 }
 
 /// Reservations are exclusive by construction; a delete can only own an orphan.
@@ -142,6 +237,86 @@ impl OwnedRule {
         }
     }
 
+    /// Whether this rule holds (or may hold) a permanent lease that never expires on the router.
+    pub(crate) fn is_permanent(&self) -> bool {
+        self.upnp_targets.iter().any(UpnpTarget::is_permanent)
+    }
+
+    /// Drop any confirmed finite UPnP targets whose own router lease has ended by `now`.
+    pub(crate) fn prune_expired_upnp_targets(&mut self, now: Instant) {
+        self.upnp_targets.retain(|t| !t.is_expired(now));
+    }
+
+    /// Demote any `Current` UPnP target to its historical confirmed state (`ConfirmedFinite` or
+    /// `ConfirmedPermanent`).
+    pub(crate) fn demote_current_upnp(&mut self) {
+        for t in &mut self.upnp_targets {
+            if let UpnpTargetKind::Current { expires_at } = t.kind {
+                t.kind = match expires_at {
+                    Some(t_exp) => UpnpTargetKind::ConfirmedFinite { expires_at: t_exp },
+                    None => UpnpTargetKind::ConfirmedPermanent,
+                };
+            }
+        }
+    }
+
+    /// Age all finite UPnP target deadlines after host sleep/wall-clock jump, prune expired
+    /// targets, and demote `Current` so even `close()` checks ownership if a lease may have
+    /// ended while asleep.
+    pub(crate) fn age_upnp_targets(&mut self, by: std::time::Duration, now: Instant) {
+        for t in &mut self.upnp_targets {
+            match &mut t.kind {
+                UpnpTargetKind::Current {
+                    expires_at: Some(exp),
+                }
+                | UpnpTargetKind::ConfirmedFinite { expires_at: exp } => {
+                    *exp = crate::schedule::earlier(*exp, by, now);
+                }
+                UpnpTargetKind::Current { expires_at: None }
+                | UpnpTargetKind::ConfirmedPermanent
+                | UpnpTargetKind::Unconfirmed { .. } => {}
+            }
+        }
+        self.prune_expired_upnp_targets(now);
+        self.demote_current_upnp();
+    }
+
+    /// Move a timed-out or failing target to the oldest position (index 0, visited last in
+    /// reverse cleanup order) and demote it if it was `Current`, so one dead target cannot
+    /// starve healthy targets on every subsequent cleanup pass.
+    pub(crate) fn defer_upnp_target(&mut self, target: &UpnpTarget) {
+        if let Some(pos) = self.upnp_targets.iter().position(|t| {
+            t.service == target.service
+                && t.external_port == target.external_port
+                && std::mem::discriminant(&t.kind) == std::mem::discriminant(&target.kind)
+        }) {
+            let mut moved = self.upnp_targets.remove(pos);
+            if let UpnpTargetKind::Current { expires_at } = moved.kind {
+                moved.kind = match expires_at {
+                    Some(t_exp) => UpnpTargetKind::ConfirmedFinite { expires_at: t_exp },
+                    None => UpnpTargetKind::ConfirmedPermanent,
+                };
+            }
+            self.upnp_targets.insert(0, moved);
+        }
+    }
+
+    /// UPnP targets ordered for cleanup/close: `Current` first, then newest to oldest.
+    pub(crate) fn ordered_upnp_targets(&self, now: Instant) -> Vec<UpnpTarget> {
+        let mut out = Vec::with_capacity(self.upnp_targets.len());
+        for t in self.upnp_targets.iter().rev() {
+            if !t.is_expired(now) && t.is_current() {
+                out.push(t.clone());
+            }
+        }
+        for t in self.upnp_targets.iter().rev() {
+            if !t.is_expired(now) && !t.is_current() {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
     fn grant_observed(&mut self, until: Instant) {
         self.settled_expiry = until;
         if let Ownership::Map(_, grant) = &mut self.ownership {
@@ -172,6 +347,9 @@ pub(crate) enum LeftReason {
 #[derive(Debug, Default)]
 pub(crate) struct OwnedRules {
     entries: Vec<OwnedRule>,
+    /// Permanent UPnP rules on unreachable or delete-refusing routers, parked outside the
+    /// [`MAX_OWNED`] admission slots so they cannot starve future mappings.
+    parked_permanent: Vec<OwnedRule>,
     next_id: u64,
     #[cfg(test)]
     pub(crate) model: crate::ownership_model::OwnershipModel,
@@ -184,9 +362,45 @@ fn same_wire_gateway(a: &Gateway, b: &Gateway) -> bool {
 }
 
 impl OwnedRules {
-    /// All entries.
+    /// All entries (active admission slots).
     pub(crate) fn entries(&self) -> &[OwnedRule] {
         &self.entries
+    }
+
+    /// Parked permanent UPnP rules (outside admission slots).
+    pub(crate) fn parked_entries(&self) -> &[OwnedRule] {
+        &self.parked_permanent
+    }
+
+    /// Whether a cleanup is deleting a parked rule with this UDP wire identity.
+    pub(crate) fn parked_delete_running(
+        &self,
+        internal: std::num::NonZeroU16,
+        gateway: &Gateway,
+    ) -> bool {
+        self.parked_permanent.iter().any(|e| {
+            e.deleting() && e.rule.internal() == internal && same_wire_gateway(&e.gateway, gateway)
+        })
+    }
+
+    /// Look up an entry in either `entries` or `parked_permanent`.
+    pub(crate) fn get_any(&self, id: RuleId) -> Option<&OwnedRule> {
+        self.get(id)
+            .or_else(|| self.parked_permanent.iter().find(|e| e.id == id))
+    }
+
+    fn find_parked(&self, id: RuleId) -> Option<usize> {
+        self.parked_permanent.iter().position(|e| e.id == id)
+    }
+
+    fn get_any_mut(&mut self, id: RuleId) -> Option<&mut OwnedRule> {
+        if let Some(i) = self.find(id) {
+            Some(&mut self.entries[i])
+        } else if let Some(i) = self.find_parked(id) {
+            Some(&mut self.parked_permanent[i])
+        } else {
+            None
+        }
     }
 
     /// Number of entries in any state.
@@ -288,8 +502,9 @@ impl OwnedRules {
 
     /// Release a completed/cancelled MAP. Retire fresh never-sent identities; otherwise return
     /// unsettled entries to cleanup, materializing any attempted MAP's possible grant. Active
-    /// renewals retain their held mapping and no unsent attempt extends ownership.
-    pub(crate) fn finish_map(&mut self, id: RuleId) {
+    /// renewals retain their held mapping and no unsent attempt extends ownership. If a permanent
+    /// UPnP rule was fenced while its MAP was in flight, park it immediately outside `MAX_OWNED`.
+    pub(crate) fn finish_map(&mut self, id: RuleId, now: Instant) {
         self.discard_unsent(id);
         if let Some(i) = self.find(id) {
             let e = &mut self.entries[i];
@@ -299,6 +514,14 @@ impl OwnedRules {
                     RuleState::Pending => RuleState::Orphaned,
                     s => s,
                 });
+            }
+            if self.entries[i].state() == RuleState::Orphaned
+                && !self.entries[i].releasable()
+                && !self.entries[i].reserved()
+                && self.entries[i].is_permanent()
+            {
+                let parked = self.entries.remove(i);
+                self.park_permanent(parked, now);
             }
         }
     }
@@ -315,6 +538,29 @@ impl OwnedRules {
         if !self.has_room() || self.for_identity(rule.internal(), &gateway).is_some() {
             return None;
         }
+        let mut upnp_targets = Vec::new();
+        if rule.proto() == Proto::Upnp {
+            let mut kept = Vec::with_capacity(self.parked_permanent.len());
+            for mut p in std::mem::take(&mut self.parked_permanent) {
+                if p.rule.internal() == rule.internal() && same_wire_gateway(&p.gateway, &gateway) {
+                    p.prune_expired_upnp_targets(now);
+                    for t in p.upnp_targets {
+                        if upnp_targets.len() < MAX_UPNP_TARGETS {
+                            upnp_targets.push(t);
+                        } else {
+                            tracing::warn!(
+                                port = t.external_port.get(),
+                                service = %t.service.control_path,
+                                "portmapper: dropping parked UPnP delete target on adopt; limit reached"
+                            );
+                        }
+                    }
+                } else {
+                    kept.push(p);
+                }
+            }
+            self.parked_permanent = kept;
+        }
         let id = RuleId(self.next_id);
         self.next_id += 1;
         self.entries.push(OwnedRule {
@@ -329,7 +575,7 @@ impl OwnedRules {
             settled_expiry: now,
             delete_tries: 0,
             retry_at: None,
-            upnp_target: None,
+            upnp_targets,
         });
         #[cfg(test)]
         self.model.admit(self.entries.last().unwrap().clone());
@@ -345,15 +591,108 @@ impl OwnedRules {
         }
     }
 
-    /// Record the UPnP service endpoint and external port needed to delete `id`.
-    pub(crate) fn set_upnp_target(
+    /// Record a confirmed `Current` UPnP target for `id`, demoting any previous `Current` target
+    /// to its historical confirmed state and never evicting `Current` when at capacity.
+    pub(crate) fn record_upnp_current(
         &mut self,
         id: RuleId,
-        target: (crate::upnp::ServiceEndpoint, std::num::NonZeroU16),
+        service: crate::upnp::ServiceEndpoint,
+        external_port: std::num::NonZeroU16,
+        expires_at: Option<Instant>,
+        now: Instant,
     ) {
-        if let Some(i) = self.find(id) {
-            self.entries[i].upnp_target = Some(target);
+        let Some(i) = self.find(id) else {
+            return;
+        };
+        let e = &mut self.entries[i];
+        e.prune_expired_upnp_targets(now);
+        e.demote_current_upnp();
+        // Remove any prior confirmed entry for the same (service, external_port) so the new
+        // Current sits at the back (newest-first on reverse iteration).
+        e.upnp_targets.retain(|t| {
+            !(t.service == service
+                && t.external_port == external_port
+                && !matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
+        });
+        Self::push_upnp_target(
+            &mut e.upnp_targets,
+            UpnpTarget {
+                service,
+                external_port,
+                kind: UpnpTargetKind::Current { expires_at },
+            },
+        );
+    }
+
+    /// Push `target` onto `targets` (bounded at [`MAX_UPNP_TARGETS`]). Never drops `Current`;
+    /// when full, drops the oldest other target (preferring non-permanent first) and logs it.
+    pub(crate) fn push_upnp_target(targets: &mut Vec<UpnpTarget>, target: UpnpTarget) {
+        if targets.len() >= MAX_UPNP_TARGETS {
+            let evict = targets
+                .iter()
+                .position(|t| !t.is_current() && !t.is_permanent())
+                .or_else(|| targets.iter().position(|t| !t.is_current()));
+            if let Some(idx) = evict {
+                let dropped = targets.remove(idx);
+                tracing::warn!(
+                    port = dropped.external_port.get(),
+                    service = %dropped.service.control_path,
+                    "portmapper: dropping oldest UPnP delete target; limit reached"
+                );
+            } else {
+                return;
+            }
         }
+        targets.push(target);
+    }
+
+    /// Remove one acknowledged UPnP target from `id` during cleanup (in `entries` or parked).
+    pub(crate) fn remove_upnp_target(&mut self, id: RuleId, target: &UpnpTarget) {
+        if let Some(e) = self.get_any_mut(id)
+            && let Some(pos) = e.upnp_targets.iter().position(|t| {
+                t.service == target.service
+                    && t.external_port == target.external_port
+                    && std::mem::discriminant(&t.kind) == std::mem::discriminant(&target.kind)
+            })
+        {
+            e.upnp_targets.remove(pos);
+        }
+    }
+
+    /// Move a failing/timed-out UPnP target to the back of the cleanup order on `id`.
+    pub(crate) fn defer_upnp_target(&mut self, id: RuleId, target: &UpnpTarget) {
+        if let Some(e) = self.get_any_mut(id) {
+            e.defer_upnp_target(target);
+        }
+    }
+
+    /// Age all UPnP target deadlines and demote `Current` after host sleep or a wall-clock jump.
+    pub(crate) fn age_all_upnp_targets(&mut self, by: std::time::Duration, now: Instant) {
+        for e in &mut self.entries {
+            e.age_upnp_targets(by, now);
+        }
+        for e in &mut self.parked_permanent {
+            e.age_upnp_targets(by, now);
+        }
+    }
+
+    fn park_permanent(&mut self, mut entry: OwnedRule, now: Instant) {
+        entry.demote_current_upnp();
+        entry.retry_at = Some(now + DELETE_RETRY_INTERVAL);
+        #[cfg(test)]
+        self.model.retire(
+            entry.clone(),
+            crate::ownership_model::Retirement::ParkedPermanent,
+        );
+        if self.parked_permanent.len() >= MAX_PARKED_PERMANENT {
+            let dropped = self.parked_permanent.remove(0);
+            tracing::warn!(
+                internal = dropped.rule.internal().get(),
+                gateway = %dropped.gateway.gw,
+                "portmapper: dropping oldest parked permanent UPnP rule; limit reached"
+            );
+        }
+        self.parked_permanent.push(entry);
     }
 
     /// A reply arrived but is stale: the router holds the rule until `router_expiry`, and nobody
@@ -397,14 +736,31 @@ impl OwnedRules {
     }
 
     /// Mark every orphaned entry as never to be deleted (a network-down); returns those that
-    /// changed, for logging.
-    pub(crate) fn forget_orphans(&mut self) -> Vec<OwnedRule> {
+    /// changed, for logging. Permanent UPnP rules on gone networks are parked outside the
+    /// [`MAX_OWNED`] admission slots so they cannot starve future networks.
+    pub(crate) fn forget_orphans(&mut self, now: Instant) -> Vec<OwnedRule> {
         let mut out = Vec::new();
-        for e in &mut self.entries {
+        let mut to_park = Vec::new();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for mut e in std::mem::take(&mut self.entries) {
             if e.state() == RuleState::Orphaned && e.releasable() {
                 e.fence();
+                e.demote_current_upnp();
                 out.push(e.clone());
             }
+            if e.state() == RuleState::Orphaned
+                && !e.releasable()
+                && !e.reserved()
+                && e.is_permanent()
+            {
+                to_park.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+        self.entries = kept;
+        for e in to_park {
+            self.park_permanent(e, now);
         }
         out
     }
@@ -468,12 +824,21 @@ impl OwnedRules {
         gone
     }
 
-    /// Remove every orphaned entry whose router grant has ended by `now`.
+    /// Remove every orphaned entry whose router grant has ended by `now`. Also prunes expired
+    /// finite UPnP targets; permanent UPnP leases never expire on the router.
     pub(crate) fn drop_expired(&mut self, now: Instant) -> Vec<OwnedRule> {
+        for e in &mut self.entries {
+            if !e.reserved() {
+                e.prune_expired_upnp_targets(now);
+            }
+        }
         let (gone, keep): (Vec<OwnedRule>, Vec<OwnedRule>) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|e| {
-                e.state() == RuleState::Orphaned && !e.reserved() && now >= e.router_expiry()
+                e.state() == RuleState::Orphaned
+                    && !e.reserved()
+                    && !e.is_permanent()
+                    && now >= e.router_expiry()
             });
         #[cfg(test)]
         for e in &gone {
@@ -486,18 +851,32 @@ impl OwnedRules {
         gone
     }
 
-    /// Releasable orphaned entries that are not being deleted yet; each is marked as being
-    /// deleted.
-    pub(crate) fn claim_orphans(&mut self, now: Instant) -> Vec<OwnedRule> {
-        self.claim_orphans_inner(now, false)
+    /// Releasable orphaned entries (and parked permanent rules matching `current_gw`) that are
+    /// not being deleted yet; each is marked as being deleted.
+    pub(crate) fn claim_orphans(
+        &mut self,
+        now: Instant,
+        current_gw: Option<&Gateway>,
+    ) -> Vec<OwnedRule> {
+        self.claim_orphans_inner(now, false, current_gw)
     }
 
-    /// Shutdown gets one final attempt, even when ordinary recovery is cooling down.
-    pub(crate) fn claim_for_close(&mut self, now: Instant) -> Vec<OwnedRule> {
-        self.claim_orphans_inner(now, true)
+    /// Shutdown gets one final attempt, even when ordinary recovery is cooling down, including
+    /// parked permanent rules on `current_gw`.
+    pub(crate) fn claim_for_close(
+        &mut self,
+        now: Instant,
+        current_gw: Option<&Gateway>,
+    ) -> Vec<OwnedRule> {
+        self.claim_orphans_inner(now, true, current_gw)
     }
 
-    fn claim_orphans_inner(&mut self, now: Instant, closing: bool) -> Vec<OwnedRule> {
+    fn claim_orphans_inner(
+        &mut self,
+        now: Instant,
+        closing: bool,
+        current_gw: Option<&Gateway>,
+    ) -> Vec<OwnedRule> {
         let mut out = Vec::new();
         for e in &mut self.entries {
             if e.state() == RuleState::Orphaned
@@ -505,6 +884,11 @@ impl OwnedRules {
                 && !e.reserved()
                 && (closing || e.retry_at.is_none_or(|at| now >= at))
             {
+                if !closing {
+                    // Only the mapping that is live on the present network may remain `Current`;
+                    // non-closing cleanup always verifies ownership before deleting.
+                    e.demote_current_upnp();
+                }
                 e.ownership = Ownership::Delete;
                 // Reserve the recovery interval before awaiting OS work or sending, so
                 // cancellation cannot bypass its spacing.
@@ -512,6 +896,19 @@ impl OwnedRules {
                     e.retry_at = Some(now + DELETE_RETRY_INTERVAL);
                 }
                 out.push(e.clone());
+            }
+        }
+        if let Some(gw) = current_gw {
+            for e in &mut self.parked_permanent {
+                if !e.reserved()
+                    && same_wire_gateway(&e.gateway, gw)
+                    && (closing || e.retry_at.is_none_or(|at| now >= at))
+                {
+                    e.demote_current_upnp();
+                    e.ownership = Ownership::Delete;
+                    e.retry_at = Some(now + DELETE_RETRY_INTERVAL);
+                    out.push(e.clone());
+                }
             }
         }
         out
@@ -530,6 +927,7 @@ impl OwnedRules {
     /// Any operation still holds a reservation.
     pub(crate) fn has_claims(&self) -> bool {
         self.entries.iter().any(|e| e.reserved())
+            || self.parked_permanent.iter().any(|e| e.reserved())
     }
 
     /// Claim one final best-effort send per rule, independent of normal recovery cooldowns.
@@ -541,7 +939,7 @@ impl OwnedRules {
                 && e.releasable()
                 && !e.reserved()
                 && e.state() == RuleState::Orphaned
-                && now < e.router_expiry()
+                && (e.is_permanent() || now < e.router_expiry())
             {
                 e.release = Release::Allowed(FinalDuty::None);
                 e.ownership = Ownership::Delete;
@@ -551,16 +949,26 @@ impl OwnedRules {
         out
     }
 
-    /// Stop deleting an unreachable rule, retaining its admission slot until expiry.
-    pub(crate) fn abandon(&mut self, id: RuleId) {
+    /// Stop deleting an unreachable rule, retaining its admission slot until expiry (or parking a
+    /// permanent UPnP rule outside the admission slots).
+    pub(crate) fn abandon(&mut self, id: RuleId, now: Instant) {
         if let Some(i) = self.find(id) {
             self.entries[i].fence();
             self.entries[i].unclaim_delete();
+            if self.entries[i].is_permanent() && !self.entries[i].reserved() {
+                let e = self.entries.remove(i);
+                self.park_permanent(e, now);
+            }
+        } else if let Some(i) = self.find_parked(id) {
+            self.parked_permanent[i].unclaim_delete();
+            self.parked_permanent[i].retry_at = Some(now + DELETE_RETRY_INTERVAL);
         }
     }
 
     /// A delete finished. Only an acknowledgement retires ownership. After the initial
-    /// attempts, keep the admission slot and try once per recovery interval, indefinitely.
+    /// attempts, keep the admission slot and try once per recovery interval, indefinitely (or
+    /// park a permanent UPnP rule outside the admission slots so a refusing router cannot block
+    /// NAT-PMP/PCP or future networks).
     /// Returns an entry just once when its fast attempts are exhausted (for logging).
     pub(crate) fn finish_delete(
         &mut self,
@@ -568,6 +976,16 @@ impl OwnedRules {
         acked: bool,
         now: Instant,
     ) -> Option<OwnedRule> {
+        if let Some(i) = self.find_parked(id) {
+            if acked {
+                self.parked_permanent.remove(i);
+            } else {
+                let e = &mut self.parked_permanent[i];
+                e.unclaim_delete();
+                e.retry_at = Some(now + DELETE_RETRY_INTERVAL);
+            }
+            return None;
+        }
         let i = self.find(id)?;
         if acked {
             #[cfg(test)]
@@ -582,6 +1000,11 @@ impl OwnedRules {
         e.unclaim_delete();
         e.delete_tries = e.delete_tries.saturating_add(1);
         if e.delete_tries >= MAX_DELETE_TRIES {
+            if e.is_permanent() {
+                let parked = self.entries.remove(i);
+                self.park_permanent(parked.clone(), now);
+                return Some(parked);
+            }
             e.retry_at = Some(now + DELETE_RETRY_INTERVAL);
         }
         (e.delete_tries == MAX_DELETE_TRIES).then(|| e.clone())
@@ -589,28 +1012,51 @@ impl OwnedRules {
 
     /// Validation failed or its worker timed out. Keep ownership and allow another fresh
     /// validation later; an unavailable worker is not evidence that the network is gone.
+    /// Permanent UPnP rules are fenced and parked outside [`MAX_OWNED`] so direct network
+    /// switches or DHCP changes never fill the admission slots.
     pub(crate) fn defer_delete(&mut self, id: RuleId, now: Instant) {
         if let Some(i) = self.find(id) {
             let e = &mut self.entries[i];
             e.unclaim_delete();
             e.retry_at = Some(now + DELETE_RETRY_INTERVAL);
+            if e.is_permanent() && !e.reserved() {
+                e.fence();
+                let parked = self.entries.remove(i);
+                self.park_permanent(parked, now);
+            }
+        } else if let Some(i) = self.find_parked(id) {
+            self.parked_permanent[i].unclaim_delete();
+            self.parked_permanent[i].retry_at = Some(now + DELETE_RETRY_INTERVAL);
         }
     }
 
     /// Earliest cleanup worth waking for, independent of node activity or peers. Network-down
-    /// rules and reservations owned by other operations cannot be sent by this timer.
-    pub(crate) fn next_cleanup(&self, now: Instant) -> Option<Instant> {
-        self.entries
+    /// rules and reservations owned by other operations cannot be sent by this timer; parked
+    /// permanent rules matching `current_gw` are included on their 10-minute retry schedule.
+    pub(crate) fn next_cleanup(
+        &self,
+        now: Instant,
+        current_gw: Option<&Gateway>,
+    ) -> Option<Instant> {
+        let active = self
+            .entries
             .iter()
             .filter(|e| e.state() == RuleState::Orphaned && e.releasable() && !e.reserved())
-            .map(|e| e.retry_at.unwrap_or(now))
-            .min()
+            .map(|e| e.retry_at.unwrap_or(now));
+        let parked = self
+            .parked_permanent
+            .iter()
+            .filter(|e| {
+                !e.reserved() && current_gw.is_some_and(|gw| same_wire_gateway(&e.gateway, gw))
+            })
+            .map(|e| e.retry_at.unwrap_or(now));
+        active.chain(parked).min()
     }
 
     /// Give a claimed entry back without a delete attempt.
     pub(crate) fn unclaim(&mut self, id: RuleId) {
-        if let Some(i) = self.find(id) {
-            self.entries[i].unclaim_delete();
+        if let Some(e) = self.get_any_mut(id) {
+            e.unclaim_delete();
         }
     }
 
@@ -668,25 +1114,25 @@ mod tests {
         let mut l = OwnedRules::default();
         let a = l.add_pending(pmp(1), NetGen(1), gw(), now).unwrap();
         l.commit(a, now + Duration::from_secs(60));
-        assert!(l.claim_orphans(now).is_empty());
+        assert!(l.claim_orphans(now, None).is_empty());
         l.orphan_all();
-        assert_eq!(l.claim_orphans(now).len(), 1);
+        assert_eq!(l.claim_orphans(now, None).len(), 1);
         // Claimed: a second cleanup does not see it.
-        assert!(l.claim_orphans(now).is_empty());
+        assert!(l.claim_orphans(now, None).is_empty());
         assert!(l.finish_delete(a, false, now).is_none());
         for _ in 1..MAX_DELETE_TRIES - 1 {
-            assert_eq!(l.claim_orphans(now).len(), 1);
+            assert_eq!(l.claim_orphans(now, None).len(), 1);
             assert!(l.finish_delete(a, false, now).is_none());
         }
-        assert_eq!(l.claim_orphans(now).len(), 1);
+        assert_eq!(l.claim_orphans(now, None).len(), 1);
         assert!(l.finish_delete(a, false, now).is_some());
         assert_eq!(l.len(), 1, "unacknowledged rule remains a tombstone");
-        assert!(l.claim_orphans(now).is_empty());
+        assert!(l.claim_orphans(now, None).is_empty());
         assert_eq!(l.drop_expired(now + Duration::from_secs(60)).len(), 1);
 
         let b = l.add_pending(pmp(2), NetGen(1), gw(), now).unwrap();
         l.orphan(b);
-        l.claim_orphans(now);
+        l.claim_orphans(now, None);
         assert!(l.finish_delete(b, true, now).is_none());
         assert!(l.is_empty());
     }
@@ -697,9 +1143,9 @@ mod tests {
         let mut l = OwnedRules::default();
         let a = l.add_pending(pmp(1), NetGen(1), gw(), now).unwrap();
         l.orphan_all();
-        assert_eq!(l.forget_orphans().len(), 1);
+        assert_eq!(l.forget_orphans(now).len(), 1);
         assert!(!l.has_orphans());
-        assert!(l.claim_orphans(now).is_empty());
+        assert!(l.claim_orphans(now, None).is_empty());
         // Same rule, same network, a later generation: adopted.
         let p1 = NonZeroU16::new(1).unwrap();
         let mut other = gw();
@@ -719,7 +1165,7 @@ mod tests {
         assert_eq!(l.live_for(&pmp(1), NetGen(2)), Some(a));
         // Forgotten rules still count against admission until expiry.
         l.orphan_all();
-        l.forget_orphans();
+        l.forget_orphans(now);
         for p in 2..=4 {
             l.add_pending(pmp(p), NetGen(2), gw(), now + Duration::from_secs(1))
                 .unwrap();
