@@ -55,8 +55,11 @@ pub enum DeviceState {
     /// Control removed this node (HTTP 404 on the map poll). The runner keeps
     /// retrying. A new netmap with a self node supersedes the removal.
     NodeRemoved,
-    /// Registration hard-failed with a permanent reason (e.g. a bad/expired/unknown auth key). The
-    /// control runner stops; this carries the typed reason. Not retried.
+    /// The last registration attempt failed; this carries the typed reason. The control runner
+    /// backs off and registers again, as Go `authRoutine` does, so a later attempt can still reach
+    /// [`Running`](Self::Running). [`RegistrationError::is_permanent`] tells a reason that needs new
+    /// credentials (a bad, expired or unknown auth key) from one that may clear by itself (control
+    /// unreachable). Only an invalid local configuration stops the runner.
     Failed(RegistrationError),
 }
 

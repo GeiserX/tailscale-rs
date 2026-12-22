@@ -1799,7 +1799,8 @@ impl Runtime {
     ///   should ignore this return and instead drive the flow via [`watch_state`](Self::watch_state)
     ///   (this method returns the URL eagerly rather than blocking for the whole login).
     /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
-    /// - `NetworkUnreachable` — control unreachable. **Transient** (retry).
+    /// - `NetworkUnreachable` — control unreachable. **Transient**: the runner keeps registering
+    ///   with backoff and reaches `Running` once control can be reached.
     /// - `Timeout` — no settled state within `timeout`.
     ///
     /// `KeyExpired` is not produced by this initial wait (a node key expires only *after* it has

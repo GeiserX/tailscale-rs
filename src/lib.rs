@@ -1895,7 +1895,8 @@ impl Device {
     ///   and drive the flow via [`watch_state`](Self::watch_state).
     /// - [`NodeRemoved`](RegistrationError::NodeRemoved) — control removed the node.
     ///   The runner keeps retrying. Watch for a new map via [`watch_state`](Self::watch_state).
-    /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient** (retry).
+    /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient**: the runtime
+    ///   keeps registering with backoff and reaches `Running` once control can be reached.
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits
     ///   indefinitely).
     ///

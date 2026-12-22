@@ -292,6 +292,144 @@ async fn wait_out_startup_rate_limit(
     }
 }
 
+/// Go `util/backoff` as `authRoutine` uses it (`control/controlclient/auto.go:316`): the delay
+/// after the `n`th failure in a row is `n²·10ms`, capped at 30 seconds, then scaled by a random
+/// factor in `[0.5, 1.5)` (`util/backoff/backoff.go:71-85`).
+#[derive(Debug, Default)]
+struct AuthBackoff {
+    n: u32,
+}
+
+/// The cap on the registration backoff (Go `NewBackoff("authRoutine", ..., 30*time.Second)`).
+const AUTH_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+impl AuthBackoff {
+    /// Count a failure and return how long to wait before the next attempt.
+    fn next_delay(&mut self, rng: &mut impl rand::RngExt) -> Duration {
+        self.n = self.n.saturating_add(1);
+        let base_ms = u64::from(self.n)
+            .saturating_mul(u64::from(self.n))
+            .saturating_mul(10);
+        Duration::from_millis(base_ms)
+            .min(AUTH_BACKOFF_MAX)
+            .mul_f64(rng.random::<f64>() + 0.5)
+    }
+}
+
+/// Register until control authorizes this node, as Go `authRoutine` does
+/// (`control/controlclient/auto.go:314-420`). `attempt` sends one registration, with the login URL
+/// to follow up on, if any.
+///
+/// - Control offers a login URL: publish it and follow it up until the user visits it.
+/// - The node waits for an admin's approval: publish that and poll.
+/// - A rate limit: wait the delay control asked for (Go `waitRetryAfter`).
+/// - Any other error: publish it as [`DeviceState::Failed`](crate::DeviceState::Failed), back off
+///   and try again. Go retries every error, so a node that starts with no network, or while
+///   control is down, comes up when control can be reached again. A waiter still sees the reason
+///   at once, and a hard auth-key rejection is still reported as permanent.
+///
+/// It returns when control authorized the node, with [`ControlRunnerError::Shutdown`] when the
+/// runtime shuts down during a rate-limit wait, or with the error when this node's own
+/// configuration is invalid. The caller's shutdown select ends the other
+/// waits.
+async fn register_until_authorized<F, Fut>(
+    mut attempt: F,
+    backend: &mut Backend,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), ControlRunnerError>
+where
+    F: FnMut(Option<url::Url>) -> Fut,
+    Fut: Future<Output = Result<(), ControlError>>,
+{
+    let mut backoff = AuthBackoff::default();
+    // The interactive AuthURL, captured on the first unauthorized reply and reused as the
+    // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
+    // minting a fresh, racing URL each retry) until the user visits it.
+    let mut login_url: Option<url::Url> = None;
+    loop {
+        match attempt(login_url.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(ControlError::MachineNotAuthorized(u)) => {
+                // Capture the FIRST url and keep showing/following-up on it, so the link the
+                // user opened stays valid instead of being superseded by the next poll.
+                let url = login_url.get_or_insert(u).clone();
+                tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
+                // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
+                // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
+                // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
+                // the user already has — reopening it repeatedly. `send_if_modified` dedups the
+                // no-op, as the mid-session re-auth path does.
+                backend.on_startup(StartupEvent::Url(url));
+                backoff = AuthBackoff::default();
+                // With followup set, check_auth long-polls until the URL is visited; this short
+                // sleep only applies if control times the poll out, and we re-followup the SAME url.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(ControlError::NeedsMachineAuth) => {
+                // The node is registered with a valid key but awaiting ADMIN APPROVAL on an
+                // approval-gated tailnet, and control offered NO interactive URL. This is
+                // TRANSIENT (Go's `NeedsMachineAuth`): poll registration until an admin approves,
+                // then `check_auth` returns `Ok(())` → the loop breaks and the node comes up with
+                // no re-registration. Publishing the (no-URL) `NeedsMachineAuth` state — NOT a
+                // terminal `Failed` and NOT `NeedsLogin` (there is no URL to open) — lets a
+                // watcher / `wait_until_running` see "awaiting approval" instead of an opaque
+                // timeout. Same 5s poll cadence as the `MachineNotAuthorized(url)` arm.
+                tracing::info!(
+                    "machine awaiting admin approval to join the tailnet; polling until approved"
+                );
+                backend.on_startup(StartupEvent::Approval);
+                backoff = AuthBackoff::default();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(ControlError::RateLimited(rle)) => {
+                // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
+                // delay it asked for, capped at five minutes, and retry: this is transient, NOT
+                // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
+                // `waitRetryAfter` instead of its backoff).
+                wait_out_startup_rate_limit("authRoutine", &rle, shutdown).await?;
+            }
+            Err(e @ (ControlError::InvalidConfig(_) | ControlError::InvalidUrl(_))) => {
+                // This node's own configuration is wrong, so no retry can succeed. Go rejects it
+                // before `authRoutine` starts (`controlclient.NewDirect`).
+                tracing::error!(error = %e, "registration failed; control runner stopping");
+                backend.on_startup(StartupEvent::Failed(crate::RegistrationError::from(&e)));
+                return Err(e.into());
+            }
+            Err(e) => {
+                // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
+                // an HTTP registration error (410 "auth path not found") once the path is either
+                // VISITED + approved (consumed) or expired. Drop the followup and re-register at
+                // once: an approved node key comes back `MachineAuthorized` (`Ok(())` → login
+                // completes), an expired one comes back with a fresh AuthURL.
+                if login_url.is_some()
+                    && matches!(
+                        e,
+                        ControlError::Internal(
+                            ts_control::InternalErrorKind::Http,
+                            ts_control::Operation::Registration,
+                        )
+                    )
+                {
+                    tracing::info!("followup auth path gone (approved or expired); re-registering");
+                    login_url = None;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                // Any other failure: an unreachable control plane, a bad or expired auth key.
+                // Publish the typed reason so `Device::wait_until_running` returns it (tsr-kqj),
+                // then back off and register again (Go `bo.BackOff`, auto.go:366-374). The state
+                // is published only when it changes, so a long outage does not re-notify watchers
+                // on every attempt.
+                let reason = crate::RegistrationError::from(&e);
+                tracing::warn!(error = %e, "registration failed; retrying with backoff");
+                backend.on_startup(StartupEvent::Failed(reason));
+                let delay = backoff.next_delay(&mut rand::rng());
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
@@ -387,96 +525,19 @@ impl kameo::Actor for ControlRunner {
                         LoginGen::next(),
                     ));
                 }
-                // The interactive AuthURL, captured on the first unauthorized reply and reused as the
-                // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
-                // minting a fresh, racing URL each retry) until the user visits it.
-                let mut login_url: Option<url::Url> = None;
-                loop {
-                    match AsyncControlClient::check_auth(
-                        &params.config,
-                        &params.env.keys,
-                        params.auth_key.as_deref(),
-                        login_url.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(()) => break,
-                        Err(ControlError::MachineNotAuthorized(u)) => {
-                            // Capture the FIRST url and keep showing/following-up on it, so the link the
-                            // user opened stays valid instead of being superseded by the next poll.
-                            let url = login_url.get_or_insert(u).clone();
-                            tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
-                            // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
-                            // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
-                            // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
-                            // the user already has — reopening it repeatedly. `send_if_modified` dedups the
-                            // no-op, as the mid-session re-auth path does.
-                            backend.on_startup(StartupEvent::Url(url));
-                            // With followup set, check_auth long-polls until the URL is visited; this short
-                            // sleep only applies if control times the poll out, and we re-followup the SAME url.
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                register_until_authorized(
+                    |login_url| {
+                        let (config, keys) = (&params.config, &params.env.keys);
+                        let auth_key = params.auth_key.as_deref();
+                        async move {
+                            AsyncControlClient::check_auth(config, keys, auth_key, login_url.as_ref())
+                                .await
                         }
-                        Err(ControlError::NeedsMachineAuth) => {
-                            // The node is registered with a valid key but awaiting ADMIN APPROVAL on an
-                            // approval-gated tailnet, and control offered NO interactive URL. This is
-                            // TRANSIENT (Go's `NeedsMachineAuth`): poll registration until an admin approves,
-                            // then `check_auth` returns `Ok(())` → the loop breaks and the node comes up with
-                            // no re-registration. Publishing the (no-URL) `NeedsMachineAuth` state — NOT a
-                            // terminal `Failed` and NOT `NeedsLogin` (there is no URL to open) — lets a
-                            // watcher / `wait_until_running` see "awaiting approval" instead of an opaque
-                            // timeout. Same 5s poll cadence as the `MachineNotAuthorized(url)` arm.
-                            tracing::info!(
-                                "machine awaiting admin approval to join the tailnet; polling until approved"
-                            );
-                            backend.on_startup(StartupEvent::Approval);
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                        Err(ControlError::RateLimited(rle)) => {
-                            // Control asked us to slow down (429, or 503 with a `Retry-After`). Wait the
-                            // delay it asked for, capped at five minutes, and retry: this is transient, NOT
-                            // a terminal `Failed`, so the runner must not stop (Go's `authRoutine` calls
-                            // `waitRetryAfter` instead of its backoff).
-                            wait_out_startup_rate_limit("authRoutine", &rle, &params.env.shutdown)
-                                .await?;
-                        }
-                        Err(e) => {
-                            // Followup auth path gone: while long-polling a STABLE AuthURL, control returns
-                            // an HTTP registration error (410 "auth path not found") once the path is either
-                            // VISITED + approved (consumed) or expired. This is NOT terminal — drop the
-                            // followup and re-register ONCE: an approved node key comes back `MachineAuthorized`
-                            // (`Ok(())` → login completes), an expired one comes back with a fresh AuthURL.
-                            // Without this, the user's own approval (which consumes the path → 410) kills the
-                            // runner. Bounded: on re-register `login_url` is None, so a repeat HTTP error falls
-                            // through to the terminal handling below (no infinite loop).
-                            if login_url.is_some()
-                                && matches!(
-                                    e,
-                                    ControlError::Internal(
-                                        ts_control::InternalErrorKind::Http,
-                                        ts_control::Operation::Registration,
-                                    )
-                                )
-                            {
-                                tracing::info!(
-                                    "followup auth path gone (approved or expired); re-registering"
-                                );
-                                login_url = None;
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                continue;
-                            }
-                            // A hard registration failure (bad/expired/unknown auth key, etc.). Log the
-                            // specific reason control gave AND publish it as a typed `Failed` state so
-                            // `Device::wait_until_running` returns the actionable reason (tsr-kqj) instead
-                            // of the opaque `Internal(Actor)` the caller would otherwise see once the
-                            // stopped actor is next asked. Publishing before `return Err` is why the state
-                            // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
-                            let reason = crate::RegistrationError::from(&e);
-                            tracing::error!(error = %e, "registration failed; control runner stopping");
-                            backend.on_startup(StartupEvent::Failed(reason));
-                            return Err(e.into());
-                        }
-                    }
-                }
+                    },
+                    &mut backend,
+                    &params.env.shutdown,
+                )
+                .await?;
                 // check_auth succeeded, but the node is not "up" until the netmap stream is actually
                 // attached below. Publish `Running` only AFTER `attach_stream` so `wait_until_running` never
                 // resolves `Ok` for a device whose stream connect failed (which would leave a stopped actor
@@ -492,6 +553,8 @@ impl kameo::Actor for ControlRunner {
                 // `start_registered` issues its own `machine/register` POST (a second one after
                 // `check_auth`'s), so it too can hit a 429. Wrap it in the same honor-`Retry-After` retry as
                 // the `check_auth` loop above: a rate limit is transient and must not stop the runtime.
+                // Any other control error backs off and retries, as Go `authRoutine` does.
+                let mut backoff = AuthBackoff::default();
                 let (client, statuses, sideband) = loop {
                     let bring_up = async {
                         let started = AsyncControlClient::start_registered(
@@ -534,11 +597,19 @@ impl kameo::Actor for ControlRunner {
                             backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
+                        Err(ControlRunnerError::Control(e)) => {
+                            // The control session did not come up. Publish why, then back off and
+                            // try again, as Go `authRoutine` does for every error
+                            // (`control/controlclient/auto.go:366-374`): the node comes up once
+                            // control or the network is back.
+                            tracing::warn!(error = %e, "bringing up the control session failed; retrying");
+                            backend.on_startup(StartupEvent::Failed(crate::RegistrationError::from(&e)));
+                            let delay = backoff.next_delay(&mut rand::rng());
+                            tokio::time::sleep(delay).await;
+                        }
                         Err(e) => {
+                            // Not a control error: this runtime's own actors are gone.
                             tracing::error!(error = %e, "bringing up the control session failed");
-                            // The control session never came up; surface it as a transient registration
-                            // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
-                            // state stuck at `Connecting`.
                             backend.on_startup(StartupEvent::Failed(
                                 crate::RegistrationError::NetworkUnreachable,
                             ));
@@ -3521,6 +3592,113 @@ mod startup_rate_limit_tests {
                 wait_out_startup_rate_limit("session bring-up", &rate_limit(secs), &shutdown).await;
             assert!(outcome.is_ok());
             assert_eq!(start.elapsed(), Duration::from_secs(want));
+        }
+    }
+}
+
+#[cfg(test)]
+mod registration_retry_tests {
+    use core::time::Duration;
+    use std::collections::VecDeque;
+
+    use tokio::{sync::watch, time::Instant};
+    use ts_control::{Epoch, Error as ControlError, Operation};
+
+    use super::{AuthBackoff, ControlRunnerError, register_until_authorized};
+    use crate::{DeviceState, RegistrationError, backend::Backend};
+
+    /// Go `authRoutine` retries every registration error with its backoff
+    /// (`control/controlclient/auto.go:366-374`). A node that starts while control is unreachable,
+    /// or whose key control rejects for a while, keeps registering and comes up once control
+    /// accepts it. Each failure is published as `Failed` with its reason, and the attempts are
+    /// spaced by the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn registration_retries_until_control_answers() {
+        let (state, rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut backend = Backend::new(state, epoch, crate::health::HealthTracker::new());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let mut script = VecDeque::from([
+            Err(ControlError::NetworkError(Operation::Registration)),
+            Err(ControlError::NetworkError(Operation::Registration)),
+            Err(ControlError::Registration("invalid key".into())),
+            Ok(()),
+        ]);
+        let mut seen = Vec::new();
+        let mut attempts = Vec::new();
+        let start = Instant::now();
+        let outcome = register_until_authorized(
+            |url| {
+                assert!(url.is_none());
+                attempts.push(start.elapsed());
+                seen.push(rx.borrow().clone());
+                let next = script.pop_front().expect("no attempt after success");
+                async move { next }
+            },
+            &mut backend,
+            &shutdown,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(script.is_empty());
+        assert_eq!(
+            seen,
+            [
+                DeviceState::Connecting,
+                DeviceState::Failed(RegistrationError::NetworkUnreachable),
+                DeviceState::Failed(RegistrationError::NetworkUnreachable),
+                DeviceState::Failed(RegistrationError::AuthRejected("invalid key".into())),
+            ]
+        );
+        // Go's schedule: n²·10ms after the nth failure, jittered by [0.5, 1.5).
+        let gaps: Vec<Duration> = attempts.windows(2).map(|w| w[1] - w[0]).collect();
+        for (n, gap) in (1u32..).zip(gaps) {
+            let base = Duration::from_millis(u64::from(n * n) * 10);
+            // Tokio rounds a timer up to the next millisecond.
+            assert!(
+                gap >= base / 2 && gap <= base * 3 / 2 + Duration::from_millis(1),
+                "gap {n}: {gap:?}"
+            );
+        }
+    }
+
+    /// An invalid configuration cannot succeed on a retry; registration stops at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_invalid_url_stops_registration() {
+        let (state, rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut backend = Backend::new(state, epoch, crate::health::HealthTracker::new());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let bad: url::Url = "http://control.invalid/".parse().unwrap();
+        let mut calls = 0;
+        let outcome = register_until_authorized(
+            |_| {
+                calls += 1;
+                let bad = bad.clone();
+                async move { Err(ControlError::InvalidUrl(bad)) }
+            },
+            &mut backend,
+            &shutdown,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(ControlRunnerError::Control(ControlError::InvalidUrl(_)))
+        ));
+        assert_eq!(calls, 1);
+        assert!(matches!(*rx.borrow(), DeviceState::Failed(_)));
+    }
+
+    /// The backoff follows Go `util/backoff`: n²·10ms after the nth failure, capped at 30 seconds,
+    /// jittered by [0.5, 1.5).
+    #[test]
+    fn auth_backoff_follows_go_schedule() {
+        let mut rng = rand::rng();
+        let mut backoff = AuthBackoff::default();
+        for n in 1u64..=80 {
+            let d = backoff.next_delay(&mut rng);
+            let base = Duration::from_millis(n * n * 10).min(Duration::from_secs(30));
+            assert!(d >= base / 2 && d < base * 3 / 2, "n={n}: {d:?}");
         }
     }
 }
@@ -7628,7 +7806,7 @@ mod status_handoff_tests {
         assert_eq!(
             reads,
             [
-                "&params.env.keys,",
+                "let (config, keys) = (&params.config, &params.env.keys);",
                 "&params.env.keys,",
                 "params.env.keys.clone(),",
                 "let keys = self.params.env.keys.clone();",
