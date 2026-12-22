@@ -8920,7 +8920,6 @@ mod tests {
         // The counter is process-global, so serialize with the other counter tests and read it
         // tightly around the single operation under test. A concurrent bump could only ADD to the
         // delta, and the regression this pins is a delta of zero.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(53);
         let peer = fx.peer.public_key();
@@ -8998,7 +8997,6 @@ mod tests {
     #[tokio::test]
     async fn has_send_path_is_the_predicate_send_wireguard_acts_on() {
         // These bump process-global disco counters other tests read tightly.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(61);
         let peer = fx.peer.public_key();
@@ -9035,7 +9033,6 @@ mod tests {
     // Go wgengine/magicsock/endpoint.go:1153-1158,1887-1898 and endpoint_default.go:20-22.
     #[tokio::test]
     async fn path_recovery_host_unreachable_reprobes_only_the_failed_direct_path() {
-        let _guard = counter_test_guard().await;
         let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
         let peer = DiscoPrivateKey::random().public_key();
         let addr = "127.0.0.1:51822".parse().unwrap();
@@ -9080,7 +9077,6 @@ mod tests {
     // Go endpoint.go:1887-1898 clears bestAddr even for a relay (VNI set).
     #[tokio::test]
     async fn path_recovery_host_unreachable_drops_relay_trust() {
-        let _guard = counter_test_guard().await;
         let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
         let peer = DiscoPrivateKey::random().public_key();
         let addr = "127.0.0.1:41641".parse().unwrap();
@@ -9133,7 +9129,6 @@ mod tests {
     #[tokio::test]
     async fn retain_peers_retires_relay_state_of_departed_peers_only() {
         // These bump process-global disco counters other tests read tightly.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(62);
         let peer = fx.peer.public_key();
@@ -9164,7 +9159,6 @@ mod tests {
     #[tokio::test]
     async fn a_readmitted_peer_needs_a_new_relay_confirmation() {
         // These bump process-global disco counters other tests read tightly.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(63);
         let peer = fx.peer.public_key();
@@ -9206,7 +9200,6 @@ mod tests {
     #[tokio::test]
     async fn a_rebind_drops_relay_trust_until_a_new_pong() {
         // These bump process-global disco counters other tests read tightly.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let fx = RelayFixture::new(64);
         let peer = fx.peer.public_key();
@@ -11748,30 +11741,11 @@ mod tests {
 
     // ---- disco/STUN observability counter tests --------------------------------------------
     //
-    // The magicsock counters are process-global statics shared by the whole registry, so other
-    // tests running in parallel also move them. We therefore assert on the DELTA of each counter
-    // across a single operation (read before, read after), never the absolute value. `delta`
-    // captures the relevant counters' values up front; `since` reports how much each rose.
+    // In tests every thread has its own counter set (see `metrics::metrics`), so no other test
+    // moves these counters. We assert on the DELTA of each counter across a single operation (read
+    // before, read after), never the absolute value.
 
-    /// Serializes the counter-delta tests against each other. The magicsock counters are
-    /// process-global statics, so two tests that move the *same* counter concurrently would corrupt
-    /// each other's deltas (observed: +5 pings when only 2 were sent, because another ping test ran
-    /// in parallel). Holding this lock for the whole before→op→after window makes each counter test
-    /// the sole mutator of those counters while it runs. Non-counter disco tests don't take it (they
-    /// assert on per-socket state, not global counters), so the rest of the suite still parallelizes.
-    /// Async-aware so the guard can be held across the `.await` of `handle_disco`/`send_pings`
-    /// without tripping clippy's `await_holding_lock` (a tokio `Mutex` is also panic-poison-free).
-    static COUNTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// Acquire the counter-test serialization lock.
-    async fn counter_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        COUNTER_TEST_LOCK.lock().await
-    }
-
-    /// Snapshot of the disco/STUN counter values at one instant, for delta assertions. Reading the
-    /// global statics before and after an operation isolates *this* test's contribution from the
-    /// shared registry; combined with [`counter_test_guard`] no parallel counter test moves them
-    /// mid-window.
+    /// Snapshot of the disco/STUN counter values at one instant, for delta assertions.
     struct CounterSnapshot {
         ping_recv: i64,
         ping_recv_rejected: i64,
@@ -11818,14 +11792,9 @@ mod tests {
 
     /// A GOOD-binding inbound ping increments `disco_ping_recv` + `disco_pong_sent` (and pongs),
     /// while a BAD-binding ping increments `disco_ping_recv_rejected` and NOT `disco_ping_recv`.
-    /// Asserted on counter deltas (the statics are process-global).
+    /// Asserted on counter deltas.
     #[tokio::test]
     async fn counters_ping_good_and_bad_binding() {
-        // Serialize against the other counter tests. Every disco counter here is also moved by the
-        // un-gated integration tests (loopback ping/pong, the no-verifier reject test), so all
-        // positive checks assert `>=` the amount THIS op causes — exact deltas would be flaky under
-        // the shared process-global registry.
-        let _guard = counter_test_guard().await;
         let sender_disco = DiscoPrivateKey::random();
         let sender_node = ts_keys::NodePrivateKey::random().public_key();
         let our_disco = DiscoPrivateKey::random();
@@ -11913,15 +11882,6 @@ mod tests {
     /// unsolicited pong increments ONLY `disco_pong_recv`. Asserted on deltas.
     #[tokio::test]
     async fn counters_pong_solicited_vs_unsolicited() {
-        // `disco_pong_recv` and `disco_pong_recv_solicited` are also moved by the loopback path
-        // tests, so the positive ("did increment") checks use `>=` the amount THIS op causes. The
-        // unsolicited case asserts both that `pong_recv` rose AND — by serializing the counter tests
-        // and reading solicited tightly around a single unsolicited op — that THIS op contributed
-        // nothing solicited: any nonzero solicited delta here would have to come from a concurrent
-        // loopback ping confirming, which is independent of our unsolicited frame. To keep that
-        // negative robust we instead assert the solicited delta does not EXCEED the recv delta minus
-        // our one unsolicited recv, i.e. our unsolicited frame is not double-counted as solicited.
-        let _guard = counter_test_guard().await;
         let member_disco = DiscoPrivateKey::random();
         let our_disco = DiscoPrivateKey::random();
         let our_node = ts_keys::NodePrivateKey::random().public_key();
@@ -11969,11 +11929,7 @@ mod tests {
             "a solicited pong increments the solicited counter"
         );
 
-        // An UNSOLICITED pong (no matching in-flight ping) bumps `disco_pong_recv` but its own
-        // contribution to `disco_pong_recv_solicited` is zero. Build a fresh single-peer sock so no
-        // path lookup can match, and confirm `pong_recv` rose while the solicited counter is not
-        // driven by this frame (the harvest gate already proves the classification; here we pin that
-        // the recv counter fires unconditionally).
+        // An UNSOLICITED pong (no matching in-flight ping) moves only `disco_pong_recv`.
         let lone = MagicSock::bind(
             localhost(),
             DiscoPrivateKey::random(),
@@ -11997,6 +11953,10 @@ mod tests {
             after.pong_recv - before.pong_recv >= 1,
             "an unsolicited pong is still counted as received"
         );
+        assert_eq!(
+            after.pong_recv_solicited, before.pong_recv_solicited,
+            "an unsolicited pong is not counted as solicited"
+        );
     }
 
     /// An accepted CallMeMaybe — over DERP, from the node key its sealing disco key is bound to —
@@ -12005,9 +11965,6 @@ mod tests {
     /// and one delivered under the wrong DERP node key. Asserted on deltas.
     #[tokio::test]
     async fn counters_call_me_maybe_accept_vs_reject() {
-        // The CallMeMaybe counters are only moved by counter tests (loopback integration tests use
-        // ping/pong, never a CallMeMaybe), so under the serialization guard these deltas are exact.
-        let _guard = counter_test_guard().await;
         let peer_disco = DiscoPrivateKey::random();
         let peer_node = ts_keys::NodePrivateKey::random().public_key();
         let other_node = ts_keys::NodePrivateKey::random().public_key();
@@ -12086,10 +12043,6 @@ mod tests {
     /// increments `disco_ping_sent` once per ping actually emitted. Asserted on deltas.
     #[tokio::test]
     async fn counters_ping_sent_and_call_me_maybe_sealed() {
-        // `disco_call_me_maybe_sealed` (also moved by `seal_call_me_maybe_carries_self_endpoints`)
-        // and `disco_ping_sent` (also moved by every loopback `send_pings`) are shared, so the
-        // "incremented" checks use `>=` the amount THIS test causes.
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let our_node = ts_keys::NodePrivateKey::random().public_key();
         let sock = MagicSock::bind(localhost(), our_disco, our_node)
@@ -12124,14 +12077,10 @@ mod tests {
     }
 
     /// A matched STUN response increments `stun_recv` and learns a NEW reflexive address
-    /// (`reflexive_learned` rises), while re-noting the SAME address does not learn it again. Both
-    /// counters are also moved by the loopback/STUN tests, so the positive checks use `>=` the
-    /// amount THIS op causes; the dedup property is pinned deterministically at the per-socket set
-    /// level (immune to the shared counter), with a counter sanity check that a duplicate adds
-    /// strictly fewer learned addresses than two distinct ones would.
+    /// (`reflexive_learned` rises), while re-noting the SAME address does not learn it again. The
+    /// dedup property is also pinned at the per-socket set level.
     #[tokio::test]
     async fn counters_stun_recv_and_reflexive_learned() {
-        let _guard = counter_test_guard().await;
         let s = MagicSock::bind(
             localhost(),
             DiscoPrivateKey::random(),
@@ -12958,7 +12907,6 @@ mod tests {
     /// leave the path alone instead of marking it broken.
     #[tokio::test]
     async fn only_tcp_443_refuses_wireguard_data_without_recording_a_send_error() {
-        let _guard = counter_test_guard().await;
         let our_disco = DiscoPrivateKey::random();
         let our_node = ts_keys::NodePrivateKey::random().public_key();
         let sock = MagicSock::bind(localhost(), our_disco.clone(), our_node)
@@ -13004,7 +12952,6 @@ mod tests {
     /// must not move — that counter means "a datagram left the socket".
     #[tokio::test]
     async fn only_tcp_443_sends_no_pong_for_an_inbound_ping() {
-        let _guard = counter_test_guard().await;
         let sender_disco = DiscoPrivateKey::random();
         let sender_node = ts_keys::NodePrivateKey::random().public_key();
         let our_disco = DiscoPrivateKey::random();
