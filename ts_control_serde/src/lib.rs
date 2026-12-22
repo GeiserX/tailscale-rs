@@ -32,6 +32,7 @@ mod tka_sync;
 mod tpm;
 mod user;
 pub mod util;
+mod web_client;
 
 pub use debug::Debug;
 pub use derp_map::{
@@ -83,3 +84,4 @@ pub use tka_sync::{
 };
 pub use tpm::TpmInfo;
 pub use user::{Login, LoginId, User, UserId, UserProfile};
+pub use web_client::WebClientAuthResponse;

@@ -1700,6 +1700,38 @@ impl Device {
         self.runtime.fetch_id_token(audience.to_string()).await
     }
 
+    /// Ask control to create a new web-client browser-session auth URL for `src` managing this
+    /// node (`POST /machine/webclient/init/{src}/to/{dst}`, Go
+    /// `ipn/ipnlocal/web_client.go:155-207`, `client/web/auth.go`).
+    ///
+    /// Returns [`ts_control::WebClientAuthResponse`] containing the auth URL and session ID.
+    /// Neither the URL nor the session ID is ever logged.
+    pub async fn web_client_init(
+        &self,
+        src: ts_control::NodeId,
+    ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
+        self.runtime.web_client_init(src).await
+    }
+
+    /// Wait on control for an existing web-client browser-session auth request `id` to complete
+    /// (`POST /machine/webclient/wait/{src}/to/{dst}/{id}`, Go
+    /// `ipn/ipnlocal/web_client.go:169-207`, `client/web/auth.go`).
+    ///
+    /// Bounded by `timeout` (pass [`core::time::Duration::ZERO`] for
+    /// [`ts_control::DEFAULT_WEB_CLIENT_WAIT_TIMEOUT`]; values above
+    /// [`ts_control::MAX_WEB_CLIENT_WAIT_TIMEOUT`] are clamped). Neither `id` nor the auth URL is
+    /// ever logged.
+    pub async fn web_client_wait(
+        &self,
+        src: ts_control::NodeId,
+        id: &str,
+        timeout: core::time::Duration,
+    ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
+        self.runtime
+            .web_client_wait(src, id.to_string(), timeout)
+            .await
+    }
+
     /// Publish a `TXT` DNS record for this node into the tailnet's `ts.net` zone via control's
     /// `/machine/set-dns` RPC — the Rust analog of Go `tailscale.com/client/tailscale`'s
     /// `LocalClient.SetDNS(ctx, name, value)`.

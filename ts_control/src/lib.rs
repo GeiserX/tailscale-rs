@@ -128,7 +128,7 @@ pub use ts_control_serde::{
     TkaInitBeginResponse, TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo,
     TkaSignaturesUsingKeyRequest, TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest,
     TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
-    TkaSyncSendResponse, UserId,
+    TkaSyncSendResponse, UserId, WebClientAuthResponse,
 };
 pub use ts_derp::RegionId as DerpRegionId;
 #[cfg(feature = "async_tokio")]
@@ -155,17 +155,19 @@ pub use crate::tokio::NetmapFrameDecoder;
 #[cfg(feature = "async_tokio")]
 pub use crate::tokio::{
     AsyncControlClient, AuthFailure, AuthKind, AuthOutcome, ControlHandle, ControlKnobs,
-    ControlTimeSample, DerpHomeParams, DisplayMessage, Epoch, FilterChunk, FilterUpdate,
-    FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion, IdTokenError, LoginFlags,
-    LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind, MapChange, MapUpdate,
-    NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
-    NetmapCache, NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate,
-    Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband,
-    SshActionClient, StateUpdate, Status, StatusError, StatusReceiver, StatusSource, SubmitError,
-    TKA_CHAIN_CACHE_FILE, TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, fetch_ssh_action,
+    ControlTimeSample, DEFAULT_WEB_CLIENT_WAIT_TIMEOUT, DerpHomeParams, DisplayMessage, Epoch,
+    FilterChunk, FilterUpdate, FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion,
+    IdTokenError, LoginFlags, LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind,
+    MAX_WEB_CLIENT_WAIT_TIMEOUT, MapChange, MapUpdate, NETMAP_CACHE_FILE,
+    NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache,
+    NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate, Persist, SessionId,
+    SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, SshActionClient, StateUpdate,
+    Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
+    TkaSyncError, TkaSyncInternalErrorKind, WEB_CLIENT_INIT_TIMEOUT, WebClientError,
+    WebClientInternalErrorKind, clamp_web_client_wait_timeout, fetch_id_token, fetch_ssh_action,
     logout, netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_affected_sigs,
     tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
-    tka_sync_offer, tka_sync_send, wait_retry_after,
+    tka_sync_offer, tka_sync_send, wait_retry_after, web_client_init, web_client_wait,
 };
 
 /// An error which occurred while connecting to the control server or control plane.

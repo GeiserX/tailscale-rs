@@ -37,6 +37,11 @@ pub use tka_mutation::{
 pub use tka_sync::{
     TkaSyncError, TkaSyncInternalErrorKind, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
+pub use web_client::{
+    DEFAULT_WEB_CLIENT_WAIT_TIMEOUT, MAX_WEB_CLIENT_WAIT_TIMEOUT, WEB_CLIENT_INIT_TIMEOUT,
+    WebClientError, WebClientInternalErrorKind, clamp_web_client_wait_timeout, web_client_init,
+    web_client_wait,
+};
 
 mod client;
 mod connect;
@@ -59,3 +64,4 @@ mod ssh_action;
 mod status;
 mod tka_mutation;
 mod tka_sync;
+mod web_client;

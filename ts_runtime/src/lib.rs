@@ -1368,6 +1368,72 @@ impl Runtime {
             .map_err(flatten_send_err)
     }
 
+    /// Ask control to create a web-client browser-session auth URL for `src` managing this node
+    /// (`POST /machine/webclient/init/{src}/to/{dst}`, Go `ipn/ipnlocal/web_client.go:155-207`).
+    ///
+    /// Fails at once with [`NoSelfNode`](ts_control::WebClientError::NoSelfNode) while the node is
+    /// still registering, as Go does without a netmap. Bounds the call by
+    /// [`ts_control::WEB_CLIENT_INIT_TIMEOUT`] and cancels the in-flight request if the caller
+    /// drops the future.
+    pub async fn web_client_init(
+        &self,
+        src: ts_control::NodeId,
+    ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
+        self.web_client_ready()?;
+        let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(
+            ts_control::WEB_CLIENT_INIT_TIMEOUT,
+            self.control
+                .ask(control_runner::WebClientInit { src, cancel }),
+        )
+        .await
+        .map_err(|_| ts_control::WebClientError::NetworkError)?
+        .map_err(flatten_web_client_send_err)
+    }
+
+    /// Wait on control for an existing web-client browser-session auth request `id` to complete
+    /// (`POST /machine/webclient/wait/{src}/to/{dst}/{id}`, Go
+    /// `ipn/ipnlocal/web_client.go:169-207`).
+    ///
+    /// Fails at once with [`NoSelfNode`](ts_control::WebClientError::NoSelfNode) while the node is
+    /// still registering. Bounds the call by `timeout` (zero
+    /// uses [`ts_control::DEFAULT_WEB_CLIENT_WAIT_TIMEOUT`]; values above
+    /// [`ts_control::MAX_WEB_CLIENT_WAIT_TIMEOUT`] are clamped) and cancels the in-flight poll if
+    /// the caller drops the future.
+    pub async fn web_client_wait(
+        &self,
+        src: ts_control::NodeId,
+        id: String,
+        timeout: core::time::Duration,
+    ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
+        self.web_client_ready()?;
+        let bound = ts_control::clamp_web_client_wait_timeout(timeout);
+        let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+        tokio::time::timeout(
+            bound,
+            self.control.ask(control_runner::WebClientWait {
+                src,
+                id,
+                timeout: bound,
+                cancel,
+            }),
+        )
+        .await
+        .map_err(|_| ts_control::WebClientError::NetworkError)?
+        .map_err(flatten_web_client_send_err)
+    }
+
+    /// Registration runs in the control runner's start-up, which handles no message and can last
+    /// as long as control is away. A request queued behind it could only time out.
+    fn web_client_ready(&self) -> Result<(), ts_control::WebClientError> {
+        use futures::FutureExt;
+
+        self.control
+            .wait_for_startup()
+            .now_or_never()
+            .ok_or(ts_control::WebClientError::NoSelfNode)
+    }
+
     /// Submit a login for a registered device. An interactive start may
     /// reuse a recent URL. A plain login always replaces the previous goal.
     pub async fn login(
@@ -3458,6 +3524,16 @@ fn flatten_send_err<M>(
     }
 }
 
+/// Flatten a kameo `SendError` from a web-client auth ask into a [`ts_control::WebClientError`].
+fn flatten_web_client_send_err<M>(
+    e: kameo::error::SendError<M, ts_control::WebClientError>,
+) -> ts_control::WebClientError {
+    match e {
+        kameo::error::SendError::HandlerError(err) => err,
+        _ => ts_control::WebClientError::NetworkError,
+    }
+}
+
 /// Flatten a kameo `SendError` from the `Logout` ask into a [`ts_control::LogoutError`].
 ///
 /// A `HandlerError` carries the real `LogoutError` from the control RPC and is surfaced verbatim;
@@ -3935,6 +4011,32 @@ mod tests {
             after_write.is_ok(),
             "and hands it on once the write ends: {after_write:?}"
         );
+    }
+
+    /// Go answers "no self node" at once without a netmap (`ipn/ipnlocal/web_client.go:176-179`).
+    /// While control does not answer the registration, a web client request must not queue behind
+    /// it until its own timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_client_requests_fail_at_once_while_the_node_registers() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("web-client");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                runtime.web_client_init(1).await,
+                runtime
+                    .web_client_wait(1, "id".into(), Duration::ZERO)
+                    .await,
+            )
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        let (init, wait) = answers.expect("neither request waits for the registration");
+        assert_eq!(init.unwrap_err(), ts_control::WebClientError::NoSelfNode);
+        assert_eq!(wait.unwrap_err(), ts_control::WebClientError::NoSelfNode);
     }
 
     /// GeiserX #715 with the profile lease: the netmap cache lives in the profile directory, so a
