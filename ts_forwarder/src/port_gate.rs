@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::oneshot;
 use ts_netstack_smoltcp::{
     WakingPipeSender,
     netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket},
@@ -69,6 +70,13 @@ struct Slot {
     last: u32,
 }
 
+/// A packet waiting for its port's listener.
+struct Held {
+    packet: Vec<u8>,
+    /// Told when the ingress queue accepts the packet, and dropped with it otherwise.
+    released: Option<oneshot::Sender<()>>,
+}
+
 /// One port's listener generation: what the manager is asked to open and reports back about.
 pub(crate) type PortRef = (Proto, u16, u32);
 
@@ -78,7 +86,7 @@ struct Inner {
     epoch: Instant,
     tcp: Vec<Slot>,
     udp: Vec<Slot>,
-    held: HashMap<(Proto, u16), Vec<Vec<u8>>>,
+    held: HashMap<(Proto, u16), Vec<Held>>,
     held_bytes: usize,
     next_generation: u32,
     /// Ports that are opening, open or closing, across both protocols.
@@ -157,16 +165,28 @@ impl PortGate {
 
     /// Offer one inbound packet to the forwarder netstack.
     pub fn ingress(&self, packet: &[u8]) -> Admit {
-        self.ingress_impl(packet, None)
+        self.ingress_impl(packet, None, None)
+    }
+
+    /// [`Self::ingress`] for a caller that has to know what becomes of a held packet: `released`
+    /// is told when the ingress queue takes it, and dropped if the gate loses or withdraws it. It
+    /// means nothing unless this returns [`Admit::Held`].
+    pub(crate) fn ingress_tracked(&self, packet: &[u8], released: oneshot::Sender<()>) -> Admit {
+        self.ingress_impl(packet, None, Some(released))
     }
 
     /// Apply the port gate, admitting passed packets through a nonblocking callback.
     /// Held packets retain their original release path and ordering under the gate lock.
     pub fn ingress_with(&self, packet: &[u8], admit: impl Fn(&[u8]) -> bool) -> Admit {
-        self.ingress_impl(packet, Some(&admit))
+        self.ingress_impl(packet, Some(&admit), None)
     }
 
-    fn ingress_impl(&self, packet: &[u8], admit: Option<AdmissionCallback<'_>>) -> Admit {
+    fn ingress_impl(
+        &self,
+        packet: &[u8],
+        admit: Option<AdmissionCallback<'_>>,
+        released: Option<oneshot::Sender<()>>,
+    ) -> Admit {
         let mut inner = self.lock();
 
         let Some((proto, port, initiating)) = classify(packet) else {
@@ -179,7 +199,9 @@ impl PortGate {
                 slot.last = now;
                 inner.pass(packet, admit)
             }
-            State::Opening | State::Closing if initiating => inner.hold(proto, port, packet),
+            State::Opening | State::Closing if initiating => {
+                inner.hold(proto, port, packet, released)
+            }
             State::Opening | State::Closing | State::Closed if !initiating => {
                 inner.pass(packet, admit)
             }
@@ -196,7 +218,7 @@ impl PortGate {
                 };
                 inner.active += 1;
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
-                inner.hold(proto, port, packet)
+                inner.hold(proto, port, packet, released)
             }
         }
     }
@@ -210,9 +232,9 @@ impl PortGate {
         let mut inner = self.lock();
         if let Some((proto, port, _)) = classify(held)
             && let Some(queue) = inner.held.get_mut(&(proto, port))
-            && let Some(i) = queue.iter().position(|p| p[..] == *held)
+            && let Some(i) = queue.iter().position(|h| h.packet[..] == *held)
         {
-            let len = queue.remove(i).len();
+            let len = queue.remove(i).packet.len();
             inner.held_bytes -= len;
             return None;
         }
@@ -231,24 +253,29 @@ impl PortGate {
             return 0;
         }
         let held = inner.take_held(proto, port);
-        let refused = held
-            .iter()
-            .filter(|p| {
-                !(if inner.batch_ingress {
-                    inner.ingress.try_send_deferred(p)
-                } else {
-                    inner.ingress.try_send(p)
-                })
-            })
-            .count();
+        let total = held.len();
+        let mut refused = 0;
+        for Held { packet, released } in held {
+            let sent = if inner.batch_ingress {
+                inner.ingress.try_send_deferred(&packet)
+            } else {
+                inner.ingress.try_send(&packet)
+            };
+            if !sent {
+                refused += 1;
+            } else if let Some(released) = released {
+                // The waiting task can be gone.
+                let _ = released.send(());
+            }
+        }
         let now = inner.now();
         let slot = &mut inner.slots(proto)[port as usize];
         slot.state = State::Open;
         slot.last = now;
-        if inner.batch_ingress && !held.is_empty() {
+        if inner.batch_ingress && total > 0 {
             inner.ingress.notify_receive();
         }
-        tracing::debug!(?proto, %port, generation, released = held.len(), refused, "port gate: open");
+        tracing::debug!(?proto, %port, generation, released = total, refused, "port gate: open");
         refused
     }
 
@@ -348,9 +375,9 @@ impl Inner {
         Some(generation)
     }
 
-    fn take_held(&mut self, proto: Proto, port: u16) -> Vec<Vec<u8>> {
+    fn take_held(&mut self, proto: Proto, port: u16) -> Vec<Held> {
         let held = self.held.remove(&(proto, port)).unwrap_or_default();
-        self.held_bytes -= held.iter().map(Vec::len).sum::<usize>();
+        self.held_bytes -= held.iter().map(|h| h.packet.len()).sum::<usize>();
         held
     }
 
@@ -362,13 +389,22 @@ impl Inner {
         if sent { Admit::Passed } else { Admit::Dropped }
     }
 
-    fn hold(&mut self, proto: Proto, port: u16, packet: &[u8]) -> Admit {
+    fn hold(
+        &mut self,
+        proto: Proto,
+        port: u16,
+        packet: &[u8],
+        released: Option<oneshot::Sender<()>>,
+    ) -> Admit {
         let budget_left = MAX_HELD_BYTES - self.held_bytes;
         let held = self.held.entry((proto, port)).or_default();
         if held.len() >= MAX_HELD_PER_PORT || packet.len() > budget_left {
             return Admit::Dropped;
         }
-        held.push(packet.to_vec());
+        held.push(Held {
+            packet: packet.to_vec(),
+            released,
+        });
         self.held_bytes += packet.len();
         Admit::Held
     }
