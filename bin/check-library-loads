@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""
+Check that a built shared library can be loaded.
+
+    bin/check-library-loads target/release/libtailscalers.dylib
+
+Loading it here is not enough on macOS. A library whose string table is not 8-byte aligned still loads on
+macOS 26, or when it was built with the macOS 26 SDK, but macOS 27 refuses it once it is built with the
+macOS 27 SDK. So the alignment is checked too.
+"""
+
+import ctypes
+import os
+import struct
+import sys
+
+MH_MAGIC_64 = 0xFEEDFACF
+LC_SYMTAB = 0x2
+
+
+def string_table_offset(data):
+    """The file offset of the string table of a 64-bit Mach-O file, None for any other format."""
+    if struct.unpack_from('<I', data)[0] != MH_MAGIC_64:
+        return None
+
+    (command_count,) = struct.unpack_from('<I', data, 16)
+    offset = 32
+    for _ in range(command_count):
+        command, size = struct.unpack_from('<II', data, offset)
+        if command == LC_SYMTAB:
+            return struct.unpack_from('<I', data, offset + 16)[0]
+        offset += size
+
+    raise ValueError('no symbol table command')
+
+
+def problem(path):
+    with open(path, 'rb') as f:
+        offset = string_table_offset(f.read())
+    if sys.platform == 'darwin' and offset is None:
+        return 'not a 64-bit Mach-O file'
+    if offset is not None and offset % 8:
+        return f'string table at {offset:#x} is not 8-byte aligned, macOS 27 refuses this in a library built with its SDK'
+
+    try:
+        ctypes.CDLL(os.path.abspath(path))
+    except OSError as e:
+        return str(e)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit('usage: check-library-loads LIBRARY...')
+
+    failed = False
+    for path in sys.argv[1:]:
+        reason = problem(path)
+        print(f'{path}: {reason or "ok"}')
+        failed |= reason is not None
+    sys.exit(failed)
+
+
+if __name__ == '__main__':
+    main()

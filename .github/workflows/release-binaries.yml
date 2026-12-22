@@ -69,6 +69,16 @@ jobs:
           TS_FFI_BUILDRS_STRICT: 1
         run: cargo build --release -p geiserx_ts_ffi
 
+      # rustc does not strip on macOS, see .cargo/config.toml.
+      - name: Strip (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: strip -x target/release/libtailscalers.dylib
+
+      # A dispatch can name a tag from before this script existed.
+      - name: Check that the library loads
+        if: ${{ hashFiles('bin/check-library-loads') != '' }}
+        run: bin/check-library-loads target/release/libtailscalers.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
+
       - name: Stage artifacts
         id: stage
         run: |

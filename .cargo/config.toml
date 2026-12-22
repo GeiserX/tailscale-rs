@@ -23,3 +23,12 @@ jobs = 4
 # one process per core, and those are charged to the same memory budget as the compile that produced them.
 [env]
 RUST_TEST_THREADS = "4"
+
+# rustc does not strip on macOS. Before Rust 1.98 its strip tool, `rust-objcopy`, leaves the string table on
+# a 4-byte boundary, and macOS 27 refuses to load a library that was built with its SDK unless the table is on
+# an 8-byte boundary ("mis-aligned LINKEDIT string pool"). To make a release library small again, use Apple's
+# tool on the unstripped library: `strip -x <library>`. Remove this once `rust-toolchain.toml` says 1.98 or later.
+#
+# A `RUSTFLAGS` variable replaces these flags. If you set one on macOS, add `-C strip=none` to it.
+[target.'cfg(target_vendor = "apple")']
+rustflags = ["-C", "strip=none"]
