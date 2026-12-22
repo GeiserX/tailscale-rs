@@ -41,6 +41,7 @@ mod error;
 /// Exit-node suggestion algorithm (the classic DERP-region-latency path, Go
 /// `suggestExitNodeUsingDERP`) and its result/error types.
 pub mod exit_node_suggest;
+mod failure;
 /// Fallback TCP handler registry (`tsnet.Server.RegisterFallbackTCPHandler` parity).
 pub mod fallback_tcp;
 mod forwarder_actor;
@@ -548,9 +549,9 @@ impl Runtime {
         // peers control's ACL admits. The bus has no replay for late readers (see
         // `packetfilter::LiveFilterRx`).
         let (live_filter_tx, live_filter_rx) = watch::channel(None);
-        let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
-        let (dns_health_tx, dns_health_rx) = watch::channel::<Option<String>>(None);
-        let (router_health_tx, router_health_rx) = watch::channel::<Option<String>>(None);
+        let (invalid_filter_tx, invalid_filter_rx) = watch::channel(None);
+        let (dns_health_tx, dns_health_rx) = watch::channel::<Option<failure::Failure>>(None);
+        let (router_health_tx, router_health_rx) = watch::channel::<Option<failure::Failure>>(None);
         #[cfg(not(feature = "tun"))]
         drop((dns_health_tx, router_health_tx));
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
@@ -1350,7 +1351,7 @@ impl Runtime {
         // target capability comes from the packet filter's grants, which count for nothing while
         // shields are up or the filter was rejected, as for WhoIs.
         let grants = self.cap_grants_rx.borrow().clone();
-        let grants_apply = !self.env.block_incoming && !*self.invalid_filter_rx.borrow();
+        let grants_apply = !self.env.block_incoming && self.invalid_filter_rx.borrow().is_none();
         Ok(status::build_file_targets(peers, self_user_id, |peer| {
             grants_apply
                 && status::peer_has_cap(
@@ -1914,7 +1915,7 @@ impl Runtime {
         // a filter with no grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726).
         if !self.env.block_incoming
             && let Some(self_node) = self.control.ask(control_runner::SelfNode).await?
-            && !*self.invalid_filter_rx.borrow()
+            && self.invalid_filter_rx.borrow().is_none()
         {
             let grants = self.cap_grants_rx.borrow();
             whois.cap_map = status::whois_cap_map(&grants, &whois.node, &self_node);

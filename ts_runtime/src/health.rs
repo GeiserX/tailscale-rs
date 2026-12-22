@@ -31,6 +31,9 @@ use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+use ts_control::MapPollState;
+
+use crate::failure::FailureRx;
 
 /// Globally unique identifier for a [`Warnable`] (Go `health/health.go:243`).
 pub type WarnableCode = String;
@@ -542,13 +545,13 @@ struct TrackerInner {
     control: Option<ts_control::ControlHandle>,
     /// The control client's live map-poll state ([`ts_control::ControlHandle::is_connected`]),
     /// followed so each connect and disconnect is recorded when it happens.
-    connected_rx: Option<watch::Receiver<bool>>,
-    /// Optional watch receiver mirroring the packet-filter rejection flag.
-    invalid_filter_rx: Option<watch::Receiver<bool>>,
+    connected_rx: Option<watch::Receiver<MapPollState>>,
+    /// Optional watch receiver mirroring the packet-filter rejection.
+    invalid_filter_rx: Option<FailureRx>,
     /// Optional watch receiver mirroring the host-DNS apply error.
-    dns_health_rx: Option<watch::Receiver<Option<String>>>,
+    dns_health_rx: Option<FailureRx>,
     /// Optional watch receiver mirroring the host-router apply error.
-    router_health_rx: Option<watch::Receiver<Option<String>>>,
+    router_health_rx: Option<FailureRx>,
 }
 
 impl TrackerInner {
@@ -579,6 +582,17 @@ impl TrackerInner {
             Some(existing) => (existing.broken_since_mono, existing.broken_since_wall),
             None => (now_mono, now_wall),
         };
+        self.set_unhealthy_since(warnable, args, broken_since_mono, broken_since_wall);
+    }
+
+    /// Mark `warnable` unhealthy since the given time, also if it already was since another.
+    fn set_unhealthy_since(
+        &mut self,
+        warnable: &'static Warnable,
+        args: Args,
+        broken_since_mono: Instant,
+        broken_since_wall: DateTime<Utc>,
+    ) {
         self.warnables.insert(
             warnable.code,
             WarningState {
@@ -618,25 +632,6 @@ impl TrackerInner {
             None => {
                 self.set_healthy(&DNS_SET_OS_CONFIG_FAILED);
                 self.set_healthy(&DNS);
-            }
-        }
-    }
-
-    /// Raise or clear the legacy [`ROUTER`] warnable from the host-router apply result
-    /// (`health/health.go:167,182-194`, `wgengine/userspace.go:916-918`).
-    fn apply_router_health(
-        &mut self,
-        warning: Option<&str>,
-        now_mono: Instant,
-        now_wall: DateTime<Utc>,
-    ) {
-        match warning {
-            Some(err) => {
-                let legacy_args = Args::from([(ARG_LEGACY_ERROR.to_string(), err.to_string())]);
-                self.set_unhealthy_at(&ROUTER, legacy_args, now_mono, now_wall);
-            }
-            None => {
-                self.set_healthy(&ROUTER);
             }
         }
     }
@@ -705,13 +700,29 @@ impl TrackerInner {
     /// state from the attached `ControlHandle`.
     fn sync_control_inner(&mut self, now_mono: Instant, now_wall: DateTime<Utc>) {
         // A closed channel reads as disconnected, as `ControlHandle::is_connected` does.
-        if let Some(connected) = self
+        if let Some((open, state)) = self
             .connected_rx
             .as_ref()
-            .map(|rx| rx.has_changed().is_ok() && *rx.borrow())
-            && (!self.map_poll_tracked || self.in_map_poll != connected)
+            .map(|rx| (rx.has_changed().is_ok(), *rx.borrow()))
         {
-            self.set_in_map_poll_at(connected, now_mono, now_wall);
+            let connected = open && state.connected;
+            if !self.map_poll_tracked || self.in_map_poll != connected {
+                self.set_in_map_poll_at(connected, now_mono, now_wall);
+            }
+            // The client knows when the poll ended, also when a reconnect in between went unseen.
+            if !state.connected
+                && let Some(ended) = state.ended
+                && self.last_map_poll_ended_at.map(|(mono, _)| mono) != Some(ended)
+            {
+                let ended_wall = TimeDelta::from_std(now_mono.saturating_duration_since(ended))
+                    .ok()
+                    .and_then(|ago| now_wall.checked_sub_signed(ago))
+                    .unwrap_or(now_wall);
+                self.last_map_poll_ended_at = Some((ended, ended_wall));
+                // Evaluate anew: the warning must not keep the start time of the poll before.
+                self.set_healthy(&NOT_IN_MAP_POLL);
+                self.evaluate_not_in_map_poll(now_mono, now_wall);
+            }
         }
         if let Some(behind) = self.control.as_ref().map(|h| h.status_consumer_behind()) {
             if behind {
@@ -727,23 +738,32 @@ impl TrackerInner {
         let now_mono = self.clock.now();
         let now_wall = self.clock.wall();
 
-        if let Some(rx) = &self.invalid_filter_rx {
-            let invalid = *rx.borrow();
-            if invalid {
-                self.set_unhealthy_at(&INVALID_PACKET_FILTER, Args::new(), now_mono, now_wall);
-            } else {
-                self.set_healthy(&INVALID_PACKET_FILTER);
+        let current = |rx: &Option<FailureRx>| rx.as_ref().map(|rx| rx.borrow().clone());
+        match current(&self.invalid_filter_rx) {
+            Some(Some(f)) => self.set_unhealthy_since(
+                &INVALID_PACKET_FILTER,
+                Args::new(),
+                f.since_mono,
+                f.since_wall,
+            ),
+            Some(None) => self.set_healthy(&INVALID_PACKET_FILTER),
+            None => {}
+        }
+        if let Some(failure) = current(&self.dns_health_rx) {
+            // Cleared first, so the failure's own start time counts, not that of an earlier one.
+            self.apply_dns_health(None, now_mono, now_wall);
+            if let Some(f) = failure {
+                self.apply_dns_health(Some(&f), f.since_mono, f.since_wall);
             }
         }
-
-        if let Some(rx) = &self.dns_health_rx {
-            let dns_err = rx.borrow().clone();
-            self.apply_dns_health(dns_err.as_deref(), now_mono, now_wall);
-        }
-
-        if let Some(rx) = &self.router_health_rx {
-            let router_err = rx.borrow().clone();
-            self.apply_router_health(router_err.as_deref(), now_mono, now_wall);
+        // Go `health/health.go:167,182-194`, `wgengine/userspace.go:916-918`.
+        match current(&self.router_health_rx) {
+            Some(Some(f)) => {
+                let args = Args::from([(ARG_LEGACY_ERROR.to_string(), f.error)]);
+                self.set_unhealthy_since(&ROUTER, args, f.since_mono, f.since_wall);
+            }
+            Some(None) => self.set_healthy(&ROUTER),
+            None => {}
         }
 
         self.sync_control_inner(now_mono, now_wall);
@@ -1082,7 +1102,7 @@ impl HealthTracker {
 
     /// Follow the control client's map-poll state (see
     /// [`attach_control_handle`](Self::attach_control_handle)).
-    fn attach_connected(&self, rx: watch::Receiver<bool>) {
+    fn attach_connected(&self, rx: watch::Receiver<MapPollState>) {
         self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.connected_rx = Some(rx);
@@ -1106,9 +1126,10 @@ impl HealthTracker {
     }
 
     /// Attach the packet-filter rejection watch receiver. Reads sample it, and a follower task
-    /// records each change as it happens so `BrokenSince` is when the filter was rejected, not
-    /// when health was next read (Go sets the warnable at the update, `local.go:3554-3559`).
-    pub(crate) fn attach_invalid_filter(&self, rx: watch::Receiver<bool>) {
+    /// wakes the [`watch`](Self::watch) publisher on each change. `BrokenSince` is when the filter
+    /// was rejected (Go sets the warnable at the update, `local.go:3554-3559`): see
+    /// [`Failure`](crate::failure::Failure).
+    pub(crate) fn attach_invalid_filter(&self, rx: FailureRx) {
         self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.invalid_filter_rx = Some(rx);
@@ -1118,7 +1139,7 @@ impl HealthTracker {
 
     /// Attach the host-DNS health watch receiver, sampled on reads and followed on change like
     /// [`attach_invalid_filter`](Self::attach_invalid_filter).
-    pub(crate) fn attach_dns_health(&self, rx: watch::Receiver<Option<String>>) {
+    pub(crate) fn attach_dns_health(&self, rx: FailureRx) {
         self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.dns_health_rx = Some(rx);
@@ -1128,7 +1149,7 @@ impl HealthTracker {
 
     /// Attach the host-router health watch receiver, sampled on reads and followed on change like
     /// [`attach_invalid_filter`](Self::attach_invalid_filter).
-    pub(crate) fn attach_router_health(&self, rx: watch::Receiver<Option<String>>) {
+    pub(crate) fn attach_router_health(&self, rx: FailureRx) {
         self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.router_health_rx = Some(rx);
@@ -1234,6 +1255,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{test_clock::ManualClock, *};
+    use crate::failure::{publish_failure, publish_failure_at};
 
     static FAKE_WANT_RUNNING_FALSE: Warnable = Warnable {
         code: codes::WANT_RUNNING_FALSE,
@@ -1561,7 +1583,7 @@ mod tests {
         tracker.attach_router_health(router_rx);
         assert!(tracker.strings().is_empty());
 
-        router_tx.send_replace(Some("router failed".to_string()));
+        publish_failure(&router_tx, Some("router failed".to_string()));
         let state = tracker.current_state();
         assert_eq!(state.warnings.len(), 1);
         let router = &state.warnings[codes::ROUTER];
@@ -1573,7 +1595,10 @@ mod tests {
         );
         assert_eq!(tracker.strings(), vec!["router failed".to_string()]);
 
-        dns_tx.send_replace(Some(format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}dns failed")));
+        publish_failure(
+            &dns_tx,
+            Some(format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}dns failed")),
+        );
         assert_eq!(
             tracker.strings(),
             vec![
@@ -1653,18 +1678,18 @@ mod tests {
         assert_eq!(back, dns);
     }
 
-    /// A rejected filter's `BrokenSince` is when the cell changed, not when health was next read:
-    /// the follower task records the change as it happens (Go sets the warnable at the filter
+    /// A rejected filter's `BrokenSince` is when the filter was rejected, not when health was next
+    /// read, and the follower task records it without a read (Go sets the warnable at the filter
     /// update, `ipn/ipnlocal/local.go:3554-3559`).
     #[tokio::test]
     async fn followed_input_records_broken_since_at_the_change() {
         let clock = Arc::new(ManualClock::new());
         let tracker = HealthTracker::with_clock(clock.clone());
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(None);
         tracker.attach_invalid_filter(rx);
         let changed_at = clock.wall();
 
-        tx.send_replace(true);
+        publish_failure_at(&tx, Some("rejected".to_string()), &*clock);
         let mut seen = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -1682,6 +1707,102 @@ mod tests {
             state.warnings[codes::INVALID_PACKET_FILTER].broken_since,
             Some(changed_at)
         );
+    }
+
+    /// A failure that repeats keeps its start time, with its latest text. One that comes back after
+    /// a recovery starts anew, also when nobody read the tracker while it was healthy (Go's
+    /// producers set every state on the tracker itself, `health/health.go:402-469`).
+    #[test]
+    fn an_unseen_recovery_starts_a_new_failure_episode() {
+        let clock = Arc::new(ManualClock::new());
+        let tracker = HealthTracker::with_clock(clock.clone());
+        let (filter_tx, filter_rx) = watch::channel(None);
+        let (dns_tx, dns_rx) = watch::channel(None);
+        let (router_tx, router_rx) = watch::channel(None);
+        // No Tokio runtime here, so no follower: only the reads below see the cells.
+        tracker.attach_invalid_filter(filter_rx);
+        tracker.attach_dns_health(dns_rx);
+        tracker.attach_router_health(router_rx);
+        let publish = |error: Option<&str>| {
+            for tx in [&filter_tx, &dns_tx, &router_tx] {
+                publish_failure_at(tx, error.map(str::to_owned), &*clock);
+            }
+        };
+        let expect = |since: DateTime<Utc>, text: &str| {
+            let warnings = tracker.current_state().warnings;
+            for code in [
+                codes::INVALID_PACKET_FILTER,
+                codes::DNS,
+                codes::DNS_SET_OS_CONFIG_FAILED,
+                codes::ROUTER,
+            ] {
+                assert_eq!(warnings[code].broken_since, Some(since), "{code} {text}");
+            }
+            assert_eq!(warnings[codes::DNS].text, text);
+            assert_eq!(warnings[codes::ROUTER].text, text);
+        };
+
+        let first = clock.wall();
+        publish(Some("first"));
+        clock.advance(Duration::from_secs(60));
+        expect(first, "first");
+        publish(Some("again"));
+        expect(first, "again");
+
+        clock.advance(Duration::from_secs(60));
+        publish(None);
+        clock.advance(Duration::from_secs(60));
+        let second = clock.wall();
+        publish(Some("second"));
+        clock.advance(Duration::from_secs(60));
+        expect(second, "second");
+
+        publish(None);
+        assert!(tracker.current_state().warnings.is_empty());
+    }
+
+    /// End the live map poll as the control client does.
+    fn end_map_poll(tx: &watch::Sender<MapPollState>, clock: &dyn HealthClock) {
+        tx.send_replace(MapPollState {
+            connected: false,
+            ended: Some(clock.now()),
+        });
+    }
+
+    /// A reconnect that nobody reads still ends the first disconnect: the grace and `BrokenSince`
+    /// count from the second one (Go `health/health.go:722-735,1177-1182`).
+    #[test]
+    fn an_unseen_reconnect_restarts_the_map_poll_grace() {
+        for read_in_grace in [true, false] {
+            let clock = Arc::new(ManualClock::new());
+            let tracker = HealthTracker::with_clock(clock.clone());
+            let (tx, rx) = watch::channel(MapPollState::default());
+            // No Tokio runtime here, so no follower: only the reads below see the cell.
+            tracker.attach_connected(rx);
+
+            tx.send_modify(|state| state.connected = true);
+            end_map_poll(&tx, &*clock);
+            clock.advance(Duration::from_secs(60));
+            assert!(tracker.is_unhealthy(codes::NOT_IN_MAP_POLL));
+
+            tx.send_modify(|state| state.connected = true);
+            clock.advance(Duration::from_secs(60));
+            let second = clock.wall();
+            end_map_poll(&tx, &*clock);
+            clock.advance(Duration::from_secs(5));
+            if read_in_grace {
+                assert!(
+                    !tracker.is_unhealthy(codes::NOT_IN_MAP_POLL),
+                    "the second disconnect gets its own grace"
+                );
+            }
+            clock.advance(Duration::from_secs(9 * 60));
+            assert_eq!(
+                tracker.current_state().warnings[codes::NOT_IN_MAP_POLL].broken_since,
+                Some(second + TimeDelta::seconds(10)),
+                "read in grace: {read_in_grace}"
+            );
+        }
     }
 
     /// The map-poll state is followed: a connect and a disconnect with no health read between them
@@ -1702,14 +1823,14 @@ mod tests {
 
         let clock = Arc::new(ManualClock::new());
         let tracker = HealthTracker::with_clock(clock.clone());
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(MapPollState::default());
         tracker.attach_connected(rx);
 
-        tx.send_replace(true);
+        tx.send_modify(|state| state.connected = true);
         settle(&tracker, |inner| inner.in_map_poll).await;
         clock.advance(Duration::from_secs(60));
         let disconnected_at = clock.wall();
-        tx.send_replace(false);
+        end_map_poll(&tx, &*clock);
         settle(&tracker, |inner| inner.last_map_poll_ended_at.is_some()).await;
 
         // The first read is a minute after the disconnect.
@@ -1723,7 +1844,7 @@ mod tests {
             "the grace started at the disconnect, not at the first read"
         );
 
-        tx.send_replace(true);
+        tx.send_modify(|state| state.connected = true);
         settle(&tracker, |inner| {
             !inner.warnables.contains_key(codes::NOT_IN_MAP_POLL)
         })

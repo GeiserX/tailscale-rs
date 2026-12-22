@@ -8378,7 +8378,7 @@ mod status_handoff_tests {
         let stack = Stack::start().await;
         let clock = Arc::new(crate::health::test_clock::ManualClock::new());
         let health = crate::health::HealthTracker::with_clock(clock.clone());
-        let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
+        let (invalid_filter_tx, invalid_filter_rx) = watch::channel(None);
         let (dns_health_tx, dns_health_rx) = watch::channel(None);
         health.attach_invalid_filter(invalid_filter_rx);
         health.attach_dns_health(dns_health_rx);
@@ -8437,8 +8437,8 @@ mod status_handoff_tests {
         assert!(health.current_state().warnings.is_empty());
         assert!(health.strings().is_empty());
 
-        invalid_filter_tx.send_replace(true);
-        dns_health_tx.send_replace(Some("resolv.conf failed".to_string()));
+        crate::failure::publish_failure(&invalid_filter_tx, Some("rejected".to_string()));
+        crate::failure::publish_failure(&dns_health_tx, Some("resolv.conf failed".to_string()));
         let state = health.current_state();
         assert!(
             state
@@ -8460,7 +8460,7 @@ mod status_handoff_tests {
         // `TimeToVisible` threshold (`health/health.go:1177-1182`).
         hold_tx.send(true).expect("runner waiting on hold");
         runner.wait_for_startup().await;
-        invalid_filter_tx.send_replace(false);
+        invalid_filter_tx.send_replace(None);
         dns_health_tx.send_replace(None);
 
         let node = Arc::new(crate::peer_tracker::tka_tests::peer_node(

@@ -50,6 +50,7 @@ use crate::{
     Error,
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
     env::Env,
+    failure::{FailureTx, publish_failure},
     magic_dns::{
         ClientTransport, Decision, DnsView, RecursivePlan, TcpRetry,
         check_response_size_and_set_tc, decide, truncated_response,
@@ -145,12 +146,12 @@ pub struct TunActor {
     /// Health-warning cell for host DNS apply failures (Go v1.106.0 `net/dns/manager.go:325-333`,
     /// `wgengine/userspace.go:947-948`). `Some(msg)` while the last `apply_dns` failed; cleared to
     /// `None` on the next successful apply or clean withdrawal.
-    dns_health_tx: watch::Sender<Option<String>>,
+    dns_health_tx: FailureTx,
 
     /// Health-warning cell for host route apply failures (Go v1.106.0
     /// `wgengine/userspace.go:916-918`, `e.health.SetRouterHealth(routerErr)`). `Some(msg)` while
     /// the last route apply failed; cleared to `None` on the next successful apply.
-    router_health_tx: watch::Sender<Option<String>>,
+    router_health_tx: FailureTx,
 
     /// The timer that reconciles host DNS when the self key expires with no event to carry it
     /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
@@ -265,7 +266,7 @@ impl HostGuard {
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
-        router_health_tx: &watch::Sender<Option<String>>,
+        router_health_tx: &FailureTx,
     ) -> Result<(), ts_host_net::HostNetError> {
         let result = self.host.apply_routes(routes);
         set_router_health(router_health_tx, result.as_ref().err());
@@ -279,7 +280,7 @@ impl HostGuard {
     fn reconcile_dns(
         &mut self,
         desired: ts_host_net::HostDns,
-        dns_health_tx: &watch::Sender<Option<String>>,
+        dns_health_tx: &FailureTx,
     ) -> Option<PendingDnsRetry> {
         self.last_desired_dns = Some(desired.clone());
         if self.last_applied_dns.as_ref() == Some(&desired) {
@@ -300,7 +301,7 @@ impl HostGuard {
     fn reapply_dns(
         &mut self,
         withdraw: bool,
-        dns_health_tx: &watch::Sender<Option<String>>,
+        dns_health_tx: &FailureTx,
     ) -> Option<PendingDnsRetry> {
         let mut desired = self.last_desired_dns.clone()?;
         if withdraw {
@@ -315,7 +316,7 @@ impl HostGuard {
     fn apply_dns_now(
         &mut self,
         desired: ts_host_net::HostDns,
-        dns_health_tx: &watch::Sender<Option<String>>,
+        dns_health_tx: &FailureTx,
     ) -> Option<PendingDnsRetry> {
         // One bad domain from control must not take DNS away from the others. It is reported, but
         // not retried: only a new config can fix it.
@@ -328,12 +329,15 @@ impl HostGuard {
         match self.host.apply_dns(&config) {
             Ok(()) => {
                 self.last_applied_dns = Some(desired);
-                dns_health_tx.send_replace((!skipped.is_empty()).then(|| {
-                    format!(
-                        "Tailscale failed to set the DNS configuration of your device: \
-                         skipped invalid domains {skipped:?}"
-                    )
-                }));
+                publish_failure(
+                    dns_health_tx,
+                    (!skipped.is_empty()).then(|| {
+                        format!(
+                            "Tailscale failed to set the DNS configuration of your device: \
+                             skipped invalid domains {skipped:?}"
+                        )
+                    }),
+                );
                 None
             }
             Err(e) => {
@@ -343,9 +347,12 @@ impl HostGuard {
                 tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
                 // Mirrors Go v1.106.0 net/dns/manager.go:325-333 (osConfigurationSetWarnable) and
                 // wgengine/userspace.go:947-948 (e.health.SetDNSHealth(dnsErr)).
-                dns_health_tx.send_replace(Some(format!(
-                    "Tailscale failed to set the DNS configuration of your device: {e}"
-                )));
+                publish_failure(
+                    dns_health_tx,
+                    Some(format!(
+                        "Tailscale failed to set the DNS configuration of your device: {e}"
+                    )),
+                );
                 Some(if withdraws {
                     PendingDnsRetry::Withdraw
                 } else {
@@ -365,11 +372,8 @@ impl Drop for HostGuard {
 /// Record a host route apply outcome as router health. The warning is the bare error: Go's legacy
 /// `router` warnable (code `"router"`, no title) shows the error itself as its text (v1.106.0
 /// `health/health.go:182-194,561-569,682-689`).
-fn set_router_health(
-    router_health_tx: &watch::Sender<Option<String>>,
-    error: Option<&ts_host_net::HostNetError>,
-) {
-    router_health_tx.send_replace(error.map(ToString::to_string));
+fn set_router_health(router_health_tx: &FailureTx, error: Option<&ts_host_net::HostNetError>) {
+    publish_failure(router_health_tx, error.map(ToString::to_string));
 }
 
 /// Build the device config from the control-supplied [`ts_control::TunConfig`] plus the
@@ -2364,9 +2368,9 @@ impl kameo::Actor for TunActor {
         // `plan_intercept`/`run_forward` to forward recursive / split-DNS queries over the overlay.
         Channel,
         // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
-        watch::Sender<Option<String>>,
+        FailureTx,
         // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
-        watch::Sender<Option<String>>,
+        FailureTx,
     );
     type Error = Error;
 
@@ -7328,7 +7332,7 @@ mod tests {
             ActorRef<TunActor>,
             Env,
             RuntimePrefCells,
-            watch::Receiver<Option<String>>,
+            crate::failure::FailureRx,
             watch::Sender<bool>,
         ) {
             let (actor, env, prefs, dns_health_rx, _router_health_rx, shutdown_tx) =
@@ -7344,8 +7348,8 @@ mod tests {
             ActorRef<TunActor>,
             Env,
             RuntimePrefCells,
-            watch::Receiver<Option<String>>,
-            watch::Receiver<Option<String>>,
+            crate::failure::FailureRx,
+            crate::failure::FailureRx,
             watch::Sender<bool>,
         ) {
             spawn_tun_actor_with_config(
@@ -7367,8 +7371,8 @@ mod tests {
             ActorRef<TunActor>,
             Env,
             RuntimePrefCells,
-            watch::Receiver<Option<String>>,
-            watch::Receiver<Option<String>>,
+            crate::failure::FailureRx,
+            crate::failure::FailureRx,
             watch::Sender<bool>,
         ) {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);

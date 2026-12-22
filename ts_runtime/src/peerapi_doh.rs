@@ -1609,7 +1609,7 @@ mod tests {
             env.clone(),
             cap_grants_tx,
             filter_tx.clone(),
-            watch::channel(false).0,
+            watch::channel(None).0,
         ));
         (updater, filter_rx, filter_tx, env)
     }

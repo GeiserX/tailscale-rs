@@ -158,7 +158,7 @@ pub use crate::tokio::{
     ControlTimeSample, DEFAULT_WEB_CLIENT_WAIT_TIMEOUT, DerpHomeParams, DisplayMessage, Epoch,
     FilterChunk, FilterUpdate, FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion,
     IdTokenError, LoginFlags, LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind,
-    MAX_WEB_CLIENT_WAIT_TIMEOUT, MapChange, MapUpdate, NETMAP_CACHE_FILE,
+    MAX_WEB_CLIENT_WAIT_TIMEOUT, MapChange, MapPollState, MapUpdate, NETMAP_CACHE_FILE,
     NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache,
     NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate, Persist, SessionId,
     SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, SshActionClient, StateUpdate,

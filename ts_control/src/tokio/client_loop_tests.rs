@@ -1676,7 +1676,7 @@ async fn a_dropped_login_permit_submits_nothing() {
     let handle = ControlHandle {
         cmd,
         carried: watch::Sender::new(CarriedNodeState::default()),
-        connected: watch::channel(false).1,
+        connected: watch::channel(Default::default()).1,
         pauses: Arc::default(),
         link: watch::Sender::new(LinkLevel::default()),
         ingress_active: Arc::default(),
@@ -1705,7 +1705,7 @@ async fn a_logout_on_a_full_queue_is_not_submitted() {
     let handle = ControlHandle {
         cmd,
         carried: watch::Sender::new(CarriedNodeState::default()),
-        connected: watch::channel(false).1,
+        connected: watch::channel(Default::default()).1,
         pauses: Arc::default(),
         link: watch::Sender::new(LinkLevel::default()),
         ingress_active: Arc::default(),
@@ -3553,6 +3553,34 @@ async fn pause_cancels_the_open_poll() {
             2,
             "{case}: the new poll's watchdog is fresh"
         );
+    }
+}
+
+/// Whatever ends a live map poll publishes when it ended, a cancelled run loop included.
+#[tokio::test(start_paused = true)]
+async fn every_end_of_a_live_poll_records_its_time() {
+    for case in ["pause", "login", "receiver closed", "loop cancelled"] {
+        let mut client = start(|_| polling());
+        wait_connected(&client).await;
+        let state = client.handle.subscribe_connected();
+        assert_eq!(state.borrow().ended, None, "{case}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let now = Instant::now().into_std();
+        // The handle outlives the loop, so only the loop can end the poll.
+        let _handle = client.handle.clone();
+        match case {
+            "pause" => client.handle.set_paused(true),
+            "login" => {
+                client.login(LoginFlags::default());
+            }
+            "receiver closed" => drop(client.statuses),
+            _ => client.task.abort(),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(state.borrow().ended, Some(now), "{case}");
+        if case != "login" {
+            assert!(!state.borrow().connected, "{case}");
+        }
     }
 }
 
