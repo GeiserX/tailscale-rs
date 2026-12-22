@@ -19,8 +19,9 @@ defmodule Tailscale.Server do
   - `auth_key`: the auth key to authorize this node.
   - `control_url`: the control server URL.
   - `ephemeral`: register as an ephemeral node (default `false`, matching Go).
-  - `dir`: a state directory persisting this node's identity keys across runs. Omit for a fresh
-    ephemeral in-memory identity.
+  - `dir`: a state directory persisting this node's identity keys across runs. When omitted, the
+    identity is kept in Go's default directory, `tsnet-<program>` in the user's configuration
+    directory. With `ephemeral: true` it is then a fresh in-memory identity instead.
   - `tags`: ACL tags to advertise.
   """
   @type options :: [

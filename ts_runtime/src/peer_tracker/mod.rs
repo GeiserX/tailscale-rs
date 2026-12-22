@@ -553,14 +553,14 @@ impl PeerTracker {
 
     /// The node holding `key`, self or a peer, with its owner's profile (Go
     /// `LocalBackend.WhoIsNodeKey`, `ipn/ipnlocal/local.go:1772-1783`). Go indexes self first and
-    /// then each peer, so a peer wins a key it shares with self (`node_backend.go:781-787`).
+    /// then each peer, so a peer wins a key it shares with self (`node_backend.go:781-787`). Of two
+    /// peers with the key, it is the one the tunnel gives the key to. An expired peer is still found.
     fn whois_node_key_opt(&self, key: &ts_keys::NodePublicKey) -> Option<crate::status::WhoIs> {
-        let node = self
-            .node
-            .peers()
-            .peers()
-            .values()
-            .find(|node| node.node_key == *key)
+        let peers = self.node.peers();
+        let node = peers
+            .get(key)
+            .map(|(_id, node)| node)
+            .or_else(|| peers.peers().values().find(|node| node.node_key == *key))
             .or_else(|| {
                 self.node
                     .map()?
@@ -1530,6 +1530,8 @@ impl Message<Reset> for PeerTracker {
             self.publish_peer_state(HashSet::default(), deletions, "logout withdrew the peers")
                 .await;
         }
+        // A logout before the first map leaves lookups queued for a map that will not come.
+        self.service_pending_requests();
     }
 }
 
@@ -6109,6 +6111,21 @@ pub(crate) mod tka_tests {
         install_fresh(&tracker, self_at(&["100.64.0.1/32"]), vec![twin], vec![]).await;
         assert_eq!(by_key(9).await.unwrap().map(|w| w.node.id), Some(3));
 
+        // Two peers with one key: the higher control ID, which the tunnel gives the key to.
+        let twins = (3..11).map(|id| {
+            let mut twin = peer_node(&format!("twin{id}"), [9u8; 32], vec![]);
+            twin.id = id;
+            twin
+        });
+        install_fresh(
+            &tracker,
+            self_at(&["100.64.0.1/32"]),
+            twins.collect(),
+            vec![],
+        )
+        .await;
+        assert_eq!(by_key(9).await.unwrap().map(|w| w.node.id), Some(10));
+
         tracker
             .ask(Reset {
                 epoch: ts_control::Epoch::initial().next(),
@@ -6117,6 +6134,26 @@ pub(crate) mod tka_tests {
             .await
             .unwrap();
         assert_eq!(by_key(9).await.unwrap(), None, "logged out");
+    }
+
+    /// A lookup asked before the first map is answered when a logout comes instead of the map.
+    #[tokio::test]
+    async fn logout_before_the_first_map_answers_queued_lookups() {
+        let tracker = spawn_tracker();
+        let key = ts_keys::NodePublicKey::from([7u8; 32]);
+        let parked = tracker.ask(WhoisNodeKey { key }).enqueue().await.unwrap();
+        tracker
+            .ask(Reset {
+                epoch: ts_control::Epoch::initial().next(),
+                blocked: false,
+            })
+            .await
+            .unwrap();
+        let who = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(who, None);
     }
 
     /// Go unmaps an IPv4-mapped IPv6 query before the lookup (`ipn/ipnlocal/local.go:1800-1802`,
