@@ -437,10 +437,8 @@ pub enum Inbound {
     },
     /// The first bind-handshake message, sent by a relay *client* to a relay *server*.
     ///
-    /// This fork is a relay client only, never a relay server (upstream's server half lives in
-    /// `net/udprelay` / `feature/relayserver`, which this repository does not implement), so
-    /// receiving one means a peer took us for a relay server. Decoded so the message is
-    /// recognized rather than mistaken for something else, then dropped.
+    /// The relay server in this crate acts on it on its own socket. On the node's own socket this
+    /// node is only a relay client, so there it is decoded, then dropped.
     BindUdpRelayEndpoint {
         /// The disco key that sealed the message.
         sender: DiscoPublicKey,
@@ -455,16 +453,16 @@ pub enum Inbound {
         /// The handshake fields, including the challenge to echo back.
         common: RelayHandshakeCommon,
     },
-    /// The third bind-handshake message, client → server. Server-bound like
-    /// [`Inbound::BindUdpRelayEndpoint`]: decoded, then dropped.
+    /// The third bind-handshake message, client → server. Server-bound, and
+    /// handled like [`Inbound::BindUdpRelayEndpoint`].
     BindUdpRelayEndpointAnswer {
         /// The disco key that sealed the message.
         sender: DiscoPublicKey,
         /// The handshake fields, echoing the server's challenge.
         common: RelayHandshakeCommon,
     },
-    /// A request to allocate a relay endpoint, addressed to a relay server. Server-bound:
-    /// decoded, then dropped.
+    /// A request to allocate a relay endpoint, addressed to a relay server. Acted on
+    /// only when it arrives over DERP from a peer and this node runs a relay server.
     AllocateUdpRelayEndpointsRequest {
         /// The disco key that sealed the message.
         sender: DiscoPublicKey,

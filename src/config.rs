@@ -249,13 +249,14 @@ pub struct Config {
     /// node stays on IPv4.
     pub enable_ipv6: bool,
 
-    /// Watch Linux or macOS network changes. Defaults to `false`. Minor changes
+    /// Watch Linux, macOS or Windows network changes. Defaults to `false`. In TUN mode on Windows
+    /// the monitor always runs, whatever this says. Minor changes
     /// refresh endpoints, while major changes with a usable route rebind the socket
     /// and recheck connectivity. Poll if the OS notification source fails.
     ///
     /// Enabling this without the `network-monitor` feature fails at startup.
     /// On unsupported platforms the monitor logs a warning and remains inactive.
-    /// With monitoring off, no monitor tasks or sockets are created. Embedders
+    /// With no monitor running, no monitor tasks or sockets are created. Embedders
     /// can always call [`Device::rebind`](crate::Device::rebind) directly.
     pub network_monitor: bool,
 
@@ -449,17 +450,14 @@ pub struct Config {
     /// for a downstream daemon that does. Faithful mirror of tsnet pref state.
     pub run_web_client: bool,
 
-    /// Whether a peer using this node as an exit node may also reach this node's **local LAN**
+    /// Whether the local LAN stays directly reachable while this node uses an exit node
     /// (`tailscale set --exit-node-allow-lan-access`, Go `Prefs.ExitNodeAllowLANAccess`). Defaults to
     /// `false`.
     ///
-    /// **Carried pref only for now — the engine does not yet act on it and it is never sent to
-    /// control.** In Go this is an **OS-router route-shaping** flag: when acting as an exit node it
-    /// controls whether the host router excludes the local LAN ranges from the routes pulled through
-    /// the tunnel. On a platform with no host router it has "no effect" — and this fork's default data
-    /// path is the userspace netstack, which has no host-route layer to shape. The value is stored and
-    /// threaded through to [`ts_control::Config`] so a downstream daemon (or a future host-route layer
-    /// in this engine) can consume it; until such a layer exists it is inert. Never advertised.
+    /// In TUN mode, `false` routes the LAN subnets into the tunnel with the rest of the traffic,
+    /// and `true` keeps them on the local network. In netstack mode there are no host routes to
+    /// change. It is never sent to control. Change it at runtime with
+    /// [`Device::set_exit_node_allow_lan_access`](crate::Device::set_exit_node_allow_lan_access).
     pub exit_node_allow_lan_access: bool,
 
     /// Whether the control plane may invoke this node's LocalAPI through the c2n

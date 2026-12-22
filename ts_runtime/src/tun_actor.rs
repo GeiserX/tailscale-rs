@@ -1745,9 +1745,8 @@ enum Intercept {
     /// the overlay.
     Forward {
         /// The resolved forwarding plan (UDP upstreams vs exit-node DoH over the overlay). The
-        /// upstream `SocketAddr`s come only from `decide`/`recursive_plan`, which already
-        /// `.filter(SocketAddr::is_ipv4)`; this path never constructs an upstream address, so the
-        /// IPv4-only egress invariant is inherited.
+        /// upstream `SocketAddr`s come only from `decide`/`recursive_plan`, which decide whether an
+        /// IPv6 upstream may be used; this path never constructs an upstream address.
         plan: RecursivePlan,
         /// Per-resolver race schedule (DoH / HTTP-over-WireGuard / UDP with Go start delays).
         scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,

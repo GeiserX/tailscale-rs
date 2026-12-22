@@ -332,14 +332,14 @@ pub struct Node {
 
     /// DNS resolvers to use when this WireGuard-only peer is selected as an exit node
     /// (`ExitNodeDNSResolvers` in Go). Only meaningful when [`Node::is_wireguard_only`] is set.
-    /// Encrypted-transport resolvers are dropped (see `Resolver::from_serde`).
+    /// Encrypted resolvers are kept: the forwarder uses `https://` and `http://` ones and, like Go,
+    /// does not use `tls://` ones.
     pub exit_node_dns_resolvers: Vec<Resolver>,
 
     /// Whether this node advertises itself as a **peer relay** (Go `Hostinfo.PeerRelay`): it runs a
-    /// UDP relay server other peers can allocate relay endpoints on. This fork is a relay client
-    /// only and never sets this for itself; it is parsed off peers so a relay candidate can be
-    /// recognized. Actually *using* a relay path (the Geneve data path + allocation handshake) is
-    /// not yet implemented — see the crate docs.
+    /// UDP relay server other peers can allocate relay endpoints on. Parsed from the node's
+    /// `Hostinfo`. This node advertises it when
+    /// [`Config::relay_server_port`](crate::Config::relay_server_port) is set.
     pub peer_relay: bool,
 
     /// Per-service virtual IP addresses of the Tailscale VIP services this node *hosts*, keyed by
@@ -628,8 +628,7 @@ impl Node {
     }
 
     /// Whether this node advertises itself as a peer relay (Go `Hostinfo.PeerRelay`): it runs a UDP
-    /// relay server other peers may allocate relay endpoints on. Recognizing a relay candidate;
-    /// actually traversing a relay path is not yet implemented in this fork.
+    /// relay server other peers may allocate relay endpoints on.
     pub fn is_peer_relay(&self) -> bool {
         self.peer_relay
     }
@@ -806,8 +805,7 @@ impl Node {
     /// WireGuard-only peer never runs a peerAPI, so it returns `None` here (its exit-node DNS comes
     /// from [`Node::exit_node_dns_resolvers`] instead).
     ///
-    /// IPv4-only by deliberate design: the tailnet dataplane in this fork binds IPv4 only, so we
-    /// never form a peerAPI URL on the peer's IPv6 address.
+    /// IPv4-only by deliberate design: we never form a peerAPI DoH URL on the peer's IPv6 address.
     ///
     /// `None` for an [`expired`](Self::expired) peer — see [`Node::peerapi_addr`].
     pub fn peerapi_doh_url(&self) -> Option<String> {
@@ -836,8 +834,7 @@ impl Node {
     /// DNS-proxy capability: it is the general base for any peerAPI request to this node (e.g. a
     /// Taildrop `PUT /v0/put/<name>` upload), mirroring Go's `peerAPIBase`/`peerAPIPorts`.
     ///
-    /// IPv4-only by this fork's deliberate design (the tailnet dataplane binds IPv4 only, so we never
-    /// form a peerAPI URL on the peer's IPv6 address). Returns `None` for a WireGuard-only peer (which
+    /// IPv4-only by this fork's deliberate design. Returns `None` for a WireGuard-only peer (which
     /// runs no peerAPI) or a peer advertising no IPv4 peerAPI port.
     ///
     /// Also `None` for an [`expired`](Self::expired) peer: Go refuses a peerAPI dial to one with

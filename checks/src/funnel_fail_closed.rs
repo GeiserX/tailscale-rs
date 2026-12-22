@@ -1,14 +1,12 @@
 //! Leak firewall: the public-TLS termination path must stay fail-closed.
 //!
 //! WHY: `listen_tls` (tailnet `*.ts.net` HTTPS) and `listen_funnel` (public Funnel ingress) both
-//! terminate TLS. The fork cannot yet obtain a publicly-trusted certificate (no client-side ACME
-//! engine, and a self-hosted control plane provides no `set-dns` DNS-01 publish RPC), and Funnel
-//! additionally needs a Tailscale-operated public ingress relay that a self-hosted control plane
-//! does not provide. The sacred posture is therefore: obtain a real cert via
-//! `cert::get_certificate` (which itself returns `CertError::Unimplemented`), and otherwise surface
-//! a typed fail-closed error — NEVER fall back to a self-signed cert or a plaintext downgrade. A
-//! self-signed/ephemeral cert minted in the production path would let a listener come up serving
-//! the wrong trust material instead of failing closed.
+//! terminate TLS. A publicly-trusted certificate needs the `acme` feature and a control plane that
+//! answers `set-dns`, which a self-hosted one often does not, and Funnel additionally needs a
+//! Tailscale-operated public ingress relay. The sacred posture is therefore: obtain a real cert
+//! through ACME, and otherwise surface a typed fail-closed error — NEVER fall back to a self-signed
+//! cert or a plaintext downgrade. A self-signed/ephemeral cert minted in the production path would
+//! let a listener come up serving the wrong trust material instead of failing closed.
 //!
 //! WHAT THIS CHECKS: it scans the NON-TEST lines of every file in [`GUARDED`] for cert-minting
 //! tokens that only ever belong in `#[cfg(test)]` (e.g. `rcgen`, `generate_simple_self_signed`,

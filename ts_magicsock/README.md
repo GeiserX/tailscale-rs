@@ -13,9 +13,13 @@ A single UDP socket carries both disco control traffic and WireGuard data; the t
 demultiplexed by the disco magic prefix.
 
 It also implements the **peer-relay client**: when a peer offers a UDP relay endpoint in a
-`CallMeMaybeVia`, `ts_magicsock` runs the 3-way bind handshake with that relay server and then
-carries WireGuard data through it, Geneve-encapsulated, instead of falling back to DERP. A direct
-path always takes priority over a relay one. This node never *serves* as a relay.
+`CallMeMaybeVia`, or when this node gets one itself from a relay server the tailnet grants it,
+`ts_magicsock` runs the 3-way bind handshake with that relay server and then carries WireGuard data
+through it, Geneve-encapsulated, instead of falling back to DERP. A direct path always takes priority
+over a relay one.
+
+`UdpRelayServer` is the server side: it relays UDP traffic between two peers on its own socket. The
+runtime starts it only when `Config::relay_server_port` is set.
 
 ## Anti-leak posture
 
@@ -32,12 +36,12 @@ does, and the announcing peer must be a current netmap member. The relay endpoin
 been allocated for exactly this pair of disco keys, so a peer cannot point us at an endpoint that
 is not ours.
 
-## Status
+## What is where
 
-Phase 1 (this crate): disco ping/pong send/recv over a real UDP socket, per-peer candidate
-endpoint tracking, lowest-latency best-path selection with trust expiry, and a
+This crate: disco ping/pong over a real UDP socket, per-peer candidate endpoint tracking, best-path
+selection with trust expiry, STUN over the shared socket, the peer-relay client and server, and a
 `DirectTransport` that implements `UnderlayTransport` keyed on the peer's disco key.
 
-Phase 2 (runtime wiring, separate change): STUN reflexive-address discovery over the shared
-socket, `CallMeMaybe` exchange over DERP, DERP↔direct upgrade/downgrade in the route layer,
-and advertising our own endpoints in the control `MapRequest`.
+`ts_runtime` does the wiring: the periodic STUN and ping loops, the `CallMeMaybe` exchange over DERP,
+the switch between DERP and direct paths in the route layer, and the endpoints this node reports to
+control.

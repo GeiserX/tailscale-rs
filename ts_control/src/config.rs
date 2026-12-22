@@ -679,17 +679,13 @@ pub struct Config {
     #[serde(default)]
     pub run_web_client: bool,
 
-    /// Whether a peer using this node as an exit node may also reach this node's **local LAN**
-    /// (Go `Prefs.ExitNodeAllowLANAccess` / `tailscale set --exit-node-allow-lan-access`).
-    /// **Carried pref only for now — not read inside `ts_control` and never sent to control.**
-    ///
-    /// In Go this is an **OS-router route-shaping** flag: when acting as an exit node it controls
-    /// whether the host router excludes the local LAN ranges from the routes pulled through the
-    /// tunnel. On a platform with no host router it has "no effect" — and this fork's default data
-    /// path is the userspace netstack with no host-route layer, so there is nothing to shape today.
-    /// The pref is stored so a downstream daemon (or a future host-route layer in this engine) can
-    /// consume it; until such a layer exists it is inert. It is never advertised to control. Defaults
+    /// Whether the local LAN stays directly reachable while this node uses an exit node
+    /// (Go `Prefs.ExitNodeAllowLANAccess` / `tailscale set --exit-node-allow-lan-access`). Defaults
     /// to `false`.
+    ///
+    /// In TUN mode, `false` routes the LAN subnets into the tunnel with the rest of the traffic,
+    /// and `true` keeps them on the local network. In netstack mode there are no host routes to
+    /// change. It is never sent to control. Not read inside `ts_control`; the runtime applies it.
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,
 

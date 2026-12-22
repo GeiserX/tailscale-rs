@@ -99,8 +99,7 @@ impl ExitNodeCandidate {
 /// `apitype.ExitNodeSuggestionResponse`.
 ///
 /// Carries the suggested peer's [`stable id`](Self::id) and [`name`](Self::name). Go also carries a
-/// `Location` (`omitempty`); this fork's domain [`Node`](ts_control::Node) does not retain a peer
-/// location yet, so **Location is deferred to Phase 2** (when the Mullvad geo path lands) and is
+/// `Location` (`omitempty`); it is **deferred to Phase 2** (when the Mullvad geo path lands) and is
 /// omitted here. A `None` suggestion (no eligible candidate) is represented by the caller returning
 /// `Ok(None)`, exactly as Go returns an empty response with a nil error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,20 +186,18 @@ pub type SelectNode<'a> =
 ///
 /// ## Phase-1 scope / deviations from Go (documented, deliberate)
 /// - **IPv4-only exit-route check.** Go's candidate predicate requires `tsaddr.ContainsExitRoutes`
-///   = advertising *both* `0.0.0.0/0` **and** `::/0`. This fork is IPv4-only (a SACRED invariant),
-///   so its peers advertise only `0.0.0.0/0`; a verbatim port would suggest nothing on every fork
-///   tailnet. Per the resolved parity decision (`docs/DEFERRED-QUESTIONS.md`), a candidate is
-///   accepted on `0.0.0.0/0` alone ([`ExitNodeCandidate::advertises_exit_route`]), matching the
-///   fork's family-agnostic exit-node check.
+///   = advertising *both* `0.0.0.0/0` **and** `::/0`. Here a candidate is accepted on `0.0.0.0/0`
+///   alone ([`ExitNodeCandidate::advertises_exit_route`]), matching the fork's family-agnostic
+///   exit-node check.
 /// - **No traffic-steering path.** Go's `suggestExitNode` first dispatches to
 ///   `suggestExitNodeUsingTrafficSteering` when the tailnet sets `NodeAttrTrafficSteering`; that
 ///   path is Phase 2 and not ported (this is the `else` branch only).
 /// - **No Mullvad geo path.** When *no* candidate has a DERP
 ///   home, Go ranks region-less (Mullvad) candidates by geographic distance + location priority.
-///   This fork's domain node carries no location, so the geo weighting is deferred to Phase 2;
-///   under Phase 1 a purely region-less candidate set falls back to `select_node` over all
-///   candidates *without* geo weighting (the simplest faithful behavior).
-/// - **`Location` omitted** from the result (the domain node has none yet) — see
+///   The geo weighting is deferred to Phase 2; under Phase 1 a purely region-less candidate set
+///   falls back to `select_node` over all candidates *without* geo weighting (the simplest faithful
+///   behavior).
+/// - **`Location` omitted** from the result — see
 ///   [`ExitNodeSuggestion`].
 pub(crate) fn suggest_exit_node_allowed(
     preferred_region: Option<u32>,

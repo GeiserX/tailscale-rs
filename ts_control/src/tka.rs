@@ -7,7 +7,7 @@
 //! head/disabled fields off the netmap so the runtime and embedder can react (e.g. detect a head
 //! change and resync, or surface lock state).
 //!
-//! AUM-sync RPC deferred, see SECURITY.md.
+//! The sync RPCs are in `ts_control`, and `ts_runtime` drives them.
 
 use alloc::string::{String, ToString};
 

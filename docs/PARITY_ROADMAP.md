@@ -1,5 +1,9 @@
 # tsnet Parity Roadmap
 
+> **This page is dated.** The audit table below was written on 2026-10-14 against Go v1.102.4. Many of
+> its rows have been done since, and most are not updated here. The current list of what is still
+> missing is [issue #859](https://github.com/GeiserX/tailscale-rs/issues/859).
+
 > **Goal:** a complete pure-Rust port of Go `tsnet`. This document is the durable plan; live
 > status is tracked in beads (`bd list`, prefix `tsr`).
 

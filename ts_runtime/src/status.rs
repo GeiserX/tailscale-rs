@@ -961,10 +961,10 @@ pub struct RegionLatency {
 ///
 /// ## Surfaced subset (do not fabricate)
 /// Go's `netcheck.Report` also carries UDP/IPv4/IPv6 reachability, port-mapping support
-/// (UPnP/PMP/PCP), `MappingVariesByDestIP`, global-address discovery, etc. This fork's net-report
-/// path measures only **DERP-region latency** (the data that drives home-region selection), so the
-/// report carries the preferred region and the per-region latency map. Empty before the first
-/// measurement.
+/// (UPnP/PMP/PCP), `MappingVariesByDestIP`, global-address discovery, etc. This type carries only
+/// the **DERP-region latency** part (the data that drives home-region selection): the preferred
+/// region and the per-region latency map. `Runtime::run_netcheck` returns the full report. Empty
+/// before the first measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Default, kameo::Reply)]
 pub struct NetcheckReport {
     /// The preferred DERP region after scoring and hysteresis (Go `Report.PreferredDERP`).

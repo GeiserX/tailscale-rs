@@ -1081,9 +1081,9 @@ impl Device {
     /// `tailscale netcheck` surfaces it.
     ///
     /// Returns the [`NetcheckReport`]: the preferred (lowest-latency) DERP region and the per-region
-    /// latency map this node last measured. Empty (default) before the first measurement. This fork's
-    /// net-report path measures only DERP-region latency, so the report carries that subset rather
-    /// than fabricating the UDP/port-mapping fields Go also reports (see [`NetcheckReport`]).
+    /// latency map this node last measured. Empty (default) before the first measurement. This is
+    /// the DERP-latency part only. [`last_netcheck_report`](Self::last_netcheck_report) and
+    /// [`run_netcheck`](Self::run_netcheck) give the full report, with UDP, IPv6 and port mapping.
     pub async fn netcheck(&self) -> Result<NetcheckReport, Error> {
         self.runtime
             .control
@@ -1121,9 +1121,9 @@ impl Device {
     /// ## Scope (Phase 1)
     /// This ports Go's classic DERP path only. The traffic-steering path and the Mullvad
     /// geographic-distance ranking (for exit nodes with no DERP home) are not yet implemented, and
-    /// the suggestion does not carry a `Location` (Go's `omitempty` field) — this fork's peer model
-    /// has none yet. The candidate exit-route check accepts a peer advertising `0.0.0.0/0` (this
-    /// fork is IPv4-only), rather than Go's both-`0.0.0.0/0`-and-`::/0` requirement.
+    /// the suggestion does not carry a `Location` (Go's `omitempty` field). The candidate
+    /// exit-route check accepts a peer advertising `0.0.0.0/0` alone, rather than Go's
+    /// both-`0.0.0.0/0`-and-`::/0` requirement.
     pub async fn suggest_exit_node(&self) -> Result<Option<ExitNodeSuggestion>, Error> {
         // The runtime returns the actor-gather outcome (outer) wrapping the algorithm outcome
         // (inner: `Ok(None)` empty, or the `NoPreferredDerp` domain error). Flatten both into the
@@ -2066,8 +2066,8 @@ impl Device {
     /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
     /// automatic.
     ///
-    /// In TUN mode the in-datapath responder honors this setting immediately. The host
-    /// resolver uses the setting from device creation until the device is rebuilt.
+    /// In TUN mode the in-datapath responder honors this setting immediately, and the DNS settings
+    /// of the host are removed or installed again to match.
     /// The IPv4 service route to `100.100.100.100/32` stays in place either way.
     pub async fn set_accept_dns(&self, accept: bool) -> Result<(), Error> {
         self.runtime

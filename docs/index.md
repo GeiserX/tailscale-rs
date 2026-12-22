@@ -88,14 +88,16 @@ The full program, the dependency lines and the plain `Device` API without the fa
 - Using subnet routers and exit nodes (opt-in), including recursive DNS through an exit node, with the exit node changeable at runtime.
 - Automatic node-key rotation and reauthentication on key expiry on unlocked tailnets when a usable auth key is retained.
 - Tailscale Serve handlers, and Tailnet Lock peer signature enforcement (partial).
+- Peer relays, as a client and as a server (the server is off by default).
+- HTTPS certificates that renew while a TLS listener runs (feature `acme`).
 - Acting as a subnet router or exit node, Taildrop, Funnel's client leg, and an SSH server with a login shell, check mode and policy-driven session recording.
 
-The full list, with what is coming and what is not supported, is on [Status](status.md). What is still missing against Go, area by area, and the open backlog are in the [parity roadmap](https://github.com/GeiserX/tailscale-rs/blob/main/docs/PARITY_ROADMAP.md#gap-audit-and-open-backlog-at-wind-down-2026-10-14). How a node reaches the control plane and its peers is on [How it works](how-it-works.md).
+The full list, with what is coming and what is not supported, is on [Status](status.md). What is still missing against Go is listed in [issue #859](https://github.com/GeiserX/tailscale-rs/issues/859). How a node reaches the control plane and its peers is on [How it works](how-it-works.md).
 
 ## What it does not do yet
 
-- Renew an HTTPS certificate while a TLS listener runs.
-- Peer relays as a client, private DERP relays and Taildrive.
+- Private DERP relays and Taildrive.
+- Carry IPv6 for others as a subnet router or exit node.
 - Birthday-paradox port spraying for symmetric NATs. Hard-NAT `Stun4LocalPort` candidates are implemented, but behind some NATs a flow stays relayed through DERP, which caps its throughput.
 - Run on Android, iOS or the BSDs. It runs on Linux (x86_64, ARM64), macOS (ARM64) and Windows (x86_64), with Rust 1.94.1 or newer. See [Caveats](caveats.md#platform-support).
 

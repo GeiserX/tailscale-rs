@@ -2,8 +2,8 @@
 
 //! # Overview
 //!
-//! This crate implements the **client-side verification** path of Tailscale's Tailnet Lock (TKA),
-//! mirroring Go's `tka` package. The pieces:
+//! This crate implements the client side of Tailscale's Tailnet Lock (TKA), mirroring Go's `tka`
+//! package: verifying signatures and update chains, and building and signing updates. The pieces:
 //!
 //! - [`cbor`]: a CTAP2-canonical CBOR encoder, so a value's signing digest is byte-identical to
 //!   Go's `fxamacker/cbor` (CTAP2 mode) output.

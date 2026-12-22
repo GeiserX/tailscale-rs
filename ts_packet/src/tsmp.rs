@@ -721,9 +721,8 @@ fn tsmp_body4(b: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
 /// **Narrower than Go by design:** TSMP must be the base header's immediate Next Header. Go's
 /// `decode6` additionally steps over a Fragment extension header, which would let a *first* IPv6
 /// fragment carry TSMP (`decode6` has no more-fragments guard, unlike `decode4`). A disco-key
-/// advertisement is 33 bytes and is never fragmented by any sender, and this tree does not yet
-/// implement IPv6 fragment extension-header classification anywhere else either, so refusing to
-/// parse one is the fail-closed choice rather than a half-implemented one.
+/// advertisement is 33 bytes and is never fragmented by any sender, so refusing to parse a
+/// fragment is the fail-closed choice.
 fn tsmp_body6(b: &[u8]) -> Option<(IpAddr, IpAddr, &[u8])> {
     if b.len() < IP6_HEADER_LEN {
         return None;

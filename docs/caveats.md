@@ -19,8 +19,8 @@ important considerations:
   for all code linked against `tailscale-rs`; this includes Rust, C, Elixir, and Python code. I'll
   remove this requirement after a third-party code/cryptography audit and any necessary fixes.
 
-For the full security posture — unaudited cryptography, the Tailnet Lock enforcement gap, peerAPI
-capability limitations, at-rest key handling, and how to report a vulnerability — see
+For the full security posture — unaudited cryptography, what Tailnet Lock enforces, the peerAPI
+capability checks, at-rest key handling, and how to report a vulnerability — see
 [SECURITY.md](https://github.com/GeiserX/tailscale-rs/blob/main/SECURITY.md).
 
 ## Versioning, Releases, and Compatability
@@ -164,6 +164,6 @@ To avoid it, do one of these:
 
    Replace `192.168.1.0/24` with your LAN. This setting applies to the whole Mac, so only use it
    on a machine you manage.
-3. Pending PR #639: if your router supports hairpin NAT, LAN peers can reach each other directly
-   through the router's public address. That needs private and hairpin ping sources to be learned,
-   which #639 adds.
+3. If your router supports hairpin NAT, LAN peers can reach each other directly through the router's
+   public address. The node learns the private and hairpin addresses that a peer's pings come from
+   (#639).
