@@ -1,4 +1,4 @@
-# NAT port mapper (NAT-PMP and PCP)
+# NAT port mapper (NAT-PMP, PCP and UPnP-IGD)
 
 The node asks its LAN gateway for an inbound UDP mapping to its underlay port, as Go Tailscale's
 `net/portmapper` does. It then advertises the mapping as endpoint type 3 (`PortMapped`), so a peer
@@ -9,7 +9,11 @@ behind a hard NAT can reach it directly instead of over DERP. NAT-PMP (RFC 6886)
   codecs, the gateway lookup and `GatewayCap`, the only code that sends packets. (The gateway
   lookup's kernel source-address check connects a UDP socket but never sends on it.)
 - Driver: [`ts_runtime::portmap`](../ts_runtime/src/portmap.rs), spawned by the direct manager.
-- One-shot field check: `examples/exit_node --portmap-probe`. Like Go's `tailscale debug
+- One-shot field check: `examples/exit_node --portmap-probe`. It checks NAT-PMP and PCP;
+  `--portmap-proto upnp` checks UPnP-IGD instead: it finds the router, maps a test port, holds it
+  if `--portmap-hold` is set, and deletes it. When a router does not answer a create or a delete, the
+  probe checks it again 5 s later. A rule that it still cannot rule out is printed as
+  `cleanup proto=upnp result=unresolved`, and the exit code is not 0. Like Go's `tailscale debug
   portmap`, it is refused when `TS_DISABLE_PORTMAPPER` is set.
 
 ## Turning it off
@@ -39,7 +43,7 @@ sets `port_mapper: None`, and the `portmapper_test_isolation` check enforces the
   endpoint.
 - **Notifications.** Go publishes every successful mapping (NAT-PMP, PCP, UPnP, including a
   reused one) and never a loss, expiry or disable. Here loss, expiry and disable publish too, for
-  both protocols.
+  every protocol.
 - **Strict replies.** Replies are accepted only from exactly `gateway:5351`, and every field is
   validated: version, opcode, R bit, length, internal port, protocol and nonce. Go's probe checks
   only the source port.
