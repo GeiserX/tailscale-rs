@@ -37,15 +37,19 @@ TARGET_NAMES := udp_ping tcp_echo lookup_peer
 TARGETS := $(patsubst %,%$(TARGET_SUFFIX),$(TARGET_NAMES))
 
 # libtailscalers: let cargo handle build incrementality
-.PHONY: all clean libtailscalers
+.PHONY: all check clean libtailscalers
 
 all: $(TARGETS)
 
-clean:
-	rm -f $(TARGETS)
+# Runs the library without a tailnet.
+check: smoke_test$(TARGET_SUFFIX)
+	TS_RS_EXPERIMENT=this_is_unstable_software ./$<
 
-$(TARGETS): %$(TARGET_SUFFIX): %.c libtailscalers
+clean:
+	rm -f $(TARGETS) smoke_test$(TARGET_SUFFIX)
+
+$(TARGETS) smoke_test$(TARGET_SUFFIX): %$(TARGET_SUFFIX): %.c libtailscalers
 	$(CC) -o $@ $< $(CFLAGS)
 	
 libtailscalers:
-	cargo build -p ts_ffi --profile $(RUST_PROFILE) $(RUST_TARGET_FLAG)
+	cargo build -p geiserx_ts_ffi --profile $(RUST_PROFILE) $(RUST_TARGET_FLAG)
