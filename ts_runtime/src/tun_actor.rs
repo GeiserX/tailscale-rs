@@ -1847,6 +1847,34 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 /// delivering them inside the kernel.
 const HOST_SENDS_SELF_TRAFFIC_TO_TUN: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
+/// Disco packet magic header (`"TS"` + UTF-8 speech bubble, Go `disco/disco.go:27`).
+const DISCO_MAGIC: &[u8; 6] = b"TS\xf0\x9f\x92\xac";
+
+/// Report whether `pkt` is a UDP disco packet carrying this node's own disco public key.
+///
+/// Mirrors Go v1.106.0 `net/tstun/wrap.go:357-369,777-781,1192-1197` (`isSelfDisco`):
+/// if an underlay disco probe ever routes back into the TUN (for example an unbound IPv6 socket
+/// on an IPv4-only host while an exit node's `::/0` is active), dropping it here prevents a
+/// peer's endpoint from ever confirming a path that loops through the tunnel.
+fn is_self_disco(pkt: &[u8], self_disco: ts_keys::DiscoPublicKey) -> bool {
+    let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
+        return false;
+    };
+    let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
+        return false;
+    };
+    let payload = udp.payload();
+    if payload.len() < DISCO_MAGIC.len() + 32 || &payload[..DISCO_MAGIC.len()] != DISCO_MAGIC {
+        return false;
+    }
+    let Ok(sender): Result<[u8; 32], _> =
+        payload[DISCO_MAGIC.len()..DISCO_MAGIC.len() + 32].try_into()
+    else {
+        return false;
+    };
+    ts_keys::DiscoPublicKey::from(sender) == self_disco
+}
+
 /// What the UP pump does with one packet from the host: [`plan_intercept`], then
 /// [`Intercept::ToSelf`] for a packet to an address of the interface: `own_ip` or the node's IPv6
 /// address. `own_ip` is set where the OS needs this ([`HOST_SENDS_SELF_TRAFFIC_TO_TUN`]). Without
@@ -1935,6 +1963,7 @@ async fn up_pump(
     dns_channel: OverlayDialer,
     dns_tcp_tx: netstack::WakingPipeSender,
     own_ip: Option<Ipv4Addr>,
+    self_disco: ts_keys::DiscoPublicKey,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -1961,6 +1990,12 @@ async fn up_pump(
         for pkt in batch {
             match pkt {
                 Ok(p) => {
+                    if is_self_disco(p.as_ref(), self_disco) {
+                        tracing::debug!(
+                            "dropping own disco packet read from TUN (Go tstun isSelfDisco)"
+                        );
+                        continue;
+                    }
                     // Peel off quad-100/UDP/53 DNS queries and answer them in-process: an
                     // authoritative reply is written straight back into the TUN via `dev_up`
                     // (no overlay egress, no host socket) INLINE; a Forward (recursive /
@@ -2751,6 +2786,7 @@ impl TunActor {
         // another. The IPv6 address follows control.
         let own_ip =
             HOST_SENDS_SELF_TRAFFIC_TO_TUN.then_some(self_node.tailnet_address.ipv4.addr());
+        let self_disco = self.env.keys.disco_keys.public;
         self.joinset.spawn(up_pump(
             dev_up,
             up,
@@ -2758,6 +2794,7 @@ impl TunActor {
             dns_channel,
             dns_tcp_tx,
             own_ip,
+            self_disco,
         ));
 
         // DOWN: dataplane -> device.
@@ -2765,6 +2802,22 @@ impl TunActor {
         let mut down = down;
         self.joinset.spawn(async move {
             while let Some(bufs) = down.recv().await {
+                let bufs: Vec<_> = bufs
+                    .into_iter()
+                    .filter(|p| {
+                        if is_self_disco(p.as_ref(), self_disco) {
+                            tracing::debug!(
+                                "dropping own disco packet inbound to TUN (Go tstun isSelfDisco)"
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if bufs.is_empty() {
+                    continue;
+                }
                 if let Err(e) = dev_down.send(bufs).await {
                     tracing::warn!(error = %e, "tun send error");
                 }
@@ -11598,5 +11651,85 @@ mod tests {
                 assert!(cleared.local_routes_v6.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn self_disco_packets_from_tun_are_identified_and_others_pass() {
+        use super::{DISCO_MAGIC, is_self_disco};
+        use etherparse::PacketBuilder;
+
+        let self_disco_bytes = [0x42u8; 32];
+        let self_disco = ts_keys::DiscoPublicKey::from(self_disco_bytes);
+        let peer_disco = [0x99u8; 32];
+
+        let disco_payload = |sender: &[u8; 32]| {
+            let mut buf = Vec::with_capacity(64);
+            buf.extend_from_slice(DISCO_MAGIC);
+            buf.extend_from_slice(sender);
+            buf.extend_from_slice(&[0u8; 24]); // nonce
+            buf
+        };
+
+        // IPv4 + UDP carrying our own disco public key -> dropped.
+        let mut v4_self = Vec::new();
+        PacketBuilder::ipv4([100, 64, 0, 1], [198, 51, 100, 2], 64)
+            .udp(41641, 41641)
+            .write(&mut v4_self, &disco_payload(&self_disco_bytes))
+            .unwrap();
+        assert!(is_self_disco(&v4_self, self_disco));
+
+        // IPv6 + UDP carrying our own disco public key -> dropped.
+        let mut v6_self = Vec::new();
+        PacketBuilder::ipv6(
+            [
+                0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            64,
+        )
+        .udp(41641, 41641)
+        .write(&mut v6_self, &disco_payload(&self_disco_bytes))
+        .unwrap();
+        assert!(is_self_disco(&v6_self, self_disco));
+
+        // Another peer's disco packet -> not dropped.
+        let mut v6_peer = Vec::new();
+        PacketBuilder::ipv6(
+            [
+                0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            ],
+            [
+                0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
+            64,
+        )
+        .udp(41641, 41641)
+        .write(&mut v6_peer, &disco_payload(&peer_disco))
+        .unwrap();
+        assert!(!is_self_disco(&v6_peer, self_disco));
+
+        // Ordinary UDP packet -> not dropped.
+        let mut v4_udp = Vec::new();
+        PacketBuilder::ipv4([100, 64, 0, 1], [100, 64, 0, 2], 64)
+            .udp(12345, 53)
+            .write(&mut v4_udp, b"hello world")
+            .unwrap();
+        assert!(!is_self_disco(&v4_udp, self_disco));
+
+        // TCP packet carrying the same bytes -> not dropped (disco is UDP only).
+        let mut v4_tcp = Vec::new();
+        PacketBuilder::ipv4([100, 64, 0, 1], [100, 64, 0, 2], 64)
+            .tcp(12345, 443, 1, 1024)
+            .write(&mut v4_tcp, &disco_payload(&self_disco_bytes))
+            .unwrap();
+        assert!(!is_self_disco(&v4_tcp, self_disco));
+
+        // Truncated disco header (< 38 bytes) -> not dropped.
+        let mut v4_short = Vec::new();
+        PacketBuilder::ipv4([100, 64, 0, 1], [198, 51, 100, 2], 64)
+            .udp(41641, 41641)
+            .write(&mut v4_short, &disco_payload(&self_disco_bytes)[..37])
+            .unwrap();
+        assert!(!is_self_disco(&v4_short, self_disco));
     }
 }
