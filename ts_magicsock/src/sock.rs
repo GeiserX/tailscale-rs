@@ -458,6 +458,9 @@ pub struct MagicSock {
     /// it that way; do not hold two at once, or the inconsistent acquisition order across methods
     /// becomes a deadlock.
     addr_to_disco: Arc<Mutex<HashMap<SocketAddr, DiscoPublicKey>>>,
+    /// Where WireGuard transport data from a source no peer owns goes, if anyone listens
+    /// ([`subscribe_unattributed`](Self::subscribe_unattributed)). `None`: it is dropped.
+    unattributed_tx: Mutex<Option<mpsc::Sender<(SocketAddr, PacketMut)>>>,
     /// Where a send that found no trusted path hands its packets for DERP
     /// ([`subscribe_derp_handoff`](Self::subscribe_derp_handoff)). `None`: they are not handed on.
     derp_handoff_tx: Mutex<Option<mpsc::Sender<DerpHandoff>>>,
@@ -474,6 +477,10 @@ pub struct MagicSock {
     /// [`retain_peers`](MagicSock::retain_peers), all synchronous, so never across an await. It is
     /// always taken first, before any of the locks above, and never while holding one.
     endpoint_owners: Mutex<()>,
+    /// The source each peer was last attributed by its authenticated data
+    /// ([`learn_authenticated_source`](MagicSock::learn_authenticated_source)), so a newer one
+    /// can release it. Taken only under `endpoint_owners`.
+    lazy_sources: Mutex<HashMap<DiscoPublicKey, SocketAddr>>,
     /// Reflexive addresses: where STUN servers and peers' pongs saw this socket's traffic come
     /// from, each with its provenance and last observation (see [`ReflexiveSet`]). Live entries are
     /// advertised to control and offered in `CallMeMaybe` so peers behind NAT can reach us.
@@ -721,8 +728,10 @@ impl MagicSock {
             our_node_key: RwLock::new(our_node_key),
             paths: Default::default(),
             addr_to_disco: Default::default(),
+            unattributed_tx: Mutex::new(None),
             derp_handoff_tx: Mutex::new(None),
             endpoint_owners: Mutex::new(()),
+            lazy_sources: Default::default(),
             reflexive: Default::default(),
             portmapped: Mutex::new(None),
             stun_in_flight: Default::default(),
@@ -1598,6 +1607,98 @@ impl MagicSock {
         }
     }
 
+    /// Receive WireGuard transport data from sources no peer owns, so the caller can try to
+    /// decrypt it and teach the source back with
+    /// [`learn_authenticated_source`](Self::learn_authenticated_source). At most `capacity`
+    /// datagrams wait; more are dropped. A second call replaces the first receiver.
+    ///
+    /// This is Go's `lazyEndpoint`: a peer whose NAT mapping changed sends from a source we have
+    /// not seen, and Go hands that packet to WireGuard instead of dropping it
+    /// (`wgengine/magicsock/magicsock.go:1998-2003`). Only transport data is passed on, not
+    /// handshakes: it is what Go learns from (`FromPeer`, wireguard-go `device/receive.go:500-501`),
+    /// an unknown receiver index is rejected by a map lookup, and a handshake initiation from
+    /// anyone would cost an X25519 operation with no cookie to answer it with. A roamed peer's
+    /// handshakes still arrive over DERP.
+    pub fn subscribe_unattributed(
+        &self,
+        capacity: usize,
+    ) -> mpsc::Receiver<(SocketAddr, PacketMut)> {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        *lock(&self.unattributed_tx) = Some(tx);
+        rx
+    }
+
+    fn hand_off_unattributed(&self, from: SocketAddr, data: PacketMut) {
+        const MESSAGE_TRANSPORT: u8 = 4;
+        /// Header (16 bytes) plus the AEAD tag of an empty keepalive.
+        const MIN_TRANSPORT_LEN: usize = 32;
+        let bytes = data.as_ref();
+        let is_transport = bytes.len() >= MIN_TRANSPORT_LEN
+            && bytes[0] == MESSAGE_TRANSPORT
+            && bytes[1..4] == [0, 0, 0];
+        let sent = is_transport
+            && lock(&self.unattributed_tx)
+                .as_ref()
+                .is_some_and(|tx| tx.try_send((from, data)).is_ok());
+        if !sent {
+            tracing::trace!(%from, "dropping data from unknown source address");
+        }
+    }
+
+    /// Attribute `from` to `peer` after WireGuard data from it decrypted as that peer: the end of
+    /// Go's `lazyEndpoint.FromPeer`, which maps the source to the peer
+    /// (`peerMap.setNodeKeyForEpAddr`, `wgengine/magicsock/magicsock.go:4736-4756`). Returns
+    /// whether the source was attributed.
+    ///
+    /// Attribution only, as in Go: later data from `from` is attributed to `peer` without another
+    /// decryption, but the address does not become a ping candidate. WireGuard authenticates the
+    /// peer, not the outer source, so a copied datagram could carry any source. A roamed peer's own
+    /// disco ping makes the address a candidate, as in Go (`magicsock.go:2730-2732`).
+    ///
+    /// Refused, all under the ownership lock so a netmap update cannot interleave:
+    /// - when `peer` has no path state, so a peer the netmap removed is not brought back (Go
+    ///   returns when `endpointForNodeKey` finds nothing);
+    /// - when the address, judged as the IPv4 address an IPv4-mapped source carries, is one
+    ///   `is_learnable_candidate` refuses;
+    /// - when another peer owns the address in either form. Go's map is last writer wins; here
+    ///   only the netmap moves an address between peers, as for learned candidates.
+    ///
+    /// Each peer keeps one source learned this way: a newer one releases the older, unless the
+    /// older is also one of the peer's candidates. Go keeps every such source until the peer goes.
+    pub fn learn_authenticated_source(&self, peer: DiscoPublicKey, from: SocketAddr) -> bool {
+        let canonical = SocketAddr::new(from.ip().to_canonical(), from.port());
+        if !self.is_learnable_candidate(&canonical) {
+            tracing::debug!(%peer, %from, "not attributing an unlearnable source address");
+            return false;
+        }
+        let _owners = lock(&self.endpoint_owners);
+        let candidates = match lock(&self.paths).get(&peer) {
+            Some(pp) => pp.candidate_addrs(),
+            None => return false,
+        };
+        let mut a2d = lock(&self.addr_to_disco);
+        if [from, canonical]
+            .iter()
+            .any(|addr| a2d.get(addr).is_some_and(|owner| *owner != peer))
+        {
+            tracing::debug!(%peer, %from, "not attributing a source another peer owns");
+            return false;
+        }
+        // Kept under the IPv4 form, the key the netmap uses, so a later netmap entry for the same
+        // address replaces it whatever order they come in; receive looks this form up first.
+        a2d.insert(canonical, peer);
+        let previous = lock(&self.lazy_sources).insert(peer, canonical);
+        if let Some(old) = previous
+            && old != canonical
+            && a2d.get(&old) == Some(&peer)
+            && !candidates.contains(&old)
+        {
+            a2d.remove(&old);
+        }
+        tracing::debug!(%peer, %from, "magicsock: learned a peer's source from authenticated data");
+        true
+    }
+
     /// The [`PeerPaths`] entry for `peer` in an already-locked `paths` map, creating it if absent
     /// with the socket-wide silent-disco setting stamped on.
     ///
@@ -1896,6 +1997,13 @@ impl MagicSock {
                 *peer = *current;
             }
         }
+        // The source learned from authenticated data moves with the attributions, or the next one
+        // learned under the new key could not release it (Go keeps both indexes on one endpoint,
+        // `peermap.go:209-228,262-264`).
+        let mut lazy = lock(&self.lazy_sources);
+        if let Some(addr) = lazy.remove(previous) {
+            lazy.insert(*current, addr);
+        }
         true
     }
 
@@ -1915,6 +2023,7 @@ impl MagicSock {
         let mut a2d = lock(&self.addr_to_disco);
         a2d.retain(|_, peer| live.contains(peer));
         drop(a2d);
+        lock(&self.lazy_sources).retain(|peer, _| live.contains(peer));
 
         lock(&self.relay_paths).retain(live);
         lock(&self.relay_manager).retain_peers(live);
@@ -2637,13 +2746,16 @@ impl MagicSock {
 
         if !disco::looks_like_disco(datagram) {
             // WireGuard data: attribute it to the peer that owns this source address.
+            // The IPv4 form an IPv4-mapped source carries is looked up first: it is the key the
+            // netmap and authenticated-data attribution use.
             let from_disco = {
                 let a2d = self.addr_to_disco.lock().unwrap();
-                a2d.get(&from).copied()
+                let canonical = SocketAddr::new(from.ip().to_canonical(), from.port());
+                a2d.get(&canonical).or_else(|| a2d.get(&from)).copied()
             };
 
             let Some(from_disco) = from_disco else {
-                tracing::trace!(%from, "dropping data from unknown source address");
+                self.hand_off_unattributed(from, buf);
                 return Ok(None);
             };
 
@@ -6031,6 +6143,152 @@ mod tests {
         );
         fx.pong(hairpin, hairpin).await;
         assert_eq!(fx.node.best_addr(&peer), Some(hairpin));
+    }
+
+    /// Go's `lazyEndpoint` (`magicsock.go:1998-2003`): WireGuard transport data from an unknown
+    /// source goes to the subscriber instead of being dropped. A handshake, a short datagram, or a
+    /// full queue is still dropped. Once the caller has authenticated it, the source is attributed
+    /// to the peer, and data from it is accepted as that peer's.
+    #[tokio::test]
+    async fn unknown_source_transport_data_is_handed_off_and_then_learned() {
+        let fx = LanFixture::new().await;
+        let peer = fx.peer_disco.public_key();
+        let roamed: SocketAddr = "198.51.100.7:41000".parse().unwrap();
+        let mut transport = vec![4u8, 0, 0, 0];
+        transport.extend([0x55; 44]);
+        let mut initiation = vec![1u8, 0, 0, 0];
+        initiation.extend([0x55; 144]);
+
+        assert!(
+            fx.receive(&transport, roamed).await.is_none(),
+            "no subscriber: dropped"
+        );
+        let mut rx = fx.node.subscribe_unattributed(1);
+        assert!(fx.receive(&initiation, roamed).await.is_none());
+        assert!(fx.receive(&transport[..20], roamed).await.is_none());
+        assert!(fx.receive(&transport, roamed).await.is_none());
+        assert!(fx.receive(&transport, roamed).await.is_none(), "queue full");
+        let (from, data) = rx.try_recv().expect("the transport datagram is handed off");
+        assert_eq!((from, data.as_ref()), (roamed, &transport[..]));
+        assert!(
+            rx.try_recv().is_err(),
+            "only the one transport datagram fit"
+        );
+
+        assert!(
+            !fx.node.learn_authenticated_source(peer, roamed),
+            "a peer with no path state is not learned"
+        );
+        fx.node.set_netmap_endpoints(peer, []);
+        assert!(fx.node.learn_authenticated_source(peer, roamed));
+        let data = fx
+            .receive(&transport, roamed)
+            .await
+            .expect("a learned source is attributed");
+        assert_eq!((data.from_disco, data.from_addr), (peer, roamed));
+        assert!(
+            !fx.node.candidate_addrs(&peer).contains(&roamed),
+            "attribution only: the source is not a ping candidate"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The source learned from authenticated data is judged as the IPv4 address an IPv4-mapped
+    /// source carries, so a dual-stack socket gets the same exclusions and ownership as an IPv4
+    /// one. A peer keeps one such source, and a netmap that removes the peer leaves nothing to
+    /// learn into (Go `lazyEndpoint.FromPeer`, `magicsock.go:4736-4755`).
+    #[tokio::test]
+    async fn a_learned_source_is_judged_as_ipv4_bounded_and_needs_a_live_peer() {
+        let fx = LanFixture::new().await;
+        let peer = fx.peer_disco.public_key();
+        let other = DiscoPrivateKey::random().public_key();
+        let owned: SocketAddr = "198.51.100.9:41000".parse().unwrap();
+        fx.node.set_netmap_endpoints(peer, []);
+        fx.node.set_netmap_endpoints(other, [owned]);
+        let a2d = |addr: &str| {
+            lock(&fx.node.addr_to_disco)
+                .get(&addr.parse().unwrap())
+                .copied()
+        };
+
+        for refused in [
+            "[::ffff:127.0.0.1]:41000",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:198.51.100.9]:41000",
+        ] {
+            assert!(
+                !fx.node
+                    .learn_authenticated_source(peer, refused.parse().unwrap()),
+                "{refused} must not be attributed"
+            );
+            assert_eq!(a2d(refused), None);
+        }
+        assert_eq!(a2d("198.51.100.9:41000"), Some(other));
+
+        let mut transport = vec![4u8, 0, 0, 0];
+        transport.extend([0x55; 44]);
+        let first = "[::ffff:198.51.100.7]:41000";
+        assert!(
+            fx.node
+                .learn_authenticated_source(peer, first.parse().unwrap())
+        );
+        assert_eq!(
+            a2d("198.51.100.7:41000"),
+            Some(peer),
+            "kept under the IPv4 form"
+        );
+        let data = fx.receive(&transport, first.parse().unwrap()).await;
+        assert_eq!(data.map(|d| d.from_disco), Some(peer));
+        let second = "[::ffff:198.51.100.8]:41000";
+        assert!(
+            fx.node
+                .learn_authenticated_source(peer, second.parse().unwrap())
+        );
+        assert_eq!(a2d("198.51.100.8:41000"), Some(peer));
+        assert_eq!(
+            a2d("198.51.100.7:41000"),
+            None,
+            "a newer learned source releases the older"
+        );
+
+        // The netmap later gives the same address, in its IPv4 form, to another peer: it wins.
+        fx.node
+            .set_netmap_endpoints(other, [owned, "198.51.100.8:41000".parse().unwrap()]);
+        let data = fx.receive(&transport, second.parse().unwrap()).await;
+        assert_eq!(data.map(|d| d.from_disco), Some(other));
+
+        fx.node.retain_peers(&[other].into_iter().collect());
+        assert!(
+            !fx.node
+                .learn_authenticated_source(peer, first.parse().unwrap())
+        );
+        assert_eq!(a2d(first), None, "a removed peer is not brought back");
+        assert!(lock(&fx.node.paths).get(&peer).is_none());
+    }
+
+    /// The source learned from authenticated data moves with the peer's attributions when its disco
+    /// key rotates, so the next source learned under the new key releases it: rotating and roaming
+    /// again and again leaves one such source, not one per rotation (Go keeps both indexes on the
+    /// endpoint, `peermap.go:209-228,262-264`).
+    #[tokio::test]
+    async fn a_learned_source_follows_a_disco_key_rotation() {
+        let fx = LanFixture::new().await;
+        let mut key = fx.peer_disco.public_key();
+        fx.node.set_netmap_endpoints(key, []);
+        for round in 1..=3u8 {
+            let source: SocketAddr = format!("198.51.100.{round}:41000").parse().unwrap();
+            assert!(fx.node.learn_authenticated_source(key, source));
+            let next = DiscoPrivateKey::random().public_key();
+            assert!(fx.node.changed_active_disco(&key, &next));
+            fx.node.retain_peers(&[next].into_iter().collect());
+            key = next;
+        }
+        let owned: Vec<_> = lock(&fx.node.addr_to_disco)
+            .iter()
+            .filter(|(_, owner)| **owner == key)
+            .map(|(addr, _)| *addr)
+            .collect();
+        assert_eq!(owned, vec!["198.51.100.3:41000".parse().unwrap()]);
     }
 
     /// A peer that held a full learned set of stale sources moves to a new address and changes its
