@@ -1,0 +1,147 @@
+//! Host routes, policy rules and firewall rules against a real Linux kernel, each test in a network
+//! namespace of its own. They need root, so CI runs them in a step of its own.
+#![cfg(target_os = "linux")]
+
+use ts_host_net::{HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
+use ts_test_util::{firewall_rules, in_new_netns, sh};
+
+/// A LAN with a default route, and an interface that stands for the TUN.
+fn links() {
+    for command in [
+        "ip link set lo up",
+        "ip link add lan0 type dummy",
+        "ip addr add 192.0.2.2/24 dev lan0",
+        "ip link set lan0 up",
+        "ip route add default via 192.0.2.1",
+        "ip link add ts0 type dummy",
+        "ip addr add 100.64.0.1/32 dev ts0",
+        "ip link set ts0 up",
+    ] {
+        sh(command);
+    }
+}
+
+fn routes(routed: &[&str]) -> HostRoutes {
+    HostRoutes {
+        if_name: "ts0".to_owned(),
+        self_v4: "100.64.0.1/32".parse().unwrap(),
+        routed: routed.iter().map(|net| net.parse().unwrap()).collect(),
+        self_v6: None,
+        routed_v6: vec![],
+        lan_routes: vec![],
+        lan_routes_v6: vec![],
+        local_routes: vec![],
+        local_routes_v6: vec![],
+        netfilter: LinuxNetfilter::default(),
+    }
+}
+
+/// Everything this crate may change, as the kernel reports it.
+fn state() -> String {
+    let mut state = String::new();
+    for command in [
+        "ip -4 rule",
+        "ip -6 rule",
+        "ip -4 route show table all",
+        "ip -6 route show table all",
+    ] {
+        state += &sh(command);
+    }
+    state + &firewall_rules()
+}
+
+/// The interface the kernel picks for a packet to `to`; `mark` is a firewall mark.
+fn device(to: &str, mark: &str) -> String {
+    let route = sh(&format!("ip route get {to} mark {mark}"));
+    let mut words = route.split_whitespace().skip_while(|word| *word != "dev");
+    words.nth(1).unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_routes_steer_packets_until_teardown() {
+    if !in_new_netns("root_routes_steer_packets_until_teardown") {
+        return;
+    }
+    links();
+    let before = state();
+    let mut host = host_net().unwrap();
+
+    host.apply_routes(&routes(&["100.64.0.0/10", "198.51.100.0/24"]))
+        .unwrap();
+    assert_eq!(device("100.64.0.9", "0"), "ts0");
+    assert_eq!(device("198.51.100.9", "0"), "ts0");
+    assert_eq!(device("203.0.113.9", "0"), "lan0");
+    // The engine's own packets carry this mark. They must not loop into the tunnel.
+    assert_eq!(device("198.51.100.9", "0x80000"), "lan0");
+
+    // An exit node takes the rest, but not the LAN. The subnet route is gone.
+    let mut exit = routes(&["100.64.0.0/10", "0.0.0.0/0"]);
+    exit.local_routes = vec!["192.0.2.0/24".parse().unwrap()];
+    host.apply_routes(&exit).unwrap();
+    assert_eq!(device("203.0.113.9", "0"), "ts0");
+    assert_eq!(device("192.0.2.9", "0"), "lan0");
+    assert_eq!(device("203.0.113.9", "0x80000"), "lan0");
+
+    host.apply_routes(&routes(&["100.64.0.0/10"])).unwrap();
+    assert_eq!(device("203.0.113.9", "0"), "lan0");
+    assert_eq!(device("192.0.2.9", "0"), "lan0");
+
+    host.teardown();
+    assert_eq!(state(), before);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_a_failed_apply_leaves_nothing_behind() {
+    if !in_new_netns("root_a_failed_apply_leaves_nothing_behind") {
+        return;
+    }
+    links();
+    let before = state();
+    let mut host = host_net().unwrap();
+    let mut bad = routes(&["100.64.0.0/10"]);
+    bad.if_name = "missing0".to_owned();
+    bad.netfilter.mode = NetfilterMode::On;
+    host.apply_routes(&bad).unwrap_err();
+    assert_eq!(state(), before);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn root_firewall_rules_go_in_and_out() {
+    if !in_new_netns("root_firewall_rules_go_in_and_out") {
+        return;
+    }
+    links();
+    // Rules of the administrator, in both tools, which have to survive.
+    sh("iptables -A INPUT -s 203.0.113.1 -j DROP");
+    sh("nft add table inet admin");
+    sh("nft add chain inet admin input");
+    sh("nft add rule inet admin input ip saddr 203.0.113.2 drop");
+    let before = state();
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter = LinuxNetfilter {
+        mode: NetfilterMode::On,
+        snat_subnet_routes: true,
+        stateful_filtering: true,
+        remove_cgnat_drop_rule: false,
+    };
+    host.apply_routes(&routes).unwrap();
+    let rules = state();
+    // The engine picks iptables or nftables, and `TS_DEBUG_FIREWALL_MODE` can change its choice.
+    for (iptables, nftables) in [
+        ("-j ts-input", "jump ts-input"),
+        ("-j ts-forward", "jump ts-forward"),
+        ("-j MASQUERADE", "masquerade"),
+        ("-s 203.0.113.1/32", "ip saddr 203.0.113.1 "),
+    ] {
+        let found = rules.contains(iptables) || rules.contains(nftables);
+        assert!(found, "no {iptables} in:\n{rules}");
+    }
+    assert!(rules.contains("ip saddr 203.0.113.2 drop"), "{rules}");
+
+    host.teardown();
+    assert_eq!(state(), before);
+}

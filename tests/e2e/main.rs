@@ -16,6 +16,8 @@ mod derp;
 mod nodes;
 #[cfg(feature = "ssh")]
 mod ssh;
+#[cfg(all(feature = "tun", target_os = "linux"))]
+mod tun;
 
 use core::{future::Future, time::Duration};
 

@@ -121,6 +121,7 @@ acme = ["ts_control/acme"]
 bench-hooks = []
 
 [dev-dependencies]
+ts_test_util.workspace = true
 # This crate with `bench-hooks`, so its benches build wherever they are built (`cargo bench`, and
 # CI's clippy `--benches` lane) without a feature flag. A dev-dependency only, so no normal build of
 # this crate or of a crate that depends on it compiles the hooks.

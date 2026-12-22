@@ -61,3 +61,101 @@ pub async fn refusing_port() -> (impl Sized, SocketAddr) {
     let stream = socket.connect(peer.local_addr().unwrap()).await.unwrap();
     ((peer, stream), addr)
 }
+
+/// Run the ignored test `name` again in a network namespace of its own, which needs root.
+///
+/// Returns `true` in the process inside the namespace, where the test does its work. Returns
+/// `false` in the first process once the inner one has passed. The namespace starts with nothing
+/// but a loopback interface that is down, and it goes away with the inner process, also when the
+/// test fails.
+///
+/// It is a process and not a thread, because `/proc/net` shows the namespace of the main thread.
+///
+/// # Panics
+///
+/// If the namespace cannot be made, or if the test fails in it.
+#[cfg(target_os = "linux")]
+pub fn in_new_netns(name: &str) -> bool {
+    const INSIDE: &str = "TS_RS_TEST_IN_NETNS";
+    if std::env::var_os(INSIDE).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new("unshare")
+        .arg("--net")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture", name])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    // A name that matches no test passes too.
+    let passed = out.status.success() && text.contains("1 passed");
+    assert!(passed, "{name} in a network namespace:\n{text}");
+    false
+}
+
+/// Run a command given as one string of words, and return what it prints.
+///
+/// # Panics
+///
+/// If the command cannot start or fails.
+#[cfg(target_os = "linux")]
+pub fn sh(command: &str) -> String {
+    try_sh(command).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Like [`sh`], but give the message of a command that fails. For a command that can fail while the
+/// host changes, such as one that lists interfaces while one of them goes away.
+///
+/// # Errors
+///
+/// If the command fails.
+///
+/// # Panics
+///
+/// If the command cannot start.
+#[cfg(target_os = "linux")]
+pub fn try_sh(command: &str) -> Result<String, String> {
+    let mut words = command.split_whitespace();
+    let program = words.next().expect("a command");
+    let out = std::process::Command::new(program).args(words).output();
+    let out = out.unwrap_or_else(|e| panic!("{command}: {e}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("{command}: {stderr}"));
+    }
+    Ok(String::from_utf8(out.stdout).unwrap())
+}
+
+/// The firewall rules of this network namespace and the engine's `ts-` chains, from both iptables
+/// and nftables. Empty tables and built-in chains, which can stay behind, and counters are left out.
+///
+/// # Panics
+///
+/// If `iptables-save`, `ip6tables-save` or `nft` is missing, or if `nft` fails.
+#[cfg(target_os = "linux")]
+pub fn firewall_rules() -> String {
+    let mut rules = String::new();
+    for command in ["iptables-save", "ip6tables-save"] {
+        let out = std::process::Command::new(command).output();
+        let out = out.unwrap_or_else(|e| panic!("{command}: {e}"));
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.starts_with("-A") || line.starts_with(":ts-") {
+                rules += &format!("{line}\n");
+            }
+        }
+        // It cannot read some native nftables rules. `nft` shows those.
+        if !out.status.success() {
+            rules += &format!("{command} failed\n");
+        }
+    }
+    for line in sh("nft -s list ruleset").lines() {
+        let line = line.trim();
+        let mut frame = ["table ", "chain ", "type ", "#", "}"].iter();
+        let is_frame = line.is_empty() || frame.any(|start| line.starts_with(start));
+        if !is_frame || line.contains("ts-") {
+            rules += &format!("{line}\n");
+        }
+    }
+    rules
+}

@@ -1251,6 +1251,54 @@ mod system {
     mod tests {
         use super::*;
 
+        /// Real netlink messages from a real kernel, in a network namespace of its own.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        #[ignore = "needs root"]
+        async fn root_link_changes_come_from_the_kernel() {
+            use ts_netmon::LinkAction;
+            use ts_test_util::sh;
+
+            if !ts_test_util::in_new_netns(
+                "netmon::system::tests::root_link_changes_come_from_the_kernel",
+            ) {
+                return;
+            }
+
+            async fn watch_links() {
+                let (_shutdown, stop) = tokio::sync::watch::channel(false);
+                let (reads, mut read) = tokio::sync::watch::channel(0);
+                let (mut events, _handle) = ts_netmon::watch_changes(stop, subscribe, move || {
+                    let reads = reads.clone();
+                    async move {
+                        let state = snapshot().await;
+                        reads.send_modify(|n| *n += 1);
+                        state
+                    }
+                });
+                // The first read is the silent baseline: no network at all.
+                read.wait_for(|n| *n > 0).await.unwrap();
+
+                sh("ip link add lan0 type dummy");
+                sh("ip addr add 192.0.2.2/24 dev lan0");
+                sh("ip link set lan0 up");
+                sh("ip route add default via 192.0.2.1");
+                assert_eq!(events.recv().await.unwrap().action(), LinkAction::Major);
+                let ips = snapshot().await.unwrap().default_route_ips();
+                assert!(ips.contains(&[192, 0, 2, 2].into()), "{ips:?}");
+
+                sh("ip link del lan0");
+                assert_eq!(events.recv().await.unwrap().action(), LinkAction::Offline);
+                assert!(snapshot().await.unwrap().default_route_ips().is_empty());
+            }
+
+            // Shorter than the fallback, which reads the state every 10 s.
+            let limit = std::time::Duration::from_secs(8);
+            tokio::time::timeout(limit, watch_links())
+                .await
+                .expect("both changes, from kernel messages");
+        }
+
         #[test]
         fn getifaddrs_prefix_uses_network_byte_order_and_compact_masks() {
             // SAFETY: sockaddr_in contains only integers and byte arrays.
