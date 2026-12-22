@@ -1225,8 +1225,9 @@ struct Machines {
     pinging: Vec<Url>,
     carried: WatchStream<CarriedNodeState>,
     hosted_services: WatchStream<u64>,
-    /// The `ServicesHash` of the hosted services last seen (Go `hi.ServicesHash`). A change to the
-    /// registry sends an update only when it moves this hash.
+    /// The `ServicesHash` the last Hostinfo update carried (Go `hi.ServicesHash`). A change to
+    /// the registry queues an update only when the live hash differs from it, and each update
+    /// sends the snapshot it records here, so the two cannot disagree.
     services_hash: String,
     logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
     /// The status stream is at its bound: the map attempt (register and frame reads) and the
@@ -1734,7 +1735,6 @@ impl ClientLoop {
                 // (`maybeUpdateHostinfoServicesHashLocked`, `ipn/ipnlocal/serve.go:1884-1891`).
                 let hash = crate::services_hash(&self.shared.config.advertised_vip_services());
                 if hash != self.m.services_hash {
-                    self.m.services_hash = hash;
                     self.m.lite.pending = true;
                 }
             }
@@ -2264,9 +2264,14 @@ impl ClientLoop {
         let (shared, keys) = (self.shared.clone(), self.keys.clone());
         let carried = self.carried.borrow().clone();
         let watchdog = attempt.watchdog.clone();
+        // One snapshot of the hosted services for both the dedup and the request: the registry
+        // can change on another thread before the request is built.
+        let services_hash = crate::services_hash(&shared.config.advertised_vip_services());
+        self.m.services_hash.clone_from(&services_hash);
         lite.inflight = Some(Box::pin(async move {
             watchdog.startup_request_started();
-            let request = MapRequests::new(&keys, &shared.config);
+            let mut request = MapRequests::new(&keys, &shared.config);
+            request.services_hash = services_hash;
             let result = tokio::time::timeout(
                 SIDE_REQUEST_TIMEOUT,
                 send_update(request.update(&carried), &shared.map_url, &conn),
