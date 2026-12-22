@@ -2285,6 +2285,14 @@ fn expiry(key: &str) -> Reg {
     }
 }
 
+/// A logout of `key` while it is replacing `old` (Go `doLogin` sends `OldNodeKey` then too).
+fn expiry_from(key: &str, old: &str) -> Reg {
+    Reg {
+        logout: true,
+        ..reg(key, Some(old))
+    }
+}
+
 fn as_reg(json: &serde_json::Value) -> Reg {
     Reg {
         key: json["NodeKey"].as_str().expect("a node key").to_owned(),
@@ -2614,7 +2622,7 @@ async fn unapproved_answer_commits_the_trial() {
         AuthKind::NeedsMachineApproval
     ));
     assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)), "the retry");
-    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+    assert_eq!(logged_out_key(&mut client).await, expiry_from(&b, &a));
     let rest = settled(&mut client).await;
     assert!(polls(&rest).is_empty(), "no poll: {rest:?}");
 }
@@ -2659,7 +2667,7 @@ async fn flagged_unapproved_then_expired_makes_no_key() {
     assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)));
     assert!(is_expired_failure(&next_auth(&mut client).await));
     assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a)), "retry B");
-    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
+    assert_eq!(logged_out_key(&mut client).await, expiry_from(&b, &a));
     let rest = settled(&mut client).await;
     assert!(
         polls(&rest).is_empty() && registers(&rest).is_empty(),
@@ -2729,7 +2737,7 @@ async fn end_after_unapproved_commit_keeps_it() {
             reg(&b, Some(&a)),
             "{name}: the reconnect"
         );
-        assert_eq!(logged_out_key(&mut client).await, expiry(&b), "{name}");
+        assert_eq!(logged_out_key(&mut client).await, expiry_from(&b, &a), "{name}");
     }
 }
 
@@ -3147,6 +3155,30 @@ async fn trial_anchors_on_the_committed_key() {
     let first = next_reg(&mut client).await;
     assert_ne!(first.key, a);
     assert_eq!(first.old.as_deref(), Some(a.as_str()), "anchored on A");
+}
+
+/// A node that starts with the old key of a rotation control has approved since sends it once more.
+/// After that registration a logout names only the current key.
+#[tokio::test(start_paused = true)]
+async fn logout_after_an_approved_start_names_no_old_key() {
+    let mut keys = ts_keys::NodeState::generate();
+    let b = keys.node_keys.public.to_string();
+    let a = ts_keys::NodeState::generate().node_keys.public;
+    keys.old_node_key = Some(a);
+    let mut client = start_with(
+        Setup {
+            keys,
+            ..Default::default()
+        },
+        |_| FakeControl {
+            stream_prefix: frames(&[SELF_AND_PEER]),
+            ..FakeControl::with_keep_alives()
+        },
+    );
+    assert_eq!(next_reg(&mut client).await, reg(&b, Some(&a.to_string())));
+    let current = next_map_status(&mut client).await;
+    assert_eq!(current.persist.unwrap().node_key().to_string(), b);
+    assert_eq!(logged_out_key(&mut client).await, expiry(&b));
 }
 
 /// A new goal drops the trial of the one it replaces: the next registration sends A.

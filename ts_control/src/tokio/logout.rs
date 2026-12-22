@@ -187,7 +187,7 @@ pub(crate) async fn logout_with(
 
     // A logout is a *registration* of the CURRENT node key with a past expiry. Control rejects a
     // skeleton request (a near-empty RegisterRequest 500s on Tailscale SaaS), so this mirrors the
-    // normal `register()` request shape — same node key, NL key, and HostInfo identity — and only
+    // normal `register()` request shape — same node keys, NL key, and HostInfo identity — and only
     // adds the backdated `expiry` that tells control to expire the node now. Auth/ephemeral are
     // omitted: re-authentication is not part of a logout, and the node already exists.
     // Same Hostinfo identity as a normal register (see `register()`), so the logout request looks
@@ -199,6 +199,17 @@ pub(crate) async fn logout_with(
     let logout_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: node_public_key,
+        // Exactly the old key in this snapshot. The control loop has one while an answer without a
+        // URL committed the new key and approval is outstanding; it drops it once a registration
+        // succeeds. A new key that still waits at a URL is not in the snapshot: the committed key
+        // is expired. A logout before the loop runs, or after it stopped, uses the start's keys, so
+        // it can still name an old key control has moved on from.
+        //
+        // Go's `doLogin` names the old key on a logout too
+        // (`control/controlclient/direct.go:711-727,763`), also after the rotation succeeded
+        // (`:891-899` replaces only the current key). Go adds a load-balancer header for the old
+        // key as well (`:824-825`); this sends the one for the current key.
+        old_node_key: node_keystate.old_node_key,
         nl_key: Some(node_keystate.network_lock_keys.public),
         expiry: Some(past_expiry()),
         hostinfo: HostInfo {
@@ -394,6 +405,34 @@ mod tests {
                 assert_eq!(json["Hostinfo"]["RemoteConfig"], true, "{json}");
             } else {
                 assert!(json["Hostinfo"].get("RemoteConfig").is_none(), "{json}");
+            }
+        }
+    }
+
+    /// A logout names the old key of its key snapshot too, as Go's `doLogin` does
+    /// (`control/controlclient/direct.go:725-727,763`). Without one the field is left out.
+    #[tokio::test]
+    async fn logout_sends_the_old_node_key_of_its_snapshot() {
+        let config = crate::Config::default();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let mut node_keys = ts_keys::NodeState::generate();
+        let old = node_keys.node_keys.public;
+        for rotated in [false, true] {
+            if rotated {
+                node_keys.rotate_node_key();
+            }
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            logout_with(&config, &control_url, &node_keys, &h2_client)
+                .await
+                .expect("control accepts the logout");
+            let (_, json, _) = received.try_recv().expect("the logout was sent");
+            let current = node_keys.node_keys.public.to_string();
+            assert_eq!(json["NodeKey"], current, "{json}");
+            if rotated {
+                assert_ne!(current, old.to_string());
+                assert_eq!(json["OldNodeKey"], old.to_string(), "{json}");
+            } else {
+                assert!(json.get("OldNodeKey").is_none(), "{json}");
             }
         }
     }
