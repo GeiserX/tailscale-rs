@@ -1,0 +1,3 @@
+* **control / config:** **Breaking:** add `auth_exchange_attempts` to `Config` and `WifConfig` for retrying transient OAuth/WIF token-exchange errors.
+  Defaults to `1` (values `<= 1` make a single attempt). Values `> 1` retry token exchange on HTTP 5xx and per-attempt deadlines with quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter), matching Go `cmd/tailscale/cli/up.go`, `util/authretry/authretry.go`, and `util/backoff/backoff.go`, without logging or returning raw response bodies.
+  A `Config` or `WifConfig` literal that lists every field must add `auth_exchange_attempts: 1`, or end with `..Default::default()`.

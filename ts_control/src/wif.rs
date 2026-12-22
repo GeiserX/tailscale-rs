@@ -33,9 +33,25 @@
 //! **fully operator-trusted input** — never accept it from a less-trusted source, since a hostile
 //! `baseURL` would exfiltrate the credential and the minted key to an attacker-chosen host.
 
+use core::time::Duration;
+
 use bytes::Bytes;
+use rand::RngExt as _;
 use ts_http_util::{BytesBody, ClientExt, ResponseExt, StatusCode};
 use url::Url;
+
+/// Per-attempt HTTP timeout for WIF JWT token-exchange requests only (Go
+/// `feature/identityfederation/identityfederation.go:130`: `http.Client{Timeout: 10 * time.Second}`;
+/// Go's OAuth client-credentials flow `feature/oauthkey/oauthkey.go:53-63` sets no timeout).
+const WIF_TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Initial exponential backoff delay for transient auth-exchange retries (Go
+/// `util/authretry/authretry.go:26`: `backoff.WithInitialBackoff(1*time.Second)`).
+const RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Maximum exponential backoff delay for transient auth-exchange retries (Go
+/// `util/authretry/authretry.go:26`: `30*time.Second`).
+const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Prefix that marks a secret/client-id string as an OAuth client credential (Go `oauthkey`).
 const OAUTH_CLIENT_PREFIX: &str = "tskey-client-";
@@ -79,8 +95,9 @@ impl From<url::ParseError> for WifError {
     }
 }
 
-/// Inputs for resolving an auth key (Go `tsnet.Server` WIF fields).
-#[derive(Debug, Default, Clone)]
+/// Inputs for resolving an auth key (Go `tsnet.Server` WIF fields +
+/// `cmd/tailscale/cli/up.go:107` `--auth-exchange-attempts`).
+#[derive(Debug, Clone)]
 pub struct WifConfig {
     /// An explicit auth key. If it begins with `tskey-client-` it is treated as an OAuth client
     /// secret; otherwise it is returned unchanged as a plain pre-auth key.
@@ -97,6 +114,26 @@ pub struct WifConfig {
     pub audience: Option<String>,
     /// Tags applied to the minted auth key. Required non-empty for the OAuth/WIF CreateKey call.
     pub tags: Vec<String>,
+    /// Maximum number of attempts to acquire an OAuth or workload-identity-federation access token
+    /// (Go `cmd/tailscale/cli/up.go:107`, `util/authretry/authretry.go:20-66`). Values `> 1` retry
+    /// token exchange on transient errors (HTTP 5xx or per-attempt deadline exceeded) with
+    /// quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter). Values `<= 1` (including `0`)
+    /// make a single attempt. Defaults to `1`.
+    pub auth_exchange_attempts: u32,
+}
+
+impl Default for WifConfig {
+    fn default() -> Self {
+        Self {
+            auth_key: None,
+            client_id: None,
+            client_secret: None,
+            id_token: None,
+            audience: None,
+            tags: Vec::new(),
+            auth_exchange_attempts: 1,
+        }
+    }
 }
 
 /// A parsed OAuth client secret / client ID: the bare `tskey-client-...` value plus the
@@ -285,48 +322,187 @@ fn parse_github_token(body: &[u8]) -> Result<String, WifError> {
         .ok_or_else(|| WifError::Parse("github oidc response missing value".to_string()))
 }
 
-/// POST a body to `url` over TLS and return the response body bytes if the status is 2xx.
-async fn post_form_tls(
-    url: &Url,
-    content_type: &str,
-    extra_headers: Vec<(ts_http_util::HeaderName, ts_http_util::HeaderValue)>,
-    body: String,
-) -> Result<Bytes, WifError> {
-    let client = ts_http_util::http1::connect_tls::<BytesBody>(url).await?;
-    let mut headers = vec![(
-        ts_http_util::HeaderName::from_static("content-type"),
-        ts_http_util::HeaderValue::from_str(content_type)
-            .map_err(|e| WifError::Http(format!("bad content-type header: {e}")))?,
-    )];
-    headers.extend(extra_headers);
-
-    let response = client.post(url, headers, Bytes::from(body).into()).await?;
-    let status = response.status();
-    let body = response
-        .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-        .await?;
-    check_status(status, body)
+/// An error from a single token-exchange attempt, tagged with whether Go's `isRetriableError`
+/// (`util/authretry/authretry.go:50-66`) considers it transient.
+struct ExchangeAttemptError {
+    err: WifError,
+    transient: bool,
 }
 
-/// Map a non-2xx `status` to [`WifError::Http`] (with a truncated body preview), else return the
-/// body bytes unchanged.
+impl ExchangeAttemptError {
+    fn permanent(err: WifError) -> Self {
+        Self {
+            err,
+            transient: false,
+        }
+    }
+
+    fn transient(err: WifError) -> Self {
+        Self {
+            err,
+            transient: true,
+        }
+    }
+
+    fn from_http(err: ts_http_util::Error) -> Self {
+        // Go `util/authretry/authretry.go:50-66` retries only deadlines and upstream 5xx, not
+        // generic I/O or TLS errors.
+        Self {
+            err: WifError::from(err),
+            transient: false,
+        }
+    }
+}
+
+/// Check HTTP status for a token-exchange response, marking 5xx responses transient and 4xx
+/// responses permanent (Go `util/authretry/authretry.go:50-66`). Never includes the response body
+/// in the error so echoed credentials cannot leak into logs or error strings.
+fn check_exchange_status(status: StatusCode, body: Bytes) -> Result<Bytes, ExchangeAttemptError> {
+    match check_status(status, body) {
+        Ok(body) => Ok(body),
+        Err(err) => Err(ExchangeAttemptError {
+            err,
+            transient: status.is_server_error(),
+        }),
+    }
+}
+
+/// Compute the jittered quadratic backoff delay before retry `retry_index` (0-based, so Go's
+/// 1-based failure count `n = retry_index + 1`), matching Go `util/backoff/backoff.go:82-92`
+/// (`min(n² * 1s, 30s)` randomized in `[0.5 * d, 1.5 * d]`).
+fn retry_backoff_delay(retry_index: u32) -> Duration {
+    let n = u64::from(retry_index).saturating_add(1);
+    let base = RETRY_INITIAL_BACKOFF
+        .saturating_mul(u32::try_from(n.saturating_mul(n)).unwrap_or(u32::MAX))
+        .min(RETRY_MAX_BACKOFF);
+    let half_nanos = u64::try_from((base / 2).as_nanos()).unwrap_or(0);
+    let span_nanos = u64::try_from(base.as_nanos()).unwrap_or(0);
+    Duration::from_nanos(half_nanos + rand::rng().random_range(0..=span_nanos))
+}
+
+/// Run `op` up to `attempts.max(1)` times, retrying only transient errors with Go's quadratic
+/// backoff (`util/authretry/authretry.go:20-44`, `util/backoff/backoff.go:82-92`). Values `<= 1`
+/// call `op` once and never sleep.
+async fn retry_on_transient_failure<T, F, Fut>(
+    name: &'static str,
+    attempts: u32,
+    mut op: F,
+) -> Result<T, WifError>
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = Result<T, ExchangeAttemptError>>,
+{
+    let attempts = attempts.max(1);
+    let mut attempt = 0u32;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(ExchangeAttemptError { err, transient }) => {
+                if attempt + 1 >= attempts || !transient {
+                    return Err(err);
+                }
+                let delay = retry_backoff_delay(attempt);
+                tracing::warn!(
+                    operation = name,
+                    attempt = attempt + 1,
+                    max_attempts = attempts,
+                    ?delay,
+                    error = %err,
+                    "transient auth-exchange error, retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Apply an optional per-attempt deadline to a token-exchange attempt, classifying a timeout as
+/// transient (`context.DeadlineExceeded`, Go `util/authretry/authretry.go:57-59`). `None` imposes
+/// no deadline (matching Go's OAuth path, `feature/oauthkey/oauthkey.go:53-63`).
+async fn run_with_optional_timeout<F>(
+    timeout: Option<Duration>,
+    send: F,
+) -> Result<Bytes, ExchangeAttemptError>
+where
+    F: core::future::Future<Output = Result<Bytes, ExchangeAttemptError>>,
+{
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, send).await.unwrap_or_else(|_| {
+            Err(ExchangeAttemptError::transient(WifError::Http(format!(
+                "token exchange timed out after {limit:?}"
+            ))))
+        }),
+        None => send.await,
+    }
+}
+
+/// POST a token-exchange form body to `url` over TLS with an optional per-attempt timeout,
+/// classifying only upstream 5xx statuses and per-attempt deadlines as transient (Go
+/// `authretry.go:50-66`).
+async fn post_token_exchange_tls(
+    url: &Url,
+    body: &str,
+    timeout: Option<Duration>,
+) -> Result<Bytes, ExchangeAttemptError> {
+    let send = async {
+        let client = ts_http_util::http1::connect_tls::<BytesBody>(url)
+            .await
+            .map_err(ExchangeAttemptError::from_http)?;
+        let headers = [(
+            ts_http_util::HeaderName::from_static("content-type"),
+            ts_http_util::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        )];
+        let response = client
+            .post(url, headers, Bytes::from(body.to_owned()).into())
+            .await
+            .map_err(ExchangeAttemptError::from_http)?;
+        let status = response.status();
+        let bytes = response
+            .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
+            .await
+            .map_err(ExchangeAttemptError::from_http)?;
+        check_exchange_status(status, bytes)
+    };
+
+    run_with_optional_timeout(timeout, send).await
+}
+
+/// Map a non-2xx `status` to [`WifError::Http`] without copying the response body (which may echo
+/// credentials), else return the body bytes unchanged.
 ///
 /// Pure (no I/O): the body is already collected by the caller, keeping this off the generic
 /// `Incoming` response type that `ts_http_util` does not re-export.
 fn check_status(status: StatusCode, body: Bytes) -> Result<Bytes, WifError> {
     if !status.is_success() {
-        let mut preview = body.to_vec();
-        preview.truncate(512);
-        let preview = String::from_utf8_lossy(&preview);
-        return Err(WifError::Http(format!("status {status}: {preview}")));
+        return Err(WifError::Http(format!("status {status}")));
     }
     Ok(body)
+}
+
+/// Like [`check_status`], with the API's own `message` in the error, as Go reports it
+/// (`client/tailscale/keys.go:112-113`): it says why control refused the key, such as a tag that
+/// is not allowed. The token exchange must not use this, because its errors can echo credentials.
+fn check_api_status(status: StatusCode, body: Bytes) -> Result<Bytes, WifError> {
+    const MAX_MESSAGE: usize = 512;
+    if status.is_success() {
+        return Ok(body);
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    let message = value.get("message").and_then(serde_json::Value::as_str);
+    Err(WifError::Http(match message {
+        Some(message) => format!(
+            "status {status}: {}",
+            message.chars().take(MAX_MESSAGE).collect::<String>()
+        ),
+        None => format!("status {status}"),
+    }))
 }
 
 /// Mint a tailnet auth key via the public API using a bearer `access_token` (Go CreateKey).
 async fn create_key(
     base_url: &str,
-    access_token: &str,
+    access_token: String,
     ephemeral: bool,
     preauthorized: bool,
     tags: &[String],
@@ -351,31 +527,56 @@ async fn create_key(
     let body = response
         .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
         .await?;
-    let body = check_status(status, body)?;
+    let body = check_api_status(status, body)?;
     parse_create_key_response(&body)
 }
 
-/// OAuth-client path (Go `feature/oauthkey/oauthkey.go`): exchange the client secret for an access
-/// token, then mint an auth key.
-async fn resolve_oauth_client(secret: &OAuthSecret, tags: &[String]) -> Result<String, WifError> {
+/// OAuth-client path (Go `feature/oauthkey/oauthkey.go:59-63,87-99`): exchange the client secret
+/// for an access token (retrying transient failures up to `attempts`), then mint an auth key once.
+async fn resolve_oauth_client(
+    secret: &OAuthSecret,
+    tags: &[String],
+    attempts: u32,
+) -> Result<String, WifError> {
     let token_url = Url::parse(&secret.base_url)?.join("/api/v2/oauth/token")?;
     let body = client_credentials_body(&secret.stripped);
-    let resp = post_form_tls(
-        &token_url,
-        "application/x-www-form-urlencoded",
-        Vec::new(),
-        body,
-    )
-    .await?;
-    let access_token = parse_token_response(&resp)?;
-    create_key(
-        &secret.base_url,
-        &access_token,
-        secret.ephemeral,
-        secret.preauthorized,
-        tags,
+    resolve_oauth_client_with(
+        attempts,
+        // Go `feature/oauthkey/oauthkey.go:53-63` sets no 10 s timeout on OAuth token fetches.
+        || post_token_exchange_tls(&token_url, &body, None),
+        |access_token| {
+            create_key(
+                &secret.base_url,
+                access_token,
+                secret.ephemeral,
+                secret.preauthorized,
+                tags,
+            )
+        },
     )
     .await
+}
+
+async fn resolve_oauth_client_with<E, EFut, C, CFut>(
+    attempts: u32,
+    mut exchange: E,
+    mint_key: C,
+) -> Result<String, WifError>
+where
+    E: FnMut() -> EFut,
+    EFut: core::future::Future<Output = Result<Bytes, ExchangeAttemptError>>,
+    C: FnOnce(String) -> CFut,
+    CFut: core::future::Future<Output = Result<String, WifError>>,
+{
+    let access_token = retry_on_transient_failure("oauth-token", attempts, || {
+        let fut = exchange();
+        async move {
+            let resp = fut.await?;
+            parse_token_response(&resp).map_err(ExchangeAttemptError::permanent)
+        }
+    })
+    .await?;
+    mint_key(access_token).await
 }
 
 /// Obtain an ambient OIDC ID token for `audience` by detecting the workload environment
@@ -447,14 +648,16 @@ async fn obtain_gcp_id_token(audience: &str) -> Result<String, WifError> {
     Ok(token.trim().to_string())
 }
 
-/// WIF path (Go `feature/identityfederation`): obtain/accept an ID token, exchange it for an access
-/// token at the control server, then mint an auth key.
+/// WIF path (Go `feature/identityfederation/identityfederation.go:62-68`): obtain/accept an ID
+/// token, exchange it for an access token at the control server (retrying transient failures up to
+/// `attempts`), then mint an auth key once.
 async fn resolve_wif(
     client_id: &OAuthSecret,
     id_token: Option<&str>,
     audience: Option<&str>,
     control_url: &Url,
     tags: &[String],
+    attempts: u32,
 ) -> Result<String, WifError> {
     let id_token = match id_token {
         Some(t) => t.to_string(),
@@ -467,25 +670,44 @@ async fn resolve_wif(
 
     let exchange_url = control_url.join("/api/v2/oauth/token-exchange")?;
     let body = token_exchange_body(&client_id.stripped, &id_token);
-    let resp = post_form_tls(
-        &exchange_url,
-        "application/x-www-form-urlencoded",
-        Vec::new(),
-        body,
-    )
-    .await?;
-    let access_token = parse_token_response(&resp)?;
-
-    // CreateKey runs against the control server (SaaS base) for the WIF path.
     let base_url = control_url.as_str().trim_end_matches('/');
-    create_key(
-        base_url,
-        &access_token,
-        client_id.ephemeral,
-        client_id.preauthorized,
-        tags,
+    resolve_wif_with(
+        attempts,
+        // Go `feature/identityfederation/identityfederation.go:130` sets a 10 s client timeout.
+        || post_token_exchange_tls(&exchange_url, &body, Some(WIF_TOKEN_EXCHANGE_TIMEOUT)),
+        |access_token| {
+            create_key(
+                base_url,
+                access_token,
+                client_id.ephemeral,
+                client_id.preauthorized,
+                tags,
+            )
+        },
     )
     .await
+}
+
+async fn resolve_wif_with<E, EFut, C, CFut>(
+    attempts: u32,
+    mut exchange: E,
+    mint_key: C,
+) -> Result<String, WifError>
+where
+    E: FnMut() -> EFut,
+    EFut: core::future::Future<Output = Result<Bytes, ExchangeAttemptError>>,
+    C: FnOnce(String) -> CFut,
+    CFut: core::future::Future<Output = Result<String, WifError>>,
+{
+    let access_token = retry_on_transient_failure("exchange-jwt", attempts, || {
+        let fut = exchange();
+        async move {
+            let resp = fut.await?;
+            parse_token_response(&resp).map_err(ExchangeAttemptError::permanent)
+        }
+    })
+    .await?;
+    mint_key(access_token).await
 }
 
 /// Resolve the effective pre-auth key, performing the OAuth-client or WIF exchange if configured.
@@ -512,7 +734,9 @@ pub async fn resolve_auth_key(
     if let Some(auth_key) = cfg.auth_key.as_deref().filter(|k| !k.is_empty()) {
         if auth_key.starts_with(OAUTH_CLIENT_PREFIX) {
             let secret = OAuthSecret::parse(auth_key);
-            return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+            return resolve_oauth_client(&secret, &cfg.tags, cfg.auth_exchange_attempts)
+                .await
+                .map(Some);
         }
         return Ok(Some(auth_key.to_owned()));
     }
@@ -523,7 +747,9 @@ pub async fn resolve_auth_key(
     if let Some(client_secret) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
         if client_secret.starts_with(OAUTH_CLIENT_PREFIX) {
             let secret = OAuthSecret::parse(client_secret);
-            return resolve_oauth_client(&secret, &cfg.tags).await.map(Some);
+            return resolve_oauth_client(&secret, &cfg.tags, cfg.auth_exchange_attempts)
+                .await
+                .map(Some);
         }
         return Ok(Some(client_secret.to_owned()));
     }
@@ -541,6 +767,7 @@ pub async fn resolve_auth_key(
             cfg.audience.as_deref(),
             control_url,
             &cfg.tags,
+            cfg.auth_exchange_attempts,
         )
         .await?;
         return Ok(Some(key));
@@ -678,6 +905,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_create_key_says_why_and_nothing_else() {
+        let body = Bytes::from_static(br#"{"message":"tag:a is not allowed","token":"hidden"}"#);
+        let err = check_api_status(StatusCode::FORBIDDEN, body).unwrap_err();
+        assert!(
+            matches!(&err, WifError::Http(m) if m == "status 403 Forbidden: tag:a is not allowed")
+        );
+
+        let err = check_api_status(StatusCode::FORBIDDEN, Bytes::from_static(b"hidden"));
+        assert!(matches!(err, Err(WifError::Http(m)) if m == "status 403 Forbidden"));
+
+        let long = format!(r#"{{"message":"{}"}}"#, "é".repeat(5000));
+        let err = check_api_status(StatusCode::FORBIDDEN, long.into()).unwrap_err();
+        assert!(err.to_string().chars().count() < 600);
+    }
+
+    #[test]
     fn parse_create_key_response_ok() {
         let body = br#"{"id":"k1","key":"tskey-auth-XYZ","created":"now"}"#;
         assert_eq!(parse_create_key_response(body).unwrap(), "tskey-auth-XYZ");
@@ -790,5 +1033,366 @@ mod tests {
             resolve_auth_key(&cfg, &control).await.unwrap(),
             Some("tskey-auth-PLAIN".to_string())
         );
+    }
+
+    // --- Retry on transient auth-exchange failures (Go util/authretry/authretry.go) ---
+
+    #[test]
+    fn wif_config_default_attempts_matches_go() {
+        assert_eq!(WifConfig::default().auth_exchange_attempts, 1);
+    }
+
+    #[test]
+    fn check_exchange_status_classifies_5xx_transient_and_4xx_permanent() {
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let err = check_exchange_status(status, Bytes::from_static(b"boom")).unwrap_err();
+            assert!(err.transient, "{status} must be retriable");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let err = check_exchange_status(status, Bytes::from_static(b"nope")).unwrap_err();
+            assert!(!err.transient, "{status} must not be retriable");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_attempts_le_one_never_retries_even_on_transient_error() {
+        for attempts in [0u32, 1] {
+            let mut calls = 0u32;
+            let start = tokio::time::Instant::now();
+            let err = retry_on_transient_failure("test", attempts, || {
+                calls += 1;
+                async {
+                    Err::<String, _>(ExchangeAttemptError::transient(WifError::Http(
+                        "status 503".into(),
+                    )))
+                }
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(err, WifError::Http(_)));
+            assert_eq!(calls, 1, "attempts={attempts} must make a single call");
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn http_io_errors_are_not_retriable_like_go() {
+        for err in [
+            ts_http_util::Error::Io,
+            ts_http_util::Error::InvalidResponse,
+        ] {
+            let attempt_err = ExchangeAttemptError::from_http(err);
+            assert!(
+                !attempt_err.transient,
+                "Go authretry only retries deadlines and 5xx, not generic I/O/TLS errors"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_backoff_matches_go_quadratic_schedule_and_jitter() {
+        // Go util/backoff/backoff.go:82-92: n = 1, 2, 3, 4, 5, 6 -> min(n^2 * 1s, 30s),
+        // jittered in [0.5 * d, 1.5 * d].
+        for (retry_index, expected_base_secs) in [
+            (0, 1u64),
+            (1, 4),
+            (2, 9),
+            (3, 16),
+            (4, 25),
+            (5, 30),
+            (10, 30),
+        ] {
+            let base = Duration::from_secs(expected_base_secs);
+            let lo = base / 2;
+            let hi = base + base / 2;
+            for _ in 0..32 {
+                let d = retry_backoff_delay(retry_index);
+                assert!(
+                    d >= lo && d <= hi,
+                    "retry_index={retry_index}: {d:?} not in [{lo:?}, {hi:?}]"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_succeeds_after_transient_5xx_with_backoff() {
+        let mut calls = 0u32;
+        let start = tokio::time::Instant::now();
+        let token = retry_on_transient_failure("test", 3, || {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n < 3 {
+                    Err(ExchangeAttemptError::transient(WifError::Http(
+                        "status 503".into(),
+                    )))
+                } else {
+                    Ok("access-token-ok".to_string())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(token, "access-token-ok");
+        assert_eq!(calls, 3);
+        // n=1 sleeps in [0.5s, 1.5s], n=2 sleeps in [2.0s, 6.0s] -> total in [2.5s, 7.5s].
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2500) && elapsed <= Duration::from_millis(7500),
+            "unexpected quadratic backoff elapsed: {elapsed:?}"
+        );
+    }
+
+    /// Neither the retry warning nor the final returned `WifError` may include the server's error
+    /// response body, which can echo OAuth secrets or JWTs.
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn retry_and_error_never_log_or_return_response_body_secrets() {
+        const SENTINEL_SECRET: &str = "tskey-client-SENTINEL-SECRET-999";
+        const SENTINEL_JWT: &str = "eyJ.SENTINEL-JWT-PAYLOAD.sig";
+        let body = format!("upstream rejected {SENTINEL_SECRET} / {SENTINEL_JWT}");
+
+        let err = retry_on_transient_failure("oauth-token", 2, || {
+            let body = body.clone();
+            async move { check_exchange_status(StatusCode::SERVICE_UNAVAILABLE, Bytes::from(body)) }
+        })
+        .await
+        .unwrap_err();
+
+        let displayed = err.to_string();
+        let debugged = format!("{err:?}");
+        for text in [&displayed, &debugged] {
+            assert!(
+                !text.contains(SENTINEL_SECRET),
+                "secret leaked in error: {text}"
+            );
+            assert!(!text.contains(SENTINEL_JWT), "jwt leaked in error: {text}");
+        }
+        assert!(!logs_contain(SENTINEL_SECRET), "secret leaked in logs");
+        assert!(!logs_contain(SENTINEL_JWT), "jwt leaked in logs");
+    }
+
+    /// Production OAuth and WIF paths retry only token exchange on 5xx and invoke CreateKey
+    /// exactly once once an access token is acquired.
+    #[tokio::test(start_paused = true)]
+    async fn production_oauth_and_wif_paths_call_create_key_exactly_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        for is_wif in [false, true] {
+            let exchanges = Arc::new(AtomicU32::new(0));
+            let create_keys = Arc::new(AtomicU32::new(0));
+            let ex = exchanges.clone();
+            let ck = create_keys.clone();
+
+            let key = if is_wif {
+                resolve_wif_with(
+                    3,
+                    || {
+                        let n = ex.fetch_add(1, Ordering::SeqCst) + 1;
+                        async move {
+                            if n < 3 {
+                                check_exchange_status(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Bytes::from_static(b"try again"),
+                                )
+                            } else {
+                                Ok(Bytes::from_static(br#"{"access_token":"tok-wif"}"#))
+                            }
+                        }
+                    },
+                    |tok| {
+                        let ck = ck.clone();
+                        async move {
+                            assert_eq!(tok, "tok-wif");
+                            ck.fetch_add(1, Ordering::SeqCst);
+                            Ok("tskey-auth-MINTED".to_string())
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                resolve_oauth_client_with(
+                    3,
+                    || {
+                        let n = ex.fetch_add(1, Ordering::SeqCst) + 1;
+                        async move {
+                            if n < 3 {
+                                check_exchange_status(
+                                    StatusCode::BAD_GATEWAY,
+                                    Bytes::from_static(b"try again"),
+                                )
+                            } else {
+                                Ok(Bytes::from_static(br#"{"access_token":"tok-oauth"}"#))
+                            }
+                        }
+                    },
+                    |tok| {
+                        let ck = ck.clone();
+                        async move {
+                            assert_eq!(tok, "tok-oauth");
+                            ck.fetch_add(1, Ordering::SeqCst);
+                            Ok("tskey-auth-MINTED".to_string())
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(key, "tskey-auth-MINTED");
+            assert_eq!(exchanges.load(Ordering::SeqCst), 3, "is_wif={is_wif}");
+            assert_eq!(create_keys.load(Ordering::SeqCst), 1, "is_wif={is_wif}");
+        }
+    }
+
+    /// Dropping / cancelling the exchange future during the backoff sleep stops further attempts
+    /// and never calls CreateKey.
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_backoff_stops_retries_and_skips_create_key() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        let exchanges = Arc::new(AtomicU32::new(0));
+        let create_keys = Arc::new(AtomicU32::new(0));
+
+        tokio::select! {
+            _ = resolve_oauth_client_with(
+                5,
+                || {
+                    exchanges.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        check_exchange_status(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Bytes::from_static(b"busy"),
+                        )
+                    }
+                },
+                |_| {
+                    create_keys.fetch_add(1, Ordering::SeqCst);
+                    async { Ok("tskey-auth-NEVER".to_string()) }
+                },
+            ) => panic!("exchange should still be sleeping in backoff"),
+            // Let attempt 1 run and enter the backoff sleep (>= 0.5 s), then cancel.
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+
+        // Advance well past any backoff window; no second attempt or CreateKey may run.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert_eq!(create_keys.load(Ordering::SeqCst), 0);
+    }
+
+    /// A slow OAuth token response (> 10 s) must still succeed on the default single attempt: Go
+    /// sets the 10 s deadline only for WIF (`identityfederation.go:130`), not OAuth
+    /// (`oauthkey.go:53-63`).
+    #[tokio::test(start_paused = true)]
+    async fn slow_oauth_exchange_succeeds_without_wif_timeout() {
+        let start = tokio::time::Instant::now();
+        let key = resolve_oauth_client_with(
+            1,
+            || {
+                run_with_optional_timeout(None, async {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    Ok(Bytes::from_static(br#"{"access_token":"slow-oauth-tok"}"#))
+                })
+            },
+            |tok| {
+                assert_eq!(tok, "slow-oauth-tok");
+                std::future::ready(Ok("tskey-auth-SLOW-OK".to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(key, "tskey-auth-SLOW-OK");
+        assert_eq!(start.elapsed(), Duration::from_secs(20));
+    }
+
+    /// WIF enforces the 10 s per-attempt deadline (`identityfederation.go:130`), treating a
+    /// timeout as transient so a subsequent attempt can succeed.
+    #[tokio::test(start_paused = true)]
+    async fn slow_wif_exchange_times_out_at_10s_and_retries() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let key = resolve_wif_with(
+            2,
+            || {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                run_with_optional_timeout(Some(WIF_TOKEN_EXCHANGE_TIMEOUT), async move {
+                    if n == 1 {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                    }
+                    Ok(Bytes::from_static(br#"{"access_token":"wif-retry-tok"}"#))
+                })
+            },
+            |tok| {
+                assert_eq!(tok, "wif-retry-tok");
+                std::future::ready(Ok("tskey-auth-WIF-OK".to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(key, "tskey-auth-WIF-OK");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_immediately_on_permanent_error() {
+        let mut calls = 0u32;
+        let start = tokio::time::Instant::now();
+        let err = retry_on_transient_failure("test", 5, || {
+            calls += 1;
+            async {
+                Err::<String, _>(ExchangeAttemptError::permanent(WifError::Http(
+                    "status 401".into(),
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WifError::Http(_)));
+        assert_eq!(calls, 1, "permanent error must not be retried");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_exhausts_all_attempts_and_returns_last_error() {
+        let mut calls = 0u32;
+        let err = retry_on_transient_failure("test", 4, || {
+            calls += 1;
+            let n = calls;
+            async move {
+                Err::<String, _>(ExchangeAttemptError::transient(WifError::Http(format!(
+                    "attempt {n}"
+                ))))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert!(err.to_string().contains("attempt 4"), "{err}");
     }
 }

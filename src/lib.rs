@@ -406,6 +406,7 @@ async fn resolve_auth_key(
         id_token: config.id_token.clone(),
         audience: config.audience.clone(),
         tags: config.requested_tags.clone(),
+        auth_exchange_attempts: config.auth_exchange_attempts,
     };
     ts_control::resolve_auth_key(&wif, &config.control_server_url)
         .await

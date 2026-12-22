@@ -520,6 +520,13 @@ pub struct Config {
     /// [`client_id`](Config::client_id). Mutually exclusive with [`id_token`](Config::id_token).
     /// Defaults to `None` (`TS_AUDIENCE`).
     pub audience: Option<String>,
+
+    /// Maximum number of attempts to acquire an OAuth or workload-identity-federation token
+    /// (`up --auth-exchange-attempts`, Go `cmd/tailscale/cli/up.go:107`). Values `> 1` retry
+    /// token exchange on transient errors (HTTP 5xx or per-attempt deadline exceeded) with
+    /// quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter); values `<= 1` make a single
+    /// attempt. Defaults to `1`. Requires the `identity-federation` feature.
+    pub auth_exchange_attempts: u32,
 }
 
 impl Config {
@@ -823,6 +830,7 @@ impl Default for Config {
             client_secret: None,
             id_token: None,
             audience: None,
+            auth_exchange_attempts: 1,
         }
     }
 }
