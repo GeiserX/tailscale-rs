@@ -7,7 +7,7 @@
 
 use core::{net::SocketAddr, time::Duration};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use ts_control::DerpMap;
 use ts_derp::{IpUsage, RegionId};
 
@@ -16,6 +16,10 @@ pub const CAPTIVE_PORTAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum number of endpoints probed concurrently (`net/captivedetection/captivedetection.go:149`).
 const MAX_ENDPOINTS: usize = 5;
+
+/// Longest response head read from an endpoint. The other side is plain HTTP and may be anyone, so
+/// the time limit alone would not bound the memory it can make us hold.
+const MAX_RESPONSE_HEAD: u64 = 64 * 1024;
 
 /// A DERP port-80 captive-portal endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +106,18 @@ pub(crate) async fn detect_on_endpoints(endpoints: Vec<CaptiveEndpoint>, now_uni
     false
 }
 
+fn head_too_long() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "HTTP response head too long",
+    )
+}
+
 /// Probe a single captive-portal endpoint over plain HTTP/1.1 (`net/captivedetection/captivedetection.go:196-232`).
 ///
 /// Returns `Ok(true)` if the response looks like a captive portal, `Ok(false)` if the server
 /// returned `204 No Content` with the expected `X-Tailscale-Response: response ts_<host>` header,
-/// or `Err` on transport/parse error.
+/// or `Err` on transport/parse error or a head longer than [`MAX_RESPONSE_HEAD`].
 pub(crate) async fn probe_captive_endpoint(
     ep: &CaptiveEndpoint,
     now_unix: i64,
@@ -124,13 +135,17 @@ pub(crate) async fn probe_captive_endpoint(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_RESPONSE_HEAD));
     let mut status_line = String::new();
     if reader.read_line(&mut status_line).await? == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "empty HTTP response",
         ));
+    }
+
+    if !status_line.ends_with('\n') && reader.get_ref().limit() == 0 {
+        return Err(head_too_long());
     }
 
     // Parse status code from "HTTP/1.x <code> ...".
@@ -148,7 +163,13 @@ pub(crate) async fn probe_captive_endpoint(
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if !line.ends_with('\n') && reader.get_ref().limit() == 0 {
+            return Err(head_too_long());
+        }
+        if n == 0 {
             break;
         }
         if let Some((name, val)) = line.split_once(':')
@@ -171,7 +192,7 @@ pub(crate) async fn probe_captive_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use tokio::{io::AsyncReadExt, net::TcpListener};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -229,5 +250,47 @@ mod tests {
         let found = detect_on_endpoints(vec![ep], 1_700_000_000).await;
         server.await.unwrap();
         assert!(found);
+    }
+
+    /// An endpoint that never ends its status line or its headers is cut off at the head limit,
+    /// not at the probe timeout, and proves no captive portal.
+    #[tokio::test]
+    async fn endless_response_head_is_cut_off() {
+        for prefix in [
+            "HTTP/1.1 204 ",
+            "HTTP/1.1 204 No Content\r\nX-Long: ",
+            "HTTP/1.1 204 No Content\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.write_all(prefix.as_bytes()).await.unwrap();
+                let chunk = if prefix.ends_with('\n') {
+                    "A: b\r\n".repeat(1024)
+                } else {
+                    "a".repeat(8 * 1024)
+                };
+                // Ends when the client hangs up.
+                while sock.write_all(chunk.as_bytes()).await.is_ok() {}
+            });
+            let ep = CaptiveEndpoint {
+                addr,
+                host: "127.0.0.1".to_owned(),
+                preferred: true,
+            };
+            let got = tokio::time::timeout(
+                Duration::from_secs(2),
+                probe_captive_endpoint(&ep, 1_700_000_000),
+            )
+            .await
+            .expect("cut off before the timeout");
+            assert_eq!(
+                got.map_err(|e| e.kind()),
+                Err(std::io::ErrorKind::InvalidData),
+                "{prefix:?}"
+            );
+            server.await.unwrap();
+        }
     }
 }

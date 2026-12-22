@@ -42,8 +42,9 @@ pub struct local_client(tsnet::LocalClient);
 ///
 /// Every string argument may be `NULL` to leave that field unset (engine default). `dir`, when
 /// non-`NULL`, is the state directory that persists this node's identity keys across runs (Go
-/// `Server.Dir`); `NULL` gives a fresh ephemeral in-memory identity. `tags` (Go `AdvertiseTags`) is
-/// a `tags_len`-long array of C strings — the ACL tags to advertise — or `NULL` (with `tags_len` 0)
+/// `Server.Dir`). With `NULL` it is Go's default, `tsnet-<program>` in the user's configuration
+/// directory, or with `ephemeral` a fresh in-memory identity. `tags` (Go `AdvertiseTags`) is a
+/// `tags_len`-long array of C strings — the ACL tags to advertise — or `NULL` (with `tags_len` 0)
 /// for none. No network I/O happens here — the wrapped device is built on the first
 /// [`ts_server_loopback`]/[`ts_server_local_client`] call.
 ///
@@ -72,7 +73,7 @@ pub unsafe extern "C" fn ts_server_new(
         // Decode each optional text field. A `NULL` pointer stays unset (`None`, engine default),
         // but a non-`NULL` pointer holding invalid UTF-8 fails the whole call (returns `NULL`)
         // rather than silently dropping the setting: a malformed `dir` must not quietly select
-        // in-memory state (losing identity persistence), nor `auth_key`/`control_url` be dropped.
+        // the default state (another identity), nor `auth_key`/`control_url` be dropped.
         let optional_text = |p: *const c_char| {
             if p.is_null() {
                 Some(None)

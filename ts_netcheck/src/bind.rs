@@ -139,6 +139,8 @@ pub(crate) struct ProbeSockets {
 
 /// Bind a nonblocking UDP socket with [`ts_netns::apply_underlay_bypass`].
 ///
+/// Must run inside a Tokio runtime, which the returned socket is registered with.
+///
 /// For IPv6 sockets we set `IPV6_V6ONLY = true` so a `udp4` socket and a `udp6` socket can bind
 /// the same port (e.g. `--bind-port 41641`) without `EADDRINUSE`, matching Go's separate `"udp4"`
 /// and `"udp6"` `ListenPacket` calls (`net/netcheck/standalone.go:34,42`).

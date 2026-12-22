@@ -25,7 +25,7 @@ use ts_derp::{IpUsage, RegionId, ServerConnInfo};
 
 use crate::{
     REPORT_TIMEOUT, RegionResult,
-    bind::{ProbeBindConfig, bind_probe_sockets, bind_udp_single_family},
+    bind::{ProbeBindConfig, bind_probe_sockets},
     captive_portal, stun,
 };
 
@@ -250,10 +250,17 @@ pub struct ReportConfig {
     /// (`cmd/tailscale/cli/netcheck.go:57-58`).
     pub bind: ProbeBindConfig,
 
-    /// Constrain measurement to HTTPS over TCP port 443 (`GetReportOpts.OnlyTCP443`).
+    /// Measure latency over HTTPS on TCP port 443 only (`GetReportOpts.OnlyTCP443`).
+    ///
+    /// As in Go, a full report still checks for a captive portal over plain HTTP on port 80. Set
+    /// [`captive_portal_check`](Self::captive_portal_check) to `false` to leave that out.
     pub only_tcp_443: bool,
 
     /// Constrain measurement to UDP STUN probes (`GetReportOpts.OnlySTUN`).
+    ///
+    /// Only servers with a fixed address in the DERP map are probed: unlike Go, a server known by
+    /// hostname alone is not looked up in DNS, so a map with only such servers gives an empty
+    /// report.
     pub only_stun: bool,
 
     /// Avoid probing external/LAN services (captive portal, etc.); set `true` in unit tests
@@ -536,7 +543,7 @@ pub async fn run_report(map: &DerpMap, config: &ReportConfig) -> Result<Report, 
 /// Check whether the OS supports binding an IPv6 UDP socket on `[::1]:0`
 /// (`net/netcheck/netcheck.go:928-932`).
 pub fn check_os_has_ipv6() -> bool {
-    bind_udp_single_family(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_ok()
+    std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
 
 /// Shared mutable state while collecting STUN replies for one report.
@@ -708,16 +715,11 @@ async fn probe_once(
         }
     }
 
-    // Cancel captive portal check early if UDP STUN succeeded (`netcheck.go:983-992`).
-    if let Some(handle) = captive_task {
-        if base_report.udp {
-            handle.abort();
-        } else {
-            let remaining = report_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Ok(Ok(res)) = tokio::time::timeout(remaining, handle).await {
-                base_report.captive_portal = res;
-            }
-        }
+    // A UDP reply makes the captive portal check needless (`netcheck.go:983-992`).
+    if base_report.udp
+        && let Some(handle) = &captive_task
+    {
+        handle.abort();
     }
 
     // Phase 2: HTTPS fallback when UDP STUN got no responses and !only_stun (`netcheck.go:1003-1058`).
@@ -740,6 +742,17 @@ async fn probe_once(
                     SocketAddr::V6(_) => base_report.ipv6 = true,
                 }
             }
+        }
+    }
+
+    // The check ran beside the HTTPS fallback, so a stalled one costs it no time
+    // (`netcheck.go:1060-1061`).
+    if !base_report.udp
+        && let Some(handle) = captive_task
+    {
+        let remaining = report_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok(res)) = tokio::time::timeout(remaining, handle).await {
+            base_report.captive_portal = res;
         }
     }
 

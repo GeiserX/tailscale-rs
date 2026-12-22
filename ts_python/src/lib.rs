@@ -834,7 +834,8 @@ impl Server {
     ///
     /// All arguments are optional keyword arguments: `hostname`, `auth_key`, `control_url`,
     /// `ephemeral` (default `False`, matching Go), `dir` (a state directory persisting this node's
-    /// identity keys across runs; `None` gives a fresh ephemeral in-memory identity), and `tags`
+    /// identity keys across runs; `None` gives Go's default, `tsnet-<program>` in the user's
+    /// configuration directory, or with `ephemeral` a fresh in-memory identity), and `tags`
     /// (ACL tags to advertise). No network I/O happens here — the node is built on first use.
     #[new]
     #[pyo3(signature = (

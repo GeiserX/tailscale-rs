@@ -186,13 +186,15 @@ impl Message<RunNetcheck> for DerpLatencyMeasurer {
 
     async fn handle(
         &mut self,
-        msg: RunNetcheck,
+        RunNetcheck(mut config): RunNetcheck,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        // An IPv4-only device sends no IPv6 probe, whatever the caller's config says.
+        config.enable_ipv6 &= self.env.enable_ipv6;
         let Some(derp_map) = self.last_derp_map.clone() else {
             return Err(ReportError::NoDerpMap);
         };
-        let report = self.client.get_report(&derp_map, &msg.0).await?;
+        let report = self.client.get_report(&derp_map, &config).await?;
         self.env.set_last_netcheck_report(Arc::new(report.clone()));
         Ok(report)
     }
@@ -489,6 +491,60 @@ mod tests {
         assert!(report.region_v6_latency.contains_key(&7));
         assert!(report.global_v6.is_some());
         assert!(env.prefer_ipv6(), "live prefer_ipv6 signal must flip true");
+    }
+
+    /// An on-demand netcheck on an IPv4-only device sends no IPv6 probe, even though the config's
+    /// default asks for them.
+    #[tokio::test]
+    async fn on_demand_netcheck_keeps_the_device_ipv6_gate() {
+        let Ok(stun_sock) =
+            tokio::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).await
+        else {
+            return;
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        let map = ts_control::DerpMap::from_iter([(
+            RegionId(core::num::NonZeroU32::new(7).unwrap()),
+            ts_control::DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "LocalV6".to_owned(),
+                    code: "lv6".to_owned(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![ts_derp::ServerConnInfo {
+                    hostname: "localv6.test".to_owned(),
+                    ipv4: ts_derp::IpUsage::Disable,
+                    ipv6: ts_derp::IpUsage::FixedAddr(Ipv6Addr::LOCALHOST),
+                    tls_validation_config: ts_derp::TlsValidationConfig::CommonName {
+                        common_name: "local.test".to_owned(),
+                    },
+                    https_port: 443,
+                    stun_port: Some(stun_sock.local_addr().unwrap().port()),
+                    stun_only: false,
+                    supports_port_80: false,
+                }],
+            },
+        )]);
+        let measurer = DerpLatencyMeasurer::spawn(env);
+        measurer.tell(derp_update_with(map)).await.unwrap();
+        let config = ReportConfig {
+            only_stun: true,
+            stun_probe_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        assert!(config.enable_ipv6);
+        measurer.ask(RunNetcheck(config)).await.expect("a report");
+        let probe = tokio::time::timeout(
+            Duration::from_millis(100),
+            stun_sock.recv_from(&mut [0u8; 64]),
+        )
+        .await;
+        assert!(probe.is_err(), "an IPv6 probe was sent: {probe:?}");
     }
 
     /// Counts `DerpLatencyMeasurement`s published on the bus.
