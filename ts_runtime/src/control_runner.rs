@@ -644,7 +644,7 @@ impl ControlRunner {
         // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health warning):
         // verify SELF's own node-key signature against the freshly-synced Authority and warn if self
         // is NOT authorized. Self never enters the peer db, so enforcement cannot lock us out of our
-        // own netmap; this fork has no health subsystem, so the signal is a `tracing::warn!`.
+        // own netmap; the health tracker has no such warning, so the signal is a `tracing::warn!`.
         // `self_node` is `None` only if a sync lands before the first self node; the advisory is
         // then skipped this cycle.
         if let Some(self_node) = self.self_node.borrow().as_ref() {

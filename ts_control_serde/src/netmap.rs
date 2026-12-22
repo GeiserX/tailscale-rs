@@ -448,10 +448,8 @@ pub struct MapResponse<'a> {
     ///
     /// Either this or [`health`][MapResponse::health] is set, but not both.
     ///
-    /// This fork decodes-and-carries the map (the struct-level `apply` block tolerates a wire
-    /// `null`); the PATCH/`"*"`-clear/`null`-delete semantics are not yet applied downstream (see
-    /// the map-stream consumer). Decoding it here is what stops control-pushed display messages
-    /// from being silently dropped. TODO: wire the patch semantics into the map stream.
+    /// This type only decodes the map (the struct-level `apply` block tolerates a wire `null`).
+    /// The netmap fold in `ts_control` applies the patch, the `"*"` clear and the `null` delete.
     pub display_messages: BTreeMap<&'a str, Option<DisplayMessage<'a>>>,
 
     /// If non-`None`, updates the SSH policy for how incoming SSH connections should be handled.

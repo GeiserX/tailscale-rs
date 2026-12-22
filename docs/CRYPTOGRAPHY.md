@@ -268,14 +268,13 @@ flowchart LR
   tracker's enforcement cell (`tka_authority`), and the per-peer chokepoint (`tka_snapshot_admits`,
   matching Go's `tkaFilterNetmapLocked`) **drops** any peer presenting a missing or unauthorized
   `key_signature` at the peer-db upsert path — it is not merely logged. With no lock synced every peer
-  is admitted (Go's `b.tka == nil` early return); a control-signalled disable clears enforcement back
-  to admit-all. Because the `Authority` only reaches this path after `VerifiedAumChain::verify`, a
-  malicious control plane cannot forge a trusted key to admit a peer — it can only toggle the lock.
+  is admitted (Go's `b.tka == nil` early return). A disable from control clears enforcement only when its
+  disablement secret verifies against the chain. Because the `Authority` only reaches this path after
+  `VerifiedAumChain::verify`, a malicious control plane cannot forge a trusted key to admit a peer, and
+  it cannot turn a verified lock off.
   Self is structurally never filtered (the self node never enters the peer db), so a node cannot lock
   itself out. Go's rotation-obsolete (clone/replay) peer dropping ships too
-  (`ts_runtime/src/peer_tracker/mod.rs:421-453`). Remaining deferred gap (tracked in `SECURITY.md` /
-  `docs/PARITY_ROADMAP.md`): disablement-secret verification, which makes us *more* permissive than
-  Go and opens no new attack surface. (Distinct from
+  (`ts_runtime/src/peer_tracker/mod.rs`). (Distinct from
   *shields-up*/`block_incoming`, which is an unconditional inbound-connection refusal at the packet
   filter, unrelated to TKA trust.)
 

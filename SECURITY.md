@@ -172,17 +172,24 @@ to admit-all. Two caveats remain, tracked as deferred work in
     clamps such a peer's accepted routes to its own addresses (matching Go's `upgradeNode`), but the
     lock-admission exemption itself is still not implemented.
 
-## peerAPI capability gap
+## peerAPI capability checks
 
-Taildrop and ingress authorization are currently **membership-only**: any node in the tailnet is
-permitted, rather than being scoped to a per-peer capability as upstream does (e.g. the
-`FILE_SHARING_SEND` / ingress capabilities). This is a known gap — peer capabilities are not yet
-enforced for these surfaces.
+Being a member of the tailnet is not enough to use the peerAPI. As in Go:
+
+- **Taildrop** accepts a file from an untagged node of the same user as this untagged node, or from a
+  peer that the packet filter grants `https://tailscale.com/cap/file-send`.
+- **Funnel ingress** accepts a connection only from a peer that the packet filter grants
+  `https://tailscale.com/cap/ingress`.
+
+A peer without the grant gets `403`. When no packet filter or grant is available, no peer has a
+capability, so the request is refused (`ts_runtime/src/peerapi.rs`).
 
 ## At-rest key handling is the embedder's responsibility
 
-Auth keys, WireGuard private keys, and ACME account keys are persisted by `ts_keys` **without
-at-rest encryption or in-memory zeroization**. The library does not protect this material on disk.
+Auth keys, WireGuard private keys, and ACME account keys are persisted **without at-rest
+encryption**. The library does not protect this material on disk. In memory, the private-key types of
+`ts_keys` wipe their bytes when they are dropped. Do not count on that for auth keys, ACME account keys
+or other copies.
 Securing the state directory (filesystem permissions, full-disk or directory encryption, restricting
 access to the running user) is the **embedding application's** responsibility.
 
@@ -198,9 +205,9 @@ fail-closed, and egress is IPv4-only** — is enforced both structurally and in 
   host-IP dial. UDP over the proxy fails closed. An SSRF guard rejects forbidden exit destinations
   (loopback / link-local / unspecified), and proxy credentials are redacted from `Debug` output.
 - The `checks` crate runs in CI and statically guards these invariants: `ipv4_only_forwarder`,
-  `ipv4_only_host_net`, `funnel_fail_closed`, `ssh_isolation`, and lint enablement. DNS forwarding is
-  routed through filters that drop any non-IPv4 upstream, so a v6 upstream can never be constructed
-  on the egress path.
+  `funnel_fail_closed`, `portmapper_lan_only`, `ssh_isolation`, and lint enablement. The IPv4-only
+  rule is about the traffic this node forwards for others. The node's own DNS forwarding can use an
+  IPv6 server in the tailnet in TUN mode, and any IPv6 server with `enable_ipv6`.
 
 ## Reporting a Vulnerability
 

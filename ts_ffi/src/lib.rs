@@ -450,7 +450,7 @@ unsafe fn _peer_by_addr(
 /// Resolve a tailnet peer (or this node) by MagicDNS `name` to its tailnet IPv4 address.
 ///
 /// This is an in-process netmap lookup (no DNS server); only MagicDNS names are resolved. IPv6 is
-/// never resolved (this fork is IPv4-only on the tailnet).
+/// never returned.
 ///
 /// Returns a negative number on error, zero if no tailnet node has that name, and a positive
 /// number if `addr` has been populated with the resolved IPv4 address.

@@ -250,12 +250,11 @@ where
 
 /// Obtain a certificate for `cfg.name` and build a [`TlsAcceptor`] for it.
 ///
-/// **Fail-closed.** Delegates to [`crate::cert::get_certificate`], which in this
-/// fork returns [`CertError::Unimplemented`] (no client-side ACME engine / no
-/// `set-dns` DNS-01 publish RPC, and a self-hosted control plane typically 501s on `set-dns`). This function
-/// therefore returns the same error rather than ever falling back to plaintext or
-/// a self-signed certificate. When issuance lands, this starts returning a
-/// working acceptor with no caller change.
+/// **Fail-closed.** Delegates to [`crate::cert::get_certificate`], which has no control
+/// connection to issue a certificate with and always returns [`CertError::Unimplemented`]. This
+/// function therefore returns the same error rather than ever falling back to plaintext or a
+/// self-signed certificate. With the `acme` feature, the device-level `listen_tls` issues a real
+/// certificate and does not go through this function.
 pub async fn listen_tls(cfg: &ServeConfig) -> Result<TlsAcceptor, CertError> {
     cfg.validate()?;
     let cert = cert::get_certificate(&cfg.name).await?;
@@ -757,8 +756,8 @@ mod tests {
 
     #[tokio::test]
     async fn listen_funnel_is_fail_closed_unsupported_when_allowed() {
-        // Node is allowed to funnel on 443, but the public relay leg + real cert don't exist in
-        // this fork: must surface Unsupported (or Cert), never a usable acceptor.
+        // Node is allowed to funnel on 443, but this function has no way to issue a real cert:
+        // must surface Unsupported (or Cert), never a usable acceptor.
         let node = funnel_node(&["https", "funnel", FUNNEL_PORTS_443_8443]);
         let cfg = ServeConfig {
             name: "host.tail1.ts.net".into(),

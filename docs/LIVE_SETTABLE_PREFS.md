@@ -18,6 +18,13 @@ it means building a new `Device`.
 | **Advertise exit node** | `Device::set_advertise_exit_node(bool)` | Adds/removes the `0.0.0.0/0` default route from what this node advertises + forwards, via the same wire + forwarder machinery as the subnet routes. Composes with `set_advertise_routes` (independent prefs, both fold into `Hostinfo.RoutableIPs`). Only advertises eligibility — control/peer still decide whether to route through it. (`src/lib.rs` → `ts_runtime::Runtime::set_advertise_exit_node`.) |
 | **Serve config** (ports / TLS / Funnel targets) | `Device::set_serve_config(ServeState)` | Validates, then builds each TLS-terminating port's acceptor up-front (ACME-aware, fail-closed — no plaintext downgrade if a cert can't be issued) and (re)binds the serve listeners live. `get_serve_config()` reads the current state. |
 | **Hostname** | `Device::set_hostname(String)` | Re-reports `Hostinfo.Hostname` to control on the live connection, with no rebuild and no reconnect. Control reflects the new name in the netmap. No data-path effect, and the value persists across a later re-registration. (`src/lib.rs:1604`.) |
+| **Accept routes** | `Device::set_accept_routes(bool)` | Installs or drops the subnet routes that peers advertise, against the current peer set. In TUN mode on Windows `true` returns an error. |
+| **Accept DNS** | `Device::set_accept_dns(bool)` | Turns the tailnet's DNS configuration on or off for the MagicDNS responder, the peerAPI DNS server and, in TUN mode, the DNS settings of the host. |
+| **LAN access with an exit node** | `Device::set_exit_node_allow_lan_access(bool)` | In TUN mode, keeps the local LAN reachable directly while this node uses an exit node. |
+| **Resolver of an exit node** | `Device::set_exit_node_dns(Option<SocketAddr>)` | Changes the resolver this node uses for the DNS of its exit-node clients. Existing sockets keep the old one. |
+| **Linux firewall** | `Device::set_linux_netfilter(LinuxNetfilter)` | Applies the netfilter mode, SNAT and stateful filtering in TUN mode on Linux. Host errors appear in the router health. |
+| **Update check** | `Device::set_auto_update_check(bool)` | Turns the update warnings on or off. No updater runs here. |
+| **Peer-relay server** | `Device::set_relay_server_port(Option<u16>)`, `Device::set_relay_server_static_endpoints(Vec<SocketAddr>)` | Starts, restarts or stops the relay server and tells control about it. |
 | **Logout / deregister** | `Device::logout()` | Re-registers with a past expiry; the device stays up but transitions state. Not a pref mutation per se, but a live state change (no rebuild). |
 
 State and identity that update live **from control** (not via a setter — they track the netmap
@@ -37,14 +44,13 @@ updated `Config`:
 - **Exit-egress proxy** — `Config::exit_proxy` (`ExitProxyConfig`) and `forward_exit_egress`. The
   forwarder's dialer choice is fixed at construction (fail-closed anti-leak chokepoint).
 - **`enable_ipv6`**, **`tcp_buffer_size`**, and the other `Config`/`ForwarderConfig` transport knobs.
-- **Persistent-keepalive interval** (`PeerConfig::persistent_keepalive_interval`) — per-peer, applied
-  when the peer config is built.
+- **Persistent-keepalive interval** (`Config::persistent_keepalive_interval`) — one value for all
+  peers, off by default.
 
 ## Guidance for a `set` command
 
-1. **Fast-path** the live mutators: route an `exit_node` change to `set_exit_node`, an advertised
-   subnet-route change to `set_advertise_routes`, and a serve change to `set_serve_config` — no
-   `up`/`down` cycle.
+1. **Fast-path** the live mutators: send each pref in the table above to its setter, for example an
+   `exit_node` change to `set_exit_node` — no `up`/`down` cycle.
 2. For everything else, **preflight the rebuilt `Config` before tearing down the live device** (build
    the new config, validate it, only then drop-and-recreate) so a bad value doesn't leave the node
    down. (`tailscaled-rs` already does this.)

@@ -1,8 +1,9 @@
 # ts_netmon
 
-The opt-in runtime monitor on Linux and macOS listens for routing and address notifications.
-It subscribes before sampling the initial interface state and falls back to polling every ten
-seconds if the socket is unavailable. Other platforms report an unsupported watcher to the
+The runtime monitor on Linux, macOS and Windows listens for routing and address notifications.
+It is opt-in, except in TUN mode on Windows, where it always runs. The Windows part has not run on a
+Windows host yet. The monitor subscribes before sampling the initial interface state and falls back to
+polling every ten seconds if the notifications are unavailable. Other platforms report an unsupported watcher to the
 supervisor, which logs the failure and continues without automatic recovery.
 
 A settled change to usable addresses or the default interface triggers a rebind only when

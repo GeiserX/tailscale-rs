@@ -14,6 +14,10 @@
 > [`VENDOR.md`](VENDOR.md) for that provenance. This ledger is about the *other* upstream: the Go
 > client, which is the behavioural reference both of them are measured against.
 
+> **Read the rows with their date.** The rows below describe the tree at the revision in the table
+> above. Some have been ported since, and only the ones marked *ported since* were updated. The current
+> list of what is missing is [issue #859](https://github.com/GeiserX/tailscale-rs/issues/859).
+
 ## The parity mission
 
 The mission of this repository is **100% behavioural parity with upstream Go Tailscale**
@@ -86,7 +90,7 @@ where that behaviour lives", not "this is a transliteration of that file".
 | `wgengine/router`, OS side of `net/dns` | [`ts_host_net`](ts_host_net/src/lib.rs) (Linux `ip`/`resolvectl`, macOS `route`/`scutil`/`/etc/resolver`, Windows IP Helper API and NRPT) |
 | `net/dns/resolver` wire encoding | [`ts_dns_wire`](ts_dns_wire/src/lib.rs) + the MagicDNS server in [`ts_runtime::magic_dns`](ts_runtime/src/magic_dns.rs) |
 | `net/netmon` | [`ts_netmon`](ts_netmon/src/lib.rs) |
-| `net/portmapper`, `feature/portmapper` — NAT-PMP and PCP (UPnP-IGD is roadmap) | [`ts_portmapper`](ts_portmapper/src/lib.rs) (the lifecycle client, codecs, gateway lookup and `GatewayCap`) + the driver in [`ts_runtime::portmap`](ts_runtime/src/portmap.rs); `--portmap-probe` in [`examples/exit_node`](examples/exit_node/main.rs). Deviations: [`docs/PORTMAPPER.md`](docs/PORTMAPPER.md) |
+| `net/portmapper`, `feature/portmapper` — NAT-PMP, PCP and UPnP-IGD | [`ts_portmapper`](ts_portmapper/src/lib.rs) (the lifecycle client, codecs, gateway lookup and `GatewayCap`) + the driver in [`ts_runtime::portmap`](ts_runtime/src/portmap.rs); `--portmap-probe` in [`examples/exit_node`](examples/exit_node/main.rs). Deviations: [`docs/PORTMAPPER.md`](docs/PORTMAPPER.md) |
 | `net/art` + `github.com/gaissmai/bart` | [`ts_bart`](ts_bart/src/lib.rs) (+ [`ts_array256`](ts_array256/src/lib.rs), [`ts_bitset`](ts_bitset/src/lib.rs), [`ts_dynbitset`](ts_dynbitset/src/lib.rs)) |
 
 ### Runtime, API and utilities
@@ -114,13 +118,11 @@ cut with its eyes open. Items already tracked in
 [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md) are marked *(roadmap)*.
 
 - `derp/derpserver`, `cmd/derper` — DERP **server**/mesh. Client half only here *(roadmap)*.
-- `net/udprelay`, `feature/relayserver` — peer-relay endpoint allocation and relay **serving**.
-  The relay *client* half is here (`ts_magicsock`'s relay module: the disco `0x04`–`0x09` codecs,
-  the 3-way bind handshake and the Geneve-framed relay data path); this node never serves as a
-  relay itself, and does not send `AllocateUDPRelayEndpointRequest` — a relay-capable peer
-  allocates on our behalf and announces the endpoint with a `CallMeMaybeVia`.
-- `feature/debugportmapper`, and UPnP-IGD (the third protocol of `net/portmapper`, whose NAT-PMP
-  and PCP halves are mapped above) — the debug CLI and SSDP/SOAP mapping *(roadmap)*.
+- `net/udprelay`, `feature/relayserver` — *ported since*. The relay client also allocates endpoints
+  (`ts_magicsock/src/relay_manager.rs`, `ts_runtime/src/direct/relay_client.rs`), and this node can
+  serve as a relay (`ts_magicsock/src/relay_server.rs`, `ts_runtime/src/direct/relay_server.rs`,
+  `Config::relay_server_port`, off by default).
+- `feature/debugportmapper` — the debug CLI.
 - `feature/conn25` — conn25 app connectors *(roadmap)*. Of `appc` and `types/appctype`, the subnet-mode app
   connector is ported for netstack mode (`ts_runtime/src/app_connector.rs`).
 - `drive`, `feature/drive` — Taildrive.
@@ -139,8 +141,8 @@ cut with its eyes open. Items already tracked in
 - `feature/androiddns`, `feature/androidbin` — Android support for *raw* binaries: DNS through
   Android's system `dnsproxyd` cache (`86b3cd5aa`), and a `net/netmon` interface-getter fallback plus
   an Android CA-root path for binaries that have no `/etc/resolv.conf`, no bionic libc and no
-  `NETLINK_ROUTE` (`60d9c54b6`). `ts_host_net` has Linux and macOS backends only, and
-  the opt-in link monitor also targets Linux and macOS only.
+  `NETLINK_ROUTE` (`60d9c54b6`). `ts_host_net` and the link monitor have
+  Linux, macOS and Windows backends, and none for Android.
 - `net/connreject`, `feature/connreject` — the opt-in, LRU-bounded aggregator of recent
   connection-rejection events (TSMP rejects received and sent, and pendopen timeouts) behind
   `nodecap.ConnReject` and the `GET /debug/rejects` c2n endpoint, added at `85c1efb46` — the commit
@@ -160,9 +162,11 @@ cut with its eyes open. Items already tracked in
   `ProxyExitDialer` is the opposite direction — exit-node egress — and is not a port of this.)
 - `tsconsensus`, `prober`, `safeweb`, `tsweb`, `wf`, `util/syspolicy`,
   `clientupdate`, `feature/wakeonlan`, `feature/tap`, `feature/tpm`, `feature/bird`,
-  `feature/linkspeed`, `feature/tundevstats`, `feature/routecheck`,
+  `feature/linkspeed`, `feature/tundevstats`,
   `feature/favorites`, `feature/serviceclientprefs`, `k8s-operator`, `kube` — platform, operator
   and product surfaces outside the embedded-node scope.
+- `feature/routecheck`, `net/routecheck` — *ported since*: `ts_runtime/src/routecheck.rs`, with
+  `Device::route_check` and `Device::route_check_probe`.
 - `feature/remoteconfig` — **partial**, and moved out of the list above two revisions ago: its
   `c2nPrefix`, `localAPIStrip` and `handleC2NRemoteAPI` (the c2n → LocalAPI proxy of capver 142) are
   ported into `ts_control/src/tokio/ping.rs`; the rest of the package — the remote-config prefs
@@ -237,7 +241,7 @@ it, and it had to come from the delta.
 | 133 | 2026-02-17 | Client understands `NodeAttrForceRegisterMagicDNSIPv4Only`. MagicDNS IPv6 registered with the OS by default | **ported.** The TUN serves UDP and TCP on both `100.100.100.100:53` and `[fd7a:115c:a1e0::53]:53` (`ipv6_service_ip_serves_udp_dns_and_absorbs_non_dns` and `service_netstack_answers_a_dns_query_over_ipv6_tcp` in [tun_actor.rs](ts_runtime/src/tun_actor.rs)), routes both into the tunnel and registers both with the OS, unless the self node has `force-register-magicdns-ipv4-only` (`ipv6_magic_dns_is_registered_unless_control_says_ipv4_only`). Three differences from Go: a node without an IPv6 address registers IPv4 only, the IPv6 one is also left out while the interface does not have the node's IPv6 address, and Windows gets IPv4 only. Go's `OnlyIPv6` case cannot happen, because a TUN here needs an IPv4 address. |
 | 134 | 2026-03-09 | Client understands `NodeAttrDisableAndroidBindToActiveNetwork` | **not applicable** — Android-only socket binding; Go has no test for it |
 | 135 | 2026-03-30 | Client understands `NodeAttrCacheNetworkMaps` (and `DisableCacheNetworkMaps`, #19947) | **ported** — *changed from "ported without Tailnet Lock; partial under an active lock"*: the cache persists the installed netmap, as Go does, and since #760 a control-signed peer verifies, live and cached (below). `ts_control/src/tokio/netmap_cache.rs` keeps the store (`<Config::netmap_cache_dir>/netmap.json`, 0600 under a 0700 directory, temp-file rename, the directory and file vetted on both ends), and *both* attributes are honoured — `disable-cache-network-maps` takes precedence and discards an existing cache. That precedence is a **deliberate deviation**: Go v1.106.0 declares the attribute but no client code reads it (`setNetMapLocked`, `UpdateNetmapDelta` and `onHomeDERPUpdateLocked` in `ipn/ipnlocal/local.go` gate on `SelfHasCap(nodecap.CacheNetworkMaps)` alone); this port implements what `nodecap.go` documents, and the difference only ever withholds a cache. **What is written, and when.** `ts_control::NetmapCacheWriter` (`ts_control/src/tokio/netmap_cache_writer.rs`) folds every map-poll frame into a `NetmapAggregate` (row 149) and attaches a `NetmapCacheAck` to the map status (`MapUpdate::cache_ack`), which the runtime passes on in the `StateUpdate` it publishes. The peer tracker, this runtime's node backend, acknowledges it once it has applied the update (`ts_runtime/src/peer_tracker/mod.rs`), with the peers it kept after its Tailnet-Lock filter. Only then is the aggregate written, with exactly those peers, and only while it is exactly the installed netmap (every frame up to it acknowledged, none folded after it). Go writes after `setNetMapLocked` (`local.go:7907`) and after `UpdateNetmapDelta` (`:2717`), from installed, TKA-filtered views. The peer set can also shrink without a control update here, because the lock authority is synced asynchronously. So the control runner tries to remove the cache before it enforces a new authority (`enforce_tka_authority`, `NetmapCacheWriter::invalidate_peers`); a removal that fails is logged and does not hold the authority back, the next discard tries it again, and until then the cold-start check below withholds cached peers the stored chain does not vouch for. The invalidation needs no acknowledgement and so also covers a cold start whose peers came from the cache and whose first live update is not installed yet: a cache written before the lock was on is replayed without a lock check, and would otherwise bring an evicted peer back. Until the tracker reports the peers it keeps under the new authority (`NetmapCacheAck::installed_peers_changed`, sent on every authority change once a live update is installed, or the next acknowledgement), the writer writes no peer. When the netmap the writer holds is not the installed one (a newer frame is pending, or one was missed), the cache stays removed until an installed update writes it. Go needs no such step: it syncs the authority, filters the netmap and writes the cache in one call (`local.go:2106-2131`, `:7907-7928`), and its cold start filters the cached netmap with the persisted authority whatever lock state the cache recorded. A missed acknowledgement stops writes until the next map session; a withdrawn grant, or a frame the aggregate cannot fold, discards the cache once installed, even after a missed update. The load still runs the Tailnet-Lock filter again, against the authority persisted for that lock head (`load_cached_netmap`). Every installed update rewrites the whole file, where Go writes one entry per changed peer. The tracker does not wait for that write: it submits each acknowledgement with the peers it installed (`NetmapCacheAck::submit_installed_with_peers`), and the writer's ordered cache worker serializes and writes the netmap afterwards, only if it is still the installed one, outside the writer's state lock, and once for a burst of queued writes (`the_tracker_does_not_wait_for_the_netmap_cache`, `the_cache_worker_writes_only_the_installed_netmap`, `the_cache_worker_serializes_outside_the_state_lock`, `a_burst_of_writes_serializes_the_netmap_once`). The removal on a withdrawn grant, a refused frame, a missed update or a disagreement with the client's fold is still performed before the tracker moves on, as Go removes the cache in `setNetMapLocked` (`a_withdrawn_grant_or_a_missed_update_removes_the_cache_at_once`, `a_disagreement_removes_the_cache_at_once`), and a graceful shutdown waits for the queued writes (`flushing_the_tracker_waits_for_the_netmap_cache`). The runtime binds the writer to its profile lease, so after a shutdown that timed out no queued operation touches a directory another runtime can hold (`a_released_owner_stops_the_cache_io`), and an operation under way holds the lease until its I/O is done, even when its caller is dropped (`a_dropped_caller_does_not_cut_a_removal_short`). A process that ends without a graceful shutdown can lose the last queued write, and the next cold start then replays the netmap written before it, which Go, writing in `setNetMapLocked`, loses only when the process ends during that call. The whole-file write's cost should still be measured on large tailnets before 149 turns the cache on by default. The grant is read from the self node as `Node::from_self` builds it, which adds each legacy `Capabilities` entry to `CapMap` (Go `map.go:189-194`), so `cache-network-maps` in the legacy list grants the cache and `disable-cache-network-maps` there withdraws it, with the same precedence. **A signed peer under an active lock.** The map-poll decoder reads a peer's `KeySignature` as Go reads a `tkatype.MarshaledSignature` (a `[]byte`: base64 or a byte array, `ts_control_serde::hwattest::go_bytes`), and `ts_tka` names the node key in Go's binary form (`np` and the 32 bytes) when it checks the signature. The cache stores the signature as control sent it; `the_netmap_cache_holds_the_peers_this_tracker_installed` checks the cached and the installed signature are the same bytes, and `a_cold_start_admits_the_go_signed_peers_of_the_cache` replays a netmap Go's control encoded, with Go's signatures, beside the chain of the lock Go created: the cached frame replays at the chain's head, the tracker's admission under Go's authority keeps exactly the peers Go admits, and at another head none is replayed. That test builds the authority itself, so it does not drive the start-up handoff of the stored authority to the tracker (`params.tka_authority`), which this change leaves as it was. **Home DERP.** As Go's `patchNetmapHomeDERPLocked` and `onHomeDERPUpdateLocked`, the writer records this node's home region on the cached self node (`HomeDERP`, on a copy) and rewrites the cache when the home region changes (ignored unless the DERP map has the new region and the change starts from the node's live home region; written only with the grant). The stale check compares with the live home region, which every change moves, where Go compares with the recorded one (`homeDERP.CompareAndSwap`): the runtime has already moved to a region when it reports the change, so after a change to a region the DERP map lacks, Go's comparison would call every later change stale and the cached home region would never follow the node again (`the_home_derp_recovers_after_an_ignored_region`). Go checks the map its node backend holds when it handles the event, which its event bus does not order against netmap installs, so a change measured from an older map can be ignored and Go accepts the less optimal home region (`local.go:822-846`). Here the home region is measured from the netmap as received, so a change can also come before its map is installed; the check accepts a region that either the installed or the newest folded DERP map has, records it at once, and the pending acknowledgement writes it. Nothing is held for a later map, so a change measured from a map that a newer folded map replaced is ignored, as in Go, until the next change records the region the node moves to. A cold start makes the cached region the relay's home before control answers (Go `ForceSetNearestDERP(cachedHome)`, `local.go:2172-2184`), leaving the latency history empty as Go's netcheck does, and without a live map poll the relay keeps the home region it has (Go `maybeSetNearestDERP`, `relay_home` in `ts_runtime/src/control_runner.rs`). **Knobs.** The cached self node is published on the netmap bus like a live one, so its attributes set the knobs the subscribers own (Go `UpdateFromNodeAttributes` on load, `local.go:3414`). Tests port `ipn/ipnlocal/local_test.go`'s `TestLoadCachedNetMap` (`load_cached_netmap_matches_go`, plus `a_cached_self_node_sets_the_knobs_on_a_cold_start`) and `TestUpdateNetMapCache` (`update_netmap_cache_matches_go`), and `diskcache_test.go`'s `TestWriteAndLoadHomeDERP`, `TestOnHomeDERPUpdate` (four cases), `TestDiscardDiskCacheLocked`, `TestClearNetmapCache` and `TestWriteNetmapDoesNotMutateOriginal` (`*_matches_go`); `TestClearNetmapCacheMultiProfile` is n/a (one profile). The install boundary has its own tests (`nothing_is_written_before_the_update_is_installed`, `a_newer_frame_holds_the_write_until_it_is_installed`, `a_missed_update_holds_writes_until_the_next_session`, `an_installed_withdrawal_discards_after_a_missed_update`, `a_refused_frame_drops_the_cache_until_the_next_session`, `a_self_only_update_after_a_refused_frame_writes_nothing`, `the_cache_holds_the_peers_the_runtime_installed`, `a_home_derp_update_waits_for_a_pending_install`, `a_home_derp_update_uses_the_installed_derp_map`, `a_home_derp_update_before_the_first_install_is_written_by_it`, `a_home_derp_update_to_a_pending_region_is_written_with_its_install`, `home_region_changes_after_several_folded_maps`, `the_home_derp_recovers_after_an_ignored_region`, `a_peer_set_change_outside_control_rewrites_the_cache`, `invalidating_the_peers_removes_the_cache_without_an_acknowledgement`, `an_older_operation_never_undoes_a_newer_one`, `cache_acks_follow_fresh_and_resumed_openings`, `the_netmap_cache_holds_the_peers_this_tracker_installed` (the tracker installs the same decoded frame the cache folds; a DNS-only, a patch-only and a self-only withdrawal update each reach the disk), `an_authority_change_rewrites_the_netmap_cache_with_the_peers_kept` (an authority enabled, then replaced, after the netmap is installed, each followed by a home-only rewrite), `an_authority_change_after_a_missed_frame_removes_the_unlocked_cache`, `an_authority_enforced_before_the_first_live_update_removes_the_unlocked_cache` (a cold start from an unlocked cache, with control's first netmap delivered only after the authority is enforced), `an_authority_that_evicts_nothing_leaves_the_cache_written`, `the_authority_is_published_only_after_the_cache_is_removed` (the cache is removed before the authority is published), `a_cold_start_installs_the_cached_netmap_and_home_region` (the cached self node's `silent-disco` knob reaches a subscriber), `the_home_region_is_held_without_control`). Inert unless the embedder configures storage **and** control grants the attribute |
-| 136 | 2026-04-09 | Client understands `NodeAttrDisableLinuxCGNATDropRule` | **not applicable** — `ts_host_net` programs routes and DNS only; it never installs firewall rules, so there is no CGNAT DROP rule to disable. Go tests it only in a Linux VM test (`tstest/natlab/vmtest/connectivity_test.go:TestNonTailscaleCGNATEndpoint`) |
+| 136 | 2026-04-09 | Client understands `NodeAttrDisableLinuxCGNATDropRule` | **ported since** — in TUN mode on Linux `ts_host_net` can install Go's firewall rules (`ts_host_net/src/linux_netfilter.rs`, off by default), and the attribute removes the CGNAT DROP rule (`ts_runtime/src/tun_actor.rs`). Go tests it only in a Linux VM test (`tstest/natlab/vmtest/connectivity_test.go:TestNonTailscaleCGNATEndpoint`) |
 | 137 | 2026-04-15 | Client handles 429 responses to `/machine/register` | **ported** — *changed from "already covered"*, which held for a literal `429` only. `ts_control/src/tokio/register.rs` now tests `is_rate_limited_response` (`ts_control/src/tokio/rate_limit.rs`, Go `isRateLimitedResponse`), as upstream's register path does since `29cfb0b4c` (`control/controlclient/direct.go:832` at `v1.106.0`): a `429`, or a `503` with `Retry-After`, becomes `RegistrationError::RateLimited(RateLimitError)` carrying control's delay and trimmed message (Go `parseRateLimitError`). The start-up register loops in `ts_runtime/src/control_runner.rs` wait it out with `ts_control::wait_retry_after`, capped at five minutes and ended by a runtime shutdown (Go `waitRetryAfter` on `authRoutine`'s context), instead of sleeping the raw value. Test: `register_rate_limited_matches_go` (Go `TestRegisterRateLimited`, plus a `503` with and without the header) |
 | 138 | 2026-03-31 | Can handle c2n `/debug/tka` (`/debug/tka/log`) | **not applicable** — *changed from "not applicable (declaration held below it)"*: this is what Go's own `tsnet` does, and `tsnet` declares 152. Go registers the route in `feature/tailnetlock` (`RegisterC2N("/debug/tka/log", handleC2NDebugTKALog)`), which only `tailscaled` links, through `feature/condregister`; `tsnet/depaware.txt` lists no `feature/tailnetlock`. So a stock `tsnet` node answers the path with `handleC2N`'s `400 unknown c2n path` (`ipn/ipnlocal/c2n.go:154`), and so does this tree, byte for byte, asserted by `c2n_debug_endpoints_answer_like_go_tsnet`. The capability version is set by the source tree, not by the build, so control already accepts this answer from a node declaring 138. The AUM chain itself is here (`Device::tka_log`, Go `tailscale lock log`); only the c2n route is not. Its Go test, `TestHandleC2NDebugTKA`, tests the handler `tsnet` leaves out and has no counterpart |
 | 139 | 2026-05-22 | Client understands `NodeAttrEmitRuntimeMetrics` (emit Go `runtime/metrics` as clientmetrics) | **not applicable** — the attr exports the *Go runtime's* metrics; there is no Rust equivalent. `ts_metrics` already mirrors `util/clientmetric` itself. Go has no test for it |
@@ -723,7 +727,9 @@ last one.
 
 - **`disable-relay-client` is ignored, so this node keeps using peer-relay paths control switched
   off** (`wgengine/magicsock/magicsock.go:3000`–`:3002`, `:2331`, `:2858`, `:3050`;
-  `tailcfg/nodecap/nodecap.go`: `DisableRelayClient`) — **needs port**, and **the one row of the
+  `tailcfg/nodecap/nodecap.go`: `DisableRelayClient`) — **ported since**: `relay_client_enabled` in
+  `ts_runtime/src/direct/relay_client.rs` reads `disable-relay-client` and `only-tcp-443`. The rest of
+  this row is the older text. It was **needs port**, and **the one row of the
   previous revision's seven that did not close.** Upstream computes
   `relayClientEnabled := self.Valid() && !self.HasCap(nodecap.DisableRelayClient) &&
   !self.HasCap(nodecap.OnlyTCP443)` once per netmap and then gates three things on it: an inbound
@@ -1384,8 +1390,9 @@ revision does not re-derive them.
 - **A TSMP ping gets no pong**
   (`net/tstun/wrap.go`: `filterPacketInboundFromWireGuard`'s `p.AsTSMPPing()` arm and
   `injectOutboundPong`; `net/packet/tsmp.go`: `TSMPPingRequest`, `TSMPPongReply`;
-  `wgengine/userspace.go`: `OnTSMPPongReceived`) — **needs port**, and it is the carried row a real Go
-  peer can see without any help from control.
+  `wgengine/userspace.go`: `OnTSMPPongReceived`) — **ported since**: `ts_dataplane` answers the ping, and
+  `Device` can send one. The rest of this row is the older text. It was **needs port**, and it was the
+  carried row a real Go peer could see without any help from control.
   Upstream answers a TSMP ping in the wrapper, before any filtering: `AsTSMPPing` matches, the node
   notes activity, `injectOutboundPong` builds a `TSMPPongReply` carrying the request's 8-byte
   opaque data and this node's peerAPI port, reverses the IP header with `ToResponse` and injects it
@@ -1902,9 +1909,9 @@ revision does not re-derive them.
   `CallMeMaybeVia` starts the 3-way bind handshake with the named relay server, and a relayed
   ping/pong confirms a Geneve-framed path that carries WireGuard data instead of falling back to
   DERP. Direct paths still take priority over relay ones. #400 hardened it here at an earlier revision: a
-  relay server that *refuses* the handshake no longer fails silently. Not ported, and out of scope
-  for an embedded client: **serving** as a relay (`net/udprelay.Server`, `feature/relayserver`) and
-  *requesting* an allocation of our own. Worth recording alongside: #335 gave the declared capability
+  relay server that *refuses* the handshake no longer fails silently. *Ported since:* **serving** as a
+  relay (`net/udprelay.Server`, `feature/relayserver`) and *requesting* an allocation of our own.
+  Worth recording alongside: #335 gave the declared capability
   version a **floor** because of this row — a Go peer decides whether to offer us a relay path with
   `magicsock.capVerIsRelayCapable(version)`, which is exactly `version >= 121`, so declaring less
   would silently disable the client half that is ported and working. The declaration is bracketed
@@ -2000,8 +2007,8 @@ revision does not re-derive them.
   client never subscribes, so the fixed-size parser is not an interop risk.
 
 - **`NodeAttrClientSideReachabilityRouteCheck` + `net/routecheck`** (`2fbd30824`) — client-side
-  route reachability checking. **Not applicable** — no counterpart subsystem; the attribute is
-  ignored, which is the correct behaviour for a client that does not implement it.
+  route reachability checking. *Ported since:* `ts_runtime/src/routecheck.rs` reads the attribute and
+  probes the routers, and `Device::route_check` returns the report.
 
 - **Upstream's `encoding/json/v2` compatibility fixes** (`82cfea90c`) — upstream adjusted JSON
   serialization for Go 1.27's finalized `encoding/json/v2`. **Needs an audit, not a port**, and the
@@ -2088,21 +2095,19 @@ rows were ported in the interval.
   `DisableDeltaUpdates` (#442), `DisableDNSForwarderTCPRetries` (#440) and `OneCGNAT` (#438) — the
   last two of those with the caveats recorded in the rows above, which is why "honoured" here means
   "read and acted on", not "ported cleanly". **None of the twenty-seven now has a live target and
-  is ignored**, which is the first time that has been true. The one switch still in that category is
-  not in `Knobs` at all: `disable-relay-client`, which upstream reads directly in `magicsock`
-  alongside `only-tcp-443` (the latter now read here, via #448). The remaining
+  is ignored**, which is the first time that has been true. `disable-relay-client`, which upstream
+  reads directly in `magicsock` alongside `only-tcp-443`, is read here too. The remaining
   nineteen have **no target here**:
   - already §A rows, assessed there and not repeated: `DisableHostsFileUpdates` (132),
-    `ForceRegisterMagicDNSIPv4Only` (133, declaration-safe for the attribute; IPv6 host registration not ported, open), `EmitRuntimeMetrics` (139), the four
+    `ForceRegisterMagicDNSIPv4Only` (133, *ported since*), `EmitRuntimeMetrics` (139), the four
     GRO/GSO knobs (140), `NeverGSOEqualTail` (141), `ScopeQuad100OnMacOS` (145).
-  - no subsystem to switch: `DisableUPnP` (no UPnP in the port mapper,
-    which speaks NAT-PMP and PCP only),
-    `LinuxForceIPTables` / `LinuxForceNfTables` (`ts_host_net` installs no firewall rules),
-    `AppCStoreRoutes` (the app connector keeps its learned routes in memory only),
-    `DisableCaptivePortalDetection` (no
-    captive-portal detection), `DisableSplitDNSWhenNoCustomResolvers` (an iOS battery optimisation
-    with no macOS/Linux arm), `DisableLocalDNSOverrideViaNRPT` (the Windows
-    backend always writes the root NRPT rule for a primary resolver — *roadmap*).
+  - not applied: `DisableUPnP` (the port mapper has UPnP-IGD now, but the attribute is only parsed),
+    `LinuxForceIPTables` / `LinuxForceNfTables` (`ts_host_net` picks the backend itself).
+  - no subsystem to switch: `AppCStoreRoutes` (the app connector keeps its learned routes in memory
+    only), `DisableCaptivePortalDetection` (no captive-portal detection),
+    `DisableSplitDNSWhenNoCustomResolvers` (an iOS battery optimisation with no macOS/Linux arm),
+    `DisableLocalDNSOverrideViaNRPT` (the Windows backend always writes the root NRPT rule for a
+    primary resolver — *roadmap*).
   - Go-internal shape rather than behaviour: `DisableSkipStatusQueue` gates whether queued
     `netmap.NetworkMap` values may be skipped between `controlclient` and `LocalBackend`, which is
     a Go channel discipline this actor-per-concern runtime does not reproduce.
@@ -2110,22 +2115,20 @@ rows were ported in the interval.
     applicable* for the same reason: there is no `UserDial` here to route.
   - `RandomizeClientPort` is the one that needs a sentence rather than a line, because it looks
     applicable and is not. Upstream's knob makes magicsock bind `:0` *instead of a configured fixed
-    port* (`wgengine/userspace.go:836`). This fork has no configured fixed port: `rebind_socket`
-    binds ephemeral and only *prefers* the previous port across a re-bind, so that an advertised
-    endpoint survives ([`ts_magicsock/src/sock.rs:97`](ts_magicsock/src/sock.rs)). There is nothing
-    for the attribute to override. If a fixed-port option is ever added to `Config`, this knob
-    becomes live in the same commit and should be ported with it.
+    port* (`wgengine/userspace.go:836`). At this revision this fork had no configured fixed
+    port. It has one now, `Config::wireguard_listen_port`, so the knob has a target, and it is not
+    ported.
 
   Outside `Knobs`, the attributes with no counterpart here are the ones the §A table and the *no
   counterpart* list already cover: the daemon/GUI surfaces (`disable-web-client`,
   `suggest-exit-node-ui`, `tailnet-display-name`, `auto-exit-node`, `native-ipv4`), the SSH incubator
   knobs (`ssh-behavior-v1`, `ssh-behavior-v2`, `ssh-aggregator`, `ssh-env-vars` — this fork's SSH
   server runs no incubator and accepts no `SendEnv`), `log-exit-flows` (*roadmap*, netlog),
-  `store-appc-routes`, `disable-relay-server` (this node never serves as a relay), the Darwin
+  `store-appc-routes`, the Darwin
   socket-binding caps, and the debug caps `debug-no-wg-trim` (no lazy WireGuard config here) and
   `debug-disable-subnets-if-pac` (no WPAD detection).
 
-- **`NetInfo` is reported with seven of the twelve facets Go fills**
+- **`NetInfo` is reported with eight of the twelve facets Go fills**
   (`wgengine/magicsock/magicsock.go`: `updateNetInfo`) — **not applicable**, on grounds this fork has
   already settled elsewhere. (The thirteenth field this tree models is `HairPinning`, and that one is
   a row of its own above.) Go builds a whole `tailcfg.NetInfo`
@@ -2136,31 +2139,28 @@ rows were ported in the interval.
   `ts_control::tokio::client`'s `CarriedNodeState` models eight of those — `preferred_derp`,
   `derp_latency`, `working_udp`, `mapping_varies_by_dest_ip`, and from the port mapper `UPnP`,
   `PMP`, `PCP` and `HavePortMap` — and applies the whole of it to every map request, which is Go's
-  `hi.NetInfo = c.netinfo.Clone()` invariant and is already tested here. `UPnP` is never set (so
-  seven are reported): it is never probed, so it is never claimed false. `HavePortMap` here means an *advertised* mapping, so
+  `hi.NetInfo = c.netinfo.Clone()` invariant and is already tested here. `UPnP` is reported
+  since the port mapper gained UPnP-IGD. `HavePortMap` here means an *advertised* mapping, so
   control never sees it without a port-mapped endpoint (see
   [`docs/PORTMAPPER.md`](docs/PORTMAPPER.md)). The four it does not carry each have an answer
-  already recorded in the *no counterpart here* list or in this fork's design: `FirewallMode` describes an iptables-vs-nftables choice `ts_host_net` never makes because
-  it installs no firewall rules (the same reason capability version 136 is not applicable);
-  `WorkingIPv6` and `OSHasIPv6` come from a netcheck that probes v6, and this fork's `ts_netcheck` is
-  HTTPS-over-IPv4 only by deliberate anti-leak design — the note at the top of
-  [`ts_netcheck/src/lib.rs`](ts_netcheck/src/lib.rs) records that a STUN prober binding a second
-  socket was removed rather than left dormant; and `WorkingICMPv4` needs an ICMP socket this node does
+  already recorded in the *no counterpart here* list or in this fork's design: `FirewallMode` describes an iptables-vs-nftables choice that `ts_host_net`
+  now makes in TUN mode on Linux but does not report;
+  `WorkingIPv6` and `OSHasIPv6` are measured by the full netcheck
+  ([`ts_netcheck/src/report.rs`](ts_netcheck/src/report.rs)) but not reported to control; and `WorkingICMPv4` needs an ICMP socket this node does
   not open. `LinkType` is the one to *not* go looking for: upstream declares it and fills it nowhere,
   so leaving it absent is parity, not a gap. The thirteenth field this tree models, `HairPinning`, is
   a different case entirely and **is** a row — upstream deleted it, and the row is above.
 
 - **Traffic-steering exit-node suggestion** (`ipn/ipnlocal/local.go`: `suggestExitNode`,
   `suggestExitNodeUsingTrafficSteering`; `net/traffic`; `tailcfg/nodecap`: `TrafficSteering`) —
-  **not applicable**, and it is the tidier twin of the `net/routecheck` row below it. Upstream's
+  **not applicable**, and it is the tidier twin of the `net/routecheck` row. Upstream's
   `suggestExitNode` is a `switch` with two arms: when the self node holds the `traffic-steering`
   capability it ranks candidates by the priority scores in `net/traffic` (an FNV-based rendezvous
   hash over peers, memoised per netmap), and its `default` arm is `suggestExitNodeUsingDERP`, the
   latency-and-region algorithm this tree ports and which the previous revision's #417 finished by
   adding the per-region latency history. The capability is not implemented here and `net/traffic` has
   no counterpart, so this node takes Go's own default arm — which is the correct behaviour for a
-  client that does not advertise the capability, exactly as with `client-side-reachability` and
-  `net/routecheck`. Recorded because `net/traffic` is a package upstream added inside the window and
+  client that does not advertise the capability. Recorded because `net/traffic` is a package upstream added inside the window and
   a reader doing the new-package check will land on it: it is read by `ipn/ipnlocal`, which *is*
   mapped, so the check's question ("does anything already swept now read from it?") answers yes and
   the follow-up question ("and does that reading change a behaviour this tree implements?") answers
@@ -2252,7 +2252,8 @@ will otherwise go looking for them:
 - **`net/netcheck`: mark address family sendable on STUN response** (`92ec10267`) — **not applicable.**
   A race between `runProbe` recording `IPv4CanSend`/`IPv6CanSend` after `SendPacket` returns and a fast
   STUN response being processed first, which produced a report with a valid mapping but `CanSend`
-  false and made magicsock rebind. `ts_netcheck` has no `Report` type and no `CanSend` fields — it
+  false and made magicsock rebind. A full report was added since (`ts_netcheck/src/report.rs`). At this
+  revision `ts_netcheck` had no `Report` type and no `CanSend` fields — it
   measures DERP-region latency over HTTPS and deliberately runs no STUN prober of its own (see the
   note in `ts_netcheck/src/lib.rs`); production reflexive discovery is the disco pong harvest on
   magicsock's one bound socket. There is no second writer to race.
@@ -2261,7 +2262,8 @@ will otherwise go looking for them:
   undersized capacity by reallocating, so no decoded value and no encoded byte changes; `ts_disco_protocol`'s
   relay codec allocates from the same length arithmetic done correctly.
 - **`feature/acme`: trailing dot trimmed before cert lookup, one async renewal at a time**
-  (`1a14668a3`, `2d98e7524`) — **not applicable.** Both act on state this fork does not keep. There is
+  (`1a14668a3`, `2d98e7524`) — **not applicable** at this revision; a certificate cache was added since
+  (`ts_control/src/cert_cache.rs`). Both act on state this fork did not keep then. There was
   no cert *store* here to key by domain — `ts_control::cert::get_certificate` is fail-closed
   `Unimplemented` and `ts_control::acme::issue_certificate` is one-shot — so there is no lookup a
   trailing dot could miss (and `is_tailnet_name` trims one anyway), and no background renewal to

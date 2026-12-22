@@ -84,8 +84,8 @@ sets `port_mapper: None`, and the `portmapper_test_isolation` check enforces the
   re-validates; Go's `SetLocalPort` is a no-op for an unchanged port and keeps the mapping.
 - **No endpoint tracker.** An expired or rebound mapping leaves the endpoint list immediately; Go
   keeps advertising a vanished endpoint for 5 min 10 s.
-- **Network poll.** The default route is re-read every 10 s instead of subscribing to the OS link
-  monitor (not ported yet).
+- **Network poll.** The default route is re-read every 10 s. The port mapper does not subscribe to
+  the OS link monitor (`ts_netmon`).
 - **Resume detection.** A wall-vs-monotonic disagreement over 30 s on the 10 s poll; Go's netmon
   polls the wall clock every 15 s and reacts to a jump over 22.5 s.
 - **Probe and MAP exchange.** The probe returns as soon as NAT-PMP and PCP are both decided (Go

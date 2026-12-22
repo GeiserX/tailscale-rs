@@ -20,8 +20,8 @@ not restate the subsystem story.
 > **present** as a first-class method (a superset), contrary to how it is sometimes filed.
 
 *Compiled 2026-07-12. Corrected in place on 2026-10-14 against `f311bba`, where the facade had closed
-rows this matrix listed as absent. The current gap list and backlog are in
-[PARITY_ROADMAP.md](PARITY_ROADMAP.md#gap-audit-and-open-backlog-at-wind-down-2026-10-14).*
+rows this matrix listed as absent, and again on 2026-12-22. The current list of what is missing is
+[issue #859](https://github.com/GeiserX/tailscale-rs/issues/859).*
 
 **Provenance.** Every line reference is against these exact trees, read directly:
 
@@ -129,7 +129,7 @@ protocol (e.g. `Listen` → `tcp_listen` + `listen_packet`).
 | `ListenTLS(network, addr)` :1361 | `listen_tls(...)` :1746 | **PRESENT** | Real cert issuance via ACME DNS-01 against a `set-dns`-capable control plane (feature `acme`). |
 | `RegisterFallbackTCPHandler(cb)` :1393 | `register_fallback_tcp_handler(cb) -> FallbackTcpHandle` :483 | **PRESENT** | |
 | `ListenFunnel(network, addr, opts…)` :1464 | `listen_funnel(...)` :1874 | **PARTIAL** | Client leg ships and fail-closes; the public ingress relay leg is Tailscale-operated (external-blocked, `tsr-am9.11`). |
-| `ListenService(name, mode)` :1825 | `listen_service(...)` :1940 | **PARTIAL** | Consume only: it binds a VIP the netmap already granted (`src/lib.rs:2051-2063`). It does not advertise at runtime or withdraw on close, and `ServiceMode` carries a port only (2026-10-14 rows R4, R5). |
+| `ListenService(name, mode)` :1825 | `listen_service(...)` :1940 | **PARTIAL** | It advertises the service, waits for control to assign the VIP, binds it, and withdraws the service when the listener is dropped (`ts_control/src/service.rs`). `ServiceMode` carries a port only: no TLS, PROXY-protocol or app-capability modes (2026-10-14 row R5). |
 | `GetRootPath() string` :2201 | — | **ABSENT** | No root path. See §5.4. |
 | `CapturePcap(ctx, file)` :2213 | `capture_pcap(writer)` :1172 (+ `stop_capture` :1196) | **PRESENT** | Rust streams to any `Write` sink and can stop; Go writes to a file until exit. |
 | `Sys() *tsd.System` :2237 | — | **ABSENT (by design)** | Typed accessors substitute. See §5.4. |
@@ -163,7 +163,7 @@ is deliberate (§5.5b). The most-used LocalClient surface:
 | `SuggestExitNode(ctx)` :1508 | `suggest_exit_node()` :952 | **PRESENT** (SUPERSET vs plain tsnet embedding) | |
 | `StreamDebugCapture` :1342 | `capture_pcap(writer)` :1172 | **PRESENT** | |
 | Taildrop `WaitingFiles`/`PushFile`/`FileTargets` :752–806 | `taildrop_waiting_files` :1054, `taildrop_open_file` :1069, `taildrop_delete_file` :1082, `send_file` :1108, `file_targets` :1149 | **PRESENT** | Full send/recv data path. |
-| `CheckUpdate` :1398, `CurrentDERPMap` :1061, `ProfileStatus` :1225, `SwitchProfile`/`DeleteProfile` :1267/1275, `BugReport` :601, `DisconnectControl` :1165, `GetServices` :1563, `DaemonMetrics`/`UserMetrics` :400/406 | mostly — (`metrics()` :1375 covers the metrics case) | **ABSENT** / **PARTIAL** | Multi-profile management, DERP-map introspection, update-check, bug-report, and control-disconnect are not surfaced. `metrics()` returns a Prometheus-text scrape. |
+| `CheckUpdate` :1398, `CurrentDERPMap` :1061, `ProfileStatus` :1225, `SwitchProfile`/`DeleteProfile` :1267/1275, `BugReport` :601, `DisconnectControl` :1165, `GetServices` :1563, `DaemonMetrics`/`UserMetrics` :400/406 | `derp_map()` for `CurrentDERPMap`, `watch_client_version()` for `CheckUpdate`, `metrics()` :1375 for the metrics case; the rest — | **ABSENT** / **PARTIAL** | Multi-profile management, bug-report, and control-disconnect are not surfaced. `watch_client_version()` holds the version control offers this node. `metrics()` returns a Prometheus-text scrape. |
 
 ---
 
@@ -203,7 +203,7 @@ The return is `(SocketAddr, String, LoopbackHandle)` (loopback.rs:247) — **one
 fixed to `"tsnet"` (loopback.rs:68), `CONNECT` only. **Delta vs Go:** the second `localAPICred`, the
 in-process LocalAPI **HTTP** server (`/localapi/v0/...`), the HTTP-`CONNECT` proxy half (Go's own
 `TODO`, tsnet.go:471), and SOCKS5 `UDP ASSOCIATE`/`BIND` (loopback.rs:96 refuses them). IPv6 targets
-are refused by design (loopback.rs:126, IPv4-only tailnet).
+work when `enable_ipv6` is on and this node has a tailnet IPv6 address; otherwise they are refused.
 
 ### 5.2 `LogtailWriter` — **ABSENT** (under `tsr-reh3`)
 
@@ -267,8 +267,8 @@ methods are the LocalAPI surface. This fork has **no `LocalClient` struct**: `De
 in-process client, with the LocalClient methods surfaced directly on it (the whole of §4). The upside
 is no LocalAPI socket, credential, or serialization on the hot path — calls are direct typed method
 calls. The downside is there is no single detachable client object to pass around, and the few
-LocalClient methods not yet surfaced on `Device` (multi-profile management, `CurrentDERPMap`,
-`CheckUpdate`, `BugReport`, `DisconnectControl`; see §4's last row) have no home yet.
+LocalClient methods not yet surfaced on `Device` (multi-profile management, `BugReport`,
+`DisconnectControl`; see §4's last row) have no home yet.
 
 ---
 
@@ -284,7 +284,7 @@ adds. Do not file them as missing on the Go side.
 | `Device::re_stun` :1551, `Device::rebind` :1534 | Force a STUN re-probe / socket rebind (live diagnostics). |
 | `Device::suggest_exit_node` :952, `active_exit_node` :1563 | Exit-node suggestion + resolved-engaged exit (fail-closed). |
 | `Device::watch_state` :1589 / `device_state` :1579 (`DeviceState` stream, typed `RegistrationError`) | Typed lifecycle stream distinguishing permanent / recoverable / transient registration outcomes — richer than `Up`'s status blob. |
-| `Device::tka_status`/`tka_log`/`tka_sign`/`tka_disable`/`tka_init` :1218–1313 | Client-side Tailnet-Lock verification + mutation surface (active, fail-closed enforcement). |
+| `Device::tka_status`/`tka_log`/`tka_sign`/`tka_disable`/`tka_init`/`tka_add_keys`/`tka_remove_keys`/`tka_force_local_disable` | Client-side Tailnet-Lock verification + mutation surface (active, fail-closed enforcement). |
 | Live pref setters `set_accept_routes`/`set_accept_dns`/`set_advertise_routes`/… :1429–1509 | One typed method per pref, settable at runtime. |
 | FFI / Python / Elixir bindings (`ts_ffi`, `ts_python`, `ts_elixir`) | Most public `Device` methods propagated to C/Python/Elixir. C has `set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and `listen_ssh` too; the last is not built on Windows. |
 
@@ -308,10 +308,11 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
 | `Port` pin equivalence nuance | PARTIAL | `tsr-reh3` |
 | ~~Per-peer `Status`/`WhoIs` `online` / `last_seen`~~ | PRESENT (kept and reported, corrected 2026-10-14) | `tsr-x72n` (closed in the tree) |
 | `WhoIsForIP` / `WhoIsForService` (VIP/service-scoped) | ABSENT | — |
-| `LocalClient.Netcheck` full `netcheck.Report` | PARTIAL (DERP-latency + HTTPS only) | `tsr-dsjq` |
+| `LocalClient.Netcheck` full `netcheck.Report` | PRESENT (`Device::run_netcheck`, `Device::last_netcheck_report`); the ICMP probe is missing | `tsr-dsjq` |
 | Serve stored-state runtime + `ServeConfig` Go-wire-compat | PARTIAL (handlers ship; Go's `ipn.ServeConfig` wire shape since `50611ab`; deliberate refusals at `ts_control/src/serve/ipn.rs:386-394`) | `tsr-0xn` (closed) |
 | `ListenFunnel` public ingress relay leg | PARTIAL (external-blocked, Tailscale infra) | `tsr-am9.11` |
-| Multi-profile mgmt / `CurrentDERPMap` / `CheckUpdate` / `BugReport` / `DisconnectControl` | ABSENT | — |
+| Multi-profile mgmt / `BugReport` / `DisconnectControl` | ABSENT | — |
+| ~~`CurrentDERPMap`~~ / ~~`CheckUpdate`~~ | PRESENT (`Device::derp_map`, `Device::watch_client_version`) | — |
 
 ---
 
@@ -324,6 +325,6 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
   completeness) and `PARITY_ROADMAP.md` (durable plan + invariants). Verdicts here are reconciled with
   those docs; where a gap has a bead, that bead is authoritative.
 - **The fork's invariants override naive "parity."** Several deltas above are *stricter* than Go by
-  design — IPv4-only tailnet, fail-closed egress, ring-only crypto, `Sys()`→typed-accessors — and are
+  design — IPv4-only egress, fail-closed egress, ring-only crypto, `Sys()`→typed-accessors — and are
   documented as intentional supersets in `MIGRATION_STATUS.md` §2 and `PARITY_ROADMAP.md` "Invariants".
   Do not file those as regressions.

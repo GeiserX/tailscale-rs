@@ -133,7 +133,7 @@ Crates used throughout the codebase that provide generic algorithms, data struct
   - [`ts_hexdump`](ts_hexdump/src/lib.rs): traits and functions to generate canonical hexdumps of buffers for debug logging.
 
 #### Protocols
-  - [`ts_disco_protocol`](ts_disco_protocol/src/lib.rs): incomplete implementation of Tailscale's discovery protocol (disco).
+  - [`ts_disco_protocol`](ts_disco_protocol/src/lib.rs): Tailscale's discovery protocol (disco), all nine message types.
   - [`ts_http_util`](ts_http_util/src/lib.rs): HTTP/1 and HTTP/2 client utilities used in `ts_control` and `ts_derp`.
   - [`ts_tls_util`](ts_tls_util/src/lib.rs): Transport Layer Sockets (TLS) utilities to manage certificates and establish secure connections over HTTP.
 

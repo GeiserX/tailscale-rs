@@ -532,8 +532,8 @@ impl Device {
     /// Resolve a tailnet peer (or this node) by MagicDNS `name` to its tailnet IPv4 address.
     ///
     /// Returns the IPv4 address as a string, or `None` if no tailnet node has that name. This is an
-    /// in-process netmap lookup — it does not query any DNS server. IPv6 is not resolved (this fork
-    /// is IPv4-only on the tailnet).
+    /// in-process netmap lookup — it does not query any DNS server. IPv6 addresses are not
+    /// returned.
     pub fn resolve<'p>(&self, py: Python<'p>, name: String) -> PyFut<'p> {
         let dev = self.dev.clone();
 
@@ -616,10 +616,9 @@ impl Device {
 
     /// Obtain a TLS certificate for a node's MagicDNS `name` (like `tsnet`'s `GetCertificate`).
     ///
-    /// **Fail-closed.** This fork has no client-side ACME engine and no `set-dns` RPC, so this
-    /// ALWAYS raises a Python exception carrying the underlying `CertError` (issuance is
-    /// unimplemented). It NEVER self-signs and NEVER returns a placeholder certificate. When ACME
-    /// issuance lands upstream, this starts succeeding with no API change.
+    /// **Fail-closed.** These bindings are built without the `acme` feature, so this ALWAYS raises
+    /// a Python exception carrying the underlying `CertError`. It NEVER self-signs and NEVER
+    /// returns a placeholder certificate.
     pub fn get_certificate<'p>(&self, py: Python<'p>, name: String) -> PyFut<'p> {
         let dev = self.dev.clone();
 
@@ -635,9 +634,9 @@ impl Device {
     /// `serve_config` is a mapping `{"name": str, "port": int, "target": <target>}` where `target`
     /// is `"accept"` or `{"proxy": "host:port"}`.
     ///
-    /// **Fail-closed.** Delegates to [`Device::get_certificate`]; because no real certificate can be
-    /// issued in this fork, this ALWAYS raises the same `CertError` rather than ever serving a
-    /// self-signed cert or downgrading to plaintext. The serve config is validated first, so an
+    /// **Fail-closed.** Delegates to [`Device::get_certificate`]; because these bindings are built
+    /// without the `acme` feature, this ALWAYS raises the same `CertError` rather than ever serving
+    /// a self-signed cert or downgrading to plaintext. The serve config is validated first, so an
     /// off-tailnet name / zero port / empty proxy target raises a distinct error.
     pub fn listen_tls<'p>(&self, py: Python<'p>, serve_config: ServeConfigArg) -> PyFut<'p> {
         let dev = self.dev.clone();

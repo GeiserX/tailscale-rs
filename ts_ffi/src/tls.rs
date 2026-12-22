@@ -2,8 +2,8 @@
 //!
 //! ## Fail-closed by design
 //!
-//! This fork has no client-side ACME engine and no `set-dns` RPC to publish the DNS-01 challenge,
-//! so [`ts_get_certificate`] and [`ts_listen_tls`] **always fail** today (with
+//! These bindings are built without the `acme` feature of the `tailscale` crate, so
+//! [`ts_get_certificate`] and [`ts_listen_tls`] **always fail** today (with
 //! `CertError::Unimplemented`/`NotTailnetName`). They never self-sign and never return a
 //! placeholder. The error is logged via `tracing`; the function returns a negative status.
 //!
@@ -44,9 +44,9 @@ pub struct serve_config {
 
 /// Obtain a TLS certificate for a node's MagicDNS `name` (like `tsnet`'s `GetCertificate`).
 ///
-/// **Fail-closed.** This fork cannot mint a certificate, so this always returns a negative number
-/// (after a tailnet-name check), logging the underlying [`CertError`](tailscale::CertError) via
-/// `tracing`. It never self-signs.
+/// **Fail-closed.** These bindings are built without the `acme` feature, so this always returns a
+/// negative number (after a tailnet-name check), logging the underlying
+/// [`CertError`](tailscale::CertError) via `tracing`. It never self-signs.
 ///
 /// Returns 0 on success (unreachable today) or a negative number on error. When issuance lands,
 /// this will gain an out-param for the resulting key material.
