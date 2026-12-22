@@ -49,6 +49,7 @@ use crate::{
     class::RouteTable,
     dialer::RealDialer,
     port_gate::{OpenRequests, PortGate, PortRef, Proto},
+    syn_gate::Reply,
     tcp::{SpliceSpawner, run_tcp_port},
     udp::run_udp_port,
 };
@@ -199,6 +200,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     channel: Channel,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
+    reject: Option<Reply>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     let raw = channel.raw_open(true, IpProtocol::Udp).await?;
     tracing::debug!("udp all-port manager listening (raw datagram observer)");
@@ -234,9 +236,10 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let dialer = dialer.clone();
                 let exit_tx = exit_tx.clone();
                 let global_flows = global_flows.clone();
+                let reject = reject.clone();
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
-                        run_udp_port(channel, port, routes, dialer, Some(global_flows), None, None).await
+                        run_udp_port(channel, port, routes, dialer, Some(global_flows), reject, None, None).await
                     {
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
@@ -284,6 +287,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
     gate: PortGate,
     mut requests: OpenRequests,
     splices: SpliceSpawner,
+    reject: Option<Reply>,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
     use ts_netstack_smoltcp::netcore::{Error, InternalErrorKind};
 
@@ -313,7 +317,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
         let (channel, routes, dialer) = (channel.clone(), routes.clone(), dialer.clone());
         let (global_tcp, global_udp) = (global_tcp.clone(), global_udp.clone());
         let (port_live, ready_tx) = (live_flows.clone(), ready_tx.clone());
-        let splices = splices.clone();
+        let (splices, reject) = (splices.clone(), reject.clone());
         let abort = tasks.spawn(async move {
             let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
             let listener = async move {
@@ -337,6 +341,7 @@ pub(crate) async fn run_gated_all_ports<D: RealDialer>(
                             routes,
                             dialer,
                             Some(global_udp),
+                            reject,
                             Some(registered_tx),
                             port_live,
                         )

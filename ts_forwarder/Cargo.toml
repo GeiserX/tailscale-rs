@@ -30,4 +30,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "pro
 
 [dev-dependencies]
 ts_test_util.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

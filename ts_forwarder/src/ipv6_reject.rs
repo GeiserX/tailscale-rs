@@ -1,5 +1,7 @@
 //! Stateless TCP SYN and IPv6 rejection, for an already authenticated, source-checked, ACL-admitted
-//! packet routed to the dedicated IPv4-only forwarder. Never creates a host socket.
+//! packet routed to the dedicated forwarder. Never creates a host socket.
+
+use std::net::IpAddr;
 
 use ts_netstack_smoltcp::netcore::smoltcp::{
     phy::{Checksum, ChecksumCapabilities},
@@ -9,7 +11,7 @@ use ts_netstack_smoltcp::netcore::smoltcp::{
 /// Returns a TCP reset or ICMPv6 administrative prohibition. `None` means deterministic
 /// discard (malformed/later-fragment packet, fragmented UDP, RST, other protocol,
 /// or non-unicast endpoint).
-/// The caller MUST consume every IPv6 packet, even when this returns `None`.
+/// The caller MUST consume the packet, even when this returns `None`.
 /// A leading first-fragment TCP SYN with a complete TCP header is reset immediately;
 /// its full transport checksum cannot be verified without reassembly. Call only after ACLs.
 pub fn reject_ipv6(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -80,19 +82,35 @@ pub fn reject_ipv6(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// RFC 9293 section 3.10.7.1, incoming SYN without ACK. The builder computes
-/// both checksums. Only called after the gate validates the IPv4/TCP headers.
+/// the checksums. Only called after the gate validates the IP and TCP headers.
 pub(crate) fn reset_syn(
-    peer: std::net::SocketAddrV4,
-    dst: std::net::SocketAddrV4,
+    peer: std::net::SocketAddr,
+    dst: std::net::SocketAddr,
     ack: u32,
 ) -> Vec<u8> {
-    let builder = etherparse::PacketBuilder::ipv4(dst.ip().octets(), peer.ip().octets(), 64)
+    let builder = ip_builder(dst.ip(), peer.ip())
         .tcp(dst.port(), peer.port(), 0, 0)
         .rst()
         .ack(ack);
     let mut packet = Vec::with_capacity(builder.size(0));
     builder
         .write(&mut packet, &[])
-        .expect("fixed-size IPv4 TCP reset");
+        .expect("fixed-size TCP reset");
     packet
+}
+
+/// Start a packet between two addresses of one family.
+pub(crate) fn ip_builder(
+    src: IpAddr,
+    dst: IpAddr,
+) -> etherparse::PacketBuilderStep<etherparse::IpHeaders> {
+    match (src, dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            etherparse::PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+        }
+        _ => unreachable!("both addresses come from one packet"),
+    }
 }
