@@ -284,9 +284,7 @@ impl Device {
                 .await
                 .map_err(py_value_err)?;
 
-            Ok(udp::UdpSocket {
-                sock: Arc::new(sock),
-            })
+            Ok(udp::UdpSocket::new(sock))
         })
     }
 
@@ -305,9 +303,7 @@ impl Device {
                 .await
                 .map_err(py_value_err)?;
 
-            Ok(tcp::TcpListener {
-                listener: Arc::new(listener),
-            })
+            Ok(tcp::TcpListener::new(listener))
         })
     }
 
@@ -785,9 +781,7 @@ impl Device {
                 .await
                 .map_err(py_value_err)?;
 
-            Ok(tcp::TcpListener {
-                listener: Arc::new(listener),
-            })
+            Ok(tcp::TcpListener::new(listener))
         })
     }
 }

@@ -206,7 +206,7 @@ pub struct FunnelStream {
     #[pyo3(get)]
     src: String,
     stream: Arc<Stream<Box<dyn AsyncReadWrite>>>,
-    reader: Arc<Reader>,
+    reader: Arc<Reader<Vec<u8>>>,
 }
 
 impl FunnelStream {
