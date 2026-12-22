@@ -674,6 +674,9 @@ pub(crate) fn build_genesis_aum_with(
     trusted_keys: Vec<ts_tka::AumKey>,
     disablement_values: Vec<Vec<u8>>,
 ) -> Result<Aum, TkaWriteError> {
+    for k in &trusted_keys {
+        k.validate_for_write()?;
+    }
     let self_nl_pub = keys.network_lock_keys.public.to_bytes();
     if !trusted_keys
         .iter()
@@ -716,6 +719,24 @@ pub(crate) fn sign_init_need_signatures(
     sigs
 }
 
+/// Build the `TkaInitFinishRequest` for `/machine/tka/init/finish`.
+///
+/// `support_disablement` must be empty unless the caller explicitly opted in to sharing a separate
+/// support disablement secret (Go `cmd/tailscale/cli/tailnet-lock.go:169-190`, `tailcfg/tka.go:72-75`).
+pub(crate) fn build_init_finish_request(
+    keys: &ts_keys::NodeState,
+    need: &[ts_control::TkaSignInfo],
+    support_disablement: Vec<u8>,
+) -> ts_control::TkaInitFinishRequest {
+    let signatures = sign_init_need_signatures(need, &keys.network_lock_keys.private);
+    ts_control::TkaInitFinishRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        signatures,
+        support_disablement,
+    }
+}
+
 /// Full two-phase Tailnet Lock initialization supporting multiple initial trusted keys, multiple
 /// disablement values, optional support disablement, and multi-node re-signing (Go
 /// `LocalBackend.TailnetLockInit`, `ipn/ipnlocal/tailnet-lock.go:705-768`).
@@ -726,6 +747,85 @@ pub(crate) async fn tka_init_with_keys_run(
     disablement_values: Vec<Vec<u8>>,
     support_disablement: Vec<u8>,
 ) -> Result<(), TkaWriteError> {
+    tka_init_with_keys_via(
+        keys,
+        trusted_keys,
+        disablement_values,
+        support_disablement,
+        |begin_req| {
+            ts_control::tka_init_begin(
+                &config.server_url,
+                keys,
+                begin_req,
+                config.allow_http_key_fetch,
+            )
+        },
+        |finish_req| {
+            ts_control::tka_init_finish(
+                &config.server_url,
+                keys,
+                finish_req,
+                config.allow_http_key_fetch,
+            )
+        },
+    )
+    .await
+}
+
+/// Default single-key init (`Device::tka_init`) over injected RPC closures.
+///
+/// Only the Argon2i digest of `disablement_secret` is placed in the genesis checkpoint;
+/// `SupportDisablement` is always left empty so the operator's disablement secret never leaves
+/// the node (Go `cmd/tailscale/cli/tailnet-lock.go:169-190`, `tailcfg/tka.go:72-75`).
+pub(crate) async fn tka_init_default_via<FB, FF, FutB, FutF>(
+    keys: &ts_keys::NodeState,
+    disablement_secret: &[u8],
+    init_begin: FB,
+    init_finish: FF,
+) -> Result<(), TkaSyncError>
+where
+    FB: FnOnce(ts_control::TkaInitBeginRequest) -> FutB,
+    FutB: Future<Output = Result<ts_control::TkaInitBeginResponse, TkaSyncError>>,
+    FF: FnOnce(ts_control::TkaInitFinishRequest) -> FutF,
+    FutF: Future<Output = Result<ts_control::TkaInitFinishResponse, TkaSyncError>>,
+{
+    let self_key = ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: keys.network_lock_keys.public.to_bytes().to_vec(),
+        meta: Vec::new(),
+    };
+    let dvalue = ts_tka::disablement_value(disablement_secret).to_vec();
+    tka_init_with_keys_via(
+        keys,
+        vec![self_key],
+        vec![dvalue],
+        Vec::new(),
+        init_begin,
+        init_finish,
+    )
+    .await
+    .map_err(|e| match e {
+        TkaWriteError::Rpc(rpc) => rpc,
+        _ => TkaSyncError::Internal(ts_control::TkaSyncInternalErrorKind::SerDe),
+    })
+}
+
+/// Drive two-phase `init/begin` → `init/finish` over injected RPC closures (unit-testable).
+pub(crate) async fn tka_init_with_keys_via<FB, FF, FutB, FutF>(
+    keys: &ts_keys::NodeState,
+    trusted_keys: Vec<ts_tka::AumKey>,
+    disablement_values: Vec<Vec<u8>>,
+    support_disablement: Vec<u8>,
+    init_begin: FB,
+    init_finish: FF,
+) -> Result<(), TkaWriteError>
+where
+    FB: FnOnce(ts_control::TkaInitBeginRequest) -> FutB,
+    FutB: Future<Output = Result<ts_control::TkaInitBeginResponse, TkaSyncError>>,
+    FF: FnOnce(ts_control::TkaInitFinishRequest) -> FutF,
+    FutF: Future<Output = Result<ts_control::TkaInitFinishResponse, TkaSyncError>>,
+{
     let genesis = build_genesis_aum_with(keys, trusted_keys, disablement_values)?;
 
     let begin_req = ts_control::TkaInitBeginRequest {
@@ -733,30 +833,11 @@ pub(crate) async fn tka_init_with_keys_run(
         node_key: keys.node_keys.public,
         genesis_aum: genesis.serialize(),
     };
-    let begin_resp = ts_control::tka_init_begin(
-        &config.server_url,
-        keys,
-        begin_req,
-        config.allow_http_key_fetch,
-    )
-    .await?;
+    let begin_resp = init_begin(begin_req).await?;
 
-    let signatures =
-        sign_init_need_signatures(&begin_resp.need_signatures, &keys.network_lock_keys.private);
-
-    let finish_req = ts_control::TkaInitFinishRequest {
-        version: Default::default(),
-        node_key: keys.node_keys.public,
-        signatures,
-        support_disablement,
-    };
-    ts_control::tka_init_finish(
-        &config.server_url,
-        keys,
-        finish_req,
-        config.allow_http_key_fetch,
-    )
-    .await?;
+    let finish_req =
+        build_init_finish_request(keys, &begin_resp.need_signatures, support_disablement);
+    init_finish(finish_req).await?;
     Ok(())
 }
 
@@ -853,13 +934,13 @@ pub(crate) fn verify_affected_sigs(
 /// type-complexity limit).
 pub(crate) type TkaAffectedSigsResult = Result<Vec<Vec<u8>>, TkaWriteError>;
 
-/// Query control for all signatures affected by removing `key_id` and verify each against
-/// `authority` (Go `LocalBackend.TailnetLockAffectedSigs`,
-/// `ipn/ipnlocal/tailnet-lock.go:1063-1117`).
+/// Query control for all signatures affected by removing `key_id`, then re-acquire the latest
+/// verified authority from `authority_rx` and verify every returned signature against it (Go
+/// `LocalBackend.TailnetLockAffectedSigs`, `ipn/ipnlocal/tailnet-lock.go:1063-1117`).
 pub(crate) async fn tka_affected_sigs_run(
     config: &ts_control::Config,
     keys: &ts_keys::NodeState,
-    authority: &Authority,
+    authority_rx: tokio::sync::watch::Receiver<Option<Arc<Authority>>>,
     key_id: Vec<u8>,
 ) -> TkaAffectedSigsResult {
     let req = ts_control::TkaSignaturesUsingKeyRequest {
@@ -867,10 +948,33 @@ pub(crate) async fn tka_affected_sigs_run(
         node_key: keys.node_keys.public,
         key_id: key_id.clone(),
     };
-    let resp =
+    tka_affected_sigs_via(authority_rx, &key_id, || {
         ts_control::tka_affected_sigs(&config.server_url, keys, req, config.allow_http_key_fetch)
-            .await?;
-    verify_affected_sigs(authority, &key_id, &resp.signatures)?;
+    })
+    .await
+}
+
+/// Drive `affected-sigs` over an injected RPC closure, re-reading `authority_rx` after the await
+/// so revocation or disablement occurring during the RPC is never bypassed (Go
+/// `ipn/ipnlocal/tailnet-lock.go:1080-1114`).
+pub(crate) async fn tka_affected_sigs_via<F, Fut>(
+    authority_rx: tokio::sync::watch::Receiver<Option<Arc<Authority>>>,
+    key_id: &[u8],
+    fetch: F,
+) -> TkaAffectedSigsResult
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<ts_control::TkaSignaturesUsingKeyResponse, TkaSyncError>>,
+{
+    if authority_rx.borrow().is_none() {
+        return Err(TkaWriteError::NotActive);
+    }
+    let resp = fetch().await?;
+    let latest = authority_rx
+        .borrow()
+        .clone()
+        .ok_or(TkaWriteError::NotActive)?;
+    verify_affected_sigs(&latest, key_id, &resp.signatures)?;
     Ok(resp.signatures)
 }
 
@@ -2573,6 +2677,197 @@ mod first_sync_tests {
         assert!(
             control.sent.lock().expect("sent").is_empty(),
             "must abort before sync/send"
+        );
+    }
+
+    /// Regression test (Critical): default `tka_init` must NEVER transmit the operator's
+    /// disablement secret in `SupportDisablement` (for both empty and non-empty `NeedSignatures`),
+    /// while explicit `tka_init_with_keys` keeps `SupportDisablement` opt-in.
+    #[tokio::test]
+    async fn default_init_omits_support_disablement_for_empty_and_multi_node() {
+        let keys = ts_keys::NodeState::generate();
+        let operator_secret = b"operator-disablement-secret-must-never-leave";
+
+        // 1. Default init with EMPTY NeedSignatures: SupportDisablement omitted from JSON.
+        let finish_json_empty = std::sync::Mutex::new(String::new());
+        tka_init_default_via(
+            &keys,
+            operator_secret,
+            async |_begin| {
+                Ok(ts_control::TkaInitBeginResponse {
+                    need_signatures: Vec::new(),
+                })
+            },
+            |finish| {
+                *finish_json_empty.lock().unwrap() = serde_json::to_string(&finish).unwrap();
+                async { Ok(ts_control::TkaInitFinishResponse {}) }
+            },
+        )
+        .await
+        .expect("empty default init succeeds");
+        let empty_json = finish_json_empty.into_inner().unwrap();
+        assert!(
+            !empty_json.contains("SupportDisablement"),
+            "default init (empty NeedSignatures) must omit SupportDisablement: {empty_json}"
+        );
+
+        // 2. Default init with NON-EMPTY NeedSignatures (multi-node): SupportDisablement omitted,
+        // and all nodes are signed.
+        let finish_json_multi = std::sync::Mutex::new(String::new());
+        let n1 = ts_keys::NodePublicKey::from([0x11u8; 32]);
+        let n2 = ts_keys::NodePublicKey::from([0x22u8; 32]);
+        let rot_pub = SigningKey::from_bytes(&[42u8; 32])
+            .verifying_key()
+            .to_bytes()
+            .to_vec();
+        tka_init_default_via(
+            &keys,
+            operator_secret,
+            async move |_begin| {
+                Ok(ts_control::TkaInitBeginResponse {
+                    need_signatures: vec![
+                        ts_control::TkaSignInfo {
+                            node_id: 1,
+                            node_public: n1,
+                            rotation_pubkey: Vec::new(),
+                        },
+                        ts_control::TkaSignInfo {
+                            node_id: 2,
+                            node_public: n2,
+                            rotation_pubkey: rot_pub,
+                        },
+                    ],
+                })
+            },
+            |finish| {
+                *finish_json_multi.lock().unwrap() = serde_json::to_string(&finish).unwrap();
+                async { Ok(ts_control::TkaInitFinishResponse {}) }
+            },
+        )
+        .await
+        .expect("multi-node default init succeeds");
+        let multi_json = finish_json_multi.into_inner().unwrap();
+        assert!(
+            !multi_json.contains("SupportDisablement"),
+            "default init (multi-node) must omit SupportDisablement: {multi_json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&multi_json).unwrap();
+        assert_eq!(parsed["Signatures"].as_object().unwrap().len(), 2);
+
+        // 3. Explicit `tka_init_with_keys_via`: empty support_disablement omits it; non-empty
+        // explicitly includes it.
+        let self_key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: keys.network_lock_keys.public.to_bytes().to_vec(),
+            meta: Vec::new(),
+        };
+        let dvals = vec![ts_tka::disablement_value(operator_secret).to_vec()];
+        let opt_in_json = std::sync::Mutex::new(String::new());
+        tka_init_with_keys_via(
+            &keys,
+            vec![self_key],
+            dvals,
+            b"separate-support-secret".to_vec(),
+            async |_begin| Ok(ts_control::TkaInitBeginResponse::default()),
+            |finish| {
+                *opt_in_json.lock().unwrap() = serde_json::to_string(&finish).unwrap();
+                async { Ok(ts_control::TkaInitFinishResponse {}) }
+            },
+        )
+        .await
+        .expect("explicit support opt-in succeeds");
+        let opt_in_json = opt_in_json.into_inner().unwrap();
+        assert!(
+            opt_in_json.contains("SupportDisablement"),
+            "explicit opt-in must serialize SupportDisablement: {opt_in_json}"
+        );
+    }
+
+    /// Regression test (Major 1): `tka_affected_sigs_via` must re-acquire the latest authority
+    /// AFTER the RPC completes, rejecting signatures if the queried key was revoked or the lock
+    /// was disabled while the RPC was in flight (Go `ipn/ipnlocal/tailnet-lock.go:1080-1114`).
+    #[tokio::test]
+    async fn affected_sigs_rechecks_live_authority_after_rpc_for_revocation_and_disablement() {
+        let sk1 = SigningKey::from_bytes(&[1u8; 32]);
+        let sk2 = SigningKey::from_bytes(&[2u8; 32]);
+        let k1 = aum_key(1);
+        let k2 = aum_key(2);
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![k1.clone(), k2.clone()],
+            vec![ts_tka::disablement_value(b"sec").to_vec()],
+        )
+        .unwrap();
+        genesis.sign(&sk1);
+        let oldest = genesis.hash();
+        let mut store = MemAumStore::from_aums([genesis.clone()]);
+        let auth_before = Arc::new(Authority::from_verified_chain(
+            VerifiedAumChain::verify(&[genesis]).unwrap(),
+        ));
+
+        // Build a post-revocation authority where k1 has been removed.
+        let mut u = auth_before.new_updater(Some(&sk2)).unwrap();
+        u.remove_key(k1.id()).unwrap();
+        let rem = u.finalize(&store).unwrap();
+        let auth_revoked = Arc::new(auth_before.inform(&mut store, oldest, &rem).unwrap());
+
+        let node = [0x44u8; 32];
+        let sig_by_k1 = ts_tka::NodeKeySignature::sign_direct(&node, &sk1).serialize();
+
+        // Case A: k1 is revoked while the RPC is in flight -> must fail with UntrustedKey.
+        let (tx, rx) = tokio::sync::watch::channel(Some(Arc::clone(&auth_before)));
+        let err = tka_affected_sigs_via(rx, k1.id(), async || {
+            tx.send_replace(Some(Arc::clone(&auth_revoked)));
+            Ok(ts_control::TkaSignaturesUsingKeyResponse {
+                signatures: vec![sig_by_k1.clone()],
+            })
+        })
+        .await
+        .expect_err("must reject sig when key was revoked during RPC");
+        assert_eq!(err, TkaWriteError::Tka(ts_tka::TkaError::UntrustedKey));
+
+        // Case B: Tailnet Lock is disabled while the RPC is in flight -> must fail with NotActive.
+        let (tx2, rx2) = tokio::sync::watch::channel(Some(Arc::clone(&auth_before)));
+        let err2 = tka_affected_sigs_via(rx2, k1.id(), async || {
+            tx2.send_replace(None);
+            Ok(ts_control::TkaSignaturesUsingKeyResponse {
+                signatures: vec![sig_by_k1],
+            })
+        })
+        .await
+        .expect_err("must reject when lock was disabled during RPC");
+        assert_eq!(err2, TkaWriteError::NotActive);
+    }
+
+    /// Regression test (Major 2 + Minor 1): `build_genesis_aum_with` rejects non-32-byte public
+    /// keys and duplicate metadata names before signing.
+    #[test]
+    fn genesis_init_rejects_invalid_pubkey_and_duplicate_meta() {
+        let keys = ts_keys::NodeState::generate();
+        let self_key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: keys.network_lock_keys.public.to_bytes().to_vec(),
+            meta: Vec::new(),
+        };
+        let dvals = vec![ts_tka::disablement_value(b"sec").to_vec()];
+
+        let short_key = ts_tka::AumKey {
+            kind: ts_tka::KeyKind::Ed25519,
+            votes: 1,
+            public: vec![0xaa; 31],
+            meta: Vec::new(),
+        };
+        assert_eq!(
+            build_genesis_aum_with(&keys, vec![self_key.clone(), short_key], dvals.clone()),
+            Err(TkaWriteError::Tka(ts_tka::TkaError::BadKeyState))
+        );
+
+        let mut dup_meta_self = self_key;
+        dup_meta_self.meta = vec![("k".into(), "1".into()), ("k".into(), "2".into())];
+        assert_eq!(
+            build_genesis_aum_with(&keys, vec![dup_meta_self], dvals),
+            Err(TkaWriteError::Tka(ts_tka::TkaError::BadKeyState))
         );
     }
 }

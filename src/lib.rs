@@ -1452,14 +1452,14 @@ impl Device {
     /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-key case.
     ///
     /// Builds and signs a genesis Checkpoint AUM trusting this node's network-lock key and
-    /// gated by `disablement_secret` (stored as its Argon2i [`disablement_value`][ts_tka::disablement_value]
-    /// in the lock; the raw secret is the operator-held capability that later disables it via
-    /// [`tka_disable`](Device::tka_disable)), then drives control's two-phase
-    /// `/machine/tka/init/{begin,finish}`, signing every node listed in `NeedSignatures` (including
-    /// any `RotationPubkey`).
+    /// gated by `disablement_secret` (only its Argon2i [`disablement_value`][ts_tka::disablement_value]
+    /// digest is placed in the genesis; the raw secret is **never** sent to control), then drives
+    /// control's two-phase `/machine/tka/init/{begin,finish}`, signing every node listed in
+    /// `NeedSignatures` (including any `RotationPubkey`).
     ///
-    /// For custom initial trusted key sets, multiple disablement values, or optional support
-    /// disablement, use [`tka_init_with_keys`](Device::tka_init_with_keys).
+    /// For custom initial trusted key sets, multiple disablement values, or opting in to a
+    /// separate support disablement secret (`SupportDisablement`), use
+    /// [`tka_init_with_keys`](Device::tka_init_with_keys).
     ///
     /// **Submit-only:** this creates the lock at control and does not seed this node's local
     /// [`Authority`][ts_tka::Authority]; the lock is reflected locally through the verified

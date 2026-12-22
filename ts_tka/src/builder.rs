@@ -13,6 +13,41 @@ use crate::{Aum, AumHash, AumKey, AumKind, AumStore, Authority, MAX_KEYS, Replay
 /// `tka/builder.go:123`, `const checkpointEvery = 50`).
 pub(crate) const CHECKPOINT_EVERY: usize = 50;
 
+/// Reject duplicate metadata keys so CTAP2-canonical CBOR encoding never panics or emits
+/// duplicate map entries (Go `tka/builder.go:100-104`, `tka/tka.go:22-25`).
+pub(crate) fn validate_unique_meta(meta: &[(String, String)]) -> Result<(), TkaError> {
+    for (i, (k, _)) in meta.iter().enumerate() {
+        if meta[i + 1..].iter().any(|(other, _)| other == k) {
+            return Err(TkaError::BadKeyState);
+        }
+    }
+    Ok(())
+}
+
+impl AumKey {
+    /// Validate a locally supplied key before signing an `AddKey` or genesis `Checkpoint` AUM.
+    ///
+    /// Historical chain replay uses [`static_validate`](Self::static_validate), which mirrors Go
+    /// `Key.StaticValidate` (`tka/key.go`) and does not reject non-32-byte public keys. Local
+    /// write paths (Go `cmd/tailscale/cli/tailnet-lock.go:433-442`, `types/key/tl.go:128-130`)
+    /// only accept fixed-size 32-byte Ed25519 keys with unique metadata names so an unusable key
+    /// can never be added as the sole trusted signer or produce duplicate CBOR map keys.
+    pub fn validate_for_write(&self) -> Result<(), TkaError> {
+        self.static_validate()?;
+        if self.kind != crate::KeyKind::Ed25519 {
+            return Err(TkaError::BadKeyState);
+        }
+        let pub_bytes: [u8; 32] = self
+            .public
+            .as_slice()
+            .try_into()
+            .map_err(|_| TkaError::BadKeyState)?;
+        ed25519_dalek::VerifyingKey::from_bytes(&pub_bytes).map_err(|_| TkaError::BadKeyState)?;
+        validate_unique_meta(&self.meta)?;
+        Ok(())
+    }
+}
+
 /// Builder for changes to a Tailnet Lock [`Authority`] (Go `tka.UpdateBuilder`,
 /// `tka/builder.go:26-187`).
 ///
@@ -59,6 +94,14 @@ impl UpdateBuilder<'_> {
     fn mk_update(&mut self, mut update: Aum) -> Result<(), TkaError> {
         update.prev_aum_hash = Some(self.parent);
         if let Some(signer) = self.signer {
+            // Go `tka/tka.go:436-445,618-632`: every AUM must be signed by a key trusted in its
+            // parent state. If an earlier update in this batch removed `signer` (e.g. self-removal
+            // followed by another update or the 50th-update periodic checkpoint), refuse before
+            // producing an unverifiable batch.
+            let signer_id = signer.verifying_key().to_bytes();
+            if self.state.get_key(&signer_id).is_none() {
+                return Err(TkaError::UntrustedKey);
+            }
             update.sign(signer);
         }
         update.static_validate()?;
@@ -73,10 +116,11 @@ impl UpdateBuilder<'_> {
     /// Add a new trusted key to the authority (Go `UpdateBuilder.AddKey`, `tka/builder.go:63-78`).
     ///
     /// # Errors
-    /// Returns [`TkaError::BadKeyState`] if the key is invalid, already exists in the evolving
-    /// state, or adding it would exceed `MAX_KEYS` (512).
+    /// Returns [`TkaError::BadKeyState`] if the key is invalid (including non-32-byte public key
+    /// or duplicate metadata names), already exists in the evolving state, or adding it would
+    /// exceed `MAX_KEYS` (512).
     pub fn add_key(&mut self, key: AumKey) -> Result<(), TkaError> {
-        key.static_validate()?;
+        key.validate_for_write()?;
         if self.state.get_key(key.id()).is_some() {
             return Err(TkaError::BadKeyState);
         }
@@ -144,6 +188,7 @@ impl UpdateBuilder<'_> {
         if self.state.get_key(key_id).is_none() {
             return Err(TkaError::BadKeyState);
         }
+        validate_unique_meta(&meta)?;
         self.mk_update(Aum {
             message_kind: AumKind::UpdateKey,
             prev_aum_hash: None,
@@ -463,13 +508,22 @@ mod tests {
     /// Byte-for-byte cross-validation against Go tailscale v1.106.0 (`tka.Create`,
     /// `UpdateBuilder.AddKey`, `UpdateBuilder.RemoveKey`, `Authority.MakeRetroactiveRevocation`,
     /// and `NodeKeySignature` Direct with `WrappingPubkey`).
+    ///
+    /// Fixture `ts_tka/tests/data/tka_write_golden.json` is generated directly from
+    /// `tailscale.com v1.106.0` by `tests/vectors/gen/tka_write/gen.sh`.
     #[test]
     fn go_v1_106_write_vectors_match_byte_for_byte() {
-        const GO_GENESIS_CBOR: &str = "a4010502f605a501f602815820961ed3234d32cb189bb92d5df8b5729792dc8f8ae3d60e7cddcf43943477ea870382a3010102020358208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca301010201035820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d10418650518ca1781a20158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c025840788aa51649f4af56e7d02c9be14b9a7477c046973dafc074a0703414db02e02db5be24a122966b688bdf0cdee15b3fefc951542e123cd3c1a1e95473b607d907";
-        const GO_ADD_KEY_CBOR: &str = "a401010258204a5050ffafa2d1d6e5b1a5f616bc54e45dc775098c5a8191677fec18d8f5893203a3010102010358208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3941781a20158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0258409e1c9f0a7fcf9c4d8ffe2f9af553388693aecc9664acd6c278ecc0831c047d051e21f47bd17eed57a5140cd49eb220ad9d04d58b113b3686ece5984f9810700c";
-        const GO_REVOCATION_CBOR: &str = "a401050258204a5050ffafa2d1d6e5b1a5f616bc54e45dc775098c5a8191677fec18d8f5893205a501f602815820961ed3234d32cb189bb92d5df8b5729792dc8f8ae3d60e7cddcf43943477ea870382a3010102020358208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5ca301010201035820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d10418650518ca1782a20158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c025840e0e383ca10e8ca6ab6cebb7448a9ac527e5d293124633f065f2e47ea9aa299d575afee1f7f1ce84a4ebf4bd0641592264c6a4276a84dda308a86daa642abde01a2015820ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d102584029466b74fa88790930c86468047e02423316ce3650e7939aa20fb1860902a850f42c2d825aa95848cea570b1872ede6330476f3a4d6c812d9ab9750c57228003";
-        const GO_REMOVE_KEY_CBOR: &str = "a40102025820f9cabd0975528f8aafff3dacc8ae130ddc314bf58bda4c5ab2e5168540a04ff20458208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3941781a20158208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c0258405a63d3411117d3e5f2c838a88db672380c6f4911e2bc2ce1b03dd3641fc743b4418006be1981139489e8aa956bebfa144527a173c7d900b40f8d2de9418e0d00";
-        const GO_NKS_ROT_CBOR: &str = "a501010258226e7011111111111111111111111111111111111111111111111111111111111111110358208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c04584054562fb7e837e73377ee4504d8ff4a0a3d58b8b95b750e6483ee7869de99f78343690260cfbcf4eb3a73fc9285ef5c167a12b48bc4ab59c528d3be9e20c1f00e065820fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/data/tka_write_golden.json"))
+                .expect("valid golden JSON");
+        let hex_field = |name: &str| {
+            decode_hex(
+                golden
+                    .get(name)
+                    .and_then(|v| v.as_str())
+                    .expect("missing golden field"),
+            )
+        };
 
         let (sk1, k1) = test_key(1, 2);
         let (_sk2, k2) = test_key(2, 1);
@@ -479,7 +533,7 @@ mod tests {
         let genesis = store.aum(&oldest).unwrap();
         assert_eq!(
             genesis.serialize(),
-            decode_hex(GO_GENESIS_CBOR),
+            hex_field("genesis_cbor"),
             "genesis checkpoint CBOR must match Go v1.106.0 byte-for-byte"
         );
 
@@ -488,7 +542,7 @@ mod tests {
         let add_aums = b.finalize(&store).unwrap();
         assert_eq!(
             add_aums[0].serialize(),
-            decode_hex(GO_ADD_KEY_CBOR),
+            hex_field("add_key_cbor"),
             "UpdateBuilder.AddKey CBOR must match Go v1.106.0 byte-for-byte"
         );
         let auth1 = auth0.inform(&mut store, oldest, &add_aums).unwrap();
@@ -500,7 +554,7 @@ mod tests {
         rev.sign(&sk3);
         assert_eq!(
             rev.serialize(),
-            decode_hex(GO_REVOCATION_CBOR),
+            hex_field("revocation_cbor"),
             "MakeRetroactiveRevocation CBOR must match Go v1.106.0 byte-for-byte"
         );
 
@@ -509,7 +563,7 @@ mod tests {
         let rem_aums = b2.finalize(&store).unwrap();
         assert_eq!(
             rem_aums[0].serialize(),
-            decode_hex(GO_REMOVE_KEY_CBOR),
+            hex_field("remove_key_cbor"),
             "UpdateBuilder.RemoveKey CBOR must match Go v1.106.0 byte-for-byte"
         );
 
@@ -521,8 +575,90 @@ mod tests {
         );
         assert_eq!(
             nks.serialize(),
-            decode_hex(GO_NKS_ROT_CBOR),
+            hex_field("nks_rot_cbor"),
             "Direct NKS with RotationPubkey CBOR must match Go v1.106.0 byte-for-byte"
+        );
+    }
+
+    /// Regression test (Major 2): local writes must reject non-32-byte public keys so an unusable
+    /// key can never be added and left as the sole trusted signer.
+    #[test]
+    fn builder_rejects_invalid_public_key_lengths() {
+        let (sk1, k1) = test_key(1, 2);
+        let (auth, _, _) = make_authority(vec![k1], &sk1);
+
+        for bad_len in [0usize, 31, 33] {
+            let bad_key = AumKey {
+                kind: KeyKind::Ed25519,
+                votes: 1,
+                public: vec![0xaa; bad_len],
+                meta: Vec::new(),
+            };
+            let mut b = auth.new_updater(Some(&sk1)).expect("updater");
+            assert_eq!(
+                b.add_key(bad_key),
+                Err(TkaError::BadKeyState),
+                "public key of length {bad_len} must be rejected"
+            );
+        }
+    }
+
+    /// Regression test (Major 3): removing the local signer in a batch must fail before signing
+    /// any subsequent update or the 50th-update periodic checkpoint with the just-removed key.
+    #[test]
+    fn builder_rejects_self_removal_followed_by_update_or_checkpoint_50() {
+        let (sk1, k1) = test_key(1, 2);
+        let (_sk2, k2) = test_key(2, 1);
+        let (_sk3, k3) = test_key(3, 1);
+
+        // Case A: removing self then trying to remove another key in the same batch fails.
+        let (auth, _store, _oldest) =
+            make_authority(vec![k1.clone(), k2.clone(), k3.clone()], &sk1);
+        let mut b = auth.new_updater(Some(&sk1)).unwrap();
+        b.remove_key(k1.id()).expect("self-removal as first update");
+        assert_eq!(
+            b.remove_key(k2.id()),
+            Err(TkaError::UntrustedKey),
+            "subsequent update after self-removal cannot be signed by removed key"
+        );
+
+        // Case B: 49 updates since genesis -> removing self as update 50 triggers a periodic
+        // checkpoint that would be signed by the removed key; finalize must reject it locally.
+        let (mut auth50, mut store50, oldest50) =
+            make_authority(vec![k1.clone(), k2.clone()], &sk1);
+        for i in 10u8..59 {
+            let (_, ki) = test_key(i, 1);
+            let mut u = auth50.new_updater(Some(&sk1)).unwrap();
+            u.add_key(ki).unwrap();
+            let aums = u.finalize(&store50).unwrap();
+            assert_eq!(aums.len(), 1);
+            auth50 = auth50.inform(&mut store50, oldest50, &aums).unwrap();
+        }
+        let mut b50 = auth50.new_updater(Some(&sk1)).unwrap();
+        b50.remove_key(k1.id()).expect("50th update removes self");
+        assert_eq!(
+            b50.finalize(&store50),
+            Err(TkaError::UntrustedKey),
+            "50th-update checkpoint after self-removal must fail locally"
+        );
+    }
+
+    /// Regression test (Minor 1): duplicate metadata keys must be rejected before CBOR encoding.
+    #[test]
+    fn builder_rejects_duplicate_metadata_keys() {
+        let (sk1, k1) = test_key(1, 2);
+        let (_sk2, mut k2) = test_key(2, 1);
+        k2.meta = vec![("dup".into(), "a".into()), ("dup".into(), "b".into())];
+        let (auth, _, _) = make_authority(vec![k1.clone()], &sk1);
+
+        let mut b = auth.new_updater(Some(&sk1)).unwrap();
+        assert_eq!(b.add_key(k2), Err(TkaError::BadKeyState));
+        assert_eq!(
+            b.set_key_meta(
+                k1.id(),
+                vec![("k".into(), "1".into()), ("k".into(), "2".into())],
+            ),
+            Err(TkaError::BadKeyState)
         );
     }
 }

@@ -27,6 +27,10 @@ use super::tka_sync::{
     MAX_TKA_SYNC_RESPONSE, TKA_SYNC_TIMEOUT, TkaSyncError, classify_status, lb_header,
 };
 
+/// Cap on per-node TKA responses (`init/begin` and `affected-sigs`), matching Go
+/// `tkaMaxResponseBodySize = 512 << 20` (`ipn/ipnlocal/tailnet-lock.go:54-59,1313-1315,1608-1611`).
+const MAX_TKA_LARGE_RESPONSE: usize = 512 * 1024 * 1024;
+
 /// Submit the `init/begin` proposal (the genesis AUM) to control, returning the set of nodes that
 /// must be (re)signed before `init/finish` (Go `tkaInitBegin`). Fresh Noise channel, bounded by
 /// `TKA_SYNC_TIMEOUT`.
@@ -60,8 +64,15 @@ pub(crate) async fn tka_init_begin_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/init/begin")?;
     tracing::debug!(url = %url.as_str(), "TKA init/begin to control");
-    let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
-    parse_response(status, &body)
+    let (status, body) = send_limited(
+        http2_conn,
+        &url,
+        &node_public_key,
+        body,
+        MAX_TKA_LARGE_RESPONSE,
+    )
+    .await?;
+    parse_response_limited(status, &body, MAX_TKA_LARGE_RESPONSE)
 }
 
 /// Submit the `init/finish` per-node signatures to control, finalizing the lock (Go
@@ -205,8 +216,15 @@ pub(crate) async fn tka_affected_sigs_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/affected-sigs")?;
     tracing::debug!(url = %url.as_str(), "TKA affected-sigs to control");
-    let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
-    parse_response(status, &body)
+    let (status, body) = send_limited(
+        http2_conn,
+        &url,
+        &node_public_key,
+        body,
+        MAX_TKA_LARGE_RESPONSE,
+    )
+    .await?;
+    parse_response_limited(status, &body, MAX_TKA_LARGE_RESPONSE)
 }
 
 /// Wrap an RPC future in the shared TKA timeout, mapping an elapsed timer to a transient
@@ -231,29 +249,52 @@ async fn send(
     node_public_key: &ts_keys::NodePublicKey,
     body: alloc::string::String,
 ) -> Result<(StatusCode, Bytes), TkaSyncError> {
+    send_limited(
+        http2_conn,
+        url,
+        node_public_key,
+        body,
+        MAX_TKA_SYNC_RESPONSE,
+    )
+    .await
+}
+
+async fn send_limited(
+    http2_conn: &Http2<BytesBody>,
+    url: &Url,
+    node_public_key: &ts_keys::NodePublicKey,
+    body: alloc::string::String,
+    limit: usize,
+) -> Result<(StatusCode, Bytes), TkaSyncError> {
     let response = http2_conn
         .get_with_body(url, [lb_header(node_public_key)], Bytes::from(body).into())
         .await?;
     let status = response.status();
-    let body = response
-        .collect_bytes_limited(MAX_TKA_SYNC_RESPONSE)
-        .await?;
+    let body = response.collect_bytes_limited(limit).await?;
     Ok((status, body))
 }
 
 /// Parse a mutation response: status first (404/501 ⇒ [`TkaSyncError::Unsupported`], other non-2xx ⇒
 /// a coarse HTTP error), then the (typically empty `{}`) JSON body. Generic over the response type so
-/// all four RPCs share it; pure (no I/O), so the branch logic is unit-testable.
+/// all mutation RPCs share it; pure (no I/O), so the branch logic is unit-testable.
 fn parse_response<T: serde::de::DeserializeOwned>(
     status: StatusCode,
     body: &[u8],
 ) -> Result<T, TkaSyncError> {
+    parse_response_limited(status, body, MAX_TKA_SYNC_RESPONSE)
+}
+
+fn parse_response_limited<T: serde::de::DeserializeOwned>(
+    status: StatusCode,
+    body: &[u8],
+    limit: usize,
+) -> Result<T, TkaSyncError> {
     if let Some(err) = classify_status(status, body) {
         return Err(err);
     }
-    // Defense-in-depth: the network read already caps at MAX_TKA_SYNC_RESPONSE; this still guards the
+    // Defense-in-depth: the network read already caps at `limit`; this still guards the
     // pure-`&[u8]` parse path (unit tests / any future non-limited caller).
-    if body.len() > MAX_TKA_SYNC_RESPONSE {
+    if body.len() > limit {
         return Err(TkaSyncError::Internal(
             super::tka_sync::TkaSyncInternalErrorKind::TooLarge,
         ));
@@ -328,6 +369,16 @@ mod tests {
             parse_response::<TkaInitFinishResponse>(StatusCode::INTERNAL_SERVER_ERROR, b"boom")
                 .unwrap_err(),
             TkaSyncError::Internal(super::super::tka_sync::TkaSyncInternalErrorKind::Http)
+        );
+    }
+
+    #[test]
+    fn large_response_limit_matches_go_512_mib() {
+        assert_eq!(MAX_TKA_LARGE_RESPONSE, 512 * 1024 * 1024);
+        assert_eq!(
+            parse_response_limited::<TkaSignaturesUsingKeyResponse>(StatusCode::OK, b"{}", 1)
+                .unwrap_err(),
+            TkaSyncError::Internal(super::super::tka_sync::TkaSyncInternalErrorKind::TooLarge)
         );
     }
 

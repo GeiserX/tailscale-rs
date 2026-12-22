@@ -1448,8 +1448,9 @@ mod msg_impl {
             deleg
         }
 
-        /// Query control for signatures affected by removing `key_id` and verify them locally (Go
-        /// `TailnetLockAffectedSigs`).
+        /// Query control for signatures affected by removing `key_id` and verify them against the
+        /// live authority after the RPC completes (Go `TailnetLockAffectedSigs`,
+        /// `ipn/ipnlocal/tailnet-lock.go:1063-1117`).
         #[message(ctx)]
         pub fn tka_affected_sigs(
             &self,
@@ -1459,22 +1460,16 @@ mod msg_impl {
             let (deleg, replier) = ctx.reply_sender();
 
             if let Some(replier) = replier {
-                let authority = self
-                    .authority
-                    .chain()
-                    .verified()
-                    .map(|s| Arc::clone(&s.authority));
+                let active = self.tka_authority.borrow().is_some();
+                let authority_rx = self.tka_authority.subscribe();
                 let config = self.params.config.clone();
                 let keys = self.handoff.keys().clone();
                 tokio::spawn(async move {
-                    let result = match authority {
-                        Some(authority) => {
-                            crate::tka_sync::tka_affected_sigs_run(
-                                &config, &keys, &authority, key_id,
-                            )
+                    let result = if active {
+                        crate::tka_sync::tka_affected_sigs_run(&config, &keys, authority_rx, key_id)
                             .await
-                        }
-                        None => Err(crate::tka_sync::TkaWriteError::NotActive),
+                    } else {
+                        Err(crate::tka_sync::TkaWriteError::NotActive)
                     };
                     replier.send(result);
                 });
@@ -1965,6 +1960,7 @@ mod msg_impl {
 /// network-lock key, with fresh random 128-bit `(state_id1, state_id2)` (Go
 /// `ipn/ipnlocal/tailnet-lock.go:720-734`) so re-initializing a lock after a local disable never
 /// collides with the old authority's disallowed state ID.
+#[cfg(test)]
 fn build_genesis_aum(
     keys: &ts_keys::NodeState,
     disablement_secret: &[u8],
@@ -1993,52 +1989,35 @@ fn build_genesis_aum(
 /// The `tka_init` body (the genesis-build + two-phase init/begin→init/finish choreography),
 /// factored out of the actor handler so it runs in the spawned task. See [`ControlRunner::tka_init`].
 ///
-/// "Lock yourself in": the genesis trusts only this node's network-lock key (votes 1) and stores one
-/// DisablementValue = `disablement_value(secret)`. On a non-empty `NeedSignatures` (multi-node
-/// tailnet needing re-signs) it returns [`TkaSyncError::Unsupported`] — the single-node subset.
+/// Builds a genesis trusting this node's network-lock key (votes 1) and storing one
+/// DisablementValue = `disablement_value(secret)`, signs every node returned in `NeedSignatures`,
+/// and leaves `SupportDisablement` empty so the operator's secret never leaves the node.
 async fn tka_init_run(
     config: &ts_control::Config,
     keys: &ts_keys::NodeState,
     disablement_secret: Vec<u8>,
 ) -> Result<(), TkaSyncError> {
-    // Build the genesis: this node's NL public key as the sole trusted key, one disablement value,
-    // and fresh random state IDs matching Go `NetworkLockInit` (`tailnet-lock.go:720-734`).
-    let genesis = build_genesis_aum(keys, &disablement_secret)?;
-
-    // Phase 1: submit the genesis. node_key + version are stamped by the RPC client from `keys`.
-    let begin_req = ts_control::TkaInitBeginRequest {
-        version: Default::default(),
-        node_key: keys.node_keys.public,
-        genesis_aum: genesis.serialize(),
-    };
-    let begin_resp = tka_init_begin(
-        &config.server_url,
+    crate::tka_sync::tka_init_default_via(
         keys,
-        begin_req,
-        config.allow_http_key_fetch,
-    )
-    .await?;
-
-    // Phase 2: sign every node control listed in NeedSignatures (Go `TailnetLockInit`,
-    // `ipn/ipnlocal/tailnet-lock.go:755-767`), then finish with SupportDisablement.
-    let signatures = crate::tka_sync::sign_init_need_signatures(
-        &begin_resp.need_signatures,
-        &keys.network_lock_keys.private,
-    );
-    let finish_req = ts_control::TkaInitFinishRequest {
-        version: Default::default(),
-        node_key: keys.node_keys.public,
-        signatures,
-        support_disablement: disablement_secret,
-    };
-    tka_init_finish(
-        &config.server_url,
-        keys,
-        finish_req,
-        config.allow_http_key_fetch,
+        &disablement_secret,
+        |begin_req| {
+            tka_init_begin(
+                &config.server_url,
+                keys,
+                begin_req,
+                config.allow_http_key_fetch,
+            )
+        },
+        |finish_req| {
+            tka_init_finish(
+                &config.server_url,
+                keys,
+                finish_req,
+                config.allow_http_key_fetch,
+            )
+        },
     )
     .await
-    .map(|_response| ())
 }
 
 /// [`ts_control::CertIssuer`] backed by the ACME DNS-01 engine and this node's `POST /machine/set-dns`
