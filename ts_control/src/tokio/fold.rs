@@ -1487,8 +1487,8 @@ pub(super) mod tests {
     }
 
     /// Go `TestNetmapHealthIntegration`: two `Health` strings become two display messages with
-    /// Go's ids, title, severity and text (the health tracker here does not show them). A
-    /// later response without `Health` keeps them; an empty one clears them.
+    /// Go's ids, title, severity and text. A later response without `Health` keeps them; an empty
+    /// one clears them.
     #[test]
     fn netmap_health_integration_matches_go() {
         let at = DateTime::<Utc>::UNIX_EPOCH;

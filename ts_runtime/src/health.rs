@@ -12,6 +12,8 @@
 //! - [`UPDATE_AVAILABLE`] and [`SECURITY_UPDATE_AVAILABLE`] (`health/health.go:1077-1085,1271-1289`),
 //!   from the version control offers
 //! - [`CONTROL_STATUS_BEHIND`] (fork-specific map-poll backpressure warning)
+//! - the messages control asks this node to show (`health/state.go:148-168`), as
+//!   `control-health.<id>`
 //!
 //! Reads ([`HealthTracker::current_state`], [`HealthTracker::strings`],
 //! [`HealthTracker::is_unhealthy`]) take only an internal [`std::sync::Mutex`] and never await an
@@ -33,7 +35,7 @@ use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
-use ts_control::MapPollState;
+use ts_control::{DisplayMessage, MapPollState};
 
 use crate::failure::FailureRx;
 
@@ -559,20 +561,66 @@ impl HealthClock for SystemClock {
 }
 
 impl HealthState {
-    /// Format `warnings` into a state. Called without the tracker lock held.
-    fn from_warnings(warnings: Vec<WarningState>) -> Self {
+    /// Format `visible` into a state. Called without the tracker lock held.
+    fn new(visible: &Visible) -> Self {
+        let warnables = visible.warnings.iter().map(|ws| {
+            (
+                ws.warnable.code.to_string(),
+                ws.warnable.unhealthy_state(ws),
+            )
+        });
+        let control = visible.control_messages.iter().map(|(id, msg)| {
+            let state = control_message_state(id, msg);
+            (state.warnable_code.clone(), state)
+        });
         Self {
-            warnings: warnings
-                .into_iter()
-                .map(|ws| {
-                    (
-                        ws.warnable.code.to_string(),
-                        ws.warnable.unhealthy_state(&ws),
-                    )
-                })
-                .collect(),
+            warnings: warnables.chain(control).collect(),
         }
     }
+}
+
+/// What the tracker shows: the visible warnables and control's messages.
+struct Visible {
+    warnings: Vec<WarningState>,
+    control_messages: Arc<BTreeMap<String, DisplayMessage>>,
+}
+
+/// The warning for control's message `id` (Go `health/state.go:148-168,172-181`). It depends on no
+/// other warning, so none hides it.
+fn control_message_state(id: &str, msg: &DisplayMessage) -> UnhealthyState {
+    UnhealthyState {
+        warnable_code: format!("control-health.{id}"),
+        severity: match msg.severity.as_str() {
+            "high" => Severity::High,
+            "low" => Severity::Low,
+            _ => Severity::Medium,
+        },
+        title: msg.title.clone(),
+        text: msg.text.clone(),
+        broken_since: None,
+        args: Args::new(),
+        depends_on: Vec::new(),
+        impacts_connectivity: msg.impacts_connectivity,
+        primary_action: msg
+            .primary_action
+            .clone()
+            .map(|(url, label)| UnhealthyStateAction { url, label }),
+        etag: String::new(),
+    }
+    .with_etag()
+}
+
+/// The line that shows control's message (Go `health/health.go:1029-1042`).
+fn control_message_text(msg: &DisplayMessage) -> String {
+    let mut line = match (msg.title.as_str(), msg.text.as_str()) {
+        ("", text) => text.to_string(),
+        (title, "") => format!("{title}."),
+        (title, text) => format!("{title}: {text}"),
+    };
+    if let Some((url, label)) = &msg.primary_action {
+        line.push_str(&format!(" {label}: {url}"));
+    }
+    line
 }
 
 #[derive(Debug, Clone)]
@@ -647,6 +695,8 @@ struct TrackerInner {
     auto_update_check_rx: Option<watch::Receiver<bool>>,
     /// Whether updates are installed without the user (Go `AutoUpdatePrefs.Apply`).
     auto_update_apply: bool,
+    /// The messages control asks this node to show, by id (Go `controlMessages`).
+    control_messages: Arc<BTreeMap<String, DisplayMessage>>,
 }
 
 impl TrackerInner {
@@ -665,6 +715,7 @@ impl TrackerInner {
             client_version_rx: None,
             auto_update_check_rx: None,
             auto_update_apply: false,
+            control_messages: Arc::default(),
         }
     }
 
@@ -935,14 +986,15 @@ impl TrackerInner {
     }
 
     /// Every visible, non-dependency-suppressed unhealthy warnable (Go `health/state.go:123-170`),
-    /// after sampling the attached inputs. Formatting them into a [`HealthState`] is left to
-    /// [`HealthState::from_warnings`], after the lock is released: a `Warnable::text` formatter may
+    /// after sampling the attached inputs, and control's messages. Formatting them into a
+    /// [`HealthState`] is left to [`HealthState::new`], after the lock is released: a `Warnable::text` formatter may
     /// read the tracker again.
-    fn visible_warnings(&mut self) -> Vec<WarningState> {
+    fn visible(&mut self) -> Visible {
         self.sync_inputs();
         let now = self.clock.now();
         let mut visiting = Vec::new();
-        self.warnables
+        let warnings = self
+            .warnables
             .iter()
             .filter(|&(&code, ws)| {
                 if !ws.warnable.is_visible(ws.broken_since_mono, now) {
@@ -952,7 +1004,11 @@ impl TrackerInner {
                 !self.is_effectively_healthy(code, &mut visiting)
             })
             .map(|(_, ws)| ws.clone())
-            .collect()
+            .collect();
+        Visible {
+            warnings,
+            control_messages: Arc::clone(&self.control_messages),
+        }
     }
 
     /// Reports whether `code` is effectively healthy because it is either unset or suppressed by an
@@ -1050,12 +1106,12 @@ async fn publish_health(inner: Weak<Mutex<TrackerInner>>, publishing: Publishing
         let Some(tracker) = inner.upgrade() else {
             return;
         };
-        let (warnings, next) = {
+        let (visible, next) = {
             let mut inner = tracker.lock().unwrap_or_else(|e| e.into_inner());
-            (inner.visible_warnings(), inner.next_visibility_change())
+            (inner.visible(), inner.next_visibility_change())
         };
         drop(tracker);
-        let state = HealthState::from_warnings(warnings);
+        let state = HealthState::new(&visible);
         publishing.tx.send_if_modified(|current| {
             let changed = *current != state;
             if changed {
@@ -1220,6 +1276,14 @@ impl HealthTracker {
         self.publisher.wake();
     }
 
+    /// Replace the messages control asks this node to show, by id (Go `SetControlHealth`,
+    /// `health/health.go:691-701`). An empty map clears them.
+    pub(crate) fn set_control_health(&self, messages: BTreeMap<String, DisplayMessage>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.control_messages = Arc::new(messages);
+        self.publisher.wake();
+    }
+
     /// Attach the live [`ControlHandle`](ts_control::ControlHandle) once control has
     /// registered so subsequent reads sample `is_connected()` and `status_consumer_behind()`
     /// without blocking on the control actor.
@@ -1346,27 +1410,38 @@ impl HealthTracker {
     }
 
     /// Return a structured snapshot of every visible, non-dependency-suppressed unhealthy warnable
-    /// (Go `health/state.go:123-170`).
+    /// and of the messages from control (Go `health/state.go:123-170`).
     ///
     /// Never blocks on any actor or I/O.
     pub fn current_state(&self) -> HealthState {
-        let warnings = self
-            .inner
+        HealthState::new(&self.visible())
+    }
+
+    fn visible(&self) -> Visible {
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .visible_warnings();
-        HealthState::from_warnings(warnings)
+            .visible()
     }
 
     /// Return the human-readable text of every visible, non-dependency-suppressed unhealthy
-    /// warnable, in deterministic code order (Go `health/health.go:999-1046`).
+    /// warnable, in deterministic code order, and then the messages from control, sorted (Go
+    /// `health/health.go:999-1046`).
     ///
     /// Never blocks on any actor or I/O.
     pub fn strings(&self) -> Vec<String> {
-        self.current_state()
+        let visible = self.visible();
+        let mut control: Vec<String> = visible
+            .control_messages
+            .values()
+            .map(control_message_text)
+            .collect();
+        control.sort();
+        visible
             .warnings
-            .into_values()
-            .map(|u| u.text)
+            .iter()
+            .map(|ws| (ws.warnable.text)(&ws.args))
+            .chain(control)
             .collect()
     }
 }
@@ -1454,6 +1529,187 @@ mod tests {
         assert_eq!(decoded, state);
         let decoded_empty_obj: HealthState = serde_json::from_str(r#"{"Warnings":{}}"#).unwrap();
         assert_eq!(decoded_empty_obj, state);
+    }
+
+    fn message(title: &str, text: &str, action: Option<(&str, &str)>) -> DisplayMessage {
+        DisplayMessage {
+            title: title.to_string(),
+            text: text.to_string(),
+            primary_action: action.map(|(url, label)| (url.to_string(), label.to_string())),
+            ..DisplayMessage::default()
+        }
+    }
+
+    fn messages<const N: usize>(
+        list: [(&str, DisplayMessage); N],
+    ) -> BTreeMap<String, DisplayMessage> {
+        list.map(|(id, msg)| (id.to_string(), msg)).into()
+    }
+
+    /// Go's `TestControlHealth` (`health/health_test.go:671-769`), beside a warning of our own.
+    #[test]
+    fn control_messages_are_warnings_and_strings_as_in_go() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let router = Args::from([(ARG_LEGACY_ERROR.to_string(), "zzz".to_string())]);
+        tracker.set_unhealthy(&ROUTER, router);
+        let action = ("http://www.example.com", "Learn more");
+        tracker.set_control_health(messages([
+            (
+                "test",
+                message("Control health message", "Extra help.", None),
+            ),
+            ("title", message("Control health title only", "", None)),
+            ("text", message("", "Only a text", None)),
+            (
+                "with-action",
+                message("Control health message", "Extra help.", Some(action)),
+            ),
+        ]));
+
+        let state = |code: &str, title: &str, text: &str, action: Option<(&str, &str)>| {
+            UnhealthyState {
+                warnable_code: code.to_string(),
+                severity: Severity::Medium,
+                title: title.to_string(),
+                text: text.to_string(),
+                broken_since: None,
+                args: Args::new(),
+                depends_on: Vec::new(),
+                impacts_connectivity: false,
+                primary_action: action.map(|(url, label)| UnhealthyStateAction {
+                    url: url.to_string(),
+                    label: label.to_string(),
+                }),
+                etag: String::new(),
+            }
+            .with_etag()
+        };
+        let mut got = tracker.current_state().warnings;
+        assert!(got.remove(codes::ROUTER).is_some());
+        assert_eq!(
+            got.into_values().collect::<Vec<_>>(),
+            [
+                state(
+                    "control-health.test",
+                    "Control health message",
+                    "Extra help.",
+                    None
+                ),
+                state("control-health.text", "", "Only a text", None),
+                state(
+                    "control-health.title",
+                    "Control health title only",
+                    "",
+                    None
+                ),
+                state(
+                    "control-health.with-action",
+                    "Control health message",
+                    "Extra help.",
+                    Some(action)
+                ),
+            ]
+        );
+        assert_eq!(
+            tracker.strings(),
+            [
+                "zzz",
+                "Control health message: Extra help.",
+                "Control health message: Extra help. Learn more: http://www.example.com",
+                "Control health title only.",
+                "Only a text",
+            ]
+        );
+
+        tracker.set_control_health(BTreeMap::new());
+        assert_eq!(tracker.strings(), ["zzz"]);
+    }
+
+    /// Go's `TestControlHealthNotifies` (`health/health_test.go:771-893`): a watcher hears of a
+    /// change, and only of a change.
+    #[tokio::test(start_paused = true)]
+    async fn a_watcher_hears_when_the_control_messages_change() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let mut rx = tracker.watch();
+        let with_url = |url| messages([("test", message("Title", "", Some((url, "Sign in"))))]);
+        for (name, next, want) in [
+            (
+                "set",
+                messages([("test", message("Title", "", None))]),
+                true,
+            ),
+            (
+                "no change",
+                messages([("test", message("Title", "", None))]),
+                false,
+            ),
+            (
+                "details change",
+                messages([("test", message("Updated title", "", None))]),
+                true,
+            ),
+            ("action set", with_url("http://www.example.com/a/1"), true),
+            (
+                "action changes",
+                with_url("http://www.example.com/a/2"),
+                true,
+            ),
+            ("cleared", BTreeMap::new(), true),
+        ] {
+            tracker.set_control_health(next);
+            let heard = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
+            assert_eq!(heard.is_ok(), want, "{name}");
+        }
+        assert!(rx.borrow().warnings.is_empty());
+    }
+
+    /// Go's `TestCurrentStateETagControlHealth` (`health/health_test.go:936-1040`), and the
+    /// severities (`health/state.go:172-181`).
+    #[test]
+    fn each_detail_of_a_control_message_changes_its_etag() {
+        let base = || {
+            let mut msg = message("Title", "Text.", Some(("https://example.com/", "open")));
+            msg.severity = "high".to_string();
+            msg.impacts_connectivity = true;
+            msg
+        };
+        let entry = |msg: DisplayMessage| {
+            let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+            tracker.set_control_health(messages([("test", msg)]));
+            tracker.current_state().warnings["control-health.test"].clone()
+        };
+        let first = entry(base());
+        assert_eq!(first.severity, Severity::High);
+        assert!(first.impacts_connectivity);
+        assert_eq!(entry(base()).etag, first.etag);
+
+        let changes: [fn(&mut DisplayMessage); 7] = [
+            |m| m.severity = "low".to_string(),
+            |m| m.title.push('!'),
+            |m| m.text.push('!'),
+            |m| m.impacts_connectivity = false,
+            |m| m.primary_action = None,
+            |m| m.primary_action.as_mut().unwrap().0.push('a'),
+            |m| m.primary_action.as_mut().unwrap().1.push('a'),
+        ];
+        let mut etags = std::collections::BTreeSet::from([first.etag]);
+        for change in changes {
+            let mut msg = base();
+            change(&mut msg);
+            etags.insert(entry(msg).etag);
+        }
+        assert_eq!(etags.len(), 8);
+
+        for (severity, want) in [
+            ("low", Severity::Low),
+            ("medium", Severity::Medium),
+            ("", Severity::Medium),
+            ("new", Severity::Medium),
+        ] {
+            let mut msg = base();
+            msg.severity = severity.to_string();
+            assert_eq!(entry(msg).severity, want, "{severity:?}");
+        }
     }
 
     /// Go's `TestShowUpdateWarnable` table (`health/health_test.go:490-575`): whether each version
