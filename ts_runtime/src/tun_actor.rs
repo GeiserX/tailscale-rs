@@ -2108,6 +2108,35 @@ async fn up_pump(
     }
 }
 
+/// The TUN downlink pump: gives the packets from peers to the sockets of this process and to the
+/// device. The dataplane has checked their source and applied the packet filter.
+async fn down_pump(
+    device: Arc<impl OverlayTransport>,
+    mut down: OverlayFromDataplane,
+    to_netstack: ToNetstack,
+    self_disco: ts_keys::DiscoPublicKey,
+) {
+    while let Some(mut bufs) = down.recv().await {
+        // Go tstun isSelfDisco.
+        bufs.retain(|p| {
+            let own = is_self_disco(p.as_ref(), self_disco);
+            if own {
+                tracing::debug!("dropping own disco packet inbound to TUN");
+            }
+            !own
+        });
+        let bufs = to_netstack.divert(bufs);
+        if bufs.is_empty() {
+            continue;
+        }
+        if let Err(e) = device.send(bufs).await {
+            tracing::warn!(error = %e, "tun send error");
+        }
+    }
+
+    tracing::warn!("tun downlink shut down!");
+}
+
 /// Cap on MagicDNS forwards in flight from the TUN pump (Go v1.106.0 `net/dns/manager.go:60`,
 /// `maxActiveQueries`).
 const MAX_TUN_INFLIGHT_FORWARDS: usize = 256;
@@ -2743,7 +2772,7 @@ impl TunActor {
 
         // Build the device exactly once: the first map with a node `.take()`s the overlay
         // halves; subsequent updates find them gone and short-circuit.
-        let (Some(up), Some((mut down, to_netstack))) = (
+        let (Some(up), Some((down, to_netstack))) = (
             self.overlay_to_dataplane.take(),
             self.overlay_from_dataplane.take(),
         ) else {
@@ -2821,35 +2850,9 @@ impl TunActor {
             self_disco,
         ));
 
-        // DOWN: dataplane -> {sockets of this process | device}. The dataplane has checked the
-        // source and applied the packet filter.
-        let dev_down = device.clone();
-        self.joinset.spawn(async move {
-            while let Some(bufs) = down.recv().await {
-                let bufs: Vec<_> = bufs
-                    .into_iter()
-                    .filter(|p| {
-                        if is_self_disco(p.as_ref(), self_disco) {
-                            tracing::debug!(
-                                "dropping own disco packet inbound to TUN (Go tstun isSelfDisco)"
-                            );
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                let bufs = to_netstack.divert(bufs);
-                if bufs.is_empty() {
-                    continue;
-                }
-                if let Err(e) = dev_down.send(bufs).await {
-                    tracing::warn!(error = %e, "tun send error");
-                }
-            }
-
-            tracing::warn!("tun downlink shut down!");
-        });
+        // DOWN: dataplane -> {sockets of this process | device}.
+        self.joinset
+            .spawn(down_pump(device, down, to_netstack, self_disco));
 
         tracing::debug!(prefix = ?self_node.tailnet_address.ipv4, "TUN device created");
     }
@@ -7741,6 +7744,108 @@ mod tests {
             plan_outbound(&view, &service, Some(MAGIC_DNS_IP)),
             Intercept::Absorbed { reset: Some(_) }
         ));
+    }
+
+    /// Keeps what the pump writes.
+    struct FakeDevice(tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>);
+
+    impl ts_transport::OverlayTransport for FakeDevice {
+        type Error = std::io::Error;
+
+        async fn send<Iter>(&self, packets: Iter) -> Result<(), Self::Error>
+        where
+            Iter: IntoIterator<Item = ts_packet::PacketMut> + Send,
+            Iter::IntoIter: Send,
+        {
+            self.0.send(packets.into_iter().collect()).unwrap();
+            Ok(())
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl IntoIterator<Item = Result<ts_packet::PacketMut, Self::Error>> {
+            core::iter::empty()
+        }
+    }
+
+    /// The pump gives a socket of this process its packets and the device all others, in order.
+    #[tokio::test]
+    async fn the_down_pump_shares_the_packets_between_the_sockets_and_the_device() {
+        use netstack::netcore::{Endpoint, EndpointChange};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let own = Ipv4Addr::new(100, 64, 0, 1);
+        let endpoints = crate::tun_endpoints::TunEndpoints::default();
+        endpoints.set_addresses(vec![own.into()]);
+        let listener = Endpoint::TcpListener {
+            addr: None,
+            port: 80,
+        };
+        endpoints.change(listener, EndpointChange::Opened);
+        let (queue, mut sockets) = unbounded_channel();
+        let (written, mut device) = unbounded_channel();
+        let (dataplane, down) = unbounded_channel();
+        let packets = |ports: &[u16]| -> Vec<Vec<u8>> {
+            let packet = |port| {
+                let mut packet = Vec::new();
+                etherparse::PacketBuilder::ipv4([100, 64, 0, 2], own.octets(), 64)
+                    .tcp(4000, port, 1, 1024)
+                    .write(&mut packet, b"data")
+                    .unwrap();
+                packet
+            };
+            ports.iter().copied().map(packet).collect()
+        };
+        // The node's own disco packets go to neither, not even for an open port.
+        let own_disco = [0x42; 32];
+        let udp = Endpoint::Udp {
+            addr: None,
+            port: 81,
+        };
+        endpoints.change(udp, EndpointChange::Opened);
+        let disco = |port| {
+            let mut payload = super::DISCO_MAGIC.to_vec();
+            payload.extend(own_disco);
+            payload.extend([0; 40]);
+            let mut packet = Vec::new();
+            etherparse::PacketBuilder::ipv4([100, 64, 0, 2], own.octets(), 64)
+                .udp(4000, port)
+                .write(&mut packet, &payload)
+                .unwrap();
+            packet
+        };
+        for ports in [&[22, 80, 443, 80][..], &[80], &[8080]] {
+            let mut batch = packets(ports);
+            batch.extend([disco(81), disco(9)]);
+            let batch = batch.into_iter().map(Into::into).collect();
+            dataplane.send(batch).unwrap();
+        }
+        drop(dataplane);
+        let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
+        super::down_pump(
+            Arc::new(FakeDevice(written)),
+            down,
+            to_netstack,
+            own_disco.into(),
+        )
+        .await;
+
+        let all = async |from: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
+            let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+            while let Some(batch) = from.recv().await {
+                let batch: Vec<ts_packet::PacketMut> = batch;
+                batches.push(batch.iter().map(|p| p.as_ref().to_vec()).collect());
+            }
+            batches
+        };
+        assert_eq!(
+            all(&mut sockets).await,
+            [packets(&[80, 80]), packets(&[80])]
+        );
+        assert_eq!(
+            all(&mut device).await,
+            [packets(&[22, 443]), packets(&[8080])]
+        );
     }
 
     /// A DNS response too large for an IPv4 UDP packet (more than 65,507 bytes) is answered with a
