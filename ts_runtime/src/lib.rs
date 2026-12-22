@@ -731,6 +731,9 @@ impl Runtime {
                 multiderp: multiderp.downgrade(),
                 netstack: netstack.clone(),
                 control: pinger_control.clone(),
+                enable_ipv6: env.enable_ipv6,
+                #[cfg(test)]
+                test_self_node: None,
             }));
         }
 
@@ -1984,6 +1987,9 @@ impl Runtime {
             multiderp: self.multiderp.downgrade(),
             netstack: self.netstack.clone(),
             control,
+            enable_ipv6: self.env.enable_ipv6,
+            #[cfg(test)]
+            test_self_node: None,
         };
         pinger.ping_with_timeout(dst, ping_type, timeout).await
     }
