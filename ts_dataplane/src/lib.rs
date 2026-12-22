@@ -78,6 +78,43 @@ const IP4_HEADER_LEN: usize = 20;
 /// Fixed IPv6 base header length (Go `net/packet.ip6HeaderLength`).
 const IP6_HEADER_LEN: usize = 40;
 
+/// The largest plaintext packet that wireguard-go encrypts on `target_os`: `MaxContentSize`
+/// (`device/constants.go:32`). It is the platform's `MaxSegmentSize` (`device/queueconstants_*.go`)
+/// less the 32 bytes of the transport header and tag and the 8 bytes that Tailscale's fork reserves
+/// in front of each message (`device/noise-protocol.go:74-75`).
+fn max_content_size(target_os: &str) -> usize {
+    let max_segment_size = match target_os {
+        "windows" => 2048 - 32,
+        "android" => 2200,
+        "ios" => 1700,
+        _ => (1 << 16) - 1,
+    };
+    max_segment_size - 32 - 8
+}
+
+/// The routed packets to hand to WireGuard, without those larger than [`max_content_size`].
+///
+/// wireguard-go skips such a packet as it reads it from the TUN (`device/send.go:418-426`) and
+/// encrypts the rest of the batch. Packets for this node never get there, so a looped-back packet
+/// has no such limit. A peer left with no packet is omitted: it must not start a handshake.
+fn peer_bound(
+    to_wireguard: HashMap<PeerId, Vec<PacketMut>>,
+) -> impl Iterator<Item = (ts_tunnel::PeerId, Vec<PacketMut>)> {
+    let max = max_content_size(std::env::consts::OS);
+    to_wireguard
+        .into_iter()
+        .filter_map(move |(peer, mut packets)| {
+            packets.retain(|p| {
+            let fits = p.len() <= max;
+            if !fits {
+                tracing::debug!(%peer, len = p.len(), max, "packet too large to encrypt; dropping");
+            }
+            fits
+        });
+            (!packets.is_empty()).then_some((ts_tunnel::PeerId(peer.0), packets))
+        })
+}
+
 /// Cut a decrypted packet down to the length its own IP header declares, or report that it must be
 /// dropped. wireguard-go does this to every packet it decrypts, before the source check and before
 /// anything reaches the TUN, the packet filter or the capture hook (`device/receive.go:503-549`):
@@ -1956,14 +1993,9 @@ impl DataPlane {
             loopback,
         } = self.or_out.route(packets);
 
-        let to_wireguard = to_wireguard
-            .into_iter()
-            .map(|(k, v)| (ts_tunnel::PeerId(k.0), v))
-            .collect::<Vec<_>>();
-
         let ts_tunnel::SendResult {
             to_peers: encrypted,
-        } = self.wireguard.send(to_wireguard);
+        } = self.wireguard.send(peer_bound(to_wireguard));
 
         let to_peers =
             self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
@@ -1982,14 +2014,9 @@ impl DataPlane {
             loopback,
         } = self.or_out.route([packet]);
 
-        let to_wireguard = to_wireguard
-            .into_iter()
-            .map(|(k, v)| (ts_tunnel::PeerId(k.0), v))
-            .collect::<Vec<_>>();
-
         let ts_tunnel::SendResult {
             to_peers: encrypted,
-        } = self.wireguard.send(to_wireguard);
+        } = self.wireguard.send(peer_bound(to_wireguard));
 
         let to_peers =
             self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
@@ -6886,6 +6913,84 @@ mod tests {
             vec![long.as_ref().to_vec(), short.as_ref().to_vec()],
             "the capture sees exactly what is delivered, and not the spoofed packet"
         );
+    }
+
+    #[test]
+    fn the_largest_encrypted_packet_is_wireguard_gos_for_each_platform() {
+        for (os, want) in [
+            ("windows", 1976),
+            ("android", 2160),
+            ("ios", 1660),
+            ("linux", 65495),
+            ("macos", 65495),
+        ] {
+            assert_eq!(max_content_size(os), want, "{os}");
+        }
+    }
+
+    /// A packet too large to encrypt is lost alone: the rest of the batch goes to its peers, and an
+    /// equally large packet for this node itself is still looped back, because wireguard-go never
+    /// sees that one. The limit also holds for packets that the engine injects.
+    #[test]
+    fn a_packet_too_large_to_encrypt_is_dropped_alone() {
+        let max = max_content_size(std::env::consts::OS);
+        let (mut a, mut b, mut c) = three_nodes();
+        let (a_addr, b_addr, c_addr) = node_addrs();
+        let local = std::net::IpAddr::from([100, 100, 100, 101]);
+        let mut routes = ts_bart::Table::default();
+        for (addr, action) in [
+            (b_addr, or::outbound::RouteAction::Wireguard(PeerId(1))),
+            (c_addr, or::outbound::RouteAction::Wireguard(PeerId(2))),
+            (
+                local,
+                or::outbound::RouteAction::Loopback(OverlayTransportId(9)),
+            ),
+        ] {
+            routes.insert(ipnet::IpNet::from(addr), action);
+        }
+        a.or_out.swap(routes);
+
+        let sized = |to, len: usize| udp(a_addr, to, &vec![0x5a; len - IP4_HEADER_LEN - 8]);
+        let largest = sized(b_addr, max);
+        assert_eq!(largest.len(), max);
+        let small = sized(c_addr, 100);
+        let looped = sized(local, max + 1);
+
+        let out = a.process_outbound(vec![
+            sized(b_addr, max + 1),
+            looped.clone(),
+            small.clone(),
+            largest.clone(),
+        ]);
+        assert_eq!(
+            delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(1)))),
+            vec![largest],
+            "B gets the largest packet and not the one past it"
+        );
+        assert_eq!(
+            delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(2)))),
+            vec![small]
+        );
+        assert_eq!(out.loopback[&OverlayTransportId(9)], vec![looped]);
+
+        assert!(
+            a.inject_outbound(sized(b_addr, max + 1))
+                .to_peers
+                .is_empty()
+        );
+    }
+
+    /// A packet that is dropped for its size is no reason to start a handshake.
+    #[test]
+    fn a_packet_too_large_to_encrypt_starts_no_handshake() {
+        let (a_addr, b_addr, _) = node_addrs();
+        let (ka, kb) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let mut a = wired_node(&ka, a_addr, &[(PeerId(1), &kb, b_addr)]);
+        let max = max_content_size(std::env::consts::OS);
+        let too_large = udp(a_addr, b_addr, &vec![0; max + 1 - IP4_HEADER_LEN - 8]);
+        assert!(a.process_outbound(vec![too_large]).to_peers.is_empty());
+        let fits = udp(a_addr, b_addr, b"x");
+        assert!(!a.process_outbound(vec![fits]).to_peers.is_empty());
     }
 
     /// A peer's TSMP ping to this node's accepted IPv4/IPv6 address is answered with exactly one
