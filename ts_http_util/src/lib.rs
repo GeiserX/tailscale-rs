@@ -147,8 +147,12 @@ pub fn make_upgrade_req(
     // Use POST for the upgrade request. Some server implementations accept both
     // GET and POST, but others (e.g. Go's testcontrol) only accept POST. POST
     // is what Go's controlhttp client sends, so use it for widest compatibility.
-    let mut req = Request::post(u.as_str())
-        .header(HOST, u.host_str().ok_or(Error::InvalidInput)?)
+    //
+    // The target is the path alone, and `Host` names the port, as for every other request this
+    // client sends and as Go's `http.Transport` writes them. Only a proxy is sent a whole URL.
+    let (host_name, host) = host_header(u).ok_or(Error::InvalidInput)?;
+    let mut req = Request::post(&u[url::Position::BeforePath..url::Position::AfterQuery])
+        .header(host_name, host)
         .header(UPGRADE, protocol)
         .header(CONNECTION, "Upgrade")
         .body(EmptyBody::new())
@@ -288,6 +292,16 @@ mod tests {
             // 22 is a TLS handshake record.
             assert_eq!(first.await.expect("in time"), Ok(22), "{route:?}");
         }
+    }
+
+    /// An upgrade request names its server as any other request does: the path as the target, and
+    /// the port in `Host`.
+    #[test]
+    fn an_upgrade_request_has_a_path_target_and_the_port_in_host() {
+        let req = make_upgrade_req(&url("http://h:8080/ts2021?a=b"), "p", None).unwrap();
+        assert_eq!(req.uri(), "/ts2021?a=b");
+        assert_eq!(req.headers()[HOST], "h:8080");
+        assert_eq!(req.headers()[UPGRADE], "p");
     }
 
     /// `collect_bytes_limited` must accept a body up to and including `max` bytes and reject anything
