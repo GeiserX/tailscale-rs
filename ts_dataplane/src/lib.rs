@@ -12,6 +12,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair};
 use ts_underlay_router as ur;
 
 pub mod async_tokio;
+pub mod drop_oldest;
 
 mod flowtrack;
 
@@ -6828,6 +6829,34 @@ mod tests {
             std::mem::take(&mut *seen_pongs.lock().unwrap()),
             vec![(PeerId(1), ping6.pong(0))]
         );
+    }
+
+    /// An injected packet leaves through the same transport queue as the overlay's own traffic: a
+    /// DERP region that cannot send keeps the newest ones, each with the time it was queued.
+    #[cfg(feature = "async_tokio")]
+    #[tokio::test]
+    async fn injected_packets_follow_the_limit_of_the_transport_queue() {
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let init = a.process_outbound(vec![mirror_test_datagram(b_addr)]);
+        let resp = b.process_inbound(over_paths(init.to_peers, usize::MAX));
+        drop(a.process_inbound(over_paths(resp.to_peers, usize::MAX)));
+
+        let dp = async_tokio::DataPlane::new(NodeKeyPair::new());
+        let (derp, mut queue, _up) = dp.new_drop_oldest_underlay_transport(32).await;
+        a.ur_out.table.insert(PeerId(1), derp);
+        *dp.inner().await = a;
+        let start = drop_oldest::Stamp::now();
+        for _ in 0..100 {
+            dp.inject_outbound(mirror_test_datagram(b_addr)).await;
+        }
+        drop(dp);
+        let mut kept = 0;
+        while let Some((queued, (peer, packets))) = queue.recv_queued().await {
+            assert_eq!(peer, PeerId(1));
+            assert!(queued > start);
+            kept += packets.len();
+        }
+        assert_eq!(kept, 32);
     }
 
     /// `build_icmp_echo_request` builds valid IPv4/IPv6 echo requests (refusing mixed families),

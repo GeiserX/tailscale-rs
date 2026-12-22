@@ -10,7 +10,10 @@ use kameo::{
 };
 use tokio::sync::mpsc;
 use ts_capabilityversion::CapabilityVersion;
-use ts_dataplane::{AdvertisementTarget, DiscoAdvertisementState};
+use ts_dataplane::{
+    AdvertisementTarget, DiscoAdvertisementState,
+    drop_oldest::{self, Stamp},
+};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 
@@ -342,34 +345,108 @@ impl UnderlayToDataplane {
 /// batch is taken (see [`PeerActivity`]).
 #[derive(Debug)]
 pub struct UnderlayFromDataplane {
-    rx: mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>)>,
+    rx: UnderlayQueue,
     activity: PeerActivity,
+}
+
+#[derive(Debug)]
+enum UnderlayQueue {
+    Unbounded(mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>)>),
+    DropOldest(drop_oldest::Receiver<PeerId, PacketMut>),
 }
 
 impl UnderlayFromDataplane {
     /// The next batch of packets to send to a peer, or `None` once the dataplane has gone away.
     /// Cancel-safe, like the channel it wraps.
     pub async fn recv(&mut self) -> Option<(PeerId, Vec<PacketMut>)> {
-        let (peer, packets) = self.rx.recv().await?;
+        Some(self.recv_queued().await?.1)
+    }
+
+    /// [`recv`](Self::recv), with the time the batch was queued. An unbounded queue does not keep
+    /// it and gives the present.
+    pub(crate) async fn recv_queued(&mut self) -> Option<(Stamp, (PeerId, Vec<PacketMut>))> {
+        let (at, (peer, packets)) = match &mut self.rx {
+            UnderlayQueue::Unbounded(rx) => {
+                let batch = rx.recv().await?;
+                (Stamp::now(), batch)
+            }
+            UnderlayQueue::DropOldest(rx) => rx.recv_queued().await?,
+        };
         self.activity.note(peer, &packets);
-        Some((peer, packets))
+        Some((at, (peer, packets)))
     }
 
     /// Whether the dataplane end has gone away.
     pub fn is_closed(&self) -> bool {
-        self.rx.is_closed()
+        match &self.rx {
+            UnderlayQueue::Unbounded(rx) => rx.is_closed(),
+            UnderlayQueue::DropOldest(rx) => rx.is_closed(),
+        }
     }
 
     /// Drop the batches queued now without sending them, and return how many there were. They are
     /// not noted as traffic: nothing was sent. Bounded by the queue's length when called, so a
     /// producer that keeps the queue busy cannot hold the caller here.
     pub(crate) fn discard_queued(&mut self) -> usize {
-        let backlog = self.rx.len();
-        let mut batches = 0;
-        while batches < backlog && self.rx.try_recv().is_ok() {
-            batches += 1;
+        match &mut self.rx {
+            UnderlayQueue::Unbounded(rx) => {
+                let backlog = rx.len();
+                let mut batches = 0;
+                while batches < backlog && rx.try_recv().is_ok() {
+                    batches += 1;
+                }
+                batches
+            }
+            UnderlayQueue::DropOldest(rx) => rx.discard_all(),
         }
-        batches
+    }
+
+    /// When the newest batch waiting here was queued; `None` if there is none, or for an unbounded
+    /// queue, which does not know.
+    pub(crate) fn newest_queued(&self) -> Option<Stamp> {
+        match &self.rx {
+            UnderlayQueue::Unbounded(_) => None,
+            UnderlayQueue::DropOldest(rx) => rx.newest(),
+        }
+    }
+
+    /// Drop the batches queued before `event`, not noted as traffic. An unbounded queue does not
+    /// know them and keeps them.
+    pub(crate) fn discard_queued_before(&mut self, event: Stamp) {
+        if let UnderlayQueue::DropOldest(rx) = &mut self.rx {
+            rx.discard_before(event);
+        }
+    }
+
+    /// Drop the batches that have waited for `age` or longer, not noted as traffic. An unbounded
+    /// queue does not know them and keeps them.
+    pub(crate) fn discard_queued_older(&mut self, age: std::time::Duration) {
+        if let UnderlayQueue::DropOldest(rx) = &mut self.rx {
+            rx.discard_older(age);
+        }
+    }
+
+    /// Wait until a batch queued after `after` (any, if `None`) is waiting here, and leave it
+    /// there, or until the dataplane is gone. Never ends for an unbounded queue. Cancel-safe.
+    pub(crate) async fn queued_after(&mut self, after: Option<Stamp>) {
+        match &mut self.rx {
+            UnderlayQueue::Unbounded(_) => std::future::pending().await,
+            UnderlayQueue::DropOldest(rx) => {
+                rx.queued_after(after).await;
+            }
+        }
+    }
+
+    /// Note what was queued after `after` (all, if `None`) as traffic before it is taken: a peer
+    /// that is being sent to is active also while the transport cannot send.
+    pub(crate) fn note_queued(&self, after: Option<Stamp>) {
+        if let UnderlayQueue::DropOldest(rx) = &self.rx {
+            rx.for_each_queued(|at, peer, packets| {
+                if after.is_none_or(|after| at > after) {
+                    self.activity.note(*peer, packets);
+                }
+            });
+        }
     }
 
     /// A receiver recording into `activity`, paired with its send half, for tests.
@@ -378,9 +455,24 @@ impl UnderlayFromDataplane {
         activity: PeerActivity,
     ) -> (Self, mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let rx = UnderlayQueue::Unbounded(rx);
+        (Self { rx, activity }, tx)
+    }
+
+    /// [`for_test`](Self::for_test) with the queue a DERP region has.
+    #[cfg(test)]
+    pub(crate) fn derp_for_test(
+        activity: PeerActivity,
+    ) -> (Self, drop_oldest::Sender<PeerId, PacketMut>) {
+        let (tx, rx) = drop_oldest::channel(DERP_QUEUE_PACKETS);
+        let rx = UnderlayQueue::DropOldest(rx);
         (Self { rx, activity }, tx)
     }
 }
+
+/// The packets a DERP region keeps queued while it cannot send (Go `derpWriteQueueDepth`,
+/// `wgengine/magicsock/derp.go:329`).
+const DERP_QUEUE_PACKETS: usize = 32;
 
 /// A peer's disco public key, learned from a TSMP disco-key advertisement it sent us inside the
 /// WireGuard tunnel (Go `packet.TSMPDiscoKeyAdvertisement`, upstream capability version 144).
@@ -477,7 +569,34 @@ impl DataplaneActor {
         (
             id,
             UnderlayFromDataplane {
-                rx,
+                rx: UnderlayQueue::Unbounded(rx),
+                activity: self.peer_activity.clone(),
+            },
+            UnderlayToDataplane {
+                tx,
+                activity: self.peer_activity.clone(),
+            },
+        )
+    }
+
+    /// Like [`new_underlay_transport`](Self::new_underlay_transport), for a DERP region: while the
+    /// region cannot send, its queue keeps the newest [`DERP_QUEUE_PACKETS`] packets.
+    #[message]
+    pub async fn new_derp_transport(
+        &self,
+    ) -> (
+        UnderlayTransportId,
+        UnderlayFromDataplane,
+        UnderlayToDataplane,
+    ) {
+        let (id, rx, tx) = self
+            .dataplane
+            .new_drop_oldest_underlay_transport(DERP_QUEUE_PACKETS)
+            .await;
+        (
+            id,
+            UnderlayFromDataplane {
+                rx: UnderlayQueue::DropOldest(rx),
                 activity: self.peer_activity.clone(),
             },
             UnderlayToDataplane {

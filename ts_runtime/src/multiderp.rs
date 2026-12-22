@@ -15,7 +15,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use kameo::{
@@ -25,10 +25,11 @@ use kameo::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::watch,
     task::{JoinHandle, JoinSet},
 };
 use ts_control::DerpRegion;
+use ts_dataplane::drop_oldest::{self, Stamp};
 use ts_derp::RegionId;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_magicsock::{DerpSource, MagicSock, RelayedDisco};
@@ -36,7 +37,7 @@ use ts_transport::{PeerId, UnderlayTransport, UnderlayTransportExt, UnderlayTran
 
 use crate::{
     Env, Error,
-    dataplane::{DataplaneActor, NewUnderlayTransport, UnderlayFromDataplane, UnderlayToDataplane},
+    dataplane::{DataplaneActor, NewDerpTransport, UnderlayFromDataplane, UnderlayToDataplane},
     derp_latency::DerpLatencyMeasurement,
     peer_tracker::{PeerDb, PeerState},
 };
@@ -133,15 +134,68 @@ pub struct Multiderp {
     /// Whether the host currently has any usable network interface (`LinkState.up`), mirroring
     /// Go's `Conn.networkUp` (`wgengine/magicsock/magicsock.go:243-246`). Defaults to `true`
     /// until `NetmonSupervisor` reports `LinkState { up: false }`.
-    network_up: watch::Sender<bool>,
+    network_up: watch::Sender<Link>,
     tasks: JoinSet<()>,
+}
+
+/// The state of the host's network, from [`LinkState`](crate::control_runner::LinkState).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Link {
+    /// Whether any network interface is usable.
+    up: bool,
+    /// When the network was last lost.
+    lost_at: Option<Stamp>,
+    /// When the network last came back.
+    back_at: Option<Stamp>,
+}
+
+impl Link {
+    /// The state before anything was reported.
+    const UP: Self = Self {
+        up: true,
+        lost_at: None,
+        back_at: None,
+    };
+
+    /// Take a report. Returns whether it changed anything.
+    fn update(&mut self, up: bool) -> bool {
+        if self.up == up {
+            return false;
+        }
+        self.up = up;
+        let now = Some(Stamp::now());
+        if up {
+            self.back_at = now;
+        } else {
+            self.lost_at = now;
+        }
+        true
+    }
+}
+
+/// Wait for the network to be lost or to come back, or pend forever if the sender was dropped.
+async fn link_changed(rx: &mut watch::Receiver<Link>) {
+    if rx.changed().await.is_err() {
+        std::future::pending().await
+    }
 }
 
 /// One rebind check broadcast from [`Multiderp::rebind_check`] to every active region task.
 #[derive(Clone, Debug, Default)]
 struct RebindSignal {
-    generation: u64,
+    /// When the rebind happened, `None` before the first one.
+    at: Option<Stamp>,
     local_ips: Option<Vec<IpAddr>>,
+}
+
+impl RebindSignal {
+    /// A rebind that happens now.
+    fn now(local_ips: Option<Vec<IpAddr>>) -> Self {
+        Self {
+            at: Some(Stamp::now()),
+            local_ips,
+        }
+    }
 }
 
 /// How long a surviving DERP connection gets to answer a post-rebind `Ping` before it is closed
@@ -197,13 +251,16 @@ struct RegionEntry {
     /// Sender for raw sealed disco frames (e.g. CallMeMaybe) to relay through this region's
     /// DERP client, keyed by the destination peer's node public key. Bounded; a dropped frame
     /// is retried on the next CallMeMaybe cadence.
-    disco_tx: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+    disco_tx: drop_oldest::Sender<NodePublicKey, Vec<u8>>,
     /// Whether the region has a connection as Go counts one (`activeDerp`,
     /// wgengine/magicsock/derp.go:391-437): from the moment one is wanted until it closes for lack
     /// of traffic. An attempt that failed and its backoff are part of it
     /// (wgengine/magicsock/derp.go:562-599), so only a task that waits for traffic clears this.
     connected: Arc<AtomicBool>,
 }
+
+/// The disco frames a region keeps queued while it cannot send; the oldest is dropped for a new one.
+const DISCO_QUEUE_FRAMES: usize = 8;
 
 impl Multiderp {
     /// Start the region's task, or bring a withdrawn one back, with `region`'s servers; a running
@@ -230,7 +287,7 @@ impl Multiderp {
             return true;
         }
 
-        let (transport_id, up, down) = match self.dataplane.ask(NewUnderlayTransport).await {
+        let (transport_id, up, down) = match self.dataplane.ask(NewDerpTransport).await {
             Ok(val) => val,
             Err(SendError::ActorNotRunning(..) | SendError::ActorStopped) => {
                 if !*shutdown.borrow() {
@@ -251,11 +308,12 @@ impl Multiderp {
             region: Some(region.clone()),
             withdrawals: 0,
             keys: self.keys.clone(),
+            changed_at: None,
         };
         let spawned_after = initial.withdrawals;
         let (config_tx, config_rx) = watch::channel(initial);
         let (home_derp_tx, home_derp_rx) = watch::channel(false);
-        let (disco_tx, disco_rx) = mpsc::channel::<(NodePublicKey, Vec<u8>)>(8);
+        let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
         let peer_db = self.peer_db.clone();
         let direct_sock = self.direct_sock.clone();
@@ -281,6 +339,7 @@ impl Multiderp {
                 rebind_check,
                 network_up,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |region, keys, queues| {
                 run_derp_once(
@@ -292,7 +351,9 @@ impl Multiderp {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
+                    &mut queues.network_up,
                     &mut queues.ever_connected,
+                    &mut queues.redial,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -330,6 +391,8 @@ struct RegionConfig {
     /// do, and the task reconnects under the new key. It survives a withdrawal, so a restored
     /// region connects with the current key.
     keys: Arc<NodeKeyPair>,
+    /// When the servers or the key last changed. What was queued before was for the old connection.
+    changed_at: Option<Stamp>,
 }
 
 /// Give the region `region`'s servers, restoring it if it was withdrawn. Returns whether the
@@ -339,6 +402,7 @@ fn configure_region(config: &watch::Sender<RegionConfig>, region: &DerpRegion) -
         let changed = current.region.as_ref() != Some(region);
         if changed {
             current.region = Some(region.clone());
+            current.changed_at = Some(Stamp::now());
         }
         changed
     })
@@ -350,6 +414,7 @@ fn rekey_region(config: &watch::Sender<RegionConfig>, keys: &Arc<NodeKeyPair>) -
         let changed = current.keys != *keys;
         if changed {
             current.keys = keys.clone();
+            current.changed_at = Some(Stamp::now());
         }
         changed
     })
@@ -379,7 +444,7 @@ struct RegionQueues {
     /// Whether the region is this node's home, which keeps its connection up while idle.
     home_derp: watch::Receiver<bool>,
     /// Disco frames to relay through the region.
-    disco: mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    disco: drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
     /// Runtime bus used to publish [`DerpRecvError`] when a DERP dial or connection fails
     /// (Go v1.106.0 `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588,
     /// derp/derphttp/derphttp_client.go:1195-1199).
@@ -389,7 +454,7 @@ struct RegionQueues {
     /// Whether the host currently has any usable network interface (`LinkState.up`), used to
     /// suppress ReSTUN and pause retries while the network is down (Go v1.106.0 `c.networkDown()`,
     /// wgengine/magicsock/derp.go:574-577).
-    network_up: watch::Receiver<bool>,
+    network_up: watch::Receiver<Link>,
     /// Sticky for the current `connect` run: set once any dial in this run completes a DERP
     /// handshake (which reads the server's `ServerInfo` frame; Go resets backoff on every received
     /// frame, `runDerpReader`, wgengine/magicsock/derp.go:599). Reset before each run by
@@ -397,21 +462,101 @@ struct RegionQueues {
     /// so if an earlier connection in this run worked and a later redial fails, `region_worker`
     /// still resets the reconnect backoff to the bottom of the schedule.
     ever_connected: bool,
+    /// What decides when the region is dialed again.
+    redial: Redial,
 }
 
 impl RegionQueues {
-    /// Drop the packets and disco frames queued now, and return how many of each there were. No
-    /// more than that: a busy producer cannot hold the drain.
-    fn discard_queued(&mut self) -> (usize, usize) {
-        let packets = self.up.discard_queued();
-        let backlog = self.disco.len();
-        let mut frames = 0;
-        while frames < backlog && self.disco.try_recv().is_ok() {
-            frames += 1;
+    /// Forget that the region was in use before `event`, which closed it on purpose as Go does
+    /// (`closeDerpLocked`), so only home, or a send after `event`, dials it again. What was queued
+    /// before for a region that is not home goes with it.
+    fn forget_use_before(&mut self, event: Option<Stamp>) {
+        let Some(event) = event else { return };
+        if !*self.home_derp.borrow() {
+            self.up.discard_queued_before(event);
+            self.disco.discard_before(event);
         }
-        (packets, frames)
+        self.redial.forget_before(event);
+    }
+
+    /// Forget the sends from before the network was last lost: Go closes every region then, and
+    /// only home, or a new send, dials again (`SetNetworkUp`,
+    /// `wgengine/magicsock/magicsock.go:2841-2859`).
+    fn forget_use_before_network_loss(&mut self) {
+        let Some(lost_at) = self.network_up.borrow().lost_at else {
+            return;
+        };
+        self.up.discard_queued_before(lost_at);
+        self.disco.discard_before(lost_at);
+        self.redial.forget_before(lost_at);
     }
 }
+
+/// Wait until something queued after `after` (anything, if `None`) waits to be sent through the
+/// region, or until the dataplane is gone.
+async fn queued_after(
+    up: &mut UnderlayFromDataplane,
+    disco: &mut drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
+    after: Option<Stamp>,
+) {
+    tokio::select! {
+        _ = up.queued_after(after) => {}
+        true = disco.queued_after(after) => {}
+    }
+}
+
+/// What decides when a region is dialed again.
+#[derive(Debug, Default)]
+struct Redial {
+    /// When this node last sent something through the region: Go's `activeDerp.lastWrite`
+    /// (`wgengine/magicsock/derp.go:413-430`), the time a packet was queued, not the time it was
+    /// taken from the queue. It outlives a failed dial or a lost connection, so a region that is
+    /// not home keeps redialing until [`DERP_INACTIVE_CLEANUP`] has passed since. `None` when no
+    /// connection is wanted: nothing was sent yet, or the last one was closed on purpose (idle, a
+    /// rebind, a configuration change) or with the network, which in Go forgets the region.
+    last_write: Option<Stamp>,
+    /// When the last dial started.
+    last_dial: Option<Stamp>,
+    /// When the last dial connected, `None` if it did not.
+    connected_at: Option<tokio::time::Instant>,
+}
+
+impl Redial {
+    /// Something was sent through the region, queued at `at`.
+    fn wrote(&mut self, at: Stamp) {
+        self.last_write = self.last_write.max(Some(at));
+    }
+
+    /// Forget a send from before `event`.
+    fn forget_before(&mut self, event: Stamp) {
+        self.last_write = self.last_write.filter(|at| *at >= event);
+    }
+
+    /// Whether the region was sent through within [`DERP_INACTIVE_CLEANUP`].
+    fn in_use(&self) -> bool {
+        self.last_write.is_some_and(|at| !expired(at))
+    }
+}
+
+/// Whether something queued at `at` has waited too long to be sent, or to keep a region in use.
+fn expired(at: Stamp) -> bool {
+    at.at.elapsed() >= DERP_INACTIVE_CLEANUP
+}
+
+/// The least time between two dials of a region when a send, or the loss of a connection that
+/// worked, asks for the next one.
+///
+/// Go has no such floor. A send dials at once (`derp/derphttp/derphttp_client.go:1008-1015`), and a
+/// connection that worked starts the backoff over, so a server that closes right after the handshake
+/// is dialed about a hundred times a second.
+const DERP_REDIAL_FLOOR: Duration = Duration::from_millis(500);
+
+/// How long a region that is not home keeps its connection, or keeps redialing, after the last
+/// send through it (Go `derpInactiveCleanupTime`, `wgengine/magicsock/derp.go:1077-1080`).
+///
+/// A shorter value tears down and redials a relay that carries bursty traffic (idle SSH,
+/// heartbeats), which delays the next packet and differs on the wire from a stock client.
+const DERP_INACTIVE_CLEANUP: Duration = Duration::from_secs(60);
 
 /// One region's task: runs `connect` (one connection's lifetime, [`run_derp_once`]) with the
 /// region's current servers, reconnecting with backoff, until shutdown or until the dataplane goes.
@@ -441,7 +586,9 @@ async fn region_worker(
         if current.region.is_some() && current.withdrawals != connected_after {
             // Withdrawn since the last connection, and restored, perhaps in the same change: the
             // traffic queued meanwhile was routed to a withdrawn region.
-            let (packets, frames) = queues.discard_queued();
+            // What is queued now, no more: the drain cannot be held by a busy producer.
+            let packets = queues.up.discard_queued();
+            let frames = queues.disco.discard_all();
             tracing::debug!(
                 region_id = %id,
                 packets,
@@ -476,6 +623,10 @@ async fn region_worker(
             continue;
         };
 
+        // A changed region that is not home waits for its next send, as Go forgets a redefined
+        // region and, on a new key, every region. That send may already be queued.
+        queues.forget_use_before(current.changed_at);
+        queues.forget_use_before_network_loss();
         let mut config = queues.config.clone();
         let mut shutdown = queues.shutdown.clone();
         queues.ever_connected = false;
@@ -522,7 +673,7 @@ async fn region_worker(
                     backoff.reset();
                     continue;
                 }
-                if !*queues.network_up.borrow() {
+                if !queues.network_up.borrow().up {
                     tracing::debug!(
                         error = %e,
                         region_id = %id,
@@ -535,8 +686,10 @@ async fn region_worker(
                     // (magicsock.go:2841-2859) — ours pauses the region worker until `LinkState`
                     // reports the link up (draining queued packets like Go's `derp.go:340`) and
                     // leaves any already-healthy connection open while the link is reported down.
+                    // As in Go, a region that is not home then waits for a new send.
+                    queues.redial.last_write = None;
                     let mut exit = false;
-                    while !*queues.network_up.borrow_and_update() {
+                    while !queues.network_up.borrow_and_update().up {
                         tokio::select! {
                             biased;
                             _ = queues.shutdown.changed() => {
@@ -576,13 +729,10 @@ async fn region_worker(
                     }
                     // The select above looks at the link first, so what was queued just before the
                     // link came back is still here.
-                    let (packets, frames) = queues.discard_queued();
-                    tracing::trace!(
-                        region_id = %id,
-                        packets,
-                        frames,
-                        "dropped what was queued while network was down"
-                    );
+                    if let Some(back_at) = queues.network_up.borrow().back_at {
+                        queues.up.discard_queued_before(back_at);
+                        queues.disco.discard_before(back_at);
+                    }
                     continue;
                 }
                 // A failed DERP dial or a broken DERP connection may mean our network conditions
@@ -597,7 +747,15 @@ async fn region_worker(
                         "publishing derp receive error for ReSTUN",
                     );
                 }
-                let delay = backoff.next_delay(&mut rand::rng());
+                let now = tokio::time::Instant::now();
+                let last_dial = queues.redial.last_dial.unwrap_or_else(Stamp::now);
+                let connected_at = queues.redial.connected_at;
+                let floor = connected_at.unwrap_or(last_dial.at) + DERP_REDIAL_FLOOR;
+                let mut retry_at = now + backoff.next_delay(&mut rand::rng());
+                if connected_at.is_some() {
+                    retry_at = retry_at.max(floor);
+                }
+                let delay = retry_at.duration_since(now);
                 tracing::error!(
                     error = %e,
                     region_id = %id,
@@ -614,11 +772,23 @@ async fn region_worker(
                         backoff.reset();
                     }
                     // A network rebind: reset backoff and redial at once rather than waiting out
-                    // failures accumulated on the old network.
+                    // failures accumulated on the old network. Only home redials: Go closes a
+                    // region with no local address and reconnects it only if it is home
+                    // (`maybeCloseDERPsOnRebind`, wgengine/magicsock/derp.go:915-956).
                     _ = next_rebind_signal(&mut queues.rebind_check) => {
+                        let rebound_at = queues.rebind_check.borrow().at;
+                        queues.forget_use_before(rebound_at);
                         backoff.reset();
                     }
-                    _ = tokio::time::sleep(delay) => {}
+                    // The network was lost, so the next turn forgets the sends from before, or it
+                    // is back.
+                    _ = link_changed(&mut queues.network_up) => backoff.reset(),
+                    // A new send dials at once in Go, whatever the backoff.
+                    _ = async {
+                        queued_after(&mut queues.up, &mut queues.disco, Some(last_dial)).await;
+                        tokio::time::sleep_until(floor).await;
+                    } => {}
+                    _ = tokio::time::sleep_until(retry_at) => {}
                 }
             }
         }
@@ -751,7 +921,7 @@ impl Multiderp {
     ///
     /// Wakes the region's connection if it is not currently established (the queued frame counts
     /// as activity). If the region is unknown (not in the last derp map) the frame is dropped with
-    /// a warning. A full per-region queue also drops the frame; it is retried on the next cadence.
+    /// a warning. A full per-region queue drops its oldest frame; it is retried on the next cadence.
     #[message]
     pub async fn send_disco(&mut self, peer: NodePublicKey, region: RegionId, frame: Vec<u8>) {
         let Some(region_info) = self.regions.get(&region).cloned() else {
@@ -767,8 +937,14 @@ impl Multiderp {
             return;
         };
 
-        if let Err(e) = entry.disco_tx.try_send((peer, frame)) {
-            tracing::trace!(error = %e, region_id = %region, "disco relay queue full or closed, dropping frame");
+        match entry.disco_tx.send((peer, vec![frame])) {
+            Ok(0) => {}
+            Ok(_) => {
+                tracing::trace!(region_id = %region, "disco relay queue full, dropped its oldest frame");
+            }
+            Err(_) => {
+                tracing::trace!(region_id = %region, "disco relay queue closed, dropping frame");
+            }
         }
     }
 
@@ -781,10 +957,8 @@ impl Multiderp {
     /// active connection is probed with a 3 s DERP ping and closed if it does not answer.
     #[message]
     pub fn rebind_check(&self, local_ips: Option<Vec<IpAddr>>) {
-        self.rebind_check.send_modify(|sig| {
-            sig.generation = sig.generation.wrapping_add(1);
-            sig.local_ips = local_ips;
-        });
+        self.rebind_check
+            .send_modify(|sig| *sig = RebindSignal::now(local_ips));
     }
 }
 
@@ -950,42 +1124,70 @@ impl ts_transport::PeerLookup<NodePublicKey, PeerId> for PeerDbLookup<'_> {
     }
 }
 
-/// Wait until a connection is wanted: at once for the home region, which stays up, else for the
-/// first packet or disco frame to relay, which it returns to send first. Go dials the home region
-/// when it rekeys (`startDerpHomeConnectLocked`) and the others on their next send.
+/// Wait until a connection is wanted: at once for the home region, which stays up, and for one
+/// sent through within [`DERP_INACTIVE_CLEANUP`], else for the first packets or disco frames to
+/// relay. Go dials the home region when it rekeys (`startDerpHomeConnectLocked`) and the others on
+/// their next send, and then redials either after a failure for as long as the region is in
+/// `activeDerp` (`runDerpReader`, `wgengine/magicsock/derp.go:535-600`).
+///
+/// What is queued counts from the time it was queued. It stays queued for the connection, unless it
+/// is older than that window. While the network is down nothing is dialed and what is queued is
+/// dropped, as Go refuses the sends (`derpWriteChanForRegion`,
+/// `wgengine/magicsock/derp.go:339-342`).
+///
+/// `connected` says that a connection is wanted: it is cleared only while this waits. Also returns
+/// when the dataplane is gone.
 async fn wait_to_dial(
     home_derp_rx: &mut watch::Receiver<bool>,
     from_dataplane: &mut UnderlayFromDataplane,
-    disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
-) -> (
-    Option<(PeerId, Vec<ts_packet::PacketMut>)>,
-    Option<(NodePublicKey, Vec<u8>)>,
+    disco_rx: &mut drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
+    network_up: &mut watch::Receiver<Link>,
+    redial: &mut Redial,
+    connected: &AtomicBool,
 ) {
-    let mut pending = None;
-    let mut pending_disco = None;
-
     tracing::trace!("waiting for packet activity or for this to become home derp");
-
-    while !*home_derp_rx.borrow_and_update() {
+    loop {
+        if network_up.borrow_and_update().up {
+            discard_expired(from_dataplane, disco_rx);
+            from_dataplane.note_queued(redial.last_dial);
+            if let Some(at) = from_dataplane.newest_queued().max(disco_rx.newest()) {
+                redial.wrote(at);
+            }
+            if *home_derp_rx.borrow_and_update() || redial.in_use() {
+                break;
+            }
+        } else {
+            from_dataplane.discard_queued();
+            disco_rx.discard_all();
+            redial.last_write = None;
+        }
+        if from_dataplane.is_closed() {
+            break;
+        }
+        connected.store(false, Ordering::Relaxed);
         tokio::select! {
             _ = home_derp_rx.changed() => {
                 tracing::trace!(is_home_derp = *home_derp_rx.borrow());
-            },
-
-            from_net = from_dataplane.recv() => {
-                tracing::trace!("received packet to send");
-                pending = from_net;
-                break;
             }
-
-            disco = disco_rx.recv() => {
-                tracing::trace!("received disco frame to relay, waking connection");
-                pending_disco = disco;
-                break;
-            }
+            _ = link_changed(network_up) => {}
+            _ = queued_after(from_dataplane, disco_rx, None) => {}
         }
     }
-    (pending, pending_disco)
+    connected.store(true, Ordering::Relaxed);
+    let now = Stamp::now();
+    // Go stamps a region when it starts it, home included.
+    redial.last_write.get_or_insert(now);
+    redial.last_dial = Some(now);
+    redial.connected_at = None;
+}
+
+/// Drop what has waited too long to be sent.
+fn discard_expired(
+    from_dataplane: &mut UnderlayFromDataplane,
+    disco_rx: &mut drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
+) {
+    from_dataplane.discard_queued_older(DERP_INACTIVE_CLEANUP);
+    disco_rx.discard_older(DERP_INACTIVE_CLEANUP);
 }
 
 #[tracing::instrument(skip_all, fields(region_id = %id), name = "derp runner")]
@@ -997,9 +1199,11 @@ async fn run_derp_once(
     to_dataplane: &UnderlayToDataplane,
     from_dataplane: &mut UnderlayFromDataplane,
     home_derp_rx: &mut watch::Receiver<bool>,
-    disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    disco_rx: &mut drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
     rebind_check: &mut watch::Receiver<RebindSignal>,
+    network_up: &mut watch::Receiver<Link>,
     ever_connected: &mut bool,
+    redial: &mut Redial,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
@@ -1013,7 +1217,9 @@ async fn run_derp_once(
         home_derp_rx,
         disco_rx,
         rebind_check,
+        network_up,
         ever_connected,
+        redial,
         peer_db,
         direct_sock,
         observed_routes,
@@ -1086,9 +1292,11 @@ async fn run_derp_once_with<C, Fut>(
     to_dataplane: &UnderlayToDataplane,
     from_dataplane: &mut UnderlayFromDataplane,
     home_derp_rx: &mut watch::Receiver<bool>,
-    disco_rx: &mut mpsc::Receiver<(NodePublicKey, Vec<u8>)>,
+    disco_rx: &mut drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
     rebind_check: &mut watch::Receiver<RebindSignal>,
+    network_up: &mut watch::Receiver<Link>,
     ever_connected: &mut bool,
+    redial: &mut Redial,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
@@ -1099,33 +1307,21 @@ where
     C: DerpSession,
     Fut: Future<Output = Result<C, ts_derp::Error>>,
 {
-    // A non-home DERP connection is closed after this long without activity, matching wireguard-go's
-    // `derpInactiveCleanupTime = 60 * time.Second` (wgengine/magicsock/derp.go). A shorter value tears
-    // down + re-dials a non-home relay carrying bursty/intermittent traffic (gaps of 10-60s — idle
-    // SSH, heartbeats, slow interactive sessions), adding reconnect latency on the next packet and a
-    // distinguishable on-wire teardown cadence vs a stock client that holds for 60s. The home region
-    // is never subject to this (the timeout is only armed when `!home_derp`).
-    const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
-
-    // The wait below, which also keeps `connected`: only while nothing wants the region is there no
-    // connection.
-    let wait_to_dial = async |home: &mut _, up: &mut _, disco: &mut _| {
-        let mut wait = std::pin::pin!(wait_to_dial(home, up, disco));
-        let wanted = match futures::FutureExt::now_or_never(wait.as_mut()) {
-            Some(wanted) => wanted,
-            None => {
-                connected.store(false, Ordering::Relaxed);
-                wait.await
-            }
-        };
-        connected.store(true, Ordering::Relaxed);
-        wanted
-    };
-
     loop {
-        let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
+        wait_to_dial(
+            home_derp_rx,
+            from_dataplane,
+            disco_rx,
+            network_up,
+            redial,
+            connected,
+        )
+        .await;
+        if from_dataplane.is_closed() {
+            return Ok(());
+        }
 
-        // Snapshot the current rebind generation before dialing: a rebind that arrives *during*
+        // Mark the last rebind as seen before dialing: a rebind that arrives *during*
         // the dial will still fire `rebind_check.changed()` once we enter the session loop so a
         // socket opened on the old interface is checked right away, whereas an earlier rebind
         // while parked in `wait_to_dial` does not trigger a spurious check on a fresh connection.
@@ -1142,6 +1338,7 @@ where
         // off from the bottom of the schedule even if a later inner-loop redial fails (Go
         // derp.go:599).
         *ever_connected = true;
+        redial.connected_at = Some(tokio::time::Instant::now());
         let mut is_home = *home_derp_rx.borrow_and_update();
         if is_home {
             // Go v1.106.0 derp/derphttp/derphttp_client.go:482-487,643-648:
@@ -1150,25 +1347,20 @@ where
         }
         let transport = client.clone().with_key_lookup(PeerDbLookup(peer_db));
 
-        if let Some(pending) = pending {
-            tracing::trace!("sending queued packet");
-            transport.send([pending]).await?;
-        }
-
-        if let Some((node_key, frame)) = pending_disco {
-            tracing::trace!("relaying queued disco frame");
-            client.send_one(node_key, &frame).await?;
-        }
-
-        let mut last_activity = Instant::now();
         let mut rebind_ping: Option<AbortOnDrop<Result<(), ts_derp::Error>>> = None;
         let mut rebind_ping_needed = false;
 
         loop {
             let span = tracing::trace_span!("derp_loop");
 
-            let inactivity_timeout =
-                (!*home_derp_rx.borrow()).then(|| last_activity + INACTIVITY_TIMEOUT);
+            // Only sends count, as in Go's `cleanStaleDerp`: what a peer sends us through a region
+            // does not keep this node connected to it (wgengine/magicsock/derp.go:997-1027).
+            // The handshake can take that long too: then this closes at once, unless something newer
+            // is queued.
+            let inactivity_timeout = redial
+                .last_write
+                .filter(|_| !*home_derp_rx.borrow())
+                .map(|at| at.at + DERP_INACTIVE_CLEANUP);
 
             tokio::select! {
                 event = client.recv_event() => {
@@ -1212,8 +1404,6 @@ where
                             }
                         }
                         ts_derp::RecvEvent::Packet(derp_node_src, pkt) => {
-                            last_activity = Instant::now();
-
                             let Some(peer_id) = peer_id_for_node_key(peer_db, derp_node_src) else {
                                 continue;
                             };
@@ -1243,6 +1433,7 @@ where
                             // the one the ping arrived on — upstream answers on the same DERP address.
                             for (to, frame) in replies {
                                 tracing::trace!(parent: &span, %peer_id, "relaying disco reply over derp");
+                                redial.wrote(Stamp::now());
                                 client.send_one(to, &frame).await?;
                             }
 
@@ -1260,33 +1451,42 @@ where
                     }
                 },
 
-                disco = disco_rx.recv() => {
-                    last_activity = Instant::now();
-
-                    let Some((node_key, frame)) = disco else {
+                disco = disco_rx.recv_queued() => {
+                    let Some((at, (node_key, frames))) = disco else {
                         tracing::warn!(parent: &span, "disco relay queue closed");
                         break;
                     };
 
+                    if expired(at) {
+                        continue;
+                    }
                     tracing::trace!(parent: &span, "relaying disco frame over derp");
-                    client.send_one(node_key, &frame).await?;
+                    redial.wrote(at);
+                    for frame in frames {
+                        client.send_one(node_key, &frame).await?;
+                    }
                 },
 
-                from_net = from_dataplane.recv() => {
-                    last_activity = Instant::now();
-
-                    let Some(from_net) = from_net else {
+                from_net = from_dataplane.recv_queued() => {
+                    let Some((at, from_net)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
                         break;
                     };
 
+                    if expired(at) {
+                        continue;
+                    }
                     tracing::trace!(parent: &span, peer = %from_net.0, packets = from_net.1.len(), "packets to derp server");
 
+                    redial.wrote(at);
                     transport.send([from_net]).await?;
                 },
 
                 _ = option_timeout(inactivity_timeout) => {
-                    if !*home_derp_rx.borrow() {
+                    if !*home_derp_rx.borrow()
+                        && from_dataplane.newest_queued().is_none()
+                        && disco_rx.newest().is_none()
+                    {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
                         break;
                     }
@@ -1369,6 +1569,10 @@ where
                 },
             }
         }
+        // Every way out of the session loop above closes the connection on purpose. Go then forgets
+        // the region (`closeDerpLocked`), so only home, or a new send, dials it again. A lost
+        // connection returns an error instead and keeps `last_write`.
+        redial.last_write = None;
     }
 }
 
@@ -1432,9 +1636,9 @@ async fn demux_relayed_disco(
     demux
 }
 
-async fn option_timeout(duration: Option<Instant>) {
+async fn option_timeout(duration: Option<tokio::time::Instant>) {
     match duration {
-        Some(dur) => tokio::time::sleep_until(dur.into()).await,
+        Some(dur) => tokio::time::sleep_until(dur).await,
         None => core::future::pending().await,
     }
 }
@@ -1483,7 +1687,7 @@ impl kameo::Actor for Multiderp {
         });
 
         let (rebind_check, _) = watch::channel(RebindSignal::default());
-        let (network_up, _) = watch::channel(true);
+        let (network_up, _) = watch::channel(Link::UP);
 
         Ok(Self {
             keys: Arc::new(env.keys.node_keys.clone()),
@@ -1511,7 +1715,7 @@ impl Message<crate::control_runner::LinkState> for Multiderp {
         msg: crate::control_runner::LinkState,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        self.network_up.send_replace(msg.up);
+        self.network_up.send_if_modified(|link| link.update(msg.up));
     }
 }
 
@@ -1707,11 +1911,19 @@ impl Message<DerpLatencyMeasurement> for Multiderp {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
     use ts_keys::DiscoPrivateKey;
     use ts_packet::PacketMut;
     use ts_transport::BatchRecvIter;
 
     use super::*;
+
+    /// No network from the start.
+    const OFFLINE: Link = Link {
+        up: false,
+        lost_at: None,
+        back_at: None,
+    };
 
     /// Review 88 H7 (design §2d.5, the DERP clear): a DERP map that no longer has a region
     /// withdraws it, an empty map withdraws every one, and a later map that restores it brings the
@@ -1802,11 +2014,11 @@ mod tests {
     struct TestWorker {
         config: watch::Sender<RegionConfig>,
         home: watch::Sender<bool>,
-        route: mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>,
+        route: drop_oldest::Sender<PeerId, PacketMut>,
         dials: mpsc::UnboundedReceiver<String>,
         sent: mpsc::UnboundedReceiver<(String, PeerId)>,
         _shutdown: watch::Sender<bool>,
-        _disco: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+        _disco: drop_oldest::Sender<NodePublicKey, Vec<u8>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -1816,14 +2028,15 @@ mod tests {
                 region: Some(region_on(7, host)),
                 withdrawals: 0,
                 keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
             });
             let spawned_after = config_rx.borrow().withdrawals;
             let (home, home_rx) = watch::channel(true);
             let (shutdown, shutdown_rx) = watch::channel(false);
             let activity = crate::dataplane::PeerActivity::default();
-            let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
-            let (disco, disco_rx) = mpsc::channel(8);
+            let (disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
             let (dial_tx, dials) = mpsc::unbounded_channel::<String>();
             let (sent_tx, sent) = mpsc::unbounded_channel::<(String, PeerId)>();
             let task = tokio::spawn(region_worker(
@@ -1838,8 +2051,9 @@ mod tests {
                     disco: disco_rx,
                     recv_error_env: None,
                     rebind_check: watch::channel(RebindSignal::default()).1,
-                    network_up: watch::channel(true).1,
+                    network_up: watch::channel(Link::UP).1,
                     ever_connected: false,
+                    redial: Redial::default(),
                 },
                 async move |region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                     let host = region.servers[0].hostname.clone();
@@ -3011,13 +3225,14 @@ mod tests {
             region: Some(region_on(7, "derp.example.com")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home, home_rx) = watch::channel(true);
         let (_shutdown, shutdown_rx) = watch::channel(false);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco, disco_rx) = mpsc::channel(8);
+        let (_disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         // When each run of `connect` started, and when each failed run ended.
         let (starts_tx, mut starts) = mpsc::unbounded_channel::<tokio::time::Instant>();
         let (ends_tx, mut ends) = mpsc::unbounded_channel::<tokio::time::Instant>();
@@ -3034,8 +3249,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 starts_tx.send(tokio::time::Instant::now()).ok();
@@ -3152,14 +3368,15 @@ mod tests {
             region: Some(region_on(7, "derp.example.com")),
             withdrawals: 0,
             keys: old.clone(),
+            changed_at: None,
         });
         let spawned_after = config_rx.borrow().withdrawals;
         let (_home, home_rx) = watch::channel(true);
         let (_shutdown, shutdown_rx) = watch::channel(false);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco, disco_rx) = mpsc::channel(8);
+        let (_disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         // `(key, peer)` for each batch a connection took off the queue, and for each it sent.
         let (dial_tx, mut dials) = mpsc::unbounded_channel::<NodePublicKey>();
         let (taken_tx, mut taken) = mpsc::unbounded_channel::<(NodePublicKey, PeerId)>();
@@ -3178,8 +3395,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             {
                 let (gate, writer_gone) = (gate.clone(), writer_gone.clone());
@@ -3263,10 +3481,10 @@ mod tests {
     /// connection makes before it dials, then reports `(key, whether a frame woke it)` and parks.
     struct SeamRegion {
         config: watch::Sender<RegionConfig>,
-        route: tokio::sync::mpsc::UnboundedSender<(PeerId, Vec<ts_packet::PacketMut>)>,
+        route: drop_oldest::Sender<PeerId, ts_packet::PacketMut>,
         dials: mpsc::UnboundedReceiver<(NodePublicKey, bool)>,
         _home: watch::Sender<bool>,
-        _disco: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+        _disco: drop_oldest::Sender<NodePublicKey, Vec<u8>>,
         _shutdown: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -3276,13 +3494,14 @@ mod tests {
             region: Some(region_on(7, "derp.example.com")),
             withdrawals: 0,
             keys: keys.clone(),
+            changed_at: None,
         });
         let (home_tx, home_rx) = watch::channel(home);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (disco, disco_rx) = mpsc::channel(8);
+        let (disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (dial_tx, dials) = mpsc::unbounded_channel();
         let task = tokio::spawn(region_worker(
             region_id(7),
@@ -3296,15 +3515,22 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, keys: &NodeKeyPair, queues: &mut RegionQueues| {
-                let (packet, disco) =
-                    wait_to_dial(&mut queues.home_derp, &mut queues.up, &mut queues.disco).await;
-                dial_tx
-                    .send((keys.public, packet.is_some() || disco.is_some()))
-                    .ok();
+                wait_to_dial(
+                    &mut queues.home_derp,
+                    &mut queues.up,
+                    &mut queues.disco,
+                    &mut queues.network_up,
+                    &mut queues.redial,
+                    &AtomicBool::new(false),
+                )
+                .await;
+                let queued = queues.up.newest_queued().is_some() || queues.disco.newest().is_some();
+                dial_tx.send((keys.public, queued)).ok();
                 std::future::pending().await
             },
         ));
@@ -3386,18 +3612,19 @@ mod tests {
         let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
         let (_home_tx, home_rx) = watch::channel(None);
         let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
-        let (transport_id, _up, _down) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let (transport_id, _up, _down) = dataplane.ask(NewDerpTransport).await.unwrap();
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
 
         let (config, config_rx) = watch::channel(RegionConfig {
             region: Some(region_on(7, "derp.example.com")),
             withdrawals: 0,
             keys: Arc::new(old.clone()),
+            changed_at: None,
         });
         let (home_tx, home_derp) = watch::channel(true);
-        let (disco_tx, disco) = mpsc::channel(8);
+        let (disco_tx, disco) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (taken_tx, mut taken) = mpsc::unbounded_channel::<NodePublicKey>();
         let (dial_tx, mut dials) = mpsc::unbounded_channel::<NodePublicKey>();
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -3413,8 +3640,9 @@ mod tests {
                 disco,
                 recv_error_env: None,
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             {
                 let gate = gate.clone();
@@ -3507,12 +3735,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
         let mut run = 0u32;
         let task = tokio::spawn(region_worker(
@@ -3527,8 +3756,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 run += 1;
@@ -3565,6 +3795,586 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    /// A session for the redial tests: receives one packet every 10 s, or fails its first read.
+    struct ChattySession {
+        lost: bool,
+        /// How long a send takes.
+        send: Duration,
+        sent: mpsc::UnboundedSender<Sent>,
+        closed: mpsc::UnboundedSender<tokio::time::Instant>,
+    }
+
+    /// What [`ChattySession`] sent: the first byte of a packet or of a disco frame.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Packet(u8),
+        Disco(u8),
+    }
+
+    impl Drop for ChattySession {
+        fn drop(&mut self) {
+            self.closed.send(tokio::time::Instant::now()).ok();
+        }
+    }
+
+    impl UnderlayTransport for ChattySession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            tokio::time::sleep(self.send).await;
+            for (_, packets) in packet_batch.batch_iter() {
+                for packet in packets {
+                    self.sent.send(Sent::Packet(packet.as_ref()[0])).ok();
+                }
+            }
+            Ok(())
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            std::future::pending::<
+                [Result<(NodePublicKey, [ts_packet::PacketMut; 0]), ts_derp::Error>; 0],
+            >()
+            .await
+        }
+    }
+
+    impl DerpSession for ChattySession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn send_one(&self, _to: NodePublicKey, msg: &[u8]) -> Result<(), ts_derp::Error> {
+            self.sent.send(Sent::Disco(msg[0])).ok();
+            Ok(())
+        }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            if self.lost {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(ts_derp::RecvEvent::Packet(
+                NodeKeyPair::new().public,
+                ts_packet::PacketMut::from(&[4u8; 32][..]),
+            ))
+        }
+    }
+
+    /// What a dial of [`redial_region`] does.
+    #[derive(Clone, Copy)]
+    enum Dial {
+        Refused,
+        LostAtOnce,
+        StaysUp,
+        /// The handshake takes this long, then it stays up.
+        Slow(Duration),
+        /// It stays up, and each send takes this long.
+        SlowSends(Duration),
+    }
+
+    /// A region that is not home, run by the real [`region_worker`] and [`run_derp_once_with`].
+    struct RedialRegion {
+        config: watch::Sender<RegionConfig>,
+        route: drop_oldest::Sender<PeerId, ts_packet::PacketMut>,
+        dials: mpsc::UnboundedReceiver<tokio::time::Instant>,
+        closes: mpsc::UnboundedReceiver<tokio::time::Instant>,
+        /// The peer that packets go to.
+        peer: PeerId,
+        sent: mpsc::UnboundedReceiver<Sent>,
+        rebind: watch::Sender<RebindSignal>,
+        link: watch::Sender<Link>,
+        home: watch::Sender<bool>,
+        disco: drop_oldest::Sender<NodePublicKey, Vec<u8>>,
+        _shutdown: watch::Sender<bool>,
+        _tasks: JoinSet<()>,
+    }
+
+    impl RedialRegion {
+        fn send(&self) {
+            self.queue(Sent::Packet(0));
+        }
+
+        fn queue(&self, what: Sent) {
+            match what {
+                Sent::Packet(n) => {
+                    let packet = PacketMut::from(&[n][..]);
+                    self.route.send((self.peer, vec![packet])).unwrap();
+                }
+                Sent::Disco(n) => {
+                    let to = NodeKeyPair::new().public;
+                    self.disco.send((to, vec![vec![n]])).unwrap();
+                }
+            }
+        }
+
+        /// What was sent until now.
+        fn sent(&mut self) -> Vec<Sent> {
+            std::iter::from_fn(|| self.sent.try_recv().ok()).collect()
+        }
+
+        /// The dials made in the next `span` of (paused) time.
+        async fn dials_within(&mut self, span: Duration) -> Vec<tokio::time::Instant> {
+            tokio::time::sleep(span).await;
+            std::iter::from_fn(|| self.dials.try_recv().ok()).collect()
+        }
+    }
+
+    fn redial_region(dial: Dial) -> RedialRegion {
+        let (config, config_rx) = watch::channel(RegionConfig {
+            region: Some(region_on(7, "derp.example.com")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
+        });
+        let (home, home_rx) = watch::channel(false);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (rebind, rebind_rx) = watch::channel(RebindSignal::default());
+        let (link, link_rx) = watch::channel(Link::UP);
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, received) = UnderlayToDataplane::for_test(activity);
+        let (disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (dial_tx, dials) = mpsc::unbounded_channel();
+        let (closed, closes) = mpsc::unbounded_channel();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let mut peer_db = PeerDb::default();
+        let peer = peer_db.upsert(&relay_peer(NodeKeyPair::new().public));
+        let peer_db = RwLock::new(Some(Arc::new(peer_db)));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            // Kept so the worker sees its receive channel open.
+            let _received = received;
+            region_worker(
+                region_id(7),
+                RegionQueues {
+                    spawned_after: 0,
+                    config: config_rx,
+                    shutdown: shutdown_rx,
+                    up,
+                    down,
+                    home_derp: home_rx,
+                    disco: disco_rx,
+                    recv_error_env: None,
+                    rebind_check: rebind_rx,
+                    network_up: link_rx,
+                    ever_connected: false,
+                    redial: Redial::default(),
+                },
+                async move |_: &DerpRegion, _: &NodeKeyPair, queues: &mut RegionQueues| {
+                    run_derp_once_with(
+                        region_id(7),
+                        &queues.down,
+                        &mut queues.up,
+                        &mut queues.home_derp,
+                        &mut queues.disco,
+                        &mut queues.rebind_check,
+                        &mut queues.network_up,
+                        &mut queues.ever_connected,
+                        &mut queues.redial,
+                        &peer_db,
+                        &RwLock::new(None),
+                        &RwLock::new(HashMap::new()),
+                        &AtomicBool::new(false),
+                        || {
+                            dial_tx.send(tokio::time::Instant::now()).ok();
+                            let mut session = ChattySession {
+                                lost: false,
+                                send: Duration::ZERO,
+                                sent: sent_tx.clone(),
+                                closed: closed.clone(),
+                            };
+                            async move {
+                                match dial {
+                                    Dial::Refused => {
+                                        return Err(std::io::Error::from(
+                                            std::io::ErrorKind::ConnectionRefused,
+                                        )
+                                        .into());
+                                    }
+                                    Dial::LostAtOnce => session.lost = true,
+                                    Dial::StaysUp => {}
+                                    Dial::Slow(handshake) => tokio::time::sleep(handshake).await,
+                                    Dial::SlowSends(send) => session.send = send,
+                                }
+                                Ok(session)
+                            }
+                        },
+                    )
+                    .await
+                },
+            )
+            .await;
+        });
+        RedialRegion {
+            config,
+            route,
+            dials,
+            closes,
+            peer,
+            sent,
+            rebind,
+            link,
+            home,
+            disco,
+            _shutdown: shutdown,
+            _tasks: tasks,
+        }
+    }
+
+    /// Go keeps a region in `activeDerp`, and its reader redialing, until 60 s after the last send
+    /// (`runDerpReader` and `cleanStaleDerp`, `wgengine/magicsock/derp.go:535-600,997-1027`).
+    #[tokio::test(start_paused = true)]
+    async fn a_region_that_is_not_home_redials_for_a_minute_after_the_last_send() {
+        for dial in [Dial::Refused, Dial::LostAtOnce] {
+            let mut region = redial_region(dial);
+            let quiet = region.dials_within(Duration::from_secs(300)).await;
+            assert!(quiet.is_empty(), "nothing to send, nothing to dial");
+
+            let sent = tokio::time::Instant::now();
+            region.send();
+            let dials = region.dials_within(Duration::from_secs(300)).await;
+            assert!(
+                dials.len() > 5,
+                "one packet must keep it redialing, got {} dials",
+                dials.len()
+            );
+            let last = dials.last().unwrap().duration_since(sent);
+            assert!(
+                last > Duration::from_secs(50) && last < DERP_INACTIVE_CLEANUP,
+                "it stops a minute after the send, not {last:?} after"
+            );
+        }
+    }
+
+    /// What a peer sends us does not hold the connection open; what we send does.
+    #[tokio::test(start_paused = true)]
+    async fn only_sends_keep_a_region_that_is_not_home_connected() {
+        let mut region = redial_region(Dial::StaysUp);
+        region.send();
+        let first = region.dials.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        region.send();
+        let closed = tokio::time::timeout(Duration::from_secs(300), region.closes.recv())
+            .await
+            .expect("received packets alone do not hold it open")
+            .unwrap();
+        assert_eq!(closed.duration_since(first), Duration::from_secs(100));
+        assert!(
+            region
+                .dials_within(Duration::from_secs(300))
+                .await
+                .is_empty(),
+            "an idle close is not a lost connection"
+        );
+    }
+
+    /// Go closes the region and forgets its last send when its servers change, and on a rebind
+    /// reconnects home only (`wgengine/magicsock/derp.go:915-956`).
+    #[tokio::test(start_paused = true)]
+    async fn a_config_change_or_a_rebind_ends_the_redials() {
+        for rebind in [false, true] {
+            let mut region = redial_region(Dial::Refused);
+            region.send();
+            assert!(
+                !region
+                    .dials_within(Duration::from_secs(20))
+                    .await
+                    .is_empty()
+            );
+            if rebind {
+                region.rebind.send_replace(RebindSignal::now(None));
+            } else {
+                assert!(configure_region(
+                    &region.config,
+                    &region_on(7, "derp2.example.com")
+                ));
+            }
+            assert!(
+                region
+                    .dials_within(Duration::from_secs(300))
+                    .await
+                    .is_empty(),
+                "rebind = {rebind}"
+            );
+            region.send();
+            assert!(!region.dials_within(Duration::from_secs(1)).await.is_empty());
+        }
+    }
+
+    /// A send that follows a change at once, before the region's task has run, belongs to the new
+    /// connection: it dials and is sent. What was queued before the change is not. In Go both take
+    /// the magicsock lock, so the send gets the new write queue
+    /// (`wgengine/magicsock/derp.go:339-346,860-872`).
+    #[tokio::test(start_paused = true)]
+    async fn a_send_right_after_a_change_is_not_lost() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Change {
+            Key,
+            Servers,
+            Rebind,
+            NetworkBack,
+        }
+        for change in [
+            Change::Key,
+            Change::Servers,
+            Change::Rebind,
+            Change::NetworkBack,
+        ] {
+            for dial in [Dial::StaysUp, Dial::Refused] {
+                // A connection that is up outlives these two.
+                if matches!(dial, Dial::StaysUp)
+                    && matches!(change, Change::Rebind | Change::NetworkBack)
+                {
+                    continue;
+                }
+                for what in [Sent::Packet as fn(u8) -> Sent, Sent::Disco] {
+                    let mut region = redial_region(dial);
+                    region.queue(what(1));
+                    let before = region.dials_within(Duration::from_secs(20)).await;
+                    assert!(!before.is_empty());
+                    region.sent();
+
+                    region.queue(what(2));
+                    match change {
+                        Change::Key => {
+                            assert!(rekey_region(&region.config, &Arc::new(NodeKeyPair::new())));
+                        }
+                        Change::Servers => assert!(configure_region(
+                            &region.config,
+                            &region_on(7, "derp2.example.com")
+                        )),
+                        Change::Rebind => {
+                            region.rebind.send_replace(RebindSignal::now(None));
+                        }
+                        Change::NetworkBack => region.link.send_modify(|link| {
+                            assert!(link.update(false));
+                            assert!(link.update(true));
+                        }),
+                    }
+                    let changed = tokio::time::Instant::now();
+                    region.queue(what(3));
+
+                    let case = format!("{change:?} {:?}", what(3));
+                    let dials = region.dials_within(Duration::from_secs(300)).await;
+                    let first = dials.first().unwrap_or_else(|| panic!("{case}: no dial"));
+                    assert!(*first - changed <= DERP_REDIAL_FLOOR, "{case}");
+                    if matches!(dial, Dial::StaysUp) {
+                        assert_eq!(region.sent(), [what(3)], "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A handshake can outlast what waits for it. The region then closes without sending the old
+    /// packets, unless something newer waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_handshake_does_not_send_what_expired_meanwhile() {
+        let handshake = Duration::from_secs(90);
+        for what in [Sent::Packet as fn(u8) -> Sent, Sent::Disco] {
+            for fresh in [false, true] {
+                // The task waits for traffic already, or first runs with the packet queued.
+                for parked in [false, true] {
+                    let mut region = redial_region(Dial::Slow(handshake));
+                    if parked {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    let start = tokio::time::Instant::now();
+                    region.queue(what(1));
+                    tokio::time::sleep(Duration::from_secs(50)).await;
+                    if fresh {
+                        region.queue(what(2));
+                    }
+                    let dials = region.dials_within(Duration::from_secs(300)).await;
+                    assert_eq!(dials.len(), 1, "fresh = {fresh}, parked = {parked}");
+                    let expected = if fresh { vec![what(2)] } else { vec![] };
+                    assert_eq!(region.sent(), expected, "parked = {parked}");
+                    let closed = region.closes.try_recv().expect("closed") - start;
+                    let kept = if fresh {
+                        Duration::from_secs(50) + DERP_INACTIVE_CLEANUP
+                    } else {
+                        handshake
+                    };
+                    assert_eq!(closed, kept, "parked = {parked}");
+                }
+            }
+        }
+    }
+
+    /// The same for a connection whose writes are stuck.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_connection_does_not_send_what_expired_meanwhile() {
+        let mut region = redial_region(Dial::SlowSends(Duration::from_secs(70)));
+        region.home.send_replace(true);
+        region.queue(Sent::Packet(1));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        region.queue(Sent::Packet(2));
+        region.queue(Sent::Disco(3));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        region.queue(Sent::Packet(4));
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(region.sent(), [Sent::Packet(1), Sent::Packet(4)]);
+    }
+
+    /// Go refuses a send while the network is down (`wgengine/magicsock/derp.go:339-342`), and
+    /// dials nothing until it is back.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_dialed_while_the_network_is_down() {
+        for what in [Sent::Packet as fn(u8) -> Sent, Sent::Disco] {
+            let mut region = redial_region(Dial::StaysUp);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            region.link.send_modify(|link| assert!(link.update(false)));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            region.queue(what(1));
+            region.home.send_replace(true);
+            let dials = region.dials_within(Duration::from_secs(30)).await;
+            assert!(dials.is_empty(), "{:?}: {} dials", what(1), dials.len());
+
+            region.home.send_replace(false);
+            region.link.send_modify(|link| assert!(link.update(true)));
+            let dials = region.dials_within(Duration::from_secs(30)).await;
+            assert!(dials.is_empty(), "the send was refused, not kept");
+            region.queue(what(2));
+            assert_eq!(region.dials_within(Duration::from_secs(1)).await.len(), 1);
+            assert_eq!(region.sent(), [what(2)]);
+
+            // Home is dialed as soon as the network is back.
+            let mut region = redial_region(Dial::StaysUp);
+            region.link.send_modify(|link| assert!(link.update(false)));
+            region.home.send_replace(true);
+            assert!(
+                region
+                    .dials_within(Duration::from_secs(30))
+                    .await
+                    .is_empty()
+            );
+            region.link.send_modify(|link| assert!(link.update(true)));
+            assert_eq!(region.dials_within(Duration::from_secs(1)).await.len(), 1);
+        }
+    }
+
+    /// Packets queued while the region cannot be dialed count from the time they were queued, so
+    /// the redials end a minute after the last send however many are waiting. In between, a send
+    /// ends the backoff, as it dials at once in Go, but never sooner than the floor: a server that
+    /// closes right after the handshake is not dialed for every packet.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_sender_to_a_region_that_fails_is_bounded() {
+        for dial in [Dial::Refused, Dial::LostAtOnce] {
+            let mut region = redial_region(dial);
+            let start = tokio::time::Instant::now();
+            for _ in 0..6000 {
+                region.send();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let last_send = tokio::time::Instant::now();
+            let dials = region.dials_within(Duration::from_secs(1200)).await;
+            let gaps: Vec<_> = dials.windows(2).map(|d| d[1] - d[0]).collect();
+            let busy = dials.iter().filter(|at| **at <= last_send).count();
+            // A refused dial has the backoff's own spacing, which starts lower.
+            if matches!(dial, Dial::LostAtOnce) {
+                assert!(
+                    gaps.iter().all(|gap| *gap >= DERP_REDIAL_FLOOR),
+                    "dials closer than the floor: {:?}",
+                    gaps.iter().min()
+                );
+            }
+            assert!(
+                (100..=130).contains(&busy),
+                "a send ends the backoff: {busy} dials in a minute"
+            );
+            let last = *dials.last().unwrap();
+            assert!(
+                last < last_send + DERP_INACTIVE_CLEANUP,
+                "the last dial came {:?} after the start and {:?} after the last send",
+                last - start,
+                last - last_send
+            );
+        }
+    }
+
+    /// What waited longer than a minute is not sent on the connection that comes at last.
+    #[tokio::test(start_paused = true)]
+    async fn packets_older_than_the_window_are_not_sent() {
+        let (home, mut home_rx) = watch::channel(true);
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(Default::default());
+        let (disco, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let packet = |n: u8| (PeerId(n.into()), vec![PacketMut::from(&[n][..])]);
+        let key = NodeKeyPair::new().public;
+        route.send(packet(1)).unwrap();
+        disco.send((key, vec![vec![1]])).unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        route.send(packet(2)).unwrap();
+        disco.send((key, vec![vec![2]])).unwrap();
+        tokio::time::advance(Duration::from_secs(31)).await;
+
+        let mut redial = Redial::default();
+        wait_to_dial(
+            &mut home_rx,
+            &mut up,
+            &mut disco_rx,
+            &mut watch::channel(Link::UP).1,
+            &mut redial,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert_eq!(
+            redial.last_write.unwrap().at.elapsed(),
+            Duration::from_secs(31),
+            "counted from the time it was queued"
+        );
+        drop((route, disco, home));
+        assert_eq!(up.recv().await, Some(packet(2)));
+        assert_eq!(up.recv().await, None);
+        assert_eq!(disco_rx.recv().await, Some((key, vec![vec![2]])));
+        assert_eq!(disco_rx.recv().await, None);
+    }
+
+    /// Go closes every region when the network is lost and reconnects home only
+    /// (`SetNetworkUp`, `wgengine/magicsock/magicsock.go:2841-2859`).
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_network_ends_the_redials() {
+        // Lost during the backoff for good, or back before the worker could notice.
+        for back in [false, true] {
+            for dial in [Dial::Refused, Dial::LostAtOnce] {
+                let mut region = redial_region(dial);
+                region.send();
+                let before = region.dials_within(Duration::from_secs(20)).await;
+                assert!(!before.is_empty());
+                region.send();
+                region.link.send_modify(|link| assert!(link.update(false)));
+                if back {
+                    region.link.send_modify(|link| assert!(link.update(true)));
+                }
+                let after = region.dials_within(Duration::from_secs(300)).await;
+                assert!(after.is_empty(), "back = {back}: {} dials", after.len());
+                if !back {
+                    region.link.send_modify(|link| assert!(link.update(true)));
+                }
+                assert!(
+                    region
+                        .dials_within(Duration::from_secs(300))
+                        .await
+                        .is_empty(),
+                    "the network is back, but nothing was sent"
+                );
+                region.send();
+                assert!(!region.dials_within(Duration::from_secs(1)).await.is_empty());
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -3655,10 +4465,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rebind_check_closes_and_redials_home_when_local_ip_is_gone() {
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (_home_tx, mut home_rx) = watch::channel(true);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -3683,7 +4493,9 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
+                        &mut watch::channel(Link::UP).1,
                         &mut ever_connected,
+                        &mut Redial::default(),
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -3711,7 +4523,7 @@ mod tests {
         // without pinging, and home must redial immediately.
         let before = tokio::time::Instant::now();
         rebind_tx.send_modify(|sig| {
-            sig.generation += 1;
+            sig.at = Some(Stamp::now());
             sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
         });
 
@@ -3727,10 +4539,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rebind_check_closes_non_home_without_redialing_when_local_ip_is_gone() {
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (_home_tx, mut home_rx) = watch::channel(false);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -3755,7 +4567,9 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
+                        &mut watch::channel(Link::UP).1,
                         &mut ever_connected,
+                        &mut Redial::default(),
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -3784,7 +4598,7 @@ mod tests {
         assert_eq!(dial_rx.recv().await, Some(1));
 
         rebind_tx.send_modify(|sig| {
-            sig.generation += 1;
+            sig.at = Some(Stamp::now());
             sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
         });
         tokio::task::yield_now().await;
@@ -3807,17 +4621,18 @@ mod tests {
         let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
         let (_no_home_tx, no_home) = watch::channel(None);
         let multiderp = Multiderp::spawn((env, dataplane.clone(), no_home));
-        let (transport_id, _up, _down) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let (transport_id, _up, _down) = dataplane.ask(NewDerpTransport).await.unwrap();
 
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (home_tx, home_rx) = watch::channel(false);
-        let (disco_tx, disco_rx) = mpsc::channel(8);
+        let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let config = watch::Sender::new(RegionConfig {
             region: Some(region_on(1, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let shutdown = watch::Sender::new(false);
         let queues = RegionQueues {
@@ -3830,8 +4645,9 @@ mod tests {
             disco: disco_rx,
             recv_error_env: None,
             rebind_check: watch::channel(RebindSignal::default()).1,
-            network_up: watch::channel(true).1,
+            network_up: watch::channel(Link::UP).1,
             ever_connected: false,
+            redial: Redial::default(),
         };
         let connected = Arc::new(AtomicBool::new(false));
         let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
@@ -3851,7 +4667,9 @@ mod tests {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
+                    &mut queues.network_up,
                     &mut queues.ever_connected,
+                    &mut queues.redial,
                     &RwLock::new(None),
                     &RwLock::new(None),
                     &RwLock::new(HashMap::new()),
@@ -3927,10 +4745,10 @@ mod tests {
         // Case A: server answers the ping -> connection stays open.
         {
             let activity = crate::dataplane::PeerActivity::default();
-            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
             let (_home_tx, mut home_rx) = watch::channel(true);
-            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
             let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
             let peer_db = Arc::new(RwLock::new(None));
             let direct_sock = Arc::new(RwLock::new(None));
@@ -3955,7 +4773,9 @@ mod tests {
                             &mut home_rx,
                             &mut disco_rx,
                             &mut rebind_rx,
+                            &mut watch::channel(Link::UP).1,
                             &mut ever_connected,
+                            &mut Redial::default(),
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
@@ -3979,7 +4799,7 @@ mod tests {
 
             assert_eq!(dial_rx.recv().await, Some(1));
             rebind_tx.send_modify(|sig| {
-                sig.generation += 1;
+                sig.at = Some(Stamp::now());
                 sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
             });
             tokio::time::advance(Duration::from_secs(5)).await;
@@ -3995,10 +4815,10 @@ mod tests {
         // connection closes and redials.
         {
             let activity = crate::dataplane::PeerActivity::default();
-            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
             let (_home_tx, mut home_rx) = watch::channel(true);
-            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
             let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
             let peer_db = Arc::new(RwLock::new(None));
             let direct_sock = Arc::new(RwLock::new(None));
@@ -4023,7 +4843,9 @@ mod tests {
                             &mut home_rx,
                             &mut disco_rx,
                             &mut rebind_rx,
+                            &mut watch::channel(Link::UP).1,
                             &mut ever_connected,
+                            &mut Redial::default(),
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
@@ -4050,7 +4872,7 @@ mod tests {
             assert_eq!(dial_rx.recv().await, Some(1));
             // Rebind 1 starts ping 1 (answers after 1 s).
             rebind_tx.send_modify(|sig| {
-                sig.generation += 1;
+                sig.at = Some(Stamp::now());
                 sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
             });
             for _ in 0..8 {
@@ -4061,7 +4883,7 @@ mod tests {
             tokio::time::advance(Duration::from_millis(500)).await;
             // Rebind 2 arrives while ping 1 is still in flight.
             rebind_tx.send_modify(|sig| {
-                sig.generation += 1;
+                sig.at = Some(Stamp::now());
                 sig.local_ips = Some(vec!["192.0.2.1".parse().unwrap()]);
             });
             for _ in 0..8 {
@@ -4088,10 +4910,10 @@ mod tests {
         // ping times out at 3 s, connection closes, and home redials at once.
         {
             let activity = crate::dataplane::PeerActivity::default();
-            let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
             let (_home_tx, mut home_rx) = watch::channel(true);
-            let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+            let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
             let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
             let peer_db = Arc::new(RwLock::new(None));
             let direct_sock = Arc::new(RwLock::new(None));
@@ -4116,7 +4938,9 @@ mod tests {
                             &mut home_rx,
                             &mut disco_rx,
                             &mut rebind_rx,
+                            &mut watch::channel(Link::UP).1,
                             &mut ever_connected,
+                            &mut Redial::default(),
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
@@ -4141,7 +4965,7 @@ mod tests {
             assert_eq!(dial_rx.recv().await, Some(1));
             let before = tokio::time::Instant::now();
             rebind_tx.send_modify(|sig| {
-                sig.generation += 1;
+                sig.at = Some(Stamp::now());
                 sig.local_ips = None;
             });
 
@@ -4159,10 +4983,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rebind_burst_keeps_the_first_ping_deadline() {
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (_home_tx, mut home_rx) = watch::channel(true);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -4186,7 +5010,9 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
+                        &mut watch::channel(Link::UP).1,
                         &mut ever_connected,
+                        &mut Redial::default(),
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -4210,13 +5036,13 @@ mod tests {
 
         assert_eq!(dial_rx.recv().await, Some(1));
         let before = tokio::time::Instant::now();
-        rebind_tx.send_modify(|sig| sig.generation += 1);
+        rebind_tx.send_modify(|sig| sig.at = Some(Stamp::now()));
         // Let the session start its ping at t = 0 before the clock moves.
         while pings.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_secs(2)).await;
-        rebind_tx.send_modify(|sig| sig.generation += 1);
+        rebind_tx.send_modify(|sig| sig.at = Some(Stamp::now()));
 
         assert_eq!(dial_rx.recv().await, Some(2));
         assert_eq!(before.elapsed(), REBIND_PING_TIMEOUT);
@@ -4256,12 +5082,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (rebind_tx, rebind_rx) = watch::channel(RebindSignal::default());
 
         let peer_db = Arc::new(RwLock::new(None));
@@ -4284,8 +5111,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: rebind_rx,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let dials = dials.clone();
@@ -4299,7 +5127,9 @@ mod tests {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
+                    &mut queues.network_up,
                     &mut queues.ever_connected,
+                    &mut queues.redial,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -4334,7 +5164,7 @@ mod tests {
 
         // Rebind moves the default route off 192.0.2.1: closes session 1 and redials.
         rebind_tx.send_modify(|sig| {
-            sig.generation += 1;
+            sig.at = Some(Stamp::now());
             sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
         });
 
@@ -4416,10 +5246,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn run_derp_sends_note_preferred_on_home_connect_and_transitions() {
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (home_tx, mut home_rx) = watch::channel(true);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -4439,7 +5269,9 @@ mod tests {
                     &mut home_rx,
                     &mut disco_rx,
                     &mut rebind_rx,
+                    &mut watch::channel(Link::UP).1,
                     &mut ever_connected,
+                    &mut Redial::default(),
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -4486,10 +5318,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn non_home_connect_does_not_send_initial_note_preferred() {
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (home_tx, mut home_rx) = watch::channel(false);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -4509,7 +5341,9 @@ mod tests {
                     &mut home_rx,
                     &mut disco_rx,
                     &mut rebind_rx,
+                    &mut watch::channel(Link::UP).1,
                     &mut ever_connected,
+                    &mut Redial::default(),
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -4573,10 +5407,10 @@ mod tests {
         ])));
 
         let activity = crate::dataplane::PeerActivity::default();
-        let (mut up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
         let (_home_tx, mut home_rx) = watch::channel(true);
-        let (_disco_tx, mut disco_rx) = mpsc::channel(8);
+        let (_disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
 
         let (pref_tx, _pref_rx) = mpsc::unbounded_channel();
@@ -4596,7 +5430,9 @@ mod tests {
                         &mut home_rx,
                         &mut disco_rx,
                         &mut rebind_rx,
+                        &mut watch::channel(Link::UP).1,
                         &mut ever_connected,
+                        &mut Redial::default(),
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -4682,12 +5518,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (rebind_tx, rebind_rx) = watch::channel(RebindSignal::default());
 
         let peer_db = Arc::new(RwLock::new(None));
@@ -4710,8 +5547,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: rebind_rx,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let dials = dials.clone();
@@ -4725,7 +5563,9 @@ mod tests {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
+                    &mut queues.network_up,
                     &mut queues.ever_connected,
+                    &mut queues.redial,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -4779,7 +5619,7 @@ mod tests {
         // Rebind moves the default route off 192.0.2.1: closes dial 9 cleanly and immediately
         // runs dial 10, which fails.
         rebind_tx.send_modify(|sig| {
-            sig.generation += 1;
+            sig.at = Some(Stamp::now());
             sig.local_ips = Some(vec!["198.51.100.2".parse().unwrap()]);
         });
         let (n10, t10) = dial_rx.recv().await.unwrap();
@@ -4918,12 +5758,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (disco_tx, disco_rx) = mpsc::channel(8);
+        let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
         let peer_db = Arc::new(RwLock::new(None));
         let direct_sock = Arc::new(RwLock::new(None));
@@ -4943,8 +5784,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
                 let dials = dials.clone();
@@ -4956,7 +5798,9 @@ mod tests {
                     &mut queues.home_derp,
                     &mut queues.disco,
                     &mut queues.rebind_check,
+                    &mut queues.network_up,
                     &mut queues.ever_connected,
+                    &mut queues.redial,
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
@@ -5002,8 +5846,7 @@ mod tests {
             if run == 2 {
                 assert!(err_rx.try_recv().is_err(), "one publish per failure");
                 disco_tx
-                    .send((NodeKeyPair::new().public, vec![1, 2, 3]))
-                    .await
+                    .send((NodeKeyPair::new().public, vec![vec![1, 2, 3]]))
                     .unwrap();
             }
             let got = tokio::time::timeout(Duration::from_secs(1), err_rx.recv())
@@ -5061,12 +5904,13 @@ mod tests {
             region: Some(region_on(1, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
         let (pref_tx, _pref_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -5084,8 +5928,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             {
                 let observed_routes = observed_routes.clone();
@@ -5099,7 +5944,9 @@ mod tests {
                         &mut queues.home_derp,
                         &mut queues.disco,
                         &mut queues.rebind_check,
+                        &mut queues.network_up,
                         &mut queues.ever_connected,
+                        &mut queues.redial,
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
@@ -5301,12 +6148,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
         // Close the underlay channel before the error returns.
         drop(route);
@@ -5323,8 +6171,9 @@ mod tests {
                 disco: disco_rx,
                 recv_error_env: Some(env),
                 rebind_check: watch::channel(RebindSignal::default()).1,
-                network_up: watch::channel(true).1,
+                network_up: watch::channel(Link::UP).1,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, _queues: &mut RegionQueues| {
                 Err(ts_derp::Error::IoFailure(std::io::Error::other(
@@ -5377,13 +6226,14 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
-        let (net_tx, net_rx) = watch::channel(false);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (net_tx, net_rx) = watch::channel(OFFLINE);
         let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel::<usize>();
 
         let mut run = 0usize;
@@ -5401,6 +6251,7 @@ mod tests {
                 rebind_check: watch::channel(RebindSignal::default()).1,
                 network_up: net_rx,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, _queues: &mut RegionQueues| {
                 run += 1;
@@ -5431,7 +6282,7 @@ mod tests {
         );
 
         // Once the link returns, attempt 2 runs and its failure DOES publish DerpRecvError.
-        net_tx.send_replace(true);
+        net_tx.send_modify(|link| assert!(link.update(true)));
         assert_eq!(attempt_rx.recv().await, Some(2));
         let got = tokio::time::timeout(Duration::from_secs(1), err_rx.recv())
             .await
@@ -5481,12 +6332,13 @@ mod tests {
                 region: Some(region_on(9, "a.example")),
                 withdrawals: 0,
                 keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
             });
             let (_home_tx, home_rx) = watch::channel(true);
             let activity = crate::dataplane::PeerActivity::default();
-            let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
-            let (_disco_tx, disco_rx) = mpsc::channel(8);
+            let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
 
             let task = tokio::spawn(region_worker(
                 region_id(9),
@@ -5500,8 +6352,9 @@ mod tests {
                     disco: disco_rx,
                     recv_error_env: Some(env),
                     rebind_check: watch::channel(RebindSignal::default()).1,
-                    network_up: watch::channel(true).1,
+                    network_up: watch::channel(Link::UP).1,
                     ever_connected: false,
+                    redial: Redial::default(),
                 },
                 async move |_region: &DerpRegion,
                             _keys: &NodeKeyPair,
@@ -5540,12 +6393,13 @@ mod tests {
                 region: Some(region_on(9, "a.example")),
                 withdrawals: 0,
                 keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
             });
             let (_home_tx, home_rx) = watch::channel(true);
             let activity = crate::dataplane::PeerActivity::default();
-            let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
-            let (_disco_tx, disco_rx) = mpsc::channel(8);
+            let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
             let (done_tx, mut done_rx) = mpsc::unbounded_channel();
 
             let task = tokio::spawn(region_worker(
@@ -5560,8 +6414,9 @@ mod tests {
                     disco: disco_rx,
                     recv_error_env: Some(env),
                     rebind_check: watch::channel(RebindSignal::default()).1,
-                    network_up: watch::channel(true).1,
+                    network_up: watch::channel(Link::UP).1,
                     ever_connected: false,
+                    redial: Redial::default(),
                 },
                 async move |_region: &DerpRegion,
                             _keys: &NodeKeyPair,
@@ -5630,7 +6485,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(
-            !*network_up.borrow(),
+            !network_up.borrow().up,
             "Multiderp must propagate LinkState {{ up: false }} from the bus"
         );
 
@@ -5638,12 +6493,13 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel::<usize>();
 
         let mut run = 0usize;
@@ -5661,6 +6517,7 @@ mod tests {
                 rebind_check: watch::channel(RebindSignal::default()).1,
                 network_up,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, _queues: &mut RegionQueues| {
                 run += 1;
@@ -5714,14 +6571,15 @@ mod tests {
             region: Some(region_on(9, "a.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
-        let (_net_tx, net_rx) = watch::channel(false);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_net_tx, net_rx) = watch::channel(OFFLINE);
         let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel::<usize>();
 
         let mut run = 0usize;
@@ -5739,6 +6597,7 @@ mod tests {
                 rebind_check: watch::channel(RebindSignal::default()).1,
                 network_up: net_rx,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |_region: &DerpRegion, _keys: &NodeKeyPair, _queues: &mut RegionQueues| {
                 run += 1;
@@ -5769,14 +6628,15 @@ mod tests {
             region: Some(region_on(9, "old.example")),
             withdrawals: 0,
             keys: Arc::new(NodeKeyPair::new()),
+            changed_at: None,
         });
         let (_home_tx, home_rx) = watch::channel(true);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = crate::dataplane::PeerActivity::default();
-        let (up, _route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
         let (down, _received) = UnderlayToDataplane::for_test(activity);
-        let (_disco_tx, disco_rx) = mpsc::channel(8);
-        let (_net_tx, net_rx) = watch::channel(false);
+        let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_net_tx, net_rx) = watch::channel(OFFLINE);
         let (host_tx, mut host_rx) = mpsc::unbounded_channel::<String>();
 
         let task = tokio::spawn(region_worker(
@@ -5793,6 +6653,7 @@ mod tests {
                 rebind_check: watch::channel(RebindSignal::default()).1,
                 network_up: net_rx,
                 ever_connected: false,
+                redial: Redial::default(),
             },
             async move |region: &DerpRegion, _keys: &NodeKeyPair, _queues: &mut RegionQueues| {
                 drop(host_tx.send(region.servers[0].hostname.clone()));
@@ -5832,14 +6693,15 @@ mod tests {
                 region: Some(region_on(9, "a.example")),
                 withdrawals: 0,
                 keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
             });
             let (_home_tx, home_rx) = watch::channel(true);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let activity = crate::dataplane::PeerActivity::default();
-            let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
-            let (disco_tx, disco_rx) = mpsc::channel(8);
-            let (net_tx, net_rx) = watch::channel(false);
+            let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (net_tx, net_rx) = watch::channel(OFFLINE);
             let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel::<usize>();
             let (sent_pkt_tx, mut sent_pkt_rx) = mpsc::unbounded_channel::<PeerId>();
             let (sent_disco_tx, mut sent_disco_rx) = mpsc::unbounded_channel::<NodePublicKey>();
@@ -5859,6 +6721,7 @@ mod tests {
                     rebind_check: watch::channel(RebindSignal::default()).1,
                     network_up: net_rx,
                     ever_connected: false,
+                    redial: Redial::default(),
                 },
                 async move |_region: &DerpRegion,
                             _keys: &NodeKeyPair,
@@ -5897,7 +6760,7 @@ mod tests {
             route
                 .send((PeerId(1), vec![PacketMut::from(&[1u8; 4][..])]))
                 .unwrap();
-            disco_tx.send((offline_disco, vec![1, 2, 3])).await.unwrap();
+            disco_tx.send((offline_disco, vec![vec![1, 2, 3]])).unwrap();
             for _ in 0..16 {
                 tokio::task::yield_now().await;
             }
@@ -5907,8 +6770,9 @@ mod tests {
             route
                 .send((PeerId(1), vec![PacketMut::from(&[1u8; 4][..])]))
                 .unwrap();
-            disco_tx.try_send((offline_disco, vec![1, 2, 3])).unwrap();
-            net_tx.send_replace(true);
+            disco_tx.send((offline_disco, vec![vec![1, 2, 3]])).unwrap();
+            // Bring link back up -> attempt 2 runs.
+            net_tx.send_modify(|link| assert!(link.update(true)));
             assert_eq!(attempt_rx.recv().await, Some(2));
 
             // Queue fresh post-recovery traffic -> only this arrives at attempt 2.
@@ -5916,7 +6780,7 @@ mod tests {
             route
                 .send((PeerId(2), vec![PacketMut::from(&[2u8; 4][..])]))
                 .unwrap();
-            disco_tx.send((online_disco, vec![4, 5, 6])).await.unwrap();
+            disco_tx.send((online_disco, vec![vec![4, 5, 6]])).unwrap();
 
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(1), sent_pkt_rx.recv())
@@ -5943,14 +6807,15 @@ mod tests {
                 region: Some(region_on(9, "a.example")),
                 withdrawals: 0,
                 keys: Arc::new(NodeKeyPair::new()),
+                changed_at: None,
             });
             let (_home_tx, home_rx) = watch::channel(true);
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let activity = crate::dataplane::PeerActivity::default();
-            let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+            let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
             let (down, _received) = UnderlayToDataplane::for_test(activity);
-            let (_disco_tx, disco_rx) = mpsc::channel(8);
-            let (_net_tx, net_rx) = watch::channel(false);
+            let (_disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            let (_net_tx, net_rx) = watch::channel(OFFLINE);
             let (attempt_tx, mut attempt_rx) = mpsc::unbounded_channel::<usize>();
 
             let task = tokio::spawn(region_worker(
@@ -5967,6 +6832,7 @@ mod tests {
                     rebind_check: watch::channel(RebindSignal::default()).1,
                     network_up: net_rx,
                     ever_connected: false,
+                    redial: Redial::default(),
                 },
                 async move |_region: &DerpRegion,
                             _keys: &NodeKeyPair,
@@ -6000,7 +6866,7 @@ pub(crate) mod test_support {
     pub(super) struct SubscribeNetworkUp;
 
     impl Message<SubscribeNetworkUp> for Multiderp {
-        type Reply = watch::Receiver<bool>;
+        type Reply = watch::Receiver<Link>;
 
         async fn handle(
             &mut self,
