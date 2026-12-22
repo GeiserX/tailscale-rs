@@ -407,9 +407,13 @@ impl RelayPath {
             self.in_flight.clear();
         }
         match self.confirmed {
-            // Only a trusted incumbent can win on latency. A losing rival must not
-            // extend its trust (Go v1.106.0 wgengine/magicsock/endpoint.go:2020-2047).
-            Some(c) if c.trust_until > now && c.addr != to && latency >= c.latency => {}
+            // A rival address replaces a trusted incumbent only when Go's `betterAddr` ranks it
+            // higher. A losing rival must not extend the incumbent's trust (Go v1.106.0
+            // wgengine/magicsock/endpoint.go:2020-2047).
+            Some(c)
+                if c.trust_until > now
+                    && c.addr != to
+                    && !crate::path::better_addr((to, latency), (c.addr, c.latency)) => {}
             _ => {
                 self.confirmed = Some(ConfirmedRelay {
                     addr: to,
@@ -1367,6 +1371,39 @@ mod tests {
             Some((b, Duration::from_millis(10)))
         );
         assert_eq!(path.usable(later + Duration::from_millis(10)), Some((b, 7)));
+    }
+
+    /// Go compares two addresses of one relay server with `betterAddr`, as it does two direct ones
+    /// (`wgengine/magicsock/endpoint.go:2020-2047`): a gain of 1% or less changes nothing, and an
+    /// IPv6 address is worth a small latency loss.
+    #[test]
+    fn a_rival_relay_address_is_ranked_as_go_ranks_it() {
+        let now = Instant::now();
+        let v4: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let other_v4: SocketAddr = "192.0.2.11:41641".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:41641".parse().unwrap();
+        let confirmed = |incumbent: SocketAddr, rival: SocketAddr, rival_ms: u64| {
+            let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+            assert!(path.note_ping_sent([1u8; 12], incumbent, now));
+            path.note_pong([1u8; 12], now + Duration::from_millis(100));
+            assert!(path.note_ping_sent([2u8; 12], rival, now));
+            path.note_pong([2u8; 12], now + Duration::from_millis(rival_ms));
+            path.usable(now + Duration::from_millis(rival_ms))
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            confirmed(v4, other_v4, 99),
+            v4,
+            "1% faster is no reason to move"
+        );
+        assert_eq!(confirmed(v4, other_v4, 90), other_v4, "10% faster is");
+        assert_eq!(confirmed(v4, v6, 105), v6, "IPv6 outweighs 5% more latency");
+        assert_eq!(
+            confirmed(v6, v4, 95),
+            v6,
+            "and is kept over a 5% faster IPv4 address"
+        );
     }
 
     #[test]
