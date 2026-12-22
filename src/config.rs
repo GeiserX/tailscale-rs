@@ -496,6 +496,10 @@ pub struct Config {
     /// OAuth client secret used to mint auth keys via OAuth (Go `tsnet.Server.ClientSecret`).
     /// SaaS-only; requires the `identity-federation` feature. Defaults to `None` (`TS_CLIENT_SECRET`).
     ///
+    /// Used only when [`auth_key`](Config::auth_key) is empty. A value that does not start with
+    /// `tskey-client-` is used unchanged as the auth key, as in Go. In both cases a non-empty value
+    /// takes precedence over [`client_id`](Config::client_id), so no workload-identity exchange runs.
+    ///
     /// Treat as **fully operator-trusted input**: a `tskey-client-…?baseURL=…` secret redirects the
     /// credential exchange to that host, so a hostile value would exfiltrate the secret and the
     /// minted auth key. Never source it from a less-trusted origin.

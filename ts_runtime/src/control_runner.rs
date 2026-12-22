@@ -1126,6 +1126,17 @@ mod msg_impl {
             self.ssh_policy.borrow().clone()
         }
 
+        /// Create the client that one SSH check hold uses for all its requests to control.
+        #[message]
+        pub fn ssh_action_client(
+            &self,
+        ) -> Result<ts_control::SshActionClient, std::convert::Infallible> {
+            Ok(ts_control::SshActionClient::new(
+                &self.params.config,
+                self.handoff.keys(),
+            ))
+        }
+
         /// Start a check request outside the mailbox. Closing the reply channel
         /// cancels the Noise request, including a pending connect or body read.
         #[message]

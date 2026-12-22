@@ -261,6 +261,34 @@ impl SshActionFetcher for Device {
             Ok(SshActionResponse { status, body })
         })
     }
+
+    fn open_hold<'a>(&'a self) -> Box<dyn SshActionHold + 'a> {
+        Box::new(DeviceHold {
+            device: self,
+            client: None,
+        })
+    }
+}
+
+/// The built-in server's hold: one [`ts_control::SshActionClient`], created on the first fetch.
+struct DeviceHold<'a> {
+    device: &'a Device,
+    client: Option<ts_control::SshActionClient>,
+}
+
+impl SshActionHold for DeviceHold<'_> {
+    fn get<'a>(
+        &'a mut self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<SshActionResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = match &mut self.client {
+                Some(client) => client,
+                none => none.insert(self.device.runtime.ssh_action_client().await?),
+            };
+            SshActionHold::get(client, target).await
+        })
+    }
 }
 
 /// One delegate fetch, retries included, may take this long (Go `delegateFetchTimeout`,
