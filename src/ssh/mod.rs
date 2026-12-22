@@ -524,8 +524,10 @@ impl crate::Device {
         self.serve_ssh_on::<H>(config, listener).await
     }
 
-    /// [`serve_ssh`](Self::serve_ssh) on a listener that is bound already.
-    pub(crate) async fn serve_ssh_on<H>(
+    /// [`serve_ssh`](Self::serve_ssh) on a listener that is bound already, for the C binding, which
+    /// reports a failed bind to its caller before the server runs. Not a stable API.
+    #[doc(hidden)]
+    pub async fn serve_ssh_on<H>(
         self: Arc<Self>,
         config: russh::server::Config,
         listener: crate::netstack::TcpListener,

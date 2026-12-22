@@ -31,7 +31,7 @@ pub unsafe extern "C" fn ts_taildrop_waiting_files(
     out: *mut *mut c_char,
 ) -> ffi::c_int {
     ffi_guard(move || {
-        let files = match dev.0.taildrop_waiting_files() {
+        let files = match dev.inner.taildrop_waiting_files() {
             Ok(files) => files,
             Err(e) => {
                 tracing::error!(err = %e, "taildrop_waiting_files");
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn ts_taildrop_file_size(
             return -1;
         };
 
-        match dev.0.taildrop_open_file(name) {
+        match dev.inner.taildrop_open_file(name) {
             Ok((_file, size)) => {
                 *out_size = size;
                 0
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn ts_taildrop_save_file(
             return -1;
         };
 
-        let (mut src, _size) = match dev.0.taildrop_open_file(name) {
+        let (mut src, _size) = match dev.inner.taildrop_open_file(name) {
             Ok(opened) => opened,
             Err(e) => {
                 tracing::error!(err = %e, "taildrop_save_file: open source");
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn ts_taildrop_delete_file(dev: &device, name: *const c_ch
             return -1;
         };
 
-        match dev.0.taildrop_delete_file(name) {
+        match dev.inner.taildrop_delete_file(name) {
             Ok(()) => 0,
             Err(e) => {
                 tracing::error!(err = %e, "taildrop_delete_file");

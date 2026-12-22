@@ -286,7 +286,7 @@ adds. Do not file them as missing on the Go side.
 | `Device::watch_state` :1589 / `device_state` :1579 (`DeviceState` stream, typed `RegistrationError`) | Typed lifecycle stream distinguishing permanent / recoverable / transient registration outcomes — richer than `Up`'s status blob. |
 | `Device::tka_status`/`tka_log`/`tka_sign`/`tka_disable`/`tka_init` :1218–1313 | Client-side Tailnet-Lock verification + mutation surface (active, fail-closed enforcement). |
 | Live pref setters `set_accept_routes`/`set_accept_dns`/`set_advertise_routes`/… :1429–1509 | One typed method per pref, settable at runtime. |
-| FFI / Python / Elixir bindings (`ts_ffi`, `ts_python`, `ts_elixir`) | Most public `Device` methods propagated to C/Python/Elixir. `ts_ffi` exports 59 functions against 77 public `Device` methods, and `set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and `listen_ssh` have no binding (2026-10-14 row R20). |
+| FFI / Python / Elixir bindings (`ts_ffi`, `ts_python`, `ts_elixir`) | Most public `Device` methods propagated to C/Python/Elixir. C has `set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and `listen_ssh` too; the last is not built on Windows. |
 
 ---
 

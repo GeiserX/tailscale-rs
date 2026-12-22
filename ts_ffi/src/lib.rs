@@ -21,7 +21,7 @@ use std::{
     ffi::{self, CStr, CString, c_char},
     net::SocketAddr,
     path::PathBuf,
-    sync::{LazyLock, Once},
+    sync::{Arc, LazyLock, Once},
     time::Duration,
 };
 
@@ -34,6 +34,8 @@ mod keys;
 mod loopback;
 mod net_types;
 mod panic_guard;
+#[cfg(not(windows))]
+mod ssh;
 mod status;
 mod taildrop;
 mod tcp;
@@ -54,6 +56,8 @@ pub use net_types::{
     sockaddr_in6,
 };
 pub(crate) use panic_guard::ffi_guard;
+#[cfg(not(windows))]
+pub use ssh::{ssh_server, ts_listen_ssh, ts_ssh_close};
 pub use status::{status_node, status_visitor, ts_current_tailnet_stable_id, ts_status, ts_whois};
 pub use taildrop::{
     ts_taildrop_delete_file, ts_taildrop_file_size, ts_taildrop_save_file,
@@ -89,7 +93,30 @@ static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 ///
 /// A device is the unit of identity in a tailnet; it has a tailnet IP and can send and
 /// receive IP datagrams to other peers.
-pub struct device(tailscale::Device, Option<tailscale::config::KeyFileWriter>);
+pub struct device {
+    inner: Arc<tailscale::Device>,
+    key_writer: Option<tailscale::config::KeyFileWriter>,
+    /// The SSH servers on this device. Each holds `inner`, so [`ts_deinit`] stops them first.
+    ssh: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl device {
+    fn new(dev: tailscale::Device, key_writer: Option<tailscale::config::KeyFileWriter>) -> Self {
+        Self {
+            inner: Arc::new(dev),
+            key_writer,
+            ssh: Default::default(),
+        }
+    }
+
+    /// Have [`ts_deinit`] stop an SSH server that is still running then.
+    #[cfg(not(windows))]
+    fn track_ssh(&self, server: tokio::task::AbortHandle) {
+        let mut servers = self.ssh.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|s| !s.is_finished());
+        servers.push(server);
+    }
+}
 
 /// Maximum time [`ts_deinit`] and [`ts_server_free`] wait for device shutdown and key-file writer
 /// drain before returning.
@@ -167,7 +194,7 @@ pub unsafe extern "C" fn ts_init(
         };
 
         match TOKIO_RUNTIME.block_on(tailscale::Device::new(&config, auth_token)) {
-            Ok(dev) => Some(Box::new(device(dev, None))),
+            Ok(dev) => Some(Box::new(device::new(dev, None))),
             Err(e) => {
                 tracing::error!(err = %e, "ts_init failed");
                 None
@@ -233,18 +260,45 @@ pub unsafe extern "C" fn ts_init_from_key_file(
             };
 
             let writer = key_lease.spawn_writer(dev.watch_key_state());
-            Some(Box::new(device(dev, Some(writer))))
+            Some(Box::new(device::new(dev, Some(writer))))
         })
     })
 }
 
-/// Deinitialize and shut down a Tailscale device, draining any pending key-file write.
+/// Deinitialize and shut down a Tailscale device, draining any pending key-file write. SSH servers
+/// on it stop first.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_deinit(dev: Box<device>) {
     ffi_guard(move || {
-        let device(inner, key_writer) = *dev;
+        let device {
+            mut inner,
+            key_writer,
+            ssh,
+        } = *dev;
+        for server in ssh.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            server.abort();
+        }
+        let shutdown = async move {
+            // A stopped SSH server lets go of the device once the runtime has dropped its tasks.
+            let reclaim = async {
+                loop {
+                    match Arc::try_unwrap(inner) {
+                        Ok(dev) => return dev,
+                        Err(shared) => inner = shared,
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            match tokio::time::timeout(DEINIT_SHUTDOWN_TIMEOUT, reclaim).await {
+                Ok(dev) => dev.shutdown(Some(DEINIT_SHUTDOWN_TIMEOUT)).await,
+                Err(_) => {
+                    tracing::error!("ts_deinit: an SSH session still uses the device");
+                    false
+                }
+            }
+        };
         TOKIO_RUNTIME.block_on(tailscale::config::shutdown_and_drain(
-            inner.shutdown(Some(DEINIT_SHUTDOWN_TIMEOUT)),
+            shutdown,
             key_writer,
             Some(DEINIT_SHUTDOWN_TIMEOUT),
         ));
@@ -257,7 +311,7 @@ pub extern "C" fn ts_deinit(dev: Box<device>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_ipv4_addr(dev: &device, dst: &mut in_addr_t) -> ffi::c_int {
     ffi_guard(move || {
-        let addr = match TOKIO_RUNTIME.block_on(dev.0.ipv4_addr()) {
+        let addr = match TOKIO_RUNTIME.block_on(dev.inner.ipv4_addr()) {
             Ok(addr) => addr,
             Err(e) => {
                 tracing::error!(error = %e, "getting ipv4");
@@ -277,7 +331,7 @@ pub extern "C" fn ts_ipv4_addr(dev: &device, dst: &mut in_addr_t) -> ffi::c_int 
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_ipv6_addr(dev: &device, dst: &mut in6_addr_t) -> ffi::c_int {
     ffi_guard(move || {
-        let addr = match TOKIO_RUNTIME.block_on(dev.0.ipv6_addr()) {
+        let addr = match TOKIO_RUNTIME.block_on(dev.inner.ipv6_addr()) {
             Ok(addr) => addr,
             Err(e) => {
                 tracing::error!(error = %e, "getting ipv6");
@@ -366,7 +420,7 @@ unsafe fn _peer_by_addr(
         return -1;
     };
 
-    match TOKIO_RUNTIME.block_on(dev.0.peer_by_name(name)) {
+    match TOKIO_RUNTIME.block_on(dev.inner.peer_by_name(name)) {
         Ok(Some(node)) => {
             on_node_info(&node);
             1
@@ -406,7 +460,7 @@ pub unsafe extern "C" fn ts_resolve(
             return -1;
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.resolve(name)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.resolve(name)) {
             Ok(Some(ipv4)) => {
                 *addr = ipv4.into();
                 1
@@ -444,7 +498,7 @@ pub unsafe extern "C" fn ts_ping(
             return -1;
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.ping(dst.ip(), Duration::from_millis(timeout_ms))) {
+        match TOKIO_RUNTIME.block_on(dev.inner.ping(dst.ip(), Duration::from_millis(timeout_ms))) {
             Ok(rtt) => {
                 *rtt_ms = rtt.as_millis() as u64;
                 0
@@ -516,7 +570,7 @@ pub unsafe extern "C" fn ts_fetch_id_token(
             return -1;
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.fetch_id_token(audience)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.fetch_id_token(audience)) {
             Ok(jwt) => {
                 let ptr = into_c_string(jwt);
                 if ptr.is_null() {
@@ -544,7 +598,7 @@ pub unsafe extern "C" fn ts_fetch_id_token(
 /// registry is process-global, so the output covers every device in the process.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_metrics(dev: &device) -> *mut c_char {
-    ffi_guard(move || into_c_string(dev.0.metrics()))
+    ffi_guard(move || into_c_string(dev.inner.metrics()))
 }
 
 /// This node's key-expiry instant as Unix seconds (`Node.KeyExpiry` in Go).
@@ -563,7 +617,7 @@ pub extern "C" fn ts_self_key_expiry_unix(
     out_has: &mut ffi::c_int,
 ) -> ffi::c_int {
     ffi_guard(
-        move || match TOKIO_RUNTIME.block_on(dev.0.self_key_expiry_unix()) {
+        move || match TOKIO_RUNTIME.block_on(dev.inner.self_key_expiry_unix()) {
             Ok(Some(unix)) => {
                 *out_unix = unix;
                 *out_has = 1;
@@ -593,7 +647,7 @@ pub extern "C" fn ts_self_key_expiry_unix(
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_self_key_expired(dev: &device, out: &mut ffi::c_int) -> ffi::c_int {
     ffi_guard(
-        move || match TOKIO_RUNTIME.block_on(dev.0.self_key_expired()) {
+        move || match TOKIO_RUNTIME.block_on(dev.inner.self_key_expired()) {
             Ok(expired) => {
                 *out = expired as ffi::c_int;
                 0
@@ -619,7 +673,7 @@ pub extern "C" fn ts_self_key_expired(dev: &device, out: &mut ffi::c_int) -> ffi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ts_tka_status(dev: &device, out: *mut *mut c_char) -> ffi::c_int {
     ffi_guard(move || {
-        match TOKIO_RUNTIME.block_on(dev.0.tka_status()) {
+        match TOKIO_RUNTIME.block_on(dev.inner.tka_status()) {
             Ok(status) => {
                 let json = match status {
                     Some(s) => format!(
@@ -681,7 +735,7 @@ pub unsafe extern "C" fn ts_send_file(
             return -1;
         };
 
-        let peer = match TOKIO_RUNTIME.block_on(dev.0.peer_by_name(peer_name)) {
+        let peer = match TOKIO_RUNTIME.block_on(dev.inner.peer_by_name(peer_name)) {
             Ok(Some(peer)) => peer,
             Ok(None) => return 1,
             Err(e) => {
@@ -705,7 +759,7 @@ pub unsafe extern "C" fn ts_send_file(
                     return -1;
                 }
             };
-            match dev.0.send_file(&peer, file_name, len, file).await {
+            match dev.inner.send_file(&peer, file_name, len, file).await {
                 Ok(()) => 0,
                 Err(e) => {
                     tracing::error!(err = %e, "send_file");

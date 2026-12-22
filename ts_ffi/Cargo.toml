@@ -20,6 +20,10 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true, features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# The SSH server starts login shells in a pseudo-terminal, which its dependencies do on Unix only.
+[target.'cfg(not(windows))'.dependencies]
+tailscale = { workspace = true, features = ["ssh"] }
+
 [build-dependencies]
 cbindgen = "0.29"
 

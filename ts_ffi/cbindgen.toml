@@ -3,6 +3,10 @@ include_guard = "TAILSCALE_H"
 cpp_compat = true
 documentation = true
 
+# `ts_listen_ssh` and `ts_ssh_close` exist on every platform but Windows.
+[defines]
+"windows" = "_WIN32"
+
 [export]
 prefix = "ts_"
 renaming_overrides_prefixing = true

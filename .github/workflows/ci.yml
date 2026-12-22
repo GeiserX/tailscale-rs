@@ -191,7 +191,7 @@ jobs:
       - name: Install cargo-deny
         run: command -v cargo-deny || cargo binstall --no-confirm cargo-deny
       # Machine-enforce the ring-only / no-aws-lc supply-chain invariant on every push, on the
-      # runtime graph this lane builds (default features, no `ssh`). `--exclude-dev` drops the
+      # runtime graph this lane builds (default features, `ssh` only through the C library). `--exclude-dev` drops the
       # `reqwest` default-tls dev-dependency of ts_derp/ts_netcheck, the one remaining aws-lc path in
       # the workspace. The aws-lc ban in `deny.toml` must hold here. The full `--all-features` check
       # (with `ssh`, whose russh is on its ring backend) is the upstream `arch_independent` job's

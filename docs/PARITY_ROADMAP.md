@@ -215,7 +215,7 @@ runs since row N2 was fixed is smoltcp 0.14.0's own, without these patches.
 | R17 | Capture records disco frames as `PathDisco` = 254 (`wgengine/magicsock/magicsock.go:2276`) and synthesized packets (`net/tstun/wrap.go:1340`, `:1476`) | `CapturePath` has no Disco variant (`ts_dataplane/src/lib.rs:1518`). Only `FromLocal` and `FromPeer` are ever emitted (`ts_dataplane/src/lib.rs:1638`, `:1726`) | minor | A pcap file shows no disco traffic. |
 | R18 | Usermetrics `tailscaled_*` with labels (`wgengine/magicsock/magicsock.go:768`, `health/usermetrics.go:35`, `ipn/ipnlocal/local.go:572`) exposed by `UserMetrics` (`client/local/local.go:425`), plus about 350 clientmetric registrations | Unlabelled counters and gauges only (`ts_metrics/src/lib.rs:76-81`). There are 24 registrations in the tree. `Device::metrics` (`src/lib.rs:1465`) has no `tailscaled_*` series | minor | Dashboards built for Go find nothing to scrape. |
 | R19 | `Server.ListenSSH`, `RegisterFallbackTCPHandler` and `CapturePcap` sit on the Server (`tsnet/tsnet.go:1292`, `:1403`, `:2223`) | The facade has none of the three. They are reachable only through `Server::device()` (`src/tsnet.rs:764`) | minor | |
-| R20 | Not applicable (bindings exist only here) | `ts_ffi` exports 59 functions against 77 public `Device` methods. `set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and `listen_ssh` appear in no binding. `listen_funnel` exists only in Python and Elixir | minor | The older "~90%" figure, which claimed every `Device` method had a binding, was corrected in place. |
+| R20 | Not applicable (bindings exist only here) | `ts_ffi` does not export every public `Device` method. The six this row named as missing are bound in C since, `listen_ssh` last. `listen_funnel` exists only in Python and Elixir | minor | The older "~90%" figure, which claimed every `Device` method had a binding, was corrected in place. |
 
 Still open from earlier docs and beads: the refusals the Go-shape Serve config still makes on purpose
 (TerminateTLS, ProxyProtocol, AcceptAppCaps, plain-HTTP ports, Path handlers, non-root Proxy mounts and
@@ -402,9 +402,9 @@ D (Ping/direct) ~90% (IPv6 direct paths land; only symmetric-NAT spray skipped),
 E (TLS/Serve/ACME) ~80% (client-side ACME DNS-01 issuance shipped behind `acme`; `listen_tls` issues
 real certs against a `set-dns`-capable control plane; only the stored Serve-state runtime + the
 external Funnel relay leg remain), FFI/Python/Elixir bindings cover most public `Device` methods but not
-all of them: at `f311bba` `ts_ffi` exports 59 functions against 77 public `Device` methods, and
-`set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and `listen_ssh`
-have no binding (2026-10-14 row R20).
+all of them: at `f311bba` `ts_ffi` exported 59 functions against 77 public `Device` methods. C has
+since gained `set_exit_node`, `logout`, `watch_ipn_bus`, `suggest_exit_node`, `set_serve_config` and
+`listen_ssh` (row R20).
 
 ### Shipped since v0.4.0 (the parity push)
 Taildrop send/recv, CapturePcap, TKA Ed25519 fix, node-key rotation, WIF/OAuth bootstrap, loopback

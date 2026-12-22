@@ -38,7 +38,7 @@ pub unsafe extern "C" fn ts_loopback(
     out_handle: *mut *mut loopback_handle,
 ) -> ffi::c_int {
     ffi_guard(move || {
-        match TOKIO_RUNTIME.block_on(dev.0.loopback()) {
+        match TOKIO_RUNTIME.block_on(dev.inner.loopback()) {
             Ok((addr, cred, handle)) => {
                 let cred_ptr = into_c_string(cred);
                 if cred_ptr.is_null() {

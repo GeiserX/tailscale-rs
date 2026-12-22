@@ -64,7 +64,7 @@ pub unsafe extern "C" fn ts_get_certificate(dev: &device, name: *const c_char) -
             return -1;
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.get_certificate(name)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.get_certificate(name)) {
             Ok(_key) => 0,
             Err(e) => {
                 tracing::error!(err = %e, "get_certificate (fail-closed in this fork)");
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn ts_listen_tls(dev: &device, cfg: &serve_config) -> ffi:
             target,
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.listen_tls(&serve_cfg)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.listen_tls(&serve_cfg)) {
             Ok(_acceptor) => 0,
             Err(e) => {
                 tracing::error!(err = %e, "listen_tls (fail-closed in this fork)");
@@ -172,7 +172,7 @@ pub unsafe extern "C" fn ts_listen_service(
             service_mode::Http => tailscale::ServiceMode::Http { port },
         };
 
-        match TOKIO_RUNTIME.block_on(dev.0.listen_service(name, svc_mode)) {
+        match TOKIO_RUNTIME.block_on(dev.inner.listen_service(name, svc_mode)) {
             Ok(listener) => Some(Box::new(tcp_listener::new(listener))),
             Err(e) => {
                 tracing::error!(err = %e, "listen_service (fail-closed in this fork)");
