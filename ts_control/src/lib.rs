@@ -38,7 +38,6 @@ mod derp;
 mod dial_plan;
 mod dns;
 mod expiry;
-#[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 mod hostinfo;
 #[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
 mod map_request_builder;
@@ -90,6 +89,7 @@ pub use expiry::{
     FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,
     flag_expired_peers_epoch,
 };
+pub use hostinfo::{HostInfoData, PACKAGE_TSNET};
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, Id as NodeId, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES, NODE_ATTR_LOG_UPLOAD_AUTH,
@@ -123,11 +123,12 @@ pub use tokio::TlsCertInfo;
 /// `STUNPort` and `RegionID`), so a consumer of [`FoldedDerpMap`] can read every field.
 pub use ts_control_serde::{DerpIpUsage, DerpStunPort};
 pub use ts_control_serde::{
-    Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest, TkaBootstrapResponse,
-    TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
-    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSignaturesUsingKeyRequest,
-    TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest, TkaSubmitSignatureResponse,
-    TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest, TkaSyncSendResponse, UserId,
+    Endpoint, EndpointType, EnvType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest,
+    TkaBootstrapResponse, TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest,
+    TkaInitBeginResponse, TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo,
+    TkaSignaturesUsingKeyRequest, TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest,
+    TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
+    TkaSyncSendResponse, UserId,
 };
 pub use ts_derp::RegionId as DerpRegionId;
 #[cfg(feature = "async_tokio")]

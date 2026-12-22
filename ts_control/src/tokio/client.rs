@@ -3472,6 +3472,36 @@ mod tests {
         assert_eq!(backoff.n, 4, "any other failure backs off");
     }
 
+    /// The public [`crate::HostInfoData`] a daemon prints for `debug hostinfo` is what a register
+    /// request sends: the same OS, version, arch and machine facts. Read from the request body a
+    /// fake control server received.
+    #[tokio::test]
+    async fn the_public_host_info_is_what_register_sends() {
+        let node_keys = ts_keys::NodeState::generate();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+        crate::tokio::register(
+            &crate::Config::default(),
+            &CarriedNodeState::default(),
+            &control_url,
+            None,
+            None,
+            &node_keys,
+            &[],
+            &h2_client,
+        )
+        .await
+        .expect("the fake control accepts the registration");
+        let (_, json, _) = received.try_recv().expect("a register request");
+        let host = crate::HostInfoData::detect();
+        let sent = &json["Hostinfo"];
+        assert_eq!(sent["IPNVersion"], host.ipn_version, "{json}");
+        assert_eq!(sent["OS"], host.os, "{json}");
+        assert_eq!(sent["GoArch"], host.go_arch, "{json}");
+        assert_eq!(sent["GoVersion"], host.go_version, "{json}");
+        assert_eq!(sent["Package"], crate::PACKAGE_TSNET, "{json}");
+    }
+
     /// The register request `register()` sends carries the carried runtime routes and hostname in
     /// its Hostinfo, not the start-up ones from `config`, so the re-register on a reconnect does
     /// not revert them at control. Read from the request body a fake control server received.

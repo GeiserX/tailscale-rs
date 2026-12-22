@@ -173,6 +173,9 @@ pub use ts_control::{
 /// The netmap DNS configuration returned by [`Device::dns_config`] (Go `netmap.NetworkMap.DNS`).
 #[doc(inline)]
 pub use ts_control::{DnsConfig, DnsResolver, ExtraRecord};
+/// The host facts returned by [`Device::host_info`] (Go `hostinfo.New()`).
+#[doc(inline)]
+pub use ts_control::{EnvType, HostInfoData};
 #[doc(inline)]
 pub use ts_control::{ExitProxyConfig, ExitProxyScheme};
 /// The Go-shaped sub-types of [`ServeState`] (Go `ipn.TCPPortHandler`, `ipn.WebServerConfig`, …).
@@ -960,6 +963,25 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?
             .ok_or(Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// The host facts this node advertises to control in every register and map request: Go
+    /// `hostinfo.New()`, which `tailscale debug hostinfo` prints. They are the client version, the
+    /// OS and its version, the arch and machine, the Linux distro, and the container and
+    /// managed-environment detection.
+    ///
+    /// The engine detects them the same way for each request it sends, so this is what control
+    /// sees. The node's own Hostinfo fields (hostname, routes, services) come from the [`Config`]
+    /// and the runtime setters.
+    ///
+    /// ```no_run
+    /// # fn show(device: &tailscale::Device) {
+    /// let host = device.host_info();
+    /// println!("{} {} ({})", host.os, host.os_version, host.ipn_version);
+    /// # }
+    /// ```
+    pub fn host_info(&self) -> HostInfoData {
+        HostInfoData::detect()
     }
 
     /// The DNS names this node can obtain TLS certificates for — Go `tsnet.Server.CertDomains()`.
