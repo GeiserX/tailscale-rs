@@ -95,7 +95,7 @@ const SERVICE_IP_REPLY_TTL: u8 = 64;
 pub struct TunActor {
     /// Tasks pumping packets between the device and the dataplane. Dropped with the actor, which
     /// aborts them — the device handle they hold is then dropped, tearing down the interface.
-    _joinset: JoinSet<()>,
+    joinset: JoinSet<()>,
 
     /// The runtime [`Env`], retained so the StateUpdate handler can resolve the configured exit
     /// node against the live peer set when rebuilding the MagicDNS [`DnsView`] (populating
@@ -115,7 +115,7 @@ pub struct TunActor {
     overlay_from_dataplane: Option<OverlayFromDataplane>,
 
     /// Reverses host route/DNS programming on drop. `Some` once the device is built and the host
-    /// has been programmed; shares the actor's lifetime with the pump tasks in `_joinset`.
+    /// has been programmed; shares the actor's lifetime with the pump tasks in `joinset`.
     host_guard: Option<HostGuard>,
 
     /// The latest peer database, fed from the [`PeerState`] subscription. Retained so the host-FIB
@@ -221,7 +221,7 @@ pub struct TunActor {
 }
 
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
-/// [`TunActor::host_guard`] alongside the device pump tasks in `_joinset`, so when the actor is
+/// [`TunActor::host_guard`] alongside the device pump tasks in `joinset`, so when the actor is
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
 ///
 /// Tracks the last successfully applied and last desired [`ts_host_net::HostDns`] so unchanged
@@ -2566,7 +2566,7 @@ impl kameo::Actor for TunActor {
         }));
 
         Ok(Self {
-            _joinset: JoinSet::new(),
+            joinset: JoinSet::new(),
             env,
             tun_config,
             overlay_to_dataplane: Some(overlay_to_dataplane),
@@ -2610,6 +2610,8 @@ impl kameo::Actor for TunActor {
         {
             tracing::warn!(%error, "host networking teardown did not finish");
         }
+        // These tasks own the device, so the interface closes with them.
+        self.joinset.shutdown().await;
         Ok(())
     }
 }
@@ -2750,7 +2752,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // the pipe the UP pump injects those segments into. Built before the pump is spawned so the
         // listener is already accepting when the first SYN arrives.
         let dns_tcp_tx = spawn_dns_tcp_service(
-            &mut self._joinset,
+            &mut self.joinset,
             device.clone(),
             device_config.mtu.get(),
             self.dns_view.subscribe(),
@@ -2760,7 +2762,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // The address the device was built with. It keeps this one if control assigns another.
         let own_ip =
             HOST_SENDS_SELF_TRAFFIC_TO_TUN.then_some(self_node.tailnet_address.ipv4.addr());
-        self._joinset.spawn(up_pump(
+        self.joinset.spawn(up_pump(
             dev_up,
             up,
             dns_view_rx,
@@ -2772,7 +2774,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
         // DOWN: dataplane -> device.
         let dev_down = device.clone();
         let mut down = down;
-        self._joinset.spawn(async move {
+        self.joinset.spawn(async move {
             while let Some(bufs) = down.recv().await {
                 if let Err(e) = dev_down.send(bufs).await {
                     tracing::warn!(error = %e, "tun send error");
@@ -10202,7 +10204,11 @@ mod tests {
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (finish_tx, finish) = std::sync::mpsc::channel();
             let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let tun = runtime.tun.as_ref().unwrap().upgrade().unwrap();
+            let tun = {
+                let teardown = runtime.teardown.lock().unwrap();
+                let tun = &teardown.as_ref().unwrap().tun;
+                tun.as_ref().unwrap().upgrade().unwrap()
+            };
             tun.ask(AttachHostForTest {
                 host: Box::new(SlowTeardown {
                     started: Some(started_tx),

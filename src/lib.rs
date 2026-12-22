@@ -609,10 +609,9 @@ impl Device {
     ///
     /// Returns an error in TUN transport mode (there is no application netstack to bind on).
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
-        self.channel()?
-            .udp_bind(socket_addr)
+        let channel = self.channel()?;
+        self.until_stop(async { Ok(channel.udp_bind(socket_addr).await?) })
             .await
-            .map_err(Into::into)
     }
 
     /// Bind a TCP listener to the specified [`SocketAddr`].
@@ -622,10 +621,9 @@ impl Device {
         &self,
         socket_addr: SocketAddr,
     ) -> Result<netstack::TcpListener, Error> {
-        self.channel()?
-            .tcp_listen(socket_addr)
+        let channel = self.channel()?;
+        self.until_stop(async { Ok(channel.tcp_listen(socket_addr).await?) })
             .await
-            .map_err(Into::into)
     }
 
     /// Register a fallback TCP handler (like `tsnet`'s `RegisterFallbackTCPHandler`).
@@ -798,7 +796,9 @@ impl Device {
     async fn udp_connect(&self, remote: SocketAddr) -> Result<ConnectedUdpSocket, Error> {
         let channel = self.channel()?;
         let local_ip = self.local_ip_for_family(remote.is_ipv6()).await?;
-        let sock = channel.udp_bind((local_ip, 0).into()).await?;
+        let sock = self
+            .until_stop(async { Ok(channel.udp_bind((local_ip, 0).into()).await?) })
+            .await?;
         Ok(ConnectedUdpSocket::new(sock, remote))
     }
 
@@ -910,10 +910,8 @@ impl Device {
         // `tailscale_ips()` (enforcing `enable_ipv6` and rejecting unspecified placeholders) and
         // let the stack reserve an available source port.
         let ip = self.local_ip_for_family(remote.is_ipv6()).await?;
-        channel
-            .tcp_connect((ip, 0).into(), remote)
+        self.until_stop(async { Ok(channel.tcp_connect((ip, 0).into(), remote).await?) })
             .await
-            .map_err(Into::into)
     }
 
     /// Start a SOCKS5 proxy on a host loopback address that dials into the tailnet (Go
@@ -1270,9 +1268,11 @@ impl Device {
     ///
     /// Returns [`InternalErrorKind::BadRequest`] at once when Taildrop is disabled
     /// (`Config::taildrop_dir` unset or the store failed to initialize), and
-    /// [`InternalErrorKind::Actor`] for a filesystem error while listing.
+    /// [`InternalErrorKind::Actor`] for a filesystem error while listing or when the device stops.
     pub async fn taildrop_await_waiting_files(&self) -> Result<Vec<WaitingFile>, Error> {
-        await_taildrop_files(self.runtime.taildrop_store().as_deref()).await
+        let store = self.runtime.taildrop_store();
+        self.until_stop(await_taildrop_files(store.as_deref()))
+            .await
     }
 
     /// Open a received Taildrop file by name for reading, returning the handle and its size (Go
@@ -1369,9 +1369,19 @@ impl Device {
             IpAddr::V6(_) => IpAddr::V6(self_v6.ok_or(Error::Internal(InternalErrorKind::Actor))?),
         };
 
-        ts_runtime::taildrop_send::send_file(channel, self_ip, dst, name, content_length, reader)
+        self.until_stop(async {
+            ts_runtime::taildrop_send::send_file(
+                channel,
+                self_ip,
+                dst,
+                name,
+                content_length,
+                reader,
+            )
             .await
             .map_err(taildrop_send_err)
+        })
+        .await
     }
 
     /// List the tailnet peers this node can Taildrop a file *to* — the Rust analog of Go's LocalAPI
@@ -2873,11 +2883,44 @@ impl Device {
             self.enable_ipv6,
         )
         .await?;
-        let listener = channel
-            .tcp_listen(listen_addr)
+        let listener = self
+            .until_stop(async { Ok(channel.tcp_listen(listen_addr).await?) })
             .await
-            .map_err(|e| ts_control::ServiceError::Listen(Error::from(e).to_string()))?;
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
         Ok(listener.with_on_drop(move || drop(guard)))
+    }
+
+    /// `call`, or [`InternalErrorKind::Actor`] when the device stops first or has stopped.
+    async fn until_stop<T>(
+        &self,
+        call: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let answer = self.runtime.until_stop(call).await;
+        answer.unwrap_or(Err(Error::Internal(InternalErrorKind::Actor)))
+    }
+
+    /// Stop this device now, also while other callers still hold it, for example in an
+    /// [`Arc`](std::sync::Arc).
+    ///
+    /// It returns at once. A registration in progress is dropped, requests to control end, and the
+    /// rest of the device shuts down in the background: calls that wait return an error, and the
+    /// state directory becomes free for a new device. Use [`stopped`](Self::stopped) to wait for
+    /// the end, or [`shutdown`](Self::shutdown) when you own the device again. Dropping the last
+    /// handle before the end cuts the shutdown short, and the newest netmap may then be missing
+    /// from the cache.
+    pub fn stop(&self) {
+        self.runtime.stop();
+    }
+
+    /// Wait until the device has ended after a [`stop`](Self::stop), also while other callers still
+    /// hold it.
+    ///
+    /// `true` also means that its sockets are closed: a new device can bind the same ports. Returns
+    /// `false` if that takes longer than `timeout`. The shutdown then goes on in the
+    /// background, and you can wait again. `None` waits without a limit. It does not stop the
+    /// device itself.
+    pub async fn stopped(&self, timeout: Option<Duration>) -> bool {
+        self.runtime.stopped(timeout).await
     }
 
     /// Attempt to gracefully shut down this device's runtime.

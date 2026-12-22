@@ -379,7 +379,6 @@ pub struct DirectManager {
     relay_server: Arc<Mutex<relay_server::RelayServerController>>,
     /// The runtime's shutdown signal, for tasks started after `on_start`.
     shutdown: tokio::sync::watch::Receiver<bool>,
-    #[allow(dead_code)]
     tasks: JoinSet<()>,
 }
 
@@ -1973,6 +1972,20 @@ impl kameo::Actor for DirectManager {
             shutdown: env.shutdown.clone(),
             tasks,
         })
+    }
+
+    /// Close the sockets: whoever waits for the end of the runtime may take their ports next.
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.tasks.shutdown().await;
+        self.relay_server.lock().await.close().await;
+        if let Some(sock) = &self.sock {
+            sock.close().await;
+        }
+        Ok(())
     }
 }
 

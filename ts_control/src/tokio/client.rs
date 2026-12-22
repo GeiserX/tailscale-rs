@@ -389,6 +389,19 @@ impl AsyncControlClient {
         )
     }
 
+    /// End the client's run loop once `stop` turns true, and with it every request in flight, a
+    /// registration included (Go `Auto.Shutdown` cancels `authCtx` and `mapCtx`,
+    /// `control/controlclient/auto.go:915-933`). It does not wait for the owner of this client.
+    pub fn stop_on(&mut self, mut stop: watch::Receiver<bool>) {
+        let mut tasks = std::mem::take(&mut self._tasks);
+        self._tasks.spawn(async move {
+            tokio::select! {
+                Ok(_) = stop.wait_for(|stop| *stop) => tasks.abort_all(),
+                _ = async { while tasks.join_next().await.is_some() {} } => {}
+            }
+        });
+    }
+
     /// A client as [`start_registered`](Self::start_registered) returns it, with no control: no
     /// connection is made and the run loop never starts, so its status stream ends at once and
     /// its commands go nowhere. For other crates' tests of what consumes a client. Not API.

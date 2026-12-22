@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub struct ForwarderActor {
-    _joinset: JoinSet<()>,
+    joinset: JoinSet<()>,
     channel: Channel,
     /// Live handle to swap the forwarder's accept/dial route table at runtime (a
     /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
@@ -415,10 +415,20 @@ impl kameo::Actor for ForwarderActor {
         );
 
         Ok(Self {
-            _joinset: joinset,
+            joinset,
             channel,
             route_updater,
         })
+    }
+
+    /// The forwarder's tasks own the connections it dialed.
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.joinset.shutdown().await;
+        Ok(())
     }
 }
 

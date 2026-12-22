@@ -314,6 +314,14 @@ async fn bind_underlay(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
 /// Underlay socket buffer size, both directions (Go magicsock's `socketBufferSize`).
 const SOCKET_BUFFER_SIZE: usize = 7 << 20;
 
+/// Whether [`MagicSock::rebind`] may bind another socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebinding {
+    Allowed,
+    /// [`MagicSock::close`] ran.
+    Closed,
+}
+
 /// How long a default-mode [`MagicSock::rebind`] waits for the old socket's last clone to be
 /// released before it gives up on keeping the port (see [`MagicSock::wait_for_release`]).
 const REBIND_RELEASE_WAIT: Duration = Duration::from_millis(500);
@@ -597,7 +605,7 @@ pub struct MagicSock {
     bound_addr: Mutex<SocketAddr>,
     /// Serialises [`rebind`](Self::rebind): two link changes close together must not interleave
     /// their close-then-bind phases on the same port.
-    rebinding: tokio::sync::Mutex<()>,
+    rebinding: tokio::sync::Mutex<Rebinding>,
     /// Connected per-path sockets sharing `sock`'s port (opt-in; see `connected.rs`). Locked
     /// disjointly from every other lock, never across an `.await`.
     connected: Mutex<ConnectedSockets>,
@@ -908,7 +916,7 @@ impl MagicSock {
             sock_gen: std::sync::atomic::AtomicU64::new(1),
             rebind_wanted: tokio::sync::watch::Sender::new(None),
             bound_addr: Mutex::new(bound_addr),
-            rebinding: tokio::sync::Mutex::new(()),
+            rebinding: tokio::sync::Mutex::new(Rebinding::Allowed),
             connected: Mutex::new(connected),
             connected_sockets: settings.connected_sockets,
             connected_rx: tokio::sync::Mutex::new(ReceiveState {
@@ -1223,7 +1231,10 @@ impl MagicSock {
     /// failed nothing is bound, sends and receives wait, and the next link change tries again, as
     /// in Go. Either way the error is returned so the caller can log/retry.
     pub async fn rebind(&self) -> Result<(), Error> {
-        let _one_at_a_time = self.rebinding.lock().await;
+        let one_at_a_time = self.rebinding.lock().await;
+        if *one_at_a_time == Rebinding::Closed {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+        }
         // Re-bind the same local port so our advertised endpoint stays stable; fall back to an
         // ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
         // family choice `bind` uses.
@@ -1305,6 +1316,22 @@ impl MagicSock {
 
         tracing::info!("magicsock rebound underlay socket (link change)");
         Ok(())
+    }
+
+    /// Close the underlay socket for good, with every connected per-path socket. The port is free
+    /// when this returns: it waits for a send in progress to let go of its clone. Receives stay
+    /// parked, sends wait, and a later [`rebind`](Self::rebind) fails.
+    pub async fn close(&self) {
+        *self.rebinding.lock().await = Rebinding::Closed;
+        let shared = self.sock.send_replace(None);
+        // After the shared socket is out of the channel, so that no send opens another one.
+        let mut open = lock(&self.connected).clear();
+        open.extend(shared.map(|shared| shared.udp.clone()));
+        // The last owner closes a socket, and that must be this function: a count of zero is seen
+        // before another owner has finished the close.
+        while open.iter().any(|sock| Arc::strong_count(sock) > 1) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Drop every confirmed path, direct and relayed, and keep the candidates (Go
@@ -14111,6 +14138,52 @@ mod tests {
         // Same port: the old socket is closed before the port is bound again, so the advertised
         // endpoint survives the rebind.
         assert_eq!(after.port(), port_before, "a rebind keeps its port");
+    }
+
+    /// A close frees the port while a receive is parked and other callers hold the socket, and
+    /// nothing binds the port again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_close_frees_the_port_for_good() {
+        // Many rounds: a port that is freed a moment late shows in few of them.
+        for connected_sockets in [false, cfg!(unix)].repeat(200) {
+            let settings = crate::connected::Settings {
+                connected_sockets,
+                ..Default::default()
+            };
+            let sock = MagicSock::bind_with(
+                localhost(),
+                DiscoPrivateKey::random(),
+                ts_keys::NodePrivateKey::random().public_key(),
+                settings,
+            )
+            .await
+            .unwrap();
+            let sock = Arc::new(sock);
+            let addr = sock.local_addr().unwrap();
+            let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = sink.local_addr().unwrap();
+            if connected_sockets {
+                let shared = sock.sock().await;
+                lock(&sock.connected).note_sent(peer, 1 << 30, &shared);
+                assert_eq!(lock(&sock.connected).ready_count(), 1);
+            }
+            let receiver = tokio::spawn({
+                let sock = sock.clone();
+                async move { sock.recv_data().await.map(drop) }
+            });
+
+            sock.close().await;
+            let port_is_free = std::net::UdpSocket::bind(addr).map(drop);
+            let rebind = sock.rebind().await;
+            receiver.abort();
+
+            assert!(
+                port_is_free.is_ok(),
+                "{connected_sockets}: {port_is_free:?}"
+            );
+            assert!(rebind.is_err());
+            assert!(!sock.is_bound());
+        }
     }
 
     /// A receive loop already parked in `recv_data` when `rebind` swaps the socket must carry on

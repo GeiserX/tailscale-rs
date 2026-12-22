@@ -10,7 +10,7 @@ use kameo_actors::{
 };
 use tokio::sync::watch;
 
-use crate::{Error, error::ResultExt};
+use crate::{Error, ErrorKind, error::ResultExt};
 
 /// The forwarding / routing preferences that flow from [`ts_control::Config`] into the runtime's
 /// dataplane actors, grouped into one named-field struct.
@@ -745,10 +745,24 @@ impl Env {
     where
         M: Clone + Send + 'static,
     {
-        self.bus
+        let register = self
+            .bus
             .ask(Register(slf.clone().recipient::<M>()))
-            .await
-            .with_actor_info(&self.bus)?;
+            .into_future();
+        tokio::select! {
+            biased;
+            done = register => done.with_actor_info(&self.bus)?,
+            // A message sent while the bus closes its mailbox can stay in there unanswered for as
+            // long as anyone holds the bus. The actor that waits for it could never be stopped.
+            () = self.bus.wait_for_shutdown() => {
+                let ended = Error {
+                    kind: ErrorKind::ActorGone,
+                    message_ty: Some(core::any::type_name::<Register<M>>()),
+                    target_actor: None,
+                };
+                return Err(ended.with_actor_info(&self.bus));
+            }
+        }
 
         Ok(())
     }
