@@ -575,7 +575,9 @@ impl CertCache {
     /// Return a cached valid certificate for `domain`, or issue a fresh one via `issuer`.
     ///
     /// Mirrors Go `getCertPEMWithValidity` (`feature/acme/cert.go:82-169`):
-    /// - Rejects non-tailnet names before touching the cache or issuer.
+    /// - Rejects non-tailnet names before touching the cache or issuer, and a name `issuer` does
+    ///   not [own](CertIssuer::owns) with [`CertError::NotCertDomain`] (Go `resolveCertDomain`
+    ///   runs before the store is read, `feature/acme/cert.go:82-100`).
     /// - When a valid cached certificate exists and does not need renewal, returns it without
     ///   calling `issuer`.
     /// - When `min_validity` is `None` (or zero) and the cached certificate is past its 2/3
@@ -593,6 +595,9 @@ impl CertCache {
         let domain = &normalize_domain(domain);
         if !is_tailnet_name(domain) {
             return Err(CertError::NotTailnetName(domain.to_string()));
+        }
+        if !issuer.owns(domain) {
+            return Err(CertError::NotCertDomain(domain.to_string()));
         }
 
         let now = self.clock.now();
@@ -616,6 +621,10 @@ impl CertCache {
             return Ok(bundle);
         }
 
+        // Ownership can change while the lock is awaited (control revokes a capability).
+        if !issuer.owns(domain) {
+            return Err(CertError::NotCertDomain(domain.to_string()));
+        }
         let bundle = issuer.issue(domain).await?;
         self.store_bundle(domain, bundle.clone(), true)?;
         Ok(bundle)
@@ -1010,8 +1019,12 @@ impl CertCache {
             return Err(err);
         };
 
-        // Re-check under the domain lock in case demand disappeared or a concurrent synchronous
-        // call already renewed the certificate or recorded a backoff.
+        // Re-check under the domain lock in case demand disappeared, the issuer no longer owns the
+        // domain (control revoked it during the wait), or a concurrent synchronous call already
+        // renewed the certificate or recorded a backoff.
+        if !issuer.owns(domain) {
+            return Ok(());
+        }
         let now = self.clock.now();
         {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -2590,6 +2603,117 @@ mod tests {
         let results = cache.renew_due_domains(issuer.as_ref()).await;
         assert_eq!(results.len(), 1);
         assert!(results[0].1.is_ok());
+    }
+
+    /// A [`FakeIssuer`] whose ownership can be revoked, as control revokes a wildcard capability.
+    struct Revocable {
+        inner: FakeIssuer,
+        owned: AtomicBool,
+    }
+
+    impl CertIssuer for Revocable {
+        fn issue(
+            &self,
+            domain: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>> {
+            self.inner.issue(domain)
+        }
+        fn owns(&self, _domain: &str) -> bool {
+            self.owned.load(Ordering::SeqCst)
+        }
+    }
+
+    fn revocable(clock: &Arc<FakeClock>) -> Arc<Revocable> {
+        Arc::new(Revocable {
+            inner: FakeIssuer::new(Arc::clone(clock), TimeDelta::days(90)),
+            owned: AtomicBool::new(true),
+        })
+    }
+
+    /// `get_or_issue` refuses a name its issuer does not own before it reads the cache or issues
+    /// (Go `resolveCertDomain` runs first, `feature/acme/cert.go:82-100`).
+    #[tokio::test]
+    async fn get_or_issue_refuses_a_name_its_issuer_does_not_own() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>);
+        let issuer = revocable(&clock);
+        issuer.owned.store(false, Ordering::SeqCst);
+
+        let wildcard = "*.node.tail.ts.net";
+        let err = cache.get_or_issue(wildcard, None, issuer.as_ref()).await;
+        assert!(matches!(err, Err(CertError::NotCertDomain(ref d)) if d == wildcard));
+        assert_eq!(issuer.inner.calls(), 0, "nothing issued");
+
+        let domain = "node.tail.ts.net";
+        let bundle = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        cache.insert(domain, bundle).unwrap();
+        let err = cache.get_or_issue(domain, None, issuer.as_ref()).await;
+        assert!(
+            matches!(err, Err(CertError::NotCertDomain(_))),
+            "a cached certificate is not served either"
+        );
+    }
+
+    /// Ownership revoked while `get_or_issue` waits for the domain lock stops the issuance.
+    #[tokio::test]
+    async fn get_or_issue_rechecks_ownership_after_the_lock_wait() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let issuer = revocable(&clock);
+        let lock = cache.domain_lock(domain);
+        let held = lock.lock().await;
+
+        let (c, i) = (Arc::clone(&cache), Arc::clone(&issuer));
+        let call = tokio::spawn(async move { c.get_or_issue(domain, None, i.as_ref()).await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        issuer.owned.store(false, Ordering::SeqCst);
+        drop(held);
+
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(CertError::NotCertDomain(_))
+        ));
+        assert_eq!(issuer.inner.calls(), 0);
+    }
+
+    /// Ownership revoked while a renewal waits for the domain lock stops the renewal.
+    #[tokio::test]
+    async fn a_renewal_rechecks_ownership_after_the_lock_wait() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let issuer = revocable(&clock);
+        let due_bundle = make_bundle(
+            domain,
+            start - TimeDelta::days(80),
+            start + TimeDelta::days(10),
+            1,
+        );
+        cache.insert(domain, due_bundle).unwrap();
+        let _resolver = cache.resolver_for(domain).unwrap();
+        let lock = cache.domain_lock(domain);
+        let held = lock.lock().await;
+
+        let (c, i) = (Arc::clone(&cache), Arc::clone(&issuer));
+        let sweep = tokio::spawn(async move { c.renew_due_domains(i.as_ref()).await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        issuer.owned.store(false, Ordering::SeqCst);
+        drop(held);
+
+        drop(sweep.await.unwrap());
+        assert_eq!(issuer.inner.calls(), 0, "no certificate for a revoked name");
     }
 
     #[tokio::test]

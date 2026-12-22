@@ -206,6 +206,10 @@ pub enum CertError {
     /// The requested name is not a tailnet (`*.ts.net`-style) name. Anti-leak:
     /// we never mint or serve certs for off-tailnet names.
     NotTailnetName(String),
+    /// The requested name is not one of this node's certificate domains (or a wildcard this node
+    /// may not hold), so its issuer may not issue it (Go `resolveCertDomain`,
+    /// `feature/acme/cert.go:736-774`).
+    NotCertDomain(String),
 }
 
 impl core::fmt::Display for CertError {
@@ -226,6 +230,9 @@ impl core::fmt::Display for CertError {
                     "refusing to obtain a certificate for non-tailnet name {name:?}"
                 )
             }
+            CertError::NotCertDomain(name) => {
+                write!(f, "{name:?} is not one of this node's certificate domains")
+            }
         }
     }
 }
@@ -235,9 +242,10 @@ impl std::error::Error for CertError {
         match self {
             CertError::Io(e) => Some(e),
             CertError::Rustls(e) => Some(e),
-            CertError::Unimplemented { .. } | CertError::Acme(_) | CertError::NotTailnetName(_) => {
-                None
-            }
+            CertError::Unimplemented { .. }
+            | CertError::Acme(_)
+            | CertError::NotTailnetName(_)
+            | CertError::NotCertDomain(_) => None,
         }
     }
 }

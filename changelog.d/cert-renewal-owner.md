@@ -4,3 +4,7 @@
   domains and fail. A registration or a due handshake now wakes every loop on the cache, so the
   owning loop never misses the wake, and a wildcard belongs to a node only while control grants
   it `dns-subdomain-resolve`.
+  `CertCache::get_or_issue` now refuses a name its issuer does not own with the new
+  `CertError::NotCertDomain`, before it reads the cache, and both it and a background renewal
+  check ownership again after waiting for the domain lock, so a capability control revokes
+  during the wait stops the issuance.

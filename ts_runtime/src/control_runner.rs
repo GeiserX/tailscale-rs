@@ -3614,6 +3614,25 @@ mod cert_owner_tests {
         assert!(issuer.owns("*.me.tail.ts.net"));
         assert!(!issuer.owns("*.other.tail.ts.net"));
     }
+
+    /// The runtime's cert entry points go through `get_or_issue`, which refuses a wildcard the
+    /// node may not hold before it reads the cache or reaches control.
+    #[tokio::test]
+    async fn a_denied_wildcard_is_refused_before_issuance() {
+        let (_domains_tx, domains) = watch::channel(vec!["me.tail.ts.net".to_owned()]);
+        let (_self_tx, self_node) = watch::channel(None);
+        let issuer = AcmeSetDnsIssuer {
+            config: ts_control::Config::default(),
+            keys: Arc::new(std::sync::RwLock::new(Arc::new(
+                ts_keys::NodeState::generate(),
+            ))),
+            domains,
+            self_node,
+        };
+        let cache = ts_control::CertCache::new();
+        let err = cache.get_or_issue("*.me.tail.ts.net", None, &issuer).await;
+        assert!(matches!(err, Err(ts_control::CertError::NotCertDomain(_))));
+    }
 }
 
 #[cfg(test)]
