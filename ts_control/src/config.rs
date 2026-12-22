@@ -269,19 +269,18 @@ pub struct Config {
     /// Unlike [`accept_routes`](Config::accept_routes)/[`exit_node`](Config::exit_node), this field
     /// *is* read inside `ts_control`: it populates `HostInfo.RoutableIPs` on every map request so
     /// the control server can grant this node as a subnet router. Defaults to empty (advertise
-    /// nothing — fail-closed). Only IPv4 prefixes are advertised; IPv6 prefixes are dropped to
-    /// uphold the IPv6-off posture (advertising a route we won't forward would be a black hole).
+    /// nothing — fail-closed). IPv4 and IPv6 prefixes are advertised, and 4via6 ones. A prefix that
+    /// the forwarder would always refuse is dropped, see [`filter_advertise_routes`].
     #[serde(default)]
     pub advertise_routes: Vec<ipnet::IpNet>,
 
     /// Whether to advertise this node as an exit node (`--advertise-exit-node` in the Go client).
     ///
-    /// When `true`, the default route `0.0.0.0/0` is added to the advertised
+    /// When `true`, the default routes `0.0.0.0/0` and `::/0` are added to the advertised
     /// [`routable_ips`](Config::advertise_routes) so the control server can grant this node as an
     /// exit node, after which other peers may egress internet-bound traffic through our real IP.
     /// Defaults to `false` (fail-closed): being an exit node means *other* peers' traffic leaves
-    /// via our real origin IP, so it must be explicit opt-in. IPv6 (`::/0`) is never advertised,
-    /// per the IPv6-off posture.
+    /// via our real origin IP, so it must be explicit opt-in.
     #[serde(default)]
     pub advertise_exit_node: bool,
 
@@ -963,33 +962,19 @@ impl Config {
     /// [`advertise_routes`](Config::advertise_routes) with the exit-node default route when
     /// [`advertise_exit_node`](Config::advertise_exit_node) is set.
     ///
-    /// IPv6 subnet prefixes are filtered out (IPv6-off posture): we never forward IPv6, so
-    /// advertising an IPv6 subnet would create a black hole. The exit-node default route is the
+    /// The subnet prefixes go through [`filter_advertise_routes`]. The exit-node default route is the
     /// pair `0.0.0.0/0` + `::/0`, as Go advertises it: official clients only offer a peer as an exit
-    /// node when it advertises both (`tsaddr.ContainsExitRoutes`). IPv6 exit traffic is still never
-    /// forwarded; the forwarder answers it with a TCP RST / ICMPv6 prohibited so clients fall back
+    /// node when it advertises both (`tsaddr.ContainsExitRoutes`). On a host without IPv6 the
+    /// forwarder answers IPv6 exit traffic with a TCP RST / ICMPv6 prohibited, so clients fall back
     /// to IPv4 at once. The result is deduplicated and order-preserving; an empty result means
     /// "advertise nothing", and callers omit the wire field entirely.
     pub fn advertised_routes(&self) -> Vec<ipnet::IpNet> {
-        let mut routes: Vec<ipnet::IpNet> = Vec::new();
-        let mut push_unique = |net: ipnet::IpNet| {
-            if !routes.contains(&net) {
-                routes.push(net);
-            }
-        };
-
-        for net in &self.advertise_routes {
-            // IPv6-off: drop v6 prefixes so we never advertise a route we won't forward.
-            if matches!(net, ipnet::IpNet::V4(_)) {
-                push_unique(*net);
-            } else {
-                tracing::warn!(prefix = %net, "dropping IPv6 advertise_routes prefix (IPv6-off posture)");
-            }
-        }
-
+        let mut routes = filter_advertise_routes(self.advertise_routes.iter().copied());
         if self.advertise_exit_node {
             for net in exit_node_routes() {
-                push_unique(net);
+                if !routes.contains(&net) {
+                    routes.push(net);
+                }
             }
         }
 
@@ -1197,6 +1182,51 @@ pub enum ConfigError {
     AcceptRoutesUnsupported,
 }
 
+/// The subnet routes that a node can advertise: `routes` without duplicates, in their order, and
+/// without the prefixes that the forwarder would always refuse. Such a route would take the traffic
+/// of peers and lead nowhere. Each dropped prefix is logged.
+///
+/// Dropped are IPv6 prefixes inside link-local, multicast, the range of the tailnet or the forms
+/// that hold an IPv4 address. In the range of the tailnet, a 4via6 prefix stays when it is valid (Go
+/// `netutil.ValidateViaPrefix`, `net/netutil/routes.go:20-39`): at least a /96, with a site ID up to
+/// 65535.
+pub fn filter_advertise_routes(
+    routes: impl IntoIterator<Item = ipnet::IpNet>,
+) -> Vec<ipnet::IpNet> {
+    let mut out: Vec<ipnet::IpNet> = Vec::new();
+    for net in routes {
+        if matches!(net, ipnet::IpNet::V6(net) if is_never_forwarded(net)) {
+            tracing::warn!(prefix = %net, "not advertised: this node forwards nothing to this range");
+        } else if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    out
+}
+
+/// Whether the forwarder refuses every address of `net`.
+fn is_never_forwarded(net: ipnet::Ipv6Net) -> bool {
+    let segments = net.addr().segments();
+    if net.prefix_len() >= 64 && crate::is_4via6(net.addr().into()) {
+        // After the /64 come 32 bits of site ID, of which the high half is zero, and the IPv4 address.
+        return net.prefix_len() < 96 || segments[4] != 0;
+    }
+    let inside = |range: &str| {
+        let range: ipnet::Ipv6Net = range.parse().expect("a valid prefix");
+        range.contains(&net)
+    };
+    let is_loopback = net.addr().is_loopback() && net.prefix_len() == 128;
+    [
+        "fe80::/10",
+        "ff00::/8",
+        "fd7a:115c:a1e0::/48",
+        "::ffff:0:0/96",
+    ]
+    .into_iter()
+    .any(inside)
+        || (inside("::/96") && !is_loopback)
+}
+
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
 pub fn exit_node_routes() -> [ipnet::IpNet; 2] {
     [
@@ -1337,30 +1367,68 @@ mod tests {
     }
 
     #[test]
-    fn v6_prefixes_are_dropped() {
+    fn advertises_v6_subnet_routes() {
+        let routes = vec![
+            v4("10.0.0.0/24"),
+            v6("fd00::/64"),
+            v6("2001:db8::/32"),
+            v6("2001:db8::7/128"),
+            v6("fd00::/8"),
+            v6("::1/128"),
+        ];
         let cfg = Config {
-            advertise_routes: vec![v4("10.0.0.0/24"), v6("fd00::/64")],
+            advertise_routes: routes.clone(),
             ..Default::default()
         };
-        // IPv6-off: only the v4 prefix survives.
-        assert_eq!(cfg.advertised_routes(), vec![v4("10.0.0.0/24")]);
+        assert_eq!(cfg.advertised_routes(), routes);
+    }
+
+    /// A 4via6 prefix must be a /96 or longer with a 16-bit site ID (Go
+    /// `net/netutil/routes_test.go`).
+    #[test]
+    fn advertises_valid_4via6_routes_only() {
+        for (route, valid) in [
+            ("fd7a:115c:a1e0:b1a:0:7:a00:0/104", true),
+            ("fd7a:115c:a1e0:b1a:0:ffff:a01:203/128", true),
+            ("fd7a:115c:a1e0:b1a:0:7::/96", true),
+            ("fd7a:115c:a1e0:b1a:0:7::/95", false),
+            ("fd7a:115c:a1e0:b1a::/64", false),
+            ("fd7a:115c:a1e0:b1a:1:7:a00:0/104", false),
+        ] {
+            assert_eq!(
+                !filter_advertise_routes([v6(route)]).is_empty(),
+                valid,
+                "{route}"
+            );
+        }
     }
 
     #[test]
-    fn v6_default_is_advertised_only_as_part_of_exit_node() {
-        // An explicit ::/0 subnet route is dropped like any other IPv6 prefix...
-        let cfg = Config {
-            advertise_routes: vec![v6("::/0")],
-            ..Default::default()
-        };
-        assert!(cfg.advertised_routes().is_empty());
-        // ...and the exit-node pair is not duplicated by it.
+    fn prefixes_that_are_never_forwarded_are_not_advertised() {
+        for route in [
+            "fe80::/10",
+            "fe80:1::/64",
+            "ff00::/8",
+            "ff02::1/128",
+            "fd7a:115c:a1e0::/48",
+            "fd7a:115c:a1e0::7/128",
+            "::ffff:10.0.0.0/104",
+            "::/96",
+            "::/128",
+            "::/127",
+        ] {
+            assert!(filter_advertise_routes([v6(route)]).is_empty(), "{route}");
+        }
+    }
+
+    #[test]
+    fn exit_node_pair_is_not_duplicated() {
         let cfg = Config {
             advertise_routes: vec![v6("::/0")],
             advertise_exit_node: true,
             ..Default::default()
         };
-        assert_eq!(cfg.advertised_routes(), vec![v4("0.0.0.0/0"), v6("::/0")]);
+        assert_eq!(cfg.advertised_routes(), vec![v6("::/0"), v4("0.0.0.0/0")]);
     }
 
     #[test]

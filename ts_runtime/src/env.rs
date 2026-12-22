@@ -67,7 +67,7 @@ pub struct ForwarderConfig {
     /// This is exactly [`Config::advertised_routes`](ts_control::Config::advertised_routes): we
     /// forward precisely what we advertise (advertise == forward), so there is no prefix we
     /// advertise but won't forward (which would be a black hole) and none we forward but didn't
-    /// advertise. v4-only (IPv6-off posture). Empty means "subnet-router/exit-node forwarding
+    /// advertise. IPv4 and IPv6. Empty means "subnet-router/exit-node forwarding
     /// disabled" — the forwarder netstack still exists but its route table is empty.
     pub forward_routes: Vec<ipnet::IpNet>,
 
@@ -87,7 +87,8 @@ pub struct ForwarderConfig {
     /// [`Config::forward_all_ports`](ts_control::Config::forward_all_ports).
     pub forward_all_ports: bool,
 
-    /// Whether exit-node (`0.0.0.0/0`) inbound flows are egressed via this host's real origin IP.
+    /// Whether exit-node (`0.0.0.0/0`, `::/0`) inbound flows are egressed via this host's real origin
+    /// IP.
     ///
     /// Anti-leak opt-in. When `false` (the default, fail-closed), the forwarder is wired with a
     /// dialer that structurally refuses exit-node egress, so a `0.0.0.0/0` flow is dropped at dial
@@ -139,8 +140,8 @@ pub struct ForwarderConfig {
     ///
     /// See [`Config::enable_ipv6`](ts_control::Config::enable_ipv6). Governs the underlay socket
     /// bind, disco candidate filtering, netstack overlay-address assignment, and MagicDNS upstream
-    /// handling. It NEVER governs the forwarder exit/subnet egress path, which stays IPv4-only
-    /// regardless to uphold the real-origin-IP isolation invariant.
+    /// handling. It does not govern the forwarder: a subnet router or exit node carries IPv6 for its
+    /// peers when the host has IPv6, whatever this says.
     pub enable_ipv6: bool,
 
     /// The fixed UDP port to bind the underlay socket on (WireGuard + disco), or `None` for an
@@ -374,7 +375,8 @@ pub struct Env {
     /// See [`ForwarderConfig::forward_all_ports`].
     pub forward_all_ports: bool,
 
-    /// Whether exit-node (`0.0.0.0/0`) inbound flows are egressed via this host's real origin IP.
+    /// Whether exit-node (`0.0.0.0/0`, `::/0`) inbound flows are egressed via this host's real origin
+    /// IP.
     ///
     /// See [`ForwarderConfig::forward_exit_egress`].
     pub forward_exit_egress: bool,

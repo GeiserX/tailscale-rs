@@ -2099,9 +2099,9 @@ impl Device {
     /// prefixes to control (so it is granted the subnet-router role for them) AND starts forwarding
     /// them on the data path, applied together so the two never disagree.
     ///
-    /// `routes` is filtered to the IPv4-only, deduplicated set this fork honors (IPv6 prefixes are
-    /// dropped under the IPv6-off posture). This sets the explicit subnet prefixes only; it does not
-    /// affect the exit-node `0.0.0.0/0` advertisement. Only NEW forwarded flows use the changed set;
+    /// Duplicates and prefixes that are never forwarded are dropped, as for the configuration. This
+    /// sets the explicit subnet prefixes only; it does not
+    /// affect the exit-node advertisement. Only NEW forwarded flows use the changed set;
     /// in-flight flows keep their existing routing until they close.
     pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         self.runtime
@@ -2113,8 +2113,8 @@ impl Device {
     /// Advertise (or stop advertising) this node as an **exit node** at runtime — Go `tailscale set
     /// --advertise-exit-node`. The runtime equivalent of
     /// [`Config::advertise_exit_node`](crate::Config::advertise_exit_node): when `enable` it adds the
-    /// `0.0.0.0/0` + `::/0` default routes to what this node advertises (IPv4 is forwarded, IPv6
-    /// rejected), when `false` it removes them.
+    /// `0.0.0.0/0` + `::/0` default routes to what this node advertises, when `false` it removes
+    /// them.
     ///
     /// Composes with [`set_advertise_routes`](Device::set_advertise_routes): the explicit subnet
     /// routes and the exit-node advertisement are independent — toggling one preserves the other.

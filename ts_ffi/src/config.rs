@@ -2,10 +2,6 @@ use std::ffi::c_char;
 
 use crate::{keys::persisted_key_state, util};
 
-// Note: `advertise_routes` parses CIDR strings into `ipnet::IpNet`. IPv6 prefixes are accepted by
-// the parser but dropped by the native config to uphold the IPv6-off anti-leak posture (handled in
-// `tailscale::Config`).
-
 /// Tailscale configuration.
 ///
 /// This struct is safe to zero-initialize, in which case default values will be used.
@@ -58,8 +54,8 @@ pub struct config<'a> {
     /// Subnet routes to advertise (`--advertise-routes`), as a `NULL`-terminated array of CIDR
     /// strings (e.g. `"10.0.0.0/24"`).
     ///
-    /// May be `NULL` for no advertised routes. IPv6 prefixes are dropped by the native config
-    /// (IPv6-off posture).
+    /// May be `NULL` for no advertised routes. IPv4 and IPv6 prefixes are advertised. A prefix that
+    /// is never forwarded, such as link-local, is dropped with a warning.
     pub advertise_routes: *const *const c_char,
 
     /// Whether to advertise this node as an exit node (`--advertise-exit-node`).
