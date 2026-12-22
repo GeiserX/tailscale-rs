@@ -4,7 +4,7 @@
 //! reading it.
 
 use std::{
-    ffi::{self, c_char},
+    ffi::{self, CString, c_char},
     time::Duration,
 };
 
@@ -105,7 +105,7 @@ fn set_exit_node(dev: Option<&device>, selector: Option<ExitNodeSelector>) -> ff
 /// newly-allocated, NUL-terminated string to free with [`ts_string_free`](crate::ts_string_free).
 /// Pass the id to [`ts_set_exit_node_id`] to use the peer. Returns 1 when no peer is suitable, and a
 /// negative number on error, for example before the first network check has finished: try again
-/// later. Both outputs are `NULL` unless the result is 0.
+/// later. Both outputs are `NULL` unless the result is 0. They must be two different pointers.
 ///
 /// # Safety
 ///
@@ -117,18 +117,26 @@ pub unsafe extern "C" fn ts_suggest_exit_node(
     out_id: *mut *mut c_char,
     out_name: *mut *mut c_char,
 ) -> ffi::c_int {
-    // SAFETY: each is null or writable by precondition.
-    let (out_id, out_name) = unsafe { (out_string(out_id), out_string(out_name)) };
+    // Compared before either becomes a `&mut`, since two of those to one slot are unsound.
+    let same = !out_id.is_null() && out_id == out_name;
+    // SAFETY: null or writable by precondition.
+    let out_id = unsafe { out_string(out_id) };
+    let out_name = if same {
+        None
+    } else {
+        // SAFETY: null or writable by precondition, and not the slot `out_id` refers to.
+        unsafe { out_string(out_name) }
+    };
     ffi_guard(move || {
+        if same {
+            tracing::error!("suggest_exit_node: out_id and out_name are the same pointer");
+            return -1;
+        }
         let dev = non_null!(dev, "suggest_exit_node", -1);
         let out_id = non_null!(out_id, "suggest_exit_node", -1);
         let out_name = non_null!(out_name, "suggest_exit_node", -1);
         match TOKIO_RUNTIME.block_on(dev.0.suggest_exit_node()) {
-            Ok(Some(peer)) => {
-                *out_id = into_c_string(peer.id.0);
-                *out_name = into_c_string(peer.name);
-                0
-            }
+            Ok(Some(peer)) => write_both((out_id, peer.id.0), (out_name, peer.name)),
             Ok(None) => 1,
             Err(e) => {
                 tracing::error!(err = %e, "suggest_exit_node");
@@ -136,6 +144,22 @@ pub unsafe extern "C" fn ts_suggest_exit_node(
             }
         }
     })
+}
+
+/// Write each string to its slot and return 0. When either has a NUL inside, write neither and
+/// return -1.
+fn write_both(a: (&mut *mut c_char, String), b: (&mut *mut c_char, String)) -> ffi::c_int {
+    match (CString::new(a.1), CString::new(b.1)) {
+        (Ok(a_string), Ok(b_string)) => {
+            *a.0 = a_string.into_raw();
+            *b.0 = b_string.into_raw();
+            0
+        }
+        _ => {
+            tracing::error!("suggest_exit_node: the peer's id or name contains a NUL");
+            -1
+        }
+    }
 }
 
 /// Log this device out of its tailnet, by expiring its node key now (like `tailscale logout`).
@@ -469,6 +493,23 @@ mod tests {
         ts_ipn_bus_close(None);
     }
 
+    /// The two outputs of [`ts_suggest_exit_node`] are written together or not at all.
+    #[test]
+    fn a_suggestion_writes_both_outputs_or_neither() {
+        let (mut id, mut name) = (std::ptr::null_mut(), std::ptr::null_mut());
+        for (bad_id, bad_name) in [("n\0", "exit"), ("n1", "ex\0it")] {
+            let wrote = write_both((&mut id, bad_id.into()), (&mut name, bad_name.into()));
+            assert_eq!(wrote, -1);
+            assert!(id.is_null() && name.is_null());
+        }
+        assert_eq!(
+            write_both((&mut id, "n1".into()), (&mut name, "exit".into())),
+            0
+        );
+        assert_eq!(take(id).as_deref(), Some("n1"));
+        assert_eq!(take(name).as_deref(), Some("exit"));
+    }
+
     /// The calls against a real device whose control server never answers. `Device` needs an
     /// environment variable, and setting one here is unsound while other tests run, so the ignored
     /// test below runs in a child process that has it from the start.
@@ -516,6 +557,12 @@ mod tests {
         let exit_node = || dev.0.exit_node();
         // SAFETY: the handle is live, and each string is null or a C literal.
         unsafe {
+            // One slot for both outputs is refused. Asking the device would block, as it is offline.
+            let mut slot = std::ptr::dangling_mut();
+            let slot_ptr: *mut *mut c_char = &mut slot;
+            assert_eq!(ts_suggest_exit_node(Some(&dev), slot_ptr, slot_ptr), -1);
+            assert!(slot.is_null());
+
             assert_eq!(ts_set_exit_node(Some(&dev), c"100.64.0.9".as_ptr()), 0);
             let ip = "100.64.0.9".parse().unwrap();
             assert_eq!(exit_node(), Some(ExitNodeSelector::Ip(ip)));

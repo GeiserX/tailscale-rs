@@ -737,14 +737,16 @@ impl Device {
     /// Listen for Funnel TLS connections (like `tsnet`'s `ListenFunnel`). Returns a
     /// [`FunnelListener`], which listens until it is closed or collected.
     ///
-    /// `serve_config` has the same shape as [`listen_tls`][Self::listen_tls]. `funnel_only` (default
-    /// `False`) rejects tailnet-internal connections, serving only public Funnel ingress.
+    /// `serve_config` has the same shape as [`listen_tls`][Self::listen_tls]. Connections come from
+    /// the public internet, through a relay. Whether tailnet peers can connect directly as well is
+    /// up to the engine, see `Device::listen_funnel` of the Rust crate; where they can,
+    /// `funnel_only=True` refuses them. It changes nothing otherwise.
     ///
     /// **Fail-closed.** Enforces the node-attribute / port gates first, then obtains the node's
     /// `*.ts.net` cert via the ACME-aware path (raising `FunnelError` on cert failure — never
     /// plaintext or a self-signed cert). The relay that brings in public connections is Tailscale
-    /// infrastructure, present only against real Tailscale SaaS; tailnet peers reach the listener
-    /// without it. A second call replaces the listener of the first.
+    /// infrastructure, present only against real Tailscale SaaS. A second call replaces the listener
+    /// of the first.
     #[pyo3(signature = (serve_config, funnel_only=false))]
     pub fn listen_funnel<'p>(
         &self,
