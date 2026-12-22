@@ -52,7 +52,7 @@ use crate::{
     env::Env,
     magic_dns::{
         ClientTransport, Decision, DnsView, RecursivePlan, TcpRetry,
-        check_response_size_and_set_tc, decide, forward_plan, forward_query, truncated_response,
+        check_response_size_and_set_tc, decide, truncated_response,
     },
     peer_tracker::PeerState,
 };
@@ -752,7 +752,9 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
 fn has_default_resolvers(
     dns: &ts_control::DnsConfig,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    enable_ipv6: bool,
+    routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
 ) -> bool {
     let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
     let go_default = exit_doh
@@ -765,11 +767,30 @@ fn has_default_resolvers(
     } else {
         &dns.fallback_resolvers
     };
+    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(view, recursive);
     go_default
         && (exit_doh
-            || recursive.iter().any(|r| match r.udp_addr() {
-                SocketAddr::V4(addr) => routed(*addr.ip()),
-                SocketAddr::V6(_) => false,
+            || scheduled.iter().any(|entry| match &entry.target {
+                crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
+                    if view.is_some() {
+                        // `plan_scheduled_upstreams(Some(view), ..)` already filtered
+                        // `dial_addrs` against the live view's `enable_ipv6` and `exit_node_id`.
+                        !up.dial_addrs.is_empty()
+                    } else {
+                        up.dial_addrs.iter().any(|target| {
+                            let ip = target.addr.ip();
+                            if routed(ip) {
+                                ip.is_ipv4() || enable_ipv6
+                            } else {
+                                exit_node.is_none()
+                            }
+                        })
+                    }
+                }
+                crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => {
+                    let ip = addr.ip();
+                    routed(ip) && (ip.is_ipv4() || enable_ipv6)
+                }
             }))
 }
 
@@ -779,7 +800,16 @@ pub(crate) fn host_dns_from_dns_config(
     if_name: String,
     accept_dns: bool,
 ) -> ts_host_net::HostDns {
-    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, &|_| false, None)
+    host_dns_from_dns_config_with_exit(
+        dns,
+        if_name,
+        accept_dns,
+        None,
+        false,
+        &|_| false,
+        None,
+        None,
+    )
 }
 
 /// Translate the control DNS config into the host resolver programming for the TUN (the
@@ -819,8 +849,10 @@ fn host_dns_from_dns_config_with_exit(
     if_name: String,
     accept_dns: bool,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    enable_ipv6: bool,
+    routed: &dyn Fn(IpAddr) -> bool,
     magic_dns_suffix: Option<&str>,
+    view: Option<&DnsView>,
 ) -> ts_host_net::HostDns {
     let empty = |if_name| ts_host_net::HostDns {
         if_name,
@@ -834,7 +866,7 @@ fn host_dns_from_dns_config_with_exit(
 
     let search_domains = d.search_domains.clone();
     let mut match_domains = Vec::new();
-    if has_default_resolvers(d, exit_node, routed) {
+    if has_default_resolvers(d, exit_node, enable_ipv6, routed, view) {
         match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
     } else {
         let root_domains = magic_dns_suffix
@@ -878,8 +910,10 @@ pub(crate) fn desired_host_dns(
     accept_dns: bool,
     self_expired: bool,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    enable_ipv6: bool,
+    routed: &dyn Fn(IpAddr) -> bool,
     magic_dns_suffix: Option<&str>,
+    view: Option<&DnsView>,
 ) -> ts_host_net::HostDns {
     if self_expired {
         return ts_host_net::HostDns {
@@ -894,8 +928,10 @@ pub(crate) fn desired_host_dns(
         if_name,
         accept_dns,
         exit_node,
+        enable_ipv6,
         routed,
         magic_dns_suffix,
+        view,
     )
 }
 
@@ -1539,13 +1575,16 @@ fn build_dns_view(
     // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). The two-line peer
     // resolution mirrors `route_updater.rs:191-272` (selector -> stable id -> peer); replicated
     // locally (no shared-fn extraction) to keep S3 inside `tun_actor.rs`.
-    let exit_doh = env.exit_node().as_ref().and_then(|sel| {
+    let exit_node_id = env.exit_node().as_ref().and_then(|sel| {
         let peers = peers.as_ref()?;
-        let id = sel.resolve(peers.peers().values())?;
+        sel.resolve(peers.peers().values())
+    });
+    let exit_doh = exit_node_id.as_ref().and_then(|id| {
+        let peers = peers.as_ref()?;
         peers
             .peers()
             .values()
-            .find(|peer| peer.stable_id == id)
+            .find(|peer| &peer.stable_id == id)
             .and_then(|n| n.peerapi_doh_addr())
     });
 
@@ -1554,6 +1593,8 @@ fn build_dns_view(
         peers,
         self_node: update.node.clone(),
         exit_doh,
+        exit_node_id,
+        accept_routes: env.accept_routes(),
         enable_ipv6,
         // Re-read the live accept-dns cell on every view rebuild (it is runtime-settable via
         // `Device::set_accept_dns`); the in-datapath responder's `decide` gate refuses every query
@@ -1630,6 +1671,8 @@ enum Intercept {
         /// `.filter(SocketAddr::is_ipv4)`; this path never constructs an upstream address, so the
         /// IPv4-only egress invariant is inherited.
         plan: RecursivePlan,
+        /// Per-resolver race schedule (DoH / HTTP-over-WireGuard / UDP with Go start delays).
+        scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
         /// The original query bytes to forward verbatim.
         query: Vec<u8>,
         /// SERVFAIL response written back if every upstream fails — an off-tailnet name the
@@ -1707,13 +1750,17 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
         // round-trip is NOT awaited here — it is handed back for the pump to SPAWN (anti-HOL).
         Some(Decision::Forward {
             upstreams,
+            scheduled,
             query,
             servfail,
             recursive,
         }) => {
-            let plan = forward_plan(view, upstreams, recursive);
+            let (plan, scheduled) = crate::magic_dns::forward_plan_with_encrypted(
+                view, upstreams, scheduled, recursive,
+            );
             Intercept::Forward {
                 plan,
+                scheduled,
                 query,
                 servfail,
                 retry: view.upstream_tcp_retry(),
@@ -1861,6 +1908,7 @@ async fn up_pump(
                         // servfail fallback) back into the TUN when it completes.
                         Intercept::Forward {
                             plan,
+                            scheduled,
                             query,
                             servfail,
                             retry,
@@ -1880,6 +1928,7 @@ async fn up_pump(
                                 dev_up.clone(),
                                 dns_channel.clone(),
                                 plan,
+                                scheduled,
                                 query,
                                 servfail,
                                 retry,
@@ -1920,6 +1969,7 @@ async fn run_forward(
     device: Arc<AsyncTunTransport>,
     channel: Channel,
     plan: RecursivePlan,
+    scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
     query: Vec<u8>,
     servfail: Vec<u8>,
     retry: TcpRetry,
@@ -1927,15 +1977,17 @@ async fn run_forward(
 ) {
     let response = match plan {
         RecursivePlan::Udp(ups) => {
-            forward_query(
+            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
                 &channel,
+                &scheduled,
                 &ups,
                 &query,
                 servfail,
                 ClientTransport::Udp,
                 retry,
             )
-            .await
+            .await;
+            resp
         }
         RecursivePlan::Doh(addr) => {
             crate::peerapi_doh::forward_doh(&channel, addr, &query, servfail, ClientTransport::Udp)
@@ -2114,22 +2166,23 @@ impl TunActor {
         let accept_routes = self.env.accept_routes();
         let exit_id = exit_node.map(|n| n.stable_id.clone());
         let peers = self.peers.as_deref();
-        let routed = |ip: Ipv4Addr| {
+        let routed = |ip: IpAddr| {
             peers.is_some_and(|peers| {
-                peers.peers().values().any(|peer| {
-                    peer.routes_to_install(accept_routes, exit_id.as_ref())
-                        .any(|route| route.contains(&IpAddr::V4(ip)))
-                })
+                crate::src_filter::peer_routes(peers, accept_routes, exit_id.as_ref())
+                    .any(|(_, route)| route.contains(&ip))
             })
         };
+        let view = self.dns_view.borrow().clone();
         let desired = desired_host_dns(
             self.dns_config.as_ref(),
             if_name,
             self.env.accept_dns(),
             self_expired,
             exit_node,
+            self.env.enable_ipv6,
             &routed,
             self.self_node.as_deref().and_then(|n| n.tailnet.as_deref()),
+            Some(&view),
         );
         self.reconcile_host_dns_with(desired);
     }
@@ -2389,6 +2442,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             let mut next = rebuild_dns_view(env, &msg, view);
             if withdrawn {
                 next.exit_doh = None;
+                next.exit_node_id = None;
             }
             *view = Arc::new(next);
         });
@@ -2516,29 +2570,32 @@ impl Message<Arc<PeerState>> for TunActor {
         // while withdrawn: Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947
         // reconfigures DNS with an empty `dns.Config{}` on withdrawal, so retained peer rows must
         // not drive exit-node DoH while withdrawn).
-        let exit_doh = if state.withdrawn {
-            None
+        let (exit_node_id, exit_doh) = if state.withdrawn {
+            (None, None)
         } else {
             let exit_id = exit_node
                 .as_ref()
                 .and_then(|sel| sel.resolve(state.peers.peers().values()));
-            exit_id.as_ref().and_then(|id| {
+            let doh = exit_id.as_ref().and_then(|id| {
                 state
                     .peers
                     .peers()
                     .values()
                     .find(|peer| &peer.stable_id == id)
                     .and_then(|n| n.peerapi_doh_addr())
-            })
+            });
+            (exit_id, doh)
         };
-        // Re-read the live accept-dns cell on this rebuild (it is runtime-settable): a
-        // `Device::set_accept_dns` republish lands here, re-applying the in-datapath `decide` gate.
+        // Re-read the live accept-dns and accept-routes cells on this rebuild.
         let accept_dns = self.env.accept_dns();
+        let accept_routes = self.env.accept_routes();
         self.dns_view.send_modify(|view| {
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.exit_doh = exit_doh;
+            next.exit_node_id = exit_node_id;
             next.accept_dns = accept_dns;
+            next.accept_routes = accept_routes;
             *view = Arc::new(next);
         });
 
@@ -4192,8 +4249,10 @@ mod tests {
             true,
             false,
             None,
+            false,
             &|_| false,
             Some("user.ts.net"),
+            None,
         );
         assert_eq!(host.nameservers, vec![MAGIC_DNS_IP]);
         assert!(host.search_domains.is_empty());
@@ -4219,8 +4278,10 @@ mod tests {
             true,
             false,
             None,
+            false,
             &|_| true,
             Some("user.ts.net"),
+            None,
         );
         assert_eq!(
             host.match_domains,
@@ -4272,20 +4333,29 @@ mod tests {
             }
         };
         // `subnets` are accepted peer routes; the selected exit node routes everything else.
-        let domains_via = |cfg: &ts_control::DnsConfig,
-                           exit: Option<&ts_control::Node>,
-                           subnets: &[&str]| {
+        let domains_via_v6 = |cfg: &ts_control::DnsConfig,
+                              exit: Option<&ts_control::Node>,
+                              subnets: &[&str],
+                              enable_ipv6: bool| {
             let subnets: Vec<ipnet::IpNet> = subnets.iter().map(|r| r.parse().unwrap()).collect();
-            let routed = |ip: Ipv4Addr| {
-                let ip = IpAddr::V4(ip);
+            let routed = |ip: IpAddr| {
                 subnets.iter().any(|net| net.contains(&ip))
                     || exit.is_some_and(|n| {
                         n.routes_to_install(false, Some(&n.stable_id))
                             .any(|net| net.contains(&ip))
                     })
             };
-            let dns =
-                super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit, &routed, None);
+            let dns = super::desired_host_dns(
+                Some(cfg),
+                "tun0".into(),
+                true,
+                false,
+                exit,
+                enable_ipv6,
+                &routed,
+                None,
+                None,
+            );
             assert_eq!(dns.nameservers, vec![MAGIC_DNS_IP]);
             // Search domains, then the scope: the primary marker or the route suffixes.
             dns.search_domains
@@ -4294,6 +4364,10 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        let domains_via =
+            |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>, subnets: &[&str]| {
+                domains_via_v6(cfg, exit, subnets, false)
+            };
         let domains = |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>| {
             domains_via(cfg, exit, &[])
         };
@@ -4303,11 +4377,68 @@ mod tests {
         wg_exit.is_wireguard_only = true;
         wg_exit.exit_node_dns_resolvers = vec![udp_resolver("10.0.0.53:53")];
 
-        // 1. Control-pushed global resolvers the overlay routes: an accepted subnet route, or the
-        // selected exit node's default route.
-        let global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
-        assert_eq!(domains_via(&global, None, &["1.1.1.0/24"]), primary);
-        assert_eq!(domains(&global, Some(&plain_exit)), primary);
+        // 1. Control-pushed global resolvers:
+        //    - Public DoH / upgraded public DNS (1.1.1.1, IPv6-only bootstrap DoH) is reachable
+        //      through the host dialer when no exit node is active -> primary.
+        //    - An IPv6-only bootstrap DoH with an IPv4-only exit node has no dialable target
+        //      (must not bypass the exit node via the host) -> split.
+        //    - Non-public UDP (198.51.100.53 or fd7a::53) requires an overlay route (and
+        //      enable_ipv6=true for IPv6) -> primary when usable, split otherwise.
+        let public_global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
+        assert_eq!(domains(&public_global, None), primary);
+        let v6_bootstrap_doh = cfg(
+            vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Doh {
+                    url: "https://dns.v6.example/dns-query".into(),
+                    bootstrap_resolution: vec!["2001:db8::53".parse().unwrap()],
+                },
+                use_with_exit_node: false,
+            }],
+            vec![],
+        );
+        assert_eq!(domains(&v6_bootstrap_doh, None), primary);
+        assert_eq!(domains(&v6_bootstrap_doh, Some(&plain_exit)), split);
+        // Same check through the live DnsView path (as `reconcile_host_dns` calls it).
+        let live_v4_exit_view = DnsView {
+            peers: Some(peer_db_with(&plain_exit)),
+            exit_node_id: Some(plain_exit.stable_id.clone()),
+            enable_ipv6: false,
+            ..DnsView::default()
+        };
+        let live_dns = super::desired_host_dns(
+            Some(&v6_bootstrap_doh),
+            "tun0".into(),
+            true,
+            false,
+            Some(&plain_exit),
+            false,
+            &|ip| ip.is_ipv4(),
+            None,
+            Some(&live_v4_exit_view),
+        );
+        assert_eq!(
+            [live_dns.search_domains, live_dns.match_domains].concat(),
+            split
+        );
+
+        let private_global = cfg(vec![udp_resolver("198.51.100.53:53")], vec![]);
+        assert_eq!(
+            domains_via(&private_global, None, &["198.51.100.0/24"]),
+            primary
+        );
+        assert_eq!(domains(&private_global, Some(&plain_exit)), primary);
+        let v6_private_global = cfg(vec![udp_resolver("[fd7a::53]:53")], vec![]);
+        assert_eq!(
+            domains_via_v6(&v6_private_global, None, &["fd7a::/64"], true),
+            primary
+        );
+        // With enable_ipv6=false, IPv6 UDP is dropped at forward time, so host DNS must stay split.
+        assert_eq!(
+            domains_via_v6(&v6_private_global, None, &["fd7a::/64"], false),
+            split
+        );
+        assert_eq!(domains(&v6_private_global, None), split);
+
         // 2. An exit node that proxies DNS, even with no resolver configured.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
         // 3. A WireGuard-only exit node's resolvers, when quad-100 has a fallback to use.
@@ -4318,12 +4449,12 @@ mod tests {
 
         // Split DNS stays when Go would not promote: no exit node, fallback resolvers only.
         assert_eq!(domains(&fallback, None), split);
-        // ...and when the overlay has no route to the global resolver: the responder sends upstream
-        // queries only through the overlay, so quad-100 could not answer public names.
-        assert_eq!(domains(&global, None), split);
-        assert_eq!(domains_via(&global, None, &["10.0.0.0/8"]), split);
+        // ...and when the overlay has no route to a non-public UDP global resolver.
+        assert_eq!(domains(&private_global, None), split);
+        assert_eq!(domains_via(&private_global, None, &["10.0.0.0/8"]), split);
         // ...and when quad-100 could not answer the other names: the WireGuard-only exit node's
-        // resolvers are not used by the responder, and IPv6 upstreams are dropped.
+        // resolvers are not used by the responder, and an unrouted non-public IPv6 UDP upstream
+        // has no host-dialable DoH upgrade.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), split);
         assert_eq!(
             domains(
@@ -4336,12 +4467,14 @@ mod tests {
         // accept_dns=false or self_expired=true still withdraws even with global resolvers.
         for (accept_dns, expired) in [(false, false), (true, true)] {
             let dns = super::desired_host_dns(
-                Some(&global),
+                Some(&public_global),
                 "tun0".into(),
                 accept_dns,
                 expired,
                 Some(&doh_exit),
+                false,
                 &|_| true,
+                None,
                 None,
             );
             assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
@@ -7284,7 +7417,9 @@ mod tests {
                 true,
                 false,
                 None,
+                false,
                 &|_| false,
+                None,
                 None,
             );
             assert_eq!(active.nameservers, vec![MAGIC_DNS_IP]);
@@ -7296,7 +7431,9 @@ mod tests {
                 true,
                 true,
                 None,
+                false,
                 &|_| false,
+                None,
                 None,
             );
             assert!(expired.nameservers.is_empty());
@@ -7308,7 +7445,9 @@ mod tests {
                 false,
                 false,
                 None,
+                false,
                 &|_| false,
+                None,
                 None,
             );
             assert!(declined.nameservers.is_empty());

@@ -58,6 +58,7 @@ ts_packet.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
 ts_tka.workspace = true
+ts_tls_util.workspace = true
 ts_transport.workspace = true
 ts_transport_tun = { workspace = true, optional = true }
 ts_host_net = { workspace = true, optional = true }

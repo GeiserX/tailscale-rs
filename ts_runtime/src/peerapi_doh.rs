@@ -100,8 +100,7 @@ use ts_packetfilter::FilterExt;
 
 use crate::{
     magic_dns::{
-        ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide,
-        encode_formerr_header, forward_query,
+        ClientTransport, Decision, DnsView, cap_doh_response, decide, encode_formerr_header,
     },
     packetfilter::LiveFilterRx,
 };
@@ -163,7 +162,7 @@ pub(crate) async fn forward_doh(
     client: ClientTransport,
 ) -> Vec<u8> {
     match timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query)).await {
-        Ok(Ok(resp)) if !resp.is_empty() => check_response_size_and_set_tc(query, resp, client),
+        Ok(Ok(resp)) if !resp.is_empty() => cap_doh_response(query, resp, client),
         Ok(Ok(_)) => {
             // A broken exit-node recursive resolver silently fails every delegated query, so
             // surface delegation failures at warn (default level) — the operator needs the signal.
@@ -485,6 +484,7 @@ async fn resolve(
         // egress gate there already applied.
         ServerDecision::Forward {
             upstreams,
+            scheduled: _,
             query,
             servfail,
         } if host_resolver.is_some() => {
@@ -497,18 +497,21 @@ async fn resolve(
         }
         ServerDecision::Forward {
             upstreams,
+            scheduled,
             query,
             servfail,
         } => {
-            forward_query(
+            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
                 channel,
+                &scheduled,
                 &upstreams,
                 &query,
                 servfail,
                 PEER_CLIENT_TRANSPORT,
                 view.upstream_tcp_retry(),
             )
-            .await
+            .await;
+            resp
         }
     }
 }
@@ -578,6 +581,7 @@ enum ServerDecision {
     Reply(Vec<u8>),
     Forward {
         upstreams: Vec<SocketAddr>,
+        scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
         query: Vec<u8>,
         /// Fallback response if every upstream fails — a SERVFAIL, carried over from the shared
         /// [`Decision::Forward`]: an off-tailnet name the exit-node DoH server couldn't forward is a
@@ -653,6 +657,7 @@ fn server_decide(
         {
             ServerDecision::Forward {
                 upstreams: host_resolver.into_iter().collect(),
+                scheduled: Vec::new(),
                 query: query.to_vec(),
                 servfail: resp,
             }
@@ -660,6 +665,7 @@ fn server_decide(
         Some(Decision::Reply(resp)) => ServerDecision::Reply(resp),
         Some(Decision::Forward {
             upstreams,
+            scheduled,
             query,
             servfail,
             // The exit-node DNS proxy resolves recursively itself; it never re-delegates to its own
@@ -677,12 +683,13 @@ fn server_decide(
             // none. A split-DNS resolver such as `10.0.0.53` is an address on the tailnet's side:
             // dialled from a host socket it would reach whatever holds `10.0.0.53` on the exit
             // host's LAN.
-            let upstreams = match host_resolver {
-                Some(resolver) => vec![resolver],
-                None => upstreams,
+            let (upstreams, scheduled) = match host_resolver {
+                Some(resolver) => (vec![resolver], Vec::new()),
+                None => (upstreams, scheduled),
             };
             ServerDecision::Forward {
                 upstreams,
+                scheduled,
                 query,
                 servfail,
             }
@@ -1277,7 +1284,11 @@ mod tests {
         answer[2] |= 0x80; // QR=1
         answer.resize(900, 0xAB); // over the 512 bytes a query with no OPT record advertises
 
-        let out = check_response_size_and_set_tc(&query, answer.clone(), PEER_CLIENT_TRANSPORT);
+        let out = crate::magic_dns::check_response_size_and_set_tc(
+            &query,
+            answer.clone(),
+            PEER_CLIENT_TRANSPORT,
+        );
         assert_eq!(
             out, answer,
             "the DoH server relays the peer's answer byte-for-byte"

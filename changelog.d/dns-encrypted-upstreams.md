@@ -1,0 +1,4 @@
+* **dns:** Retain encrypted DNS resolvers (`https://`, `http://`, and `tls://`) in `ts_control::DnsConfig` and forward DNS-over-HTTPS upstreams in `ts_runtime` (with Go v1.106.0's `publicdns` table, per-route overlay/host dialing including IPv6 targets, independent per-resolver racing with 500/700 ms upgraded-UDP delays and a 10 s query deadline, UDP relay capping, exit-node split-DNS filtering, and explicit `tls://` rejection).
+  Breaking API changes for callers of `ts_control`:
+  - `ResolverTransport` gained three new variants (`Doh { url, bootstrap_resolution }`, `Http(String)`, and `Dot { url, bootstrap_resolution }`). Update exhaustive `match` arms on `ResolverTransport` to handle them.
+  - `DnsResolver::udp_addr()` now returns `Option<SocketAddr>` instead of `SocketAddr`, returning `None` for non-UDP transports. Update callers to match on `Some(addr)` or use `.filter_map(DnsResolver::udp_addr)`.
