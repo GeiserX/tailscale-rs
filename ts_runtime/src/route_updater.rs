@@ -75,6 +75,10 @@ pub struct RouteUpdater {
     /// The stable id of the exit node we last published via [`ActiveExitNode`], so an unchanged
     /// recompute doesn't republish it. `None` means we last published "no exit node".
     last_exit_node_id: Option<ts_control::StableNodeId>,
+    /// The DoH endpoint of the exit node we last published via [`ActiveExitNode`], so an exit
+    /// peer that expires or recovers (changing `peerapi_doh_addr()` without changing its id)
+    /// still republishes [`ActiveExitNode`].
+    last_exit_node_doh: Option<core::net::SocketAddr>,
     /// Live cell mirroring the *active* (resolved + fail-closed) exit node's stable id for
     /// [`Runtime::status`](crate::Runtime::status). The route updater is the single authoritative
     /// resolver of [`Env::exit_node`](crate::env::Env::exit_node) against the live peer set, so it is
@@ -145,6 +149,7 @@ impl kameo::Actor for RouteUpdater {
             last_peer_state: None,
             last_underlay: UnderlayTables::default(),
             last_exit_node_id: None,
+            last_exit_node_doh: None,
             active_exit_tx,
         })
     }
@@ -196,7 +201,9 @@ pub struct SelfRouteUpdate {
 /// selector here rather than re-resolving it in the responder keeps a single deterministic answer.
 ///
 /// `node` is `None` when no exit node is configured, the selector matches no peer, or the matched
-/// peer advertises no default route (all fail-closed: no DoH delegation, recursion stays local).
+/// peer advertises no default route. In those `None` cases DNS has no active exit node and still
+/// uses the host network (unlike an expired or unreachable exit node that advertises `/0`, where
+/// `node` stays `Some` so DNS fails closed).
 #[derive(Clone)]
 pub struct ActiveExitNode {
     pub node: Option<Arc<ts_control::Node>>,
@@ -372,11 +379,21 @@ impl RouteUpdater {
             self.env.accept_routes(),
             exit_node_id.as_ref(),
         );
-        // Whether the configured exit node (if any) was matched to a peer that actually advertises
-        // a default route. Stays false on a typo'd/stale selector or a peer that dropped its `/0`,
-        // which is fail-closed (internet-bound traffic is dropped) but otherwise silent — we warn
-        // below so the black-hole is diagnosable in the field.
+        // Whether the configured exit node (if any) was matched to a peer that actually installed
+        // a default route. Stays false on a typo'd/stale selector, a peer that dropped its `/0`,
+        // or a peer that advertises `/0` but is expired or unreachable (no disco key and no home
+        // DERP, and not WireGuard-only), which is fail-closed (internet-bound traffic is dropped)
+        // but otherwise silent — we warn below so the black-hole is diagnosable in the field.
         let exit_node_satisfied = exit_node_selector.is_none() || routes_default;
+        let resolved_exit_peer = exit_node_id.as_ref().and_then(|id| {
+            state
+                .peers
+                .peers()
+                .values()
+                .find(|peer| &peer.stable_id == id)
+        });
+        let resolved_exit_advertises_default = resolved_exit_peer
+            .is_some_and(|peer| peer.accepted_routes.iter().any(|r| r.prefix_len() == 0));
 
         for (id, peer) in state.peers.peers() {
             peer_ids.push(*id);
@@ -388,14 +405,15 @@ impl RouteUpdater {
                 peer_id = ?id,
             );
 
-            // The relay region for this peer. Prefer the netmap's home region; when control carried
-            // none (common on a self-hosted control plane that doesn't echo `preferred_derp`, or in
-            // the window before a peer's netcheck propagates), fall back to a region multiderp has
-            // observed traffic from this peer on, else our own home region — so the peer still gets
-            // a DERP underlay route instead of being silently dropped (issue #24: a peer with no
-            // region got no route at all, so every WireGuard packet to it — handshake included —
-            // was discarded, symmetric, and the dial timed out). This is the connectivity floor; the
-            // disco machinery still upgrades to a direct path on top whenever one opens.
+            // The relay region for this peer. Prefer the netmap's home region (`HomeDERP`); when
+            // control carried none (common on a self-hosted control plane that omits `HomeDERP`,
+            // or in the window before a peer's home DERP propagates), fall back to a region
+            // multiderp has observed traffic from this peer on, else our own home region — so the
+            // peer still gets a DERP underlay route instead of being silently dropped (issue #24:
+            // a peer with no region got no route at all, so every WireGuard packet to it —
+            // handshake included — was discarded, symmetric, and the dial timed out). This is the
+            // connectivity floor; the disco machinery still upgrades to a direct path on top
+            // whenever one opens.
             let region = match peer.derp_region {
                 Some(region) => Some(region),
                 None => match self
@@ -433,16 +451,24 @@ impl RouteUpdater {
         }
 
         if !exit_node_satisfied {
-            // An exit node is configured but either no peer matched the selector, or the matched peer
-            // advertises no default route. Egress is fail-closed (internet-bound traffic dropped), not
-            // leaked — surface it so the operator can spot the cause. Distinguish the two cases,
-            // because they have different fixes and the second is a common false alarm:
-            //   - resolved == None  → stale/typo'd selector (no peer matched). Fix the selector.
-            //   - resolved == Some  → the peer exists but advertises no `0.0.0.0/0`. This is EXPECTED
-            //     if you only want to *reach a peer's port* over the tailnet (e.g. dial its `:1080`),
-            //     not route all internet traffic through it — in that case `exit_node` should be
-            //     unset; setting it asks for full-tunnel egress the peer isn't offering.
-            if exit_node_id.is_some() {
+            // An exit node is configured but installed no default route. Egress is fail-closed
+            // (internet-bound traffic dropped), not leaked — surface it so the operator can spot
+            // the cause. Distinguish the three cases:
+            //   - resolved_exit_advertises_default → the peer advertises `/0` but its route is
+            //     withheld because it is expired, not reachable (no disco key, no home DERP, not
+            //     WireGuard-only), or loses a contested node key to another peer (`src_filter.rs`).
+            //   - resolved == Some (no `/0`)       → the peer exists but advertises no `0.0.0.0/0`.
+            //   - resolved == None                 → stale/typo'd selector (no peer matched).
+            if resolved_exit_advertises_default {
+                tracing::warn!(
+                    exit_node = ?exit_node_selector,
+                    resolved = ?exit_node_id,
+                    "configured exit node advertises a default route, but its route is withheld \
+                     (peer is expired, not reachable with no disco key or home DERP, or shares a \
+                     contested node key); internet-bound traffic will be dropped (fail-closed) \
+                     until it recovers or another exit node is selected"
+                );
+            } else if exit_node_id.is_some() {
                 tracing::warn!(
                     exit_node = ?exit_node_selector,
                     resolved = ?exit_node_id,
@@ -460,25 +486,32 @@ impl RouteUpdater {
             }
         }
 
-        // Republish the active exit node for the MagicDNS responder's DoH delegation. Only an exit
-        // node that was actually satisfied (matched a peer advertising a default route) is eligible;
-        // a stale/typo'd selector publishes `None` so recursion stays local (fail-closed, no leak).
-        let active_exit_id = exit_node_satisfied.then(|| exit_node_id.clone()).flatten();
-        if active_exit_id != self.last_exit_node_id {
+        // Republish the active exit node for the MagicDNS responder's DoH delegation and the
+        // encrypted-DNS fail-closed guard (`select_dial_transport`). Publish whenever the resolved
+        // exit peer advertises a `/0` in `accepted_routes` — even if its route was not installed
+        // because the peer is currently unreachable, expired, or withheld on a contested key (Go
+        // `exitNodeCanProxyDNS`, `ipn/ipnlocal/local.go:8359-8372` inspects the selected peer, not
+        // installed routes). For an expired or unreachable exit node, keeping `ActiveExitNode`
+        // populated ensures `MagicDnsActor` retains `exit_node_id` so DNS fails closed rather than
+        // dialing public resolvers over the host network. (When the selected exit node advertises
+        // no `/0`, is absent from the netmap, or matches no peer, `ActiveExitNode` is `None` and
+        // DNS still uses the host network.)
+        let active_exit_id = resolved_exit_advertises_default
+            .then(|| exit_node_id.clone())
+            .flatten();
+        let active_exit_doh = active_exit_id
+            .as_ref()
+            .and_then(|_| resolved_exit_peer.and_then(|p| p.peerapi_doh_addr()));
+        if active_exit_id != self.last_exit_node_id || active_exit_doh != self.last_exit_node_doh {
             self.last_exit_node_id = active_exit_id.clone();
+            self.last_exit_node_doh = active_exit_doh;
             // Mirror the resolved id into the watch cell `Runtime::status` reads. `send_replace`
             // keeps the value current even with no active borrowers (the receiver lives on the
             // Runtime for the whole session).
             self.active_exit_tx.send_replace(active_exit_id.clone());
-            let node = active_exit_id.and_then(|id| {
-                state
-                    .peers
-                    .peers()
-                    .values()
-                    .find(|peer| peer.stable_id == id)
-                    .cloned()
-                    .map(Arc::new)
-            });
+            let node = active_exit_id
+                .as_ref()
+                .and_then(|_| resolved_exit_peer.cloned().map(Arc::new));
             if let Err(e) = self.env.publish(ActiveExitNode { node }).await {
                 tracing::error!(error = %e, "publishing active exit node");
             }
@@ -749,7 +782,7 @@ mod tests {
                 "0.0.0.0/0".parse().unwrap(),
             ],
             underlay_addresses: vec![],
-            derp_region: None,
+            derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap())),
             cap: Default::default(),
             cap_map: Default::default(),
             peerapi_port: None,
@@ -1424,5 +1457,336 @@ mod tests {
         assert_eq!(out[1].peer_relay, None, "a send prefers the direct address");
         assert_eq!(out[2].cur_addr, None);
         assert_eq!(out[2].peer_relay, None);
+    }
+
+    /// Captures every [`ActiveExitNode`] publication from [`RouteUpdater`] for testing.
+    struct ActiveExitTap(watch::Sender<Option<ActiveExitNode>>);
+
+    impl kameo::Actor for ActiveExitTap {
+        type Args = watch::Sender<Option<ActiveExitNode>>;
+        type Error = Error;
+
+        async fn on_start(tx: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(tx))
+        }
+    }
+
+    impl Message<ActiveExitNode> for ActiveExitTap {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: ActiveExitNode, _: &mut Context<Self, Self::Reply>) {
+            self.0.send_replace(Some(msg));
+        }
+    }
+
+    /// Run a real [`RouteUpdater`] with a selected exit node `exit` and feed its published
+    /// [`ActiveExitNode`] into `DnsView` and [`crate::dns_forward_encrypted::plan_scheduled_upstreams`]
+    /// for a public resolver (`1.1.1.1:53`). Asserts that no host-network dial is planned.
+    async fn assert_exit_node_plans_no_host_dns_dial(exit: ts_control::Node) {
+        use kameo::actor::Spawn;
+
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            crate::env::ForwarderConfig {
+                accept_routes: false,
+                accept_dns: true,
+                exit_node: Some(ts_control::ExitNodeSelector::StableId(
+                    exit.stable_id.clone(),
+                )),
+                exit_node_allow_lan_access: false,
+                forward_routes: Vec::new(),
+                forward_tcp_ports: Vec::new(),
+                forward_udp_ports: Vec::new(),
+                forward_all_ports: false,
+                forward_exit_egress: false,
+                block_incoming: false,
+                exit_proxy: None,
+                exit_node_dns: None,
+                peerapi_port: None,
+                taildrop_dir: None,
+                enable_ipv6: false,
+                wireguard_listen_port: None,
+                network_monitor: false,
+                port_mapper: None,
+                persistent_keepalive_interval: None,
+                ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+        multiderp.wait_for_startup().await;
+        direct.wait_for_startup().await;
+
+        let (route_tx, route_rx) = watch::channel(false);
+        struct RouteSeen(watch::Sender<bool>);
+        impl kameo::Actor for RouteSeen {
+            type Args = watch::Sender<bool>;
+            type Error = Error;
+            async fn on_start(tx: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok(Self(tx))
+            }
+        }
+        impl Message<PeerRouteUpdate> for RouteSeen {
+            type Reply = ();
+            async fn handle(&mut self, _: PeerRouteUpdate, _: &mut Context<Self, Self::Reply>) {
+                self.0.send_replace(true);
+            }
+        }
+        let route_tap = RouteSeen::spawn(route_tx);
+        route_tap.wait_for_startup().await;
+        env.subscribe::<PeerRouteUpdate>(&route_tap).await.unwrap();
+
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let exit_tap = ActiveExitTap::spawn(exit_tx);
+        exit_tap.wait_for_startup().await;
+        env.subscribe::<ActiveExitNode>(&exit_tap).await.unwrap();
+
+        let (active_exit_tx, _active_exit_rx) = watch::channel(None);
+        let updater = RouteUpdater::spawn((
+            multiderp,
+            direct,
+            env.clone(),
+            OverlayTransportId(1),
+            OverlayTransportId(2),
+            active_exit_tx,
+        ));
+        updater.wait_for_startup().await;
+
+        let mut db = crate::peer_tracker::PeerDb::default();
+        db.upsert(&exit);
+        let db = Arc::new(db);
+        let state = Arc::new(PeerState {
+            deletions: Default::default(),
+            upserts: Default::default(),
+            peers: db.clone(),
+            silent_disco: false,
+            withdrawn: false,
+            self_key: None,
+        });
+        env.publish(state).await.unwrap();
+
+        // Wait until the real RouteUpdater publishes `PeerRouteUpdate`.
+        for _ in 0..200 {
+            updater.tell(RecomputeRoutes).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if *route_rx.borrow() {
+                break;
+            }
+        }
+        assert!(
+            *route_rx.borrow(),
+            "RouteUpdater must publish PeerRouteUpdate"
+        );
+
+        let published = exit_rx.borrow().clone();
+        let active_node = published.as_ref().and_then(|a| a.node.as_ref());
+        assert_eq!(
+            active_node.map(|n| &n.stable_id),
+            Some(&exit.stable_id),
+            "RouteUpdater must publish ActiveExitNode even when the exit peer's /0 is not installed"
+        );
+
+        let view = crate::magic_dns::DnsView {
+            cfg: Default::default(),
+            peers: Some(db),
+            self_node: None,
+            exit_doh: active_node.and_then(|n| n.peerapi_doh_addr()),
+            exit_node_id: active_node.map(|n| n.stable_id.clone()),
+            exit_node_configured: true,
+            accept_routes: false,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+        let resolvers = [ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("1.1.1.1:53".parse().unwrap()),
+            use_with_exit_node: false,
+        }];
+        let (scheduled, _) =
+            crate::dns_forward_encrypted::plan_scheduled_upstreams(Some(&view), &resolvers);
+        let has_host_dial = scheduled.iter().any(|u| {
+            matches!(
+                u.target,
+                crate::dns_forward_encrypted::UpstreamTarget::Encrypted(ref enc)
+                    if enc
+                        .dial_addrs
+                        .iter()
+                        .any(|t| t.transport == crate::dns_forward_encrypted::DialTransport::Host)
+            )
+        });
+        assert!(
+            !has_host_dial,
+            "selecting an unusable/expired exit node must never plan a host DNS dial: {scheduled:?}"
+        );
+        drop(shutdown);
+    }
+
+    /// An unreachable exit node (no disco key, no home DERP, not WireGuard-only) that advertises
+    /// `0.0.0.0/0` installs no `/0`, yet `RouteUpdater` must still publish `ActiveExitNode` so
+    /// DNS forwarding fails closed instead of dialing DoH resolvers over the host network.
+    #[tokio::test]
+    async fn unreachable_exit_node_keeps_active_exit_and_plans_no_host_dns_dial() {
+        let mut exit = split_router_node();
+        exit.stable_id = ts_control::StableNodeId("exit-unreachable".into());
+        exit.disco_key = None;
+        exit.derp_region = None;
+        exit.is_wireguard_only = false;
+        exit.expired = false;
+        exit.peerapi_port = Some(8080);
+        exit.peerapi_dns_proxy = true;
+        assert_exit_node_plans_no_host_dns_dial(exit).await;
+    }
+
+    /// An expired exit node that advertises `0.0.0.0/0` installs no `/0`, yet `RouteUpdater` must
+    /// still publish `ActiveExitNode` so DNS forwarding fails closed instead of dialing DoH
+    /// resolvers over the host network.
+    #[tokio::test]
+    async fn expired_exit_node_keeps_active_exit_and_plans_no_host_dns_dial() {
+        let mut exit = split_router_node();
+        exit.stable_id = ts_control::StableNodeId("exit-expired".into());
+        exit.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+        exit.expired = true;
+        exit.peerapi_port = Some(8080);
+        exit.peerapi_dns_proxy = true;
+        assert_exit_node_plans_no_host_dns_dial(exit).await;
+    }
+
+    /// When the same selected exit node transitions live -> expired -> live again -> changed
+    /// PeerAPI port, `RouteUpdater` must republish `ActiveExitNode` with the updated
+    /// `peerapi_doh_addr()` on every transition even though `stable_id` does not change.
+    #[tokio::test]
+    async fn active_exit_node_republishes_when_doh_endpoint_changes() {
+        use core::net::SocketAddr;
+        use kameo::actor::Spawn;
+
+        let mut exit = split_router_node();
+        exit.stable_id = ts_control::StableNodeId("exit-doh-track".into());
+        exit.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+        exit.expired = false;
+        exit.peerapi_port = Some(8080);
+        exit.peerapi_dns_proxy = true;
+
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            crate::env::ForwarderConfig {
+                accept_routes: false,
+                accept_dns: true,
+                exit_node: Some(ts_control::ExitNodeSelector::StableId(
+                    exit.stable_id.clone(),
+                )),
+                exit_node_allow_lan_access: false,
+                forward_routes: Vec::new(),
+                forward_tcp_ports: Vec::new(),
+                forward_udp_ports: Vec::new(),
+                forward_all_ports: false,
+                forward_exit_egress: false,
+                block_incoming: false,
+                exit_proxy: None,
+                exit_node_dns: None,
+                peerapi_port: None,
+                taildrop_dir: None,
+                enable_ipv6: false,
+                wireguard_listen_port: None,
+                network_monitor: false,
+                port_mapper: None,
+                persistent_keepalive_interval: None,
+                ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        );
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+        multiderp.wait_for_startup().await;
+        direct.wait_for_startup().await;
+
+        let (exit_tx, mut exit_rx) = watch::channel(None);
+        let exit_tap = ActiveExitTap::spawn(exit_tx);
+        exit_tap.wait_for_startup().await;
+        env.subscribe::<ActiveExitNode>(&exit_tap).await.unwrap();
+
+        let (active_exit_tx, _active_exit_rx) = watch::channel(None);
+        let updater = RouteUpdater::spawn((
+            multiderp,
+            direct,
+            env.clone(),
+            OverlayTransportId(1),
+            OverlayTransportId(2),
+            active_exit_tx,
+        ));
+        updater.wait_for_startup().await;
+
+        async fn publish_and_expect_doh(
+            env: &Env,
+            exit_node: &ts_control::Node,
+            rx: &mut watch::Receiver<Option<ActiveExitNode>>,
+            expected: Option<SocketAddr>,
+        ) {
+            let mut db = crate::peer_tracker::PeerDb::default();
+            db.upsert(exit_node);
+            env.publish(Arc::new(PeerState {
+                deletions: Default::default(),
+                upserts: Default::default(),
+                peers: Arc::new(db),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            }))
+            .await
+            .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let current = rx
+                    .borrow_and_update()
+                    .as_ref()
+                    .and_then(|a| a.node.as_ref())
+                    .and_then(|n| n.peerapi_doh_addr());
+                if current == expected {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "expected ActiveExitNode DoH endpoint {expected:?}, still saw {current:?}"
+                );
+                if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                    let final_doh = rx
+                        .borrow()
+                        .as_ref()
+                        .and_then(|a| a.node.as_ref())
+                        .and_then(|n| n.peerapi_doh_addr());
+                    panic!(
+                        "timed out waiting for ActiveExitNode DoH endpoint {expected:?}, \
+                         last saw {final_doh:?}"
+                    );
+                }
+            }
+        }
+
+        let addr_8080: SocketAddr = "100.64.0.7:8080".parse().unwrap();
+        let addr_9090: SocketAddr = "100.64.0.7:9090".parse().unwrap();
+
+        // 1. Live with PeerAPI port 8080.
+        publish_and_expect_doh(&env, &exit, &mut exit_rx, Some(addr_8080)).await;
+
+        // 2. Expired (same stable_id): DoH endpoint must flip to None.
+        exit.expired = true;
+        publish_and_expect_doh(&env, &exit, &mut exit_rx, None).await;
+
+        // 3. Live again (same stable_id): DoH endpoint must recover to 8080.
+        exit.expired = false;
+        publish_and_expect_doh(&env, &exit, &mut exit_rx, Some(addr_8080)).await;
+
+        // 4. Changed PeerAPI port (same stable_id): DoH endpoint must update to 9090.
+        exit.peerapi_port = Some(9090);
+        publish_and_expect_doh(&env, &exit, &mut exit_rx, Some(addr_9090)).await;
+
+        drop(shutdown);
     }
 }

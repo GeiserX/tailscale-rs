@@ -1624,7 +1624,7 @@ mod tests {
                     disco_key: None,
                     accepted_routes,
                     underlay_addresses: vec![],
-                    derp_region: None,
+                    derp_region: Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap())),
                     cap: Default::default(),
                     cap_map: Default::default(),
                     peerapi_port: None,

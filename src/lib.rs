@@ -2072,14 +2072,16 @@ impl Device {
         self.runtime.re_stun().await.map_err(Into::into)
     }
 
-    /// The stable id of the exit node traffic is **currently** egressing through, or `None` if none
+    /// The stable id of the selected exit node that advertises a default route, or `None` if none
     /// is engaged (the equivalent of Go `tsnet`'s `Status.ExitNodeStatus.ID`).
     ///
     /// This differs from [`exit_node`](Self::exit_node), which returns the *configured* selector:
-    /// the active exit node is the route updater's resolved, fail-closed answer. It is `None` when
-    /// no exit node is configured, the configured selector matches no current peer, or the matched
-    /// peer no longer advertises a default route (egress is then dropped, fail-closed). Match the id
-    /// against [`Status::peers`](crate::Status::peers) (via [`status`](Self::status)) for details.
+    /// it is `None` when no exit node is configured, the selector matches no current peer, or the
+    /// matched peer does not advertise a default route. It stays `Some` while the matched exit peer
+    /// is expired, unreachable (no disco key and no home DERP), or withheld due to a duplicate node
+    /// key; internet-bound traffic is dropped (fail-closed) until the peer recovers. Match the id
+    /// against [`Status::peers`](crate::Status::peers) (via [`status`](Self::status)) and inspect
+    /// [`StatusNode::expired`] / [`StatusNode::online`] to see whether the peer is currently usable.
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.runtime.active_exit_node()
     }

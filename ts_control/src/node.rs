@@ -738,7 +738,9 @@ impl Node {
     /// advertised subnet routes (`--accept-routes` / `RouteAll` in the Go client) and which peer
     /// (if any) is the selected exit node (`--exit-node` / `ExitNodeID` in the Go client).
     ///
-    /// Expired peers have no installed routes. A live node's own addresses (`/32` and `/128`) are
+    /// Expired peers and unreachable peers (no disco key, no home DERP, and not WireGuard-only —
+    /// Go `net/routemanager/routemanager.go:416-421`) have no installed routes, including their own
+    /// `/32` and `/128` addresses. A reachable live node's own addresses (`/32` and `/128`) are
     /// always installed so the peer itself stays reachable. Larger advertised subnet routes are
     /// only installed when `accept_routes` is set; otherwise they are dropped (fail-closed). The same filtered set
     /// governs both outbound routing to the peer and inbound source validation, exactly as
@@ -761,8 +763,10 @@ impl Node {
     ) -> impl Iterator<Item = &'a ipnet::IpNet> + 'a {
         // Computed eagerly so the returned iterator doesn't borrow `exit_node`.
         let is_selected_exit = exit_node == Some(&self.stable_id);
+        let eligible = !self.expired
+            && (self.disco_key.is_some() || self.derp_region.is_some() || self.is_wireguard_only);
         self.accepted_routes.iter().filter(move |route| {
-            if self.expired {
+            if !eligible {
                 return false;
             }
             if route.prefix_len() == 0 {
@@ -1469,12 +1473,13 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             },
             underlay_addresses: value.endpoints.clone(),
 
-            // legacy_derp_string is still in practical use as of 3/2026
+            // Mirrors Go `upgradeNode` (`control/controlclient/map.go:246-263`): canonicalize
+            // `LegacyDERPString` into `HomeDERP`, and do NOT infer `HomeDERP` from
+            // `Hostinfo.NetInfo.PreferredDERP`.
             #[allow(deprecated)]
             derp_region: value
                 .home_derp
                 .or(value.legacy_derp_string)
-                .or_else(|| value.host_info.net_info.as_ref()?.preferred_derp)
                 .map(|x| ts_derp::RegionId(x.into())),
 
             cap: value.cap,
@@ -1930,6 +1935,7 @@ pub(crate) mod tests {
                 "0.0.0.0/0".parse().unwrap(),
             ]),
             unsigned_peer_api_only: unsigned,
+            home_derp: Some(core::num::NonZeroU32::new(1).unwrap().into()),
             ..Default::default()
         }
     }
@@ -2847,6 +2853,7 @@ pub(crate) mod tests {
     #[test]
     fn routes_to_install_gates_subnets_on_accept_routes() {
         let mut n = node("host", Some("ts.net"));
+        n.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
         let self4: ipnet::IpNet = "100.64.0.1/32".parse().unwrap();
         let self6: ipnet::IpNet = "fd7a::1/128".parse().unwrap();
         let subnet: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
@@ -2864,6 +2871,7 @@ pub(crate) mod tests {
     #[test]
     fn routes_to_install_default_route_only_for_selected_exit_node() {
         let mut n = node("host", Some("ts.net"));
+        n.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
         n.stable_id = StableId("exit1".to_string());
         let self4: ipnet::IpNet = "100.64.0.1/32".parse().unwrap();
         let default4: ipnet::IpNet = "0.0.0.0/0".parse().unwrap();
@@ -2891,6 +2899,7 @@ pub(crate) mod tests {
     #[test]
     fn routes_to_install_excludes_expired_peers_including_selected_exit() {
         let mut n = node("host", Some("ts.net"));
+        n.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
         n.accepted_routes = [
             "100.64.0.1/32",
             "fd7a::1/128",
@@ -2909,6 +2918,68 @@ pub(crate) mod tests {
         }
         n.expired = false;
         assert_eq!(n.routes_to_install(true, Some(&n.stable_id)).count(), 5);
+    }
+
+    /// Go `net/routemanager/routemanager.go:416-421`: a peer with no disco key, no home DERP,
+    /// and `!is_wireguard_only` contributes no prefixes at all — not even its own `/32` or `/128`.
+    #[test]
+    fn routes_to_install_excludes_unreachable_peers_and_keeps_wireguard_only() {
+        let mut n = node("host", Some("ts.net"));
+        n.accepted_routes = [
+            "100.64.0.1/32",
+            "fd7a::1/128",
+            "10.99.0.0/16",
+            "0.0.0.0/0",
+            "::/0",
+        ]
+        .into_iter()
+        .map(|route| route.parse().unwrap())
+        .collect();
+        n.disco_key = None;
+        n.derp_region = None;
+        n.is_wireguard_only = false;
+
+        for accept_routes in [false, true] {
+            for selected in [None, Some(&n.stable_id)] {
+                assert_eq!(
+                    n.routes_to_install(accept_routes, selected).count(),
+                    0,
+                    "unreachable peer must contribute no prefixes (including /32 and /128)"
+                );
+            }
+        }
+
+        // WireGuard-only keeps its routes even without disco key or home DERP.
+        n.is_wireguard_only = true;
+        assert_eq!(n.routes_to_install(true, Some(&n.stable_id)).count(), 5);
+        n.is_wireguard_only = false;
+
+        // Adding a disco key makes it eligible immediately.
+        n.disco_key = Some(ts_keys::DiscoPrivateKey::random().public_key());
+        assert_eq!(n.routes_to_install(true, Some(&n.stable_id)).count(), 5);
+        n.disco_key = None;
+
+        // Adding a home DERP makes it eligible immediately.
+        n.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+        assert_eq!(n.routes_to_install(true, Some(&n.stable_id)).count(), 5);
+    }
+
+    /// Go `control/controlclient/map.go:246-263`: `HomeDERP` comes only from `Node.HomeDERP` or
+    /// `LegacyDERPString`, never inferred from `Hostinfo.NetInfo.PreferredDERP`.
+    #[test]
+    fn from_wire_node_does_not_infer_home_derp_from_preferred_derp() {
+        let wire: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 1, "Hostinfo": {"NetInfo": {"PreferredDERP": 7}}}"#)
+                .unwrap();
+        let domain = Node::from(&wire);
+        assert_eq!(domain.derp_region, None);
+
+        let wire_home: ts_control_serde::Node =
+            serde_json::from_str(r#"{"ID": 1, "HomeDERP": 3}"#).unwrap();
+        assert_eq!(
+            Node::from(&wire_home).derp_region,
+            Some(ts_derp::RegionId(core::num::NonZeroU32::new(3).unwrap()))
+        );
     }
 
     fn exit_node_with(id: &str, ipv4: &str, hostname: &str, tailnet: Option<&str>) -> Node {

@@ -107,7 +107,7 @@ pub struct Multiderp {
     /// magicsock's `c.derpRoute` (`wgengine/magicsock/derp.go`), whose doc says it lets a node
     /// "learn the DERP home upon getting the first connection … help nodes from a slow or
     /// misbehaving control plane." When the netmap carries no home region for a peer (common on a
-    /// self-hosted control plane that doesn't echo `preferred_derp`), [`RouteUpdater`] consults this
+    /// self-hosted control plane that omits `HomeDERP`), [`RouteUpdater`] consults this
     /// so a peer that has reached us over some region becomes reachable on that same region — the
     /// rendezvous holds because the peer is demonstrably listening there. Region runners write it
     /// live (each knows its own region + the inbound peer id); pruned to the live netmap on each
@@ -637,8 +637,8 @@ impl Multiderp {
     /// peer on — the peer is demonstrably listening there), else our **own current home region**
     /// as a last resort. The home-region fallback is a deliberate, interop-safe divergence from
     /// strict Go (which returns no route): it rendezvouses a *co-regional* peer — the dominant
-    /// geo-close / same-tailnet deployment — even when a self-hosted control plane never echoes the
-    /// peer's `preferred_derp`. If the peer is not connected to that region the DERP server simply
+    /// geo-close / same-tailnet deployment — even when a self-hosted control plane omits the
+    /// peer's `HomeDERP`. If the peer is not connected to that region the DERP server simply
     /// drops the relayed frame (no host dial, no leak); it is strictly better than dropping the peer
     /// outright, and self-heals to the peer's real region the moment one is observed or the netmap
     /// supplies it. `None` only if we have learned no route *and* have no home region yet.
