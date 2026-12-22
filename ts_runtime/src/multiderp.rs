@@ -6947,6 +6947,23 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Take the disco frames sent through a live region, in place of its DERP connection.
+    pub(crate) struct TapDisco(pub(crate) RegionId);
+
+    impl Message<TapDisco> for Multiderp {
+        type Reply = (drop_oldest::Receiver<NodePublicKey, Vec<u8>>,);
+
+        async fn handle(
+            &mut self,
+            msg: TapDisco,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            let (disco_tx, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+            self.derps.get_mut(&msg.0).expect("a live region").disco_tx = disco_tx;
+            (disco_rx,)
+        }
+    }
+
     /// The node key a region task will authenticate with, live or withdrawn.
     pub(crate) struct RegionKey(pub(crate) RegionId);
 
