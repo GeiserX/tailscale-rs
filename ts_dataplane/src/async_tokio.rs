@@ -375,22 +375,12 @@ async fn write_to_underlay(
     }
 }
 
-/// The longest the dataplane will sleep waiting for a timer when *no* event is scheduled, before
-/// re-checking the wireguard state machine.
+/// Recheck WireGuard at least this often when it has no scheduled event. Packet
+/// I/O can wake the driver sooner. A wakeup by itself sends nothing and does
+/// not extend the lifetime of a session key.
 ///
-/// The primary driver of timer progress is a real scheduled event: an endpoint with persistent
-/// keepalive enabled (the default) always reports a next-event deadline via
-/// [`crate::DataPlane::next_event`], so `step` wakes exactly on it and the keepalive / rekey / expiry
-/// timers fire on schedule even on an otherwise idle, fully-relayed tunnel. When such a deadline
-/// exists we sleep all the way to it (it is itself the coalesced *soonest* timer), so an idle tunnel
-/// with a keepalive due in ~25s sleeps ~25s and wakes *once* — not once per second.
-///
-/// This bound is purely a defensive safety net for the *no-event* case: it guarantees the dataplane
-/// can never block *forever* on I/O with nothing scheduled — the wedge where `next_event() == None`
-/// turned the sleep into `future::pending()`, so an idle session aged past expiry with nothing to
-/// refresh it. A spurious wakeup with no due event is harmless (the dispatch finds nothing and writes
-/// nothing); a few-second bound keeps that idle-wakeup overhead negligible (≈17k wakeups/day vs the
-/// old unconditional 1 Hz floor's ≈86k) while still bounding the wedge window.
+/// With a real deadline, including an optional persistent keepalive, sleep
+/// right up to that deadline so the timer needs only one wakeup.
 const MAX_IDLE_SLEEP: core::time::Duration = core::time::Duration::from_secs(5);
 
 /// Sleep until the next scheduled event deadline; if none is scheduled, sleep at most

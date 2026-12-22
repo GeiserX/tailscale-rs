@@ -164,7 +164,7 @@ mod tests {
         );
     }
 
-    /// A normal interval (e.g. Tailscale's 25s default) passes through unchanged.
+    /// An explicit 25-second interval passes through unchanged.
     #[test]
     fn normal_interval_unchanged() {
         let normal = Duration::from_secs(25);

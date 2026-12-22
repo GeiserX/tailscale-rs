@@ -137,7 +137,7 @@ refused, `control_runner.rs:1430`).
 | M27 | Homeless mode (`magicsock.go:4004`) and `RotateDiscoKey` (`magicsock.go:1263`) | Not found. Grep for `homeless`, `rotate_disco` | minor | `RotateDiscoKey` is debug-only in Go (`ipn/ipnlocal/local.go:7941`). |
 | M10 | The DERP dial honours the HTTP(S) proxy from the environment (`derphttp_client.go:746-750`) | Not found. A grep for `https_proxy\|proxy_from_env\|derp.*proxy` finds nothing | product-decision | Probably deliberate under the anti-leak posture, and documented nowhere until now. |
 | M16 | Private, link-local and loopback candidates are pinged and preferred, with +20, +30 and +50 points (`endpoint.go:1892-1906`) | Private, loopback and link-local candidates are rejected outright (`sock.rs:567-575`) | product-decision | Peers on the same LAN never go direct. This matches the public-VPS topology stance (`path.rs:7`, `:58`) but was not in the parity docs. |
-| M19 | No WireGuard persistent keepalive anywhere. A grep for `PersistentKeepalive` over the whole Go tree finds 0 hits, and `wgengine/wgcfg/nmcfg` does not exist | A 25 s keepalive is on by default for every peer (`ts_control/src/config.rs:102-114`, `:837`) | product-decision | The idle-wedge fix. A deliberate divergence that the code comment called Go parity. Bead `tsr-0hd2` (blocked). |
+| M19 | No WireGuard persistent keepalive anywhere. A grep for `PersistentKeepalive` over the whole Go tree finds 0 hits, and `wgengine/wgcfg/nmcfg` does not exist | The October snapshot enabled 25 s keepalives for every peer. The default is now off (`ts_control/src/config.rs`). | product-decision | Historical divergence tracked by `tsr-0hd2`. See the [live idle-dial result](IDLE-WEDGE-RESEARCH.md) and updated default. |
 | M25 | Static endpoints from config (`magicsock.go:1002`, `:1407`) and cloud-metadata public IPs (`magicsock.go:1373`) | Not found. A grep for `static_endpoints\|GetPublicIPs\|cloud_info` finds nothing | product-decision | A metadata query is an extra egress. |
 
 Still open from earlier docs and beads: the portmapper's UPnP-IGD half (`tsr-x4yg`; NAT-PMP and
@@ -254,8 +254,8 @@ on 2026-10-14.
 Look at these first:
 
 - **P0 `tsr-am9`**, the tsnet full-parity epic. It is done when the gaps above are closed or decided.
-- **P1 `tsr-0hd2`** (blocked): the 25 s WireGuard keepalive that Go never sends (row M19). It waits on a
-  live idle-then-dial test with the keepalive off.
+- **P1 `tsr-0hd2`** (row M19) was blocked on a live idle-then-dial test. On 2026-12-22,
+  [both dials succeeded after ten idle minutes](IDLE-WEDGE-RESEARCH.md) with the keepalive off.
 - **In progress `tsr-7s3`**: ping cadence and path selection (rows M1 and M17, whose PR #604 closed unmerged).
 - **In progress `tsr-doz6`**: link-change detection. Slice a shipped. The Linux and macOS backends are
   `tsr-7wrn` and `tsr-cnlh`.

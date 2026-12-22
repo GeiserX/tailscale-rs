@@ -162,9 +162,8 @@ pub struct ForwarderConfig {
     /// The WireGuard persistent-keepalive interval applied to every peer, or `None` to disable.
     ///
     /// See [`Config::persistent_keepalive_interval`](ts_control::Config::persistent_keepalive_interval).
-    /// Threaded into the dataplane actor, which sets it on every upserted
-    /// [`ts_tunnel::PeerConfig`] so an idle (typically DERP-relayed) session keeps its path warm and
-    /// doesn't age out and wedge the next dial.
+    /// The dataplane actor copies this optional interval to each [`ts_tunnel::PeerConfig`].
+    /// DERP handles relay connection liveness independently.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// The shared "Funnel ingress listener active" flag, the same `Arc` as

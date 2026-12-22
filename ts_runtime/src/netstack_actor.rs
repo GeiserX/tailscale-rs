@@ -1367,3 +1367,6 @@ mod tests {
         tx.try_send(batch()).expect("step drained the bounded slot");
     }
 }
+
+#[cfg(test)]
+mod idle_derp;

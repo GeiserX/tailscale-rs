@@ -1,123 +1,79 @@
-# Idle-wedge root cause + fix research (DERP-relayed tunnel goes dead after idle)
+# Dialing over DERP after an idle period
 
-> Research synthesis for the fix in this PR. Triangulated across three independent
-> investigations (codebase explorer, causal tracer, WireGuard/boringtun prior-art
-> doc-spec) — all converge on the same root cause. High confidence.
+The default is to send no persistent WireGuard keepalives, including on DERP
+routes. This matches Go v1.106.0 (`wgengine/wgcfg/config.go:28-39`). A caller
+that needs periodic outbound traffic, for example to refresh a direct UDP
+mapping, can set `Config::persistent_keepalive_interval` to
+`Some(std::time::Duration::from_secs(25))`. Reactive WireGuard replies are
+independent of this setting.
 
-## Symptom (live evidence)
+## What happened in v0.6.10
 
-A DERP-relayed userspace-netstack node (the NEV `session-bridge`, geiserx_tailscale
-v0.6.10) wedges deterministically after ~180s idle: every new dial → 504, permanent
-until process restart (2/2 fresh sessions). `ts_tunnel/src/endpoint.rs:400`
-`handshake failed to complete` loops ~every 5.5s. Warm/continuous traffic is perfect
-(10/10). First failure appears 44–74s **into** the idle window. (Evidence:
-`Darling-over-eBPF/infra/lima/nev-idle-reprove-v0610-evidence.txt`.) NOTE: v0.6.10's
-`PeerUpdate::Patch` fix is unrelated — control sent zero patches; this is a different
-bug.
+In two fresh sessions, a userspace node on a relayed path stopped completing
+new dials after about 180 seconds of idle time. Handshake retries continued
+roughly every 5.5 seconds until restart. All ten warm dials succeeded.
 
-## Root cause
+The original diagnosis was that once reactive replies stopped, the driver had
+no timer to wake it, keys aged out and the relay path went cold. There were
+two gaps in that explanation. The old driver still selected on incoming and
+outgoing I/O when its timer was pending. The retries themselves show that the
+driver woke up. Also, a DERP connection uses TCP/TLS and can stay open after a
+direct UDP mapping expires. The original traces did not establish why the
+handshakes failed.
 
-**The WG data-plane endpoint is purely event-driven — its timers advance ONLY on
-packet send/recv. There is no periodic timer tick and no persistent-keepalive.** On
-an idle tunnel:
+Commit `44f26dd1` (#19) added both a five-second fallback wakeup and a
+25-second persistent keepalive. That change could not establish whether idle
+dials required the keepalive. The client already handled DERP keepalive frames
+at the time.
 
-- The reactive WG keepalive (`KEEPALIVE_TIMEOUT=10s`, `endpoint.rs:29`) is armed
-  ONLY from `recv_transport_data` (`endpoint.rs:427,438`) and `send_keepalive`
-  re-arms only if more inbound traffic arrived (`endpoint.rs:489-502`). ~10s after
-  the last received packet the WG layer toward the peer goes completely silent.
-- Rekey is gated behind `needs_rotation()`, reachable only from `Peer::send`
-  (`endpoint.rs:330-335`) — i.e. only on outbound traffic. No timer ever schedules a
-  rekey.
-- The tokio driver `ts_dataplane/src/async_tokio.rs:165-236` `step()` sleeps on
-  `next_event()`; once the (reactive) keepalive event fires/cancels, `next_event()`
-  returns `None` → `option_sleep_until(None)` becomes `future::pending()`
-  (`async_tokio.rs:271-276`) → **the dataplane blocks forever on I/O with no timer
-  wakeup.** This is the smoking gun.
-- So the session silently ages past `stale()`=120s and `expired()`
-  (`ts_tunnel/src/session.rs:151-157`) with no traffic to keep it warm and no timer
-  to refresh it. When a dial finally retries, a rehandshake is triggered but loops at
-  `HANDSHAKE_TIMEOUT`=5s + jitter ≈ 5.5s (`endpoint.rs:477-487,529-534`) and never
-  completes — the relayed path/NAT mapping has gone cold.
+## How a fresh dial works today
 
-### Standard WG timer audit (this fork)
+- **Relay connection.** A Go DERP server sends a keepalive every 60 seconds
+  plus up to five seconds of jitter (`derp/derp.go:44`,
+  `derp/derpserver/derpserver.go:2722-2726,2775-2779`). In
+  [the Rust client](../ts_derp/src/client.rs), each complete frame, including
+  a keepalive, renews the 120-second read deadline, as in Go
+  `derp/derp_client.go:587-590,664-668`. If frames stop, the watchdog added
+  in #815 fails the read so the [region worker](../ts_runtime/src/multiderp.rs)
+  can reconnect. The runtime keeps the home connection open and can retire
+  idle non-home connections after 60 seconds.
+- **Driver.** [The Tokio driver](../ts_dataplane/src/async_tokio.rs) waits
+  for I/O alongside the next WireGuard deadline. When there is no deadline,
+  it checks again in five seconds. This wakeup alone sends no packet and
+  does not extend any key's lifetime.
+- **WireGuard session.** [Send keys](../ts_tunnel/src/session.rs) expire
+  after 180 seconds. On the next dial, [`Peer::send`](../ts_tunnel/src/endpoint.rs)
+  stages the packet and starts a handshake. Completing the handshake releases
+  the staged traffic over the relay. See wireguard-go `a8c4fbf2`,
+  `device/constants.go:17-22`, `device/send.go:549-578` and
+  `device/receive.go:427`.
 
-| Timer | Canonical | This fork |
-| --- | --- | --- |
-| REKEY_AFTER_TIME (120s) | proactive initiator rekey | value present (`session.rs:152`) but checked only reactively on `send`, never on a timer |
-| REJECT_AFTER_TIME (180s) | session dead past 180s | present but **240s** (`session.rs:156`); reactive-only |
-| REKEY_ATTEMPT_TIME (90s) | give up after 90s | **ABSENT** — retry loops unbounded |
-| KEEPALIVE_TIMEOUT (10s) | passive keepalive | present (`endpoint.rs:29`) but armed only by inbound traffic |
-| **PERSISTENT_KEEPALIVE (25s)** | hold NAT/relay warm | **ABSENT entirely** ← the load-bearing gap |
-| periodic timer tick | drives timers when idle | **ABSENT** — endpoint advanced only by traffic |
+## Live regression test
 
-### Secondary latent bug (not the primary, fix separately/note)
+[The test](../ts_runtime/src/netstack_actor/idle_derp.rs) connects two engine
+nodes with independent keys to one live HTTPS DERP relay. Each runs the Tokio
+dataplane and smoltcp with one static peer route, no UDP transport and the
+default keepalive setting. It uses the original two relay connections throughout.
+A failed connection ends the test. The setup isolates the open relay path
+from control updates, discovery, non-home redial and route changes.
 
-`ts_tunnel/src/macs.rs:146-148` `verify_macs` rejects ANY non-zero mac2 cookie
-(literal `// TODO: verify non-zero mac2`). If a cold relay / loaded responder enters
-cookie mode, every `finish()` fails. Contributing failure mode under load; the
-primary wedge is the missing keepalive + tick.
+After a warm TCP exchange and 20 seconds for teardown and reactive replies,
+the test counts every outbound WireGuard packet at both nodes for ten minutes.
+It then opens fresh TCP connections in opposite directions concurrently.
+Both must exchange and verify payloads within five seconds, before a handshake
+retry. The test also checks for a new WireGuard initiation.
 
-## The fix (canonical WG / boringtun pattern)
+**2026-12-22, live relay, revision `b6c44f44` with the test added.** The
+warm exchange took 1.175 seconds. During 600.002 seconds of idle time, both
+nodes sent zero WireGuard packets. There were two new handshake initiations
+on wake. The two concurrent exchanges completed in 1.235 and 1.268 seconds
+on the original connections. This run demonstrates recovery after key expiry
+without periodic WireGuard traffic on the tested relay path. It does not
+identify the cause of the historical failure or test a network change.
 
-Two parts, both required:
+To reproduce, set `TS_RS_TEST_DERP_URL` to a trusted HTTPS DERP relay URL and
+run this opt-in test with a real clock.
 
-1. **Persistent-keepalive (25s):** when no outgoing traffic for N seconds, emit one
-   empty authenticated data packet (`encapsulate(&[])`) to hold the path/NAT/relay
-   mapping warm. Per-peer, opt-in (25s < the ~30s UDP NAT floor). Reset on any outgoing
-   authenticated packet. Correction, 2026-10-14: Tailscale does not do this. Go v1.102.4 sets no
-   WireGuard persistent keepalive (`PersistentKeepalive` has 0 hits in the Go tree, and
-   `wgengine/wgcfg/nmcfg` does not exist). The tailcfg `KeepAlive` fields are control-stream
-   keepalives on MapRequest and MapResponse (`tailcfg/tailcfg.go:1420`, `:2021`). The 25s default
-   here is a deliberate divergence, tracked as bead `tsr-0hd2`.
-2. **Periodic timer tick:** a clock-driven driver that services the endpoint even
-   with zero traffic (boringtun's `update_timers(&mut self, dst) -> TunnResult`,
-   polled ~250ms–1s, reads the clock internally). Without this the keepalive timer
-   would never fire on a truly idle tunnel (the `pending()`-forever bug above).
-
-**Reference:** boringtun `src/noise/timers.rs` `update_timers` (the closest Rust prior
-art) + wireguard-go `device/timers.go` `timersAnyAuthenticatedPacketTraversal` /
-`expiredPersistentKeepalive`. This line used to cite Tailscale `wgengine/wgcfg/nmcfg` as setting
-`PersistentKeepalive = 25` for `KeepAlive` peers. That package does not exist at Go v1.102.4, and the
-Go tree sets no WireGuard keepalive (see the correction in part 1).
-
-### Scope / what this does NOT fix
-
-This PR ships **part 1 + part 2** (persistent-keepalive + periodic tick), which warms the
-path/NAT/relay mapping on an idle tunnel. It does **not** make rekey timer-driven:
-
-- The persistent keepalive holds the **path/NAT mapping** warm, not the **session keys**. It is
-  an empty data packet on the *existing* session; it does not (and must not) advance the
-  data-sent timers that gate rekey.
-- Rekey remains **reactive** — driven by outbound application data / `Peer::send`'s
-  `needs_rotation()` check (`endpoint.rs:330-335`), not by a timer. The keepalive deliberately
-  does not trigger it (see "Invariants": an empty packet masking a dead peer is the failure mode
-  we guard against).
-- The scenario this fixes is **idle → dial**: a tunnel that went quiet and is then woken by a new
-  outbound dial, where the cold NAT/relay mapping was the wedge.
-- A tunnel kept alive **solely by keepalives** with **zero application traffic** past
-  `REKEY_AFTER_TIME` / `REJECT_AFTER_TIME` (>~240s in this fork, `session.rs:152,156`) is a
-  **separate, known case NOT addressed here**: the session keys still age out reactively. The
-  follow-up for that is **timer-driven rekey** (proactive initiator rekey at `REKEY_AFTER_TIME`),
-  which this PR does not add.
-
-### Insertion points in this fork
-
-- `ts_tunnel/src/endpoint.rs` — a persistent-keepalive timer that re-arms
-  UNCONDITIONALLY (not gated on inbound traffic), reset on outgoing authenticated
-  packets; new scheduler event variant. The empty-keepalive emit path
-  (`send_keepalive`) already exists — reuse it.
-- `ts_dataplane/src/async_tokio.rs` (`step()` loop) — ensure the endpoint is ticked
-  on a periodic deadline even when `next_event()` would otherwise be `None` (so an
-  idle endpoint is serviced; fixes the `pending()`-forever block).
-- `ts_tunnel/src/config.rs` + the `ts_runtime` Config chain — expose
-  `persistent_keepalive_interval: Option<Duration>` (default 25s for relayed/exit
-  peers, mirroring Tailscale's per-peer `KeepAlive`). Keep it opt-in / configurable.
-
-### Invariants to preserve
-
-- **Fail-closed egress** (AGENTS.md): a keepalive must never cause traffic to leak to
-  a wrong/stale endpoint. ring-only crypto, no new heavy deps.
-- The keepalive is an empty packet and MUST NOT reset the "data sent" timers
-  (boringtun guards `if !src.is_empty()`), or it would mask a genuinely-dead peer.
-- Shared by every consumer (NEV session-bridge, NVC bridge-rs, exit nodes) — default
-  must be safe; medium blast radius.
+```sh
+cargo test -p geiserx_ts_runtime --lib fresh_dials_after_ten_minutes_of_derp_idle -- --ignored --nocapture
+```
