@@ -166,6 +166,17 @@ impl<'a> rustler::Decoder<'a> for Bytes {
     }
 }
 
+/// A number from Erlang that has to fit in `T`. rustler's own decoders of `u8` and `u16` cut a larger
+/// number instead: port 65979 would be 443.
+struct Fits<T>(T);
+
+impl<'a, T: TryFrom<u32> + 'a> rustler::Decoder<'a> for Fits<T> {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        let number = T::try_from(term.decode()?);
+        number.map(Self).map_err(|_| rustler::Error::BadArg)
+    }
+}
+
 /// The most bytes that one send takes: the send buffer of a stream has no room for more. Copying them
 /// is short enough for a normal scheduler.
 const SEND_CHUNK: usize = 256 * 1024;
@@ -397,7 +408,7 @@ fn ip_from_erl(ip: Term) -> Option<IpAddr> {
             let mut octets = [0u8; 4];
 
             for (i, elem) in tuple.into_iter().take(4).enumerate() {
-                octets[i] = elem.decode().ok()?;
+                octets[i] = elem.decode::<Fits<_>>().ok()?.0;
             }
 
             return Some(Ipv4Addr::from_octets(octets).into());
@@ -407,7 +418,7 @@ fn ip_from_erl(ip: Term) -> Option<IpAddr> {
             let mut segments = [0u16; 8];
 
             for (i, elem) in tuple.into_iter().take(8).enumerate() {
-                segments[i] = elem.decode().ok()?;
+                segments[i] = elem.decode::<Fits<_>>().ok()?.0;
             }
 
             return Some(Ipv6Addr::from_segments(segments).into());
@@ -432,7 +443,7 @@ fn sockaddr_from_erl(term: Term) -> Option<SocketAddr> {
         return None;
     }
     let ip = ip_from_erl(tuple[0])?;
-    let port: u16 = tuple[1].decode().ok()?;
+    let Fits(port) = tuple[1].decode().ok()?;
     Some(SocketAddr::new(ip, port))
 }
 

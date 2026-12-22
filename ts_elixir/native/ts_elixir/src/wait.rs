@@ -17,10 +17,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use rustler::{
-    Encoder, Env, LocalPid, ResourceArc, Term,
-    env::{OwnedEnv, SavedTerm},
-};
+use rustler::{Encoder, Env, ResourceArc, Term, env::OwnedEnv};
 use tailscale::WatchError;
 use tokio::{sync::watch, task::AbortHandle};
 
@@ -50,17 +47,28 @@ impl Wait {
         ready: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         let caller = env.pid();
-        let message = OwnedEnv::new();
+        let mut message = OwnedEnv::new();
         let reference = message.save(reference);
+        Self::waking(ready, move || {
+            // An error means that the caller is gone.
+            let _gone = message.send_and_clear(&caller, |env| {
+                (reference.load(env), atoms::ready()).encode(env)
+            });
+        })
+    }
+
+    /// Run `ready` on the runtime, then call `wake`.
+    fn waking(
+        ready: impl Future<Output = ()> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let open = Arc::new(Mutex::new(true));
         let signal = Signal {
             open: Arc::clone(&open),
-            caller,
-            message,
-            reference,
+            wake: Some(wake),
         };
         let task = TOKIO_RUNTIME.spawn(async move {
-            // Dropped, and so sent, when `ready` panics too. The caller would wait forever otherwise.
+            // Dropped, and so wakes the caller, when `ready` panics too. It would wait forever otherwise.
             let _signal = signal;
             ready.await;
         });
@@ -78,28 +86,19 @@ impl Wait {
     }
 }
 
-/// Sends the message of a [`Wait`] when it is dropped, unless the wait was cancelled.
-struct Signal {
+/// Wakes the caller of a [`Wait`] when it is dropped, unless the wait was cancelled.
+struct Signal<F: FnOnce()> {
     open: Arc<Mutex<bool>>,
-    caller: LocalPid,
-    message: OwnedEnv,
-    reference: SavedTerm,
+    wake: Option<F>,
 }
 
-impl Drop for Signal {
+impl<F: FnOnce()> Drop for Signal<F> {
     fn drop(&mut self) {
-        let Self {
-            open,
-            caller,
-            message,
-            reference,
-        } = self;
-        let mut open = lock(open);
-        if std::mem::replace(&mut *open, false) {
-            // An error means that the caller is gone.
-            let _gone = message.send_and_clear(caller, |env| {
-                (reference.load(env), atoms::ready()).encode(env)
-            });
+        let mut open = lock(&self.open);
+        if std::mem::replace(&mut *open, false)
+            && let Some(wake) = self.wake.take()
+        {
+            wake();
         }
     }
 }
@@ -513,6 +512,28 @@ pub(crate) mod tests {
             got.extend(inbound.receive().map(|item| item.unwrap()));
         }
         got
+    }
+
+    /// A wait on `ready`, and a receiver that gets the wake-up.
+    fn waking(
+        ready: impl Future<Output = ()> + Send + 'static,
+    ) -> (Wait, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, woken) = tokio::sync::oneshot::channel();
+        (Wait::waking(ready, move || tx.send(()).unwrap()), woken)
+    }
+
+    #[tokio::test]
+    async fn a_call_that_panics_wakes_its_caller() {
+        let (wait, woken) = waking(async { panic!("on purpose") });
+        soon(woken).await.expect("a wake-up");
+        assert!(wait.cancel(), "it ended by itself");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_wakes_nobody() {
+        let (wait, woken) = waking(std::future::pending());
+        assert!(!wait.cancel(), "it had not ended");
+        assert!(soon(woken).await.is_err(), "no wake-up");
     }
 
     #[tokio::test]

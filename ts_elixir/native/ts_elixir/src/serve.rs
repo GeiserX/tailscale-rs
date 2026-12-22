@@ -7,7 +7,7 @@
 
 use rustler::{Encoder, ResourceArc, Term};
 
-use crate::{Device, atoms, funnel::FunnelListener, tcp::TcpListener, wait::Call};
+use crate::{Device, Fits, atoms, funnel::FunnelListener, tcp::TcpListener, wait::Call};
 
 mod atoms_serve {
     rustler::atoms! {
@@ -30,7 +30,7 @@ fn serve_config_from_erl(term: Term) -> Option<tailscale::ServeConfig> {
     }
 
     let name: String = tuple[0].decode().ok()?;
-    let port: u16 = tuple[1].decode().ok()?;
+    let Fits(port) = tuple[1].decode().ok()?;
     let target = serve_target_from_erl(tuple[2])?;
 
     Some(tailscale::ServeConfig { name, port, target })
@@ -142,7 +142,7 @@ fn service_mode_from_erl(term: Term) -> Option<tailscale::ServiceMode> {
         return None;
     }
     let tag = tuple[0].decode::<rustler::Atom>().ok()?;
-    let port: u16 = tuple[1].decode().ok()?;
+    let Fits(port) = tuple[1].decode().ok()?;
 
     if tag == atoms_serve::tcp() {
         Some(tailscale::ServiceMode::Tcp { port })

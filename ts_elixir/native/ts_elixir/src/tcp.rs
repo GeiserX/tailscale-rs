@@ -3,7 +3,7 @@ use std::sync::Arc;
 use rustler::{Encoder, NifResult, ResourceArc, Term};
 
 use crate::{
-    Bytes, IpOrSelf, Result, atoms, ip_from_erl, outgoing,
+    Bytes, Fits, IpOrSelf, Result, atoms, ip_from_erl, outgoing,
     wait::{Call, Inbound, Wait, received_to_erl},
 };
 
@@ -85,7 +85,7 @@ fn tcp_listen_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<crate::Device>,
     addr: Term<'_>,
-    port: u16,
+    Fits(port): Fits<u16>,
     reference: Term<'_>,
 ) -> ResourceArc<Call> {
     let ip = IpOrSelf::new(addr);
@@ -109,7 +109,7 @@ fn tcp_connect_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<crate::Device>,
     addr: Term<'_>,
-    port: u16,
+    Fits(port): Fits<u16>,
     reference: Term<'_>,
 ) -> ResourceArc<Call> {
     let addr = ip_from_erl(addr);
@@ -128,7 +128,7 @@ fn tcp_connect_by_name_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<crate::Device>,
     name: String,
-    port: u16,
+    Fits(port): Fits<u16>,
     reference: Term<'_>,
 ) -> ResourceArc<Call> {
     let stream = async move {
