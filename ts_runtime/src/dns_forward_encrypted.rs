@@ -487,7 +487,7 @@ fn select_dial_transport(
     ip: IpAddr,
 ) -> Option<DialTransport> {
     let Some(view) = view else {
-        return Some(DialTransport::Host);
+        return (scheme == EncryptedScheme::Https).then_some(DialTransport::Host);
     };
     if is_tailnet_routed(view, ip) {
         // Overlay netstack only carries IPv6 when `enable_ipv6` is enabled.
@@ -1713,10 +1713,9 @@ mod tests {
             peer.unwrap().dial_addrs[0].transport,
             DialTransport::Overlay
         );
-        assert_eq!(
-            resolve_encrypted_upstream(Some(&view_no_routes), &http("203.0.113.53")),
-            None
-        );
+        for view in [Some(&view_no_routes), None] {
+            assert_eq!(resolve_encrypted_upstream(view, &http("203.0.113.53")), None);
+        }
 
         // 5. A configured exit node that matches no peer keeps public DNS off the host network.
         let view_unmatched_exit = DnsView {
