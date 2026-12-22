@@ -1966,6 +1966,11 @@ impl Runtime {
             .map_err(Into::into)
     }
 
+    /// Whether IPv6 is enabled on this runtime (`Config::enable_ipv6`).
+    pub fn enable_ipv6(&self) -> bool {
+        self.env.enable_ipv6
+    }
+
     /// Ping `dst` using any Tailscale ping type (`Disco`, `Tsmp`, `Icmp`, `PeerApi`), matching Go's
     /// `LocalBackend.Ping` (`ipn/ipnlocal/local.go:5046-5081`).
     ///

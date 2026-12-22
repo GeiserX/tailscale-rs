@@ -2252,21 +2252,24 @@ impl Device {
         self.runtime.wait_until_running(timeout).await
     }
 
-    /// Ping a tailnet peer over the overlay with an ICMPv4 echo, returning the round-trip time
-    /// (like `tailscale ping`).
+    /// Ping a tailnet peer over the overlay with an ICMPv4 or ICMPv6 echo, returning the
+    /// round-trip time (like `tailscale ping --icmp`).
     ///
-    /// The echo is sent from this device's own tailnet IPv4 over the overlay netstack — never a
-    /// host socket. IPv6 destinations return [`PingError::Ipv6Unsupported`] (this fork is
-    /// IPv4-only on the tailnet). A peer answers from its own OS stack; this netstack does not
-    /// auto-reply to echo requests.
-    ///
-    /// In TUN transport mode there is no application netstack to ping from; this surfaces as
-    /// [`PingError::Timeout`] (the same error this method already uses for an unavailable source
-    /// address — `PingError` carries no dedicated "unsupported" variant).
+    /// The echo is injected directly into the dataplane from this device's own tailnet address of
+    /// the matching IP family — never a host socket — so it works in both userspace netstack mode
+    /// and TUN mode, and over both IPv4 and IPv6. Returns [`PingError::Ipv6Unsupported`] when
+    /// pinging an IPv6 destination without a local IPv6 tailnet address.
     pub async fn ping(&self, dst: IpAddr, timeout: Duration) -> Result<Duration, PingError> {
-        let channel = self.channel().map_err(|_| PingError::Timeout)?;
-        let src = self.ipv4_addr().await.map_err(|_| PingError::Timeout)?;
-        ts_netstack_smoltcp::ping(channel, src, dst, timeout).await
+        if dst.is_ipv6() && !self.runtime.enable_ipv6() {
+            return Err(PingError::Ipv6Unsupported);
+        }
+        match self.runtime.ping(dst, PingType::Icmp, timeout).await {
+            Ok(res) if res.err.is_empty() => Ok(Duration::from_secs_f64(res.latency_seconds)),
+            Ok(res) if dst.is_ipv6() && res.err == "no self address matching address family" => {
+                Err(PingError::Ipv6Unsupported)
+            }
+            Ok(_) | Err(_) => Err(PingError::Timeout),
+        }
     }
 
     /// The current **direct path** to the peer at tailnet IP `dst`: its confirmed direct UDP

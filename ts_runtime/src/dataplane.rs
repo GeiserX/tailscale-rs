@@ -539,6 +539,29 @@ impl DataplaneActor {
             .register_tsmp_ping(peer_id, expected_src, expected_dst, data),)
     }
 
+    /// Register a waiter for an ICMPv4/ICMPv6 echo reply authenticated from `peer_id` matching
+    /// `(expected_src, expected_dst, id, seq, payload_token)` (Go `setICMPEchoResponseCallback`,
+    /// `wgengine/userspace.go:1438-1446`). Dropping the returned waiter frees the entry.
+    #[message]
+    pub fn register_icmp_ping(
+        &self,
+        peer_id: PeerId,
+        expected_src: core::net::IpAddr,
+        expected_dst: core::net::IpAddr,
+        id: u16,
+        seq: u16,
+        payload_token: [u8; 8],
+    ) -> (ts_dataplane::async_tokio::IcmpPingWaiter,) {
+        (self.dataplane.register_icmp_ping(
+            peer_id,
+            expected_src,
+            expected_dst,
+            id,
+            seq,
+            payload_token,
+        ),)
+    }
+
     /// Inject an engine-generated outbound IP packet directly into WireGuard routing (Go
     /// `tstun.Wrapper.InjectOutbound`, `net/tstun/wrap.go:1512-1520`), counting it as datapath
     /// activity (Go `net/tstun/wrap.go:1144`).

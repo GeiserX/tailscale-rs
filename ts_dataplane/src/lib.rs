@@ -716,8 +716,7 @@ struct InboundHarvest {
 /// Internal callback invoked when a valid inbound TSMP pong arrives (Go `OnTSMPPongReceived`,
 /// `net/tstun/wrap.go:1165-1169`). Delivered internally without adding a public field to
 /// [`InboundResult`].
-pub(crate) type TsmpPongHook =
-    Arc<dyn Fn(PeerId, ts_packet::tsmp::TsmpPong) + Send + Sync>;
+pub(crate) type TsmpPongHook = Arc<dyn Fn(PeerId, ts_packet::tsmp::TsmpPong) + Send + Sync>;
 
 /// The TSMP rejected-connection message to send back for an inbound packet the filter just
 /// dropped, marshalled into a complete IP packet — or `None` when this drop must stay silent.
@@ -807,6 +806,84 @@ fn tsmp_reject_for_drop(
     .ok()
 }
 
+/// Callback invoked when a valid inbound ICMPv4 or ICMPv6 echo reply arrives for an accepted local
+/// destination (Go `tstun.Wrapper.OnICMPEchoResponseReceived`, `net/tstun/wrap.go:1178-1184`).
+///
+/// Arguments are `(peer_id, src_ip, dst_ip, icmp_id, icmp_seq, payload)`. Returning
+/// `true` consumes the packet silently so it does not reach the local stack/TUN; returning `false`
+/// lets normal host/netstack ICMP flow through untouched.
+pub(crate) type IcmpEchoResponseHook =
+    Arc<dyn Fn(PeerId, std::net::IpAddr, std::net::IpAddr, u16, u16, &[u8]) -> bool + Send + Sync>;
+
+/// Build a complete IPv4 ICMPv4 or IPv6 ICMPv6 echo request packet with valid IP/ICMP checksums
+/// (Go `userspaceEngine.sendICMPEchoRequest`, `wgengine/userspace.go:1329-1376`).
+///
+/// Returns `None` if `src` and `dst` have mismatched IP families.
+#[doc(hidden)]
+pub fn build_icmp_echo_request(
+    src: std::net::IpAddr,
+    dst: std::net::IpAddr,
+    id: u16,
+    seq: u16,
+    payload: &[u8],
+) -> Option<PacketMut> {
+    let mut buf = Vec::with_capacity(64 + payload.len());
+    match (src, dst) {
+        (std::net::IpAddr::V4(s), std::net::IpAddr::V4(d)) => {
+            etherparse::PacketBuilder::ipv4(s.octets(), d.octets(), 64)
+                .icmpv4_echo_request(id, seq)
+                .write(&mut buf, payload)
+                .ok()?;
+        }
+        (std::net::IpAddr::V6(s), std::net::IpAddr::V6(d)) => {
+            etherparse::PacketBuilder::ipv6(s.octets(), d.octets(), 64)
+                .icmpv6_echo_request(id, seq)
+                .write(&mut buf, payload)
+                .ok()?;
+        }
+        _ => return None,
+    }
+    Some(buf.into())
+}
+
+/// Build an ICMPv4/ICMPv6 echo reply for an inbound ICMPv4/ICMPv6 echo request packet.
+/// Test-only helper for cross-crate end-to-end ICMP ping tests.
+#[doc(hidden)]
+pub fn build_icmp_echo_reply_for_request(req: &[u8]) -> Option<PacketMut> {
+    let parsed = etherparse::SlicedPacket::from_ip(req).ok()?;
+    let mut out_buf = Vec::with_capacity(req.len());
+    match (parsed.net, parsed.transport) {
+        (Some(etherparse::NetSlice::Ipv4(ip4)), Some(etherparse::TransportSlice::Icmpv4(icmp))) => {
+            if let etherparse::Icmpv4Type::EchoRequest(h) = icmp.icmp_type() {
+                etherparse::PacketBuilder::ipv4(
+                    ip4.header().destination(),
+                    ip4.header().source(),
+                    64,
+                )
+                .icmpv4_echo_reply(h.id, h.seq)
+                .write(&mut out_buf, icmp.payload())
+                .ok()?;
+                return Some(out_buf.into());
+            }
+        }
+        (Some(etherparse::NetSlice::Ipv6(ip6)), Some(etherparse::TransportSlice::Icmpv6(icmp))) => {
+            if let etherparse::Icmpv6Type::EchoRequest(h) = icmp.icmp_type() {
+                etherparse::PacketBuilder::ipv6(
+                    ip6.header().destination(),
+                    ip6.header().source(),
+                    64,
+                )
+                .icmpv6_echo_reply(h.id, h.seq)
+                .write(&mut out_buf, icmp.payload())
+                .ok()?;
+                return Some(out_buf.into());
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Apply the inbound packet filter to one peer's already-source-attributed batch of decrypted
 /// packets, in place, and harvest any TSMP disco-key advertisements it carried.
 ///
@@ -850,6 +927,8 @@ fn filter_inbound_from_peer(
         None,
         &[],
         None,
+        None,
+        false,
         peer_id,
         packets,
         reject_cfg,
@@ -864,6 +943,8 @@ fn filter_inbound_from_peer_with_router(
     or_in: Option<&or::inbound::Router>,
     peerapi_addrs: &[std::net::IpAddr],
     tsmp_pong_hook: Option<&TsmpPongHook>,
+    icmp_hook: Option<&IcmpEchoResponseHook>,
+    icmp_has_waiters: bool,
     peer_id: PeerId,
     packets: &mut Vec<PacketMut>,
     reject_cfg: RejectConfig,
@@ -1066,6 +1147,24 @@ fn filter_inbound_from_peer_with_router(
                     _ => ts_packetfilter::L4Header::Unknown,
                 },
             },
+        };
+
+        // Extract ICMPv4 / ICMPv6 echo reply `(id, seq, payload)` before `pkt.transport` is moved
+        // below (Go `OnICMPEchoResponseReceived`, `net/tstun/wrap.go:1178-1184`).
+        let icmp_echo_reply = match &pkt.transport {
+            Some(etherparse::TransportSlice::Icmpv4(icmp)) if proto == IpProto::ICMP => {
+                match icmp.icmp_type() {
+                    etherparse::Icmpv4Type::EchoReply(h) => Some((h.id, h.seq, icmp.payload())),
+                    _ => None,
+                }
+            }
+            Some(etherparse::TransportSlice::Icmpv6(icmp)) if proto == IpProto::ICMPV6 => {
+                match icmp.icmp_type() {
+                    etherparse::Icmpv6Type::EchoReply(h) => Some((h.id, h.seq, icmp.payload())),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
 
         // Go `decode6` reads a *first* IPv6 fragment's transport ports past the Fragment
@@ -1272,6 +1371,20 @@ fn filter_inbound_from_peer_with_router(
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
         let verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+
+        // Diagnostic ICMPv4 / ICMPv6 echo response hook (Go `net/tstun/wrap.go:1178-1184`,
+        // `wgengine/userspace.go:504-517`): gated on `icmp_has_waiters` FIRST so normal host ICMP
+        // replies incur zero extra route lookups and zero waiter locks. Only fires when the packet
+        // passed `src_filter_in`, `or_in.accepts(dst)`, and `inbound_filter_verdict`.
+        if verdict
+            && icmp_has_waiters
+            && let Some((id, seq, payload)) = icmp_echo_reply
+            && let Some(hook) = icmp_hook
+            && or_in.is_some_and(|r| r.accepts(dst.ip()))
+            && hook(peer_id, src.ip(), dst.ip(), id, seq, payload)
+        {
+            return false;
+        }
 
         // Go, on any non-`Accept` outcome: "Tell them, via TSMP, we're dropping them due to the
         // ACL. Their host networking stack can translate this into ICMP or whatnot as required. But
@@ -1705,6 +1818,14 @@ pub struct DataPlane {
     /// Optional hook stamped when the dataplane automatically injects an outbound TSMP pong
     /// (Go `tstun.Wrapper.noteActivity`, `net/tstun/wrap.go:1154`).
     pub(crate) activity_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    /// Optional hook for matching inbound ICMPv4/ICMPv6 echo replies against diagnostic pings
+    /// (Go `tstun.Wrapper.OnICMPEchoResponseReceived`, `net/tstun/wrap.go:1178-1184`).
+    pub(crate) icmp_echo_response_hook: Option<IcmpEchoResponseHook>,
+
+    /// Optional atomic count of active ICMP ping waiters; when `Some(0)`, normal ICMP echo
+    /// replies bypass both `or_in.accepts` and `icmp_echo_response_hook`.
+    pub(crate) icmp_waiter_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl DataPlane {
@@ -1729,6 +1850,8 @@ impl DataPlane {
             disable_tsmp_rejected: false,
             tsmp_pong_hook: None,
             activity_hook: None,
+            icmp_echo_response_hook: None,
+            icmp_waiter_count: None,
         }
     }
 
@@ -1963,12 +2086,20 @@ impl DataPlane {
                 )
                 .entered();
 
+                let icmp_has_waiters = self
+                    .icmp_waiter_count
+                    .as_ref()
+                    .map_or(self.icmp_echo_response_hook.is_some(), |c| {
+                        c.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    });
                 filter_inbound_from_peer_with_router(
                     self.packet_filter.as_ref(),
                     &mut self.flows,
                     Some(&self.or_in),
                     &self.peerapi_addrs,
                     self.tsmp_pong_hook.as_ref(),
+                    self.icmp_echo_response_hook.as_ref(),
+                    icmp_has_waiters,
                     peer_id,
                     &mut v,
                     reject_cfg,
@@ -6597,7 +6728,11 @@ mod tests {
         }
 
         // Malformed / truncated TSMP packet and truncated IP header: no panic, no pong.
-        let short_tsmp = tsmp_packet4([192, 0, 2, 1], [192, 0, 2, 2], &[ts_packet::tsmp::TSMP_TYPE_PING, 1]);
+        let short_tsmp = tsmp_packet4(
+            [192, 0, 2, 1],
+            [192, 0, 2, 2],
+            &[ts_packet::tsmp::TSMP_TYPE_PING, 1],
+        );
         let truncated_ip = PacketMut::from(&[0x45, 0x00, 0x00][..]);
         for bad_pkt in [short_tsmp, truncated_ip] {
             let sealed = a
@@ -6659,6 +6794,124 @@ mod tests {
         assert_eq!(
             std::mem::take(&mut *seen_pongs.lock().unwrap()),
             vec![(PeerId(1), ping6.pong(0))]
+        );
+    }
+
+    /// `build_icmp_echo_request` builds valid IPv4/IPv6 echo requests (refusing mixed families),
+    /// and `icmp_echo_response_hook` consumes only matching echo replies while letting unmatched
+    /// host/netstack echo replies pass through to `to_local` (Go `net/tstun/wrap.go:1178-1184`,
+    /// `wgengine/userspace.go:504-517`).
+    #[test]
+    fn icmp_echo_v4_and_v6_hook_consumes_only_matching_replies() {
+        let a_v4: std::net::IpAddr = [192, 0, 2, 1].into();
+        let b_v4: std::net::IpAddr = [192, 0, 2, 2].into();
+        let a_v6: std::net::IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let b_v6: std::net::IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+
+        assert!(build_icmp_echo_request(a_v4, b_v6, 1, 1, b"x").is_none());
+        let req4 = build_icmp_echo_request(a_v4, b_v4, 0x1234, 7, b"tailscale").unwrap();
+        let req6 = build_icmp_echo_request(a_v6, b_v6, 0x5678, 9, b"tailscale").unwrap();
+        assert!(etherparse::SlicedPacket::from_ip(req4.as_ref()).is_ok());
+        assert!(etherparse::SlicedPacket::from_ip(req6.as_ref()).is_ok());
+
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        let resp = b.process_inbound(over_paths(init, usize::MAX)).to_peers;
+        let first_data = a.process_inbound(over_paths(resp, usize::MAX)).to_peers;
+        drop(b.process_inbound(over_paths(first_data, usize::MAX)));
+
+        let mut a_src_in = ts_bart::Table::default();
+        a_src_in.insert(ipnet::IpNet::from(b_v4), PeerId(1));
+        a_src_in.insert(ipnet::IpNet::from(b_v6), PeerId(1));
+        a.src_filter_in = a_src_in.into();
+        let mut a_or_in = ts_bart::Table::default();
+        a_or_in.insert(
+            ipnet::IpNet::from(a_v4),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        a_or_in.insert(
+            ipnet::IpNet::from(a_v6),
+            or::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        a.or_in.swap(a_or_in);
+
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits_c = Arc::clone(&hits);
+        let token4 = *b"tok4xxxx";
+        let token6 = *b"tok6yyyy";
+        a.icmp_echo_response_hook = Some(Arc::new(move |pid, src, dst, id, seq, payload| {
+            if pid == PeerId(1)
+                && ((src == b_v4 && dst == a_v4 && id == 0x1234 && seq == 7 && payload == token4)
+                    || (src == b_v6
+                        && dst == a_v6
+                        && id == 0x5678
+                        && seq == 9
+                        && payload == token6))
+            {
+                hits_c.lock().unwrap().push((src, id, seq));
+                true
+            } else {
+                false
+            }
+        }));
+
+        let make_reply =
+            |src: std::net::IpAddr, dst: std::net::IpAddr, id: u16, seq: u16, payload: &[u8]| {
+                let mut buf = Vec::new();
+                match (src, dst) {
+                    (std::net::IpAddr::V4(s), std::net::IpAddr::V4(d)) => {
+                        etherparse::PacketBuilder::ipv4(s.octets(), d.octets(), 64)
+                            .icmpv4_echo_reply(id, seq)
+                            .write(&mut buf, payload)
+                            .unwrap();
+                    }
+                    (std::net::IpAddr::V6(s), std::net::IpAddr::V6(d)) => {
+                        etherparse::PacketBuilder::ipv6(s.octets(), d.octets(), 64)
+                            .icmpv6_echo_reply(id, seq)
+                            .write(&mut buf, payload)
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                PacketMut::from(buf)
+            };
+
+        let send_from_b = |b: &mut DataPlane, pkt: PacketMut| {
+            b.wireguard
+                .send(HashMap::from([(ts_tunnel::PeerId(1), vec![pkt])]))
+                .to_peers
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+
+        // Matching IPv4 and IPv6 echo replies (with matching payload token) are consumed.
+        for (src, dst, id, seq, tok) in [
+            (b_v4, a_v4, 0x1234, 7, &token4[..]),
+            (b_v6, a_v6, 0x5678, 9, &token6[..]),
+        ] {
+            let sealed = send_from_b(&mut b, make_reply(src, dst, id, seq, tok));
+            let res = a.process_inbound(sealed);
+            assert!(
+                res.to_local.is_empty(),
+                "matched diagnostic ICMP reply ({src}) must be swallowed"
+            );
+        }
+        assert_eq!(
+            *hits.lock().unwrap(),
+            vec![(b_v4, 0x1234, 7), (b_v6, 0x5678, 9)]
+        );
+
+        // A normal host echo reply with the SAME (id, seq) but a different payload MUST pass
+        // through to `to_local` untouched.
+        let sealed = send_from_b(&mut b, make_reply(b_v4, a_v4, 0x1234, 7, b"hostping"));
+        let res = a.process_inbound(sealed);
+        assert_eq!(
+            res.to_local.values().map(Vec::len).sum::<usize>(),
+            1,
+            "host ICMP echo reply with same id/seq but different payload must pass through"
         );
     }
 }
