@@ -19,10 +19,12 @@ extern crate tailscale as ts;
 
 type PyFut<'p> = PyResult<Bound<'p, PyAny>>;
 
+mod awaitable;
 mod funnel;
 mod ip_or_str;
 mod key_state;
 mod node_info;
+mod recv;
 mod serve;
 mod status;
 mod tcp;
@@ -324,9 +326,7 @@ impl Device {
                 .await
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-            Ok(tcp::TcpStream {
-                sock: Arc::new(sock),
-            })
+            Ok(tcp::TcpStream::new(sock))
         })
     }
 
@@ -479,9 +479,7 @@ impl Device {
                 .await
                 .map_err(py_value_err)?;
 
-            Ok(tcp::TcpStream {
-                sock: Arc::new(sock),
-            })
+            Ok(tcp::TcpStream::new(sock))
         })
     }
 

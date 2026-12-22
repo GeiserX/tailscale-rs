@@ -3,7 +3,7 @@ use std::{net::IpAddr, sync::Arc};
 use pyo3::{PyResult, Python, exceptions::PyOSError, pyclass, pymethods};
 use pyo3_async_runtimes::tokio::future_into_py;
 
-use crate::{PyFut, py_value_err, sockaddr_as_tuple};
+use crate::{PyFut, awaitable::Awaitable, py_value_err, recv::Reader, sockaddr_as_tuple};
 
 /// A TCP listen socket.
 #[pyclass(frozen, module = "_internal")]
@@ -14,7 +14,27 @@ pub struct TcpListener {
 /// An established TCP stream.
 #[pyclass(frozen, module = "_internal")]
 pub struct TcpStream {
-    pub(crate) sock: Arc<ts::netstack::TcpStream>,
+    sock: Arc<ts::netstack::TcpStream>,
+    reader: Arc<Reader>,
+}
+
+impl TcpStream {
+    pub(crate) fn new(sock: ts::netstack::TcpStream) -> Self {
+        let sock = Arc::new(sock);
+        let reader = Reader::new({
+            let sock = Arc::clone(&sock);
+            move || {
+                let sock = Arc::clone(&sock);
+                async move {
+                    sock.recv_bytes()
+                        .await
+                        .map(Vec::from)
+                        .map_err(|e| e.to_string())
+                }
+            }
+        });
+        Self { sock, reader }
+    }
 }
 
 #[pymethods]
@@ -28,9 +48,7 @@ impl TcpListener {
         future_into_py(py, async move {
             let stream = sock.accept().await.map_err(py_value_err)?;
 
-            Ok(TcpStream {
-                sock: Arc::new(stream),
-            })
+            Ok(TcpStream::new(stream))
         })
     }
 
@@ -62,15 +80,10 @@ impl TcpStream {
 
     /// Receive bytes from the stream.
     ///
-    /// Always returns at least one byte if not an error.
-    pub fn recv<'p>(&self, py: Python<'p>) -> PyFut<'p> {
-        let sock = Arc::clone(&self.sock);
-
-        future_into_py(py, async move {
-            let ret = sock.recv_bytes().await.map_err(py_value_err)?;
-
-            Ok(ret)
-        })
+    /// Returns no bytes once the remote has finished sending. Cancelling it loses no bytes: the
+    /// next `recv` gets them.
+    pub fn recv(&self) -> Awaitable {
+        Awaitable::new(self.reader.clone())
     }
 
     /// Get the local endpoint this socket is bound to.
