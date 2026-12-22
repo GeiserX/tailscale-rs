@@ -85,7 +85,7 @@ pub use config::{
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
-pub use dns::{DnsConfig, ExtraRecord, Resolver as DnsResolver, ResolverTransport};
+pub use dns::{DnsConfig, DnsRecord, ExtraRecord, Resolver as DnsResolver, ResolverTransport};
 pub use expiry::{
     CLOCK_SKEW_EXPIRY_FLOOR_SECS, EXPIRY_TIMER_SLACK_SECS, ExpiryManager,
     FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,

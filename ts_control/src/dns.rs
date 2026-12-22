@@ -12,6 +12,19 @@ pub struct ExtraRecord {
     pub addr: IpAddr,
 }
 
+/// An owned verbatim DNS record from control's `DNSConfig.ExtraRecords` (Go `tailcfg.DNSRecord`,
+/// `tailcfg/tailcfg.go:1882-1897`), preserving original `name` casing/dots, `type` (such as
+/// `"TXT"`, or empty for `A`/`AAAA`), and `value`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    /// The record name as sent by control.
+    pub name: String,
+    /// The DNS record type (empty means `A` or `AAAA`, depending on `value`).
+    pub r#type: String,
+    /// The record value as sent by control.
+    pub value: String,
+}
+
 /// An upstream DNS resolver to forward non-overlay queries to (Go `tailcfg.DNSResolver`).
 ///
 /// Carries plaintext UDP (`IP:port`, default port 53), DNS-over-HTTPS (`https://...`),
@@ -103,8 +116,13 @@ pub struct DnsConfig {
     pub magic_dns: bool,
     /// Tailnet DNS suffix(es), lowercased, no trailing dot, e.g. "user.ts.net".
     pub search_domains: Vec<String>,
-    /// Control-pushed static `A`/`AAAA` host records (Go `ExtraRecords`).
+    /// Control-pushed static `A`/`AAAA` host records (Go `ExtraRecords`), canonicalized for
+    /// MagicDNS resolution.
     pub extra_records: Vec<ExtraRecord>,
+    /// Verbatim `DNSConfig.ExtraRecords` from control (Go `tailcfg.DNSRecord`,
+    /// `tailcfg/tailcfg.go:1882-1897`), including non-address records such as `TXT` and original
+    /// name casing, for `Status.ExtraRecords` (`ipn/ipnlocal/local.go:1579`).
+    pub raw_extra_records: Vec<DnsRecord>,
     /// Global upstream resolvers (Go `Resolvers`) used to recursively resolve non-overlay names
     /// when no split-DNS route and no fallback resolver matches.
     pub resolvers: Vec<Resolver>,
@@ -147,16 +165,55 @@ impl DnsConfig {
                 .extra_records
                 .iter()
                 .filter_map(|rec| match rec {
-                    ts_control_serde::DnsRecord::A { name, value } => Some(ExtraRecord {
+                    ts_control_serde::DnsRecord::A { name, value, .. } => Some(ExtraRecord {
                         name: canon(name),
                         addr: IpAddr::V4(*value),
                     }),
-                    ts_control_serde::DnsRecord::AAAA { name, value } => Some(ExtraRecord {
+                    ts_control_serde::DnsRecord::AAAA { name, value, .. } => Some(ExtraRecord {
                         name: canon(name),
                         addr: IpAddr::V6(*value),
                     }),
                     // The responder only serves address records; drop anything else.
                     ts_control_serde::DnsRecord::Other { .. } => None,
+                })
+                .collect(),
+            raw_extra_records: c
+                .extra_records
+                .iter()
+                .map(|rec| match rec {
+                    ts_control_serde::DnsRecord::A {
+                        name,
+                        value,
+                        raw_type,
+                        raw_value,
+                    } => DnsRecord {
+                        name: (*name).to_string(),
+                        r#type: (*raw_type).to_string(),
+                        value: if raw_value.is_empty() {
+                            value.to_string()
+                        } else {
+                            (*raw_value).to_string()
+                        },
+                    },
+                    ts_control_serde::DnsRecord::AAAA {
+                        name,
+                        value,
+                        raw_type,
+                        raw_value,
+                    } => DnsRecord {
+                        name: (*name).to_string(),
+                        r#type: (*raw_type).to_string(),
+                        value: if raw_value.is_empty() {
+                            value.to_string()
+                        } else {
+                            (*raw_value).to_string()
+                        },
+                    },
+                    ts_control_serde::DnsRecord::Other { name, ty, value } => DnsRecord {
+                        name: (*name).to_string(),
+                        r#type: (*ty).to_string(),
+                        value: (*value).to_string(),
+                    },
                 })
                 .collect(),
             resolvers: resolvers_from_serde(&c.resolvers),
@@ -299,10 +356,14 @@ mod tests {
                 ts_control_serde::DnsRecord::A {
                     name: "Foo.Example.com.",
                     value: Ipv4Addr::new(10, 0, 0, 1),
+                    raw_type: "",
+                    raw_value: "10.0.0.1",
                 },
                 ts_control_serde::DnsRecord::AAAA {
                     name: "bar.example.com",
                     value: "fd00::5".parse::<Ipv6Addr>().unwrap(),
+                    raw_type: "",
+                    raw_value: "fd00::5",
                 },
                 ts_control_serde::DnsRecord::Other {
                     name: "txt.example.com",
@@ -326,6 +387,27 @@ mod tests {
         assert_eq!(
             config.extra_records[1].addr,
             "fd00::5".parse::<core::net::IpAddr>().unwrap()
+        );
+        // Verbatim records keep original casing, trailing dot, type, and TXT records.
+        assert_eq!(
+            config.raw_extra_records,
+            alloc::vec![
+                DnsRecord {
+                    name: "Foo.Example.com.".to_string(),
+                    r#type: String::new(),
+                    value: "10.0.0.1".to_string(),
+                },
+                DnsRecord {
+                    name: "bar.example.com".to_string(),
+                    r#type: String::new(),
+                    value: "fd00::5".to_string(),
+                },
+                DnsRecord {
+                    name: "txt.example.com".to_string(),
+                    r#type: "TXT".to_string(),
+                    value: "ignored".to_string(),
+                },
+            ]
         );
     }
 
@@ -510,6 +592,48 @@ mod tests {
                 url: "tls://dns.quad9.net:853".into(),
                 bootstrap_resolution: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn from_serde_wire_json_preserves_explicit_record_type_and_raw_ipv6() {
+        let json = r#"{
+            "Proxied": true,
+            "ExtraRecords": [
+                {"Name": "V4.Example.com.", "Type": "A", "Value": "10.0.0.1"},
+                {"Name": "V6.Example.com.", "Type": "AAAA", "Value": "FD00:0::5"},
+                {"Name": "inferred.example.com", "Value": "10.0.0.2"},
+                {"Name": "txt.example.com", "Type": "TXT", "Value": "hello=world"}
+            ]
+        }"#;
+        let serde_config: ts_control_serde::DnsConfig<'_> =
+            serde_json::from_str(json).expect("valid wire DNSConfig JSON");
+        let config = DnsConfig::from_serde(&serde_config);
+
+        assert_eq!(
+            config.raw_extra_records,
+            alloc::vec![
+                DnsRecord {
+                    name: "V4.Example.com.".to_string(),
+                    r#type: "A".to_string(),
+                    value: "10.0.0.1".to_string(),
+                },
+                DnsRecord {
+                    name: "V6.Example.com.".to_string(),
+                    r#type: "AAAA".to_string(),
+                    value: "FD00:0::5".to_string(),
+                },
+                DnsRecord {
+                    name: "inferred.example.com".to_string(),
+                    r#type: String::new(),
+                    value: "10.0.0.2".to_string(),
+                },
+                DnsRecord {
+                    name: "txt.example.com".to_string(),
+                    r#type: "TXT".to_string(),
+                    value: "hello=world".to_string(),
+                },
+            ]
         );
     }
 }

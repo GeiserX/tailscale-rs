@@ -394,6 +394,9 @@ pub struct NodeExtra {
     pub self_node_v6_masq_addr_for_this_peer: Option<IpAddr>,
     /// Go `Node.IsJailed`.
     pub is_jailed: bool,
+    /// The peerAPI port this node advertises over IPv6 (`peerapi6` service), if any
+    /// (Go `ipn/ipnlocal/peerapi.go:1128-1153`).
+    pub peerapi6_port: Option<u16>,
     /// Go `Node.Hostinfo`: `None` when control sent none (Go's invalid `HostinfoView`), and
     /// otherwise every member control sent, as compact JSON with its keys in order, less the
     /// top-level members Go's typed `Hostinfo` reads as absent (a string or `bool` field at its
@@ -843,6 +846,37 @@ impl Node {
             IpAddr::V4(self.tailnet_address.ipv4.addr()),
             port,
         ))
+    }
+
+    /// Resolve the peer's peerAPI address across both address families, mirroring Go's
+    /// `peerAPIBase` (`ipn/ipnlocal/peerapi.go:1128-1153`): prefers IPv4 when `self_has_v4` is
+    /// true and the peer advertises a non-zero `peerapi_port` on a non-unspecified IPv4 address,
+    /// otherwise falls back to IPv6 when `self_has_v6` is true and the peer advertises a non-zero
+    /// `extra.peerapi6_port` on a non-unspecified IPv6 address.
+    ///
+    /// Returns `None` for a WireGuard-only or expired peer, or when no matching family is
+    /// advertised.
+    pub fn peerapi_addr_for(&self, self_has_v4: bool, self_has_v6: bool) -> Option<SocketAddr> {
+        if self.is_wireguard_only || self.expired {
+            return None;
+        }
+        if self_has_v4 {
+            let v4 = self.tailnet_address.ipv4.addr();
+            if !v4.is_unspecified()
+                && let Some(port) = self.peerapi_port.filter(|&p| p != 0)
+            {
+                return Some(SocketAddr::new(IpAddr::V4(v4), port));
+            }
+        }
+        if self_has_v6 {
+            let v6 = self.tailnet_address.ipv6.addr();
+            if !v6.is_unspecified()
+                && let Some(port) = self.extra.peerapi6_port.filter(|&p| p != 0)
+            {
+                return Some(SocketAddr::new(IpAddr::V6(v6), port));
+            }
+        }
+        None
     }
 
     /// The node attribute granting HTTPS (TLS cert provisioning) for this node (Go
@@ -1298,26 +1332,28 @@ fn cap_map_from_serde(wire: &ts_nodecapability::Map<'_>) -> NodeCapMap {
         .collect()
 }
 
-/// Extract the advertised IPv4 peerAPI port and whether the explicit `peerapi-dns-proxy` service is
-/// advertised, from a peer's `HostInfo.Services` list.
+/// Extract the advertised IPv4 and IPv6 peerAPI ports and whether the explicit
+/// `peerapi-dns-proxy` service is advertised, from a peer's `HostInfo.Services` list.
 fn peerapi_from_services(
     services: Option<&[ts_control_serde::Service<'_>]>,
-) -> (Option<u16>, bool) {
+) -> (Option<u16>, Option<u16>, bool) {
     use ts_control_serde::ServiceProto;
 
     let Some(services) = services else {
-        return (None, false);
+        return (None, None, false);
     };
-    let mut port = None;
+    let mut port4 = None;
+    let mut port6 = None;
     let mut dns_proxy = false;
     for svc in services {
         match svc.proto {
-            ServiceProto::PeerApi4 => port = Some(svc.port),
+            ServiceProto::PeerApi4 if svc.port != 0 => port4 = Some(svc.port),
+            ServiceProto::PeerApi6 if svc.port != 0 => port6 = Some(svc.port),
             ServiceProto::PeerApiDnsProxy => dns_proxy = true,
             _ => {}
         }
     }
-    (port, dns_proxy)
+    (port4, port6, dns_proxy)
 }
 
 /// Addresses for a node within a tailnet.
@@ -1393,7 +1429,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             None => (fqdn_without_trailing_dot, None),
         };
 
-        let (peerapi_port, peerapi_dns_proxy) =
+        let (peerapi_port, peerapi6_port, peerapi_dns_proxy) =
             peerapi_from_services(value.host_info.services.as_deref());
 
         let cap_map = cap_map_from_serde(&value.cap_map);
@@ -1522,6 +1558,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 self_node_v4_masq_addr_for_this_peer: value.self_node_v4_masq_addr_for_this_peer,
                 self_node_v6_masq_addr_for_this_peer: value.self_node_v6_masq_addr_for_this_peer,
                 is_jailed: value.is_jailed,
+                peerapi6_port,
                 // The member as control sent it, so neither its presence nor a member the typed
                 // Hostinfo does not name is lost (review 88 M1).
                 hostinfo: value.host_info.raw.and_then(hostinfo_text).map(Into::into),
@@ -3345,12 +3382,13 @@ pub(crate) mod tests {
                 description: "dns".into(),
             },
         ];
-        let (port, dns_proxy) = peerapi_from_services(Some(&services));
-        assert_eq!(port, Some(8080), "only the IPv4 peerAPI port is taken");
+        let (port4, port6, dns_proxy) = peerapi_from_services(Some(&services));
+        assert_eq!(port4, Some(8080), "IPv4 peerAPI port is extracted");
+        assert_eq!(port6, Some(9090), "IPv6 peerAPI port is extracted");
         assert!(dns_proxy);
 
         // No services at all.
-        assert_eq!(peerapi_from_services(None), (None, false));
+        assert_eq!(peerapi_from_services(None), (None, None, false));
     }
 
     #[test]

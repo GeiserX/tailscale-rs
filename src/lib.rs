@@ -175,7 +175,7 @@ pub use ts_control::{
 };
 /// The netmap DNS configuration returned by [`Device::dns_config`] (Go `netmap.NetworkMap.DNS`).
 #[doc(inline)]
-pub use ts_control::{DnsConfig, DnsResolver, ExtraRecord};
+pub use ts_control::{DnsConfig, DnsRecord, DnsResolver, ExtraRecord};
 /// The host facts returned by [`Device::host_info`] (Go `hostinfo.New()`).
 #[doc(inline)]
 pub use ts_control::{EnvType, HostInfoData};
@@ -230,9 +230,9 @@ pub use ts_runtime::{
     FileTarget, FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location,
     NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
     PeerState, PeerTraffic, PeerWireGuardState, PortMapFacets, PortMapProbeResult, PortMapStatus,
-    ProbeBindConfig, RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus,
-    TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError,
-    WhoIs, WhoIsProto,
+    ProbeBindConfig, RegionLatency, RegistrationError, Severity, Status, StatusNode,
+    TaildropTargetStatus, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
+    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -363,7 +363,12 @@ fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
 /// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). A cache replay under
 /// another key leaves the peer set unknown ([`PeerRefresh::NoNetmap`]) until a live map arrives.
 /// In that case the snapshot is all there is, and the CGNAT assertion still bounds the send.
-fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr, Error> {
+fn taildrop_dst(
+    snapshot: &NodeInfo,
+    refresh: &PeerRefresh,
+    self_has_v4: bool,
+    self_has_v6: bool,
+) -> Result<SocketAddr, Error> {
     let peer = match refresh {
         PeerRefresh::Current(current) => current.as_ref(),
         PeerRefresh::Withdrawn => return Err(Error::Internal(InternalErrorKind::NotFound)),
@@ -375,7 +380,7 @@ fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr
     }
 
     let dst = peer
-        .peerapi_addr()
+        .peerapi_addr_for(self_has_v4, self_has_v6)
         .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
     if !ts_control::is_tailscale_ip(dst.ip()) {
         return Err(Error::Internal(InternalErrorKind::BadRequest));
@@ -1336,11 +1341,20 @@ impl Device {
         // row. When that row is gone, the node may live on under a new control node id at a new
         // address; the stable id finds it there instead of the old address. With neither, a netmap
         // withdrew the peer, unless none has arrived yet. One tracker message decides all three.
-        let dst = taildrop_dst(peer, &self.refresh_peer(peer).await?)?;
+        let (self_v4, self_v6) = self.tailscale_ips().await?;
+        let self_v4 = (!self_v4.is_unspecified()).then_some(self_v4);
+        let dst = taildrop_dst(
+            peer,
+            &self.refresh_peer(peer).await?,
+            self_v4.is_some(),
+            self_v6.is_some(),
+        )?;
+        let self_ip = match dst.ip() {
+            IpAddr::V4(_) => IpAddr::V4(self_v4.ok_or(Error::Internal(InternalErrorKind::Actor))?),
+            IpAddr::V6(_) => IpAddr::V6(self_v6.ok_or(Error::Internal(InternalErrorKind::Actor))?),
+        };
 
-        let self_ipv4 = self.ipv4_addr().await?;
-
-        ts_runtime::taildrop_send::send_file(channel, self_ipv4, dst, name, content_length, reader)
+        ts_runtime::taildrop_send::send_file(channel, self_ip, dst, name, content_length, reader)
             .await
             .map_err(taildrop_send_err)
     }
@@ -3290,7 +3304,7 @@ mod tests {
 
         // What the snapshot alone says — i.e. what the send used to be decided on.
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap, true, false),
             Ok("100.64.0.9:8080".parse().unwrap()),
             "the retained snapshot looks perfectly sendable"
         );
@@ -3299,7 +3313,12 @@ mod tests {
         let mut current = peer_snapshot();
         current.expired = true;
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
+            taildrop_dst(
+                &snapshot,
+                &PeerRefresh::Current(Box::new(current)),
+                true,
+                false
+            ),
             Err(Error::PeerKeyExpired),
             "the current record decides, and it names the reason"
         );
@@ -3315,7 +3334,12 @@ mod tests {
         current.peerapi_port = Some(9099);
 
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
+            taildrop_dst(
+                &snapshot,
+                &PeerRefresh::Current(Box::new(current)),
+                true,
+                false
+            ),
             Ok("100.64.0.9:9099".parse().unwrap())
         );
     }
@@ -3327,16 +3351,35 @@ mod tests {
         let snapshot = peer_snapshot();
 
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap, true, false),
             Ok("100.64.0.9:8080".parse().unwrap())
         );
 
         let mut off_tailnet = peer_snapshot();
         off_tailnet.tailnet_address.ipv4 = "192.0.2.9/32".parse().unwrap();
         assert_eq!(
-            taildrop_dst(&off_tailnet, &PeerRefresh::NoNetmap),
+            taildrop_dst(&off_tailnet, &PeerRefresh::NoNetmap, true, false),
             Err(Error::Internal(InternalErrorKind::BadRequest)),
             "a record pointing off the tailnet is refused rather than dialed"
+        );
+    }
+
+    #[test]
+    fn taildrop_dst_supports_ipv6_only_peer_when_self_has_v6() {
+        let mut v6_peer = peer_snapshot();
+        v6_peer.peerapi_port = None;
+        v6_peer.extra.peerapi6_port = Some(4242);
+        v6_peer.tailnet_address.ipv6 = "fd7a:115c:a1e0::9/128".parse().unwrap();
+
+        assert_eq!(
+            taildrop_dst(&v6_peer, &PeerRefresh::NoNetmap, true, false),
+            Err(Error::Internal(InternalErrorKind::BadRequest)),
+            "v4-only self cannot dial v6-only peerAPI"
+        );
+        assert_eq!(
+            taildrop_dst(&v6_peer, &PeerRefresh::NoNetmap, true, true),
+            Ok("[fd7a:115c:a1e0::9]:4242".parse().unwrap()),
+            "dual-stack self resolves v6-only peerAPI"
         );
     }
 
@@ -3352,7 +3395,12 @@ mod tests {
         moved.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
 
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(moved))),
+            taildrop_dst(
+                &snapshot,
+                &PeerRefresh::Current(Box::new(moved)),
+                true,
+                false
+            ),
             Ok("100.64.0.2:8080".parse().unwrap()),
             "the node's current row decides, not the withdrawn row's old address"
         );
@@ -3367,12 +3415,12 @@ mod tests {
         let snapshot = peer_snapshot();
 
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::Withdrawn),
+            taildrop_dst(&snapshot, &PeerRefresh::Withdrawn, true, false),
             Err(Error::Internal(InternalErrorKind::NotFound)),
             "after a netmap, a missing row means the peer is gone, not unknown"
         );
         assert_eq!(
-            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap, true, false),
             Ok("100.64.0.9:8080".parse().unwrap()),
             "before the first netmap the snapshot is still all there is"
         );

@@ -2,9 +2,8 @@
 //! `/status`, so a Go client can read it.
 //!
 //! The structs here have Go's field names, order and `omitempty` rules. What this node does not
-//! know is left at Go's zero value: extra DNS records, last-write times, endpoint candidates,
-//! Taildrop eligibility, profile pictures and the magicsock flag. Capabilities have their names and
-//! never their values.
+//! know is left at Go's zero value: last-write times, endpoint candidates, profile pictures and
+//! the magicsock flag. Capabilities have their names and never their values.
 
 use std::collections::BTreeMap;
 
@@ -65,10 +64,20 @@ struct GoStatus<'a> {
     magic_dns_suffix: &'a str,
     current_tailnet: Option<GoTailnet<'a>>,
     cert_domains: Option<Vec<String>>,
-    extra_records: Option<()>,
+    extra_records: Option<Vec<GoDnsRecord<'a>>>,
     peer: Option<BTreeMap<String, GoPeer<'a>>>,
     user: Option<BTreeMap<i64, GoUser<'a>>>,
     client_version: Option<&'a ClientVersion>,
+}
+
+/// Go's `tailcfg.DNSRecord` (`tailcfg/tailcfg.go:1882-1897`).
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct GoDnsRecord<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    r#type: &'a str,
+    value: &'a str,
 }
 
 #[derive(Serialize)]
@@ -286,6 +295,7 @@ impl<'a> GoPeer<'a> {
             exit_node_option: default_route(true) && default_route(false),
             active: n.active,
             peer_api_url: nil_if_empty(n.peerapi_urls.clone()),
+            taildrop_target: n.taildrop_target.as_i64(),
             cap_map: n.capabilities.iter().map(|c| (c.as_str(), None)).collect(),
             ssh_host_keys: &n.ssh_host_keys,
             sharee_node: n.sharee_node,
@@ -361,7 +371,16 @@ pub(super) fn status_json(s: &Status) -> Vec<u8> {
             magic_dns_enabled: t.magic_dns_enabled,
         }),
         cert_domains: nil_if_empty(s.cert_domains.clone()),
-        extra_records: None,
+        extra_records: nil_if_empty(
+            s.extra_records
+                .iter()
+                .map(|r| GoDnsRecord {
+                    name: &r.name,
+                    r#type: &r.r#type,
+                    value: &r.value,
+                })
+                .collect(),
+        ),
         peer: (!s.peers.is_empty()).then(|| {
             key_owners(&s.peers)
                 .map(|n| (n.node_key.to_string(), GoPeer::new(n)))
@@ -513,6 +532,7 @@ mod tests {
             }),
             health: vec!["warning text".into()],
             cert_domains: vec!["self.example.ts.net".into()],
+            extra_records: Vec::new(),
             users: [
                 user(10, "alice@example.com", Some("Alice"), &["group:eng"]),
                 user(11, "bob@example.com", None, &[]),
@@ -564,5 +584,50 @@ mod tests {
         let json = String::from_utf8(status_json(&status)).expect("UTF-8 JSON");
         assert!(json.contains("nself") && json.contains(r#""other":null"#));
         assert!(!json.contains("secret-"));
+    }
+
+    #[test]
+    fn extra_records_and_taildrop_target_serialize_as_go_does() {
+        let me = entry(
+            r#"{"ID": 1, "StableID": "s", "Name": "s.example.ts.net.",
+                "Addresses": ["100.64.0.1/32"]}"#,
+        );
+        let mut peer = entry(
+            r#"{"ID": 2, "StableID": "p", "Name": "p.example.ts.net.",
+                "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+                "Addresses": ["100.64.0.2/32"]}"#,
+        );
+        peer.taildrop_target = crate::TaildropTargetStatus::Available;
+        let status = Status {
+            self_node: Some(me),
+            peers: vec![peer],
+            extra_records: vec![
+                crate::DnsRecord {
+                    name: "App.Example.com.".into(),
+                    r#type: String::new(),
+                    value: "100.64.0.9".into(),
+                },
+                crate::DnsRecord {
+                    name: "_txt.example.com.".into(),
+                    r#type: "TXT".into(),
+                    value: "v=spf1 -all".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let body = our_json(&status);
+        assert_eq!(
+            body["ExtraRecords"],
+            serde_json::json!([
+                {"Name": "App.Example.com.", "Value": "100.64.0.9"},
+                {"Name": "_txt.example.com.", "Type": "TXT", "Value": "v=spf1 -all"},
+            ])
+        );
+        assert_eq!(body["Self"]["TaildropTarget"], 0);
+        assert_eq!(
+            body["Peer"]["nodekey:0202020202020202020202020202020202020202020202020202020202020202"]
+                ["TaildropTarget"],
+            1
+        );
     }
 }

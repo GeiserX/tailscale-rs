@@ -530,6 +530,14 @@ impl PeerTracker {
                 .iter()
                 .map(|(id, node)| (*id, StatusNode::from_node(node)))
                 .collect(),
+            unsigned_peers: self
+                .node
+                .peers()
+                .peers()
+                .iter()
+                .filter(|(_, node)| node.unsigned_peer_api_only)
+                .map(|(id, _)| *id)
+                .collect(),
             facts: map.map(|map| (&**map).into()).unwrap_or_default(),
             usable: map.is_some() && !self.blocked,
         }

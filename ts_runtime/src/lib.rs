@@ -105,7 +105,7 @@ pub use peer_state::PeerState;
 pub use proxymap::WhoIsProto;
 pub use status::{
     BackendState, EngineStatus, FileTarget, Location, NetcheckReport, PeerTraffic, RegionLatency,
-    Status, StatusNode, TailnetStatus, WhoIs,
+    Status, StatusNode, TaildropTargetStatus, TailnetStatus, WhoIs,
 };
 pub use tka_sync::{TkaLogEntry, TkaWriteError};
 pub use ts_control::{PortMapFacets, StunFacts};
@@ -1200,25 +1200,52 @@ impl Runtime {
             message_ty: None,
         })?;
         let status::StatusSnapshot {
-            mut peers,
+            peers: mut peers_with_ids,
+            unsigned_peers,
             facts,
             usable,
         } = tracker.ask(peer_tracker::GetStatus).await?;
 
         let counted = self.dataplane.ask(dataplane::EnginePeers).await;
-        status::join_traffic(&mut peers, &counted.unwrap_or_default());
+        status::join_traffic(&mut peers_with_ids, &counted.unwrap_or_default());
+
+        // Read again: the wait for the first netmap ends as the state changes.
+        let state = self.device_state();
+        let backend_state = BackendState::new(&state, usable);
+        let grants = self.cap_grants_rx.borrow().clone();
+        let grants_apply = !self.env.block_incoming && self.invalid_filter_rx.borrow().is_none();
+        for (id, peer) in &mut peers_with_ids {
+            let unsigned = unsigned_peers.contains(id);
+            peer.taildrop_target = status::taildrop_target_status(
+                backend_state,
+                self_node_domain.as_ref(),
+                self.env.enable_ipv6,
+                peer,
+                || {
+                    grants_apply
+                        && self_node_domain.as_ref().is_some_and(|self_node| {
+                            status::peer_status_has_cap(
+                                &grants,
+                                peer,
+                                unsigned,
+                                self_node,
+                                status::PEER_CAPABILITY_FILE_SHARING_TARGET,
+                            )
+                        })
+                },
+            );
+        }
+
         let peers = peer_path_state(
             &self.direct,
             &self.multiderp,
             &self.env.peer_activity,
-            peers,
+            peers_with_ids,
         )
         .await;
 
-        // Read again: the wait for the first netmap ends as the state changes.
-        let state = self.device_state();
         Ok(Status {
-            backend_state: BackendState::new(&state, usable),
+            backend_state,
             state,
             tun,
             client_version: self.status_client_version(),
@@ -1395,15 +1422,24 @@ impl Runtime {
         // shields are up or the filter was rejected, as for WhoIs.
         let grants = self.cap_grants_rx.borrow().clone();
         let grants_apply = !self.env.block_incoming && self.invalid_filter_rx.borrow().is_none();
-        Ok(status::build_file_targets(peers, self_user_id, |peer| {
-            grants_apply
-                && status::peer_has_cap(
-                    &grants,
-                    peer,
-                    &self_node,
-                    status::PEER_CAPABILITY_FILE_SHARING_TARGET,
-                )
-        }))
+        let self_has_v4 = status::node_ips(&self_node).any(|ip| ip.is_ipv4());
+        let self_has_v6 =
+            self.env.enable_ipv6 && status::node_ips(&self_node).any(|ip| ip.is_ipv6());
+        Ok(status::build_file_targets(
+            peers,
+            self_user_id,
+            self_has_v4,
+            self_has_v6,
+            |peer| {
+                grants_apply
+                    && status::peer_has_cap(
+                        &grants,
+                        peer,
+                        &self_node,
+                        status::PEER_CAPABILITY_FILE_SHARING_TARGET,
+                    )
+            },
+        ))
     }
 
     /// The stable id of the exit node traffic is currently egressing through, or `None` if none is

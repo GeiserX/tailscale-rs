@@ -194,6 +194,12 @@ pub enum Record<'a> {
 
         /// The IP address bound to `name`.
         value: Ipv4Addr,
+
+        /// The raw wire `Type` field (for example `""` or `"A"`).
+        raw_type: &'a str,
+
+        /// The raw wire `Value` field before IP parsing.
+        raw_value: &'a str,
     },
     /// `AAAA` record: bind an IPv6 address to a name.
     AAAA {
@@ -204,6 +210,12 @@ pub enum Record<'a> {
 
         /// The IP address bound to `name`.
         value: Ipv6Addr,
+
+        /// The raw wire `Type` field (for example `""` or `"AAAA"`).
+        raw_type: &'a str,
+
+        /// The raw wire `Value` field before IP parsing.
+        raw_value: &'a str,
     },
     /// Catchall for other record types.
     Other {
@@ -241,6 +253,8 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
             return Ok(Record::A {
                 name: rec.name,
                 value: rec.value.parse().map_err(D::Error::custom)?,
+                raw_type: rec.ty,
+                raw_value: rec.value,
             });
         }
 
@@ -248,6 +262,8 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
             return Ok(Record::AAAA {
                 name: rec.name,
                 value: rec.value.parse().map_err(D::Error::custom)?,
+                raw_type: rec.ty,
+                raw_value: rec.value,
             });
         }
 
@@ -264,10 +280,14 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
                 IpAddr::V4(v4) => Record::A {
                     name: rec.name,
                     value: v4,
+                    raw_type: rec.ty,
+                    raw_value: rec.value,
                 },
                 IpAddr::V6(v6) => Record::AAAA {
                     name: rec.name,
                     value: v6,
+                    raw_type: rec.ty,
+                    raw_value: rec.value,
                 },
             },
         )

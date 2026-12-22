@@ -71,6 +71,10 @@ pub struct Status {
     pub health: Vec<String>,
     /// The names control can help this node get TLS certificates for (Go `Status.CertDomains`).
     pub cert_domains: Vec<String>,
+    /// Extra DNS records from the netmap's DNS config (Go `Status.ExtraRecords`,
+    /// `ipn/ipnlocal/local.go:1579`, `tailcfg/tailcfg.go:1882-1897`), verbatim including record
+    /// type and non-address records such as `TXT`.
+    pub extra_records: Vec<ts_control::DnsRecord>,
     /// The users control described, by id: the owners [`StatusNode::user_id`] and
     /// [`StatusNode::sharer`] name (Go `Status.User`).
     pub users: BTreeMap<UserId, UserProfile>,
@@ -78,6 +82,42 @@ pub struct Status {
     /// one, and always while [`Config::auto_update_check`](ts_control::Config::auto_update_check)
     /// is off, as in Go (`ipn/ipnlocal/local.go:1566-1568`).
     pub client_version: Option<ts_control::ClientVersion>,
+}
+
+/// Whether a peer can receive files over Taildrop (Go `ipnstate.TaildropTargetStatus`,
+/// `ipn/ipnstate/ipnstate.go:348-360`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(i64)]
+pub enum TaildropTargetStatus {
+    /// Eligibility was not evaluated (for example on `Self`, or before a status snapshot fills it).
+    #[default]
+    Unknown = 0,
+    /// The peer is eligible to receive Taildrop files.
+    Available = 1,
+    /// No netmap is available yet.
+    NoNetmapAvailable = 2,
+    /// The node is not in [`BackendState::Running`].
+    IpnStateNotRunning = 3,
+    /// This node does not hold the file-sharing capability.
+    MissingCap = 4,
+    /// The peer is offline.
+    Offline = 5,
+    /// Peer info is missing.
+    NoPeerInfo = 6,
+    /// The peer runs an OS that does not support Taildrop (`tvOS`).
+    UnsupportedOs = 7,
+    /// The peer advertises no PeerAPI URL.
+    NoPeerApi = 8,
+    /// The peer belongs to another user and has no `file-sharing-target` capability grant.
+    OwnedByOtherUser = 9,
+}
+
+impl TaildropTargetStatus {
+    /// The numeric wire value matching Go's `ipnstate.TaildropTargetStatus`.
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
 }
 
 /// What Go calls the state of a node: its `ipn.State`, less `Stopped`, which a node here is never
@@ -138,6 +178,7 @@ impl BackendState {
 #[derive(Debug, kameo::Reply)]
 pub struct StatusSnapshot {
     pub(crate) peers: Vec<(ts_transport::PeerId, StatusNode)>,
+    pub(crate) unsigned_peers: HashSet<ts_transport::PeerId>,
     pub(crate) facts: NetmapFacts,
     /// Whether there is a netmap and the control runner has not withdrawn it.
     pub(crate) usable: bool,
@@ -153,6 +194,7 @@ pub struct NetmapFacts {
     pub(crate) domain: Option<String>,
     pub(crate) magic_dns: bool,
     pub(crate) cert_domains: Vec<String>,
+    pub(crate) extra_records: Vec<ts_control::DnsRecord>,
     pub(crate) users: BTreeMap<UserId, UserProfile>,
 }
 
@@ -165,6 +207,11 @@ impl From<&ts_control::FoldedMap> for NetmapFacts {
                 .dns
                 .as_ref()
                 .map(|dns| dns.cert_domains.clone())
+                .unwrap_or_default(),
+            extra_records: map
+                .dns
+                .as_ref()
+                .map(|dns| dns.raw_extra_records.clone())
                 .unwrap_or_default(),
             users: map
                 .user_profiles
@@ -212,6 +259,7 @@ impl Status {
             }),
             health,
             cert_domains: facts.cert_domains,
+            extra_records: facts.extra_records,
             users: facts.users,
             client_version: None,
         }
@@ -380,8 +428,8 @@ pub struct StatusNode {
     /// names, which is narrower than Go: Go gives the values too, less the ones it knows are
     /// secret. [`WhoIs::capabilities`] has the values.
     pub capabilities: Vec<String>,
-    /// The URLs of the node's PeerAPI servers (Go `ipnstate.PeerStatus.PeerAPIURL`). At most one
-    /// here, over IPv4.
+    /// The URLs of the node's PeerAPI servers (Go `ipnstate.PeerStatus.PeerAPIURL`), covering
+    /// both IPv4 (`peerapi4`) and IPv6 (`peerapi6`) when advertised.
     pub peerapi_urls: Vec<String>,
     /// Whether the node is here only because its owner was given access to a node of this tailnet
     /// (Go `ipnstate.PeerStatus.ShareeNode`). Go's CLI hides such nodes by default.
@@ -392,6 +440,11 @@ pub struct StatusNode {
     /// expired, unreachable, or withheld due to a duplicate node key (traffic is dropped while
     /// withheld); check [`expired`](Self::expired) and [`online`](Self::online) for its live state.
     pub exit_node: bool,
+    /// Whether this peer can receive Taildrop files from this node (Go
+    /// `ipnstate.PeerStatus.TaildropTarget`, `feature/taildrop/ext.go:390-421`). Filled by
+    /// [`Runtime::status`](crate::Runtime::status) for peers; [`TaildropTargetStatus::Unknown`]
+    /// for the self node and bare [`StatusNode::from_node`] conversions.
+    pub taildrop_target: TaildropTargetStatus,
 }
 
 /// A peer-relay path in Go's `epAddr.String` form, `"{ip}:{port}:vni:{vni}"`
@@ -611,14 +664,26 @@ impl StatusNode {
             created: Some(node.extra.created).filter(|at| at.timestamp() > 0),
             key_expiry: node.node_key_expiry,
             capabilities: node.cap_map.keys().cloned().collect(),
-            peerapi_urls: node
-                .peerapi_port
-                .map(|port| format!("http://{}:{port}", node.tailnet_address.ipv4.addr()))
-                .into_iter()
-                .collect(),
+            peerapi_urls: {
+                let mut urls = Vec::new();
+                if let Some(port) = node.peerapi_port.filter(|&p| p != 0) {
+                    let v4 = node.tailnet_address.ipv4.addr();
+                    if !v4.is_unspecified() {
+                        urls.push(format!("http://{v4}:{port}"));
+                    }
+                }
+                if let Some(port) = node.extra.peerapi6_port.filter(|&p| p != 0) {
+                    let v6 = node.tailnet_address.ipv6.addr();
+                    if !v6.is_unspecified() {
+                        urls.push(format!("http://[{v6}]:{port}"));
+                    }
+                }
+                urls
+            },
             sharee_node: host.sharee_node,
             // Which exit node is in use is runtime state too.
             exit_node: false,
+            taildrop_target: TaildropTargetStatus::Unknown,
         }
     }
 }
@@ -747,13 +812,22 @@ pub(crate) fn peer_caps_for_src(
     peer: &Node,
     self_node: &Node,
 ) -> BTreeMap<String, Vec<String>> {
+    peer_caps_for_src_inner(grants, src, peer.unsigned_peer_api_only, self_node)
+}
+
+fn peer_caps_for_src_inner(
+    grants: &[ts_packetfilter_state::CapGrant],
+    src: IpAddr,
+    unsigned_peer_api_only: bool,
+    self_node: &Node,
+) -> BTreeMap<String, Vec<String>> {
     let src = src.to_canonical();
     let Some(dst) = node_ips(self_node).find(|ip| ip.is_ipv4() == src.is_ipv4()) else {
         return BTreeMap::new();
     };
     let mut caps = ts_packetfilter_state::caps_for(grants, src, dst, |_| false);
     caps.retain(|cap, _| {
-        !cap.is_empty() && (!peer.unsigned_peer_api_only || cap == PEER_CAPABILITY_INGRESS)
+        !cap.is_empty() && (!unsigned_peer_api_only || cap == PEER_CAPABILITY_INGRESS)
     });
     caps
 }
@@ -782,6 +856,75 @@ pub(crate) fn peer_has_cap(
         .chain(projected.into_iter().flatten())
         .filter(|ip| !ip.is_unspecified())
         .any(|src| peer_caps_for_src(grants, src, peer, self_node).contains_key(cap))
+}
+
+/// Same as [`peer_has_cap`] for a [`StatusNode`] whose `unsigned_peer_api_only` bit is tracked
+/// alongside it in [`StatusSnapshot`].
+pub(crate) fn peer_status_has_cap(
+    grants: &[ts_packetfilter_state::CapGrant],
+    peer: &StatusNode,
+    unsigned_peer_api_only: bool,
+    self_node: &Node,
+    cap: &str,
+) -> bool {
+    let projected = peer
+        .tailscale_ips
+        .is_empty()
+        .then_some([peer.ipv4, peer.ipv6]);
+    peer.tailscale_ips
+        .iter()
+        .copied()
+        .chain(projected.into_iter().flatten())
+        .filter(|ip| !ip.is_unspecified())
+        .any(|src| {
+            peer_caps_for_src_inner(grants, src, unsigned_peer_api_only, self_node)
+                .contains_key(cap)
+        })
+}
+
+/// Compute a peer's [`TaildropTargetStatus`] matching Go `feature/taildrop/ext.go:390-421` and
+/// `ipn/ipnlocal/peerapi.go:1128-1153`.
+pub(crate) fn taildrop_target_status(
+    backend_state: BackendState,
+    self_node: Option<&Node>,
+    enable_ipv6: bool,
+    peer: &StatusNode,
+    has_file_sharing_target_cap: impl FnOnce() -> bool,
+) -> TaildropTargetStatus {
+    if backend_state != BackendState::Running {
+        return TaildropTargetStatus::IpnStateNotRunning;
+    }
+    // Go computes `capFileSharing = self.Valid() && self.CapMap().Contains(nodecap.FileSharing)`
+    // (`feature/taildrop/ext.go:139`) and checks `!capFileSharing` first (`ext.go:401-403`), so a
+    // running node without a self node yields `MissingCap`.
+    let Some(self_node) = self_node.filter(|n| n.can_share_files()) else {
+        return TaildropTargetStatus::MissingCap;
+    };
+    if !peer.online.unwrap_or(false) {
+        return TaildropTargetStatus::Offline;
+    }
+    if peer.os == "tvOS" {
+        return TaildropTargetStatus::UnsupportedOs;
+    }
+    if self_node.user_id != peer.user_id && !has_file_sharing_target_cap() {
+        return TaildropTargetStatus::OwnedByOtherUser;
+    }
+    // Go `peerAPIBase` (`ipn/ipnlocal/peerapi.go:1128-1153`) checks both address families:
+    // IPv4 if self has a v4 address and peer advertises peerapi4, else IPv6 if self has an
+    // enabled v6 address and peer advertises peerapi6.
+    let self_has_v4 = node_ips(self_node).any(|ip| ip.is_ipv4());
+    let self_has_v6 = enable_ipv6 && node_ips(self_node).any(|ip| ip.is_ipv6());
+    let has_peerapi = peer.peerapi_urls.iter().any(|url| {
+        if url.starts_with("http://[") {
+            self_has_v6
+        } else {
+            self_has_v4
+        }
+    });
+    if !has_peerapi {
+        return TaildropTargetStatus::NoPeerApi;
+    }
+    TaildropTargetStatus::Available
 }
 
 /// The flow-scoped capability map of a WhoIs answer for `node`: what `node` may do to this node
@@ -900,6 +1043,8 @@ fn hostinfo_os_is_tvos(peer: &Node) -> bool {
 pub(crate) fn build_file_targets(
     peers: Vec<Node>,
     self_user_id: UserId,
+    self_has_v4: bool,
+    self_has_v6: bool,
     is_target: impl Fn(&Node) -> bool,
 ) -> Vec<FileTarget> {
     let mut targets: Vec<FileTarget> = peers
@@ -909,8 +1054,8 @@ pub(crate) fn build_file_targets(
             if hostinfo_os_is_tvos(&peer) {
                 return None;
             }
-            // Must advertise a reachable peerAPI (Go `PeerAPIBase(p) != ""`).
-            let addr = peer.peerapi_addr()?;
+            // Must advertise a reachable peerAPI in a family this node has (Go `PeerAPIBase(p) != ""`).
+            let addr = peer.peerapi_addr_for(self_has_v4, self_has_v6)?;
             // Same owner OR explicitly an ACL file-sharing target (Go's two-way OR).
             let eligible = peer.user_id == self_user_id || is_target(&peer);
             if !eligible {
@@ -1749,7 +1894,7 @@ pub(crate) mod tests {
     #[test]
     fn file_targets_includes_same_owner_peer_with_peerapi() {
         let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 42);
-        let targets = build_file_targets(vec![peer], 42, |_| false);
+        let targets = build_file_targets(vec![peer], 42, true, false, |_| false);
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].peerapi_url, "http://100.64.0.5:8089");
@@ -1757,11 +1902,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn file_targets_includes_ipv6_only_peer_when_self_has_v6() {
+        let mut peer = peer_with_peerapi("p1", "v6host", "0.0.0.0", 42);
+        peer.peerapi_port = None;
+        peer.extra.peerapi6_port = Some(4242);
+        peer.tailnet_address.ipv6 = "fd7a:115c:a1e0::2/128".parse().unwrap();
+
+        let excluded = build_file_targets(vec![peer.clone()], 42, true, false, |_| false);
+        assert!(
+            excluded.is_empty(),
+            "v4-only self must not list a v6-only peerAPI target"
+        );
+
+        let included = build_file_targets(vec![peer], 42, true, true, |_| false);
+        assert_eq!(included.len(), 1);
+        assert_eq!(included[0].peerapi_url, "http://[fd7a:115c:a1e0::2]:4242");
+    }
+
+    #[test]
     fn file_targets_includes_cross_owner_peer_with_target_cap() {
         // Different owner, but the filter grants the file-sharing-target cap → still a target
         // (Go's OR).
         let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 99);
-        let targets = build_file_targets(vec![peer], 42, |p| p.hostname == "host");
+        let targets = build_file_targets(vec![peer], 42, true, false, |p| p.hostname == "host");
 
         assert_eq!(
             targets.len(),
@@ -1774,7 +1937,7 @@ pub(crate) mod tests {
     fn file_targets_excludes_cross_owner_peer_without_cap() {
         // Different owner and no target cap → excluded.
         let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 99);
-        let targets = build_file_targets(vec![peer], 42, |_| false);
+        let targets = build_file_targets(vec![peer], 42, true, false, |_| false);
 
         assert!(
             targets.is_empty(),
@@ -1789,7 +1952,7 @@ pub(crate) mod tests {
         tv.extra.hostinfo = Some(r#"{"OS":"tvOS"}"#.into());
         let mut mac = peer_with_peerapi("p2", "mac", "100.64.0.6", 42);
         mac.extra.hostinfo = Some(r#"{"OS":"macOS"}"#.into());
-        let targets = build_file_targets(vec![tv, mac], 42, |_| false);
+        let targets = build_file_targets(vec![tv, mac], 42, true, false, |_| false);
         let hosts: Vec<_> = targets.iter().map(|t| t.node.hostname.as_str()).collect();
         assert_eq!(hosts, ["mac"]);
     }
@@ -1799,7 +1962,7 @@ pub(crate) mod tests {
         // Same owner, but advertises no peerAPI (no port) → excluded (Go `PeerAPIBase(p) == ""`).
         let mut peer = peer_with_peerapi("p1", "host", "100.64.0.5", 42);
         peer.peerapi_port = None;
-        let targets = build_file_targets(vec![peer], 42, |_| false);
+        let targets = build_file_targets(vec![peer], 42, true, false, |_| false);
 
         assert!(
             targets.is_empty(),
@@ -1812,7 +1975,7 @@ pub(crate) mod tests {
         // Insert out of order; expect sorted by fqdn ("alpha.ts.net" < "zeta.ts.net").
         let zeta = peer_with_peerapi("p2", "zeta", "100.64.0.6", 42);
         let alpha = peer_with_peerapi("p1", "alpha", "100.64.0.5", 42);
-        let targets = build_file_targets(vec![zeta, alpha], 42, |_| false);
+        let targets = build_file_targets(vec![zeta, alpha], 42, true, false, |_| false);
 
         let names: Vec<_> = targets.iter().map(|t| t.node.hostname.clone()).collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
@@ -2092,5 +2255,217 @@ mod whois_cap_map_tests {
         let me = node_at(&[SELF_V4, SELF_V6]);
         let grants = [grant(&[SELF_V4], &[], &[SELF_V4], "example.com/cap/self")];
         assert!(whois_cap_map(&grants, &me, &me).contains_key("example.com/cap/self"));
+    }
+
+    #[test]
+    fn taildrop_target_status_follows_go_precedence() {
+        use super::{
+            BackendState, PEER_CAPABILITY_FILE_SHARING_TARGET, StatusNode, TaildropTargetStatus,
+            peer_status_has_cap, taildrop_target_status,
+        };
+
+        let mut self_node = node_at(&[SELF_V4]);
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert("https://tailscale.com/cap/file-sharing".into(), Vec::new());
+
+        let mut peer = StatusNode::from_node(&node_at(&[PEER_V4]));
+        peer.user_id = 10;
+        peer.online = Some(true);
+        peer.os = "linux".into();
+        peer.peerapi_urls = vec!["http://100.64.0.2:4242".into()];
+
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Starting,
+                Some(&self_node),
+                true,
+                &peer,
+                || false
+            ),
+            TaildropTargetStatus::IpnStateNotRunning
+        );
+        assert_eq!(
+            taildrop_target_status(BackendState::Running, None, true, &peer, || false),
+            TaildropTargetStatus::MissingCap
+        );
+
+        let mut no_cap_self = self_node.clone();
+        no_cap_self.cap_map.clear();
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&no_cap_self),
+                true,
+                &peer,
+                || false
+            ),
+            TaildropTargetStatus::MissingCap
+        );
+
+        let mut offline_peer = peer.clone();
+        offline_peer.online = Some(false);
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &offline_peer,
+                || { false }
+            ),
+            TaildropTargetStatus::Offline
+        );
+        offline_peer.online = None;
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &offline_peer,
+                || { false }
+            ),
+            TaildropTargetStatus::Offline
+        );
+
+        let mut tvos_peer = peer.clone();
+        tvos_peer.os = "tvOS".into();
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &tvos_peer,
+                || { false }
+            ),
+            TaildropTargetStatus::UnsupportedOs
+        );
+
+        let mut other_user_peer = peer.clone();
+        other_user_peer.user_id = 20;
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &other_user_peer,
+                || false
+            ),
+            TaildropTargetStatus::OwnedByOtherUser
+        );
+        let grants = [grant(
+            &[PEER_V4],
+            &[],
+            &[SELF_V4],
+            PEER_CAPABILITY_FILE_SHARING_TARGET,
+        )];
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &other_user_peer,
+                || {
+                    peer_status_has_cap(
+                        &grants,
+                        &other_user_peer,
+                        false,
+                        &self_node,
+                        PEER_CAPABILITY_FILE_SHARING_TARGET,
+                    )
+                }
+            ),
+            TaildropTargetStatus::Available
+        );
+        // Unsigned peers cannot hold file-sharing-target.
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &other_user_peer,
+                || {
+                    peer_status_has_cap(
+                        &grants,
+                        &other_user_peer,
+                        true,
+                        &self_node,
+                        PEER_CAPABILITY_FILE_SHARING_TARGET,
+                    )
+                }
+            ),
+            TaildropTargetStatus::OwnedByOtherUser
+        );
+
+        let mut no_peerapi = peer.clone();
+        no_peerapi.peerapi_urls.clear();
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &no_peerapi,
+                || { false }
+            ),
+            TaildropTargetStatus::NoPeerApi
+        );
+
+        assert_eq!(
+            taildrop_target_status(BackendState::Running, Some(&self_node), true, &peer, || {
+                false
+            }),
+            TaildropTargetStatus::Available
+        );
+
+        // A peer offering only `peerapi6` is Available when both nodes have IPv6 and IPv6 is
+        // enabled, and NoPeerApi when self only has IPv4 or has IPv6 disabled.
+        let mut peer_v6_node = node_at(&[PEER_V6]);
+        peer_v6_node.user_id = 10;
+        peer_v6_node.online = Some(true);
+        peer_v6_node.extra.host.os = "linux".into();
+        peer_v6_node.extra.peerapi6_port = Some(4242);
+        let peer_v6 = StatusNode::from_node(&peer_v6_node);
+        assert_eq!(
+            peer_v6.peerapi_urls,
+            vec!["http://[fd7a:115c:a1e0::2]:4242"]
+        );
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&self_node),
+                true,
+                &peer_v6,
+                || false
+            ),
+            TaildropTargetStatus::NoPeerApi,
+            "v4-only self cannot reach v6-only peerAPI"
+        );
+        let mut dual_self = node_at(&[SELF_V4, SELF_V6]);
+        dual_self.user_id = 10;
+        dual_self
+            .cap_map
+            .insert("https://tailscale.com/cap/file-sharing".into(), Vec::new());
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&dual_self),
+                false,
+                &peer_v6,
+                || false
+            ),
+            TaildropTargetStatus::NoPeerApi,
+            "dual-stack self with enable_ipv6=false cannot reach v6-only peerAPI"
+        );
+        assert_eq!(
+            taildrop_target_status(
+                BackendState::Running,
+                Some(&dual_self),
+                true,
+                &peer_v6,
+                || false
+            ),
+            TaildropTargetStatus::Available,
+            "dual-stack self with enable_ipv6=true can reach v6-only peerAPI"
+        );
     }
 }
