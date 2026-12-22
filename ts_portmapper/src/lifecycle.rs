@@ -913,6 +913,57 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         self.data.owned.defer_upnp_target(id, target);
     }
 
+    pub(super) fn owned_record_upnp_unconfirmed(
+        &mut self,
+        id: RuleId,
+        service: crate::upnp::ServiceEndpoint,
+        external_port: NonZeroU16,
+        permanent: bool,
+    ) {
+        self.data
+            .owned
+            .record_upnp_unconfirmed(id, service, external_port, permanent);
+    }
+
+    pub(super) fn owned_remove_upnp_unconfirmed(
+        &mut self,
+        id: RuleId,
+        service: &crate::upnp::ServiceEndpoint,
+        external_port: NonZeroU16,
+    ) {
+        self.data
+            .owned
+            .remove_upnp_unconfirmed(id, service, external_port);
+    }
+
+    pub(super) fn owned_note_upnp_unconfirmed_absent(
+        &mut self,
+        id: RuleId,
+        target: &crate::owned::UpnpTarget,
+        now: Instant,
+        closing: bool,
+    ) -> bool {
+        self.data
+            .owned
+            .note_upnp_unconfirmed_absent(id, target, now, closing)
+    }
+
+    pub(super) fn owned_confirmed_ports_for_service(
+        &self,
+        id: RuleId,
+        service: &crate::upnp::ServiceEndpoint,
+    ) -> Vec<NonZeroU16> {
+        self.data
+            .owned
+            .get_any(id)
+            .map(|e| e.confirmed_ports_for_service(service))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn delete_recheck_deferred(&mut self, id: RuleId, now: Instant) {
+        self.data.owned.defer_unconfirmed_recheck(id, now);
+    }
+
     pub(super) fn delete_unacknowledged(&mut self, id: RuleId, now: Instant) {
         if let Some(gone) = self.data.owned.finish_delete(id, false, now) {
             tracing::info!(internal = gone.rule.internal().get(), proto = %gone.rule.proto(),

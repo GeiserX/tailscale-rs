@@ -944,6 +944,18 @@ impl<T: PxpTransport + 'static> Client<T> {
                     &ctx.upnp_metas,
                     Some(&ctx.evidence),
                     &mut || granted_at = Some(self.now()),
+                    &mut |service, ext_port, permanent| {
+                        self.state().owned_record_upnp_unconfirmed(
+                            ctx.rule_id,
+                            service.clone(),
+                            ext_port,
+                            permanent,
+                        );
+                    },
+                    &mut |service, ext_port| {
+                        self.state()
+                            .owned_remove_upnp_unconfirmed(ctx.rule_id, service, ext_port);
+                    },
                 )
                 .await
             }
@@ -1055,6 +1067,7 @@ impl<T: PxpTransport + 'static> Client<T> {
                 self.state().delete_fenced(e.id, self.now());
                 continue;
             }
+            let mut recheck_pending = false;
             let r = match &e.rule {
                 Rule::Upnp { internal } => {
                     let targets = e.ordered_upnp_targets(self.now());
@@ -1079,20 +1092,30 @@ impl<T: PxpTransport + 'static> Client<T> {
                                 });
                                 break;
                             }
-                            let res = match target.kind {
+                            match target.kind {
                                 crate::owned::UpnpTargetKind::Current { .. } => {
-                                    oneshot::delete_upnp(
+                                    match oneshot::delete_upnp(
                                         &*cap,
                                         &target.service,
                                         target.external_port,
                                         pass_deadline,
                                     )
                                     .await
+                                    {
+                                        Ok(()) => {
+                                            self.state().owned_remove_upnp_target(e.id, target);
+                                        }
+                                        Err(err) => {
+                                            self.state().owned_defer_upnp_target(e.id, target);
+                                            if first_err.is_none() {
+                                                first_err = Some(err);
+                                            }
+                                        }
+                                    }
                                 }
                                 crate::owned::UpnpTargetKind::ConfirmedFinite { .. }
-                                | crate::owned::UpnpTargetKind::ConfirmedPermanent
-                                | crate::owned::UpnpTargetKind::Unconfirmed { .. } => {
-                                    oneshot::verify_and_delete_upnp_specific(
+                                | crate::owned::UpnpTargetKind::ConfirmedPermanent => {
+                                    match oneshot::verify_and_delete_upnp_specific(
                                         &*cap,
                                         &target.service,
                                         target.external_port,
@@ -1100,16 +1123,54 @@ impl<T: PxpTransport + 'static> Client<T> {
                                         pass_deadline,
                                     )
                                     .await
+                                    {
+                                        Ok(()) => {
+                                            self.state().owned_remove_upnp_target(e.id, target);
+                                        }
+                                        Err(err) => {
+                                            self.state().owned_defer_upnp_target(e.id, target);
+                                            if first_err.is_none() {
+                                                first_err = Some(err);
+                                            }
+                                        }
+                                    }
                                 }
-                            };
-                            match res {
-                                Ok(()) => {
-                                    self.state().owned_remove_upnp_target(e.id, target);
-                                }
-                                Err(err) => {
-                                    self.state().owned_defer_upnp_target(e.id, target);
-                                    if first_err.is_none() {
-                                        first_err = Some(err);
+                                crate::owned::UpnpTargetKind::Unconfirmed { .. } => {
+                                    let skip_ports = self
+                                        .state()
+                                        .owned_confirmed_ports_for_service(e.id, &target.service);
+                                    match oneshot::verify_and_delete_upnp_unconfirmed(
+                                        &*cap,
+                                        &target.service,
+                                        target.external_port,
+                                        *internal,
+                                        &skip_ports,
+                                        pass_deadline,
+                                    )
+                                    .await
+                                    {
+                                        Ok(crate::upnp::VerifyOutcome::Deleted) => {
+                                            self.state().owned_remove_upnp_target(e.id, target);
+                                        }
+                                        Ok(crate::upnp::VerifyOutcome::Absent) => {
+                                            let retired = self
+                                                .state()
+                                                .owned_note_upnp_unconfirmed_absent(
+                                                    e.id,
+                                                    target,
+                                                    self.now(),
+                                                    closing,
+                                                );
+                                            if !retired {
+                                                recheck_pending = true;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.state().owned_defer_upnp_target(e.id, target);
+                                            if first_err.is_none() {
+                                                first_err = Some(err);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1122,20 +1183,26 @@ impl<T: PxpTransport + 'static> Client<T> {
                 }
                 _ => oneshot::delete(&*cap, &e.rule).await,
             };
-            let ok = r.is_ok();
+            let ok = r.is_ok() && !recheck_pending;
             let mut st = self.state();
-            match r {
-                Ok(()) => tracing::info!(
+            match &r {
+                Ok(()) if !recheck_pending => tracing::info!(
                     proto = %e.rule.proto(),
                     internal = e.rule.internal().get(),
                     gateway = %e.gateway.gw,
                     "portmapper: router rule released"
+                ),
+                Ok(()) => tracing::debug!(
+                    internal = e.rule.internal().get(),
+                    "portmapper: unconfirmed UPnP rule reported absent; scheduling recheck"
                 ),
                 Err(err) => tracing::debug!(error = %err, "portmapper: delete not acknowledged"),
             }
             if ok {
                 acked += 1;
                 st.delete_acknowledged(e.id, self.now());
+            } else if recheck_pending && r.is_ok() {
+                st.delete_recheck_deferred(e.id, self.now());
             } else {
                 st.delete_unacknowledged(e.id, self.now());
             }

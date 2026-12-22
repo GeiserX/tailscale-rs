@@ -461,6 +461,42 @@ async fn delayed_map(r: &Rig, delay: Duration) -> Instant {
     received
 }
 
+/// Back on a network with a parked rule, no new mapping starts while a cleanup deletes that rule:
+/// the cleanup could take the new one for the old one.
+#[tokio::test]
+async fn no_map_starts_while_a_parked_rule_is_deleted() {
+    let r = rig().await;
+    r.map().await.expect("mapped");
+    {
+        let now = r.clock.now();
+        let mut st = r.client.state();
+        let id = st.mapping.as_ref().unwrap().rule_id;
+        let service = crate::upnp::ServiceEndpoint {
+            kind: crate::upnp::ServiceKind::WanIp2,
+            port: 1900,
+            control_path: "/ctl".to_owned(),
+        };
+        st.owned_record_upnp_unconfirmed(id, service, NonZeroU16::new(PORT).unwrap(), true);
+        st.network_down("test", now);
+        assert_eq!(st.owned.parked_entries().len(), 1);
+    }
+    assert_eq!(r.client.check_network().await, NetCheck::Changed);
+    r.settle().await;
+    r.advance(crate::owned::DELETE_RETRY_INTERVAL);
+
+    let now = r.clock.now();
+    let mut st = r.client.state();
+    let claimed = st.cleanup_started(false, r.client.policy(), now);
+    assert_eq!(claimed.len(), 1, "the parked rule is being deleted");
+    let started = st.map_started(&r.client.inner.cfg, r.client.policy(), now);
+    assert!(matches!(started, Err(Error::Busy)));
+    assert!(st.retry_wanted, "the driver tries again");
+
+    st.cleanup_cancelled(&[claimed[0].id]);
+    let started = st.map_started(&r.client.inner.cfg, r.client.policy(), now);
+    assert!(started.is_ok(), "the delete is over");
+}
+
 #[tokio::test]
 async fn delayed_map_renews_from_receipt() {
     let r = rig().await;
