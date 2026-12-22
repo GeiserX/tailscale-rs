@@ -527,12 +527,12 @@ async fn answer_pinger_ping(
             return;
         }
     };
-    if ping_request.log {
-        if result.err.is_empty() {
-            tracing::info!(%ip, latency_seconds = result.latency_seconds, "ping completed");
-        } else {
-            tracing::info!(%ip, error = %result.err, "ping failed");
-        }
+    // `PingRequest.Log` only asks to log a success; a failure is logged regardless (Go v1.106.0
+    // `tailcfg/tailcfg.go:1940`).
+    if !result.err.is_empty() {
+        tracing::warn!(?ping_type, %ip, error = %result.err, "ping failed");
+    } else if ping_request.log {
+        tracing::info!(%ip, latency_seconds = result.latency_seconds, "ping completed");
     }
     let body = match serde_json::to_vec(&result.to_ping_response(ping_type)) {
         Ok(body) => body,

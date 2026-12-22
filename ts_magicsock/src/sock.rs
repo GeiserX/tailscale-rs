@@ -398,6 +398,18 @@ pub enum RelayedDisco {
     },
 }
 
+/// Removes the waiter of one [`MagicSock::ping_now`] when that call ends, however it ends.
+struct PingWaiter<'a> {
+    waiters: &'a Mutex<HashMap<disco::TxId, oneshot::Sender<Duration>>>,
+    tx_id: disco::TxId,
+}
+
+impl Drop for PingWaiter<'_> {
+    fn drop(&mut self) {
+        lock(self.waiters).remove(&self.tx_id);
+    }
+}
+
 /// A direct UDP transport over a single shared socket.
 ///
 /// Construct with [`MagicSock::bind`], then:
@@ -2228,7 +2240,8 @@ impl MagicSock {
     /// candidate regardless of prior trust). A FRESH random `tx_id` is used, registered in both the
     /// path's in-flight set (so the inbound pong is recognized as solicited) and the `ping_waiters`
     /// oneshot registry (so the pong handler hands us the RTT) — distinct from any prober `tx_id`, so
-    /// the periodic prober never races for this pong. The waiter entry is removed on timeout.
+    /// the periodic prober never races for this pong. The waiter entry is removed on every exit, also
+    /// when the caller drops this future.
     pub async fn ping_now(
         &self,
         peer: &DiscoPublicKey,
@@ -2261,25 +2274,24 @@ impl MagicSock {
         // Register the oneshot BEFORE sending, so a fast pong can't arrive before the waiter exists.
         let (tx, rx) = oneshot::channel();
         lock(&self.ping_waiters).insert(tx_id, tx);
+        let _waiter = PingWaiter {
+            waiters: &self.ping_waiters,
+            tx_id,
+        };
 
         let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
         if !self.send_udp(&wire, addr).await? {
-            // TCP-443-only mode: the ping never left, so no pong can ever arrive. Drop the waiter
-            // and report "no answer" now rather than parking the caller for the full timeout — the
-            // outcome (`None`) is the one it would have reached anyway.
-            lock(&self.ping_waiters).remove(&tx_id);
+            // TCP-443-only mode: the ping never left, so no pong can ever arrive. Report "no
+            // answer" now rather than parking the caller for the full timeout — the outcome
+            // (`None`) is the one it would have reached anyway.
             return Ok(None);
         }
         crate::metrics::metrics().disco_ping_sent.inc();
 
-        // Await the pong-handler's notification, bounded by `timeout`. On timeout (or a dropped
-        // sender) remove the now-dead waiter so the registry can't grow.
+        // Await the pong-handler's notification, bounded by `timeout`.
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(latency)) => Ok(Some((addr, latency))),
-            _ => {
-                lock(&self.ping_waiters).remove(&tx_id);
-                Ok(None)
-            }
+            _ => Ok(None),
         }
     }
 
@@ -9826,6 +9838,27 @@ mod tests {
             a.ping_waiters_is_empty(),
             "a timed-out ping must remove its waiter (no leak)"
         );
+    }
+
+    /// A caller that drops `ping_now` before the pong or the timeout leaves no waiter behind.
+    #[tokio::test]
+    async fn cancelled_ping_now_removes_its_waiter() {
+        let b_disco = DiscoPrivateKey::random();
+        let a_node = ts_keys::NodePrivateKey::random().public_key();
+        let a = MagicSock::bind(localhost(), DiscoPrivateKey::random(), a_node)
+            .await
+            .unwrap();
+        a.add_peer_endpoints_unfiltered(b_disco.public_key(), ["127.0.0.1:9".parse().unwrap()]);
+
+        let key = b_disco.public_key();
+        let mut ping = Box::pin(a.ping_now(&key, std::time::Duration::from_secs(60)));
+        tokio::select! {
+            _ = &mut ping => panic!("nothing answers this ping"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        assert!(!a.ping_waiters_is_empty(), "the ping is waiting");
+        drop(ping);
+        assert!(a.ping_waiters_is_empty(), "a cancelled ping leaks nothing");
     }
 
     /// `ping_now` to a peer with no known candidate endpoint returns `None` immediately (nothing to

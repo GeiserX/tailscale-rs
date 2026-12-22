@@ -1239,11 +1239,15 @@ mod imp {
                 domain_argv.push("~.".to_owned());
             }
             let domains_set = match run(&domain_argv) {
-                // Older systemd-resolved limits the argument list. Go retries without the
-                // reverse zones: the other domains still work (v1.106.0
-                // `net/dns/resolved.go:333-341,402-411`).
+                // Older systemd-resolved limits the argument list. Go retries without any
+                // `.arpa` domain (v1.106.0 `net/dns/resolved.go:333-341,402-411`). Only the 65
+                // tailnet reverse zones make the list long, so a search domain such as
+                // `home.arpa` and a configured reverse route stay.
                 Err(HostNetError::Dns(msg)) if msg.contains("Argument list too long") => {
-                    domain_argv.retain(|d| !d.ends_with(".arpa"));
+                    domain_argv.retain(|d| {
+                        !d.strip_prefix('~')
+                            .is_some_and(crate::is_tailnet_reverse_zone)
+                    });
                     run(&domain_argv)
                 }
                 other => other,
@@ -1596,9 +1600,10 @@ mod tests {
     // retry once without the reverse zones.
     #[test]
     fn too_long_domain_list_retries_without_reverse_zones() {
-        let mut match_domains = vec!["corp.example".to_owned()];
+        let mut match_domains = vec!["corp.example".to_owned(), "10.in-addr.arpa".to_owned()];
         match_domains.extend(crate::tailnet_reverse_zones());
         let dns = HostDns {
+            search_domains: vec!["home.arpa".into()],
             match_domains,
             ..scoped_dns()
         };
@@ -1606,7 +1611,7 @@ mod tests {
         let mut calls = Vec::new();
         host.apply_dns_with(&dns, |args| {
             calls.push(args.join(" "));
-            if args[0] == "domain" && args.iter().any(|a| a.ends_with(".arpa")) {
+            if args[0] == "domain" && args.len() > 60 {
                 return Err(HostNetError::Dns(
                     "resolvectl domain tun0 exited with 1: Argument list too long".into(),
                 ));
@@ -1618,7 +1623,10 @@ mod tests {
         assert!(calls[1].contains("~64.100.in-addr.arpa"));
         assert_eq!(
             calls[2..],
-            ["domain tun0 corp.example", "dns tun0 100.100.100.100"]
+            [
+                "domain tun0 home.arpa ~corp.example ~10.in-addr.arpa",
+                "dns tun0 100.100.100.100"
+            ]
         );
     }
 
