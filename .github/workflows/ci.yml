@@ -170,6 +170,29 @@ jobs:
       # tests behind `ssh`, `acme`, `tun` and the other optional features never ran on a push.
       - name: Test all features (cargo test --all-features)
         run: cargo test $COMMON_FLAGS --all-features
+      # The firewall tests change the packet filter of the network namespace they run in, so they are
+      # ignored above and run here as root in a new one. The first run uses the image's iptables,
+      # which keeps its rules in nf_tables. The second uses the legacy one, which has its own store,
+      # so that the change from one backend to the other is tested too.
+      - name: Test the firewall on the kernel (root, own network namespace)
+        run: |
+          set -euo pipefail
+          command -v nft || { sudo apt-get update && sudo apt-get install -y nftables; }
+          bin="$(cargo test -p geiserx_ts_host_net --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ts_host_net") | .executable')"
+          legacy="$(mktemp -d)"
+          log="$(mktemp)"
+          trap 'rm -rf "${legacy}" "${log}"' EXIT
+          for tool in iptables ip6tables iptables-restore ip6tables-restore; do
+            ln -s "$(command -v xtables-legacy-multi || echo /usr/sbin/xtables-legacy-multi)" "${legacy}/${tool}"
+          done
+          for path in "${PATH}" "${legacy}:${PATH}"; do
+            sudo env PATH="${path}" iptables --version
+            sudo unshare --net env PATH="${path}" "${bin}" --ignored --test-threads=1 --nocapture \
+              on_a_real_kernel 2>&1 | tee "${log}"
+            # A filter that matches nothing passes too.
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "${log}"
+          done
       # Compile + lint the optional `tun` feature on the lib it gates (ts_runtime's TUN-mode
       # datapath). `COMMON_FLAGS` is default-features-only, so `mod tun_actor`
       # (`#[cfg(feature = "tun")]`) is otherwise NEVER built on a fork — a shape change to a type it
