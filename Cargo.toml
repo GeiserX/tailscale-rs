@@ -361,6 +361,13 @@ ts_tls_util.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 
+# The control server of `tests/server_listen.rs`: the responder side of the Noise handshake. All
+# are already in the graph, as dependencies of `ts_control`.
+http-body-util.workspace = true
+noise-protocol = "0.2"
+noise-rust-crypto = "0.6"
+ts_control_noise.workspace = true
+
 [lints]
 workspace = true
 

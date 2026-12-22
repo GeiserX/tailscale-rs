@@ -1311,8 +1311,8 @@ impl Server {
         self.started().await.map(|_| ())
     }
 
-    /// Connect and wait until the node is `Running`, returning its status (Go `Up`). `timeout`
-    /// `None` waits forever.
+    /// Connect and wait until the node is `Running` and has its first network map, returning its
+    /// status with its addresses (Go `Up`). `timeout` `None` waits forever.
     ///
     /// # Forcing a login
     ///
@@ -1325,16 +1325,45 @@ impl Server {
     /// `strconv.ParseBool` refuses is [`Error::InvalidEnv`].
     pub async fn up(&self, timeout: Option<Duration>) -> Result<Status, Error> {
         let dev = self.started().await?;
-        let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
-        match deadline {
-            None => self.forced_login_result().await?,
-            Some(at) => tokio::time::timeout_at(at, self.forced_login_result())
+        let up = async {
+            self.forced_login_result().await?;
+            dev.wait_until_running(None).await?;
+            // The network map, with the node's addresses, comes a moment after the login.
+            dev.self_node().await?;
+            Ok::<_, Error>(dev.status().await?)
+        };
+        match timeout.and_then(|t| tokio::time::Instant::now().checked_add(t)) {
+            None => up.await,
+            Some(at) => tokio::time::timeout_at(at, up)
                 .await
-                .map_err(|_| RegistrationError::Timeout)??,
+                .map_err(|_| RegistrationError::Timeout)?,
         }
-        let left = deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
-        dev.wait_until_running(left).await?;
-        Ok(dev.status().await?)
+    }
+
+    /// The device once the node is up, starting it if needed. The listen calls that need a netmap
+    /// wait here, as Go's call `s.Up` (`tsnet/tsnet.go:1494-1508`, `:1624-1628`, `:1973-1977`).
+    ///
+    /// Unlike [`up`](Self::up) and like Go, it goes on waiting while a person has to log in or
+    /// control cannot be reached. It ends with an error when control refuses the login for good or
+    /// the device stops.
+    async fn running(&self) -> Result<&Arc<Device>, Error> {
+        let device = self.started().await?;
+        let mut state = device.watch_state();
+        loop {
+            state.borrow_and_update();
+            let reason: Error = match device.wait_until_running(None).await {
+                // The network map comes a moment after the login.
+                Ok(()) => match device.self_node().await {
+                    Ok(_) => return Ok(device),
+                    Err(e) => e.into(),
+                },
+                Err(e) if e.is_permanent() => return Err(e.into()),
+                Err(e) => e.into(),
+            };
+            if state.changed().await.is_err() {
+                return Err(reason);
+            }
+        }
     }
 
     /// Wait for the login `TSNET_FORCE_LOGIN` asked for, if any, to finish or to need a person.
@@ -1469,9 +1498,10 @@ impl Server {
     /// Expose a tailnet TLS service to the public internet via Tailscale Funnel (Go `ListenFunnel`).
     ///
     /// A thin wrapper over [`Device::listen_funnel`](crate::Device::listen_funnel): it lazily starts
-    /// the node, converts [`FunnelOptions`] into the engine's [`ts_control::FunnelOptions`] serve
-    /// config, and hands `cfg` (the MagicDNS name + tailnet port) straight through. With
-    /// [`FunnelOptions::tls`] set it calls
+    /// the node, waits until it is up (see [`listen_tls`](Self::listen_tls)), converts
+    /// [`FunnelOptions`] into the engine's [`ts_control::FunnelOptions`] serve config, and hands
+    /// `cfg` (the MagicDNS name + tailnet port) straight through. With [`FunnelOptions::tls`] set it
+    /// calls
     /// [`Device::listen_funnel_with_tls`](crate::Device::listen_funnel_with_tls). On success it
     /// yields the engine's [`FunnelAcceptedReceiver`](ts_runtime::funnel::FunnelAcceptedReceiver).
     ///
@@ -1484,9 +1514,10 @@ impl Server {
         cfg: &crate::ServeConfig,
         opts: FunnelOptions,
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ListenFunnelError> {
-        // `?` maps a lazy-start failure (`Error`) to `ListenFunnelError::Start`, preserving the
-        // real cause — it is NOT flattened to `FunnelError::NotAllowed` (an access denial).
-        let dev = self.started().await?;
+        // `?` maps a failure to start or to log in (`Error`) to `ListenFunnelError::Start`,
+        // preserving the real cause — it is NOT flattened to `FunnelError::NotAllowed` (an access
+        // denial).
+        let dev = self.running().await?;
         // `?` maps the engine's typed `FunnelError` to `ListenFunnelError::Funnel`, unchanged.
         let me = dev.funnel_node().await?;
         Ok(opts.listen(dev, &me, cfg).await?)
@@ -1496,8 +1527,9 @@ impl Server {
     /// (overlay listener + resolved FQDN).
     ///
     /// A thin wrapper over [`Device::listen_service`](crate::Device::listen_service): it lazily
-    /// starts the node, passes `name` + the [`ServiceMode`] serve config straight through, and pairs
-    /// the returned overlay listener with the node's resolved service FQDN.
+    /// starts the node, waits until it is up (see [`listen_tls`](Self::listen_tls)), passes `name` +
+    /// the [`ServiceMode`] serve config straight through, and pairs the returned overlay listener
+    /// with the node's resolved service FQDN.
     ///
     /// Errors are a [`ListenServiceError`], which keeps a **lifecycle/start** failure
     /// ([`Start`](ListenServiceError::Start)) distinct from the engine's typed [`ServiceError`]
@@ -1509,9 +1541,10 @@ impl Server {
         name: &str,
         mode: ServiceMode,
     ) -> Result<ServiceListener, ListenServiceError> {
-        // `?` maps a lazy-start failure (`Error`) to `ListenServiceError::Start`, preserving the
-        // real cause — it is NOT flattened to `ServiceError::Listen` (a bind failure).
-        let dev = self.started().await?;
+        // `?` maps a failure to start or to log in (`Error`) to `ListenServiceError::Start`,
+        // preserving the real cause — it is NOT flattened to `ServiceError::Listen` (a bind
+        // failure).
+        let dev = self.running().await?;
         let inner = dev.listen_service(name, mode).await?;
         let fqdn = dev
             .self_node()
@@ -1613,6 +1646,12 @@ impl Server {
     /// bad network/address up front). The certificate is then acquired through
     /// [`ts_control::tls`] via the node's ACME-aware cert path.
     ///
+    /// **It waits until the node is up**, like Go's, because only the network map says which names
+    /// the node can get a certificate for. While a person has to log in, it goes on waiting: show
+    /// them the URL from [`Device::watch_state`](crate::Device::watch_state). It fails with
+    /// [`ts_control::CertError::Io`] when control refuses the login for good or the device stops.
+    /// [`Device::listen_tls`](crate::Device::listen_tls) does not wait.
+    ///
     /// **`acme` feature.** Issuance is fail-closed: with the **`acme`** feature this issues a real
     /// Let's Encrypt certificate (DNS-01, published via the node's `set-dns` RPC — SaaS-only); without
     /// it (the default) it surfaces [`ts_control::CertError::Unimplemented`] rather than ever serving a
@@ -1632,7 +1671,7 @@ impl Server {
         // `Device::listen_tls` validates again internally (idempotent) — this only surfaces the
         // identical typed error earlier, matching the dial/listen "reject before starting" contract.
         cfg.validate()?;
-        self.started()
+        self.running()
             .await
             .map_err(start_failed_cert)?
             .listen_tls(cfg)
@@ -1651,7 +1690,9 @@ impl Server {
     /// semantics (`feature/acme/cert.go:175-181`): returns the cached pair when it has at least
     /// `min_validity` left, or renews synchronously otherwise (see [`Device::cert_pair`]). The
     /// second tuple element is **secret key material** — persist it to a `0600` file and never log
-    /// it. Fail-closed and ring-only, like [`Server::listen_tls`].
+    /// it. Fail-closed and ring-only, like [`Server::listen_tls`]. Unlike that call, and like Go's
+    /// `CertPair`, it does not wait for the node: call [`Server::up`] first, or it fails with
+    /// [`ts_control::CertError::NoNetmap`].
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,

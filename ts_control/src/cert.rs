@@ -210,6 +210,9 @@ pub enum CertError {
     /// may not hold), so its issuer may not issue it (Go `resolveCertDomain`,
     /// `feature/acme/cert.go:736-774`).
     NotCertDomain(String),
+    /// The node is not up yet: control has not sent the network map, which lists the names this
+    /// node can get a certificate for (Go `no netmap available`, `feature/acme/cert.go:739-742`).
+    NoNetmap,
 }
 
 impl core::fmt::Display for CertError {
@@ -233,6 +236,12 @@ impl core::fmt::Display for CertError {
             CertError::NotCertDomain(name) => {
                 write!(f, "{name:?} is not one of this node's certificate domains")
             }
+            CertError::NoNetmap => {
+                write!(
+                    f,
+                    "the node is not up yet: control has not sent a network map"
+                )
+            }
         }
     }
 }
@@ -245,7 +254,8 @@ impl std::error::Error for CertError {
             CertError::Unimplemented { .. }
             | CertError::Acme(_)
             | CertError::NotTailnetName(_)
-            | CertError::NotCertDomain(_) => None,
+            | CertError::NotCertDomain(_)
+            | CertError::NoNetmap => None,
         }
     }
 }
