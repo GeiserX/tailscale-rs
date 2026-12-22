@@ -2757,6 +2757,13 @@ impl MagicSock {
     /// A failure at any gate is silent to the peer and costs only a relay path we would have had.
     async fn start_relay_handshake(&self, peer: DiscoPublicKey, endpoint: RelayServerEndpoint) {
         let m = crate::metrics::metrics();
+        // A relay server always has a nonzero disco key, so this endpoint is malformed or
+        // hostile (Go drops it on the shared path, `relaymanager.go:748-757`).
+        if endpoint.server_disco == DiscoPublicKey::default() {
+            tracing::debug!(%peer, "dropping relay endpoint with a zero server disco key");
+            m.disco_call_me_maybe_via_recv_rejected.inc();
+            return;
+        }
         if !endpoint.is_for_pair(&self.our_disco.public_key(), &peer) {
             tracing::debug!(
                 %peer,
@@ -4354,6 +4361,11 @@ impl MagicSock {
         derp_node_src: &NodePublicKey,
     ) {
         if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+            return;
+        }
+        // A reply that lands after the relay client was turned off starts nothing: the client
+        // neither allocates nor binds while off (`magicsock.go:3164-3166`).
+        if !self.relay_client_enabled() {
             return;
         }
         let allocated = lock(&self.relay_manager).on_response(
@@ -6701,6 +6713,67 @@ mod tests {
         assert!(
             lock(&a.relay_paths).get(&fx_x.peer.public_key()).is_some(),
             "X's endpoint is not removed"
+        );
+    }
+
+    /// A steady-state lifetime of `u64::MAX` nanoseconds (how a Go negative `time.Duration`
+    /// arrives) is clamped when the endpoint is read off the wire, and the receive-only deadline
+    /// built from it, and renewed on the peer's ping, stays in range.
+    #[tokio::test]
+    async fn a_huge_steady_state_lifetime_from_the_wire_is_clamped() {
+        let us = DiscoPrivateKey::random();
+        let fx_a = RelayFixture::new(0x74);
+        let peer = fx_a.peer.public_key();
+
+        // `Duration::MAX` goes out as `u64::MAX` nanoseconds.
+        let mut ep = fx_a.endpoint(us.public_key());
+        ep.steady_state_lifetime = Duration::MAX;
+        let mut frame = disco::seal_call_me_maybe_via(&fx_a.peer, &us.public_key(), &ep).unwrap();
+        match disco::open(&us, &mut frame).unwrap() {
+            Inbound::CallMeMaybeVia { endpoint, .. } => assert_eq!(
+                endpoint.steady_state_lifetime,
+                crate::relay::MAX_STEADY_STATE_LIFETIME
+            ),
+            other => panic!("expected a call-me-maybe-via, got {other:?}"),
+        }
+
+        // Through a receive-only path: built from it, then renewed on a ping.
+        let (a, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&a, &fx_a, &us, &mut sends).await;
+        measure_relay(&a, &fx_a, 0xA1, Duration::ZERO);
+        while sends.try_recv().is_ok() {}
+        let fx_b = other_server(&fx_a, 0x75, 41647);
+        let mut ep = fx_b.endpoint(us.public_key());
+        ep.lamport_id = 9;
+        ep.steady_state_lifetime = Duration::MAX;
+        let generation = offer_custom(&a, &fx_b, &us, &mut sends, ep).await;
+        finish_handshake(&a, &fx_b, &us, &mut sends, generation).await;
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, Some(peer));
+        let mut ping =
+            disco::seal_ping(&fx_b.peer, fx_b.peer_node, &us.public_key(), [7; 12]).unwrap();
+        a.handle_relay_disco(&mut ping, fx_b.addr, fx_b.vni, false)
+            .await;
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, Some(peer));
+    }
+
+    /// A relay endpoint naming a zero server disco key is dropped before any handshake starts,
+    /// on the `CallMeMaybeVia` path as on the allocation path (Go `relaymanager.go:748-757`).
+    #[tokio::test]
+    async fn a_relay_endpoint_with_a_zero_server_key_is_dropped() {
+        let us = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x76);
+        let (a, mut sends) = relay_client(&us).await;
+        let mut ep = fx.endpoint(us.public_key());
+        ep.server_disco = DiscoPublicKey::default();
+        let mut offer = disco::seal_call_me_maybe_via(&fx.peer, &us.public_key(), &ep).unwrap();
+        assert_eq!(
+            a.handle_relayed_disco(&mut offer, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+        assert!(sends.try_recv().is_err(), "no bind is sent");
+        assert!(
+            lock(&a.relay_paths).get(&fx.peer.public_key()).is_none(),
+            "no handshake is tracked"
         );
     }
 

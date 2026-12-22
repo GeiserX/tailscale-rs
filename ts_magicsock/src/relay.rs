@@ -44,6 +44,18 @@ use crate::{disco::TxId, path::TRUST_DURATION};
 /// have had.
 pub(crate) const MAX_RELAY_ADDR_PORTS: usize = 8;
 
+/// The longest steady-state lifetime taken from a relay endpoint. Go's relay server uses five
+/// minutes (`net/udprelay/server.go`); anything far beyond that is a malformed or hostile value.
+pub(crate) const MAX_STEADY_STATE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+/// `now + d`, with `d` capped at [`MAX_STEADY_STATE_LIFETIME`] so the sum cannot panic. On the
+/// (theoretical) overflow of even that, the deadline is `now`: the entry lapses rather than
+/// living forever.
+fn deadline_after(now: Instant, d: Duration) -> Instant {
+    now.checked_add(d.min(MAX_STEADY_STATE_LIFETIME))
+        .unwrap_or(now)
+}
+
 /// Maximum relayed disco pings outstanding on one relay endpoint at a time.
 ///
 /// Mirrors Go's `limitPings` in `relayManager.handshakeServerEndpoint`: an inbound relayed ping
@@ -89,7 +101,9 @@ impl RelayServerEndpoint {
             lamport_id: wire.lamport_id(),
             vni: wire.vni(),
             bind_lifetime: wire.bind_lifetime(),
-            steady_state_lifetime: wire.steady_state_lifetime(),
+            // Peer-supplied: a Go negative duration arrives as a huge count. Clamped here, as the
+            // bind lifetime is at its point of use, so no deadline built from it can overflow.
+            steady_state_lifetime: wire.steady_state_lifetime().min(MAX_STEADY_STATE_LIFETIME),
             addr_ports: wire
                 .addr_ports
                 .iter()
@@ -835,7 +849,7 @@ impl RelayPaths {
             .flat_map(|(peer, c)| c.iter().map(move |p| (peer, p)));
         current
             .chain(cands)
-            .find(|(_, p)| p.key() == key && !p.handshake_expired(now))
+            .find(|(_, p)| p.key() == key && p.bind_running(now))
             .map(|(peer, _)| (*peer, key))
     }
 
@@ -883,7 +897,7 @@ impl RelayPaths {
             if now >= r.until {
                 self.by_addr_vni.remove(&(addr, vni));
             } else {
-                r.until = now + r.idle;
+                r.until = deadline_after(now, r.idle);
             }
         }
     }
@@ -1077,7 +1091,7 @@ impl RelayPaths {
 impl ReceiveOnly {
     fn new(now: Instant, idle: Duration) -> Self {
         Self {
-            until: now + idle,
+            until: deadline_after(now, idle),
             idle,
         }
     }
@@ -1840,5 +1854,31 @@ mod tests {
 
         paths.invalidate_trust();
         assert!(paths.by_addr_vni.is_empty(), "a rebind drops them");
+    }
+
+    /// Receive-only deadlines never overflow, whatever lifetime they are given.
+    #[test]
+    fn receive_only_deadlines_saturate() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        let addr: SocketAddr = "192.0.2.11:41641".parse().unwrap();
+        let now = Instant::now();
+        paths.attribute(
+            peer,
+            key(8),
+            [addr],
+            8,
+            Some(ReceiveOnly::new(now, Duration::MAX)),
+        );
+        paths.renew(&peer, addr, 8, now);
+        assert_eq!(
+            paths.peer_for_addr(addr, 8, now + MAX_STEADY_STATE_LIFETIME / 2),
+            Some(peer)
+        );
+        assert_eq!(
+            paths.peer_for_addr(addr, 8, now + MAX_STEADY_STATE_LIFETIME),
+            None,
+            "capped at the maximum lifetime"
+        );
     }
 }
