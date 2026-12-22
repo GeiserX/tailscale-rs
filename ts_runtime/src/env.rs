@@ -294,6 +294,15 @@ pub struct RuntimePrefCells {
     pub accept_dns: watch::Sender<bool>,
 }
 
+/// Identity of the active OS TUN interface: both its name and its OS interface index captured when
+/// the device is created, so a renamed TUN whose old name is reused by another interface cannot be
+/// bound by mistake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TunInterface {
+    pub(crate) name: String,
+    pub(crate) index: core::num::NonZeroU32,
+}
+
 #[derive(Clone)]
 pub struct Env {
     pub bus: ActorRef<MessageBus>,
@@ -468,6 +477,12 @@ pub struct Env {
     /// the only writer, and the dataplane adds it to the local clock when it judges a new claim on
     /// a node key ([`dataplane::apply_peer_state`](crate::dataplane::apply_peer_state)).
     pub(crate) clock_offset: Arc<watch::Sender<chrono::TimeDelta>>,
+
+    /// Active OS TUN interface identity (name + OS index, e.g. `utun4`, `tailscale0`) while
+    /// `TunActor` holds a live TUN device, or `None` when no TUN interface is up (withdrawn when
+    /// `TunActor` stops). Used by `ControlPinger` to bind TUN-mode PeerAPI ping sockets strictly
+    /// to our TUN interface by index (fail-closed).
+    pub(crate) tun_iface: Arc<watch::Sender<Option<TunInterface>>>,
 
     /// Latest full netcheck [`ts_netcheck::Report`] produced by
     /// [`DerpLatencyMeasurer`](crate::derp_latency::DerpLatencyMeasurer).
@@ -670,6 +685,7 @@ impl Env {
             send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
+            tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
         };
 

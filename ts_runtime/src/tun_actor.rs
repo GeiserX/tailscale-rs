@@ -2436,6 +2436,37 @@ impl kameo::Actor for TunActor {
             lan_subnets_override: None,
         })
     }
+
+    async fn on_stop(
+        &mut self,
+        _: kameo::actor::WeakActorRef<Self>,
+        _: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        // Withdraw the active TUN interface identity as soon as the TUN actor stops so no later
+        // PeerAPI ping can bind to a stale name/index.
+        self.env.tun_iface.send_replace(None);
+        Ok(())
+    }
+}
+
+impl Drop for TunActor {
+    fn drop(&mut self) {
+        self.env.tun_iface.send_replace(None);
+    }
+}
+
+/// Resolve the OS interface index for a newly created TUN device name.
+#[cfg(unix)]
+fn tun_if_index(name: &str) -> Option<core::num::NonZeroU32> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `c_name` is a valid NUL-terminated C string.
+    let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    core::num::NonZeroU32::new(idx)
+}
+
+#[cfg(not(unix))]
+fn tun_if_index(_name: &str) -> Option<core::num::NonZeroU32> {
+    None
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for TunActor {
@@ -2528,6 +2559,12 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             stop_on_start_failure(ctx, "host route programming failed", &e);
             return; // device drops here -> interface torn down.
         }
+        let tun_name = device.name();
+        let tun_identity = tun_if_index(&tun_name).map(|index| crate::env::TunInterface {
+            name: tun_name,
+            index,
+        });
+        self.env.tun_iface.send_replace(tun_identity);
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
