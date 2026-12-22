@@ -202,7 +202,7 @@ async fn change_ipv6(net: &Net, peer: &Device, tun: &Device) {
 }
 
 /// Join the peer that the TUN device talks to.
-async fn join_peer(net: &Net) -> Device {
+pub async fn join_peer(net: &Net) -> Device {
     let mut config = net.config("peer");
     config.enable_ipv6 = true;
     net.join_with(config).await
