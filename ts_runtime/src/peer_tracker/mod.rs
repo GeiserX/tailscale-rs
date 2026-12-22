@@ -17,6 +17,7 @@ use ts_transport::PeerId;
 
 use crate::{
     DeviceState, Error, ErrorKind,
+    compat::LegacyProjection,
     dataplane::PeerDiscoKeyAdvertisement,
     direct::DiscoKeyObserved,
     env::Env,
@@ -412,6 +413,8 @@ pub struct PeerTracker {
     /// installer of the rows, which change by [`Install`], [`Reset`], the timer, a clock change and
     /// an authority change, and by the disco writes of this tracker.
     node: NodeBackend,
+    /// The map being installed, until a [`PeerState`] or a [`MapInstalled`] has carried it.
+    unpublished_map: Option<Arc<ts_control::StateUpdate>>,
     /// The control epoch of the map [`node`](Self::node) holds: the epoch of the last [`Install`],
     /// `None` before one and after a [`Reset`]. A change of the authority re-judges that map only
     /// while the control runner is still in this epoch: a logout moves the runner's epoch at once,
@@ -485,8 +488,8 @@ pub struct PeerTracker {
     /// there is none; the control runner removed the cache before enforcing the authority.
     last_cache_ack: Option<ts_control::NetmapCacheAck>,
     /// Whether the control runner has blocked the tunnel: this node's key expired, it is
-    /// re-authenticating, or control removed it. A [`Block`] sets it whatever its epoch and a
-    /// [`Reset`] never clears it, so withdrawal outlives the epoch it began in. Only an
+    /// re-authenticating, or control removed it. A [`Block`] sets it whatever its epoch and so does a
+    /// [`Reset`], so withdrawal outlives the epoch it began in. Only an
     /// [`Install`] this tracker accepts replaces it, with the runner's verdict stamped on that map.
     blocked: bool,
     env: Env,
@@ -1023,6 +1026,7 @@ impl kameo::Actor for PeerTracker {
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
+            unpublished_map: None,
             blocked: false,
             env,
         })
@@ -1419,10 +1423,20 @@ pub(crate) struct PeerState {
     /// dataplane holds no tunnel peer and no outbound route until a snapshot without this flag
     /// arrives ([`DataplaneActor`](crate::dataplane::DataplaneActor)).
     pub withdrawn: bool,
+    /// The map this is the first snapshot of. Whoever builds DNS settings takes them from here, with
+    /// the peers they belong to: Go builds both under one lock (v1.106.0
+    /// `ipn/ipnlocal/node_backend.go:1247-1250`). A map that publishes no snapshot is announced with
+    /// [`MapInstalled`].
+    pub map: Option<Arc<ts_control::StateUpdate>>,
     /// The node key of the installed map's self node, `None` before the first map and after a
     /// [`Reset`]. A withdrawn tunnel recovers only under this key.
     pub self_key: Option<ts_keys::NodePublicKey>,
 }
+
+/// A map was installed and left the last [`PeerState`] as it was. A map that changed it comes with the
+/// new one, in [`PeerState::map`].
+#[derive(Debug, Clone)]
+pub(crate) struct MapInstalled(pub(crate) Arc<ts_control::StateUpdate>);
 
 /// What the control runner's legacy [`StateUpdate`](ts_control::StateUpdate) projection of a map
 /// restated: the inputs of the publication rule the tracker had when it took that update off the
@@ -1489,6 +1503,8 @@ pub(crate) struct Install {
     /// The control runner's verdict when it published the map: this node's key is expired, it is
     /// re-authenticating, or control removed it. The tracker adopts it once it accepts the map.
     pub(crate) blocked: bool,
+    /// The map's legacy projection, which the tracker hands on with the peers it left installed.
+    pub(crate) update: Option<Arc<ts_control::StateUpdate>>,
 }
 
 impl Install {
@@ -1515,12 +1531,14 @@ impl Install {
             cache_ack,
             legacy: LegacyBits::of(merged),
             blocked: later.blocked,
+            update: later.update,
         }
     }
 }
 
 /// The control runner moved to a new epoch (a logout, Go's new `b.cc`): drop the map and every
-/// installed peer (Go `resetForProfileChangeLocked`, `setNetMapLocked(nil)`). Published on the bus
+/// installed peer (Go `resetForProfileChangeLocked`, `setNetMapLocked(nil)`), and withdraw the tunnel
+/// and its DNS until the next [`Install`]. Published on the bus
 /// behind every map of the old epoch, before the runner stops the old epoch's Tailnet-Lock task; an
 /// authority that task commits before this lands is refused by the epoch guard (the shared epoch
 /// moved first), so it never judges the old map again.
@@ -1528,8 +1546,6 @@ impl Install {
 pub(crate) struct Reset {
     /// The new epoch.
     pub(crate) epoch: ts_control::Epoch,
-    /// The control runner's verdict, which survives the epoch: it is added to what the tracker holds.
-    pub(crate) blocked: bool,
 }
 
 /// The control runner has blocked the tunnel (Go `enterStateLocked` for `NeedsLogin`): its key
@@ -1573,8 +1589,13 @@ impl Message<Install> for PeerTracker {
         let offset_before = self.expiry.clock_delta();
         let Some((admission, locked, in_place)) = self.install_in_epoch(&msg, sample, now) else {
             tracing::debug!("dropping a stale map or a map without a self node");
+            if *self.epoch.borrow() == msg.epoch {
+                self.unpublished_map = msg.update;
+                self.publish_map_installed().await;
+            }
             return;
         };
+        self.unpublished_map = msg.update;
         // A map installed in place walks no set, and leaves disco state behind only for a row it
         // retired.
         if !in_place || !admission.deletions.is_empty() {
@@ -1587,6 +1608,7 @@ impl Message<Install> for PeerTracker {
             || self.expiry.clock_delta() < offset_before;
         self.after_pass(admission, msg.legacy, now, ctx.actor_ref(), flipped)
             .await;
+        self.publish_map_installed().await;
 
         if let Some(ack) = msg.cache_ack {
             ack.submit_installed_with_peers(self.installed_peer_ids())
@@ -1601,7 +1623,10 @@ impl Message<Reset> for PeerTracker {
 
     async fn handle(&mut self, msg: Reset, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!(epoch = ?msg.epoch, "dropping the installed map");
-        self.blocked |= msg.blocked;
+        // Whatever the runner's verdict: Go leaves an empty router and DNS configuration behind a
+        // logout, until the next login has a netmap (v1.106.0 `ipn/ipnlocal/local.go:7194-7204,
+        // 7491-7509,8890`). An install the tracker accepts is the only way back.
+        let withdraws = !std::mem::replace(&mut self.blocked, true);
         let Admission { deletions, .. } = self.node.reset();
         if let Some(timer) = self.expiry_timer.take() {
             timer.abort();
@@ -1613,12 +1638,19 @@ impl Message<Reset> for PeerTracker {
         self.user_profiles.clear();
         self.endpoint_disco.clear();
         self.map_epoch = None;
+        // The settings of the old map go with it.
+        let nothing = LegacyProjection::default().project(
+            ts_control::SessionOpen::Fresh,
+            &ts_control::FoldedMap::default(),
+        );
+        self.unpublished_map = Some(Arc::new(nothing));
         // The cache is not written for the empty map; its flush handle stays for shutdown.
-        if was_silent || !deletions.is_empty() {
+        if withdraws || was_silent || !deletions.is_empty() {
             self.peer_watch.send_replace(self.status_peers());
             self.publish_peer_state(HashSet::default(), deletions, "logout withdrew the peers")
                 .await;
         }
+        self.publish_map_installed().await;
         // A logout before the first map leaves lookups queued for a map that will not come.
         self.service_pending_requests();
     }
@@ -1850,18 +1882,25 @@ impl PeerTracker {
             .await;
     }
 
+    /// Announce the map being installed, unless a snapshot already carried it.
+    async fn publish_map_installed(&mut self) {
+        if let Some(map) = self.unpublished_map.take()
+            && let Err(e) = self.env.publish(MapInstalled(map)).await
+        {
+            tracing::error!(error = %e, "announcing an installed map");
+        }
+    }
+
     /// Publish the installed peers on the bus with the ids a pass changed.
     async fn publish_peer_state(
-        &self,
+        &mut self,
         upserts: HashSet<PeerId>,
         deletions: HashSet<PeerId>,
         what: &str,
     ) {
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(self.peer_state(upserts, deletions)))
-            .await
-        {
+        let mut state = self.peer_state(upserts, deletions);
+        state.map = self.unpublished_map.take();
+        if let Err(e) = self.env.publish(Arc::new(state)).await {
             tracing::error!(error = %e, "{what}");
         }
     }
@@ -1875,6 +1914,7 @@ impl PeerTracker {
             peers: Arc::new(self.node.peers().clone()),
             silent_disco: self.silent_disco(),
             withdrawn: self.blocked,
+            map: None,
             self_key: (self.node.map())
                 .and_then(|map| map.self_node.as_deref())
                 .map(|node| node.node_key),
@@ -2513,6 +2553,7 @@ impl PeerTracker {
             self_node: None,
             expiry_timer: None,
             last_cache_ack: None,
+            unpublished_map: None,
             blocked: false,
             env,
         };
@@ -2701,6 +2742,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             map,
             cache_ack,
             legacy,
+            update: None,
         };
         Message::<Install>::handle(self, install, ctx).await;
     }
@@ -5170,13 +5212,7 @@ pub(crate) mod tka_tests {
         );
 
         // The runner's reset: every installed peer is withdrawn, B included.
-        tracker
-            .ask(Reset {
-                epoch: next,
-                blocked: false,
-            })
-            .await
-            .unwrap();
+        tracker.ask(Reset { epoch: next }).await.unwrap();
         assert!(
             has(&z.stable_id).await.is_none(),
             "the logout withdraws the installed peers"
@@ -5245,13 +5281,7 @@ pub(crate) mod tka_tests {
         // sync committed.
         let next = ts_control::Epoch::initial().next();
         epoch_tx.send_replace(next);
-        tracker
-            .ask(Reset {
-                epoch: next,
-                blocked: false,
-            })
-            .await
-            .unwrap();
+        tracker.ask(Reset { epoch: next }).await.unwrap();
         assert!(!has(&y).await, "the logout withdraws the installed peer");
         tka_tx.send_replace(Some(Arc::new(authority_trusting(&new))));
         tracker.ask(TkaAuthorityChanged).await.unwrap();
@@ -6243,7 +6273,6 @@ pub(crate) mod tka_tests {
         tracker
             .ask(Reset {
                 epoch: ts_control::Epoch::initial().next(),
-                blocked: false,
             })
             .await
             .unwrap();
@@ -6322,7 +6351,6 @@ pub(crate) mod tka_tests {
         tracker
             .ask(Reset {
                 epoch: ts_control::Epoch::initial().next(),
-                blocked: false,
             })
             .await
             .unwrap();
@@ -6338,7 +6366,6 @@ pub(crate) mod tka_tests {
         tracker
             .ask(Reset {
                 epoch: ts_control::Epoch::initial().next(),
-                blocked: false,
             })
             .await
             .unwrap();
@@ -7525,6 +7552,7 @@ mod index_eviction_tests {
                 deletions,
                 peers: Arc::new(tracker.peer_db().clone()),
                 silent_disco: false,
+                map: None,
             };
             let contested = crate::dataplane::contested_rows(&state.peers);
             crate::dataplane::apply_peer_state(
@@ -7576,6 +7604,7 @@ mod index_eviction_tests {
                 deletions,
                 peers: Arc::new(tracker.peer_db().clone()),
                 silent_disco: false,
+                map: None,
             };
             let contested = crate::dataplane::contested_rows(&state.peers);
             crate::dataplane::apply_peer_state(
@@ -8317,6 +8346,7 @@ mod peer_identity_tests {
                 deletions,
                 peers: Arc::new(self.tracker.peer_db().clone()),
                 silent_disco: false,
+                map: None,
             };
             let contested = crate::dataplane::contested_rows(&state.peers);
             crate::dataplane::apply_peer_state(

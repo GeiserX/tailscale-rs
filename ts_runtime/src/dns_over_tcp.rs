@@ -87,6 +87,11 @@ fn overlay_resolver(
                 recursive,
             } => {
                 let channel = channel.clone();
+                let live = crate::dns_forward_encrypted::LivePlan::new(
+                    view.clone(),
+                    view_rx.clone(),
+                    query.clone(),
+                );
                 Answer::Pending(Box::pin(async move {
                     let (plan, scheduled) =
                         forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
@@ -99,7 +104,7 @@ fn overlay_resolver(
                                 &query,
                                 servfail,
                                 ClientTransport::Tcp,
-                                view.upstream_tcp_retry(),
+                                &live,
                             )
                             .await;
                             resp
@@ -111,6 +116,7 @@ fn overlay_resolver(
                                 &query,
                                 servfail,
                                 ClientTransport::Tcp,
+                                &live,
                             )
                             .await
                         }
@@ -512,11 +518,11 @@ mod tests {
             self_node: None,
             exit_doh: None,
             exit_node_id: None,
-            exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
             tailnet_ipv6: false,
             accept_dns: true,
+            ..Default::default()
         }
     }
 

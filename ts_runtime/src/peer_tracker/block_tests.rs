@@ -83,6 +83,7 @@ fn install(epoch: Epoch, blocked: bool, peers: &[Node]) -> Install {
             whole_netmap: true,
             ..LegacyBits::default()
         },
+        update: None,
     }
 }
 
@@ -340,7 +341,6 @@ async fn a_reset_keeps_the_block_and_its_snapshot_is_stamped() {
     rig.tracker
         .ask(Reset {
             epoch: Epoch::initial().next(),
-            blocked: false,
         })
         .await
         .unwrap();
@@ -352,10 +352,10 @@ async fn a_reset_keeps_the_block_and_its_snapshot_is_stamped() {
     assert_eq!(rig.stamps().await, (true, None));
 }
 
-/// A reset adds the runner's own verdict to what the tracker holds, and a reset with nothing to
-/// withdraw publishes nothing; a silent-disco-only reset publishes a snapshot, stamped.
+/// A reset with nothing to withdraw publishes no snapshot; one that only retires a silent disco key
+/// does, stamped.
 #[tokio::test]
-async fn a_reset_takes_the_runners_verdict_and_a_silent_disco_only_reset_is_stamped() {
+async fn a_reset_that_retires_only_a_silent_disco_key_is_stamped() {
     let rig = Rig::start().await;
     let mut map = install(Epoch::initial(), false, &[]);
     let mut silent = node("self", 1, 1);
@@ -370,25 +370,53 @@ async fn a_reset_takes_the_runners_verdict_and_a_silent_disco_only_reset_is_stam
     rig.tracker
         .ask(Reset {
             epoch: Epoch::initial().next(),
-            blocked: true,
         })
         .await
         .unwrap();
     let published = rig.drain().await;
     assert_eq!(published.len(), 1, "the retiring self node was silent");
     assert!(published[0].deletions.is_empty());
-    assert!(published[0].withdrawn, "the runner is blocked");
+    assert!(published[0].withdrawn);
     assert_eq!(published[0].self_key, None);
 
     rig.tracker
         .ask(Reset {
             epoch: Epoch::initial().next().next(),
-            blocked: false,
         })
         .await
         .unwrap();
     assert!(rig.drain().await.is_empty(), "nothing left to withdraw");
     assert!(rig.stamps().await.0, "still blocked: only a map lifts it");
+}
+
+/// A logout of a healthy node withdraws the tunnel and empties the settings of its map, with and
+/// without peers, until a map of the next session (Go v1.106.0 `ipn/ipnlocal/local.go:7194-7204,
+/// 7491-7509,8890`).
+#[tokio::test]
+async fn a_logout_withdraws_until_the_next_live_map() {
+    for peers in [vec![], vec![node("a", 2, 2)]] {
+        let rig = Rig::start().await;
+        rig.tracker
+            .ask(install(Epoch::initial(), false, &peers))
+            .await
+            .unwrap();
+        assert_eq!(rig.stamps().await, (false, Some(own_key())));
+
+        let next = Epoch::initial().next();
+        rig.epoch.send_replace(next);
+        rig.tracker.ask(Reset { epoch: next }).await.unwrap();
+        let published = rig.drain().await;
+        assert_eq!(published.len(), 1);
+        assert!(published[0].withdrawn);
+        let map = published[0].map.as_ref().expect("the settings of no map");
+        assert_eq!(map.dns_config, Some(ts_control::DnsConfig::default()));
+
+        let late = install(Epoch::initial(), false, &peers);
+        rig.tracker.ask(late).await.unwrap();
+        assert_eq!(rig.stamps().await, (true, None), "a map of the old session");
+        rig.tracker.ask(install(next, false, &peers)).await.unwrap();
+        assert_eq!(rig.stamps().await, (false, Some(own_key())));
+    }
 }
 
 /// A fresh epoch's first accepted map decides: stamped live it unblocks, and the self key is the
@@ -402,13 +430,7 @@ async fn after_a_reset_the_next_accepted_map_decides() {
         .unwrap();
     let next = Epoch::initial().next();
     rig.epoch.send_replace(next);
-    rig.tracker
-        .ask(Reset {
-            epoch: next,
-            blocked: true,
-        })
-        .await
-        .unwrap();
+    rig.tracker.ask(Reset { epoch: next }).await.unwrap();
     rig.drain().await;
     rig.tracker.ask(install(next, false, &[])).await.unwrap();
     assert_eq!(rig.stamps().await, (false, Some(own_key())));
@@ -665,7 +687,7 @@ async fn a_status_snapshot_says_whether_its_map_is_usable() {
     rig.tracker.ask(Block { epoch }).await.unwrap();
     assert_eq!(read().await, (false, 1, domain));
 
-    let (epoch, blocked) = (epoch.next(), false);
-    rig.tracker.ask(Reset { epoch, blocked }).await.unwrap();
+    let epoch = epoch.next();
+    rig.tracker.ask(Reset { epoch }).await.unwrap();
     assert_eq!(read().await, (false, 0, None));
 }

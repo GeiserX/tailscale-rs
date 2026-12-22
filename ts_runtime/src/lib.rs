@@ -1595,12 +1595,11 @@ impl Runtime {
         ))
     }
 
-    /// The stable id of the exit node traffic is currently egressing through, or `None` if none is
-    /// engaged. This is the route updater's resolved + fail-closed answer (see
-    /// [`Status::active_exit_node`](crate::status::Status::active_exit_node)): it differs from the
-    /// configured [`exit_node`](Self::exit_node) selector, which may name a peer that is absent or
-    /// no longer advertising a default route (in which case egress is dropped and this returns
-    /// `None`).
+    /// The stable id of the selected exit node, or `None` if none is selected or the selector matches
+    /// no peer in the netmap. It is the route updater's answer (see
+    /// [`Status::active_exit_node`](crate::status::Status::active_exit_node)) and says nothing about
+    /// reachability: it stays while the peer is expired or advertises no default route, and traffic
+    /// for the internet is then dropped.
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.active_exit_rx.borrow().clone()
     }
@@ -6023,7 +6022,6 @@ mod tests {
 
         env.publish(peer_tracker::Reset {
             epoch: ts_control::Epoch::initial(),
-            blocked: false,
         })
         .await
         .unwrap();
@@ -6042,6 +6040,7 @@ mod tests {
             silent_disco: false,
             withdrawn: false,
             self_key: None,
+            map: None,
         };
         observer.ask(Arc::new(empty)).await.unwrap();
         let snap = snapshot.lock().unwrap();

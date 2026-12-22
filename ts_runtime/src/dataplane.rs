@@ -1057,7 +1057,9 @@ fn apply_snapshot(
             dp.ur_out.table = Default::default();
             dp.derp_routes = Default::default();
             dp.udp_mirror_routes = Default::default();
-            tracing::warn!("the tunnel is withdrawn: this node's key is expired or it was removed");
+            tracing::warn!(
+                "the tunnel is withdrawn: this node logged out, its key expired or it was removed"
+            );
         }
         kept.snapshot = Some(msg.clone());
         return;
@@ -1608,6 +1610,7 @@ mod tests {
             deletions: deletions.iter().copied().collect(),
             peers: Arc::new(db.clone()),
             silent_disco: false,
+            map: None,
         }
     }
 

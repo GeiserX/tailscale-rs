@@ -938,6 +938,7 @@ async fn a_replay_without_self_cannot_claim_the_epoch_or_set_the_clock() {
             control_time: Some(now + chrono::TimeDelta::hours(2)),
             ..Default::default()
         },
+        update: None,
     };
     assert!(tracker.install_in_epoch(&install, None, now).is_none());
     assert_eq!(tracker.map_epoch, None);
@@ -976,10 +977,7 @@ async fn reset_a_sample_of_the_ended_epoch_is_not_applied_after_a_reset() {
     let epoch = rig.0.epoch;
     rig.0
         .env
-        .publish(Reset {
-            epoch,
-            blocked: false,
-        })
+        .publish(Reset { epoch })
         .await
         .expect("the bus is alive");
     // The tracker has handled the `Reset` before the sample exists, and handles the sample's
@@ -1029,10 +1027,7 @@ async fn reset_a_sample_between_the_epoch_move_and_the_reset_leaves_no_offset() 
         .expect("the tracker is alive");
     rig.0
         .env
-        .publish(Reset {
-            epoch: moved,
-            blocked: false,
-        })
+        .publish(Reset { epoch: moved })
         .await
         .expect("the bus is alive");
     rig.0.write_time(None).await;
@@ -1366,8 +1361,8 @@ async fn the_runner_publishes_the_update_then_the_install_then_the_tracker_publi
 
 /// A map, a logout and a second session's map queued back to back (nothing waits for the
 /// tracker between them): the bus carries them in the runner's order. The first map's `Install`
-/// is of the epoch the logout left, so the tracker drops it whole (its epoch fence), has nothing
-/// to withdraw at the `Reset`, and installs the second session's map.
+/// is of the epoch the logout left, so the tracker drops it whole (its epoch fence), withdraws
+/// the tunnel without a peer at the `Reset`, and installs the second session's map.
 #[tokio::test]
 async fn a_queued_map_reset_map_sequence_is_installed_in_the_runners_order() {
     let mut rig = Rig::new("runner-queued").await;
@@ -1393,8 +1388,12 @@ async fn a_queued_map_reset_map_sequence_is_installed_in_the_runners_order() {
     }
     assert_eq!(
         seen_ids,
-        vec![(vec!["3".to_string()], vec![])],
+        vec![(vec![], vec![]), (vec!["3".to_string()], vec![])],
         "the first session's map never installs: it is of the epoch the logout left"
+    );
+    assert_eq!(
+        states.iter().map(|s| s.withdrawn).collect::<Vec<_>>(),
+        [true, false]
     );
     let order = seen.lock().unwrap().clone();
     let bus_only = order
@@ -1406,7 +1405,7 @@ async fn a_queued_map_reset_map_sequence_is_installed_in_the_runners_order() {
         bus_only,
         ["update", "install", "reset", "update", "install"]
     );
-    assert_eq!(order.iter().filter(|t| **t == "peer-state").count(), 1);
+    assert_eq!(order.iter().filter(|t| **t == "peer-state").count(), 2);
     let db = rig.0.snapshot().await;
     assert_eq!(
         db.peers().values().map(|n| n.id).collect::<Vec<_>>(),
@@ -2251,6 +2250,7 @@ fn patch_install(
         map: Arc::new(map),
         cache_ack: ack,
         legacy: in_place_bits(),
+        update: None,
     }
 }
 
@@ -2583,6 +2583,7 @@ async fn a_replayed_maps_own_control_time_is_applied_before_its_peers_are_judged
             control_time: Some(now + chrono::TimeDelta::seconds(7200)),
             ..in_place_bits()
         },
+        update: None,
     };
     rig.0.tracker.tell(install).await.expect("alive");
     let o = rig.0.observe().await;

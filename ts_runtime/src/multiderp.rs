@@ -3126,6 +3126,7 @@ mod tests {
                     deletions: Default::default(),
                     peers: Arc::new(db.clone()),
                     silent_disco: false,
+                    map: None,
                 }))
                 .await
                 .unwrap();

@@ -32,7 +32,7 @@ use crate::{
     key_handoff::tests::persist,
     multiderp::Multiderp,
     peer_tracker::{
-        AllPeers, Block, PeerState, PeerTracker, Reset, local_now, test_clock,
+        AllPeers, Block, PeerState, PeerTracker, local_now, test_clock,
         tka_tests::{peer_node, test_env_with_shutdown},
     },
     route_updater::{PeerRouteUpdate, PeerRoutesInner},
@@ -51,14 +51,12 @@ fn at(secs: i64) -> DateTime<Utc> {
 struct Mark(u32);
 
 struct Gate {
-    resets: Arc<std::sync::Mutex<Vec<bool>>>,
     states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
     blocks: Arc<std::sync::atomic::AtomicUsize>,
     marks: watch::Sender<u32>,
 }
 
 type GateArgs = (
-    Arc<std::sync::Mutex<Vec<bool>>>,
     Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
     Arc<std::sync::atomic::AtomicUsize>,
     watch::Sender<u32>,
@@ -68,11 +66,10 @@ impl kameo::Actor for Gate {
     type Args = GateArgs;
     type Error = crate::Error;
     async fn on_start(
-        (resets, states, blocks, marks): Self::Args,
+        (states, blocks, marks): Self::Args,
         _: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         Ok(Self {
-            resets,
             states,
             blocks,
             marks,
@@ -84,13 +81,6 @@ impl Message<Arc<PeerState>> for Gate {
     type Reply = ();
     async fn handle(&mut self, state: Arc<PeerState>, _: &mut Context<Self, ()>) {
         self.states.lock().unwrap().push(state);
-    }
-}
-
-impl Message<Reset> for Gate {
-    type Reply = ();
-    async fn handle(&mut self, reset: Reset, _: &mut Context<Self, ()>) {
-        self.resets.lock().unwrap().push(reset.blocked);
     }
 }
 
@@ -164,7 +154,6 @@ struct Rig {
     _gate: ActorRef<Gate>,
     env: crate::Env,
     state: watch::Receiver<DeviceState>,
-    resets: Arc<std::sync::Mutex<Vec<bool>>>,
     states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
     blocks: Arc<std::sync::atomic::AtomicUsize>,
     marks: watch::Sender<u32>,
@@ -256,14 +245,7 @@ impl Rig {
         let states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>> = Default::default();
         let blocks: Arc<std::sync::atomic::AtomicUsize> = Default::default();
         let marks = watch::Sender::new(0u32);
-        let resets: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
-        let gate = Gate::spawn((
-            resets.clone(),
-            states.clone(),
-            blocks.clone(),
-            marks.clone(),
-        ));
-        env.subscribe::<Reset>(&gate).await.unwrap();
+        let gate = Gate::spawn((states.clone(), blocks.clone(), marks.clone()));
         env.subscribe::<Arc<PeerState>>(&gate).await.unwrap();
         env.subscribe::<Block>(&gate).await.unwrap();
         env.subscribe::<Mark>(&gate).await.unwrap();
@@ -339,7 +321,6 @@ impl Rig {
             _gate: gate,
             env,
             state,
-            resets,
             states,
             blocks,
             marks,
@@ -1858,31 +1839,22 @@ mod replay {
     }
 }
 
-/// A logout hands the tracker the runner's verdict with its `Reset`, whatever the block already
-/// told it: blocked while the key is expired or the node removed, and not otherwise.
+/// A logout withdraws the tunnel whatever the key says, with and without peers.
 #[tokio::test]
-async fn a_logout_tells_the_tracker_whether_the_runner_is_blocked() {
-    let rig = Rig::start().await;
-    rig.map(
-        E0,
-        Some(local_now() - TimeDelta::hours(1)),
-        &[row("a", 2, 2)],
-    )
-    .await;
-    let _ = rig.runner.ask(Logout).await;
-    rig.settle().await;
-    assert_eq!(*rig.resets.lock().unwrap(), [true]);
-
-    let rig = Rig::start().await;
-    rig.map(
-        E0,
-        Some(local_now() + TimeDelta::hours(1)),
-        &[row("a", 2, 2)],
-    )
-    .await;
-    let _ = rig.runner.ask(Logout).await;
-    rig.settle().await;
-    assert_eq!(*rig.resets.lock().unwrap(), [false]);
+async fn a_logout_withdraws_the_tunnel_whatever_the_key_says() {
+    for hours in [-1, 1] {
+        for peers in [vec![], vec![row("a", 2, 2)]] {
+            let rig = Rig::start().await;
+            let expiry = local_now() + TimeDelta::hours(hours);
+            rig.map(E0, Some(expiry), &peers).await;
+            rig.settle().await;
+            let withdrawn = || rig.states.lock().unwrap().last().unwrap().withdrawn;
+            assert_eq!(withdrawn(), hours < 0);
+            let _ = rig.runner.ask(Logout).await;
+            rig.settle().await;
+            assert!(withdrawn(), "the key ends in {hours} h");
+        }
+    }
 }
 
 /// A map held for a lock sync is stamped with the verdict when the sync ends, not when the map

@@ -74,10 +74,7 @@ impl Driver for Branch {
         h.epoch = h.epoch.next();
         h.epoch_tx.send_replace(h.epoch);
         h.env
-            .publish(Reset {
-                epoch: h.epoch,
-                blocked: false,
-            })
+            .publish(Reset { epoch: h.epoch })
             .await
             .expect("the bus is alive");
         h.write_time(None).await;

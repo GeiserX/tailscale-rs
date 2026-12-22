@@ -2217,16 +2217,18 @@ impl Device {
         self.runtime.re_stun().await.map_err(Into::into)
     }
 
-    /// The stable id of the selected exit node that advertises a default route, or `None` if none
-    /// is engaged (the equivalent of Go `tsnet`'s `Status.ExitNodeStatus.ID`).
+    /// The stable id of the selected exit node present in the netmap, or `None` if no exit node is
+    /// configured or the selector matches no current peer (the equivalent of Go `tsnet`'s
+    /// `Status.ExitNodeStatus.ID`, `ipn/ipnlocal/local.go:1592-1599`).
     ///
     /// This differs from [`exit_node`](Self::exit_node), which returns the *configured* selector:
-    /// it is `None` when no exit node is configured, the selector matches no current peer, or the
-    /// matched peer does not advertise a default route. It stays `Some` while the matched exit peer
-    /// is expired, unreachable (no disco key and no home DERP), or withheld due to a duplicate node
-    /// key; internet-bound traffic is dropped (fail-closed) until the peer recovers. Match the id
-    /// against [`Status::peers`](crate::Status::peers) (via [`status`](Self::status)) and inspect
-    /// [`StatusNode::expired`] / [`StatusNode::online`] to see whether the peer is currently usable.
+    /// it is `None` when no exit node is configured or the selector matches no current peer. It
+    /// stays `Some` whenever the matched exit peer is in the netmap — including while it advertises
+    /// no `/0`, is expired, unreachable (no disco key and no home DERP), or withheld due to a
+    /// duplicate node key; internet-bound traffic is dropped (fail-closed) until the peer is usable.
+    /// Match the id against [`Status::peers`](crate::Status::peers) (via [`status`](Self::status))
+    /// and inspect [`StatusNode::expired`] / [`StatusNode::online`] to see whether the peer is
+    /// currently usable.
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.runtime.active_exit_node()
     }

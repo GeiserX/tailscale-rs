@@ -1461,6 +1461,7 @@ impl Harness {
             silent_disco: false,
             withdrawn: false,
             self_key: None,
+            map: None,
         });
         self.env
             .publish(marker.clone())

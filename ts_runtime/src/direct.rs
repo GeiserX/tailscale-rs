@@ -4970,6 +4970,7 @@ mod tests {
             silent_disco: false,
             withdrawn: false,
             self_key: None,
+            map: None,
         });
         direct.ask(peers).await.unwrap();
         assert!(drain(stun) > 0, "the first peer starts a sweep");

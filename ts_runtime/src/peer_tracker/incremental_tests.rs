@@ -166,6 +166,7 @@ impl Rig {
                 map: Arc::new(map.clone()),
                 cache_ack: None,
                 legacy,
+                update: None,
             })
             .await
             .expect("tracker");

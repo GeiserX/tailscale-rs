@@ -786,6 +786,17 @@ impl Node {
     /// node (Go `tailcfg.CapabilityVersion` `peerCanProxyDNS`, introduced 2022-01-12 at V26).
     const PEER_CAN_PROXY_DNS: CapabilityVersion = CapabilityVersion::V26;
 
+    /// Whether this peer proxies DNS for nodes that use it as an exit node, by what it reports about
+    /// itself (Go v1.106.0 `ipn/ipnlocal/local.go:8399-8416`, `peerCanProxyDNS`).
+    ///
+    /// Like Go, this does not ask whether the proxy can be reached: it stays `true` for an
+    /// [`expired`](Self::expired) peer and for one without a peerAPI port, where
+    /// [`Node::peerapi_doh_addr`] is `None`. The host's resolver settings go by this, so that such an
+    /// exit node does not send names to the resolver of the local network.
+    pub fn can_proxy_dns(&self) -> bool {
+        !self.is_wireguard_only && (self.peerapi_dns_proxy || self.cap >= Self::PEER_CAN_PROXY_DNS)
+    }
+
     /// The base URL of this peer's IPv4 peerAPI DoH endpoint for exit-node DNS proxying, if it can
     /// proxy DNS. Returns e.g. `http://100.64.0.5:8080/dns-query`.
     ///
@@ -810,13 +821,10 @@ impl Node {
     /// resolution to a selected exit node. `SocketAddr`'s `Display` is `ip:port`, so
     /// `peerapi_doh_url` formats to `http://<ip>:<port>/dns-query` over this.
     pub fn peerapi_doh_addr(&self) -> Option<SocketAddr> {
-        if self.is_wireguard_only || self.expired {
+        if !self.can_proxy_dns() || self.expired {
             return None;
         }
         let port = self.peerapi_port?;
-        if !(self.peerapi_dns_proxy || self.cap >= Self::PEER_CAN_PROXY_DNS) {
-            return None;
-        }
         Some(SocketAddr::new(
             IpAddr::V4(self.tailnet_address.ipv4.addr()),
             port,
