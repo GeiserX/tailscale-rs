@@ -68,12 +68,13 @@ pub(crate) fn system_client(options: &ts_control::PortMapperOptions) -> Arc<dyn 
 }
 
 /// The driver's handle, held by the direct manager: synchronous invalidation on rebind, kicks,
-/// and the `only-tcp-443` switch.
+/// and the `only-tcp-443` and UPnP switches.
 #[derive(Clone)]
 pub(crate) struct PortmapHandle {
     mapper: Arc<dyn PortMapper>,
     kick: Arc<Notify>,
     only_tcp_443: Arc<AtomicBool>,
+    upnp_disabled: Arc<AtomicBool>,
 }
 
 impl PortmapHandle {
@@ -82,6 +83,7 @@ impl PortmapHandle {
             mapper,
             kick: Arc::new(Notify::new()),
             only_tcp_443: Arc::new(AtomicBool::new(false)),
+            upnp_disabled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -112,6 +114,18 @@ impl PortmapHandle {
             self.mapper.disable(DisableReason::OnlyTcp443);
         } else {
             self.mapper.enable();
+            self.kick();
+        }
+    }
+
+    /// Control's `debug-disable-upnp`: on, a UPnP mapping is withdrawn and UPnP is no longer
+    /// tried; off again, it is. Either way a new round looks for a mapping with what is left. Go
+    /// reads the knob live, on each probe and create (`net/portmapper/portmapper.go:943`,
+    /// `net/portmapper/upnp.go:473`).
+    pub(crate) fn set_upnp_disabled(&self, off: bool) {
+        if self.upnp_disabled.swap(off, Ordering::SeqCst) != off {
+            tracing::info!(disabled = off, "control changed whether UPnP is used");
+            self.mapper.set_upnp_enabled(!off);
             self.kick();
         }
     }
@@ -377,12 +391,27 @@ pub(crate) mod tests {
         gate_reads: AtomicUsize,
         /// The budget of the last close, in milliseconds.
         close_budget_ms: AtomicUsize,
+        /// What UPnP was set to, in order.
+        upnp: std::sync::Mutex<Vec<bool>>,
     }
 
     /// A [`PortMapper`] that counts the driver's calls.
-    struct Counting {
+    pub(crate) struct Counting {
         inner: Arc<dyn PortMapper>,
         calls: Arc<Calls>,
+    }
+
+    impl Counting {
+        pub(crate) fn new(inner: Arc<dyn PortMapper>) -> Self {
+            Self {
+                inner,
+                calls: Arc::default(),
+            }
+        }
+
+        pub(crate) fn upnp_calls(&self) -> Vec<bool> {
+            self.calls.upnp.lock().unwrap().clone()
+        }
     }
 
     impl PortMapper for Counting {
@@ -411,6 +440,10 @@ pub(crate) mod tests {
         }
         fn enable(&self) {
             self.inner.enable();
+        }
+        fn set_upnp_enabled(&self, enabled: bool) {
+            self.calls.upnp.lock().unwrap().push(enabled);
+            self.inner.set_upnp_enabled(enabled);
         }
         fn expire_if_due(&self) -> bool {
             self.inner.expire_if_due()

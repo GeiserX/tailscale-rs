@@ -1236,20 +1236,31 @@ impl MagicSock {
     /// failed nothing is bound, sends and receives wait, and the next link change tries again, as
     /// in Go. Either way the error is returned so the caller can log/retry.
     pub async fn rebind(&self) -> Result<(), Error> {
+        self.rebind_on(None).await
+    }
+
+    /// [`rebind`](Self::rebind) on `port`, not on the current one; `0` is a port that the OS picks
+    /// (Go `SetPreferredPort`, `wgengine/magicsock/magicsock.go:2862-2873`). A later `rebind` keeps
+    /// the port that this one got.
+    pub async fn rebind_to_port(&self, port: u16) -> Result<(), Error> {
+        self.rebind_on(Some(port)).await
+    }
+
+    async fn rebind_on(&self, port: Option<u16>) -> Result<(), Error> {
         let one_at_a_time = self.rebinding.lock().await;
         if *one_at_a_time == Rebinding::Closed {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
-        // Re-bind the same local port so our advertised endpoint stays stable; fall back to an
-        // ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
+        // Re-bind the same local port, unless another is asked for, so our advertised endpoint stays
+        // stable; fall back to an ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
         // family choice `bind` uses.
-        let current_port = lock(&self.bound_addr).port();
+        let prefer_port = port.unwrap_or_else(|| lock(&self.bound_addr).port());
         let want_v6 = self.enable_ipv6;
         let reuse_port = lock(&self.connected).enabled();
         let new_sock = if reuse_port {
             // `SO_REUSEPORT`: the same port binds beside the old socket, so the swap needs no gap
             // and the old socket keeps serving until the new one is published.
-            match rebind_socket(current_port, want_v6, true).await {
+            match rebind_socket(prefer_port, want_v6, true).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(error = %e, "rebind: re-bind failed, keeping existing socket");
@@ -1271,7 +1282,7 @@ impl MagicSock {
             if self.bind_fails.load(Ordering::Relaxed) {
                 return Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into());
             }
-            match rebind_socket(current_port, want_v6, false).await {
+            match rebind_socket(prefer_port, want_v6, false).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(
@@ -14518,6 +14529,37 @@ mod tests {
         // Same port: the old socket is closed before the port is bound again, so the advertised
         // endpoint survives the rebind.
         assert_eq!(after.port(), port_before, "a rebind keeps its port");
+    }
+
+    /// Go `SetPreferredPort`: the socket moves to the port asked for, `0` drops the current port,
+    /// and a later rebind keeps what it finds. Also with connected sockets, where the old socket is
+    /// still open while the new one binds.
+    #[tokio::test]
+    async fn rebind_to_port_moves_the_socket() {
+        for connected_sockets in [false, cfg!(unix)] {
+            let settings = crate::connected::Settings {
+                connected_sockets,
+                ..Default::default()
+            };
+            let sock = MagicSock::bind_with(
+                localhost(),
+                DiscoPrivateKey::random(),
+                ts_keys::NodePrivateKey::random().public_key(),
+                settings,
+            )
+            .await
+            .unwrap();
+            let port = || sock.local_addr().unwrap().port();
+            let first = port();
+
+            sock.rebind_to_port(0).await.unwrap();
+            let random = port();
+            assert!(random != first && random != 0);
+            sock.rebind().await.unwrap();
+            assert_eq!(port(), random);
+            sock.rebind_to_port(first).await.unwrap();
+            assert_eq!(port(), first);
+        }
     }
 
     /// A close frees the port while a receive is parked and other callers hold the socket, and

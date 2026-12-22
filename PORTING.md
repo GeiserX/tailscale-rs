@@ -2069,24 +2069,23 @@ instead of re-deriving it. The first is the residue of the `controlknobs` read t
 rows at the previous revision, and its tally **moved at this one**, because six of those seven
 rows were ported in the interval.
 
-- **The other nineteen `controlknobs` knobs, and the node attributes outside that struct**
+- **The other seventeen `controlknobs` knobs, and the node attributes outside that struct**
   (`control/controlknobs/controlknobs.go`; `tailcfg/nodecap/nodecap.go`) — **not applicable**, each
   for a reason this fork has already settled. Reading `Knobs` top to bottom against this tree gives
-  twenty-seven knobs in three groups, and the first two groups changed size at this revision. **Eight
+  twenty-seven knobs in three groups, and the first two groups changed size at this revision. **Ten
   are now honoured**, up from one: `CacheNetworkMaps` with `DisableCacheNetworkMaps` taking
   precedence (§A row 135), plus `ProbeUDPLifetime`, `PeerMTUEnable`, `SilentDisco` (#445), `ForceBackgroundSTUN` (#443),
-  `DisableDeltaUpdates` (#442), `DisableDNSForwarderTCPRetries` (#440) and `OneCGNAT` (#438) — the
+  `DisableDeltaUpdates` (#442), `DisableUPnP`, `RandomizeClientPort`,
+  `DisableDNSForwarderTCPRetries` (#440) and `OneCGNAT` (#438) — the
   last two of those with the caveats recorded in the rows above, which is why "honoured" here means
-  "read and acted on", not "ported cleanly". When this row was written, none of the twenty-seven had
-  a live target and was ignored. Two have one since: `DisableUPnP` and `RandomizeClientPort`, both
-  below. `disable-relay-client`, which upstream
+  "read and acted on", not "ported cleanly". None of the twenty-seven has a
+  live target and is ignored. `disable-relay-client`, which upstream
   reads directly in `magicsock` alongside `only-tcp-443`, is read here too. The remaining
-  nineteen had **no target here** then:
+  seventeen have **no target here**:
   - already §A rows, assessed there and not repeated: `DisableHostsFileUpdates` (132),
     `ForceRegisterMagicDNSIPv4Only` (133, *ported since*), `EmitRuntimeMetrics` (139), the four
     GRO/GSO knobs (140), `NeverGSOEqualTail` (141), `ScopeQuad100OnMacOS` (145).
-  - not applied: `DisableUPnP` (the port mapper has UPnP-IGD now, but the attribute is only parsed),
-    `LinuxForceIPTables` / `LinuxForceNfTables` (`ts_host_net` picks the backend itself).
+  - not applied: `LinuxForceIPTables` / `LinuxForceNfTables` (`ts_host_net` picks the backend itself).
   - no subsystem to switch: `AppCStoreRoutes` (the app connector keeps its learned routes in memory
     only), `DisableCaptivePortalDetection` (no captive-portal detection),
     `DisableSplitDNSWhenNoCustomResolvers` (an iOS battery optimisation with no macOS/Linux arm),
@@ -2097,11 +2096,6 @@ rows were ported in the interval.
     a Go channel discipline this actor-per-concern runtime does not reproduce.
   - `UserDialUseRoutes` — already a row of its own below (`UserDial` happy eyeballs), *not
     applicable* for the same reason: there is no `UserDial` here to route.
-  - `RandomizeClientPort` is the one that needs a sentence rather than a line, because it looked
-    applicable and was not. Upstream's knob makes magicsock bind `:0` *instead of a configured fixed
-    port* (`wgengine/userspace.go:836`). At this revision this fork had no configured fixed
-    port. It has one now, `Config::wireguard_listen_port`, so the knob has a target, and it is not
-    ported.
 
   Outside `Knobs`, the attributes with no counterpart here are the ones the §A table and the *no
   counterpart* list already cover: the daemon/GUI surfaces (`disable-web-client`,

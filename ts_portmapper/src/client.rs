@@ -468,7 +468,9 @@ impl<T: PxpTransport + 'static> Client<T> {
     ///
     /// Disabling UPnP aborts any in-flight UPnP mapping attempt, withdraws any active UPnP
     /// mapping, and schedules cleanup for orphaned UPnP rules without disturbing NAT-PMP or PCP.
+    /// `TS_DISABLE_UPNP` keeps UPnP off whatever this says (Go `net/portmapper/upnp.go:473`).
     pub fn set_upnp_enabled(&self, enabled: bool) {
+        let enabled = enabled && !ts_disable_upnp_env();
         let cleanup = {
             let mut st = self.state();
             let (publish, cleanup) = st.set_upnp_enabled(enabled);
@@ -1489,6 +1491,8 @@ pub trait PortMapper: Send + Sync + 'static {
     fn disable(&self, why: DisableReason);
     /// See [`Client::enable`].
     fn enable(&self);
+    /// See [`Client::set_upnp_enabled`]. A mapper without UPnP has nothing to do.
+    fn set_upnp_enabled(&self, _enabled: bool) {}
     /// See [`Client::expire_if_due`].
     fn expire_if_due(&self) -> bool;
     /// See [`Client::schedule`].
@@ -1531,6 +1535,9 @@ impl<T: PxpTransport + 'static> PortMapper for Client<T> {
     }
     fn enable(&self) {
         Client::enable(self);
+    }
+    fn set_upnp_enabled(&self, enabled: bool) {
+        Client::set_upnp_enabled(self, enabled);
     }
     fn expire_if_due(&self) -> bool {
         Client::expire_if_due(self)
