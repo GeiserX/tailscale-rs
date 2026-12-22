@@ -20,14 +20,14 @@ use noise_protocol::{CipherState, DH, HandshakeStateBuilder, U8Array as _, patte
 use noise_rust_crypto::{Blake2s, X25519};
 use serde_json::{Value, json};
 use tailscale::{
-    CertError, DeviceState, ServeConfig, ServeTarget, ServiceMode,
-    tsnet::{FunnelOptions, Server},
+    CertError, DeviceState, RegistrationError, ServeConfig, ServeTarget, ServiceMode, Status,
+    tsnet::{Error, FunnelOptions, Server},
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
     sync::watch,
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 use ts_control_noise::ChaCha20Poly1305BigEndian;
 
@@ -39,6 +39,8 @@ enum Answer {
     /// A login URL. The follow-up request then waits for another answer.
     LoginUrl,
     Refusal,
+    /// HTTP 500, which says nothing about the login.
+    Failure,
     /// Success, but the network map does not come yet.
     Login,
     /// Success, and the network map.
@@ -194,9 +196,14 @@ async fn respond(
         let ready = |answer: &Answer| match answer {
             Answer::Silence => false,
             Answer::LoginUrl => !follow_up,
-            Answer::Refusal | Answer::Login | Answer::Accept => true,
+            Answer::Refusal | Answer::Failure | Answer::Login | Answer::Accept => true,
         };
         let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
+        if answer == Some(Answer::Failure) {
+            let mut response = Response::new(reply);
+            *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+            return Ok(response);
+        }
         let mut response = json!({
             "User": {"ID": 1},
             "Login": {"ID": 2, "Provider": "", "LoginName": ""},
@@ -310,6 +317,26 @@ async fn all_wait(server: &Server, calls: &mut JoinSet<End>) {
     assert_eq!(calls.try_join_next().map(Result::unwrap), None);
 }
 
+type Up = JoinHandle<Result<Status, Error>>;
+
+/// `Server::up` without a time limit, on its own task.
+fn up_task(server: &Arc<Server>) -> Up {
+    let server = server.clone();
+    tokio::spawn(async move { server.up(None).await })
+}
+
+async fn end_of(up: Up) -> Result<Status, Error> {
+    let end = tokio::time::timeout(Duration::from_secs(10), up).await;
+    end.expect("`up` ends").unwrap()
+}
+
+fn registration(error: Error) -> RegistrationError {
+    match error {
+        Error::Registration(error) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn listen_calls_wait_until_the_node_is_up() {
     // SAFETY: this is the only test of this program, and no other thread runs yet.
@@ -333,14 +360,10 @@ fn listen_calls_wait_until_the_node_is_up() {
         all_wait(&server, &mut calls).await;
         answer.send_replace(Answer::Login);
         reaches(&server, |state| *state == DeviceState::Connecting).await;
-        let up = tokio::spawn({
-            let server = server.clone();
-            async move { server.up(None).await }
-        });
+        let up = up_task(&server);
         all_wait(&server, &mut calls).await;
         answer.send_replace(Answer::Accept);
-        let up = tokio::time::timeout(Duration::from_secs(10), up).await;
-        let status = up.expect("the node is up").unwrap().unwrap();
+        let status = end_of(up).await.expect("the node is up");
         assert!(status.self_node.is_some(), "the status has the addresses");
         let [tls, funnel, service] = ends(calls).await;
         if cfg!(feature = "acme") {
@@ -356,6 +379,31 @@ fn listen_calls_wait_until_the_node_is_up() {
         for end in ends(calls).await {
             assert!(end.contains("no such key"), "{end}");
         }
+
+        // Control has a passing failure. `up` and the calls wait for a later attempt.
+        let (server, mut calls) = listen(&answer).await;
+        let up = up_task(&server);
+        answer.send_replace(Answer::Failure);
+        reaches(&server, |state| {
+            matches!(state, DeviceState::Failed(RegistrationError::Control(_)))
+        })
+        .await;
+        all_wait(&server, &mut calls).await;
+        answer.send_replace(Answer::Accept);
+        end_of(up).await.expect("the node is up");
+        ends(calls).await;
+
+        // A person has to log in: `up` hands over the URL. A refusal ends it too.
+        let (server, calls) = listen(&answer).await;
+        answer.send_replace(Answer::LoginUrl);
+        let error = end_of(up_task(&server)).await.expect_err("nobody is there");
+        let url = "https://login.example/a/1".parse().unwrap();
+        assert_eq!(registration(error), RegistrationError::NeedsLogin(url));
+        answer.send_replace(Answer::Refusal);
+        ends(calls).await;
+        let error = end_of(up_task(&server)).await.expect_err("a refusal");
+        let refused = RegistrationError::AuthRejected("no such key".into());
+        assert_eq!(registration(error), refused);
 
         // The device stops.
         let (server, mut calls) = listen(&answer).await;
