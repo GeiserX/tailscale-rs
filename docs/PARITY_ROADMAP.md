@@ -168,7 +168,7 @@ purpose.
 
 Still open from earlier docs and beads: capability-sourced (`cap:`) ACL rules never match
 (`ts_dataplane/src/lib.rs:674-675`, also `ts_runtime/src/peerapi_doh.rs:444`), a jailed peer gets the
-ordinary ACL (`is_jailed` is decoded at `ts_control_serde/src/node.rs:267` and used nowhere), per-peer
+ordinary ACL (`is_jailed` is decoded at `ts_control_serde/src/node.rs:267` and used nowhere; done since), per-peer
 masquerade addresses are never applied (`ts_runtime/src/peerapi.rs:349-351`), a TSMP ping gets no pong
 (`ts_dataplane/src/lib.rs:805-815`, where Go accepts TSMP outright at `wgengine/filter/filter.go:551-552`),
 the egress queue is still unbounded (`ts_runtime/src/dataplane.rs:115`, `:141`), the node does not answer

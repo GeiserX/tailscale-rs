@@ -16,6 +16,7 @@
 )]
 mod control;
 mod derp;
+mod jailed;
 mod nodes;
 #[cfg(feature = "ssh")]
 mod ssh;
