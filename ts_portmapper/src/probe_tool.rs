@@ -1,15 +1,20 @@
-//! The `--portmap-probe` diagnostic: validate NAT-PMP/PCP in a deployment's real launch context
-//! without touching the node.
+//! The `--portmap-probe` diagnostic: validate NAT-PMP, PCP and UPnP-IGD in a deployment's real
+//! launch context without touching the node.
 //!
 //! It binds a dedicated, receive-only test socket on the gateway's self address (never the node's
-//! port, never 41641/41642), probes both protocols, then for each requested protocol in turn maps
+//! port, never 41641/41642), probes the requested protocols, then for each requested protocol in turn maps
 //! the test port, optionally holds the mapping open while counting inbound datagrams (length and
 //! source only, never the payload, never a reply), and deletes it. If the router grants a lease no
 //! longer than the hold, the mapping is renewed every half lease during the hold. Total time is
 //! bounded by the gateway wait (at most 120 s) and the hold (at most 600 s) plus a few 250 ms
-//! exchanges. An interrupt is checked before each map and during the hold: it skips the remaining
-//! maps, and the delete for anything sent still runs. The default lease is 120 s, so even a
-//! crashed probe leaves at most a 120 s request behind.
+//! exchanges, and for UPnP a few seconds of HTTP requests per device that answers and one 5 s wait
+//! before a second clean-up when a device did not answer a request. An interrupt is
+//! checked before each map and during the hold: it skips the remaining maps, and the delete for
+//! anything sent still runs. The default lease is 120 s, so even a crashed probe leaves at most a
+//! 120 s request behind. The exception is a UPnP router that accepts only permanent rules
+//! (`lease=permanent` in the output): there a crashed probe leaves the rule in place. A UPnP rule the
+//! probe could not clean up is reported as `cleanup proto=upnp result=unresolved`, and the exit code
+//! is not 0.
 //!
 //! Output is stable `key=value` lines on the given writer. It may contain the router's public
 //! address: never commit it.
@@ -28,6 +33,7 @@ use crate::{
     Gateway, GatewayCap, LookupError, NetGen, PolicyHandle, PxpTransport,
     gateway::{GatewayLookup, GatewayOverride, SystemLookup},
     oneshot::{self, MapError, Mapping, Proto, ProtoSet, Rule},
+    upnp,
 };
 
 /// Ports the test socket may never use: Go's and this runner's default node ports.
@@ -42,6 +48,13 @@ pub const MAX_HOLD: Duration = Duration::from_secs(600);
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
 /// How often the gateway lookup is retried while waiting.
 const WAIT_POLL: Duration = Duration::from_secs(1);
+/// How long after the first clean-up a UPnP rule that may still appear is checked again, as the node
+/// does.
+const RECHECK_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    crate::owned::UNCONFIRMED_RECHECK_DELAY
+};
 /// At most this many per-datagram `inbound` lines are printed per hold.
 const MAX_INBOUND_LINES: usize = 1000;
 /// At most this many distinct sources are listed per hold.
@@ -50,8 +63,10 @@ const MAX_SOURCES: usize = 32;
 /// What to probe.
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
-    /// Protocols to map, each separately.
+    /// NAT-PMP and PCP: the ones to map, each separately.
     pub protos: ProtoSet,
+    /// Also map over UPnP-IGD, after `protos`.
+    pub upnp: bool,
     /// The test socket's port; 0 for an ephemeral one.
     pub test_port: u16,
     /// Requested lease in seconds (1..=7200).
@@ -71,6 +86,7 @@ impl Default for ProbeOptions {
     fn default() -> Self {
         Self {
             protos: ProtoSet::BOTH,
+            upnp: false,
             test_port: 0,
             lifetime: DEFAULT_LIFETIME,
             hold: Duration::ZERO,
@@ -88,7 +104,7 @@ impl ProbeOptions {
 
     /// Check the options; the error says what is wrong.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.protos.pmp && !self.protos.pcp {
+        if !self.protos.pmp && !self.protos.pcp && !self.upnp {
             return Err("no protocol selected".to_owned());
         }
         if self.forbidden(self.test_port) {
@@ -360,11 +376,11 @@ pub async fn run_with<T: PxpTransport>(
     };
     writeln!(out, "listen port={internal} self={}", g.self_ip).ok();
 
-    match oneshot::probe(t, opts.protos).await {
+    let upnp_metas = match oneshot::probe_with_upnp(t, opts.protos, opts.upnp).await {
         Ok(r) => {
             writeln!(
                 out,
-                "probe pmp={} pmp_epoch={} pmp_ext_ip={} pmp_result={} pcp={} pcp_result={} pcp_epoch={} errors={}",
+                "probe pmp={} pmp_epoch={} pmp_ext_ip={} pmp_result={} pcp={} pcp_result={} pcp_epoch={} upnp={} errors={}",
                 r.pmp,
                 opt(r.pmp_epoch),
                 opt(r.pmp_public_ip),
@@ -372,15 +388,17 @@ pub async fn run_with<T: PxpTransport>(
                 r.pcp,
                 opt(r.pcp_result),
                 opt(r.pcp_epoch),
+                r.upnp,
                 v(r.errors.join("; "))
             )
             .ok();
+            r.upnp_metas
         }
         Err(e) => {
             writeln!(out, "probe error={}", v(e)).ok();
             return 1;
         }
-    }
+    };
 
     let lifetime = NonZeroU32::new(opts.lifetime).unwrap_or(NonZeroU32::MIN);
     let mut cancel = std::pin::pin!(cancel);
@@ -494,6 +512,28 @@ pub async fn run_with<T: PxpTransport>(
             succeeded += 1;
         }
     }
+    if opts.upnp {
+        requested += 1;
+        if !interrupted {
+            interrupted = fired(&mut cancel).await;
+        }
+        if interrupted {
+            writeln!(out, "map proto=upnp result=skipped err=interrupted").ok();
+        } else if run_upnp(
+            opts,
+            t,
+            &upnp_metas,
+            internal,
+            lifetime,
+            &mut listener,
+            &mut cancel,
+            out,
+        )
+        .await
+        {
+            succeeded += 1;
+        }
+    }
 
     let code = if succeeded == requested {
         0
@@ -508,6 +548,176 @@ pub async fn run_with<T: PxpTransport>(
     )
     .ok();
     code
+}
+
+/// A UPnP rule the router may still hold.
+struct Leftover {
+    service: upnp::ServiceEndpoint,
+    port: NonZeroU16,
+    /// Asked for without a lease: it does not go away by itself.
+    permanent: bool,
+}
+
+/// Map, hold and delete over UPnP-IGD on the first of `metas` that grants the port. Returns whether
+/// the port was mapped and no rule of the probe can be left on any of the routers.
+#[allow(clippy::too_many_arguments)]
+async fn run_upnp<T: PxpTransport>(
+    opts: &ProbeOptions,
+    t: &T,
+    metas: &[upnp::DiscoResponse],
+    internal: NonZeroU16,
+    lifetime: NonZeroU32,
+    listener: &mut crate::ProbeListener,
+    cancel: &mut Pin<&mut impl Future<Output = ()>>,
+    out: &mut dyn Write,
+) -> bool {
+    // Creates that were sent and not refused: the router may hold a rule for each.
+    let unsettled = std::sync::Mutex::new(Vec::<Leftover>::new());
+    let lock = || unsettled.lock().unwrap_or_else(|p| p.into_inner());
+    let mapped = oneshot::map_upnp_with_evidence(
+        t,
+        internal,
+        lifetime,
+        None,
+        metas,
+        None,
+        &mut || {},
+        &mut |service, port, permanent| {
+            let mut sent = lock();
+            match sent
+                .iter_mut()
+                .find(|l| l.service == *service && l.port == port)
+            {
+                Some(known) => known.permanent |= permanent,
+                None => sent.push(Leftover {
+                    service: service.clone(),
+                    port,
+                    permanent,
+                }),
+            }
+        },
+        &mut |service, port| lock().retain(|l| !(l.service == *service && l.port == port)),
+    )
+    .await;
+    let requested = opts.lifetime;
+    let mut leftovers = std::mem::take(&mut *lock());
+    match &mapped {
+        Ok(Mapping {
+            external,
+            upnp: Some(owner),
+            ..
+        }) => {
+            let lease = upnp_lease(owner.permanent, requested);
+            writeln!(out, "map proto=upnp internal={internal} requested_lifetime={requested} result=ok external={external} lease={lease} epoch=- err=-").ok();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let (result, err) = match e {
+                MapError::NoServices { malformed } => ("timeout", malformed.clone()),
+                e => ("error", Some(e.to_string())),
+            };
+            writeln!(out, "map proto=upnp internal={internal} requested_lifetime={requested} result={result} external=- lease=- epoch=- err={}", opt(err)).ok();
+        }
+    }
+    let is_mapped = mapped.is_ok();
+    let mut undeleted = None;
+    if let Ok(mapping) = mapped {
+        if !opts.hold.is_zero() {
+            // The lease is the requested one or permanent, so it outlasts the hold: no renewal.
+            Hold {
+                t,
+                rule: &Rule::Upnp { internal },
+                lifetime,
+                mapping: mapping.clone(),
+                renewals: 0,
+            }
+            .run(listener, opts.hold, cancel, out)
+            .await;
+        }
+        if let (Some(owner), Some(port)) = (mapping.upnp, NonZeroU16::new(mapping.external.port()))
+        {
+            let deadline = tokio::time::Instant::now() + upnp::SOAP_TIMEOUT;
+            let r = oneshot::delete_upnp(t, &owner.service, port, deadline).await;
+            if r.is_err() {
+                undeleted = Some(Leftover {
+                    service: owner.service,
+                    port,
+                    permanent: owner.permanent,
+                });
+            }
+            writeln!(out, "delete proto=upnp {}", upnp_delete_result(r)).ok();
+        }
+    }
+    // A create whose answer was lost: delete the rule only if the router says that it is ours. The
+    // router may install it after this check, so what was not deleted is checked once more later.
+    delete_leftovers(t, internal, &mut leftovers, false, out).await;
+    leftovers.extend(undeleted);
+    if !leftovers.is_empty() {
+        tokio::time::sleep(RECHECK_DELAY).await;
+        delete_leftovers(t, internal, &mut leftovers, true, out).await;
+    }
+    for left in &leftovers {
+        let lease = upnp_lease(left.permanent, requested);
+        writeln!(
+            out,
+            "cleanup proto=upnp result=unresolved external_port={} lease={lease}",
+            left.port
+        )
+        .ok();
+    }
+    is_mapped && leftovers.is_empty()
+}
+
+/// Delete the rules of `leftovers` that the router says are ours, and keep the ones it gave no clear
+/// answer for. The router's word that there is none counts only in the `last` check. A rule that the
+/// router installs after that check is not seen, and can stay on the router.
+async fn delete_leftovers<T: PxpTransport>(
+    t: &T,
+    internal: NonZeroU16,
+    leftovers: &mut Vec<Leftover>,
+    last: bool,
+    out: &mut dyn Write,
+) {
+    for left in std::mem::take(leftovers) {
+        let deadline = tokio::time::Instant::now() + upnp::SOAP_TIMEOUT;
+        let r = oneshot::verify_and_delete_upnp_unconfirmed(
+            t,
+            &left.service,
+            left.port,
+            internal,
+            &[],
+            deadline,
+        )
+        .await;
+        let found = matches!(r, Ok(upnp::VerifyOutcome::Deleted));
+        let settled = found || (last && r.is_ok());
+        writeln!(
+            out,
+            "delete proto=upnp unconfirmed=true recheck={last} found={found} {}",
+            upnp_delete_result(r.map(|_| ()))
+        )
+        .ok();
+        if !settled {
+            leftovers.push(left);
+        }
+    }
+}
+
+/// The `lease` value of a UPnP rule.
+fn upnp_lease(permanent: bool, requested: u32) -> String {
+    if permanent {
+        "permanent".to_owned()
+    } else {
+        requested.to_string()
+    }
+}
+
+/// The outcome half of a UPnP `delete` line.
+fn upnp_delete_result(r: Result<(), MapError>) -> String {
+    match r {
+        Ok(()) => "sent=ok reply=ok".to_owned(),
+        Err(e) => format!("sent=err err={} reply=-", v(e)),
+    }
 }
 
 /// A mapping held open during the hold window.

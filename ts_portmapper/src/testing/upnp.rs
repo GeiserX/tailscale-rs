@@ -22,6 +22,7 @@ use super::{FakeRouter, ManualClock, RouterOptions, ScriptedLookup, TestCap, Tes
 use crate::{
     Client, Config, Gateway, PolicyHandle,
     oneshot::{Proto, ProtoSet},
+    probe_tool::{ProbeOptions, run_with},
     upnp::{self, LocationUrl},
 };
 
@@ -3130,4 +3131,257 @@ async fn set_upnp_enabled_rapid_toggle_cleans_up_and_remaps() {
 
     pxp_router.shutdown().await;
     upnp_srv.shutdown();
+}
+
+/// Run the one-shot probe over UPnP only, against a WANIPConnection:1 service with `answer`.
+async fn run_upnp_probe(hold: Duration, answer: SoapHandler) -> (i32, String) {
+    run_upnp_probe_on(hold, vec![answer]).await
+}
+
+/// [`run_upnp_probe`] against one device per answer, discovered in that order.
+async fn run_upnp_probe_on(hold: Duration, answers: Vec<SoapHandler>) -> (i32, String) {
+    // Discovery sorts by USN, descending.
+    let usn = |n| {
+        let id = 9 - n;
+        format!("uuid:probe{id}::urn:schemas-upnp-org:device:InternetGatewayDevice:1")
+    };
+    let mut servers = Vec::new();
+    for (n, answer) in answers.into_iter().enumerate() {
+        let control = HashMap::from([("/ctl/IPConn".to_owned(), answer)]);
+        servers.push(FakeUpnpServer::start(TEST_ROOT_DESC.to_owned(), usn(n), control).await);
+    }
+    let ssdp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let ssdp_addr = ssdp.local_addr().unwrap();
+    let replies: Vec<String> = servers
+        .iter()
+        .enumerate()
+        .map(|(n, server)| {
+            format!(
+                "HTTP/1.1 200 OK\r\n\
+                 ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+                 USN: {}\r\n\
+                 Location: http://127.0.0.1:{}/rootDesc.xml\r\n\r\n",
+                usn(n),
+                server.http_port
+            )
+        })
+        .collect();
+    let answering = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let mut answered = false;
+        while let Ok((_, src)) = ssdp.recv_from(&mut buf).await {
+            if !std::mem::replace(&mut answered, true) {
+                for reply in &replies {
+                    ssdp.send_to(reply.as_bytes(), src).await.unwrap();
+                }
+            }
+        }
+    });
+    let router = FakeRouter::start(RouterOptions::default()).await.unwrap();
+    let gateway = Gateway {
+        self_ip: Ipv4Addr::LOCALHOST,
+        ..test_gw()
+    };
+    let cap = TestCap::new(gateway, &router, PolicyHandle::new(true));
+    cap.set_upnp_ssdp(Some(ssdp_addr));
+    let opts = ProbeOptions {
+        protos: ProtoSet {
+            pmp: false,
+            pcp: false,
+        },
+        upnp: true,
+        hold,
+        ..ProbeOptions::default()
+    };
+    let mut out = Vec::new();
+    let code = run_with(&opts, &*cap, "discovered", std::future::pending(), &mut out).await;
+    // Only UPnP was asked for, so nothing went to the NAT-PMP/PCP port.
+    assert!(router.requests().is_empty());
+    router.shutdown().await;
+    answering.abort();
+    for server in servers {
+        server.shutdown();
+    }
+    (code, String::from_utf8(out).unwrap())
+}
+
+/// The one-shot probe maps its test port over UPnP, holds it and deletes that same rule.
+#[tokio::test]
+async fn probe_maps_holds_and_deletes_over_upnp() {
+    type Call = (String, Option<u16>);
+    let calls: Arc<Mutex<Vec<Call>>> = Arc::default();
+    let seen = calls.clone();
+    let (code, out) = run_upnp_probe(
+        Duration::from_millis(100),
+        Arc::new(move |action, body| {
+            seen.lock()
+                .unwrap()
+                .push((action.to_owned(), parse_xml_u16(body, "NewExternalPort")));
+            match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.42")),
+                // Only a permanent rule is accepted, and the output says so.
+                "AddPortMapping" if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") => {
+                    (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+                }
+                "AddPortMapping" => (200, RESP_ADD_OK.to_owned()),
+                "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+                other => panic!("unexpected action {other}"),
+            }
+        }),
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    let calls = calls.lock().unwrap().clone();
+    let (_, port) = calls[2].clone();
+    let port = port.unwrap();
+    assert_eq!(
+        calls[1..],
+        [
+            ("AddPortMapping".to_owned(), Some(port)),
+            ("AddPortMapping".to_owned(), Some(port)),
+            ("DeletePortMapping".to_owned(), Some(port)),
+        ]
+    );
+    for want in [
+        " upnp=true ".to_owned(),
+        format!("result=ok external=198.51.100.42:{port} lease=permanent "),
+        "hold proto=upnp ".to_owned(),
+        "delete proto=upnp sent=ok reply=ok\n".to_owned(),
+        "done exit=0 mapped_and_deleted=1/1\n".to_owned(),
+    ] {
+        assert!(out.contains(&want), "{want:?} missing in:\n{out}");
+    }
+}
+
+/// When the answer to the create is lost, the probe deletes the rule only if it is ours.
+#[tokio::test]
+async fn probe_cleans_up_after_a_lost_upnp_answer() {
+    for (owner, ours) in [("127.0.0.1", true), ("192.168.1.99", false)] {
+        let created: Arc<Mutex<(Option<u16>, u16)>> = Arc::default();
+        let deleted: Arc<Mutex<Vec<Option<u16>>>> = Arc::default();
+        let (create, delete) = (created.clone(), deleted.clone());
+        let (code, out) = run_upnp_probe(
+            Duration::ZERO,
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.42")),
+                "AddPortMapping" => {
+                    *create.lock().unwrap() = (
+                        parse_xml_u16(body, "NewExternalPort"),
+                        parse_xml_u16(body, "NewInternalPort").unwrap(),
+                    );
+                    (0, String::new())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let (_, internal) = *create.lock().unwrap();
+                    (
+                        200,
+                        resp_specific_entry(internal, owner, "tailscale-portmap"),
+                    )
+                }
+                "DeletePortMapping" => {
+                    delete
+                        .lock()
+                        .unwrap()
+                        .push(parse_xml_u16(body, "NewExternalPort"));
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        )
+        .await;
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("map proto=upnp ") && out.contains("result=error"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "unconfirmed=true recheck=false found={ours} sent=ok reply=ok\n"
+            )),
+            "{out}"
+        );
+        let expected = if ours {
+            vec![created.lock().unwrap().0]
+        } else {
+            vec![]
+        };
+        assert_eq!(*deleted.lock().unwrap(), expected, "{out}");
+    }
+}
+
+/// A router that accepts only permanent rules and loses the answer to the create. `lookup` answers
+/// each question about the rule, given the test port and how many came before.
+fn loses_a_permanent_create(
+    lookup: impl Fn(u16, usize) -> (u16, String) + Send + Sync + 'static,
+    deletes: Arc<Mutex<usize>>,
+) -> SoapHandler {
+    let internal = Mutex::new(0);
+    let asked = Mutex::new(0);
+    Arc::new(move |action, body| match action {
+        "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.42")),
+        "AddPortMapping" if !body.contains("<NewLeaseDuration>0</NewLeaseDuration>") => {
+            (500, resp_fault(725, "OnlyPermanentLeasesSupported"))
+        }
+        "AddPortMapping" => {
+            *internal.lock().unwrap() = parse_xml_u16(body, "NewInternalPort").unwrap();
+            (0, String::new())
+        }
+        "GetSpecificPortMappingEntry" => {
+            let mut asked = asked.lock().unwrap();
+            *asked += 1;
+            lookup(*internal.lock().unwrap(), *asked - 1)
+        }
+        "DeletePortMapping" => {
+            *deletes.lock().unwrap() += 1;
+            (200, RESP_DEL_OK.to_owned())
+        }
+        other => panic!("unexpected action {other}"),
+    })
+}
+
+/// A rule that one device may have kept is a failure, and is named, although the next device mapped
+/// and deleted the port.
+#[tokio::test]
+async fn probe_fails_when_a_upnp_cleanup_is_unresolved() {
+    let silent = loses_a_permanent_create(|_, _| (0, String::new()), Arc::default());
+    let works: SoapHandler = Arc::new(|action, _| match action {
+        "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.43")),
+        "AddPortMapping" => (200, RESP_ADD_OK.to_owned()),
+        "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+        other => panic!("unexpected action {other}"),
+    });
+    let (code, out) = run_upnp_probe_on(Duration::ZERO, vec![silent, works]).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("result=ok external=198.51.100.43:"), "{out}");
+    assert!(
+        out.contains("delete proto=upnp sent=ok reply=ok\n"),
+        "{out}"
+    );
+    let unresolved: Vec<_> = out.lines().filter(|l| l.starts_with("cleanup ")).collect();
+    assert_eq!(unresolved.len(), 1, "{out}");
+    assert!(unresolved[0].starts_with("cleanup proto=upnp result=unresolved external_port="));
+    assert!(unresolved[0].ends_with(" lease=permanent"), "{out}");
+}
+
+/// A rule the router installs after the first clean-up is found and deleted by the second.
+#[tokio::test]
+async fn probe_deletes_a_upnp_rule_that_is_installed_late() {
+    let deletes = Arc::new(Mutex::new(0));
+    let late = loses_a_permanent_create(
+        |internal, before| match before {
+            0 => (500, resp_fault(714, "NoSuchEntryInArray")),
+            _ => (
+                200,
+                resp_specific_entry(internal, "127.0.0.1", "tailscale-portmap"),
+            ),
+        },
+        deletes.clone(),
+    );
+    let (_, out) = run_upnp_probe(Duration::ZERO, late).await;
+    assert_eq!(*deletes.lock().unwrap(), 1, "{out}");
+    for (recheck, found) in [(false, false), (true, true)] {
+        let line = format!("unconfirmed=true recheck={recheck} found={found} sent=ok reply=ok\n");
+        assert!(out.contains(&line), "{line} missing in:\n{out}");
+    }
+    assert!(!out.contains("unresolved"), "{out}");
 }

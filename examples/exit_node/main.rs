@@ -25,7 +25,7 @@
 //! direct-path recovery after link changes and refreshes the implicit exit DNS resolver
 //! from `/etc/resolv.conf` every 30 seconds. An explicit `--exit-dns` stays fixed.
 //!
-//! `--portmap-probe` runs a one-shot NAT-PMP/PCP check instead of the node, before any identity,
+//! `--portmap-probe` runs a one-shot NAT-PMP/PCP (or UPnP) check instead of the node, before any identity,
 //! state or control connection exists: it maps a dedicated test port on the LAN gateway, each
 //! protocol separately, optionally holds it open to count inbound datagrams, deletes it and exits
 //! (0: every protocol mapped and deleted, 2: some, 1: none or no usable gateway). Its output may
@@ -33,6 +33,7 @@
 //!
 //! ```sh
 //! cargo run --release --example exit_node -- --portmap-probe --portmap-hold 60
+//! cargo run --release --example exit_node -- --portmap-probe --portmap-proto upnp
 //! ```
 
 use std::{error::Error, net::SocketAddr, path::PathBuf, time::Duration};
@@ -119,13 +120,14 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     status_interval: u64,
 
-    /// Run the one-shot NAT-PMP/PCP probe on a dedicated test port and exit. Needs no state
+    /// Run the one-shot port-mapping probe on a dedicated test port and exit. Needs no state
     /// directory, keys or control connection. Refused when TS_DISABLE_PORTMAPPER is set, as Go's
     /// debug portmap is.
     #[arg(long)]
     portmap_probe: bool,
 
-    /// Probe: which protocols to map, each separately.
+    /// Probe: which protocols to map, each separately. `both` is NAT-PMP and PCP; UPnP-IGD is
+    /// probed only by `upnp`.
     #[arg(long, value_enum, default_value_t = PortmapProto::Both, requires = "portmap_probe")]
     portmap_proto: PortmapProto,
 
@@ -167,7 +169,7 @@ struct Args {
     #[arg(long, value_name = "GW[,SELF]")]
     portmap_gateway: Option<ts_portmapper::gateway::GatewayOverride>,
 
-    /// Turn the NAT port mapper (NAT-PMP/PCP) off. Equivalent to `TS_DISABLE_PORTMAPPER=1`.
+    /// Turn the NAT port mapper (NAT-PMP, PCP, UPnP) off. Equivalent to `TS_DISABLE_PORTMAPPER=1`.
     #[arg(long, conflicts_with = "portmap_probe")]
     no_portmapper: bool,
 
@@ -207,6 +209,7 @@ enum PortmapProto {
     Pmp,
     Pcp,
     Both,
+    Upnp,
 }
 
 impl Args {
@@ -214,9 +217,10 @@ impl Args {
     fn probe_options(&self) -> ts_portmapper::probe_tool::ProbeOptions {
         ts_portmapper::probe_tool::ProbeOptions {
             protos: ts_portmapper::oneshot::ProtoSet {
-                pmp: self.portmap_proto != PortmapProto::Pcp,
-                pcp: self.portmap_proto != PortmapProto::Pmp,
+                pmp: matches!(self.portmap_proto, PortmapProto::Pmp | PortmapProto::Both),
+                pcp: matches!(self.portmap_proto, PortmapProto::Pcp | PortmapProto::Both),
             },
+            upnp: self.portmap_proto == PortmapProto::Upnp,
             test_port: self.portmap_test_port,
             lifetime: self.portmap_lifetime,
             hold: Duration::from_secs(self.portmap_hold),
@@ -798,12 +802,19 @@ mod tests {
         ])
         .unwrap();
         let o = a.probe_options();
-        assert!(!o.protos.pmp && o.protos.pcp);
+        assert!(!o.protos.pmp && o.protos.pcp && !o.upnp);
         assert_eq!(o.hold, Duration::from_secs(60));
         assert_eq!(
             o.gateway_override.unwrap().self_ip,
             Some("192.168.1.20".parse().unwrap())
         );
+        let o = parse(&["--portmap-probe", "--portmap-proto", "upnp"])
+            .unwrap()
+            .probe_options();
+        assert!(o.upnp && !o.protos.pmp && !o.protos.pcp);
+        assert_eq!(o.validate(), Ok(()));
+        // Without a choice, UPnP stays off.
+        assert!(!parse(&["--portmap-probe"]).unwrap().probe_options().upnp);
         assert!(parse(&["--portmap-probe", "--portmap-gateway", "nope"]).is_err());
         // The hold must be shorter than the lifetime (default 120 s).
         let a = parse(&["--portmap-probe", "--portmap-hold", "120"]).unwrap();

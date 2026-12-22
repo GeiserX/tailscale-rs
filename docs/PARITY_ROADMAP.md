@@ -89,7 +89,7 @@ plane, R for the runtime facade), so a bead or a commit can cite one.
 | C16 | controlknobs reads 27 node attributes (`control/controlknobs/controlknobs.go:147-199`) | These have no Rust consumer: `randomize-client-port`, `disable-split-dns-when-no-custom-resolvers`, `user-dial-routes`, `disable-captive-portal-detection`, `force-register-magicdns-ipv4-only`, `emit-runtime-metrics` (`disable-skip-status-queue` is read since F2a; every knob is folded into `ts_control::ControlKnobs`, which nothing else reads yet) | minor | The other unconsumed knobs are host-OS ones (`disable-*-gro/gso`, NRPT, hosts file, iptables/nftables, `debug-disable-upnp`, `store-appc-routes`), a product decision for a user-space node. |
 | C17 | Legacy self-node `Capabilities` are folded into `CapMap` (`map.go:189-194`) | Done in F2a: `Node::from_self` adds each legacy entry to the self node's `cap_map` with no value, so node attributes and the control knobs (`ts_control::ControlKnobs`) read either encoding | done | Kept for the record. |
 | C18 | Hostinfo carries `ExitNodeID` from the selected exit node (`local.go:6715`, `:7219-7220`). This is capability version 122, which the declaration already covered at the audit date | Not found: `grep -rn 'exit_node_id:' ts_control/src ts_runtime/src src` is empty. `MapRequestBuilder` has no exit-node setter (`map_request_builder.rs:53-247`) | minor | A real overclaim of capability version 122. `set_exit_node` exists, so the data is there. |
-| C19 | Hostinfo `SSH_HostKeys` is filled when the SSH server runs, and `RemoteConfig`, `ShieldsUp`, `NoLogsNoSupport`, `BackendLogID` and `FrontendLogID` are sent (`tailcfg/tailcfg.go:868`, `:897`, `:907`) | `ssh_host_keys` is only ever `vec![]` (`src/lib.rs:2205`). `RemoteConfig` is absent from the serde struct (`ts_control_serde/src/host_info.rs`). The others are never set | minor | SSH host keys matter: this node serves SSH, so peers' `tailscale ssh` known-hosts get nothing from control. The others are product decisions. |
+| C19 | Hostinfo `SSH_HostKeys` is filled when the SSH server runs, and `RemoteConfig`, `ShieldsUp`, `NoLogsNoSupport`, `BackendLogID` and `FrontendLogID` are sent (`tailcfg/tailcfg.go:868`, `:897`, `:907`) | `SSH_HostKeys` is done: a running SSH server's keys go to control and leave when it stops. `RemoteConfig` is absent from the serde struct (`ts_control_serde/src/host_info.rs`). The others are never set | minor | The rest are product decisions. |
 | C22 | Dials plaintext port 80 first and races 443 after a delay (`controlhttp/client.go:290-303`). Honours an HTTP proxy from the environment (`client.go:80-84`) | One dial on the URL's scheme port (`ts_control/src/control_dialer.rs:207-221`). No proxy: `ts_http_util` connects "straight to the origin server" (`ts_http_util/src/client.rs:17`) | minor | Works against controlplane.tailscale.com. Fails behind an egress HTTP proxy and differs on networks that interfere with TLS. |
 | C23 | ACE (CONNECT-proxy) dial-plan candidates are dialed (`controlhttp/client.go:123-131`, `:397`, `:427`) | Parsed (`ts_control/src/dial_plan.rs:90-94`), then skipped (`control_dialer.rs:97-101`, `:165`) | minor | Recorded in code only until now. |
 | C24 | Seamless key renewal (126) | Partial since #935. A public login keeps polling with the committed key while waiting for authorization. Expiry or removal still withdraws the tunnel. | minor | The automatic reauthentication trigger is unchanged. Live re-signing after key rotation remains open (C2). |
@@ -140,8 +140,7 @@ refused, `control_runner.rs:1430`).
 | M19 | No WireGuard persistent keepalive anywhere. A grep for `PersistentKeepalive` over the whole Go tree finds 0 hits, and `wgengine/wgcfg/nmcfg` does not exist | The October snapshot enabled 25 s keepalives for every peer. The default is now off (`ts_control/src/config.rs`). | product-decision | Historical divergence tracked by `tsr-0hd2`. See the [live idle-dial result](IDLE-WEDGE-RESEARCH.md) and updated default. |
 | M25 | Static endpoints from config (`magicsock.go:1002`, `:1407`) and cloud-metadata public IPs (`magicsock.go:1373`) | Not found. A grep for `static_endpoints\|GetPublicIPs\|cloud_info` finds nothing | product-decision | A metadata query is an extra egress. |
 
-Still open from earlier docs and beads: the portmapper's UPnP-IGD half (`tsr-x4yg`; NAT-PMP and
-PCP are in `ts_portmapper`), the netmon OS backends (`tsr-7wrn`, `tsr-cnlh`; only
+Still open from earlier docs and beads: the netmon OS backends (`tsr-7wrn`, `tsr-cnlh`; only
 `ManualLinkMonitor` and `NoopLinkMonitor` exist, `ts_netmon/src/lib.rs:260`, `:297`), a full netcheck
 report (`tsr-dsjq`; `ts_netcheck/src` holds only `derp_latency.rs` and `https.rs`), the NoPath demand
 ping (`tsr-qc3o`, `sock.rs:2832-2836`), `disable-relay-client` (`tsr-re0d2b5d`), Mullvad and
@@ -295,7 +294,7 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-7wrn` | P2 | bug | open | tsr-doz6 slice b: Linux netlink LinkMonitor backend |
 | `tsr-cnlh` | P2 | bug | open | tsr-doz6 slice c: macOS PF_ROUTE LinkMonitor backend |
 | `tsr-re0d2b5d` | P2 | bug | open | Honour disable-relay-client instead of opening relay paths control switched off |
-| `tsr-x4yg` | P2 | bug | open | magicsock portmapper (EPIC): NAT-PMP and PCP done (`ts_portmapper`, `ts_runtime::portmap`); UPnP-IGD (phase 2) open, so UPnP-only routers stay on DERP |
+| `tsr-x4yg` | P2 | bug | done | magicsock portmapper (EPIC): NAT-PMP, PCP and UPnP-IGD (`ts_portmapper`, `ts_runtime::portmap`) |
 | `tsr-0h2` | P3 | feature | open | Daemon ask: SSH check-mode (HoldAndDelegate) round-trip |
 | `tsr-1rs` | P3 | task | open | harden flaky udp_forwarder_splices test (real-UDP round-trip on loaded CI) |
 | `tsr-3l78` | P3 | bug | open | magic-dns: DoH/DoT/HttpWireguard upstream resolvers parsed-then-dropped, encrypted-upstream split-DNS silently ignored |
@@ -454,8 +453,6 @@ Most recent wave:
   `tka_disable`, `src/lib.rs:1347-1403`). Still missing: add and remove keys, local disable, recovery
   AUMs, affected-sigs and wrap-preauth-key (2026-10-14 row C8), and the node's own `NodeKeySignature`
   on register (rows C1 to C3).
-- **UPnP-IGD port mapping** — NAT-PMP and PCP are done ([`ts_portmapper`](../ts_portmapper/src/lib.rs));
-  UPnP-IGD (SSDP discovery, SOAP mapping) is phase 2.
 - **App connector** — `4via6`-style application connectors.
 - **`4via6`** subnet-route encoding.
 - ~~**Serve get/set_serve_config + accept-loop runtime**~~: shipped. `Device::set_serve_config`
