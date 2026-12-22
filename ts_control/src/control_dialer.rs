@@ -2,6 +2,7 @@ use core::fmt::{Debug, Formatter};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -18,7 +19,10 @@ use ts_http_util::{BytesBody, Http2};
 use ts_keys::MachinePublicKey;
 use url::Url;
 
-use crate::{DialCandidate, DialMode, DialPlan, Error, Operation};
+use crate::{
+    DialCandidate, DialMode, DialPlan, Error, Operation,
+    tokio::control_tls::{self, ControlTls},
+};
 
 /// Caches the control server's Noise public key across connect races, as Go's `Direct`
 /// caches `serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
@@ -80,6 +84,9 @@ impl ControlKeyCache {
         .await
     }
 }
+
+/// Upper bound on the `/key` fetch before a dial. No candidate's own timeout covers it.
+const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Manages state for control dial plan and handles selection of successive dial candidates.
 pub struct ControlDialer {
@@ -333,47 +340,49 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        // All candidates use the same control hostname. Reuse the cached /key across races
-        // and share any in-flight fetch among concurrent candidates, matching Go's client-wide
-        // `serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
-        let control_key = &self.control_key;
+        // Go has the key before it dials, cached across races in its client-wide `serverNoiseKey`
+        // (`control/controlclient/direct.go:682-699,1719-1740`).
+        let control_key = self
+            .control_key
+            .get_or_fetch(url, allow_http_key_fetch)
+            .timeout(KEY_FETCH_TIMEOUT)
+            .await
+            .map_err(|_| Error::NetworkError(Operation::ConnectToControlServer))??;
+        let control_key = &control_key;
         self.dial_with(async |mode| {
             let io_error = |e: tokio::io::Error| {
                 tracing::debug!(error = %e, %host, port, ?mode, "dialing control");
                 Error::io_error(e, Operation::ConnectToControlServer)
             };
-            let conn = match &mode {
-                Some(DialMode::Ip(ip)) => ts_netns::connect_tcp(SocketAddr::new(*ip, port)).await,
-                Some(DialMode::Ace { host: ace_host, ip }) => {
-                    let upgrade_url = ace_upgrade_url(url)?;
-                    let stream = ace_dial(ace_host, *ip, &ace_target(&upgrade_url)?)
-                        .await
-                        .map_err(io_error)?;
-                    tracing::debug!(%ace_host, "control tunnel through ACE");
-                    return complete_with_key(
-                        url,
-                        &upgrade_url,
-                        machine_keys,
-                        stream,
-                        allow_http_key_fetch,
-                        control_key,
-                    )
-                    .await;
-                }
-                Some(DialMode::Dns) | None => ControlTcpDialer::UseDns.dial(host, port).await,
+            if let Some(DialMode::Ace { host: ace_host, ip }) = &mode {
+                let upgrade_url = ace_upgrade_url(url)?;
+                let stream = ace_dial(ace_host, *ip, &ace_target(&upgrade_url)?)
+                    .await
+                    .map_err(io_error)?;
+                tracing::debug!(%ace_host, "control tunnel through ACE");
+                let conn = open_ts2021(
+                    &upgrade_url,
+                    machine_keys,
+                    stream,
+                    control_key,
+                    ControlTls::Default,
+                )
+                .await?;
+                return finish(conn).await;
             }
-            .map_err(io_error)?;
-
-            tracing::debug!(remote_endpoint = ?conn.peer_addr(), "tcp connection to control");
-            complete_with_key(
-                url,
-                url,
-                machine_keys,
-                conn,
-                allow_http_key_fetch,
-                control_key,
-            )
-            .await
+            let conn = control_tls::staged(url, async |tls| {
+                let conn = match &mode {
+                    Some(DialMode::Ip(ip)) => {
+                        ts_netns::connect_tcp(SocketAddr::new(*ip, port)).await
+                    }
+                    _ => ControlTcpDialer::UseDns.dial(host, port).await,
+                }
+                .map_err(io_error)?;
+                tracing::debug!(remote_endpoint = ?conn.peer_addr(), ?tls, "tcp connection to control");
+                open_ts2021(url, machine_keys, conn, control_key, tls).await
+            })
+            .await?;
+            finish(conn).await
         })
         .await
     }
@@ -538,42 +547,28 @@ pub async fn complete_connection<Io>(
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    complete_with_key(
-        url,
-        url,
-        machine_keys,
-        stream,
-        allow_http_key_fetch,
-        &ControlKeyCache::default(),
-    )
-    .await
+    let control_key = crate::tokio::fetch_control_key(url, allow_http_key_fetch).await?;
+    let conn = open_ts2021(url, machine_keys, stream, &control_key, ControlTls::Default).await?;
+    finish(conn).await
 }
 
-/// `url` is the control URL the `/key` bootstrap uses. `upgrade_url` picks TLS or plain HTTP
-/// for `stream` and is where the ts2021 upgrade goes; it differs from `url` only through ACE.
-async fn complete_with_key<Io>(
-    url: &Url,
+/// Run the ts2021 upgrade and its Noise handshake over `stream`. `upgrade_url` picks TLS, with the key
+/// exchange `tls` names, or plain HTTP.
+async fn open_ts2021<Io>(
     upgrade_url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
-    allow_http_key_fetch: bool,
-    control_key: &ControlKeyCache,
-) -> Result<Http2<BytesBody>, Error>
+    control_key: &MachinePublicKey,
+    tls: ControlTls,
+) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static + use<Io>, Error>
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let h1_client = match upgrade_url.scheme() {
         "https" => {
-            let conn = ts_tls_util::connect(
-                ts_tls_util::server_name(upgrade_url)
-                    .ok_or_else(|| Error::InvalidUrl(upgrade_url.clone()))?,
-                stream,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "establishing tls connection");
-                Error::io_error(e, Operation::ConnectToControlServer)
-            })?;
+            let conn = control_tls::handshake(upgrade_url, stream, tls)
+                .await
+                .map_err(|e| Error::io_error(e, Operation::ConnectToControlServer))?;
             ts_http_util::http1::connect(conn).await?
         }
         "http" => ts_http_util::http1::connect(stream).await?,
@@ -582,28 +577,29 @@ where
             return Err(Error::InvalidUrl(upgrade_url.clone()));
         }
     };
-    let control_public_key = control_key.get_or_fetch(url, allow_http_key_fetch).await?;
-
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &crate::tokio::CONTROL_PROTOCOL_VERSION,
         &machine_keys.private,
-        &control_public_key,
+        control_key,
         CapabilityVersion::CURRENT,
     );
+    Ok(crate::tokio::upgrade_ts2021(upgrade_url, &init_msg, handshake, h1_client).await?)
+}
 
-    let conn = crate::tokio::upgrade_ts2021(upgrade_url, &init_msg, handshake, h1_client).await?;
+/// Read the server's early payload and start HTTP/2 over an open ts2021 connection.
+async fn finish(
+    conn: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+) -> Result<Http2<BytesBody>, Error> {
     let conn = crate::tokio::read_challenge_packet(conn).await?;
-
     let h2_conn = ts_http_util::http2::connect(conn).await?;
     tracing::debug!("http2 connection to control established");
-
     Ok(h2_conn)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::InternalErrorKind;
-    use std::{cell::RefCell, future::pending, time::Duration};
+    use std::{cell::RefCell, future::pending};
 
     use super::*;
 
@@ -857,11 +853,7 @@ mod tests {
         let control = url("https://user:sample@control.example/private?query=value");
         let upgrade = ace_upgrade_url(&control).unwrap();
         let keys = ts_keys::MachineKeyPair::new();
-        let control_key = ControlKeyCache::new_with(
-            control.clone(),
-            false,
-            ts_keys::MachinePrivateKey::random().public_key(),
-        );
+        let control_key = ts_keys::MachinePrivateKey::random().public_key();
         let (client, proxy) = tokio::io::duplex(4096);
         let request = async move {
             let mut lines = BufReader::new(proxy).lines();
@@ -875,7 +867,7 @@ mod tests {
             head.join("\n").to_ascii_lowercase()
         };
         let (conn, head) = tokio::join!(
-            complete_with_key(&control, &upgrade, &keys, client, false, &control_key),
+            open_ts2021(&upgrade, &keys, client, &control_key, ControlTls::Default),
             request,
         );
         assert!(conn.is_err(), "the proxy did not complete Noise");
@@ -1013,6 +1005,24 @@ mod tests {
         assert!(err.to_string().contains("too large"), "{err}");
     }
 
+    #[tokio::test]
+    async fn full_connect_next_offers_post_quantum_tls_first() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = url(&format!("https://{}", listener.local_addr().unwrap()));
+        let mut dialer = ControlDialer::with_key_cache(Arc::new(ControlKeyCache::new_with(
+            control.clone(),
+            false,
+            ts_keys::MachinePrivateKey::random().public_key(),
+        )));
+        let keys = ts_keys::MachineKeyPair::new();
+        let (conn, [first, second]) = tokio::join!(
+            dialer.full_connect_next(&control, &keys, false),
+            control_tls::tests::client_hello_lengths(listener),
+        );
+        assert!(conn.is_err());
+        assert!(first > 1184 && second < 1184, "{first}, then {second}");
+    }
+
     /// Every TCP dial path in `control_dialer` (UseDns, planned IP, planned DNS,
     /// `full_connect_next` IP candidate, and ACE with or without IP) must invoke
     /// `ts_netns::apply_underlay_bypass` so control traffic bypasses TUN exit-node routes
@@ -1026,7 +1036,10 @@ mod tests {
             SocketAddr::new(loopback, 18443),
             SocketAddr::new(FIRST, 18443),
             SocketAddr::new(loopback, 18444),
+            // Post-quantum TLS, then default TLS, for each.
             SocketAddr::new(SECOND, 19443),
+            SocketAddr::new(SECOND, 19443),
+            SocketAddr::new(loopback, 19443),
             SocketAddr::new(loopback, 19443),
             SocketAddr::new(FIRST, ACE_PORT),
             SocketAddr::new(loopback, ACE_PORT),
@@ -1073,8 +1086,13 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("intercepted"), "{err}");
 
-        // 4. full_connect_next: races planned DialMode::Ip, then falls back to DNS (127.0.0.1)
-        let mut dialer = ControlDialer::default();
+        // 4. full_connect_next: races planned DialMode::Ip, then falls back to DNS (127.0.0.1).
+        // The key is cached, so that no `/key` fetch dials too.
+        let mut dialer = ControlDialer::with_key_cache(Arc::new(ControlKeyCache::new_with(
+            url("https://127.0.0.1:19443"),
+            false,
+            ts_keys::MachinePrivateKey::random().public_key(),
+        )));
         dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(SECOND, 0)]));
         let keys = ts_keys::MachineKeyPair::new();
         let res = dialer
@@ -1234,7 +1252,12 @@ mod tests {
 
         let url = Url::parse(&format!("http://{addr}")).unwrap();
         let machine_keys = ts_keys::MachineKeyPair::new();
-        let mut dialer = ControlDialer::with_key_cache(Arc::new(ControlKeyCache::default()));
+        // Cached, so that the dial itself is refused and not the `/key` fetch before it.
+        let mut dialer = ControlDialer::with_key_cache(Arc::new(ControlKeyCache::new_with(
+            url.clone(),
+            true,
+            ts_keys::MachinePrivateKey::random().public_key(),
+        )));
 
         let err = dialer
             .full_connect_next(&url, &machine_keys, true)

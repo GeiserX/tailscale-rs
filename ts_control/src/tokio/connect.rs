@@ -9,7 +9,10 @@ use ts_keys::{MachineKeyPair, MachinePublicKey};
 use url::Url;
 use zerocopy::network_endian::U32;
 
-use crate::tokio::prefixed_reader::PrefixedReader;
+use crate::tokio::{
+    control_tls::{self, ControlTls},
+    prefixed_reader::PrefixedReader,
+};
 
 const CHALLENGE_MAGIC: [u8; 5] = [0xFF, 0xFF, 0xFF, b'T', b'S'];
 const HANDSHAKE_HEADER_KEY: &str = "X-Tailscale-Handshake";
@@ -156,18 +159,26 @@ pub async fn connect(
     machine_keys: &MachineKeyPair,
     allow_http_key_fetch: bool,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    let h1_client = connect_h1(control_url).await?;
+    let control_key = fetch_control_key(control_url, allow_http_key_fetch).await?;
+    connect_with_key(control_url, machine_keys, &control_key).await
+}
 
-    let control_public_key = fetch_control_key(control_url, allow_http_key_fetch).await?;
-
-    let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
-        &CONTROL_PROTOCOL_VERSION,
-        &machine_keys.private,
-        &control_public_key,
-        CapabilityVersion::CURRENT,
-    );
-
-    let conn = upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await?;
+async fn connect_with_key(
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+    control_key: &MachinePublicKey,
+) -> Result<Http2<BytesBody>, ConnectionError> {
+    let conn = control_tls::staged(control_url, async |tls| {
+        let h1_client = connect_ts2021_h1(control_url, tls).await?;
+        let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
+            &CONTROL_PROTOCOL_VERSION,
+            &machine_keys.private,
+            control_key,
+            CapabilityVersion::CURRENT,
+        );
+        upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await
+    })
+    .await?;
 
     // The early payload (challenge packet) is optional. The server may send
     // the magic prefix [FF FF FF 'T' 'S'] followed by a JSON challenge, or it
@@ -177,6 +188,31 @@ pub async fn connect(
 
     let h2_conn = ts_http_util::http2::connect(conn).await?;
     Ok(h2_conn)
+}
+
+/// [`connect_h1`] for the ts2021 upgrade, with the key exchange `tls` names for an `https` URL.
+async fn connect_ts2021_h1(
+    url: &Url,
+    tls: ControlTls,
+) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+    if url.scheme() == "http" {
+        return connect_h1(url).await;
+    }
+    // Every dial and TLS failure is worth a retry, as in `connect_h1`.
+    let io_error = |error: std::io::Error| {
+        tracing::debug!(%error, ?tls, "connecting to control");
+        ConnectionError::NetworkError
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Err(ConnectionError::Internal(InternalErrorKind::Url));
+    };
+    let conn = ts_netns::connect_tcp_host(host, port)
+        .await
+        .map_err(io_error)?;
+    let conn = control_tls::handshake(url, conn, tls)
+        .await
+        .map_err(io_error)?;
+    Ok(ts_http_util::http1::connect(conn).await?)
 }
 
 /// Connect an HTTP/1.1 client to the control server, using TLS for https://
@@ -254,12 +290,12 @@ pub async fn fetch_control_key(
 }
 
 #[tracing::instrument(skip_all, fields(%control_url, %init_msg), err)]
-pub async fn upgrade_ts2021(
+pub async fn upgrade_ts2021<C: ts_http_util::Client<EmptyBody>>(
     control_url: &Url,
     init_msg: &str,
     mut handshake: ts_control_noise::Handshake,
-    h1_client: impl ts_http_util::Client<EmptyBody>,
-) -> Result<impl AsyncRead + AsyncWrite + Unpin + 'static, ConnectionError> {
+    h1_client: C,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + 'static + use<C>, ConnectionError> {
     let ts2021_url = control_url.join("/ts2021")?;
 
     tracing::trace!(
@@ -424,6 +460,21 @@ mod tests {
         })
         .await
         .expect("loopback bootstrap");
+    }
+
+    /// Login and the one-off RPCs connect here, so it must prefer post-quantum TLS too.
+    #[tokio::test]
+    async fn connect_offers_post_quantum_tls_first() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        let keys = MachineKeyPair::new();
+        let control_key = ts_keys::MachinePrivateKey::random().public_key();
+        let (conn, [first, second]) = tokio::join!(
+            connect_with_key(&url, &keys, &control_key),
+            control_tls::tests::client_hello_lengths(listener),
+        );
+        assert!(conn.is_err());
+        assert!(first > 1184 && second < 1184, "{first}, then {second}");
     }
 
     // The `insecure-keyfetch` build feature forces http unconditionally; these scheme-policy tests

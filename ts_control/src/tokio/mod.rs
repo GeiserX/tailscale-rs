@@ -40,6 +40,7 @@ pub use tka_sync::{
 
 mod client;
 mod connect;
+pub(crate) mod control_tls;
 #[cfg(test)]
 mod fake_control;
 mod fold;

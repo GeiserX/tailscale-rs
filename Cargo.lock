@@ -2501,6 +2501,8 @@ dependencies = [
 name = "geiserx_ts_tls_util"
 version = "0.68.0"
 dependencies = [
+ "ml-kem",
+ "rand 0.10.4",
  "rcgen",
  "ring",
  "rustls-pemfile",
@@ -2510,6 +2512,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

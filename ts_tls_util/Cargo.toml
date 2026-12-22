@@ -27,6 +27,11 @@ rustls-pemfile = "2"
 # SHA-256 over the leaf cert DER for self-signed DERP cert pinning. Same `ring`
 # the rest of the stack already links, so no new crypto backend is introduced.
 ring = "0.17"
+# ML-KEM-768 for the X25519MLKEM768 key exchange. Pure Rust, already used by `ts_tunnel`; ring has no
+# ML-KEM. `zeroize` wipes the decapsulation key on drop.
+ml-kem = { workspace = true, features = ["alloc", "zeroize"] }
+rand.workspace = true
+zeroize.workspace = true
 # Constant-time digest comparison for the cert pin (avoid timing side-channels).
 subtle = "2"
 
