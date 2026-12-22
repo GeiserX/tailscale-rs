@@ -206,7 +206,7 @@ pub use ts_runtime::{
     DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, HealthState, IpnBusResumeHandle,
     IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets, PortMapStatus,
     RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry,
-    UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
+    TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1449,34 +1449,173 @@ impl Device {
     }
 
     /// Initialize Tailnet Lock for this tailnet with this node as the sole initial trusted key — the
-    /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-node "lock yourself in" case.
+    /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-key case.
     ///
-    /// Builds and signs a genesis Checkpoint AUM trusting only this node's network-lock key and
+    /// Builds and signs a genesis Checkpoint AUM trusting this node's network-lock key and
     /// gated by `disablement_secret` (stored as its Argon2i [`disablement_value`][ts_tka::disablement_value]
     /// in the lock; the raw secret is the operator-held capability that later disables it via
     /// [`tka_disable`](Device::tka_disable)), then drives control's two-phase
-    /// `/machine/tka/init/{begin,finish}`.
+    /// `/machine/tka/init/{begin,finish}`, signing every node listed in `NeedSignatures` (including
+    /// any `RotationPubkey`).
     ///
-    /// **Single-node only (for now):** if control reports that other nodes must be (re)signed under
-    /// the new lock (a multi-node tailnet), this returns [`ts_control::TkaSyncError::Unsupported`] —
-    /// the multi-node init (re-signing each node, incl. rotation keys) is a deferred follow-up.
+    /// For custom initial trusted key sets, multiple disablement values, or optional support
+    /// disablement, use [`tka_init_with_keys`](Device::tka_init_with_keys).
     ///
     /// **Submit-only:** this creates the lock at control and does not seed this node's local
     /// [`Authority`][ts_tka::Authority]; the lock is reflected locally through the verified
-    /// netmap-driven sync (every applied AUM passes
-    /// [`VerifiedAumChain::verify`][ts_tka::VerifiedAumChain::verify]). Verify-and-log posture is
-    /// unchanged.
-    ///
-    /// # Errors
-    /// [`ts_control::TkaSyncError::Unsupported`] if control has no TKA endpoint or requires re-signing
-    /// other nodes; [`ts_control::TkaSyncError::NetworkError`] on a transient failure; a coarse
-    /// `Internal` for a malformed genesis or other RPC failure (incl. control rejecting the init,
-    /// e.g. a lock already exists).
+    /// netmap-driven sync.
     pub async fn tka_init(
         &self,
         disablement_secret: Vec<u8>,
     ) -> Result<(), ts_control::TkaSyncError> {
         self.runtime.tka_init(disablement_secret).await
+    }
+
+    /// Initialize Tailnet Lock with custom `trusted_keys`, `disablement_values`, and optional
+    /// `support_disablement` — the full Rust analog of Go `LocalBackend.TailnetLockInit`
+    /// (`ipn/ipnlocal/tailnet-lock.go:705-768`).
+    ///
+    /// `trusted_keys` must include this node's network-lock key. Each entry in `disablement_values`
+    /// is a 32-byte [`ts_tka::disablement_value`] digest. Every node returned by control in
+    /// `NeedSignatures` is signed (with its `RotationPubkey`, if any) before calling `init/finish`.
+    pub async fn tka_init_with_keys(
+        &self,
+        trusted_keys: Vec<ts_tka::AumKey>,
+        disablement_values: Vec<Vec<u8>>,
+        support_disablement: Vec<u8>,
+    ) -> Result<(), TkaWriteError> {
+        self.runtime
+            .tka_init_with_keys(trusted_keys, disablement_values, support_disablement)
+            .await
+    }
+
+    /// Sign a peer's `node_key` with an optional Ed25519 `rotation_pubkey` and submit the
+    /// signature to `/machine/tka/sign` — the full Rust analog of Go `LocalBackend.TailnetLockSign`
+    /// (`ipn/ipnlocal/tailnet-lock.go:844-890`).
+    ///
+    /// Requires Tailnet Lock to be active and this node's network-lock key to be trusted.
+    pub async fn tka_sign_with_rotation(
+        &self,
+        node_key: &ts_keys::NodePublicKey,
+        rotation_pubkey: Option<&[u8]>,
+    ) -> Result<(), TkaWriteError> {
+        self.runtime
+            .tka_sign_with_rotation(
+                node_key.to_bytes(),
+                rotation_pubkey.map(ToOwned::to_owned).unwrap_or_default(),
+            )
+            .await
+    }
+
+    /// Add and/or remove trusted signing keys in Tailnet Lock — the Rust analog of Go
+    /// `LocalBackend.TailnetLockModify` (`ipn/ipnlocal/tailnet-lock.go:898-975`).
+    ///
+    /// Builds signed `AddKey`/`RemoveKey` AUMs (plus a periodic `Checkpoint` every 50 updates)
+    /// via [`ts_tka::UpdateBuilder`], submits them to `/machine/tka/sync/send` with
+    /// `interactive: true`, and verifies that control's resulting head matches the last submitted
+    /// AUM.
+    pub async fn tka_modify(
+        &self,
+        add_keys: Vec<ts_tka::AumKey>,
+        remove_key_ids: Vec<Vec<u8>>,
+    ) -> Result<(), TkaWriteError> {
+        self.runtime.tka_modify(add_keys, remove_key_ids).await
+    }
+
+    /// Add one or more trusted signing keys to Tailnet Lock (convenience wrapper over
+    /// [`tka_modify`](Device::tka_modify), backing `tnet lock add`).
+    pub async fn tka_add_keys(&self, keys: Vec<ts_tka::AumKey>) -> Result<(), TkaWriteError> {
+        self.tka_modify(keys, Vec::new()).await
+    }
+
+    /// Remove one or more trusted signing keys from Tailnet Lock by their key IDs (convenience
+    /// wrapper over [`tka_modify`](Device::tka_modify), backing `tnet lock remove`).
+    ///
+    /// To re-sign affected nodes before removal (`--re-sign`), call
+    /// [`tka_affected_sigs`](Device::tka_affected_sigs) and
+    /// [`tka_sign_with_rotation`](Device::tka_sign_with_rotation) first.
+    pub async fn tka_remove_keys(&self, key_ids: Vec<Vec<u8>>) -> Result<(), TkaWriteError> {
+        self.tka_modify(Vec::new(), key_ids).await
+    }
+
+    /// Query control for all node-key signatures that would be invalidated by removing `key_id`,
+    /// verifying each returned signature locally against the active authority — the Rust analog
+    /// of Go `LocalBackend.TailnetLockAffectedSigs` (`ipn/ipnlocal/tailnet-lock.go:1063-1117`).
+    ///
+    /// Returns raw CBOR-marshaled [`ts_tka::NodeKeySignature`] blobs. Decode each with
+    /// [`ts_tka::decode_node_key_signature`], extract the node key via
+    /// [`ts_tka::NodeKeySignature::node_public_key`] and rotation key via
+    /// [`ts_tka::NodeKeySignature::unverified_wrapping_public`], then re-sign with
+    /// [`tka_sign_with_rotation`](Device::tka_sign_with_rotation).
+    pub async fn tka_affected_sigs(&self, key_id: Vec<u8>) -> Result<Vec<Vec<u8>>, TkaWriteError> {
+        self.runtime.tka_affected_sigs(key_id).await
+    }
+
+    /// Wrap `preauth_key` with a Tailnet Lock credential signature signed by `tka_key` — the Rust
+    /// analog of Go `LocalBackend.TailnetLockWrapPreauthKey`
+    /// (`ipn/ipnlocal/tailnet-lock.go:1234-1258`).
+    ///
+    /// Requires Tailnet Lock to be active. Does not add `tka_key` to the authority; for the full
+    /// `tailscale lock sign <auth-key>` flow, use [`tka_sign_auth_key`](Device::tka_sign_auth_key).
+    pub async fn tka_wrap_preauth_key(
+        &self,
+        preauth_key: &str,
+        tka_key: &ts_keys::NetworkLockPrivateKey,
+    ) -> Result<String, TkaWriteError> {
+        self.runtime
+            .tka_wrap_preauth_key(preauth_key.to_owned(), tka_key.clone())
+            .await
+    }
+
+    /// Sign and wrap a pre-auth key for unattended bringup in a locked tailnet — the Rust analog
+    /// of Go `tailscale lock sign <auth-key>` (`cmd/tailscale/cli/tailnet-lock.go:747-798`).
+    ///
+    /// Generates a fresh ephemeral Tailnet Lock key with Go's pre-auth-key metadata (`purpose`,
+    /// `wrapper_stableid`, `wrapper_createtime`, and `authkey_stableid` when present), wraps
+    /// `preauth_key` with a credential signature signed by that key, adds the key to the authority
+    /// via [`tka_modify`](Device::tka_modify), and returns the `<authkey>--TL<sig>-<priv>` string.
+    pub async fn tka_sign_auth_key(&self, preauth_key: &str) -> Result<String, TkaWriteError> {
+        self.runtime.tka_sign_auth_key(preauth_key.to_owned()).await
+    }
+
+    /// Generate and sign a retroactive-revocation recovery AUM revoking `remove_key_ids` — the
+    /// Rust analog of Go `LocalBackend.TailnetLockGenerateRecoveryAUM`
+    /// (`ipn/ipnlocal/tailnet-lock.go:1129-1155`, `tnet lock revoke-keys <key>...`).
+    ///
+    /// Returns the canonical CBOR bytes of the signed recovery AUM. Pass `fork_from: None` to
+    /// automatically walk back to the latest ancestor before the compromised keys were trusted.
+    pub async fn tka_generate_recovery_aum(
+        &self,
+        remove_key_ids: Vec<Vec<u8>>,
+        fork_from: Option<ts_tka::AumHash>,
+    ) -> Result<Vec<u8>, TkaWriteError> {
+        self.runtime
+            .tka_generate_recovery_aum(remove_key_ids, fork_from)
+            .await
+    }
+
+    /// Co-sign an existing recovery AUM with this node's network-lock key — the Rust analog of
+    /// Go `LocalBackend.TailnetLockCosignRecoveryAUM` (`ipn/ipnlocal/tailnet-lock.go:1167-1194`,
+    /// `tnet lock revoke-keys --cosign <blob>`).
+    ///
+    /// Returns the updated canonical CBOR bytes of the recovery AUM. Errors with
+    /// [`TkaWriteError::AlreadySigned`] if this node has already signed it.
+    pub async fn tka_cosign_recovery_aum(
+        &self,
+        recovery_aum: &[u8],
+    ) -> Result<Vec<u8>, TkaWriteError> {
+        self.runtime
+            .tka_cosign_recovery_aum(recovery_aum.to_vec())
+            .await
+    }
+
+    /// Submit a co-signed recovery AUM to control — the Rust analog of Go
+    /// `LocalBackend.TailnetLockSubmitRecoveryAUM` (`ipn/ipnlocal/tailnet-lock.go:1201-1219`,
+    /// `tnet lock revoke-keys --finish <blob>`).
+    pub async fn tka_submit_recovery_aum(&self, recovery_aum: &[u8]) -> Result<(), TkaWriteError> {
+        self.runtime
+            .tka_submit_recovery_aum(recovery_aum.to_vec())
+            .await
     }
 
     /// Request an OIDC **ID token** from control for this node, scoped to `audience` (workload-

@@ -113,9 +113,9 @@ pub use tka::TkaStatus;
 pub use ts_control_serde::{
     Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest, TkaBootstrapResponse,
     TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
-    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSubmitSignatureRequest,
-    TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
-    TkaSyncSendResponse, UserId,
+    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSignaturesUsingKeyRequest,
+    TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest, TkaSubmitSignatureResponse,
+    TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest, TkaSyncSendResponse, UserId,
 };
 #[cfg(feature = "async_tokio")]
 pub use view::{DisplayNames, NetmapView};
@@ -149,9 +149,9 @@ pub use crate::tokio::{
     Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, StateUpdate,
     Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
     TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, fetch_ssh_action, logout,
-    netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable,
-    tka_init_begin, tka_init_finish, tka_submit_signature, tka_sync_offer, tka_sync_send,
-    wait_retry_after,
+    netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_affected_sigs, tka_bootstrap,
+    tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature, tka_sync_offer,
+    tka_sync_send, wait_retry_after,
 };
 
 /// An error which occurred while connecting to the control server or control plane.

@@ -17,8 +17,8 @@ use bytes::Bytes;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{
     TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
-    TkaInitFinishRequest, TkaInitFinishResponse, TkaSubmitSignatureRequest,
-    TkaSubmitSignatureResponse,
+    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignaturesUsingKeyRequest,
+    TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest, TkaSubmitSignatureResponse,
 };
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt, StatusCode};
 use url::Url;
@@ -172,6 +172,43 @@ pub(crate) async fn tka_disable_with(
     parse_response(status, &body)
 }
 
+/// Query control for all node-key signatures authorized by `req.key_id` (Go
+/// `LocalBackend.tkaReadAffectedSigs`, `ipn/ipnlocal/tailnet-lock.go:1596-1632`).
+/// Fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
+pub async fn tka_affected_sigs(
+    control_url: &Url,
+    node_keystate: &ts_keys::NodeState,
+    req: TkaSignaturesUsingKeyRequest,
+    allow_http_key_fetch: bool,
+) -> Result<TkaSignaturesUsingKeyResponse, TkaSyncError> {
+    let run = async {
+        let http2_conn = crate::tokio::connect(
+            control_url,
+            &node_keystate.machine_keys,
+            allow_http_key_fetch,
+        )
+        .await?;
+        tka_affected_sigs_with(control_url, node_keystate, req, &http2_conn).await
+    };
+    timeout(run, "affected-sigs").await
+}
+
+pub(crate) async fn tka_affected_sigs_with(
+    control_url: &Url,
+    node_keystate: &ts_keys::NodeState,
+    mut req: TkaSignaturesUsingKeyRequest,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<TkaSignaturesUsingKeyResponse, TkaSyncError> {
+    let node_public_key = node_keystate.node_keys.public;
+    req.node_key = node_public_key;
+    req.version = CapabilityVersion::CURRENT;
+    let body = serde_json::to_string(&req)?;
+    let url = control_url.join("machine/tka/affected-sigs")?;
+    tracing::debug!(url = %url.as_str(), "TKA affected-sigs to control");
+    let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
+    parse_response(status, &body)
+}
+
 /// Wrap an RPC future in the shared TKA timeout, mapping an elapsed timer to a transient
 /// [`TkaSyncError::NetworkError`] (a hung control plane is abandoned, not pinned).
 async fn timeout<T>(
@@ -241,6 +278,7 @@ mod tests {
             ("machine/tka/init/finish", "/machine/tka/init/finish"),
             ("machine/tka/sign", "/machine/tka/sign"),
             ("machine/tka/disable", "/machine/tka/disable"),
+            ("machine/tka/affected-sigs", "/machine/tka/affected-sigs"),
         ] {
             assert_eq!(
                 base.join(segment).unwrap().path(),

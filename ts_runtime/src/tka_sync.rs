@@ -625,6 +625,419 @@ fn parse_offer(head: &str, ancestors: &[String]) -> Result<SyncOffer, ts_tka::Tk
     Ok(SyncOffer { head, ancestors })
 }
 
+// ===========================================================================================
+// Tailnet Lock write operations (Go `ipn/ipnlocal/tailnet-lock.go`, `cmd/tailscale/cli/tailnet-lock.go`)
+// ===========================================================================================
+
+/// Errors returned by Tailnet Lock write operations on [`Device`](crate::Runtime).
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TkaWriteError {
+    /// Tailnet Lock is not currently active/synced on this node (Go `errTailnetLockNotActive`).
+    #[error("tailnet lock is not active")]
+    NotActive,
+    /// This node's network-lock key is not trusted by the current authority (Go
+    /// `TailnetLockNotTrustedMsg`).
+    #[error("this node does not have a trusted tailnet lock key")]
+    NotTrusted,
+    /// This node has already signed the provided recovery AUM (Go
+    /// `ipn/ipnlocal/tailnet-lock.go:1182`).
+    #[error("this node has already signed this recovery AUM")]
+    AlreadySigned,
+    /// Control reported a different TKA head after accepting submitted AUMs (Go
+    /// `ipn/ipnlocal/tailnet-lock.go:971`).
+    #[error("central tka head differs from submitted AUM, try again")]
+    HeadMismatch,
+    /// The supplied pre-auth key already carries a `--TL` Tailnet Lock suffix (Go
+    /// `cmd/tailscale/cli/tailnet-lock.go:752`).
+    #[error("provided key was already wrapped")]
+    AlreadyWrapped,
+    /// Invalid caller input or control-returned signature mismatch.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// A TKA validation, decoding, builder, or cryptographic verification error.
+    #[error("TKA error: {0}")]
+    Tka(#[from] ts_tka::TkaError),
+    /// A control-plane RPC error.
+    #[error("TKA control RPC failed: {0}")]
+    Rpc(#[from] TkaSyncError),
+    /// The control-runner actor is unavailable (runtime shut down).
+    #[error("control runner actor unavailable")]
+    ActorUnavailable,
+}
+
+/// Build and sign a genesis `Checkpoint` AUM with the supplied `trusted_keys` and
+/// `disablement_values`, assigning fresh random 128-bit `(state_id1, state_id2)` (Go
+/// `TailnetLockInit`, `ipn/ipnlocal/tailnet-lock.go:720-737`).
+pub(crate) fn build_genesis_aum_with(
+    keys: &ts_keys::NodeState,
+    trusted_keys: Vec<ts_tka::AumKey>,
+    disablement_values: Vec<Vec<u8>>,
+) -> Result<Aum, TkaWriteError> {
+    let self_nl_pub = keys.network_lock_keys.public.to_bytes();
+    if !trusted_keys
+        .iter()
+        .any(|k| k.id() == self_nl_pub.as_slice())
+    {
+        return Err(TkaWriteError::InvalidInput(
+            "the tailnet lock key of the current node must be one of the trusted keys during initialization"
+                .into(),
+        ));
+    }
+    let mut genesis = Aum::new_genesis_checkpoint(trusted_keys, disablement_values)?;
+    let entropy: [u8; 16] = rand::random();
+    if let Some(state) = genesis.state.as_mut() {
+        state.state_id1 = u64::from_le_bytes(entropy[..8].try_into().unwrap_or([0; 8]));
+        state.state_id2 = u64::from_le_bytes(entropy[8..].try_into().unwrap_or([0; 8]));
+    }
+    genesis.sign(&keys.network_lock_keys.private.signing_key());
+    // Self-check through the verification boundary before submitting to control (Go `tka.Create`).
+    VerifiedAumChain::verify(std::slice::from_ref(&genesis))?;
+    Ok(genesis)
+}
+
+/// Sign every node listed in `TkaInitBeginResponse::need_signatures` with `signing_key`, preserving
+/// each node's `rotation_pubkey` (Go `TailnetLockInit` + `signNodeKey`,
+/// `ipn/ipnlocal/tailnet-lock.go:755-763,1282-1299`).
+pub(crate) fn sign_init_need_signatures(
+    need: &[ts_control::TkaSignInfo],
+    nl_priv: &ts_keys::NetworkLockPrivateKey,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let signing_key = nl_priv.signing_key();
+    let mut sigs = std::collections::BTreeMap::new();
+    for node_info in need {
+        let nks = ts_tka::NodeKeySignature::sign_direct_with_rotation(
+            &node_info.node_public.to_bytes(),
+            &node_info.rotation_pubkey,
+            &signing_key,
+        );
+        sigs.insert(node_info.node_id.to_string(), nks.serialize());
+    }
+    sigs
+}
+
+/// Full two-phase Tailnet Lock initialization supporting multiple initial trusted keys, multiple
+/// disablement values, optional support disablement, and multi-node re-signing (Go
+/// `LocalBackend.TailnetLockInit`, `ipn/ipnlocal/tailnet-lock.go:705-768`).
+pub(crate) async fn tka_init_with_keys_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    trusted_keys: Vec<ts_tka::AumKey>,
+    disablement_values: Vec<Vec<u8>>,
+    support_disablement: Vec<u8>,
+) -> Result<(), TkaWriteError> {
+    let genesis = build_genesis_aum_with(keys, trusted_keys, disablement_values)?;
+
+    let begin_req = ts_control::TkaInitBeginRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        genesis_aum: genesis.serialize(),
+    };
+    let begin_resp = ts_control::tka_init_begin(
+        &config.server_url,
+        keys,
+        begin_req,
+        config.allow_http_key_fetch,
+    )
+    .await?;
+
+    let signatures =
+        sign_init_need_signatures(&begin_resp.need_signatures, &keys.network_lock_keys.private);
+
+    let finish_req = ts_control::TkaInitFinishRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        signatures,
+        support_disablement,
+    };
+    ts_control::tka_init_finish(
+        &config.server_url,
+        keys,
+        finish_req,
+        config.allow_http_key_fetch,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Build and sign the AUM batch to add/remove trusted keys (Go `LocalBackend.TailnetLockModify`,
+/// `ipn/ipnlocal/tailnet-lock.go:926-950`).
+pub(crate) fn build_modify_aums(
+    synced: &SyncedTka,
+    nl_priv: &ts_keys::NetworkLockPrivateKey,
+    add_keys: Vec<ts_tka::AumKey>,
+    remove_key_ids: Vec<Vec<u8>>,
+) -> Result<Vec<Aum>, TkaWriteError> {
+    let signing_key = nl_priv.signing_key();
+    let self_key_id = nl_priv.public_key().to_bytes();
+    if !synced.authority.key_trusted(&self_key_id) {
+        return Err(TkaWriteError::NotTrusted);
+    }
+    let mut updater = synced.authority.new_updater(Some(&signing_key))?;
+    for key in add_keys {
+        updater.add_key(key)?;
+    }
+    for key_id in remove_key_ids {
+        updater.remove_key(&key_id)?;
+    }
+    Ok(updater.finalize(&synced.store)?)
+}
+
+/// Add and/or remove trusted keys in Tailnet Lock and submit the resulting AUMs to control with
+/// `interactive: true` (Go `LocalBackend.TailnetLockModify`,
+/// `ipn/ipnlocal/tailnet-lock.go:898-975`).
+pub(crate) async fn tka_modify_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    synced: &SyncedTka,
+    add_keys: Vec<ts_tka::AumKey>,
+    remove_key_ids: Vec<Vec<u8>>,
+) -> Result<(), TkaWriteError> {
+    let aums = build_modify_aums(
+        synced,
+        &keys.network_lock_keys.private,
+        add_keys,
+        remove_key_ids,
+    )?;
+    let Some(last_aum) = aums.last() else {
+        return Ok(());
+    };
+    let last_head = last_aum.hash();
+
+    let send_req = TkaSyncSendRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        head: synced.authority.head().to_base32(),
+        missing_aums: aums.iter().map(Aum::serialize).collect(),
+        interactive: true,
+    };
+    let resp = tka_sync_send(
+        &config.server_url,
+        keys,
+        send_req,
+        config.allow_http_key_fetch,
+    )
+    .await?;
+
+    let control_head = AumHash::from_base32(&resp.head).ok_or(TkaWriteError::Tka(
+        ts_tka::TkaError::Decode("bad base32 head"),
+    ))?;
+    if control_head != last_head {
+        return Err(TkaWriteError::HeadMismatch);
+    }
+    Ok(())
+}
+
+/// Verify every signature returned by `/machine/tka/affected-sigs` against `authority` and
+/// `key_id` (Go `LocalBackend.TailnetLockAffectedSigs`, `ipn/ipnlocal/tailnet-lock.go:1093-1114`).
+pub(crate) fn verify_affected_sigs(
+    authority: &Authority,
+    key_id: &[u8],
+    raw_sigs: &[Vec<u8>],
+) -> Result<(), TkaWriteError> {
+    for (i, sig_bytes) in raw_sigs.iter().enumerate() {
+        let sig = ts_tka::decode_node_key_signature(sig_bytes)?;
+        let sig_key_id = sig.unverified_authorizing_key_id()?;
+        if sig_key_id != key_id {
+            return Err(TkaWriteError::InvalidInput(format!(
+                "signature {i} has authorizing key id that does not match requested key"
+            )));
+        }
+        let node_key = sig.node_public_key()?;
+        authority.node_key_authorized(&node_key, sig_bytes)?;
+    }
+    Ok(())
+}
+
+/// Result type for [`tka_affected_sigs_run`] (keeps the actor handler signature below clippy's
+/// type-complexity limit).
+pub(crate) type TkaAffectedSigsResult = Result<Vec<Vec<u8>>, TkaWriteError>;
+
+/// Query control for all signatures affected by removing `key_id` and verify each against
+/// `authority` (Go `LocalBackend.TailnetLockAffectedSigs`,
+/// `ipn/ipnlocal/tailnet-lock.go:1063-1117`).
+pub(crate) async fn tka_affected_sigs_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    authority: &Authority,
+    key_id: Vec<u8>,
+) -> TkaAffectedSigsResult {
+    let req = ts_control::TkaSignaturesUsingKeyRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        key_id: key_id.clone(),
+    };
+    let resp =
+        ts_control::tka_affected_sigs(&config.server_url, keys, req, config.allow_http_key_fetch)
+            .await?;
+    verify_affected_sigs(authority, &key_id, &resp.signatures)?;
+    Ok(resp.signatures)
+}
+
+/// Sign `node_key` with optional `rotation_pubkey` and submit to `/machine/tka/sign` (Go
+/// `LocalBackend.TailnetLockSign`, `ipn/ipnlocal/tailnet-lock.go:844-890`).
+pub(crate) async fn tka_sign_with_rotation_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    authority: &Authority,
+    node_key: [u8; 32],
+    rotation_pubkey: Vec<u8>,
+) -> Result<(), TkaWriteError> {
+    let nl_priv = keys.network_lock_keys.private.signing_key();
+    if !authority.key_trusted(&nl_priv.verifying_key().to_bytes()) {
+        return Err(TkaWriteError::NotTrusted);
+    }
+    let nks =
+        ts_tka::NodeKeySignature::sign_direct_with_rotation(&node_key, &rotation_pubkey, &nl_priv);
+    let req = ts_control::TkaSubmitSignatureRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        signature: nks.serialize(),
+    };
+    ts_control::tka_submit_signature(&config.server_url, keys, req, config.allow_http_key_fetch)
+        .await?;
+    Ok(())
+}
+
+/// Wrap `preauth_key` with a fresh ephemeral Ed25519 credential key authorized by `tka_key` (Go
+/// `LocalBackend.TailnetLockWrapPreauthKey`, `ipn/ipnlocal/tailnet-lock.go:1234-1258`).
+pub(crate) fn tka_wrap_preauth_key_local(
+    preauth_key: &str,
+    tka_key: &ts_keys::NetworkLockPrivateKey,
+) -> String {
+    let credential_key = ts_keys::NetworkLockPrivateKey::random();
+    ts_tka::encode_wrapped_authkey(
+        preauth_key,
+        &tka_key.signing_key(),
+        &credential_key.signing_key(),
+    )
+}
+
+/// Build the `AumKey` entry and Go metadata for a wrapped pre-auth key (Go
+/// `cmd/tailscale/cli/tailnet-lock.go:767-786`).
+pub(crate) fn build_auth_key_tka_key(
+    preauth_key: &str,
+    public_bytes: [u8; 32],
+    wrapper_stable_id: Option<&str>,
+    now_unix: i64,
+) -> ts_tka::AumKey {
+    let mut meta = vec![
+        ("purpose".to_string(), "pre-auth key".to_string()),
+        (
+            "wrapper_stableid".to_string(),
+            wrapper_stable_id.unwrap_or_default().to_string(),
+        ),
+        ("wrapper_createtime".to_string(), now_unix.to_string()),
+    ];
+    if let Some(rest) = preauth_key.strip_prefix("tskey-auth-")
+        && let Some((stable_id, _)) = rest.split_once('-')
+        && !stable_id.is_empty()
+    {
+        meta.push(("authkey_stableid".to_string(), stable_id.to_string()));
+    }
+    ts_tka::AumKey {
+        kind: ts_tka::KeyKind::Ed25519,
+        votes: 1,
+        public: public_bytes.to_vec(),
+        meta,
+    }
+}
+
+/// Wrap `preauth_key` with a fresh ephemeral TKA key and add that key to the authority (Go
+/// `cmd/tailscale/cli/tailnet-lock.go:747-798`, `tailscale lock sign <auth-key>`).
+pub(crate) async fn tka_sign_auth_key_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    synced: &SyncedTka,
+    preauth_key: String,
+    wrapper_stable_id: Option<String>,
+) -> Result<String, TkaWriteError> {
+    if preauth_key.contains("--TL") {
+        return Err(TkaWriteError::AlreadyWrapped);
+    }
+    let ephemeral_tka_key = ts_keys::NetworkLockPrivateKey::random();
+
+    let now_unix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let aum_key = build_auth_key_tka_key(
+        &preauth_key,
+        ephemeral_tka_key.public_key().to_bytes(),
+        wrapper_stable_id.as_deref(),
+        now_unix,
+    );
+
+    let wrapped = tka_wrap_preauth_key_local(&preauth_key, &ephemeral_tka_key);
+    tka_modify_run(config, keys, synced, vec![aum_key], Vec::new()).await?;
+    Ok(wrapped)
+}
+
+/// Generate and sign a retroactive-revocation recovery AUM (Go
+/// `LocalBackend.TailnetLockGenerateRecoveryAUM`, `ipn/ipnlocal/tailnet-lock.go:1129-1155`).
+pub(crate) fn generate_recovery_aum_local(
+    synced: &SyncedTka,
+    nl_priv: &ts_keys::NetworkLockPrivateKey,
+    remove_key_ids: &[Vec<u8>],
+    fork_from: Option<AumHash>,
+) -> Result<Vec<u8>, TkaWriteError> {
+    let our_key = nl_priv.public_key().to_bytes();
+    let mut aum = synced.authority.make_retroactive_revocation(
+        &synced.store,
+        synced.oldest,
+        remove_key_ids,
+        &our_key,
+        fork_from,
+    )?;
+    aum.sign(&nl_priv.signing_key());
+    Ok(aum.serialize())
+}
+
+/// Co-sign an existing recovery AUM with this node's network-lock key (Go
+/// `LocalBackend.TailnetLockCosignRecoveryAUM`, `ipn/ipnlocal/tailnet-lock.go:1167-1194`).
+pub(crate) fn cosign_recovery_aum_local(
+    nl_priv: &ts_keys::NetworkLockPrivateKey,
+    recovery_aum: &[u8],
+) -> Result<Vec<u8>, TkaWriteError> {
+    let mut aum = Aum::from_cbor(recovery_aum)?;
+    let our_key = nl_priv.public_key().to_bytes();
+    if aum
+        .signatures
+        .iter()
+        .any(|sig| sig.key_id.as_slice() == our_key.as_slice())
+    {
+        return Err(TkaWriteError::AlreadySigned);
+    }
+    aum.sign(&nl_priv.signing_key());
+    Ok(aum.serialize())
+}
+
+/// Submit a co-signed recovery AUM to control via `/machine/tka/sync/send` with
+/// `interactive: false` (Go `LocalBackend.TailnetLockSubmitRecoveryAUM`,
+/// `ipn/ipnlocal/tailnet-lock.go:1201-1219`).
+pub(crate) async fn submit_recovery_aum_run(
+    config: &ts_control::Config,
+    keys: &ts_keys::NodeState,
+    recovery_aum: &[u8],
+) -> Result<(), TkaWriteError> {
+    let aum = Aum::from_cbor(recovery_aum)?;
+    let send_req = TkaSyncSendRequest {
+        version: Default::default(),
+        node_key: keys.node_keys.public,
+        head: aum.hash().to_base32(),
+        missing_aums: vec![aum.serialize()],
+        interactive: false,
+    };
+    tka_sync_send(
+        &config.server_url,
+        keys,
+        send_req,
+        config.allow_http_key_fetch,
+    )
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,5 +2298,281 @@ mod first_sync_tests {
             .expect("different state ID is allowed")
             .expect("control returned a genesis");
         assert_eq!(synced.authority.state_ids(), (11, 23));
+    }
+
+    /// Multi-node `tka_init_with_keys` / `tka_init`: genesis carries multiple trusted keys and
+    /// disablement values, and `sign_init_need_signatures` signs every node in `NeedSignatures`
+    /// (both direct and with a `RotationPubkey`).
+    #[test]
+    fn multi_node_init_signs_all_need_signatures_with_rotation() {
+        let keys = ts_keys::NodeState::generate();
+        let self_nl_pub = keys.network_lock_keys.public.to_bytes();
+        let other_sk = SigningKey::from_bytes(&[9u8; 32]);
+        let trusted = vec![
+            ts_tka::AumKey {
+                kind: ts_tka::KeyKind::Ed25519,
+                votes: 2,
+                public: self_nl_pub.to_vec(),
+                meta: Vec::new(),
+            },
+            ts_tka::AumKey {
+                kind: ts_tka::KeyKind::Ed25519,
+                votes: 1,
+                public: other_sk.verifying_key().to_bytes().to_vec(),
+                meta: Vec::new(),
+            },
+        ];
+        let dvals = vec![
+            ts_tka::disablement_value(b"secret-1").to_vec(),
+            ts_tka::disablement_value(b"secret-2").to_vec(),
+        ];
+
+        // Omitting self's NL key is rejected.
+        assert!(matches!(
+            build_genesis_aum_with(&keys, vec![trusted[1].clone()], dvals.clone()),
+            Err(TkaWriteError::InvalidInput(_))
+        ));
+
+        let genesis = build_genesis_aum_with(&keys, trusted, dvals).expect("genesis");
+        let auth = Authority::from_verified_chain(
+            VerifiedAumChain::verify(std::slice::from_ref(&genesis)).unwrap(),
+        );
+        assert!(auth.valid_disablement(b"secret-1"));
+        assert!(auth.valid_disablement(b"secret-2"));
+
+        let rot_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let rot_pub = rot_sk.verifying_key().to_bytes().to_vec();
+        let n1 = ts_keys::NodePublicKey::from([0x11u8; 32]);
+        let n2 = ts_keys::NodePublicKey::from([0x22u8; 32]);
+        let need = vec![
+            ts_control::TkaSignInfo {
+                node_id: 10,
+                node_public: n1,
+                rotation_pubkey: Vec::new(),
+            },
+            ts_control::TkaSignInfo {
+                node_id: 20,
+                node_public: n2,
+                rotation_pubkey: rot_pub.clone(),
+            },
+        ];
+
+        let sigs = sign_init_need_signatures(&need, &keys.network_lock_keys.private);
+        assert_eq!(sigs.len(), 2);
+        auth.node_key_authorized(&n1.to_bytes(), &sigs["10"])
+            .expect("node 10 direct sig verifies");
+        auth.node_key_authorized(&n2.to_bytes(), &sigs["20"])
+            .expect("node 20 sig with rotation verifies");
+
+        // Node 20 can rotate its key using its rotation key.
+        let n2_next = [0x33u8; 32];
+        let rotated = ts_tka::resign_nks(&rot_sk, &n2_next, &sigs["20"]).expect("resign");
+        auth.node_key_authorized(&n2_next, &rotated)
+            .expect("rotated node 20 sig verifies");
+    }
+
+    /// `build_modify_aums` enforces local key trust and produces valid AddKey/RemoveKey AUMs.
+    #[test]
+    fn modify_aums_add_and_remove_verify_via_inform() {
+        let sk1 = SigningKey::from_bytes(&[1u8; 32]);
+        let nl1 = ts_keys::NetworkLockPrivateKey::from([1u8; 32]);
+        let nl_untrusted = ts_keys::NetworkLockPrivateKey::from([99u8; 32]);
+        let genesis = signed_genesis(&sk1);
+        let oldest = genesis.hash();
+        let store = MemAumStore::from_aums([genesis.clone()]);
+        let auth = Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+        let synced = SyncedTka {
+            authority: Arc::new(auth),
+            store,
+            oldest,
+        };
+
+        let k2 = aum_key(2);
+        assert_eq!(
+            build_modify_aums(&synced, &nl_untrusted, vec![k2.clone()], Vec::new()),
+            Err(TkaWriteError::NotTrusted)
+        );
+
+        let aums = build_modify_aums(&synced, &nl1, vec![k2.clone()], Vec::new()).expect("add");
+        let mut next_store = synced.store.clone();
+        let next_auth = synced
+            .authority
+            .inform(&mut next_store, oldest, &aums)
+            .expect("inform add");
+        assert!(next_auth.key_trusted(k2.id()));
+
+        let synced2 = SyncedTka {
+            authority: Arc::new(next_auth),
+            store: next_store,
+            oldest,
+        };
+        let rem =
+            build_modify_aums(&synced2, &nl1, Vec::new(), vec![k2.id().to_vec()]).expect("remove");
+        let mut final_store = synced2.store.clone();
+        let final_auth = synced2
+            .authority
+            .inform(&mut final_store, oldest, &rem)
+            .expect("inform remove");
+        assert!(!final_auth.key_trusted(k2.id()));
+    }
+
+    /// `verify_affected_sigs` mirrors Go `TailnetLockAffectedSigs` (`tailnet-lock.go:1093-1114`).
+    #[test]
+    fn affected_sigs_verification_accepts_valid_and_rejects_mismatched_or_forged() {
+        let sk1 = SigningKey::from_bytes(&[1u8; 32]);
+        let sk2 = SigningKey::from_bytes(&[2u8; 32]);
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![aum_key(1), aum_key(2)],
+            vec![ts_tka::disablement_value(b"sec").to_vec()],
+        )
+        .unwrap();
+        genesis.sign(&sk1);
+        let auth = Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+
+        let node = [0x44u8; 32];
+        let sig1 = ts_tka::NodeKeySignature::sign_direct(&node, &sk1).serialize();
+        let sig2 = ts_tka::NodeKeySignature::sign_direct(&node, &sk2).serialize();
+        let k1_id = sk1.verifying_key().to_bytes();
+
+        verify_affected_sigs(&auth, &k1_id, std::slice::from_ref(&sig1))
+            .expect("valid sig by k1 passes");
+        // Signature authorized by k2 when querying k1 must fail.
+        assert!(matches!(
+            verify_affected_sigs(&auth, &k1_id, &[sig2]),
+            Err(TkaWriteError::InvalidInput(_))
+        ));
+        // Corrupted signature bytes must fail.
+        let mut bad = sig1.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(verify_affected_sigs(&auth, &k1_id, &[bad]).is_err());
+    }
+
+    /// Wrapped auth-key creation + Go metadata (`cmd/tailscale/cli/tailnet-lock.go:767-798`).
+    #[test]
+    fn auth_key_wrap_and_metadata_match_go() {
+        let sk_ephemeral = SigningKey::from_bytes(&[77u8; 32]);
+        let nl_ephemeral = ts_keys::NetworkLockPrivateKey::from([77u8; 32]);
+        let preauth = "tskey-auth-k7UagY1CNTRL-ZZZZZ";
+        let aum_key = build_auth_key_tka_key(
+            preauth,
+            sk_ephemeral.verifying_key().to_bytes(),
+            Some("nSelfStable1"),
+            1_700_000_000,
+        );
+        assert!(
+            aum_key
+                .meta
+                .contains(&("purpose".into(), "pre-auth key".into()))
+        );
+        assert!(
+            aum_key
+                .meta
+                .contains(&("wrapper_stableid".into(), "nSelfStable1".into()))
+        );
+        assert!(
+            aum_key
+                .meta
+                .contains(&("wrapper_createtime".into(), "1700000000".into()))
+        );
+        assert!(
+            aum_key
+                .meta
+                .contains(&("authkey_stableid".into(), "k7UagY1CNTRL".into()))
+        );
+
+        let wrapped = tka_wrap_preauth_key_local(preauth, &nl_ephemeral);
+        let decoded = ts_tka::decode_wrapped_authkey(&wrapped)
+            .expect("decode")
+            .expect("wrapped");
+        assert_eq!(decoded.auth_key, preauth);
+
+        // An authority trusting `aum_key` accepts a node key signed via `sign_by_credential`.
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![aum_key],
+            vec![ts_tka::disablement_value(b"sec").to_vec()],
+        )
+        .unwrap();
+        genesis.sign(&sk_ephemeral);
+        let auth = Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+        let joining_node = [0x55u8; 32];
+        let nks = ts_tka::sign_by_credential(&decoded.signing_key, &decoded.sig, &joining_node)
+            .expect("sign_by_credential");
+        auth.node_key_authorized(&joining_node, &nks)
+            .expect("wrapped auth key authorizes joining node");
+    }
+
+    /// Recovery AUM generation + co-signing + duplicate-signer rejection (Go
+    /// `TailnetLockGenerateRecoveryAUM` / `TailnetLockCosignRecoveryAUM`).
+    #[test]
+    fn recovery_aum_generate_and_cosign_workflow() {
+        let sk1 = SigningKey::from_bytes(&[1u8; 32]);
+        let sk2 = SigningKey::from_bytes(&[2u8; 32]);
+        let nl1 = ts_keys::NetworkLockPrivateKey::from([1u8; 32]);
+        let nl3 = ts_keys::NetworkLockPrivateKey::from([3u8; 32]);
+        let mut genesis = Aum::new_genesis_checkpoint(
+            vec![aum_key(1), aum_key(3)],
+            vec![ts_tka::disablement_value(b"sec").to_vec()],
+        )
+        .unwrap();
+        genesis.sign(&sk1);
+        let oldest = genesis.hash();
+        let mut store = MemAumStore::from_aums([genesis.clone()]);
+        let auth0 = Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+
+        let mut b = auth0.new_updater(Some(&sk1)).unwrap();
+        b.add_key(aum_key(2)).unwrap();
+        let add_k2 = b.finalize(&store).unwrap();
+        let auth1 = auth0.inform(&mut store, oldest, &add_k2).unwrap();
+        let synced = SyncedTka {
+            authority: Arc::new(auth1),
+            store: store.clone(),
+            oldest,
+        };
+
+        let k2_id = sk2.verifying_key().to_bytes().to_vec();
+        let rev1 = generate_recovery_aum_local(&synced, &nl1, &[k2_id], None).expect("gen");
+        // Same node cannot co-sign twice.
+        assert_eq!(
+            cosign_recovery_aum_local(&nl1, &rev1),
+            Err(TkaWriteError::AlreadySigned)
+        );
+        // Second trusted node co-signs.
+        let rev2 = cosign_recovery_aum_local(&nl3, &rev1).expect("cosign");
+        let decoded = Aum::from_cbor(&rev2).expect("cbor");
+        assert_eq!(decoded.signatures.len(), 2);
+
+        let recovered = synced
+            .authority
+            .inform(&mut store, oldest, &[decoded])
+            .expect("apply recovery");
+        assert!(!recovered.key_trusted(&sk2.verifying_key().to_bytes()));
+    }
+
+    /// Q5 (Go `ipn/ipnlocal/tailnet-lock.go:483,488`): a bad or untrusted AUM in control's
+    /// `MissingAUMs` aborts the sync before `send` and never advances the authority.
+    #[tokio::test]
+    async fn q5_bad_missing_aum_aborts_before_send() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let genesis = signed_genesis(&signer);
+        let other_head = AumHash([0x99; 32]).to_base32();
+        let g_head = genesis.hash().to_base32();
+        let control = StubControl::offer_answers_after(&genesis, move || {
+            Ok(TkaSyncOfferResponse {
+                head: other_head.clone(),
+                ancestors: vec![g_head.clone()],
+                missing_aums: vec![vec![0xff, 0x00, 0x13]], // corrupted CBOR AUM
+            })
+        });
+        let held = bootstrap(&control, &[]).await.unwrap().unwrap();
+        let err = sync_tka_with(&control, node_key(), &[], Some(held))
+            .await
+            .err()
+            .expect("corrupted MissingAUM must abort sync");
+        assert!(matches!(err, TkaSyncDriverError::Chain(_)));
+        assert!(
+            control.sent.lock().expect("sent").is_empty(),
+            "must abort before sync/send"
+        );
     }
 }

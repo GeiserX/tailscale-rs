@@ -27,7 +27,9 @@ pub use status::{
 // the (feature-gated) ACME DNS-01 engine is a second caller, not the only one.
 pub use set_dns::{SetDnsError, SetDnsInternalErrorKind, set_dns};
 pub use ssh_action::fetch_ssh_action;
-pub use tka_mutation::{tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature};
+pub use tka_mutation::{
+    tka_affected_sigs, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+};
 pub use tka_sync::{
     TkaSyncError, TkaSyncInternalErrorKind, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };

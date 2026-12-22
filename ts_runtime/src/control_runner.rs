@@ -1342,6 +1342,267 @@ mod msg_impl {
             deleg
         }
 
+        /// Full Tailnet Lock initialization with caller-specified trusted keys, disablement values,
+        /// optional support disablement, and multi-node re-signing (Go `TailnetLockInit`).
+        #[message(ctx)]
+        pub fn tka_init_with_keys(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>>>,
+            trusted_keys: Vec<ts_tka::AumKey>,
+            disablement_values: Vec<Vec<u8>>,
+            support_disablement: Vec<u8>,
+        ) -> DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = crate::tka_sync::tka_init_with_keys_run(
+                        &config,
+                        &keys,
+                        trusted_keys,
+                        disablement_values,
+                        support_disablement,
+                    )
+                    .await;
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Sign `node_key` with optional `rotation_pubkey` and submit to control (Go
+        /// `TailnetLockSign`).
+        #[message(ctx)]
+        pub fn tka_sign_with_rotation(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>>>,
+            node_key: [u8; 32],
+            rotation_pubkey: Vec<u8>,
+        ) -> DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let authority = self
+                    .authority
+                    .chain()
+                    .verified()
+                    .map(|s| Arc::clone(&s.authority));
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = match authority {
+                        Some(authority) => {
+                            crate::tka_sync::tka_sign_with_rotation_run(
+                                &config,
+                                &keys,
+                                &authority,
+                                node_key,
+                                rotation_pubkey,
+                            )
+                            .await
+                        }
+                        None => Err(crate::tka_sync::TkaWriteError::NotActive),
+                    };
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Add and/or remove trusted keys in Tailnet Lock (Go `TailnetLockModify`).
+        #[message(ctx)]
+        pub fn tka_modify(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>>>,
+            add_keys: Vec<ts_tka::AumKey>,
+            remove_key_ids: Vec<Vec<u8>>,
+        ) -> DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let synced = self.authority.chain().verified().cloned();
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = match synced {
+                        Some(synced) => {
+                            crate::tka_sync::tka_modify_run(
+                                &config,
+                                &keys,
+                                &synced,
+                                add_keys,
+                                remove_key_ids,
+                            )
+                            .await
+                        }
+                        None => Err(crate::tka_sync::TkaWriteError::NotActive),
+                    };
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Query control for signatures affected by removing `key_id` and verify them locally (Go
+        /// `TailnetLockAffectedSigs`).
+        #[message(ctx)]
+        pub fn tka_affected_sigs(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<crate::tka_sync::TkaAffectedSigsResult>>,
+            key_id: Vec<u8>,
+        ) -> DelegatedReply<crate::tka_sync::TkaAffectedSigsResult> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let authority = self
+                    .authority
+                    .chain()
+                    .verified()
+                    .map(|s| Arc::clone(&s.authority));
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = match authority {
+                        Some(authority) => {
+                            crate::tka_sync::tka_affected_sigs_run(
+                                &config, &keys, &authority, key_id,
+                            )
+                            .await
+                        }
+                        None => Err(crate::tka_sync::TkaWriteError::NotActive),
+                    };
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Wrap `preauth_key` with a credential signature signed by `tka_key` (Go
+        /// `TailnetLockWrapPreauthKey`).
+        #[message]
+        pub fn tka_wrap_preauth_key(
+            &self,
+            preauth_key: String,
+            tka_key: ts_keys::NetworkLockPrivateKey,
+        ) -> Result<String, crate::tka_sync::TkaWriteError> {
+            if self.authority.chain().verified().is_none() {
+                return Err(crate::tka_sync::TkaWriteError::NotActive);
+            }
+            Ok(crate::tka_sync::tka_wrap_preauth_key_local(
+                &preauth_key,
+                &tka_key,
+            ))
+        }
+
+        /// Wrap `preauth_key` with a fresh ephemeral TKA key and add that key to the authority (Go
+        /// `tailscale lock sign <auth-key>`).
+        #[message(ctx)]
+        pub fn tka_sign_auth_key(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<String, crate::tka_sync::TkaWriteError>>>,
+            preauth_key: String,
+        ) -> DelegatedReply<Result<String, crate::tka_sync::TkaWriteError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let synced = self.authority.chain().verified().cloned();
+                let wrapper_stable_id = self
+                    .self_node
+                    .borrow()
+                    .as_ref()
+                    .map(|n| n.stable_id.0.clone());
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = match synced {
+                        Some(synced) => {
+                            crate::tka_sync::tka_sign_auth_key_run(
+                                &config,
+                                &keys,
+                                &synced,
+                                preauth_key,
+                                wrapper_stable_id,
+                            )
+                            .await
+                        }
+                        None => Err(crate::tka_sync::TkaWriteError::NotActive),
+                    };
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
+        /// Generate and sign a retroactive-revocation recovery AUM (Go
+        /// `TailnetLockGenerateRecoveryAUM`).
+        #[message]
+        pub fn tka_generate_recovery_aum(
+            &self,
+            remove_key_ids: Vec<Vec<u8>>,
+            fork_from: Option<ts_tka::AumHash>,
+        ) -> Result<Vec<u8>, crate::tka_sync::TkaWriteError> {
+            let Some(synced) = self.authority.chain().verified() else {
+                return Err(crate::tka_sync::TkaWriteError::NotActive);
+            };
+            crate::tka_sync::generate_recovery_aum_local(
+                synced,
+                &self.handoff.keys().network_lock_keys.private,
+                &remove_key_ids,
+                fork_from,
+            )
+        }
+
+        /// Co-sign a recovery AUM with this node's network-lock key (Go
+        /// `TailnetLockCosignRecoveryAUM`).
+        #[message]
+        pub fn tka_cosign_recovery_aum(
+            &self,
+            recovery_aum: Vec<u8>,
+        ) -> Result<Vec<u8>, crate::tka_sync::TkaWriteError> {
+            if self.authority.chain().verified().is_none() {
+                return Err(crate::tka_sync::TkaWriteError::NotActive);
+            }
+            crate::tka_sync::cosign_recovery_aum_local(
+                &self.handoff.keys().network_lock_keys.private,
+                &recovery_aum,
+            )
+        }
+
+        /// Submit a recovery AUM to control via `/machine/tka/sync/send` (Go
+        /// `TailnetLockSubmitRecoveryAUM`).
+        #[message(ctx)]
+        pub fn tka_submit_recovery_aum(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>>>,
+            recovery_aum: Vec<u8>,
+        ) -> DelegatedReply<Result<(), crate::tka_sync::TkaWriteError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let active = self.authority.chain().verified().is_some();
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    let result = if active {
+                        crate::tka_sync::submit_recovery_aum_run(&config, &keys, &recovery_aum)
+                            .await
+                    } else {
+                        Err(crate::tka_sync::TkaWriteError::NotActive)
+                    };
+                    replier.send(result);
+                });
+            }
+
+            deleg
+        }
+
         /// The cert-eligible DNS names from control's netmap DNS config (Go `nm.DNS.CertDomains`).
         ///
         /// Returns an empty `Vec` when control has sent no DNS config, or one carrying no cert
@@ -1758,23 +2019,16 @@ async fn tka_init_run(
     )
     .await?;
 
-    // Single-node case only: control must need no further node signatures. A non-empty
-    // NeedSignatures means other nodes must be re-signed under the new lock — deferred.
-    if !begin_resp.need_signatures.is_empty() {
-        tracing::warn!(
-            need = begin_resp.need_signatures.len(),
-            "tka_init: control requires re-signing other nodes; the multi-node init is not yet \
-             implemented (single-node lock-init only)"
-        );
-        return Err(TkaSyncError::Unsupported);
-    }
-
-    // Phase 2: finish, carrying the raw disablement secret as SupportDisablement (Go sends the raw
-    // secret here; only the genesis stores its Argon2i hash).
+    // Phase 2: sign every node control listed in NeedSignatures (Go `TailnetLockInit`,
+    // `ipn/ipnlocal/tailnet-lock.go:755-767`), then finish with SupportDisablement.
+    let signatures = crate::tka_sync::sign_init_need_signatures(
+        &begin_resp.need_signatures,
+        &keys.network_lock_keys.private,
+    );
     let finish_req = ts_control::TkaInitFinishRequest {
         version: Default::default(),
         node_key: keys.node_keys.public,
-        signatures: std::collections::BTreeMap::new(),
+        signatures,
         support_disablement: disablement_secret,
     };
     tka_init_finish(
