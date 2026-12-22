@@ -1840,6 +1840,7 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
+                    issuer.check_netmap()?;
                     cache
                         .get_or_issue(&name, None, &issuer)
                         .await
@@ -1876,6 +1877,7 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
+                    issuer.check_netmap()?;
                     cache
                         .get_or_issue(&name, None, &issuer)
                         .await
@@ -1914,6 +1916,7 @@ mod msg_impl {
                     scope: self.cert_scope.subscribe(),
                 };
                 self.spawn_request(replier, async move {
+                    issuer.check_netmap()?;
                     cache
                         .get_or_issue(&name, min_validity, &issuer)
                         .await
@@ -2006,10 +2009,25 @@ struct AcmeSetDnsIssuer {
 #[cfg(feature = "acme")]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CertScope {
+    /// Whether a netmap has come.
+    netmap: bool,
     /// Control's `CertDomains`.
     domains: Vec<String>,
     /// Whether the self node has `dns-subdomain-resolve`, which a wildcard needs.
     wildcards: bool,
+}
+
+#[cfg(feature = "acme")]
+impl AcmeSetDnsIssuer {
+    /// Fail while no netmap has come. Without this, every name would be refused as one that is not
+    /// this node's.
+    fn check_netmap(&self) -> Result<(), ts_control::CertError> {
+        if self.scope.borrow().netmap {
+            Ok(())
+        } else {
+            Err(ts_control::CertError::NoNetmap)
+        }
+    }
 }
 
 #[cfg(feature = "acme")]
@@ -3287,6 +3305,7 @@ impl ControlRunner {
         );
         #[cfg(feature = "acme")]
         self.cert_scope.send_replace(CertScope {
+            netmap: self.self_node.borrow().is_some(),
             domains: self.cert_domains.borrow().clone(),
             wildcards: self
                 .self_node
@@ -3984,6 +4003,7 @@ mod cert_owner_tests {
             "nothing before control's DNS config"
         );
         scope_tx.send_replace(CertScope {
+            netmap: true,
             domains: me(),
             wildcards: false,
         });
@@ -3995,6 +4015,7 @@ mod cert_owner_tests {
         // A wildcard needs `dns-subdomain-resolve` on the self node (Go `cert.go:751-759`).
         assert!(!issuer.owns("*.me.tail.ts.net"), "capability missing");
         scope_tx.send_replace(CertScope {
+            netmap: true,
             domains: me(),
             wildcards: true,
         });
@@ -4007,6 +4028,7 @@ mod cert_owner_tests {
     #[tokio::test]
     async fn a_denied_wildcard_is_refused_before_issuance() {
         let (_scope_tx, scope) = watch::channel(CertScope {
+            netmap: true,
             domains: vec!["me.tail.ts.net".to_owned()],
             wildcards: false,
         });

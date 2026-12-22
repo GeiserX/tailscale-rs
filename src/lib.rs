@@ -2579,6 +2579,10 @@ impl Device {
     /// unavailable), surfaces the same fail-closed [`ts_control::CertError`] rather than ever
     /// serving a self-signed cert or downgrading to plaintext. Terminate accepted overlay streams
     /// with [`ts_control::accept_tls`].
+    ///
+    /// It does not wait for the node: with `acme`, it fails with
+    /// [`ts_control::CertError::NoNetmap`] before the first network map, which
+    /// [`self_node`](Self::self_node) waits for. `tsnet::Server::listen_tls` waits by itself.
     pub async fn listen_tls(
         &self,
         cfg: &ts_control::ServeConfig,
@@ -2667,7 +2671,8 @@ impl Device {
                         port,
                         target: planned.target.clone(),
                     };
-                    Some(self.listen_tls(&cfg).await.map_err(|_| {
+                    Some(self.listen_tls(&cfg).await.map_err(|e| {
+                        tracing::warn!(error = %e, port, "refusing serve config: no certificate");
                         // Cert issuance is fail-closed in this fork; surface as a request error
                         // rather than ever binding a plaintext TLS port.
                         Error::Internal(InternalErrorKind::BadRequest)

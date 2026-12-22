@@ -1,0 +1,366 @@
+//! `Server::listen_tls`, `listen_funnel`, `listen_service` and `up` wait until the node is up, as
+//! Go's do, against a control server on 127.0.0.1.
+#![cfg(feature = "tsnet")]
+
+use std::{
+    convert::Infallible,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt as _;
+use hyper::{
+    Request, Response,
+    body::{Body, Bytes, Frame, Incoming},
+};
+use noise_protocol::{CipherState, DH, HandshakeStateBuilder, U8Array as _, patterns::noise_ik};
+use noise_rust_crypto::{Blake2s, X25519};
+use serde_json::{Value, json};
+use tailscale::{
+    CertError, DeviceState, ServeConfig, ServeTarget, ServiceMode,
+    tsnet::{FunnelOptions, Server},
+};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
+};
+use ts_control_noise::ChaCha20Poly1305BigEndian;
+
+/// What control answers a registration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Answer {
+    /// Nothing yet.
+    Silence,
+    /// A login URL. The follow-up request then waits for another answer.
+    LoginUrl,
+    Refusal,
+    /// Success, but the network map does not come yet.
+    Login,
+    /// Success, and the network map.
+    Accept,
+}
+
+/// A response body: `data`, then the end unless the response stays `open`.
+struct Reply {
+    data: Option<Bytes>,
+    open: bool,
+}
+
+impl Body for Reply {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.data.take() {
+            Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            None if self.open => Poll::Pending,
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+/// Start a control server and return its URL.
+async fn control(answer: watch::Receiver<Answer>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let key = *X25519::genkey();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            tokio::spawn(connection(conn, key, answer.clone()));
+        }
+    });
+    url
+}
+
+/// One connection: a request for control's key, or the upgrade to HTTP/2 over Noise.
+async fn connection(mut conn: TcpStream, key: [u8; 32], answer: watch::Receiver<Answer>) {
+    let key = <X25519 as DH>::Key::from_slice(&key);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let Ok(byte) = conn.read_u8().await else {
+            return;
+        };
+        head.push(byte);
+    }
+    let head = String::from_utf8(head).unwrap();
+    if head.starts_with("GET ") {
+        let hex: String = X25519::pubkey(&key)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let key = format!("mkey:{hex}");
+        let body = json!({"legacyPublicKey": key, "publicKey": key}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(response.as_bytes()).await.ok();
+        return;
+    }
+
+    // The capability version, a header of three bytes and the first Noise message.
+    let init = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-tailscale-handshake"))
+        .map(|(_, value)| STANDARD.decode(value).unwrap())
+        .expect("a handshake");
+    let version = u16::from_be_bytes([init[0], init[1]]);
+    let prologue = format!("Tailscale Control Protocol v{version}");
+    let mut noise = HandshakeStateBuilder::<X25519>::new();
+    noise.set_pattern(noise_ik());
+    noise.set_is_initiator(false);
+    noise.set_prologue(prologue.as_bytes());
+    noise.set_s(key);
+    let mut noise = noise.build_handshake_state::<ChaCha20Poly1305BigEndian, Blake2s>();
+    noise.read_message_vec(&init[5..]).unwrap();
+    let message = noise.write_message_vec(&[]).unwrap();
+    let mut response = b"HTTP/1.1 101 Switching Protocols\r\n\
+        Upgrade: tailscale-control-protocol\r\nConnection: Upgrade\r\n\r\n"
+        .to_vec();
+    response.extend([2, 0, message.len() as u8]);
+    response.extend(message);
+    conn.write_all(&response).await.unwrap();
+
+    let (from_client, to_client) = noise.get_ciphers();
+    let (plain, http) = tokio::io::duplex(1 << 16);
+    tokio::spawn(records(conn, plain, from_client, to_client));
+    let service = hyper::service::service_fn(move |request| respond(request, answer.clone()));
+    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        .serve_connection(hyper_util::rt::TokioIo::new(http), service)
+        .await
+        .ok();
+}
+
+/// Carry `plain` over `conn` in Noise records until either side closes.
+async fn records(
+    conn: TcpStream,
+    plain: tokio::io::DuplexStream,
+    mut from_client: CipherState<ChaCha20Poly1305BigEndian>,
+    mut to_client: CipherState<ChaCha20Poly1305BigEndian>,
+) {
+    let (mut conn_rx, mut conn_tx) = conn.into_split();
+    let (mut plain_rx, mut plain_tx) = tokio::io::split(plain);
+    let receive = async {
+        loop {
+            let mut header = [0; 3];
+            conn_rx.read_exact(&mut header).await?;
+            let mut record = vec![0; u16::from_be_bytes([header[1], header[2]]).into()];
+            conn_rx.read_exact(&mut record).await?;
+            let data = from_client.decrypt_vec(&record).expect("a valid record");
+            plain_tx.write_all(&data).await?;
+        }
+    };
+    let send = async {
+        let mut data = [0; 4000];
+        loop {
+            let n = plain_rx.read(&mut data).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let record = to_client.encrypt_vec(&data[..n]);
+            conn_tx.write_u8(4).await?;
+            conn_tx.write_u16(record.len() as u16).await?;
+            conn_tx.write_all(&record).await?;
+        }
+    };
+    let _ended: std::io::Result<()> = tokio::select! {
+        end = receive => end,
+        end = send => end,
+    };
+}
+
+async fn respond(
+    request: Request<Incoming>,
+    mut answer: watch::Receiver<Answer>,
+) -> Result<Response<Reply>, hyper::Error> {
+    let path = request.uri().path().to_owned();
+    let body = request.into_body().collect().await?.to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let mut reply = Reply {
+        data: None,
+        open: false,
+    };
+    if path == "/machine/register" {
+        let follow_up = body["Followup"].as_str().is_some_and(|url| !url.is_empty());
+        let ready = |answer: &Answer| match answer {
+            Answer::Silence => false,
+            Answer::LoginUrl => !follow_up,
+            Answer::Refusal | Answer::Login | Answer::Accept => true,
+        };
+        let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
+        let mut response = json!({
+            "User": {"ID": 1},
+            "Login": {"ID": 2, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": matches!(answer, Some(Answer::Login | Answer::Accept)),
+            "AuthURL": "",
+            "Error": "",
+        });
+        match answer {
+            Some(Answer::LoginUrl) => response["AuthURL"] = "https://login.example/a/1".into(),
+            Some(Answer::Refusal) => response["Error"] = "no such key".into(),
+            _ => {}
+        }
+        reply.data = Some(response.to_string().into());
+    } else if path == "/machine/map" && body["Stream"] == true {
+        let sent = |answer: &Answer| *answer == Answer::Accept;
+        answer.wait_for(sent).await.map(drop).ok();
+        let map = json!({
+            "Node": {
+                "ID": 1, "StableID": "self", "Name": "me.tail.ts.net.", "Key": body["NodeKey"],
+                "Addresses": ["100.64.0.1/32"], "AllowedIPs": ["100.64.0.1/32"],
+                "MachineAuthorized": true,
+            },
+            "DNSConfig": {"CertDomains": ["me.tail.ts.net"]},
+        })
+        .to_string();
+        let mut frame = (map.len() as u32).to_le_bytes().to_vec();
+        frame.extend(map.as_bytes());
+        reply = Reply {
+            data: Some(frame.into()),
+            open: true,
+        };
+    }
+    Ok(Response::new(reply))
+}
+
+/// Not a name of the node in [`respond`]'s map, so no certificate is ever ordered for it.
+const OTHER_NAME: &str = "other.tail.ts.net";
+
+fn tls_config() -> ServeConfig {
+    ServeConfig {
+        name: OTHER_NAME.into(),
+        port: 443,
+        target: ServeTarget::Accept,
+    }
+}
+
+/// The name of a call and its error.
+type End = (&'static str, String);
+
+/// The three calls, right after the start of a server whose control does not answer yet.
+async fn listen(answer: &watch::Sender<Answer>) -> (Arc<Server>, JoinSet<End>) {
+    answer.send_replace(Answer::Silence);
+    let mut server = Server::new();
+    server.ephemeral = true;
+    server.auth_key = Some("tskey-auth-test".into());
+    server.control_url = Some(control(answer.subscribe()).await);
+    server.configure(|config| {
+        config.allow_http_key_fetch = true;
+        config.disable_port_mapper = true;
+    });
+    let server = Arc::new(server);
+    let mut calls = JoinSet::new();
+    let s = server.clone();
+    calls.spawn(async move {
+        let end = s.listen_tls(&tls_config()).await;
+        ("tls", format!("{:?}", end.err().expect("no certificate")))
+    });
+    let s = server.clone();
+    calls.spawn(async move {
+        let options = FunnelOptions::default();
+        let end = s.listen_funnel(&tls_config(), options).await;
+        let error = end.expect_err("no Funnel access");
+        ("funnel", format!("{error:?}"))
+    });
+    let s = server.clone();
+    calls.spawn(async move {
+        let mode = ServiceMode::Tcp { port: 80 };
+        let end = s.listen_service("svc:web", mode).await;
+        ("service", format!("{:?}", end.err().expect("no tags")))
+    });
+    (server, calls)
+}
+
+/// The errors by name, once all calls have ended.
+async fn ends(calls: JoinSet<End>) -> [String; 3] {
+    let ends = tokio::time::timeout(Duration::from_secs(10), calls.join_all());
+    let ends = ends.await.expect("the calls end");
+    ["tls", "funnel", "service"].map(|name| {
+        let end = ends.iter().find(|(call, _)| *call == name);
+        end.expect("each call has a result").1.clone()
+    })
+}
+
+/// Wait until the state of the device is `wanted`.
+async fn reaches(server: &Server, wanted: impl FnMut(&DeviceState) -> bool) {
+    let mut state = server.device().await.unwrap().watch_state();
+    let reached = tokio::time::timeout(Duration::from_secs(10), state.wait_for(wanted)).await;
+    drop(reached.expect("the state comes").unwrap());
+}
+
+/// No call has ended, although the device itself refuses a certificate at once.
+async fn all_wait(server: &Server, calls: &mut JoinSet<End>) {
+    let device = server.device().await.unwrap();
+    let refused = device.listen_tls(&tls_config()).await.err();
+    let refused = refused.expect("no certificate without a netmap");
+    if cfg!(feature = "acme") {
+        assert!(matches!(refused, CertError::NoNetmap), "{refused}");
+        assert!(refused.to_string().contains("not up yet"), "{refused}");
+    }
+    assert_eq!(calls.try_join_next().map(Result::unwrap), None);
+}
+
+#[test]
+fn listen_calls_wait_until_the_node_is_up() {
+    // SAFETY: this is the only test of this program, and no other thread runs yet.
+    unsafe {
+        std::env::set_var("TS_RS_EXPERIMENT", "this_is_unstable_software");
+        std::env::set_var("TS_DISABLE_PORTMAPPER", "1");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let answer = watch::Sender::new(Answer::Silence);
+
+        // The node comes up after a login. The errors are then about what the netmap says.
+        let (server, mut calls) = listen(&answer).await;
+        all_wait(&server, &mut calls).await;
+        answer.send_replace(Answer::LoginUrl);
+        reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
+        all_wait(&server, &mut calls).await;
+        answer.send_replace(Answer::Login);
+        reaches(&server, |state| *state == DeviceState::Running).await;
+        let up = tokio::spawn({
+            let server = server.clone();
+            async move { server.up(None).await }
+        });
+        all_wait(&server, &mut calls).await;
+        answer.send_replace(Answer::Accept);
+        let up = tokio::time::timeout(Duration::from_secs(10), up).await;
+        let status = up.expect("the node is up").unwrap().unwrap();
+        assert!(status.self_node.is_some(), "the status has the addresses");
+        let [tls, funnel, service] = ends(calls).await;
+        if cfg!(feature = "acme") {
+            assert!(tls.contains("NotCertDomain"), "{tls}");
+        }
+        assert_eq!(funnel, "Funnel(NotAllowed)");
+        assert_eq!(service, "Service(UntaggedHost)");
+
+        // Control refuses the login.
+        let (server, mut calls) = listen(&answer).await;
+        all_wait(&server, &mut calls).await;
+        answer.send_replace(Answer::Refusal);
+        for end in ends(calls).await {
+            assert!(end.contains("no such key"), "{end}");
+        }
+
+        // The device stops.
+        let (server, mut calls) = listen(&answer).await;
+        all_wait(&server, &mut calls).await;
+        server.device().await.unwrap().stop();
+        ends(calls).await;
+    });
+}
