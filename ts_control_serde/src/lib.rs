@@ -75,8 +75,8 @@ pub use tka_bootstrap::{TkaBootstrapRequest, TkaBootstrapResponse};
 pub use tka_info::TkaInfo;
 pub use tka_mutation::{
     TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
-    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSubmitSignatureRequest,
-    TkaSubmitSignatureResponse,
+    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSignaturesUsingKeyRequest,
+    TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest, TkaSubmitSignatureResponse,
 };
 pub use tka_sync::{
     TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest, TkaSyncSendResponse,
