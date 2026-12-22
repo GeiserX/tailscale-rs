@@ -667,14 +667,27 @@ pub struct FileTarget {
     pub peerapi_url: String,
 }
 
+/// Whether the peer's Hostinfo says it runs tvOS (Go `p.Hostinfo().OS() == "tvOS"`).
+fn hostinfo_os_is_tvos(peer: &Node) -> bool {
+    #[derive(serde::Deserialize)]
+    struct HostinfoOs {
+        #[serde(rename = "OS", default)]
+        os: String,
+    }
+    peer.extra.hostinfo.as_deref().is_some_and(|text| {
+        serde_json::from_str::<HostinfoOs>(text).is_ok_and(|hostinfo| hostinfo.os == "tvOS")
+    })
+}
+
 /// Compute the sorted Taildrop send-target list from the peer set, given the local node's owning
 /// user id. The pure core of [`Runtime::file_targets`](crate::Runtime::file_targets) — separated out
 /// so the eligibility + ordering rules are unit-testable without spinning up the actor graph (the
 /// node-level file-sharing gate is applied by the caller before this runs).
 ///
-/// A peer is a target when it advertises a reachable peerAPI (Go `PeerAPIBase(p) != ""`) **and** is
-/// either owned by `self_user_id` **or** `is_target` says the packet filter grants it the
-/// file-sharing-target peer capability — Go's two-way OR (`feature/taildrop/ext.go:361-373`).
+/// A peer is a target when it is not an Apple TV, advertises a reachable peerAPI (Go
+/// `PeerAPIBase(p) != ""`) **and** is either owned by `self_user_id` **or** `is_target` says the
+/// packet filter grants it the file-sharing-target peer capability — Go's two-way OR
+/// (`feature/taildrop/ext.go:361-373`).
 /// Sorted by MagicDNS name (Go sorts by `Node.Name`), falling back to the bare hostname.
 pub(crate) fn build_file_targets(
     peers: Vec<Node>,
@@ -684,6 +697,10 @@ pub(crate) fn build_file_targets(
     let mut targets: Vec<FileTarget> = peers
         .into_iter()
         .filter_map(|peer| {
+            // Go skips Apple TVs (`feature/taildrop/ext.go:362`).
+            if hostinfo_os_is_tvos(&peer) {
+                return None;
+            }
             // Must advertise a reachable peerAPI (Go `PeerAPIBase(p) != ""`).
             let addr = peer.peerapi_addr()?;
             // Same owner OR explicitly an ACL file-sharing target (Go's two-way OR).
@@ -1404,6 +1421,18 @@ pub(crate) mod tests {
             targets.is_empty(),
             "a different owner without the cap is not a target"
         );
+    }
+
+    /// Go leaves Apple TVs out of the targets (`feature/taildrop/ext.go:362`).
+    #[test]
+    fn file_targets_excludes_tvos_peer() {
+        let mut tv = peer_with_peerapi("p1", "tv", "100.64.0.5", 42);
+        tv.extra.hostinfo = Some(r#"{"OS":"tvOS"}"#.into());
+        let mut mac = peer_with_peerapi("p2", "mac", "100.64.0.6", 42);
+        mac.extra.hostinfo = Some(r#"{"OS":"macOS"}"#.into());
+        let targets = build_file_targets(vec![tv, mac], 42, |_| false);
+        let hosts: Vec<_> = targets.iter().map(|t| t.node.hostname.as_str()).collect();
+        assert_eq!(hosts, ["mac"]);
     }
 
     #[test]
