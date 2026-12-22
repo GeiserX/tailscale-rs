@@ -35,10 +35,12 @@ use alloc::{string::String, vec::Vec};
 
 use blake2::{Blake2s256, Digest};
 
+mod builder;
 pub mod cbor;
 mod compact;
 mod wrapped_authkey;
 
+pub use builder::UpdateBuilder;
 pub use compact::{CompactableAumStore, CompactionOptions, compact, compact_at};
 pub use wrapped_authkey::{
     WrappedAuthkey, WrappedAuthkeyError, decode_wrapped_authkey, encode_wrapped_authkey,
@@ -501,6 +503,20 @@ impl NodeKeySignature {
         node_key: &[u8; 32],
         signing_key: &ed25519_dalek::SigningKey,
     ) -> NodeKeySignature {
+        Self::sign_direct_with_rotation(node_key, &[], signing_key)
+    }
+
+    /// Build a **`Direct`** [`NodeKeySignature`] authorizing `node_key` with an optional Ed25519
+    /// `rotation_pubkey` (Go `ipn/ipnlocal/tailnet-lock.go:868-877`, `signNodeKey` `:1282-1299`).
+    ///
+    /// When `rotation_pubkey` is empty this is identical to [`sign_direct`](Self::sign_direct).
+    /// When non-empty it is embedded in CBOR key 6 (`WrappingPubkey`) before computing `sig_hash`,
+    /// allowing the node to self-rotate its node key later using [`resign_nks`].
+    pub fn sign_direct_with_rotation(
+        node_key: &[u8; 32],
+        rotation_pubkey: &[u8],
+        signing_key: &ed25519_dalek::SigningKey,
+    ) -> NodeKeySignature {
         use ed25519_dalek::Signer;
         let mut sig = NodeKeySignature {
             sig_kind: SigKind::Direct,
@@ -508,7 +524,7 @@ impl NodeKeySignature {
             key_id: signing_key.verifying_key().to_bytes().to_vec(),
             signature: Vec::new(),
             nested: None,
-            wrapping_pubkey: Vec::new(),
+            wrapping_pubkey: rotation_pubkey.to_vec(),
         };
         let sig_hash = sig.sig_hash();
         sig.signature = signing_key.sign(&sig_hash).to_bytes().to_vec();
@@ -567,6 +583,38 @@ impl NodeKeySignature {
         let sig_hash = sig.sig_hash();
         sig.signature = pivot_key.sign(&sig_hash).to_bytes().to_vec();
         sig
+    }
+
+    /// Return the KeyID of the trusted key that authorizes this signature (Go
+    /// `NodeKeySignature.UnverifiedAuthorizingKeyID`, `tka/sig.go:177-179`).
+    ///
+    /// **Safety:** The caller MUST verify the signature using [`Authority::node_key_authorized`]
+    /// before treating the returned key ID as authentic.
+    pub fn unverified_authorizing_key_id(&self) -> Result<&[u8], TkaError> {
+        let id = self.authorizing_key_id()?;
+        if id.is_empty() {
+            return Err(TkaError::Decode("invalid signature: no keyID present"));
+        }
+        Ok(id)
+    }
+
+    /// Return the Ed25519 public key that wraps this signature for key rotation, if any (Go
+    /// `NodeKeySignature.UnverifiedWrappingPublic`, `tka/sig.go:149-151`).
+    ///
+    /// **Safety:** The caller MUST verify the signature using [`Authority::node_key_authorized`]
+    /// before treating the returned public key as authentic.
+    pub fn unverified_wrapping_public(&self) -> Option<&[u8]> {
+        self.wrapping_public()
+    }
+
+    /// Extract the 32-byte `NodePublic` key from `self.pubkey` (Go `nodeKey.UnmarshalBinary(sig.Pubkey)`).
+    ///
+    /// # Errors
+    /// Returns [`TkaError::Decode`] if `pubkey` does not carry the `np` prefix plus 32 key bytes.
+    pub fn node_public_key(&self) -> Result<[u8; 32], TkaError> {
+        node_key_from_binary(&self.pubkey)
+            .copied()
+            .ok_or(TkaError::Decode("invalid binary node public key"))
     }
 
     /// The key id that ultimately roots this signature in a trusted key (Go `authorizingKeyID`):
@@ -898,6 +946,104 @@ impl Authority {
     /// trusted-key set.
     pub fn key_trusted(&self, key_id: &[u8]) -> bool {
         self.state.get_key(key_id).is_some()
+    }
+
+    /// The full trusted-key list with votes and metadata (Go `Authority.Keys`, `tka/tka.go:721-727`).
+    ///
+    /// Returns an empty `Vec` if this authority was built via the verify-only `from_state` helper.
+    pub fn aum_keys(&self) -> Vec<AumKey> {
+        self.replay_state
+            .as_ref()
+            .map(|s| s.keys.clone())
+            .unwrap_or_default()
+    }
+
+    /// Generate a forking `Checkpoint` AUM that retroactively revokes `remove_keys` so any
+    /// malicious updates signed by those keys are erased (Go `Authority.MakeRetroactiveRevocation`,
+    /// `tka/tka.go:752-860`).
+    ///
+    /// If `fork_from` is `None`, walks backwards from the current head to find the latest ancestor
+    /// (stopping at `oldest` or genesis) where none of `remove_keys` are trusted and `our_key` is
+    /// trusted (`tka/tka.go:752-796`). The returned AUM is unsigned; the caller signs it with
+    /// [`Aum::sign`] (and co-signs on additional nodes until its weight exceeds the compromised
+    /// branch).
+    ///
+    /// # Errors
+    /// Returns [`TkaError::BadChain`] if this authority lacks full replay state,
+    /// [`TkaError::BadKeyState`] if `fork_from` is `None` and none of `remove_keys` is currently
+    /// trusted or if revoking `remove_keys` would leave zero trusted keys, or
+    /// [`TkaError::BadParent`] if walking the chain fails.
+    pub fn make_retroactive_revocation(
+        &self,
+        storage: &dyn AumStore,
+        oldest: AumHash,
+        remove_keys: &[Vec<u8>],
+        our_key: &[u8],
+        fork_from: Option<AumHash>,
+    ) -> Result<Aum, TkaError> {
+        let mut state = self.replay_state.clone().ok_or(TkaError::BadChain)?;
+        let parent = match fork_from {
+            Some(h) => h,
+            None => {
+                // Go `tka/tka.go:810-819`: at least one key to revoke must currently be trusted.
+                if !remove_keys.iter().any(|k| state.get_key(k).is_some()) {
+                    return Err(TkaError::BadKeyState);
+                }
+                self.find_parent_for_rewrite(storage, oldest, remove_keys, our_key)?
+            }
+        };
+
+        // Go `tka/tka.go:831-851`: remove every specified key from the current state.
+        for key_to_revoke in remove_keys {
+            if let Some(idx) = state.find_key_index(key_to_revoke) {
+                state.keys.remove(idx);
+            }
+        }
+        if state.keys.is_empty() {
+            return Err(TkaError::BadKeyState);
+        }
+
+        let forking_aum = Aum {
+            message_kind: AumKind::Checkpoint,
+            prev_aum_hash: Some(parent),
+            key: None,
+            key_id: Vec::new(),
+            state: Some(state.to_aum_state()),
+            votes: None,
+            meta: Vec::new(),
+            signatures: Vec::new(),
+        };
+        forking_aum.static_validate()?;
+        Ok(forking_aum)
+    }
+
+    /// Walk back from `self.head` to find the parent AUM for a retroactive revocation (Go
+    /// `Authority.findParentForRewrite`, `tka/tka.go:752-796`).
+    fn find_parent_for_rewrite(
+        &self,
+        storage: &dyn AumStore,
+        oldest: AumHash,
+        remove_keys: &[Vec<u8>],
+        our_key: &[u8],
+    ) -> Result<AumHash, TkaError> {
+        let mut cursor = self.head;
+        loop {
+            if cursor == oldest {
+                break;
+            }
+            let aum = storage.aum(&cursor).ok_or(TkaError::BadParent)?;
+            let state =
+                compute_state_at(storage, MAX_SYNC_ITER, cursor)?.ok_or(TkaError::BadParent)?;
+            let key_trusted = remove_keys.iter().any(|k| state.get_key(k).is_some());
+            if !key_trusted && state.get_key(our_key).is_some() {
+                break;
+            }
+            let Some(parent) = aum.prev_aum_hash else {
+                break;
+            };
+            cursor = parent;
+        }
+        Ok(cursor)
     }
 
     /// Verify that `node_key` is authorized under the current authority state by the given
@@ -1667,6 +1813,22 @@ impl ReplayState {
     fn to_state(&self) -> State {
         State {
             keys: self.keys.iter().map(AumKey::to_key).collect(),
+        }
+    }
+
+    /// Convert to an [`AumState`] suitable for a `Checkpoint` AUM (`last_aum_hash: None`, Go
+    /// `tka/builder.go:118`, `tka/tka.go:851`).
+    fn to_aum_state(&self) -> AumState {
+        AumState {
+            last_aum_hash: None,
+            disablement_values: if self.disablement_values.is_empty() {
+                None
+            } else {
+                Some(self.disablement_values.clone())
+            },
+            keys: Some(self.keys.clone()),
+            state_id1: self.state_id.0,
+            state_id2: self.state_id.1,
         }
     }
 
@@ -2583,7 +2745,7 @@ fn verify_ed25519_zip215(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Tk
 /// `cborDecOpts` (`tka/tka.go`) bounds Go's:
 ///
 /// - **Shape first.** The signature is read straight from the bytes rather than through the
-///   generic [`decode_value`]: a node-key signature is a map with unsigned keys 1 to 6, whose
+///   generic `decode_value`: a node-key signature is a map with unsigned keys 1 to 6, whose
 ///   values are an unsigned kind, byte strings and (key 5) the nested signature. Anything else,
 ///   an array or a text-keyed map included, is refused at its head, so no collection is
 ///   materialized before its shape is checked.
@@ -2596,9 +2758,9 @@ fn verify_ed25519_zip215(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Tk
 /// - Indefinite lengths (Go `IndefLengthForbidden`), tags (`TagsForbidden`), negative integers,
 ///   floats and simple values are refused; so are bytes after the signature.
 ///
-/// Heads are read by the shared [`decode_head`], so a non-shortest head is accepted, as it was
+/// Heads are read by the shared `decode_head`, so a non-shortest head is accepted, as it was
 /// before; the signature hash is taken over the canonical re-encoding, never over the input.
-fn decode_node_key_signature(buf: &[u8]) -> Result<NodeKeySignature, TkaError> {
+pub fn decode_node_key_signature(buf: &[u8]) -> Result<NodeKeySignature, TkaError> {
     let (sig, rest) = decode_node_key_signature_at(buf, 1)?;
     if !rest.is_empty() {
         return Err(TkaError::Decode("trailing bytes after signature"));

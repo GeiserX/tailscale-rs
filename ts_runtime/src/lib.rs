@@ -100,7 +100,7 @@ pub use ipn_bus::{
 pub use status::{
     FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };
-pub use tka_sync::TkaLogEntry;
+pub use tka_sync::{TkaLogEntry, TkaWriteError};
 pub use ts_control::{PortMapFacets, StunFacts};
 pub use ts_dataplane::{CaptureHook, CapturePath};
 pub use ts_netcheck::{
@@ -1457,6 +1457,129 @@ impl Runtime {
             .ask(control_runner::TkaInit { disablement_secret })
             .await
             .map_err(flatten_tka_send_err)
+    }
+
+    /// Initialize Tailnet Lock with custom `trusted_keys`, `disablement_values`, and optional
+    /// `support_disablement`, signing all nodes control returns in `NeedSignatures` (Go
+    /// `LocalBackend.TailnetLockInit`).
+    pub async fn tka_init_with_keys(
+        &self,
+        trusted_keys: Vec<ts_tka::AumKey>,
+        disablement_values: Vec<Vec<u8>>,
+        support_disablement: Vec<u8>,
+    ) -> Result<(), TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaInitWithKeys {
+                trusted_keys,
+                disablement_values,
+                support_disablement,
+            })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Sign `node_key` with optional `rotation_pubkey` and submit to control (Go
+    /// `LocalBackend.TailnetLockSign`).
+    pub async fn tka_sign_with_rotation(
+        &self,
+        node_key: [u8; 32],
+        rotation_pubkey: Vec<u8>,
+    ) -> Result<(), TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaSignWithRotation {
+                node_key,
+                rotation_pubkey,
+            })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Add and/or remove trusted keys in Tailnet Lock (Go `LocalBackend.TailnetLockModify`).
+    pub async fn tka_modify(
+        &self,
+        add_keys: Vec<ts_tka::AumKey>,
+        remove_key_ids: Vec<Vec<u8>>,
+    ) -> Result<(), TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaModify {
+                add_keys,
+                remove_key_ids,
+            })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Query control for signatures affected by removing `key_id` and verify them against the
+    /// local authority (Go `LocalBackend.TailnetLockAffectedSigs`).
+    pub async fn tka_affected_sigs(&self, key_id: Vec<u8>) -> Result<Vec<Vec<u8>>, TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaAffectedSigs { key_id })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Wrap `preauth_key` with a Tailnet Lock credential signature signed by `tka_key` (Go
+    /// `LocalBackend.TailnetLockWrapPreauthKey`).
+    pub async fn tka_wrap_preauth_key(
+        &self,
+        preauth_key: String,
+        tka_key: ts_keys::NetworkLockPrivateKey,
+    ) -> Result<String, TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaWrapPreauthKey {
+                preauth_key,
+                tka_key,
+            })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Wrap `preauth_key` with a fresh ephemeral TKA key and add that key to the authority (Go
+    /// `tailscale lock sign <auth-key>`).
+    pub async fn tka_sign_auth_key(&self, preauth_key: String) -> Result<String, TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaSignAuthKey { preauth_key })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Generate and sign a retroactive-revocation recovery AUM (Go
+    /// `LocalBackend.TailnetLockGenerateRecoveryAUM`).
+    pub async fn tka_generate_recovery_aum(
+        &self,
+        remove_key_ids: Vec<Vec<u8>>,
+        fork_from: Option<ts_tka::AumHash>,
+    ) -> Result<Vec<u8>, TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaGenerateRecoveryAum {
+                remove_key_ids,
+                fork_from,
+            })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Co-sign an existing recovery AUM with this node's network-lock key (Go
+    /// `LocalBackend.TailnetLockCosignRecoveryAUM`).
+    pub async fn tka_cosign_recovery_aum(
+        &self,
+        recovery_aum: Vec<u8>,
+    ) -> Result<Vec<u8>, TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaCosignRecoveryAum { recovery_aum })
+            .await
+            .map_err(flatten_tka_write_err)
+    }
+
+    /// Submit a co-signed recovery AUM to control (Go `LocalBackend.TailnetLockSubmitRecoveryAUM`).
+    pub async fn tka_submit_recovery_aum(
+        &self,
+        recovery_aum: Vec<u8>,
+    ) -> Result<(), TkaWriteError> {
+        self.control
+            .ask(control_runner::TkaSubmitRecoveryAum { recovery_aum })
+            .await
+            .map_err(flatten_tka_write_err)
     }
 
     /// Read up to `limit` entries of the Tailnet-Lock update-chain log, head-first (Go
@@ -3290,6 +3413,14 @@ fn flatten_tka_send_err<M>(
     match e {
         kameo::error::SendError::HandlerError(err) => err,
         _ => ts_control::TkaSyncError::NetworkError,
+    }
+}
+
+/// Flatten a kameo `SendError` from a TKA write ask into [`TkaWriteError`].
+fn flatten_tka_write_err<M>(e: kameo::error::SendError<M, TkaWriteError>) -> TkaWriteError {
+    match e {
+        kameo::error::SendError::HandlerError(err) => err,
+        _ => TkaWriteError::ActorUnavailable,
     }
 }
 
