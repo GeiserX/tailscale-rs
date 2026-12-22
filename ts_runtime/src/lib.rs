@@ -2899,12 +2899,18 @@ impl Runtime {
 
     /// `call`, or `None` when the runtime stops first or has stopped. For a call that waits for
     /// something other than an actor, whose end would answer it.
-    pub async fn until_stop<F: Future>(&self, call: F) -> Option<F::Output> {
+    ///
+    /// `call` goes on the heap before the returned future exists. An `async fn` would store it once
+    /// as an argument and once more while it waits, and every caller's future would grow by both.
+    pub fn until_stop<F: Future>(&self, call: F) -> impl Future<Output = Option<F::Output>> {
         let mut stopping = self.shutdown.subscribe();
-        tokio::select! {
-            biased;
-            _ = stopping.wait_for(|stopping| *stopping) => None,
-            answer = call => Some(answer),
+        let call = Box::pin(call);
+        async move {
+            tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stopping| *stopping) => None,
+                answer = call => Some(answer),
+            }
         }
     }
 
