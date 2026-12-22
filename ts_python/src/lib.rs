@@ -804,7 +804,7 @@ impl Device {
     /// Returns a tuple `(addr, proxy_cred, handle)` where `addr` is the bound `127.0.0.1:port`
     /// string, `proxy_cred` is the SOCKS5 password (username is `tsnet`), and `handle` is a
     /// [`LoopbackHandle`] whose `.stop()` (or garbage collection) stops the proxy. Hold the handle
-    /// for exactly as long as you want the proxy alive. Raises in TUN transport mode.
+    /// for exactly as long as you want the proxy alive.
     pub fn loopback<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let dev = self.dev.clone();
 
@@ -976,7 +976,7 @@ impl Server {
     /// `socks_addr` is the SOCKS5 proxy's bound `127.0.0.1:port` (password `proxy_cred`, username
     /// `tsnet`); `localapi_addr` is the in-process LocalAPI HTTP server's bound `127.0.0.1:port`
     /// (HTTP Basic-auth password `localapi_cred`). Both listeners live for the server's lifetime, so
-    /// repeated calls return the same addresses and credentials. Raises in TUN transport mode.
+    /// repeated calls return the same addresses and credentials.
     pub fn loopback<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let srv = self.inner.clone();
 
