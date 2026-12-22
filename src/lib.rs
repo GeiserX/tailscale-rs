@@ -2276,9 +2276,9 @@ impl Device {
         self.runtime.watch_client_version()
     }
 
-    /// The profile of user `id` from the current netmap: login name, display name and groups
-    /// (Go `LocalBackend.UserProfile`, `ipn/ipnlocal/local.go:1894-1896`; LocalAPI
-    /// `user-profile`, `ipn/localapi/localapi.go:1217-1241`).
+    /// The profile of user `id` from the current netmap: login name, display name, profile
+    /// picture and groups (Go `LocalBackend.UserProfile`, `ipn/ipnlocal/local.go:1894-1896`;
+    /// LocalAPI `user-profile`, `ipn/localapi/localapi.go:1217-1241`).
     ///
     /// `Ok(None)` before the first netmap, for user id 0 (a tagged node has no user) and for a user
     /// control sent no profile for; Go answers those with 404 "no user with that UserID". The ids

@@ -107,7 +107,7 @@ func main() {
 		CertDomains: []string{"self.example.ts.net"},
 		Peer:        map[key.NodePublic]*ipnstate.PeerStatus{exit.PublicKey: exit, bare.PublicKey: bare},
 		User: map[tailcfg.UserID]tailcfg.UserProfile{
-			10: {ID: 10, LoginName: "alice@example.com", DisplayName: "Alice", Groups: []string{"group:eng"}},
+			10: {ID: 10, LoginName: "alice@example.com", DisplayName: "Alice", ProfilePicURL: "https://pics.example.com/a?s=1&v=2", Groups: []string{"group:eng"}},
 			11: {ID: 11, LoginName: "bob@example.com"},
 		},
 		ClientVersion: &tailcfg.ClientVersion{

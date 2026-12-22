@@ -620,6 +620,7 @@ mod tests {
             id,
             login_name: login.to_string(),
             display_name: None,
+            profile_pic_url: None,
             groups: Vec::new(),
         };
         let with = |profiles| StateUpdate {

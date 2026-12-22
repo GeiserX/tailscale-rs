@@ -5649,6 +5649,7 @@ pub(crate) mod tka_tests {
             id,
             login_name: login.to_string(),
             display_name: None,
+            profile_pic_url: None,
             groups: Vec::new(),
         }
     }
@@ -5732,7 +5733,8 @@ pub(crate) mod tka_tests {
                 "UserProfiles": [{{
                     "ID": 42,
                     "LoginName": "alice@example.com",
-                    "DisplayName": "Alice Smith"{groups}
+                    "DisplayName": "Alice Smith",
+                    "ProfilePicURL": "https://pics.example.com/a?s=1\u0026v=2"{groups}
                 }}]
             }}"#
         )
@@ -5759,6 +5761,10 @@ pub(crate) mod tka_tests {
         assert_eq!(profile.id, 42);
         assert_eq!(profile.login_name, "alice@example.com");
         assert_eq!(profile.display_name.as_deref(), Some("Alice Smith"));
+        assert_eq!(
+            profile.profile_pic_url.as_deref(),
+            Some("https://pics.example.com/a?s=1&v=2")
+        );
         assert_eq!(
             who.user_groups(),
             ["engineering@example.com", "group:eng"],
@@ -6259,6 +6265,7 @@ pub(crate) mod tka_tests {
             id: 2,
             login_name: String::new(),
             display_name: Some("Bob".to_string()),
+            profile_pic_url: None,
             groups: Vec::new(),
         };
         assert_eq!(display_only.best_label(), Some("Bob".to_string()));
@@ -6266,6 +6273,7 @@ pub(crate) mod tka_tests {
             id: 3,
             login_name: String::new(),
             display_name: None,
+            profile_pic_url: None,
             groups: Vec::new(),
         };
         assert_eq!(empty.best_label(), None);
@@ -8872,6 +8880,7 @@ mod peer_identity_tests {
                     id: user_id,
                     login_name: format!("user{user_id}@example.com"),
                     display_name: None,
+                    profile_pic_url: None,
                     groups: Vec::new(),
                 }]);
         }

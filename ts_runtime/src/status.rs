@@ -1848,6 +1848,7 @@ pub(crate) mod tests {
             id: 42,
             login_name: "alice@example.com".to_string(),
             display_name: Some("Alice Smith".to_string()),
+            profile_pic_url: None,
             groups: vec!["group:eng".to_string(), "sre@example.com".to_string()],
         };
         let whois = WhoIs::from_node_with_profile(n, Some(profile.clone()));
@@ -1875,6 +1876,7 @@ pub(crate) mod tests {
                 id: 42,
                 login_name: "alice@example.com".to_string(),
                 display_name: None,
+                profile_pic_url: None,
                 groups: Vec::new(),
             }),
         );

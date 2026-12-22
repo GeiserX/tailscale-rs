@@ -264,8 +264,18 @@ fn rewrite(head: &[u8], caller: &Caller) -> Option<(Vec<u8>, Body)> {
                     encode(user.display_name.as_deref().unwrap_or_default())
                 )
                 .ok()?;
-                // WhoIs does not retain ProfilePicURL. Go emits an empty value when absent.
-                out.extend_from_slice(b"Tailscale-User-Profile-Pic: \r\nTailscale-Headers-Info: https://tailscale.com/s/serve-headers\r\n");
+                // Go sends it unencoded, and empty when there is no picture. Its HTTP client writes a
+                // line break in a value as a space, so the text cannot start another header.
+                let picture = user.profile_pic_url.as_deref().unwrap_or_default();
+                write!(
+                    out,
+                    "Tailscale-User-Profile-Pic: {}\r\n",
+                    picture.replace(char::is_control, " ").trim()
+                )
+                .ok()?;
+                out.extend_from_slice(
+                    b"Tailscale-Headers-Info: https://tailscale.com/s/serve-headers\r\n",
+                );
             }
             Some(*src)
         }

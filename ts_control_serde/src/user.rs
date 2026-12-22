@@ -2,7 +2,6 @@ use alloc::{borrow::Cow, vec::Vec};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use url::Url;
 
 /// A unique integer ID for a [`Login`]. This is not used by Tailscale node software, but is used
 /// in the control plane.
@@ -33,12 +32,8 @@ pub struct Login<'a> {
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user, according to the
     /// IdP. Can be overridden by a value in the [`User::profile_pic_url`] field.
-    #[serde(
-        rename = "ProfilePicURL",
-        deserialize_with = "crate::util::deserialize_string_option",
-        default
-    )]
-    pub profile_pic_url: Option<Url>,
+    #[serde(rename = "ProfilePicURL", borrow, default)]
+    pub profile_pic_url: Option<Cow<'a, str>>,
 }
 
 /// A Tailscale user.
@@ -60,12 +55,8 @@ pub struct User<'a> {
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user. Overrides the
     /// IdP-provided value in any [`Login::profile_pic_url`] field.
-    #[serde(
-        rename = "ProfilePicURL",
-        deserialize_with = "crate::util::deserialize_string_option",
-        default
-    )]
-    pub profile_pic_url: Option<Url>,
+    #[serde(rename = "ProfilePicURL", borrow, default)]
+    pub profile_pic_url: Option<Cow<'a, str>>,
     /// The date and time that this Tailscale user was created, in the UTC timezone.
     #[serde(default)]
     pub created: Option<DateTime<Utc>>,
@@ -89,12 +80,8 @@ pub struct UserProfile<'a> {
     #[serde(borrow, default)]
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user.
-    #[serde(
-        rename = "ProfilePicURL",
-        deserialize_with = "crate::util::deserialize_string_option",
-        default
-    )]
-    pub profile_pic_url: Option<Url>,
+    #[serde(rename = "ProfilePicURL", borrow, default)]
+    pub profile_pic_url: Option<Cow<'a, str>>,
     /// A subset of the groups that contain this user and that the coordination server was
     /// configured to report to this node: either SCIM groups (e.g. `engineering@example.com`) or
     /// group names from the tailnet policy document (e.g. `group:eng`).
@@ -167,6 +154,30 @@ mod tests {
             .expect("UserProfile with control escapes must decode");
         assert_eq!(profile.login_name, "a\nb@c.com");
         assert_eq!(profile.display_name.as_deref(), Some("x\"y\\z"));
+    }
+
+    /// Go writes the `&` of a query string as an escape, and `ProfilePicURL` is a plain string
+    /// there, so neither an escape nor a text that is not a URL may fail the decode: it would take
+    /// the whole netmap (or register answer) with it.
+    #[test]
+    fn any_go_profile_picture_string_decodes() {
+        for (wire, want) in [
+            (
+                r"https://pics.example.com/a?s=1\u0026v=2",
+                "https://pics.example.com/a?s=1&v=2",
+            ),
+            ("not a url", "not a url"),
+        ] {
+            let json = alloc::format!(
+                r#"{{"ID": 7, "Provider": "p", "LoginName": "a@b.com", "ProfilePicURL": "{wire}"}}"#
+            );
+            let profile: UserProfile = serde_json::from_str(&json).expect("UserProfile");
+            assert_eq!(profile.profile_pic_url.as_deref(), Some(want));
+            let login: Login = serde_json::from_str(&json).expect("Login");
+            assert_eq!(login.profile_pic_url.as_deref(), Some(want));
+            let user: User = serde_json::from_str(&json).expect("User");
+            assert_eq!(user.profile_pic_url.as_deref(), Some(want));
+        }
     }
 
     /// `UserProfile.Groups` is the group membership control reports for the owning user, and the

@@ -1600,6 +1600,7 @@ mod tests {
             id: 42,
             login_name: "alice@example.com".into(),
             display_name: Some("Zoë A".into()),
+            profile_pic_url: Some("https://pics.example.com/a?s=1&v=2\r\nX-Forged: 1".into()),
             groups: vec![],
         };
         for tagged in [false, true] {
@@ -1624,7 +1625,9 @@ mod tests {
             } else {
                 assert!(sent.contains("Tailscale-User-Login: alice@example.com\r\n"));
                 assert!(sent.contains("Tailscale-User-Name: =?utf-8?q?Zo=C3=AB_A?=\r\n"));
-                assert!(sent.contains("Tailscale-User-Profile-Pic: \r\n"));
+                assert!(sent.contains(
+                    "Tailscale-User-Profile-Pic: https://pics.example.com/a?s=1&v=2  X-Forged: 1\r\n"
+                ));
                 assert!(
                     sent.contains(
                         "Tailscale-Headers-Info: https://tailscale.com/s/serve-headers\r\n"
