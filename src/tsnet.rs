@@ -5008,14 +5008,8 @@ mod key_commit_tests {
             assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 
-        /// A caller's acceptor is used in place of the node's certificate, which this node cannot
-        /// get: control never answers. The access gate still comes first.
-        async fn listen_funnel_uses_the_callers_acceptor(dir: &std::path::Path) {
-            use ts_netstack_smoltcp::CreateSocket;
-
-            let store = Arc::new(RecordingStore::default());
-            let srv = offline(&store, dir);
-            let dev = srv.device().await.expect("the device starts offline");
+        /// A node that may use Funnel on ports 443 and 8443.
+        fn node_with_funnel() -> crate::NodeInfo {
             let mut me = crate::tests::dual_stack_peer();
             for cap in [
                 "https",
@@ -5024,6 +5018,45 @@ mod key_commit_tests {
             ] {
                 me.cap_map.insert(cap.into(), Vec::new());
             }
+            me
+        }
+
+        /// No public connection arrives in TUN mode, so a listener for them alone is an error. One
+        /// that also serves the tailnet is not.
+        #[cfg(feature = "tun")]
+        async fn listen_funnel_needs_the_tailnet_in_tun_mode(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let mut srv = offline(&store, dir);
+            srv.tun = Some(TunSpec::default());
+            let dev = srv.device().await.expect("the device starts offline");
+            let me = node_with_funnel();
+            let cfg = super::super::tests::dummy_serve_config();
+            let listen = async |opts: FunnelOptions| {
+                let listening = opts.with_tls(test_acceptor()).listen(dev, &me, &cfg);
+                tokio::time::timeout(Duration::from_secs(10), listening)
+                    .await
+                    .expect("at once")
+            };
+            let refused = listen(FunnelOptions::funnel_only()).await.err();
+            assert!(
+                matches!(&refused, Some(ts_control::FunnelError::Listen { detail, .. })
+                    if detail.contains("TUN mode")),
+                "{refused:?}"
+            );
+            let listener = listen(FunnelOptions::default()).await;
+            drop(listener.expect("listening on the tailnet"));
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
+        /// A caller's acceptor is used in place of the node's certificate, which this node cannot
+        /// get: control never answers. The access gate still comes first.
+        async fn listen_funnel_uses_the_callers_acceptor(dir: &std::path::Path) {
+            use ts_netstack_smoltcp::CreateSocket;
+
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let dev = srv.device().await.expect("the device starts offline");
+            let me = node_with_funnel();
             let listen = async |port| {
                 let cfg = crate::ServeConfig {
                     port,
@@ -5170,6 +5203,8 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     whois_names_the_caller_of_a_forwarded_port(&dir).await;
                     only_a_stored_identity_is_forced_to_log_in(&dir).await;
                     listen_funnel_uses_the_callers_acceptor(&dir).await;
+                    #[cfg(feature = "tun")]
+                    listen_funnel_needs_the_tailnet_in_tun_mode(&dir).await;
                     the_update_check_preference_can_change(&dir).await;
                     #[cfg(feature = "ssh")]
                     a_running_ssh_server_advertises_its_host_keys(&dir).await;
