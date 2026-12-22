@@ -695,6 +695,9 @@ pub struct MagicSock {
     /// netmap-less construction degrades safely (DERP-only) rather than insecurely. Tests that need
     /// the pre-binding ping/pong behavior install an explicit allow-all verifier.
     binding_verifier: Option<BindingVerifier>,
+    /// Raised when a peer that had no trusted path gets one. See
+    /// [`with_path_gained`](Self::with_path_gained).
+    path_gained: Arc<tokio::sync::Notify>,
     /// Optional netmap capability-version lookup (see [`PeerCapVersionLookup`]), wired by the
     /// netmap-owning route layer.
     ///
@@ -941,6 +944,7 @@ impl MagicSock {
             stun_in_flight: Default::default(),
             netcheck: Default::default(),
             binding_verifier: None,
+            path_gained: Arc::default(),
             peer_cap_version: None,
             warned_no_verifier: AtomicBool::new(false),
             warned_no_cap_lookup: AtomicBool::new(false),
@@ -1561,6 +1565,13 @@ impl MagicSock {
         self
     }
 
+    /// Raise `notify` whenever [`has_send_path`](Self::has_send_path) becomes true for a peer, so
+    /// the route layer can move the peer's traffic off DERP at once.
+    pub fn with_path_gained(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.path_gained = notify;
+        self
+    }
+
     /// Install the netmap capability-version lookup (see [`PeerCapVersionLookup`]).
     ///
     /// Called once at startup by the netmap-owning route layer, alongside
@@ -1992,7 +2003,12 @@ impl MagicSock {
         }
         let mut paths = lock(&self.paths);
         if let Some(pp) = paths.get_mut(peer) {
-            pp.note_recv_activity(from, Instant::now());
+            let now = Instant::now();
+            let had_path = pp.best_addr(now).is_some();
+            pp.note_recv_activity(from, now);
+            if !had_path && pp.best_addr(now).is_some() {
+                self.path_gained.notify_one();
+            }
         }
     }
 
@@ -4169,6 +4185,7 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
         let now = Instant::now();
+        let had_path = self.relay_path(&sender).is_some();
         let mut relay = lock(&self.relay_paths);
         // The path that sent this ping and accepts its answer from `from`. Gate on the source
         // before consuming the transaction id, not after: a pong that is not this handshake's must
@@ -4245,6 +4262,9 @@ impl MagicSock {
         // grow the attribution map without bound by varying its source port.
         relay.set_confirmed_addrs(sender, key.0, [addr, from], vni);
         drop(relay);
+        if !had_path {
+            self.path_gained.notify_one();
+        }
         m.peer_relay_bound.inc();
         tracing::debug!(
             %addr,
@@ -4361,6 +4381,7 @@ impl MagicSock {
         let path = self.peer_paths_entry(&mut paths, peer);
         path.note_ping_sent(tx_id, addr, now);
         path.note_pong(tx_id, addr, now);
+        self.path_gained.notify_one();
     }
 
     /// Test-util: let `peer`'s trusted direct path lapse now, keeping its address, as
@@ -4419,6 +4440,7 @@ impl MagicSock {
         path.note_ping_sent(tx_id, relay, now);
         path.note_pong(tx_id, now);
         relay_paths.set_confirmed_addrs(peer, server, [relay], vni);
+        self.path_gained.notify_one();
     }
 
     /// The one place the peer-relay leg writes to the socket.
@@ -5101,7 +5123,13 @@ impl MagicSock {
                         // used for selection.
                         Some(pp) => {
                             let stale = pp.probe_predates_rebind(&tx_id);
-                            (pp.note_pong(tx_id, from, Instant::now()), stale)
+                            let now = Instant::now();
+                            let had_path = pp.best_addr(now).is_some();
+                            let latency = pp.note_pong(tx_id, from, now);
+                            if !had_path && pp.best_addr(now).is_some() {
+                                self.path_gained.notify_one();
+                            }
+                            (latency, stale)
                         }
                         None => (None, false),
                     }
@@ -14452,6 +14480,51 @@ mod tests {
             Some(addr),
             "precondition: the pong must have confirmed the direct path"
         );
+    }
+
+    /// Whether a path was reported as gained since the last call.
+    async fn gained(sock: &MagicSock) -> bool {
+        tokio::time::timeout(Duration::ZERO, sock.path_gained.notified())
+            .await
+            .is_ok()
+    }
+
+    /// A direct path is reported once when it becomes trusted, not at each refresh, and again
+    /// when it comes back after its trust ended: by a pong, or by data under `silent-disco`.
+    #[tokio::test]
+    async fn a_gained_direct_path_is_reported_once() {
+        let (us, peer) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), us.clone(), node_key)
+            .await
+            .unwrap();
+        let addr = "127.0.0.1:41641".parse().unwrap();
+        assert!(!gained(&sock).await);
+        confirm_direct_path(&sock, &us, &peer, addr).await;
+        assert!(gained(&sock).await, "the first pong");
+        confirm_direct_path(&sock, &us, &peer, addr).await;
+        assert!(!gained(&sock).await, "a refresh");
+        sock.lapse_direct_trust_for_test(&peer.public_key());
+        confirm_direct_path(&sock, &us, &peer, addr).await;
+        assert!(gained(&sock).await, "a pong after the trust ended");
+
+        sock.set_silent_disco(true);
+        sock.note_data_recv_activity(&peer.public_key(), addr);
+        assert!(!gained(&sock).await, "data on a trusted path");
+        sock.lapse_direct_trust_for_test(&peer.public_key());
+        sock.note_data_recv_activity(&peer.public_key(), addr);
+        assert!(gained(&sock).await, "data after the trust ended");
+    }
+
+    /// The same for a peer-relay path.
+    #[tokio::test]
+    async fn a_gained_relay_path_is_reported_once() {
+        let us = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x52);
+        let (sock, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&sock, &fx, &us, &mut sends).await;
+        assert!(gained(&sock).await, "the first pong");
+        assert!(!gained(&sock).await);
     }
 
     /// The tick at which the periodic prober's refresh gate first opens for a path confirmed now:

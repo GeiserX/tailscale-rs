@@ -1731,7 +1731,8 @@ impl kameo::Actor for DirectManager {
             Ok(sock) => Arc::new(
                 sock.with_enable_ipv6(env.enable_ipv6)
                     .with_binding_verifier(binding_verifier)
-                    .with_peer_cap_version(peer_cap_version),
+                    .with_peer_cap_version(peer_cap_version)
+                    .with_path_gained(env.send_path_changed.clone()),
             ),
             Err(e) => {
                 tracing::error!(
@@ -1777,7 +1778,7 @@ impl kameo::Actor for DirectManager {
             transport,
             from_dataplane,
             to_dataplane,
-            env.send_path_lost.clone(),
+            env.send_path_changed.clone(),
             Some(DerpHandoffBridge {
                 from_sock: sock.subscribe_derp_handoff(DERP_HANDOFF_QUEUE),
                 to_derp,
