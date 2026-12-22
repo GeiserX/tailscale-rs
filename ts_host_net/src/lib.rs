@@ -105,8 +105,7 @@ pub struct HostDns {
     /// Name of the TUN interface the resolver is programmed for (e.g. `utun9`).
     pub if_name: String,
     /// Nameservers (typically the MagicDNS addresses `100.100.100.100` and `fd7a:115c:a1e0::53`).
-    /// An IPv6 one is left out while the interface does not have the node's IPv6 address, and
-    /// always on Windows.
+    /// An IPv6 one is left out while the interface does not have the node's IPv6 address.
     pub nameservers: Vec<IpAddr>,
     /// Search domains: bare names expand to them (Go `OSConfig.SearchDomains`).
     ///

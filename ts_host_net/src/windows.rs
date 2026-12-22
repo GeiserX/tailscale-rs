@@ -206,9 +206,15 @@ struct OwnRoutes {
     /// What Windows made of each. Another program can delete one and add its own for the same
     /// destination and next hop.
     rows: BTreeMap<IpNet, RouteRow>,
+    /// Whether the TUN adapter currently has a tailnet IPv6 address installed by this node.
+    has_v6_address: bool,
 }
 
 impl OwnRoutes {
+    /// Whether the adapter has a tailnet IPv6 address and can reach IPv6 MagicDNS.
+    fn has_v6_address(&self) -> bool {
+        self.has_v6_address
+    }
     /// Bring this and `plan` in line with the routes the interface really has, as Go compares with
     /// the real ones on each change (`ifconfig_windows.go:798-837`, `syncRoutes`). A route of ours
     /// that someone removed is forgotten, so it is added again. A route that someone else added or
@@ -261,6 +267,7 @@ impl OwnRoutes {
         let rows = &mut self.rows;
         self.installed
             .teardown(|_, net| Ok(delete_route(interface, rows, net)?));
+        self.has_v6_address = false;
     }
 }
 
@@ -317,46 +324,74 @@ fn apply_routes(
     let done =
         sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))?;
     let result = own.apply(interface, plan);
-    if !matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+    if matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+        own.has_v6_address = addresses.iter().any(|net| matches!(net, IpNet::V6(_)));
+    } else {
         undo_addresses(interface, &done);
     }
     result
 }
 
-/// Program the DNS settings of `adapter`. Refuses nameservers that Windows cannot reach through
-/// `interface`, such as MagicDNS on an adapter without IPv4: with them as the primary resolver, no
-/// name would resolve. That removes the settings of an earlier call and writes nothing.
+/// Program the DNS settings of `adapter`. Drops IPv6 nameservers unless the adapter has a tailnet
+/// IPv6 address (`has_v6`) and a route to them, so an unreachable IPv6 nameserver never tears down
+/// working IPv4 DNS. Refuses the config if an IPv4 nameserver has no route or no reachable
+/// nameserver remains: with an unreachable primary resolver, no name would resolve. That removes
+/// the settings of an earlier call and writes nothing.
 fn apply_dns<R: Registry>(
     settings: &mut DnsSettings<R>,
     interface: &impl Interface,
     adapter: &Adapter,
     dns: &HostDns,
+    has_v6: bool,
     new_guid: impl FnMut() -> io::Result<String>,
 ) -> Result<(), HostNetError> {
-    // IPv4 nameservers only: `write_interface` gives them to the IPv4 half of the adapter.
-    let dns = &dns.reachable(false);
-    if !dns.is_withdrawal()
-        && let Err(e) = check_nameservers(interface, adapter.have, &dns.nameservers)
-    {
-        settings.remove(adapter)?;
-        return Err(e);
+    let mut dns = dns.reachable(has_v6);
+    if !dns.is_withdrawal() {
+        match filter_reachable_nameservers(interface, adapter.have, &dns.nameservers) {
+            Ok(reachable) => dns.nameservers = reachable,
+            Err(e) => {
+                settings.remove(adapter)?;
+                return Err(e);
+            }
+        }
     }
-    settings.apply(adapter, dns, new_guid)
+    settings.apply(adapter, &dns, new_guid)
 }
 
-fn check_nameservers(
+fn filter_reachable_nameservers(
     interface: &impl Interface,
     have: Families,
     nameservers: &[IpAddr],
-) -> Result<(), HostNetError> {
+) -> Result<Vec<IpAddr>, HostNetError> {
     let routes = interface.routes()?;
-    let reachable = |ip: &IpAddr| have.v4 && routes.iter().any(|row| row.net.contains(ip));
-    match nameservers.iter().find(|ip| !reachable(ip)) {
-        Some(ip) => Err(HostNetError::Dns(format!(
-            "the adapter has no IPv4 route to the nameserver {ip}"
-        ))),
-        None => Ok(()),
+    let reachable = |ip: &IpAddr| {
+        let has_family = match ip {
+            IpAddr::V4(_) => have.v4,
+            IpAddr::V6(_) => have.v6,
+        };
+        has_family && routes.iter().any(|row| row.net.contains(ip))
+    };
+    let mut kept = Vec::with_capacity(nameservers.len());
+    let mut first_unreachable_v6 = None;
+    for ip in nameservers {
+        if reachable(ip) {
+            kept.push(*ip);
+        } else if ip.is_ipv4() {
+            return Err(HostNetError::Dns(format!(
+                "the adapter has no route to the nameserver {ip}"
+            )));
+        } else if first_unreachable_v6.is_none() {
+            first_unreachable_v6 = Some(*ip);
+        }
     }
+    if kept.is_empty()
+        && let Some(ip) = first_unreachable_v6
+    {
+        return Err(HostNetError::Dns(format!(
+            "the adapter has no route to the nameserver {ip}"
+        )));
+    }
+    Ok(kept)
 }
 
 /// Settings of the DNS client, by interface GUID (Go `util/winutil/winutil_windows.go:505-507`).
@@ -485,7 +520,7 @@ impl<R: Registry> DnsSettings<R> {
         let result = self
             .write_rules(adapter, &servers, &domains, new_guid)
             .and_then(|()| {
-                let resolvers = if primary { &servers[..] } else { &[] };
+                let resolvers = if primary { &dns.nameservers[..] } else { &[] };
                 self.write_interface(adapter, resolvers, &dns.search_domains)
             });
         if let Err(e) = result {
@@ -619,15 +654,24 @@ impl<R: Registry> DnsSettings<R> {
     fn write_interface(
         &mut self,
         adapter: &Adapter,
-        resolvers: &[String],
+        resolvers: &[IpAddr],
         search_domains: &[String],
     ) -> io::Result<()> {
+        let v4: Vec<String> = resolvers
+            .iter()
+            .filter(|ip| ip.is_ipv4())
+            .map(IpAddr::to_string)
+            .collect();
+        let v6: Vec<String> = resolvers
+            .iter()
+            .filter(|ip| ip.is_ipv6())
+            .map(IpAddr::to_string)
+            .collect();
         for key in adapter.tcpip_keys() {
-            // The nameservers are IPv4 only.
             let resolvers = if key.starts_with(TCPIP4_INTERFACES) {
-                resolvers
+                &v4[..]
             } else {
-                &[]
+                &v6[..]
             };
             for (name, list) in [("NameServer", resolvers), ("SearchList", search_domains)] {
                 if list.is_empty() {

@@ -294,7 +294,14 @@ fn dns_without_a_route_to_the_nameserver_is_refused() {
         let fake = Fake::with_adapter(ADAPTER);
         let before = fake.keys.clone();
         let mut dns_settings = settings(fake);
-        let result = apply_dns(&mut dns_settings, &interface, adapter, &config, guids());
+        let result = apply_dns(
+            &mut dns_settings,
+            &interface,
+            adapter,
+            &config,
+            false,
+            guids(),
+        );
         assert!(matches!(result, Err(HostNetError::Dns(_))));
         assert_eq!(dns_settings.registry.keys, before);
     }
@@ -303,10 +310,26 @@ fn dns_without_a_route_to_the_nameserver_is_refused() {
     let adapter = adapter(ADAPTER);
     let interface = routed(&["100.100.100.100/32"]);
     let mut dns_settings = settings(Fake::with_adapter(ADAPTER));
-    apply_dns(&mut dns_settings, &interface, &adapter, &config, guids()).unwrap();
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        false,
+        guids(),
+    )
+    .unwrap();
     assert_eq!(dns_settings.registry.rules(NRPT_LOCAL).len(), 1);
     interface.set_route(&service, false).unwrap();
-    apply_dns(&mut dns_settings, &interface, &adapter, &config, guids()).unwrap_err();
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        false,
+        guids(),
+    )
+    .unwrap_err();
     assert!(dns_settings.registry.rules(NRPT_LOCAL).is_empty());
     assert_eq!(
         interface_value(&dns_settings.registry, "NameServer"),
@@ -318,13 +341,22 @@ fn dns_without_a_route_to_the_nameserver_is_refused() {
         &interface,
         &adapter,
         &withdrawal,
+        false,
         guids(),
     )
     .unwrap();
 
     // The route for all tailnet addresses covers it too.
     let interface = routed(&["100.64.0.0/10"]);
-    apply_dns(&mut dns_settings, &interface, &adapter, &config, guids()).unwrap();
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        false,
+        guids(),
+    )
+    .unwrap();
 }
 
 // The node's own sockets would follow such a route into the TUN.
@@ -911,4 +943,164 @@ fn a_failed_apply_leaves_no_rule() {
             .unwrap()
             .is_empty()
     );
+}
+
+// Go net/dns/manager_windows.go:371-455: IPv6 nameservers go to the IPv6 adapter key and NRPT
+// when the adapter has a tailnet IPv6 address, and are dropped otherwise.
+#[test]
+fn ipv6_nameservers_go_to_the_ipv6_interface_and_nrpt() {
+    let mut config = dns(&["corp.example"], &[crate::PRIMARY_RESOLVER_DOMAIN]);
+    config
+        .nameservers
+        .push("fd7a:115c:a1e0::53".parse().unwrap());
+    let adapter = adapter(ADAPTER);
+
+    // Without a tailnet IPv6 address, fd7a:115c:a1e0::53 is dropped.
+    let interface = FakeInterface::default();
+    interface
+        .set_route(&net("100.100.100.100/32"), true)
+        .unwrap();
+    let mut dns_settings = settings(Fake::with_adapter(ADAPTER));
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        false,
+        guids(),
+    )
+    .unwrap();
+    assert_eq!(
+        dns_settings.registry.rules(NRPT_LOCAL),
+        [("100.100.100.100".to_owned(), vec![".".to_owned()])]
+    );
+    assert_eq!(
+        interface_value(&dns_settings.registry, "NameServer"),
+        [string("100.100.100.100"), None]
+    );
+
+    // With a tailnet IPv6 address but no IPv6 route to the nameserver, the unreachable IPv6
+    // nameserver is dropped while working IPv4 DNS stays in place.
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        true,
+        guids(),
+    )
+    .unwrap();
+    assert_eq!(
+        dns_settings.registry.rules(NRPT_LOCAL),
+        [("100.100.100.100".to_owned(), vec![".".to_owned()])]
+    );
+    assert_eq!(
+        interface_value(&dns_settings.registry, "NameServer"),
+        [string("100.100.100.100"), None]
+    );
+
+    // An IPv6-only nameserver config with no IPv6 route is refused and cleans up.
+    let v6_only_dns = HostDns {
+        nameservers: vec!["fd7a:115c:a1e0::53".parse().unwrap()],
+        ..config.clone()
+    };
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &v6_only_dns,
+        true,
+        guids(),
+    )
+    .unwrap_err();
+    assert!(dns_settings.registry.rules(NRPT_LOCAL).is_empty());
+    assert_eq!(
+        interface_value(&dns_settings.registry, "NameServer"),
+        [None, None]
+    );
+
+    // With both routes and a tailnet IPv6 address, v4 goes to Tcpip and v6 goes to Tcpip6.
+    interface
+        .set_route(&net("fd7a:115c:a1e0::53/128"), true)
+        .unwrap();
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &config,
+        true,
+        guids(),
+    )
+    .unwrap();
+    assert_eq!(
+        dns_settings.registry.rules(NRPT_LOCAL),
+        [(
+            "100.100.100.100;fd7a:115c:a1e0::53".to_owned(),
+            vec![".".to_owned()]
+        )]
+    );
+    assert_eq!(
+        interface_value(&dns_settings.registry, "NameServer"),
+        [string("100.100.100.100"), string("fd7a:115c:a1e0::53")]
+    );
+
+    // Split DNS clears both interface NameServer values while keeping both in NRPT.
+    let mut split = dns(&["corp.example"], &["ts.net"]);
+    split
+        .nameservers
+        .push("fd7a:115c:a1e0::53".parse().unwrap());
+    apply_dns(
+        &mut dns_settings,
+        &interface,
+        &adapter,
+        &split,
+        true,
+        guids(),
+    )
+    .unwrap();
+    assert_eq!(
+        dns_settings.registry.rules(NRPT_LOCAL),
+        [(
+            "100.100.100.100;fd7a:115c:a1e0::53".to_owned(),
+            vec![".ts.net".to_owned()]
+        )]
+    );
+    assert_eq!(
+        interface_value(&dns_settings.registry, "NameServer"),
+        [None, None]
+    );
+}
+
+#[test]
+fn apply_routes_tracks_whether_an_ipv6_address_is_installed() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    assert!(!own.has_v6_address());
+
+    apply_routes(
+        &interface,
+        BOTH,
+        &host_routes(&["100.64.0.9/32"], &["fd7a:115c:a1e0::9/128"]),
+        &mut own,
+    )
+    .unwrap();
+    assert!(own.has_v6_address());
+
+    let v4_only = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["100.64.0.9/32"], &[])
+    };
+    apply_routes(&interface, BOTH, &v4_only, &mut own).unwrap();
+    assert!(!own.has_v6_address());
+
+    apply_routes(
+        &interface,
+        BOTH,
+        &host_routes(&["100.64.0.9/32"], &["fd7a:115c:a1e0::9/128"]),
+        &mut own,
+    )
+    .unwrap();
+    assert!(own.has_v6_address());
+    own.teardown(&interface);
+    assert!(!own.has_v6_address());
 }
