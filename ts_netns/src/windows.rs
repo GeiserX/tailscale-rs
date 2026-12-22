@@ -564,4 +564,137 @@ mod tests {
         let raw: Vec<u16> = "Tailscale Tunnel\0trailing".encode_utf16().collect();
         assert_eq!(decode_utf16_nul(&raw), "Tailscale Tunnel");
     }
+
+    #[cfg(windows)]
+    mod live_windows {
+        use std::{
+            io, mem,
+            net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+            os::windows::io::AsRawSocket as _,
+        };
+
+        use socket2::{Domain, Protocol, SockRef, Socket, Type};
+        use windows_sys::Win32::{
+            Foundation::NO_ERROR,
+            NetworkManagement::IpHelper::GetBestInterfaceEx,
+            Networking::WinSock::{
+                AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_IPV6, SOCKADDR,
+                SOCKADDR_IN, SOCKET, SOCKET_ERROR, WSAGetLastError, getsockopt,
+            },
+        };
+
+        use super::super::{SOCKOPT_UNICAST_IF, ipv6_unicast_if_value, sys};
+
+        fn getsockopt_i32(sock: &SockRef<'_>, level: i32, optname: i32) -> io::Result<i32> {
+            let raw = sock.as_raw_socket() as SOCKET;
+            let mut val: i32 = 0;
+            let mut len: i32 = mem::size_of::<i32>() as i32;
+            // SAFETY: `raw` is a live Winsock handle and `val`/`len` are valid out-pointers.
+            let rc = unsafe {
+                getsockopt(
+                    raw,
+                    level,
+                    optname,
+                    (&raw mut val).cast::<u8>(),
+                    &raw mut len,
+                )
+            };
+            if rc == SOCKET_ERROR {
+                // SAFETY: called immediately after a failing Winsock call on this thread.
+                Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+            } else {
+                Ok(val)
+            }
+        }
+
+        #[test]
+        fn live_default_interface_matches_get_best_interface_ex() {
+            let idx = sys::default_interface_index(AF_INET)
+                .expect("default_interface_index(AF_INET) succeeds")
+                .expect("Windows host has an IPv4 default route");
+            assert_ne!(idx, 0);
+
+            let dst = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 443u16.to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes([1, 1, 1, 1]),
+                    },
+                },
+                ..Default::default()
+            };
+            let mut best_idx: u32 = 0;
+            // SAFETY: `dst` is a valid `SOCKADDR_IN` and `best_idx` is a valid out-pointer.
+            let code = unsafe {
+                GetBestInterfaceEx((&raw const dst).cast::<SOCKADDR>(), &raw mut best_idx)
+            };
+            assert_eq!(code, NO_ERROR, "GetBestInterfaceEx failed with {code}");
+            assert_eq!(idx, best_idx);
+        }
+
+        #[test]
+        fn live_bind_sets_ip_unicast_if_on_v4_v6_and_dual_stack() {
+            let v4_idx = sys::default_interface_index(AF_INET)
+                .expect("v4 lookup succeeds")
+                .expect("host has IPv4 default route");
+            let v6_idx = sys::default_interface_index(AF_INET6).expect("v6 lookup succeeds");
+
+            // IPv4 UDP socket: IP_UNICAST_IF is set in big-endian form, and Windows returns it in host
+            // order.
+            let s4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            let r4 = SockRef::from(&s4);
+            sys::bind_to_default_interface(&r4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+                .unwrap();
+            assert_eq!(
+                getsockopt_i32(&r4, IPPROTO_IP, SOCKOPT_UNICAST_IF).unwrap(),
+                v4_idx.cast_signed()
+            );
+
+            // IPv6-only UDP socket: IPV6_UNICAST_IF is set in host order when IPv6 default exists.
+            let s6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            s6.set_only_v6(true).unwrap();
+            let r6 = SockRef::from(&s6);
+            sys::bind_to_default_interface(&r6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+                .unwrap();
+            if let Some(idx6) = v6_idx {
+                assert_eq!(
+                    getsockopt_i32(&r6, IPPROTO_IPV6, SOCKOPT_UNICAST_IF).unwrap(),
+                    ipv6_unicast_if_value(idx6)
+                );
+            }
+
+            // Dual-stack IPv6 UDP socket: IP_UNICAST_IF must succeed on AF_INET6 with V6ONLY=0.
+            let s_dual = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            s_dual.set_only_v6(false).unwrap();
+            let r_dual = SockRef::from(&s_dual);
+            sys::bind_to_default_interface(&r_dual, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+                .unwrap();
+            assert_eq!(
+                getsockopt_i32(&r_dual, IPPROTO_IP, SOCKOPT_UNICAST_IF).unwrap(),
+                v4_idx.cast_signed()
+            );
+            if let Some(idx6) = v6_idx {
+                assert_eq!(
+                    getsockopt_i32(&r_dual, IPPROTO_IPV6, SOCKOPT_UNICAST_IF).unwrap(),
+                    ipv6_unicast_if_value(idx6)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn live_loopback_socket_stays_unbound() {
+            let s4 = crate::bind_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            assert_eq!(
+                getsockopt_i32(&SockRef::from(&s4), IPPROTO_IP, SOCKOPT_UNICAST_IF).unwrap(),
+                0
+            );
+
+            let s6 = crate::bind_udp(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+            assert_eq!(
+                getsockopt_i32(&SockRef::from(&s6), IPPROTO_IPV6, SOCKOPT_UNICAST_IF).unwrap(),
+                0
+            );
+        }
+    }
 }

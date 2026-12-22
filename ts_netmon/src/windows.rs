@@ -409,17 +409,19 @@ mod sys {
         Ok(select_default_route_alias(
             candidates
                 .into_iter()
-                .map(|(prefix_len, route_metric, iface_metric, info)| RouteCandidate {
-                    prefix_len,
-                    route_metric,
-                    iface_metric,
-                    luid: info.luid,
-                    guid: &info.guid,
-                    oper_up: info.oper_up,
-                    if_type: info.if_type,
-                    alias: &info.alias,
-                    description: &info.description,
-                }),
+                .map(
+                    |(prefix_len, route_metric, iface_metric, info)| RouteCandidate {
+                        prefix_len,
+                        route_metric,
+                        iface_metric,
+                        luid: info.luid,
+                        guid: &info.guid,
+                        oper_up: info.oper_up,
+                        if_type: info.if_type,
+                        alias: &info.alias,
+                        description: &info.description,
+                    },
+                ),
             excluded,
         ))
     }
@@ -525,5 +527,41 @@ mod tests {
             },
         ];
         assert_eq!(select_default_route_alias(candidates, None), None);
+    }
+
+    #[cfg(windows)]
+    mod live_windows {
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+
+        use super::super::{snapshot, subscribe};
+
+        #[tokio::test]
+        async fn live_subscribe_and_cancel_100_times_without_deadlock() {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                for _ in 0..100 {
+                    let (tx, rx) = mpsc::channel(1);
+                    let fut = subscribe(tx).expect("Windows IP Helper subscribe succeeds");
+                    let handle = tokio::spawn(fut);
+                    drop(rx);
+                    handle
+                        .await
+                        .expect("subscribe task joined cleanly")
+                        .expect("subscribe returned Ok");
+                }
+            })
+            .await
+            .expect("100 subscribe/cancel cycles completed without deadlock");
+        }
+
+        #[tokio::test]
+        async fn live_snapshot_finds_default_route_with_address() {
+            let state = snapshot().await.expect("Windows network snapshot succeeds");
+            assert!(
+                !state.default_route_ips().is_empty(),
+                "Windows host snapshot should report at least one default-route IP"
+            );
+        }
     }
 }
