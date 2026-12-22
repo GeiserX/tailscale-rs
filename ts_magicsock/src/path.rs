@@ -856,10 +856,10 @@ impl PeerPaths {
     /// packet to it **and** over DERP (`endpoint.addrForSendLocked`, `endpoint.go:635-652`; the two
     /// sends at `endpoint.go:1150-1200`). The address goes only when Go clears it: a rebind
     /// ([`invalidate_best`](Self::invalidate_best)), a bad-endpoint send error
-    /// ([`note_bad_endpoint`](Self::note_bad_endpoint)) or the netmap dropping it. `None` while
+    /// (`note_bad_endpoint`) or the netmap dropping it. `None` while
     /// the path is trusted: [`best_addr`](Self::best_addr) answers then.
     ///
-    /// A ping to that address that goes unanswered for [`PING_TIMEOUT`] while it is untrusted
+    /// A ping to that address that goes unanswered for `PING_TIMEOUT` while it is untrusted
     /// clears it, as Go's `discoPingTimeout` does (`endpoint.go:1249-1264`), so a dead address
     /// stops getting copies once the pings that would revive it have timed out.
     pub fn untrusted_best_addr(&mut self, now: Instant) -> Option<SocketAddr> {
