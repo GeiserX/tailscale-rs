@@ -20,7 +20,7 @@ pub use endpoint::Endpoint;
 pub use error::Error;
 pub use header::Header;
 pub use message_type::MessageType;
-pub use packet::Packet;
+pub use packet::{DiscoShared, Packet};
 pub use ping::Ping;
 pub use pong::Pong;
 pub use relay::{

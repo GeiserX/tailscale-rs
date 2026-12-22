@@ -4027,7 +4027,7 @@ impl MagicSock {
     /// Test-only: accept loopback relay addresses, which the production filter rejects (see
     /// [`allow_loopback_relay`](Self::allow_loopback_relay)).
     #[cfg(test)]
-    fn allow_loopback_relay(&self) {
+    pub(crate) fn allow_loopback_relay(&self) {
         self.allow_loopback_relay.store(true, Ordering::Relaxed);
     }
 
