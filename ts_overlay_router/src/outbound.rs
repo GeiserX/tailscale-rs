@@ -105,6 +105,20 @@ impl Router {
         ret
     }
 
+    /// Look up the WireGuard peer that would route a packet to `addr`, if any.
+    ///
+    /// Tailscale service addresses (`100.100.100.100` / `fd7a:115c:a1e0::53`) return `None` even
+    /// when a default exit-node route is installed, matching [`Self::route`].
+    pub fn lookup_peer(&self, addr: IpAddr) -> Option<PeerId> {
+        if is_service_addr(addr) {
+            return None;
+        }
+        match self.table.lookup(addr) {
+            Some(RouteAction::Wireguard(peer)) => Some(*peer),
+            _ => None,
+        }
+    }
+
     /// Replaces the router's current routes with the provided ones.
     ///
     /// Returns the previous set of routes.

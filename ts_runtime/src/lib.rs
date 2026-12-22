@@ -726,6 +726,7 @@ impl Runtime {
         if config.pinger.is_none() {
             config.pinger = Some(Arc::new(control_pinger::ControlPinger {
                 peer_tracker: peer_tracker.downgrade(),
+                dataplane: dataplane.downgrade(),
                 direct: direct.downgrade(),
                 netstack: netstack.clone(),
                 control: pinger_control.clone(),
@@ -798,6 +799,7 @@ impl Runtime {
             Ok(netmap_rx) => Some(tokio::spawn(routecheck_loop(
                 control.downgrade(),
                 peer_tracker.downgrade(),
+                dataplane.downgrade(),
                 direct.downgrade(),
                 route_check.clone(),
                 netmap_rx,
@@ -1973,7 +1975,15 @@ impl Runtime {
         dst: core::net::IpAddr,
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
-        ping_disco(&self.peer_tracker, &self.direct, dst, timeout).await
+        ping_disco(
+            &self.control.downgrade(),
+            &self.peer_tracker,
+            &self.dataplane.downgrade(),
+            &self.direct,
+            dst,
+            timeout,
+        )
+        .await
     }
 
     /// The cached route-reachability report for routers that share a prefix (Go
@@ -2009,11 +2019,18 @@ impl Runtime {
             })?
             .ask(peer_tracker::AllPeers)
             .await?;
+        let control = self.control.downgrade();
         let tracker = self.peer_tracker.clone();
+        let dataplane = self.dataplane.downgrade();
         let direct = self.direct.downgrade();
         let report = routecheck::probe(&self_node, &peers, |ip| {
-            let (tracker, direct) = (tracker.clone(), direct.clone());
-            async move { ping_answers(&tracker, &direct, ip, timeout).await }
+            let (control, tracker, dataplane, direct) = (
+                control.clone(),
+                tracker.clone(),
+                dataplane.clone(),
+                direct.clone(),
+            );
+            async move { ping_answers(&control, &tracker, &dataplane, &direct, ip, timeout).await }
         })
         .await;
         Ok(report.map(|r| self.route_check.store(r)))
@@ -2595,10 +2612,12 @@ fn try_shutdown(a: &ActorRef<impl kameo::Actor>) {
     }
 }
 
-/// Send one disco ping to the peer holding tailnet IP `dst` and await the pong; see
-/// [`Runtime::ping_disco`].
+/// Send one disco ping to the peer responsible for `dst` (tailnet IP or outbound subnet/exit
+/// route) and await the pong; see [`Runtime::ping_disco`].
 async fn ping_disco(
+    control: &WeakActorRef<ControlRunner>,
     peer_tracker: &WeakActorRef<PeerTracker>,
+    dataplane: &WeakActorRef<dataplane::DataplaneActor>,
     direct: &ActorRef<DirectManager>,
     dst: core::net::IpAddr,
     timeout: Duration,
@@ -2608,13 +2627,22 @@ async fn ping_disco(
         target_actor: None,
         message_ty: None,
     })?;
-
-    let Some(node) = peer_tracker
-        .ask(peer_tracker::PeerByTailnetIp { ip: dst })
-        .await?
-    else {
-        return Ok(None);
+    let own = match control.upgrade() {
+        Some(c) => c.ask(control_runner::SelfNode).await?,
+        None => None,
     };
+
+    let node =
+        match control_pinger::resolve_ping_target(own.as_ref(), &peer_tracker, dataplane, dst)
+            .await
+            .map_err(|_| Error {
+                kind: ErrorKind::ReplyErr,
+                target_actor: None,
+                message_ty: None,
+            })? {
+            control_pinger::Target::Peer(node) => node,
+            control_pinger::Target::SelfNode | control_pinger::Target::None => return Ok(None),
+        };
     let Some(disco) = node.disco_key else {
         return Ok(None);
     };
@@ -2635,7 +2663,9 @@ async fn ping_disco(
 /// Whether a disco ping to `ip` is answered within `timeout`: Go's routecheck pinger
 /// (`net/routecheck/probe.go`). A gone actor or a send error reads as unanswered.
 async fn ping_answers(
+    control: &WeakActorRef<ControlRunner>,
     peer_tracker: &WeakActorRef<PeerTracker>,
+    dataplane: &WeakActorRef<dataplane::DataplaneActor>,
     direct: &WeakActorRef<DirectManager>,
     ip: core::net::IpAddr,
     timeout: Duration,
@@ -2644,7 +2674,7 @@ async fn ping_answers(
         return false;
     };
     matches!(
-        ping_disco(peer_tracker, &direct, ip, timeout).await,
+        ping_disco(control, peer_tracker, dataplane, &direct, ip, timeout).await,
         Ok(Some(_))
     )
 }
@@ -2656,6 +2686,7 @@ async fn ping_answers(
 async fn routecheck_loop(
     control: WeakActorRef<ControlRunner>,
     peer_tracker: WeakActorRef<PeerTracker>,
+    dataplane: WeakActorRef<dataplane::DataplaneActor>,
     direct: WeakActorRef<DirectManager>,
     cache: Arc<routecheck::RouteCheck>,
     mut netmap_rx: watch::Receiver<Vec<status::StatusNode>>,
@@ -2686,14 +2717,26 @@ async fn routecheck_loop(
         if !refresher.needs_probe(&cache, &self_node, &peers) {
             continue;
         }
-        let report =
-            routecheck::probe(&self_node, &peers, |ip| {
-                let (tracker, direct) = (peer_tracker.clone(), direct.clone());
-                async move {
-                    ping_answers(&tracker, &direct, ip, routecheck::DEFAULT_PROBE_TIMEOUT).await
-                }
-            })
-            .await;
+        let report = routecheck::probe(&self_node, &peers, |ip| {
+            let (control, tracker, dataplane, direct) = (
+                control.downgrade(),
+                peer_tracker.clone(),
+                dataplane.clone(),
+                direct.clone(),
+            );
+            async move {
+                ping_answers(
+                    &control,
+                    &tracker,
+                    &dataplane,
+                    &direct,
+                    ip,
+                    routecheck::DEFAULT_PROBE_TIMEOUT,
+                )
+                .await
+            }
+        })
+        .await;
         if let Some(report) = report {
             cache.store(report);
         }

@@ -523,6 +523,14 @@ impl DataplaneActor {
         self.dataplane.send_via_derp(peer, packets).await
     }
 
+    /// Look up the WireGuard peer that currently routes outbound packets to `ip`, if any
+    /// (Go `routeMgr.Outbound().LookupPrefixLPM`, used by `LocalBackend.PeerForIP`,
+    /// `ipn/ipnlocal/resolve.go:183-196`).
+    #[message]
+    pub async fn outbound_peer_for_ip(&self, ip: core::net::IpAddr) -> Option<PeerId> {
+        self.dataplane.inner().await.or_out.lookup_peer(ip)
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.
