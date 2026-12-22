@@ -28,7 +28,7 @@ pub(crate) enum StartupEvent {
     Url(url::Url),
     /// The node is registered but waits for an admin's approval, with no URL to open.
     Approval,
-    /// Registration or the session bring-up failed; the runner stops.
+    /// Registration or the session bring-up failed; the runner backs off and tries again.
     Failed(RegistrationError),
 }
 
@@ -39,7 +39,7 @@ enum Phase {
     Registering(Option<Registering>),
     /// The client is started and reports through statuses.
     Registered,
-    /// Start-up failed for good.
+    /// The last start-up attempt failed; the next one is pending.
     Failed(RegistrationError),
 }
 
@@ -213,8 +213,10 @@ impl Backend {
                 self.publish_replace();
             }
             StartupEvent::Failed(reason) => {
+                // Registration retries after a failure, so the same reason can repeat on every
+                // attempt; watchers hear of it once.
                 self.phase = Phase::Failed(reason);
-                self.publish_replace();
+                self.publish_if_modified();
             }
         }
     }
@@ -887,30 +889,38 @@ mod tests {
         assert_eq!(*erx.borrow_and_update(), Epoch::initial());
     }
 
-    /// A start-up failure and the start of the client publish with `send_replace`: they notify
-    /// even when the cell already holds the value (written here behind the backend's back, since
-    /// no reachable sequence repeats it).
+    /// The start of the client publishes with `send_replace`: it notifies even when the cell
+    /// already holds the value (written here behind the backend's back, since no reachable
+    /// sequence repeats it).
     #[test]
-    fn failure_and_start_notify_even_when_the_value_is_unchanged() {
-        let reason = RegistrationError::NetworkUnreachable;
-        for (alien, event) in [
+    fn start_notifies_even_when_the_value_is_unchanged() {
+        let (state, mut rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
+        state.send_replace(DeviceState::Running);
+        rx.mark_unchanged();
+        b.on_registered(Epoch::initial(), LoginGen::next());
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+    }
+
+    /// Registration retries after a failure, so the same failure repeats on every attempt while
+    /// control stays unreachable. Watchers hear of it once; a different reason notifies.
+    #[test]
+    fn a_repeated_startup_failure_notifies_once() {
+        let (mut b, mut rx, _) = backend();
+        b.on_startup(StartupEvent::Failed(RegistrationError::NetworkUnreachable));
+        assert_eq!(
+            take(&mut rx),
             (
-                DeviceState::Failed(reason.clone()),
-                Some(StartupEvent::Failed(reason)),
-            ),
-            (DeviceState::Running, None),
-        ] {
-            let (state, mut rx) = watch::channel(DeviceState::Connecting);
-            let (epoch, _) = watch::channel(Epoch::initial());
-            let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
-            state.send_replace(alien.clone());
-            rx.mark_unchanged();
-            match event {
-                Some(event) => b.on_startup(event),
-                None => b.on_registered(Epoch::initial(), LoginGen::next()),
-            }
-            assert_eq!(take(&mut rx), (alien, true));
-        }
+                DeviceState::Failed(RegistrationError::NetworkUnreachable),
+                true
+            )
+        );
+        b.on_startup(StartupEvent::Failed(RegistrationError::NetworkUnreachable));
+        assert!(!rx.has_changed().unwrap());
+        let rejected = RegistrationError::AuthRejected("invalid key".into());
+        b.on_startup(StartupEvent::Failed(rejected.clone()));
+        assert_eq!(take(&mut rx), (DeviceState::Failed(rejected), true));
     }
 
     /// Decisions read the backend, never the cell: a value written into the cell behind the
