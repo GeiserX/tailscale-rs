@@ -394,7 +394,12 @@ fn form_value(query: &str, key: &str) -> Vec<u8> {
 /// The request's path, percent-decoded once: Go's `URL.Path`, which every c2n route matches on.
 /// `None` for a bad escape. Bytes that are not UTF-8 become U+FFFD, which is in no route.
 pub(super) fn url_path(request: &Request<String>) -> Option<String> {
-    let path = unescape(request.uri().path(), false)?;
+    unescape_path(request.uri().path())
+}
+
+/// Percent-decode the path of a request target once. `None` for a bad escape. Not a stable API.
+pub fn unescape_path(path: &str) -> Option<String> {
+    let path = unescape(path, false)?;
     Some(String::from_utf8_lossy(&path).into_owned())
 }
 
