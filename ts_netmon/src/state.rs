@@ -218,7 +218,11 @@ mod tests {
             false,
             Some(("192.0.2.1".parse().unwrap(), 24)),
         );
-        assert_eq!(down.change(&online(), Duration::ZERO), Some(Offline));
+        // Not `change`, which counts link-local IPv4 as a network on some hosts.
+        assert_eq!(
+            down.change_with(&online(), Duration::ZERO, false),
+            Some(Offline)
+        );
         let mut up = NetworkState::new(Some("en1".into()));
         up.record("en1", true, true, Some(("fc00::1".parse().unwrap(), 64)));
         assert_eq!(up.change(&down, Duration::ZERO), Some(Major));

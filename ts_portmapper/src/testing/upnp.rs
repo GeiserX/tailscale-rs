@@ -2572,7 +2572,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
 }
 
 /// Minors 4 & 5 (`rv7`): a malformed row in `GetGenericPortMappingEntry` is skipped so our rule
-/// after it is still deleted; a table shift that hides our rule during one scan keeps the target
+/// after it is still deleted, but the target stays until a scan reads every row; a table shift that hides our rule during one scan keeps the target
 /// so a subsequent scan finds and deletes it.
 #[tokio::test]
 async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
@@ -2584,11 +2584,13 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
             "other".to_owned(),
         )]));
         let shift = Arc::new(AtomicBool::new(!bad_row));
+        let garbled = Arc::new(AtomicBool::new(bad_row));
         let lose = Arc::new(AtomicUsize::new(1));
         let choose = Arc::new(Mutex::new(Some(50001u16)));
 
         let t_c = table.clone();
         let s_c = shift.clone();
+        let g_c = garbled.clone();
         let l_c = lose.clone();
         let ch_c = choose.clone();
 
@@ -2618,7 +2620,7 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
                 "GetSpecificPortMappingEntry" => (500, resp_fault(714, "NoSuchEntryInArray")),
                 "GetGenericPortMappingEntry" => {
                     let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
-                    if idx == 0 && bad_row {
+                    if idx == 0 && g_c.load(Ordering::SeqCst) {
                         return (
                             200,
                             "<a/><NewInternalPort>not-a-port</NewInternalPort>".to_owned(),
@@ -2686,6 +2688,15 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
             !table.lock().unwrap().iter().any(|x| x.0 == 50001),
             "bad_row={bad_row}: our rule 50001 must be deleted"
         );
+        if bad_row {
+            // The garbled row could hide another rule of ours, so the target is not retired yet.
+            assert_eq!(client.owned_rules(), 1);
+            garbled.store(false, Ordering::SeqCst);
+            for _ in 0..4 {
+                clock.advance(Duration::from_secs(12));
+                let _ = client.cleanup().await;
+            }
+        }
         assert_eq!(client.owned_rules(), 0, "bad_row={bad_row}");
 
         client.close(Duration::from_secs(1)).await;

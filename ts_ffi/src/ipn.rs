@@ -1,7 +1,8 @@
 //! Exit-node selection, logout, Serve config and the IPN bus for the C FFI.
 //!
 //! Every pointer argument here may be `NULL`, a handle included: the call then fails instead of
-//! reading it.
+//! reading it. The one exception is the `exit_node` of [`ts_set_exit_node`], where `NULL` clears the
+//! exit node.
 
 use std::{
     ffi::{self, CString, c_char},
