@@ -47,6 +47,9 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+mod relay_client;
+pub use relay_client::StartRelayClient;
+
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.
 ///
@@ -362,6 +365,10 @@ pub struct DirectManager {
     portmap: Option<crate::portmap::PortmapHandle>,
     #[cfg(feature = "network-monitor")]
     network_monitor: bool,
+    /// The latest self node, for the peer-relay allocation client (see [`relay_client`]).
+    relay_self: tokio::sync::watch::Sender<Option<Arc<ts_control::Node>>>,
+    /// The runtime's shutdown signal, for tasks started after `on_start`.
+    shutdown: tokio::sync::watch::Receiver<bool>,
     #[allow(dead_code)]
     tasks: JoinSet<()>,
 }
@@ -1659,6 +1666,8 @@ impl kameo::Actor for DirectManager {
                     portmap: None,
                     #[cfg(feature = "network-monitor")]
                     network_monitor: env.network_monitor,
+                    relay_self: tokio::sync::watch::Sender::new(None),
+                    shutdown: env.shutdown.clone(),
                     tasks,
                 });
             }
@@ -1823,6 +1832,8 @@ impl kameo::Actor for DirectManager {
             portmap,
             #[cfg(feature = "network-monitor")]
             network_monitor: env.network_monitor,
+            relay_self: tokio::sync::watch::Sender::new(None),
+            shutdown: env.shutdown.clone(),
             tasks,
         })
     }
@@ -2040,6 +2051,9 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
             &self.force_background_stun,
             self.sock.as_deref(),
         );
+        if let Some(node) = msg.node.as_ref() {
+            self.relay_self.send_replace(Some(Arc::new(node.clone())));
+        }
         // `only-tcp-443` stops the port mapper's LAN sends too, synchronously and deletes
         // included. Go passes `onlyTCP443` as the portmapper's disable-all knob, which blocks
         // only new creates and probes: Go keeps advertising the cached mapping and still releases
@@ -2081,6 +2095,9 @@ fn apply_self_node_knobs(
 
     if let Some(sock) = sock {
         sock.set_only_tcp_443(self_node.only_tcp_443());
+        // Live, like Go: `relayClientEnabled` is recomputed on every netmap and gates incoming
+        // `CallMeMaybeVia` offers as well as allocation (`magicsock.go:2473-2479`, `3164-3166`).
+        sock.set_relay_client_enabled(relay_client::relay_client_enabled(self_node));
     }
 }
 
@@ -3604,6 +3621,50 @@ mod tests {
         assert!(
             !sock.only_tcp_443(),
             "control restating the self node without the attribute restores UDP, with no restart"
+        );
+    }
+
+    /// `disable-relay-client` turns the socket's peer-relay client off live and back on, with no
+    /// restart (Go recomputes `relayClientEnabled` on every netmap, `magicsock.go:3164-3166`).
+    #[tokio::test]
+    async fn disable_relay_client_rides_the_self_node_to_the_underlay_socket() {
+        let sock = MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let force = AtomicBool::new(false);
+        let mut self_node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(sock.relay_client_enabled());
+
+        self_node
+            .cap_map
+            .insert("disable-relay-client".to_string(), Vec::new());
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(
+            !sock.relay_client_enabled(),
+            "the disable-relay-client attribute turns the relay client off"
+        );
+
+        apply_self_node_knobs(None, &force, Some(&sock));
+        assert!(
+            !sock.relay_client_enabled(),
+            "no self node leaves it as it was"
+        );
+
+        self_node.cap_map.remove("disable-relay-client");
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(
+            sock.relay_client_enabled(),
+            "withdrawing the attribute turns it back on"
         );
     }
 

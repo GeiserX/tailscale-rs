@@ -11,8 +11,10 @@
 //! It also implements the **peer-relay client**: a peer that runs a UDP relay server offers an
 //! endpoint on it in a `CallMeMaybeVia`, and once the 3-way bind handshake with that server
 //! completes, WireGuard data goes through the relay — Geneve-encapsulated on the same socket —
-//! instead of falling back to DERP. A direct path always wins over a relay one. This node never
-//! *serves* as a relay.
+//! instead of falling back to DERP. A direct path always wins over a relay one. When a peer has no
+//! trusted direct path and the tailnet grants us peer relay servers, this node also asks those
+//! servers for an endpoint itself and tells the peer with a `CallMeMaybeVia` (see
+//! [`MagicSock::set_relay_servers`]). This node never *serves* as a relay.
 //!
 //! # Anti-leak posture
 //!
@@ -39,14 +41,15 @@ mod path;
 mod receive_batch;
 mod reflexive;
 mod relay;
+mod relay_manager;
 mod sock;
 mod stun;
 
 pub use disco::{
     GeneveKind, Inbound, RelayHandshakeCommon, TxId, geneve_encap_disco, geneve_encap_wireguard,
-    geneve_prefix, looks_like_disco, open, random_tx_id, seal_call_me_maybe,
-    seal_call_me_maybe_via, seal_ping, seal_relay_bind, seal_relay_bind_answer,
-    seal_relay_bind_challenge,
+    geneve_prefix, looks_like_disco, open, random_tx_id, seal_allocate_request,
+    seal_allocate_response, seal_call_me_maybe, seal_call_me_maybe_via, seal_ping, seal_relay_bind,
+    seal_relay_bind_answer, seal_relay_bind_challenge,
 };
 pub use endpoint::{SelfEndpoint, SelfEndpointType};
 pub use error::{DiscoError, Error};
@@ -54,6 +57,7 @@ pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURAT
 /// Bounded kernel receive batch counters (Apple recvmsg_x / Linux recvmmsg).
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};
 pub use relay::RelayServerEndpoint;
+pub use relay_manager::RelayServer;
 pub use sock::{
     BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, RebindRequest,
     ReceivedData, RelayedDisco,
