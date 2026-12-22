@@ -66,6 +66,22 @@ impl AsyncTunTransport {
             .unwrap_or_else(|_| "<unnamed tun device>".to_string())
     }
 
+    async fn write_one(&self, packet: PacketMut) -> io::Result<()> {
+        let bytes_sent = self.device.send(packet.as_ref()).await?;
+
+        tracing::trace!(
+            transport = self.name(),
+            "sent {bytes_sent}-byte packet:\n{}",
+            packet
+                .iter()
+                .hexdump(Case::Upper)
+                .flatten()
+                .collect::<String>()
+        );
+
+        Ok(())
+    }
+
     async fn recv_many(&self) -> impl Iterator<Item = Result<PacketMut, Error>> {
         let ready = self.device.readable().await;
         recv_batch(ready, self.mtu, |buf| self.device.try_recv(buf))
@@ -164,22 +180,44 @@ impl ts_transport::OverlayTransport for AsyncTunTransport {
         Iter: IntoIterator<Item = PacketMut> + Send,
         Iter::IntoIter: Send,
     {
-        for packet in packets {
-            let bytes_sent = self.device.send(packet.as_ref()).await?;
-
-            tracing::trace!(
-                transport = self.name(),
-                "sent {bytes_sent}-byte packet:\n{}",
-                packet
-                    .iter()
-                    .hexdump(Case::Upper)
-                    .flatten()
-                    .collect::<String>()
-            );
-        }
-
-        Ok(())
+        write_each(packets, LINUX, |packet| self.write_one(packet)).await
     }
+}
+
+/// Whether the device is a Linux TUN, whose writes fail one packet at a time (see [`write_each`]).
+const LINUX: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Linux `EBADFD`: the kernel detached the TUN device, so no later write can succeed. MIPS numbers
+/// it differently.
+const EBADFD: i32 = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+    81
+} else {
+    77
+};
+
+/// Write a batch the way wireguard-go does on the platform.
+///
+/// On Linux a packet that the device refuses does not cost the packets behind it: the rest of the
+/// batch is written, and then the first error is returned. Only `EBADFD` ends the batch at once
+/// (`tun/tun_linux.go:725-737`). Elsewhere the first error ends the batch
+/// (`tun/tun_darwin.go:227-248`, `tun/tun_freebsd.go:356-381`, `tun/tun_windows.go:190-217`).
+async fn write_each<I, F, Fut>(packets: I, linux: bool, mut write: F) -> Result<(), Error>
+where
+    I: IntoIterator<Item = PacketMut>,
+    F: FnMut(PacketMut) -> Fut,
+    Fut: Future<Output = io::Result<()>>,
+{
+    let mut refused = None;
+    for packet in packets {
+        match write(packet).await {
+            Ok(()) => {}
+            Err(e) if linux && e.raw_os_error() != Some(EBADFD) => {
+                refused.get_or_insert(e);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    refused.map_or(Ok(()), |e| Err(e.into()))
 }
 
 #[cfg(test)]
@@ -248,5 +286,60 @@ mod tests {
         });
         assert!(batch.next().unwrap().is_err());
         assert!(batch.next().is_none());
+    }
+
+    /// Write packets 0 to 4 to a device where packet `n` fails with the error of `errors[n]`.
+    /// Returns the packets the device was offered and the OS error reported to the caller.
+    fn write_batch(linux: bool, errors: &[(u8, i32)]) -> (Vec<u8>, Option<i32>) {
+        let mut offered = Vec::new();
+        let batch = (0u8..5).map(|n| PacketMut::from(&[n][..]));
+        let result = {
+            let write = core::pin::pin!(write_each(batch, linux, |packet| {
+                let n = packet.as_ref()[0];
+                offered.push(n);
+                let error = errors.iter().find(|(at, _)| *at == n);
+                core::future::ready(
+                    error.map_or(Ok(()), |&(_, code)| Err(io::Error::from_raw_os_error(code))),
+                )
+            }));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            match write.poll(&mut cx) {
+                core::task::Poll::Ready(result) => result,
+                core::task::Poll::Pending => panic!("every write is ready at once"),
+            }
+        };
+        let code = match result {
+            Ok(()) => None,
+            Err(Error::IoError(e)) => e.raw_os_error(),
+            Err(e) => panic!("unexpected error {e}"),
+        };
+        (offered, code)
+    }
+
+    #[test]
+    fn a_refused_packet_does_not_cost_the_rest_of_its_batch_on_linux() {
+        const EINVAL: i32 = 22;
+        const EIO: i32 = 5;
+        let all = vec![0, 1, 2, 3, 4];
+        assert_eq!(write_batch(true, &[]), (all.clone(), None));
+        assert_eq!(
+            write_batch(true, &[(1, EINVAL), (3, EIO)]),
+            (all, Some(EINVAL)),
+            "every packet is tried and the first error is reported"
+        );
+        assert_eq!(
+            write_batch(false, &[(1, EINVAL)]),
+            (vec![0, 1], Some(EINVAL)),
+            "other platforms stop at the first error"
+        );
+    }
+
+    #[test]
+    fn a_closed_linux_device_ends_the_batch_at_once() {
+        assert_eq!(
+            write_batch(true, &[(1, 22), (2, EBADFD)]),
+            (vec![0, 1, 2], Some(EBADFD)),
+            "the closed device is reported, not the refusal before it"
+        );
     }
 }
