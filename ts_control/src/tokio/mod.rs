@@ -1,3 +1,4 @@
+pub use audit_log::{AUDIT_LOG_TIMEOUT, AuditLogError, AuditLogInternalErrorKind, send_audit_log};
 pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
 use connect::connect;
 pub use connect::{
@@ -44,6 +45,7 @@ pub use web_client::{
     web_client_wait,
 };
 
+mod audit_log;
 mod client;
 mod connect;
 #[cfg(test)]

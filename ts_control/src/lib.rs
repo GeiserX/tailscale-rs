@@ -156,10 +156,11 @@ pub mod tls {
 pub use crate::tokio::NetmapFrameDecoder;
 #[cfg(feature = "async_tokio")]
 pub use crate::tokio::{
-    AsyncControlClient, AuthFailure, AuthKind, AuthOutcome, ControlHandle, ControlKnobs,
-    ControlTimeSample, DEFAULT_WEB_CLIENT_WAIT_TIMEOUT, DerpHomeParams, DisplayMessage, Epoch,
-    FilterChunk, FilterUpdate, FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion,
-    IdTokenError, LoginFlags, LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind,
+    AUDIT_LOG_TIMEOUT, AsyncControlClient, AuditLogError, AuditLogInternalErrorKind, AuthFailure,
+    AuthKind, AuthOutcome, ControlHandle, ControlKnobs, ControlTimeSample,
+    DEFAULT_WEB_CLIENT_WAIT_TIMEOUT, DerpHomeParams, DisplayMessage, Epoch, FilterChunk,
+    FilterUpdate, FoldCursor, FoldedDerpMap, FoldedMap, GoDerpNode, GoDerpRegion, IdTokenError,
+    LoginFlags, LoginGen, LoginPermit, LogoutError, LogoutInternalErrorKind,
     MAX_WEB_CLIENT_WAIT_TIMEOUT, MapChange, MapPollState, MapUpdate, NETMAP_CACHE_FILE,
     NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS, NetmapCache,
     NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate, Persist, SessionId,
@@ -167,10 +168,12 @@ pub use crate::tokio::{
     Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
     TkaSyncError, TkaSyncInternalErrorKind, WEB_CLIENT_INIT_TIMEOUT, WebClientError,
     WebClientInternalErrorKind, clamp_web_client_wait_timeout, fetch_id_token, fetch_ssh_action,
-    logout, netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_affected_sigs,
-    tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
-    tka_sync_offer, tka_sync_send, wait_retry_after, web_client_init, web_client_wait,
+    logout, netmap_caching_enabled, resolve_peer_overlap, send_audit_log, set_dns,
+    tka_affected_sigs, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
+    tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after, web_client_init,
+    web_client_wait,
 };
+pub use ts_control_serde::{AUDIT_NODE_DISCONNECT, AuditLogRequest, ClientAuditAction};
 
 /// An error which occurred while connecting to the control server or control plane.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
