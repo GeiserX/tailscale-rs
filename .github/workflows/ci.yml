@@ -195,10 +195,10 @@ jobs:
             grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "${log}"
           done
       # Run the tests that need root on this machine's own kernel: routes, firewall rules, socket
-      # marks, link changes, and a live TUN device with its DNS settings. All have a name that
-      # starts with `root_` and are ignored in the steps above. The features and packages are those
-      # of the step above, so nothing is built again. The count fails the step when a test is
-      # renamed or dropped: a filter that matches nothing passes.
+      # marks, link changes, forwarded IPv6, and a live TUN device with its DNS settings. All have a
+      # name that starts with `root_` and are ignored in the steps above. The features and packages
+      # are those of the step above, so nothing is built again. The count fails the step when a test
+      # is renamed or dropped: a filter that matches nothing passes.
       - name: Test against the real kernel, as root
         shell: bash
         env:
@@ -206,7 +206,7 @@ jobs:
         run: |
           cargo test $COMMON_FLAGS --all-features --lib --test e2e --test linux_kernel \
             -- --ignored root_ | tee "$RUNNER_TEMP/root-tests.log"
-          test "$(grep -cE '^test .*root_.* ok$' "$RUNNER_TEMP/root-tests.log")" -eq 13
+          test "$(grep -cE '^test .*root_.* ok$' "$RUNNER_TEMP/root-tests.log")" -eq 14
       # Compile + lint the optional `tun` feature on the lib it gates (ts_runtime's TUN-mode
       # datapath). `COMMON_FLAGS` is default-features-only, so `mod tun_actor`
       # (`#[cfg(feature = "tun")]`) is otherwise NEVER built on a fork — a shape change to a type it
