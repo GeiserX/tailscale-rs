@@ -12,6 +12,8 @@
 //! wrong under policy routing (`--portmap-gateway` covers that). A netlink backend is a later
 //! improvement.
 
+use std::borrow::Cow;
+
 use super::{DefaultRoute, LookupError};
 
 /// Largest routing file read; anything bigger is [`LookupError::TooLarge`].
@@ -27,12 +29,18 @@ fn parse_err(offset: usize, what: &'static str) -> LookupError {
 }
 
 /// Split capped input into lines, enforcing the byte and line caps.
-fn capped_lines(text: &[u8]) -> Result<Vec<&str>, LookupError> {
+///
+/// An interface name can hold bytes that are not UTF-8. They become U+FFFD, the same as in the names
+/// from [`interfaces`](super::interfaces), and every other row still counts.
+fn capped_lines(text: &[u8]) -> Result<Vec<Cow<'_, str>>, LookupError> {
     if text.len() > MAX_BYTES {
         return Err(LookupError::TooLarge);
     }
-    let text = std::str::from_utf8(text).map_err(|e| parse_err(e.valid_up_to(), "not UTF-8"))?;
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines: Vec<_> = text
+        .split(|b| *b == b'\n')
+        .map(String::from_utf8_lossy)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     if lines.len() > MAX_LINES {
         return Err(LookupError::TooLarge);
     }
@@ -342,6 +350,37 @@ mod tests {
             parse_proc_net_route(big.as_bytes()),
             Err(LookupError::TooLarge)
         ));
+    }
+
+    /// An interface name that is not UTF-8 costs no other row, and its own row still counts: when
+    /// it is the best default, a worse one never replaces it.
+    #[test]
+    fn an_interface_name_that_is_not_utf8() {
+        let table = |name_metric: u32| {
+            let mut text = HEADER.as_bytes().to_vec();
+            let odd = row("X", "0.0.0.0", "10.0.0.1", 0x3, name_metric, "0.0.0.0");
+            text.extend_from_slice(b"v\xff");
+            text.extend_from_slice(&odd.as_bytes()[1..]);
+            text.extend_from_slice(
+                row("eth0", "0.0.0.0", "192.168.1.1", 0x3, 100, "0.0.0.0").as_bytes(),
+            );
+            DefaultRoutes {
+                v4: parse_proc_net_route(&text).unwrap(),
+                has_v6_default: false,
+            }
+        };
+        let eth0 = eth("eth0", "192.168.1.20");
+        let got = select(&table(600), std::slice::from_ref(&eth0), &|_| None);
+        assert_eq!(got.unwrap().unwrap().if_name, "eth0");
+        assert!(matches!(
+            select(&table(1), &[eth0], &|_| None),
+            Err(LookupError::InterfaceUnusable)
+        ));
+
+        let zero = "0".repeat(32);
+        let mut v6 = format!("{zero} 00 {zero} 00 {zero} 00000400 1 0 00000003 v").into_bytes();
+        v6.extend_from_slice(b"\xff\n");
+        assert!(parse_proc_net_ipv6_route_has_default(&v6).unwrap());
     }
 
     #[test]
