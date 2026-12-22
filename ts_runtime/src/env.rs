@@ -126,10 +126,12 @@ pub struct ForwarderConfig {
     /// no store, no Taildrop server.
     pub taildrop_dir: Option<std::path::PathBuf>,
 
-    /// Whether IPv6 is enabled on the tailnet overlay. Defaults to `false` (IPv4-only).
+    /// Whether IPv6 is used on the underlay, and by the userspace netstack for tailnet traffic.
+    /// Defaults to `false`. In TUN mode tailnet IPv6 does not depend on it
+    /// ([`Env::tailnet_ipv6`]).
     ///
     /// See [`Config::enable_ipv6`](ts_control::Config::enable_ipv6). Governs the underlay socket
-    /// bind, disco candidate filtering, netstack overlay-address assignment, and MagicDNS AAAA
+    /// bind, disco candidate filtering, netstack overlay-address assignment, and MagicDNS upstream
     /// handling. It NEVER governs the forwarder exit/subnet egress path, which stays IPv4-only
     /// regardless to uphold the real-origin-IP isolation invariant.
     pub enable_ipv6: bool,
@@ -392,11 +394,16 @@ pub struct Env {
     /// (which writes received files) and the embedder's read APIs on the device.
     pub taildrop_store: Option<Arc<crate::taildrop::TaildropStore>>,
 
-    /// Whether IPv6 is enabled on the tailnet overlay (default `false`, IPv4-only).
+    /// Whether IPv6 is used on the underlay, and by the userspace netstack (default `false`).
     ///
     /// See [`ForwarderConfig::enable_ipv6`]. Read by the underlay socket, disco candidate filter,
     /// netstack address assignment, and MagicDNS; never by the forwarder egress path.
     pub enable_ipv6: bool,
+
+    /// Whether this node uses its own tailnet IPv6 address: always in TUN mode, where the host's
+    /// kernel carries IPv6 as in Go, and with [`Self::enable_ipv6`] in netstack mode. It says
+    /// nothing about IPv6 outside the tunnel.
+    pub tailnet_ipv6: bool,
 
     /// The fixed UDP port to bind the underlay socket on, or `None` for an OS-chosen ephemeral port
     /// (default `None`).
@@ -694,6 +701,7 @@ impl Env {
             peerapi_port,
             taildrop_store,
             enable_ipv6,
+            tailnet_ipv6: enable_ipv6,
             wireguard_listen_port,
             network_monitor,
             port_mapper,

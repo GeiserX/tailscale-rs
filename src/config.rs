@@ -231,21 +231,22 @@ pub struct Config {
     /// 65535 seconds are capped at 65535 seconds.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
-    /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's
-    /// Tailscale IPv6 address). Defaults to `false`: the node is IPv4-only on the overlay.
+    /// Whether the node uses IPv6 on the **underlay** (the host's network, outside the tunnel), and
+    /// whether the userspace netstack uses the node's tailnet IPv6 address. Defaults to `false`.
     ///
-    /// This is an opt-in for general embedders that want Go `tsnet`-style dual-stack overlay
-    /// reachability. It is deliberately **off by default** to preserve this fork's sacred anti-leak
-    /// posture: its primary deployment is a privacy proxy / cloud exit node where IPv6 is disabled
-    /// everywhere to prevent tunnel-bypass IP leakage. When `false`, behavior is byte-for-byte the
-    /// historical IPv4-only path: the underlay binds `0.0.0.0:0`, IPv6 candidates/STUN are refused,
-    /// the netstack is handed no IPv6 overlay address, and MagicDNS answers AAAA as NODATA.
+    /// When `false`, the node binds `0.0.0.0` only and refuses IPv6 candidates and STUN. In netstack
+    /// mode it then also has no tailnet IPv6 address, and MagicDNS answers AAAA queries with no
+    /// data. This default is for exit nodes and proxies, where IPv6 is off everywhere so that no
+    /// traffic can bypass the tunnel.
     ///
-    /// **This flag governs only the overlay.** It has NO effect on the exit-node / forwarder egress
-    /// path: exit and subnet egress to the public internet stays hardcoded IPv4 in `ts_forwarder`
-    /// regardless of this flag, so the residential-proxy / real-origin-IP isolation invariant can
-    /// never be weakened by enabling overlay IPv6. On a host with IPv6 disabled at the kernel, the
-    /// dual-stack overlay bind simply fails and the node stays inert on IPv6 rather than panicking.
+    /// **In TUN mode, IPv6 inside the tunnel does not depend on this flag.** The interface gets the
+    /// node's tailnet IPv6 address and the IPv6 routes, as with Go's `tailscaled`, and that traffic
+    /// is encrypted and carried over whichever underlay the node uses. To keep IPv6 off the
+    /// interface, turn it off in the kernel, which Linux allows for one interface.
+    ///
+    /// The flag has no effect on exit-node and subnet-router egress, which stays IPv4 in
+    /// `ts_forwarder`. On a host with IPv6 disabled in the kernel, the dual-stack bind fails and the
+    /// node stays on IPv4.
     pub enable_ipv6: bool,
 
     /// Watch Linux or macOS network changes. Defaults to `false`. Minor changes

@@ -103,7 +103,7 @@ pub(crate) struct ControlPinger {
     pub(crate) netstack: Option<WeakActorRef<NetstackActor>>,
     /// The control runner, set once it is spawned (it is spawned with this pinger in its config).
     pub(crate) control: Arc<OnceLock<WeakActorRef<ControlRunner>>>,
-    /// Whether IPv6 tailnet addresses are enabled (`Env::enable_ipv6`).
+    /// Whether IPv6 tailnet addresses are in use (`Env::tailnet_ipv6`).
     pub(crate) enable_ipv6: bool,
     /// Active OS TUN interface identity (name + OS index) in TUN mode (`Env::tun_iface`). Used to
     /// bind PeerAPI ping sockets strictly to our TUN interface (fail-closed when absent, unbindable,
