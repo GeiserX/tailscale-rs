@@ -716,6 +716,9 @@ pub struct MagicSock {
     /// trust extension: with the flag clear — the default, and the overwhelmingly common case — that
     /// path does not take the `paths` lock at all and is byte-for-byte what it was.
     silent_disco: AtomicBool,
+    /// Control asked this node to probe UDP path lifetime: the socket-wide copy, handled like
+    /// `silent_disco` ([`set_probe_udp_lifetime`](Self::set_probe_udp_lifetime)).
+    probe_udp_lifetime: AtomicBool,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -893,6 +896,7 @@ impl MagicSock {
             interface_addrs: Arc::new(crate::local_addrs::system_interface_addrs),
             symmetric_nat: AtomicBool::new(false),
             silent_disco: AtomicBool::new(false),
+            probe_udp_lifetime: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
             udp_ping_waiters: Default::default(),
@@ -1738,6 +1742,72 @@ impl MagicSock {
         }
     }
 
+    /// Record whether control has asked this node to probe how long idle UDP paths live, the
+    /// `probe-udp-lifetime` node attribute on the **self** node (Go `Conn.SetProbeUDPLifetime`,
+    /// `wgengine/magicsock/magicsock.go:2989`). Live, like
+    /// [`set_silent_disco`](Self::set_silent_disco); off by default.
+    ///
+    /// While on, call [`send_lifetime_pings`](Self::send_lifetime_pings) with the periodic pings.
+    pub fn set_probe_udp_lifetime(&self, on: bool) {
+        if self.probe_udp_lifetime.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        for pp in lock(&self.paths).values_mut() {
+            pp.set_probe_udp_lifetime(on);
+        }
+    }
+
+    /// Whether UDP path lifetime probing is on
+    /// ([`set_probe_udp_lifetime`](Self::set_probe_udp_lifetime)).
+    pub fn probe_udp_lifetime(&self) -> bool {
+        self.probe_udp_lifetime.load(Ordering::Relaxed)
+    }
+
+    /// Data moved between us and `peer` over UDP. One atomic read unless lifetime probing is on.
+    fn note_udp_activity(&self, peer: &DiscoPublicKey) {
+        if self.probe_udp_lifetime.load(Ordering::Relaxed)
+            && let Some(pp) = lock(&self.paths).get_mut(peer)
+        {
+            pp.note_udp(Instant::now());
+        }
+    }
+
+    /// Send the UDP lifetime probes due at `now`, and return when the next one is due.
+    ///
+    /// A probe measures an exact silence (250 ms either way), so call this again at the returned
+    /// time as well as on each pinger tick, which is what notices that a session went idle.
+    /// `None`, at the cost of one atomic read, while probing is off.
+    pub async fn send_lifetime_pings(&self, now: Instant) -> Result<Option<Instant>, Error> {
+        if !self.probe_udp_lifetime.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let ours = self.our_disco.public_key();
+        let mut to_ping = Vec::new();
+        let mut next = None;
+        for (peer, pp) in lock(&self.paths).iter_mut() {
+            // Only the node with the lower key probes (Go `maybeProbeUDPLifetimeLocked`).
+            if let Some(addr) = pp.poll_lifetime(now, ours < *peer) {
+                let tx_id = disco::random_tx_id();
+                pp.note_ping_sent(tx_id, addr, now);
+                pp.note_lifetime_ping(tx_id);
+                to_ping.push((*peer, addr, tx_id));
+            }
+            next = match (next, pp.lifetime_due()) {
+                (Some(a), Some(b)) => Some(std::cmp::min::<Instant>(a, b)),
+                (a, b) => a.or(b),
+            };
+        }
+        for (peer, addr, tx_id) in to_ping {
+            let wire = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
+            if matches!(self.send_udp(&wire, addr).await, Ok(true)) {
+                crate::metrics::metrics().disco_ping_sent.inc();
+            } else if let Some(pp) = lock(&self.paths).get_mut(&peer) {
+                pp.lifetime_ping_failed(tx_id, now);
+            }
+        }
+        Ok(next)
+    }
+
     /// Note that an authenticated WireGuard datagram for `peer` arrived from `from` — Go magicsock
     /// `endpoint.noteRecvActivity`, called from `Conn.receiveIP` at the same point: where an inbound
     /// data packet has just been attributed to a peer and a source address.
@@ -1867,6 +1937,7 @@ impl MagicSock {
     ) -> &'a mut PeerPaths {
         let pp = paths.entry(peer).or_default();
         pp.set_heartbeat_disabled(self.silent_disco.load(Ordering::Relaxed));
+        pp.set_probe_udp_lifetime(self.probe_udp_lifetime.load(Ordering::Relaxed));
         pp
     }
 
@@ -2721,6 +2792,7 @@ impl MagicSock {
         data: &[u8],
     ) -> Result<(), Error> {
         let m = crate::metrics::metrics();
+        self.note_udp_activity(peer);
         match self.send_udp(data, addr).await {
             Ok(true) => {
                 m.send_udp.inc();
@@ -2940,6 +3012,7 @@ impl MagicSock {
             if let Some(c) = connected {
                 let sent = crate::batch::send(&c, pkts).await;
                 if sent > 0 {
+                    self.note_udp_activity(peer);
                     lock(&self.connected).note_send_result(addr, &c, true);
                     let m = crate::metrics::metrics();
                     crate::metrics::record_udp_batch(m.send_udp, m.send_udp_bytes, &pkts[..sent]);
@@ -3164,6 +3237,7 @@ impl MagicSock {
             // Silent disco's compensating half: this datagram is evidence the best path is
             // alive, and with the heartbeat suppressed it is the only such evidence there is.
             self.note_data_recv_activity(&from_disco, from);
+            self.note_udp_activity(&from_disco);
 
             let m = crate::metrics::metrics();
             m.recv_data_udp.inc();
@@ -4663,6 +4737,7 @@ impl MagicSock {
 
                 // The ping passed the binding check; we will learn its source and pong it.
                 m.disco_ping_recv.inc();
+                self.note_udp_activity(&sender);
                 // Learn this source as a candidate path for the sender and answer the ping.
                 self.add_peer_endpoints(sender, [from]);
                 let pong = disco::seal_pong(&self.our_disco, &sender, tx_id, from)?;
@@ -13619,6 +13694,72 @@ mod tests {
     /// constant is private to `path`, so this picks an instant that is unambiguously past it).
     fn heartbeat_tick() -> Instant {
         Instant::now() + crate::path::TRUST_DURATION - Duration::from_millis(100)
+    }
+
+    /// The attribute reaches peers known before and after it is set, a session's idle end schedules
+    /// a probe that really leaves the socket, and data on the path puts it off.
+    #[tokio::test]
+    async fn lifetime_probes_follow_the_attribute_and_leave_the_socket() {
+        let (low, high) = {
+            let (a, b) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+            if a.public_key() < b.public_key() {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        };
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        let idle = Instant::now() + crate::SESSION_ACTIVE_TIMEOUT + Duration::from_secs(1);
+        for before in [true, false] {
+            let node_key = ts_keys::NodePrivateKey::random().public_key();
+            let sock = MagicSock::bind(localhost(), low.clone(), node_key)
+                .await
+                .unwrap();
+            let peer = high.public_key();
+            if !before {
+                sock.set_probe_udp_lifetime(true);
+            }
+            sock.confirm_direct_path_for_test(peer, addr);
+            sock.note_peer_activity(&peer, Instant::now());
+            assert_eq!(
+                sock.send_lifetime_pings(Instant::now()).await.unwrap(),
+                None,
+                "active, or off"
+            );
+            sock.set_probe_udp_lifetime(true);
+            // The last heartbeat, just before the session is found idle.
+            lock(&sock.paths).get_mut(&peer).unwrap().note_udp(idle);
+
+            let due = sock.send_lifetime_pings(idle).await.unwrap();
+            assert_eq!(due, Some(idle + Duration::from_secs(8)));
+            assert_eq!(sock.send_lifetime_pings(due.unwrap()).await.unwrap(), None);
+            let mut buf = [0u8; 256];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
+                .await
+                .expect("the probe leaves the socket")
+                .unwrap();
+            assert!(matches!(
+                disco::open(&high, &mut buf[..n]).unwrap(),
+                Inbound::Ping { .. }
+            ));
+
+            // Both directions of data count as activity.
+            let last_udp = || {
+                let mut paths = lock(&sock.paths);
+                paths.get_mut(&peer).unwrap().take_last_udp_for_test()
+            };
+            last_udp();
+            sock.send_direct(&peer, addr, b"data").await.unwrap();
+            assert!(last_udp().is_some(), "sent data");
+            sink.recv_from(&mut buf).await.unwrap();
+            lock(&sock.addr_to_disco).insert(addr, peer);
+            sink.send_to(&[4, 0, 0, 0], sock.local_addr().unwrap())
+                .await
+                .unwrap();
+            sock.recv_data().await.unwrap().unwrap();
+            assert!(last_udp().is_some(), "received data");
+        }
     }
 
     /// `set_silent_disco` reaches the path state of a peer that already exists — Go

@@ -46,6 +46,7 @@ mod relay_manager;
 mod relay_server;
 mod sock;
 mod stun;
+mod udp_lifetime;
 
 pub use disco::{
     GeneveKind, Inbound, RelayHandshakeCommon, TxId, geneve_encap_disco, geneve_encap_wireguard,

@@ -1110,6 +1110,17 @@ impl Node {
         self.has_node_attr(Self::NODE_ATTR_SILENT_DISCO)
     }
 
+    /// The node attribute by which control asks this node to probe how long idle UDP paths to its
+    /// peers live (Go `tailcfg/nodecap`'s `ProbeUDPLifetime`).
+    const NODE_ATTR_PROBE_UDP_LIFETIME: &'static str = "probe-udp-lifetime";
+
+    /// Report whether control has asked this node to probe UDP path lifetime. Off by default, as in
+    /// Go, where `ipn/ipnlocal/local.go:7829` hands it to magicsock on every netmap. Read off the
+    /// **self** node's cap map.
+    pub fn probe_udp_lifetime(&self) -> bool {
+        self.has_node_attr(Self::NODE_ATTR_PROBE_UDP_LIFETIME)
+    }
+
     /// The node attribute by which control tells this node that the network it sits on tolerates
     /// nothing but TCP on port 443 (Go `tailcfg/nodecap`'s `OnlyTCP443`, read off `nm.SelfNode` in
     /// `ipn/ipnlocal` and handed to magicsock by `b.MagicConn().SetOnlyTCP443(...)`). Read off the
@@ -3333,6 +3344,14 @@ pub(crate) mod tests {
             !n.silent_disco(),
             "control withdrawing the attribute returns the node to the heartbeat cadence"
         );
+    }
+
+    #[test]
+    fn probe_udp_lifetime_reads_its_attribute() {
+        let mut n = node("self", Some("ts.net"));
+        assert!(!n.probe_udp_lifetime(), "off by default");
+        n.cap_map.insert("probe-udp-lifetime".to_string(), vec![]);
+        assert!(n.probe_udp_lifetime());
     }
 
     /// Control's `only-tcp-443` attribute is read off the self node's cap map, and — because

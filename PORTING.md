@@ -2126,24 +2126,24 @@ instead of re-deriving it. The first is the residue of the `controlknobs` read t
 rows at the previous revision, and its tally **moved at this one**, because six of those seven
 rows were ported in the interval.
 
-- **The other twenty-one `controlknobs` knobs, and the node attributes outside that struct**
+- **The other twenty `controlknobs` knobs, and the node attributes outside that struct**
   (`control/controlknobs/controlknobs.go`; `tailcfg/nodecap/nodecap.go`) — **not applicable**, each
   for a reason this fork has already settled. Reading `Knobs` top to bottom against this tree gives
-  twenty-seven knobs in three groups, and the first two groups changed size at this revision. **Six
+  twenty-seven knobs in three groups, and the first two groups changed size at this revision. **Seven
   are now honoured**, up from one: `CacheNetworkMaps` with `DisableCacheNetworkMaps` taking
-  precedence (§A row 135), plus `SilentDisco` (#445), `ForceBackgroundSTUN` (#443),
+  precedence (§A row 135), plus `ProbeUDPLifetime`, `SilentDisco` (#445), `ForceBackgroundSTUN` (#443),
   `DisableDeltaUpdates` (#442), `DisableDNSForwarderTCPRetries` (#440) and `OneCGNAT` (#438) — the
   last two of those with the caveats recorded in the rows above, which is why "honoured" here means
   "read and acted on", not "ported cleanly". **None of the twenty-seven now has a live target and
   is ignored**, which is the first time that has been true. The one switch still in that category is
   not in `Knobs` at all: `disable-relay-client`, which upstream reads directly in `magicsock`
   alongside `only-tcp-443` (the latter now read here, via #448). The remaining
-  twenty-one have **no target here**:
+  twenty have **no target here**:
   - already §A rows, assessed there and not repeated: `DisableHostsFileUpdates` (132),
     `ForceRegisterMagicDNSIPv4Only` (133, declaration-safe for the attribute; IPv6 host registration not ported, open), `EmitRuntimeMetrics` (139), the four
     GRO/GSO knobs (140), `NeverGSOEqualTail` (141), `ScopeQuad100OnMacOS` (145).
-  - no subsystem to switch: `DisableUPnP` and `ProbeUDPLifetime` (no UPnP in the port mapper,
-    which speaks NAT-PMP and PCP only, and no UDP-lifetime probing — *roadmap*), `PeerMTUEnable` (no path-MTU discovery on this datapath),
+  - no subsystem to switch: `DisableUPnP` (no UPnP in the port mapper,
+    which speaks NAT-PMP and PCP only), `PeerMTUEnable` (no path-MTU discovery on this datapath),
     `LinuxForceIPTables` / `LinuxForceNfTables` (`ts_host_net` installs no firewall rules),
     `AppCStoreRoutes` (no app connector — *roadmap*), `DisableCaptivePortalDetection` (no
     captive-portal detection), `DisableSplitDNSWhenNoCustomResolvers` (an iOS battery optimisation

@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::disco::TxId;
+use crate::{disco::TxId, udp_lifetime::UdpLifetime};
 
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
 ///
@@ -297,9 +297,79 @@ pub struct PeerPaths {
     /// until the first one. Discovery and the heartbeat run only while this is within
     /// [`SESSION_ACTIVE_TIMEOUT`]; see [`pings_due`](Self::pings_due).
     last_active: Option<Instant>,
+    /// When anything was last sent to or received from this peer over UDP, pings included: the
+    /// later of Go's `lastSendAny` and `lastRecvUDPAny`. Data counts only while `lifetime` is on.
+    last_udp: Option<Instant>,
+    /// UDP path lifetime probing, when control turned it on.
+    lifetime: Option<UdpLifetime>,
 }
 
 impl PeerPaths {
+    /// Turn UDP path lifetime probing on or off (Go `endpoint.setProbeUDPLifetimeOn`).
+    pub(crate) fn set_probe_udp_lifetime(&mut self, on: bool) {
+        if on != self.lifetime.is_some() {
+            self.lifetime = on.then(|| UdpLifetime::new(self.is_active(Instant::now())));
+        }
+    }
+
+    /// Something was sent to or received from this peer over UDP at `now`.
+    pub(crate) fn note_udp(&mut self, now: Instant) {
+        self.last_udp = self.last_udp.max(Some(now));
+    }
+
+    /// Run UDP lifetime probing up to `now` and return the address to probe now, if any. `we_probe`
+    /// says whether this node's disco key is the lower of the two. The caller records the ping with
+    /// [`note_ping_sent`](Self::note_ping_sent) and
+    /// [`note_lifetime_ping`](Self::note_lifetime_ping).
+    pub(crate) fn poll_lifetime(&mut self, now: Instant, we_probe: bool) -> Option<SocketAddr> {
+        self.lifetime.as_ref()?;
+        // Go's per-ping timer ends a probe that got no answer.
+        self.expire_pings(now);
+        let active = self.is_active(now);
+        let quiet_for = now.saturating_duration_since(self.last_udp?);
+        let (best, silent) = (self.best, self.heartbeat_disabled);
+        let probe = self
+            .lifetime
+            .as_mut()?
+            .poll(now, we_probe, active, silent, best, quiet_for);
+        best.filter(|_| probe)
+    }
+
+    /// `tx_id` is a lifetime probe.
+    pub(crate) fn note_lifetime_ping(&mut self, tx_id: TxId) {
+        if let Some(l) = &mut self.lifetime {
+            l.last_tx = Some(tx_id);
+        }
+    }
+
+    /// The lifetime probe `tx_id` could not be sent (Go `forgetDiscoPing`).
+    pub(crate) fn lifetime_ping_failed(&mut self, tx_id: TxId, now: Instant) {
+        self.in_flight.remove(&tx_id);
+        self.end_lifetime_ping(tx_id, false, now);
+    }
+
+    /// When the next lifetime probe is due.
+    pub(crate) fn lifetime_due(&self) -> Option<Instant> {
+        self.lifetime.as_ref()?.due
+    }
+
+    fn end_lifetime_ping(&mut self, tx_id: TxId, answered: bool, now: Instant) {
+        if let Some(l) = &mut self.lifetime {
+            l.ping_done(tx_id, answered, self.best, now);
+        }
+    }
+
+    /// Every change of the best address goes through here: it ends a lifetime probing cycle, which
+    /// measures one path (Go `setBestAddrLocked`, `wgengine/magicsock/endpoint.go:139-157`).
+    fn set_best(&mut self, best: Option<SocketAddr>) {
+        if self.best != best
+            && let Some(l) = &mut self.lifetime
+        {
+            l.reset();
+        }
+        self.best = best;
+    }
+
     /// Add candidate endpoints from the given source. New endpoints start unconfirmed; existing
     /// ones keep their measured state. A netmap-advertised endpoint upgrades a previously-learned
     /// one to [`CandidateSource::Netmap`] (so control's authority subsumes the learned path), but
@@ -511,7 +581,7 @@ impl PeerPaths {
     /// (`probe_predates_rebind`).
     /// Go wgengine/magicsock/endpoint.go:1903-1912,1962-1968.
     pub fn invalidate_best(&mut self) {
-        self.best = None;
+        self.set_best(None);
         self.trust_until = None;
         for candidate in self.candidates.values_mut() {
             candidate.clear_measurements();
@@ -535,7 +605,7 @@ impl PeerPaths {
     /// A different address may have won while the send was awaiting the socket.
     pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) {
         if self.best == Some(addr) {
-            self.best = None;
+            self.set_best(None);
             self.trust_until = None;
         }
         if let Some(candidate) = self.candidates.get_mut(&addr) {
@@ -596,6 +666,9 @@ impl PeerPaths {
         self.trusted_before_rekey = self.last_trusted().map(|until| until.min(now));
         self.trust_until = None;
         self.in_flight.clear();
+        if let Some(l) = &mut self.lifetime {
+            l.reset();
+        }
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
             cand.clear_measurements();
@@ -635,7 +708,7 @@ impl PeerPaths {
         if let Some(best) = self.best
             && !self.candidates.contains_key(&best)
         {
-            self.best = None;
+            self.set_best(None);
             self.trust_until = None;
         }
 
@@ -802,6 +875,7 @@ impl PeerPaths {
     /// Prune timed-out probes to bound the map even when the peer never replies.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
         self.expire_pings(sent);
+        self.note_udp(sent);
         self.in_flight.insert(
             tx_id,
             InFlight {
@@ -848,6 +922,8 @@ impl PeerPaths {
 
         let cand = self.candidates.entry(to).or_default();
         cand.latency = Some(latency);
+        self.note_udp(now);
+        self.end_lifetime_ping(tx_id, true, now);
 
         self.recompute_best(now, to);
         Some(latency)
@@ -898,7 +974,9 @@ impl PeerPaths {
     fn expire_pings(&mut self, now: Instant) {
         let (best, trust_until) = (self.best, self.trust_until);
         let mut clear_best = false;
-        self.in_flight.retain(|_, inflight| {
+        let probe = self.lifetime.as_ref().and_then(|l| l.last_tx);
+        let mut unanswered = None;
+        self.in_flight.retain(|tx_id, inflight| {
             let deadline = inflight.sent + PING_TIMEOUT;
             if now < deadline {
                 return true;
@@ -906,6 +984,7 @@ impl PeerPaths {
             if Some(inflight.to) == best && trust_until.is_none_or(|until| deadline > until) {
                 clear_best = true;
             }
+            unanswered = unanswered.or(probe.filter(|p| p == tx_id));
             false
         });
         if clear_best {
@@ -913,8 +992,14 @@ impl PeerPaths {
                 ?best,
                 "magicsock: ping to the untrusted best address timed out"
             );
-            self.best = None;
+            self.set_best(None);
             self.trust_until = None;
+        }
+        // Go clears the address before it ends the ping, which ends the whole cycle, so an
+        // unanswered probe of an address that lost its trust is not counted
+        // (`wgengine/magicsock/endpoint.go:1249-1264`).
+        if let Some(tx_id) = unanswered {
+            self.end_lifetime_ping(tx_id, false, now);
         }
     }
 
@@ -965,6 +1050,12 @@ impl PeerPaths {
         }
     }
 
+    /// Test-only: take the last UDP activity time.
+    #[cfg(test)]
+    pub(crate) fn take_last_udp_for_test(&mut self) -> Option<Instant> {
+        self.last_udp.take()
+    }
+
     /// Number of in-flight (awaiting-pong) probes. Test-only: pins the `in_flight` prune invariant.
     #[cfg(test)]
     fn in_flight_len(&self) -> usize {
@@ -1004,7 +1095,7 @@ impl PeerPaths {
             })
             .is_none_or(|current| better_addr((confirmed, latency), current));
         if best_untrusted || better {
-            self.best = Some(confirmed);
+            self.set_best(Some(confirmed));
         }
         // A rival's pong cannot refresh the held best. Once that trust expires, the first
         // matching pong wins even if the dead best had a much faster RTT.
@@ -1034,6 +1125,127 @@ mod tests {
 
     fn tx(n: u8) -> TxId {
         [n; 12]
+    }
+
+    /// A peer whose session, with traffic at `t0`, has been driven to its idle end by the pinger's
+    /// 2 s tick. Returns the peer and the last tick.
+    fn idle_session(t0: Instant, best: SocketAddr, we_probe: bool) -> (PeerPaths, Instant) {
+        let mut pp = PeerPaths::default();
+        pp.set_probe_udp_lifetime(true);
+        let end = run_session(&mut pp, t0, best, we_probe);
+        (pp, end)
+    }
+
+    fn run_session(pp: &mut PeerPaths, t0: Instant, best: SocketAddr, we_probe: bool) -> Instant {
+        pp.note_active(t0);
+        let mut now = t0;
+        loop {
+            // The heartbeat goes on until the session is idle.
+            if pp.is_active(now) {
+                pp.note_ping_sent([1; 12], best, now);
+                pp.note_pong([1; 12], best, now + Duration::from_millis(20));
+            }
+            assert_eq!(pp.poll_lifetime(now, we_probe), None);
+            if !pp.is_active(now) {
+                return now;
+            }
+            now += Duration::from_secs(2);
+        }
+    }
+
+    /// Go's probing cycle (`wgengine/magicsock/endpoint.go:811-868,1215-1247`): once the session is
+    /// idle, a ping after 8, 28 and 58 s of silence, each only when the one before was answered,
+    /// and then no new cycle for a day.
+    #[test]
+    fn an_idle_path_is_probed_at_each_cliff_once_a_day() {
+        let t0 = Instant::now();
+        let best: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let (mut pp, _) = idle_session(t0, best, true);
+        for (i, silence) in [8, 28, 58].into_iter().enumerate() {
+            let quiet_since = pp.last_udp.unwrap();
+            let due = pp.lifetime_due().expect("a probe is scheduled");
+            assert_eq!(due - quiet_since, Duration::from_secs(silence));
+            assert_eq!(pp.poll_lifetime(due - Duration::from_millis(1), true), None);
+            assert_eq!(pp.poll_lifetime(due, true), Some(best));
+            let tx = [10 + i as u8; 12];
+            pp.note_ping_sent(tx, best, due);
+            pp.note_lifetime_ping(tx);
+            assert!(
+                pp.note_pong(tx, best, due + Duration::from_millis(20))
+                    .is_some()
+            );
+        }
+        assert_eq!(pp.lifetime_due(), None, "the cycle is complete");
+
+        run_session(&mut pp, t0 + Duration::from_secs(3600), best, true);
+        assert_eq!(pp.lifetime_due(), None, "one cycle a day");
+        run_session(&mut pp, t0 + Duration::from_secs(25 * 3600), best, true);
+        assert!(pp.lifetime_due().is_some(), "a day later it starts again");
+    }
+
+    /// Who does not probe: a node control did not ask to, the one with the higher disco key, and one
+    /// that does not heartbeat.
+    #[test]
+    fn lifetime_probing_is_off_unless_it_is_this_nodes_turn() {
+        let t0 = Instant::now();
+        let best: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let mut off = PeerPaths::default();
+        run_session(&mut off, t0, best, true);
+        assert_eq!(off.lifetime_due(), None, "off by default");
+
+        assert_eq!(idle_session(t0, best, false).0.lifetime_due(), None);
+
+        let mut silent = PeerPaths::default();
+        silent.set_probe_udp_lifetime(true);
+        silent.set_heartbeat_disabled(true);
+        run_session(&mut silent, t0, best, true);
+        assert_eq!(silent.lifetime_due(), None);
+
+        let (mut pp, _) = idle_session(t0, best, true);
+        assert!(pp.lifetime_due().is_some());
+        pp.set_probe_udp_lifetime(false);
+        assert_eq!(pp.lifetime_due(), None, "control turned it off");
+    }
+
+    /// The silence is what is measured: traffic puts the probe off, a late timer gives the cliff
+    /// up, and another best address or an unanswered probe ends the cycle.
+    #[test]
+    fn a_lifetime_probe_waits_for_the_silence_it_measures() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let best: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let other: SocketAddr = "192.0.2.2:41641".parse().unwrap();
+
+        let (mut pp, _) = idle_session(t0, best, true);
+        let due = pp.lifetime_due().unwrap();
+        pp.note_udp(due - secs(3));
+        assert_eq!(pp.poll_lifetime(due, true), None);
+        assert_eq!(
+            pp.lifetime_due(),
+            Some(due + secs(5)),
+            "8 s after the traffic"
+        );
+
+        let (mut pp, _) = idle_session(t0, best, true);
+        let due = pp.lifetime_due().unwrap();
+        assert_eq!(pp.poll_lifetime(due + secs(1), true), None, "missed");
+        assert_eq!(pp.lifetime_due(), None);
+
+        let (mut pp, _) = idle_session(t0, best, true);
+        let due = pp.lifetime_due().unwrap();
+        pp.note_ping_sent([2; 12], other, due - secs(1));
+        pp.note_pong([2; 12], other, due - secs(1));
+        assert_eq!(pp.best_addr(due - secs(1)), Some(other));
+        assert_eq!(pp.lifetime_due(), None, "a cycle belongs to one address");
+
+        let (mut pp, _) = idle_session(t0, best, true);
+        let due = pp.lifetime_due().unwrap();
+        assert_eq!(pp.poll_lifetime(due, true), Some(best));
+        pp.note_ping_sent([3; 12], best, due);
+        pp.note_lifetime_ping([3; 12]);
+        assert_eq!(pp.poll_lifetime(due + PING_TIMEOUT, true), None);
+        assert_eq!(pp.lifetime_due(), None, "no answer, no further cliff");
+        assert_eq!(pp.stored_best(), None);
     }
 
     /// Go asks the peer to ping back only when `sendDiscoPingsLocked` pinged something
