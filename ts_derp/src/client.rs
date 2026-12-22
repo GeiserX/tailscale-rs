@@ -4,7 +4,7 @@ use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     time,
 };
 use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
@@ -139,6 +139,8 @@ pub struct Client<Io> {
     /// [`recv_one`](Self::recv_one) reads the matching `FrameType::Pong`
     /// (Go v1.106.0 `derphttp.Client.Ping`, derp/derphttp/derphttp_client.go:1053-1074).
     pending_pings: std::sync::Mutex<HashMap<[u8; 8], oneshot::Sender<()>>>,
+    /// When the last frame arrived; see [`last_frame`](Self::last_frame).
+    last_frame: watch::Sender<time::Instant>,
 }
 
 /// Unregisters an in-flight DERP ping from [`Client::pending_pings`] on drop so timeouts, errors,
@@ -303,7 +305,15 @@ where
             rate_limiter: std::sync::Mutex::new(rate_limiter),
             local_addr,
             pending_pings: std::sync::Mutex::new(HashMap::new()),
+            last_frame: watch::Sender::new(time::Instant::now()),
         })
+    }
+
+    /// When the last frame of any type arrived, KeepAlive included. It follows the client while
+    /// frames are read and keeps the last value once the client is dropped (Go
+    /// `health.Tracker.NoteDERPRegionReceivedFrame`, `wgengine/magicsock/derp.go:602-605`).
+    pub fn last_frame(&self) -> watch::Receiver<time::Instant> {
+        self.last_frame.subscribe()
     }
 
     /// The local TCP address of the underlying connection, if captured at dial time
@@ -444,6 +454,7 @@ where
     pub async fn recv_event(&self) -> Result<RecvEvent, Error> {
         loop {
             let frame = self.read_conn.lock().await.next_frame().await?;
+            self.last_frame.send_replace(time::Instant::now());
             let frame = frame.get();
 
             match frame.header.typ {
@@ -719,6 +730,7 @@ mod tests {
             rate_limiter: std::sync::Mutex::new(None),
             local_addr: None,
             pending_pings: std::sync::Mutex::new(HashMap::new()),
+            last_frame: watch::Sender::new(time::Instant::now()),
         };
         (client, server_io)
     }
@@ -761,6 +773,22 @@ mod tests {
             .send(RawFrame::from_body(&key, 0).unwrap())
             .await
             .unwrap();
+    }
+
+    /// A KeepAlive is handled inside the client, yet it still counts as a sign of life.
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn a_keepalive_moves_the_last_frame_time() {
+        let client = client_fed(&[(FrameType::KeepAlive, &[])]).await;
+        let last = client.last_frame();
+        let connected = *last.borrow();
+        time::advance(Duration::from_secs(60)).await;
+        // The stream ends after the KeepAlive.
+        assert!(client.recv_event().await.is_err());
+        assert_eq!(*last.borrow() - connected, Duration::from_secs(60));
+        let heard = *last.borrow();
+        drop(client);
+        assert_eq!(*last.borrow(), heard);
     }
 
     #[tokio::test(start_paused = true)]

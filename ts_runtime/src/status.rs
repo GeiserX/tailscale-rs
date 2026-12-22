@@ -975,6 +975,7 @@ pub struct NetcheckReport {
 
 impl NetcheckReport {
     /// A first measurement without prior history or region scores.
+    #[cfg(test)]
     pub(crate) fn from_region_results(results: &[ts_netcheck::RegionResult]) -> Self {
         Self::select_home(None, results, &HashMap::new(), None).1
     }

@@ -448,6 +448,10 @@ pub struct Env {
     /// restarting the peerAPI server.
     pub funnel_ingress: crate::funnel::FunnelIngressSlot,
 
+    /// When each DERP region last sent a frame. The DERP connections record it; the netcheck and
+    /// the home region choice read it.
+    pub derp_activity: crate::derp_latency::DerpActivity,
+
     /// How long the application datapath has been idle — the fork's `tstun.Wrapper.IdleDuration`,
     /// which Go's `wgengine` hands magicsock as `Conn.idleFunc`.
     ///
@@ -689,6 +693,7 @@ impl Env {
             persistent_keepalive_interval,
             ingress_active,
             funnel_ingress: Arc::new(std::sync::Mutex::new(None)),
+            derp_activity: Default::default(),
             // The idleness clock starts at construction with no send recorded, so a runtime that
             // never carries a packet reads as idle from `Runtime::spawn` onwards — the same reading
             // Go gets from its zero-valued `lastActivityAtomic`.

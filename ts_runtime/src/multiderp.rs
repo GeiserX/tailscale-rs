@@ -359,6 +359,7 @@ impl Multiderp {
                     &observed_routes,
                     &task_connected,
                     || dial_env.prefer_ipv6(),
+                    &dial_env.derp_activity,
                 )
                 .await
             },
@@ -1215,6 +1216,7 @@ async fn run_derp_once(
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
     connected: &AtomicBool,
     mut prefer_ipv6: impl FnMut() -> bool,
+    activity: &crate::derp_latency::DerpActivity,
 ) -> Result<(), ts_derp::Error> {
     run_derp_once_with(
         id,
@@ -1233,7 +1235,15 @@ async fn run_derp_once(
         // Evaluate `prefer_ipv6` freshly on every dial attempt, matching Go v1.106.0
         // `derpAddrFamSelector.PreferIPv6` (wgengine/magicsock/derp.go:424,1070-1075,
         // derp/derphttp/derphttp_client.go:855).
-        || ts_derp::DefaultClient::connect_prefer_ipv6(&region.servers, keys, prefer_ipv6()),
+        || {
+            let dial =
+                ts_derp::DefaultClient::connect_prefer_ipv6(&region.servers, keys, prefer_ipv6());
+            async move {
+                let client = dial.await?;
+                activity.connected(id, client.last_frame());
+                Ok(client)
+            }
+        },
     )
     .await
 }

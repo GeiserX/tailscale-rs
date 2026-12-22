@@ -1,9 +1,14 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
+use tokio::sync::watch;
 use ts_derp::RegionId;
 use ts_netcheck::{NetcheckClient, RegionResult, Report, ReportConfig, ReportError};
 
@@ -12,6 +17,57 @@ use crate::{Error, env::Env};
 #[derive(Clone)]
 pub struct DerpLatencyMeasurement {
     pub measurement: Arc<Vec<RegionResult>>,
+}
+
+/// When each DERP region last sent a frame (Go `health.Tracker.GetDERPRegionReceivedTime`, which
+/// magicsock hands to netcheck, `wgengine/magicsock/magicsock.go:1064`).
+#[derive(Clone, Default)]
+pub struct DerpActivity(Arc<Mutex<HashMap<RegionId, watch::Receiver<tokio::time::Instant>>>>);
+
+impl DerpActivity {
+    /// Follow the frames of a new connection to `id`, in place of the one before it.
+    pub(crate) fn connected(&self, id: RegionId, frames: watch::Receiver<tokio::time::Instant>) {
+        self.regions().insert(id, frames);
+    }
+
+    /// When `id` last sent a frame, `None` if this node never connected to it.
+    pub(crate) fn last_heard(&self, id: RegionId) -> Option<Instant> {
+        self.regions()
+            .get(&id)
+            .map(|frames| frames.borrow().into_std())
+    }
+
+    fn regions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<RegionId, watch::Receiver<tokio::time::Instant>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Whether the home region `current` stays home although the last probe did not reach it: its DERP
+/// connection sent a frame within the last 8 seconds, or within two KeepAlive periods when no
+/// region answered at all (Go `net/netcheck/netcheck.go:1487-1522,1535-1540`). `silent_for` is the
+/// time since its last frame.
+///
+/// The report took less than 8 seconds, so Go's "since the report started" is covered too.
+pub(crate) fn keeps_unprobed_home(
+    current: RegionId,
+    silent_for: Option<Duration>,
+    measurements: &[RegionResult],
+    map: Option<&ts_control::FoldedDerpMap>,
+) -> bool {
+    let window = if measurements.is_empty() {
+        ts_netcheck::PREFERRED_DERP_KEEP_ALIVE_TIMEOUT
+    } else {
+        ts_netcheck::PREFERRED_DERP_FRAME_TIME
+    };
+    measurements.iter().all(|m| m.id != current)
+        && silent_for.is_some_and(|silent| silent < window)
+        && map
+            .and_then(|m| m.regions.as_ref())
+            .is_some_and(|regions| regions.contains_key(&current))
 }
 
 /// Go net/netcheck/netcheck.go:1437-1485,1487-1522. Rank reachable regions by their
@@ -134,9 +190,13 @@ impl kameo::Actor for DerpLatencyMeasurer {
 
         tracing::trace!("derp latency measurer running");
 
+        let mut client = NetcheckClient::new();
+        let activity = env.derp_activity.clone();
+        client.set_last_derp_activity(move |id| activity.last_heard(id));
+
         Ok(Self {
             env,
-            client: NetcheckClient::new(),
+            client,
             last_derp_map: None,
         })
     }
@@ -208,7 +268,6 @@ mod tests {
     };
 
     use kameo::actor::Spawn;
-    use tokio::sync::watch;
 
     use super::*;
 
