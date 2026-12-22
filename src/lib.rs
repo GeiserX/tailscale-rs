@@ -300,10 +300,9 @@ pub struct Device {
     /// node's overlay IPv4, only known after registration). Held here so its accept loops abort when
     /// the `Device` drops; `None` (empty config) until the first `set`.
     serve: std::sync::Mutex<Option<ts_runtime::serve::ServeManager>>,
-    /// The live Funnel ingress manager (`tsnet`'s `ListenFunnel` data path), built on
+    /// The live Funnel ingress managers, one per port (`tsnet`'s `ListenFunnel` data path), built on
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
-    /// ingress sink stay alive until the receiver closes, a new listener replaces it or
-    /// the `Device` drops. `None` until the first `listen_funnel`.
+    /// ingress sink stay alive until the receiver closes or the `Device` drops. Empty until the first `listen_funnel`.
     funnel: ts_runtime::funnel::FunnelSlot,
 }
 
@@ -2691,8 +2690,15 @@ impl Device {
     ///
     /// Anti-leak: Funnel TLS terminates only on the overlay netstack (the hijacked ingress stream
     /// arrives on the overlay peerAPI listener), never a host socket; there is no self-signed or
-    /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
-    /// down); dropping the `Device` tears it down too.
+    /// plaintext fallback. Dropping the `Device` tears every listener down.
+    ///
+    /// **Several ports.** Listeners on different ports (443, 8443 and 10000 are the ones Funnel
+    /// allows) serve at the same time, each with its own receiver. A port whose listener is open, or
+    /// still being set up, fails with [`ts_control::FunnelError::Listen`] (Go: `listener already
+    /// open`). Drop the receiver first to listen on the port again.
+    ///
+    /// **One name.** Only public connections for exactly `cfg.name` and `cfg.port` are delivered, so
+    /// `cfg.name` must be this node's own Funnel hostname.
     ///
     /// **Tailnet connections too.** Unless `opts.funnel_only` is set, this also binds `cfg.port` on
     /// the tailnet (every tailnet address, like a bare `":port"` listen) and delivers those
@@ -2704,8 +2710,8 @@ impl Device {
     /// sockets, so only public ingress is served.
     ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
-    /// When the pump observes the close it removes the `/v0/ingress` route, clears
-    /// `HostInfo.IngressEnabled`, and pushes a Hostinfo update to control right away. Calling
+    /// When the pump observes the close it removes the port's `/v0/ingress` route, clears
+    /// `HostInfo.IngressEnabled` if it was the last one, and pushes a Hostinfo update to control right away. Calling
     /// `listen_funnel` again turns it back on.
     pub async fn listen_funnel(
         &self,
@@ -2752,6 +2758,14 @@ impl Device {
         cfg.validate()?;
         ts_control::funnel_access(me, cfg.port)?;
 
+        // Before the certificate: a refused call orders none.
+        let Some(reservation) = self.funnel.reserve(cfg.port) else {
+            return Err(ts_control::FunnelError::Listen {
+                port: cfg.port,
+                detail: "listener already open".to_owned(),
+            });
+        };
+
         // Gate 2 (fail-closed): unless the caller brought an acceptor, obtain the node's `*.ts.net`
         // cert via the ACME-aware path and build a dynamically-renewing one. A cert failure surfaces
         // as FunnelError::Cert — never a plaintext listener.
@@ -2766,11 +2780,11 @@ impl Device {
         // Without `funnel_only` the listener also serves the tailnet (Go `listenOnBoth`,
         // `tsnet/tsnet.go:1605-1615`), bound on the wildcard as `listen` does for a bare
         // `":port"`. A port held by anything else fails like Go's `listener already open`
-        // (`tsnet/tsnet.go:2239-2242`), and leaves the current Funnel listener serving.
+        // (`tsnet/tsnet.go:2239-2242`).
         // In TUN mode the host stack owns tailnet sockets, so only the public leg is served here.
         let tailnet = (!opts.funnel_only && self.channel.is_some()).then(|| {
             let port = cfg.port;
-            let bind = async move || {
+            async move || {
                 let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
                 self.tcp_listen(any)
                     .await
@@ -2778,12 +2792,13 @@ impl Device {
                         port,
                         detail: e.to_string(),
                     })
-            };
-            (port, bind)
+            }
         });
-        self.funnel
+        let name = cfg.name.trim_end_matches('.').to_ascii_lowercase();
+        reservation
             .listen(tailnet, || {
                 ts_runtime::funnel::FunnelManager::advertise_with_control(
+                    format!("{name}:{}", cfg.port),
                     acceptor,
                     self.runtime.funnel_ingress_slot(),
                     self.runtime.ingress_active_flag(),

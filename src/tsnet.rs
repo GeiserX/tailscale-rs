@@ -4949,13 +4949,13 @@ mod key_commit_tests {
                 ingress.accept(),
                 relay_stack.tcp_connect((relay, 40000).into(), (node, 1).into())
             );
-            let sink = dev.runtime.funnel_ingress_slot().lock().unwrap().clone();
+            let sink = dev.runtime.funnel_ingress_slot().lock().unwrap()["node.example.ts.net:443"]
+                .clone();
             let arrived = ts_runtime::funnel::IngressConn {
                 target: "funnel.invalid:443".into(),
                 src: "203.0.113.9:5555".into(),
                 stream: overlay.unwrap(),
             };
-            let sink = sink.expect("the listener takes ingress");
             assert!(sink.try_send(arrived).is_ok());
             // The handshake fails unless the client is shown exactly the caller's certificate.
             let handshake = ts_tls_util::connect_pinned(
@@ -4970,6 +4970,15 @@ mod key_commit_tests {
             .expect("the handshake ends");
             tls.expect("the caller's certificate");
             assert_eq!(accepted.expect("a connection").src, "203.0.113.9:5555");
+
+            // The port is taken until its listener closes.
+            assert!(matches!(
+                listen(443).await,
+                Err(ts_control::FunnelError::Listen { port: 443, .. })
+            ));
+            assert!(!sink.is_closed());
+            drop(listener);
+            listen(443).await.expect("the port is free again");
 
             assert!(matches!(
                 listen(22).await,
