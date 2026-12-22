@@ -382,8 +382,9 @@ fn set_router_health(router_health_tx: &FailureTx, error: Option<&ts_host_net::H
 /// runtime-assigned tailnet `/32` prefix. Mirrors [`env::exit_proxy_to_forwarder`](crate::env)
 /// (conversion at the `ts_runtime` boundary).
 ///
-/// Defaults: the platform's name ([`default_tun_name`]), MTU `1280` (Tailscale's overlay MTU). `mtu` is `Option<u16>`;
-/// `0` is invalid so `and_then(NonZeroU16::new)` rejects a stray `0` and falls back to `1280`.
+/// Defaults: the platform's name ([`default_tun_name`]), MTU `1280` (Tailscale's overlay MTU).
+/// `mtu` is `Option<u16>`; `0` is invalid so `and_then(NonZeroU16::new)` rejects a stray `0` and
+/// falls back to `1280`.
 pub(crate) fn tun_config_from_control(
     cfg: &ts_control::TunConfig,
     prefix: ipnet::Ipv4Net,
@@ -737,13 +738,19 @@ pub(crate) fn host_routes_from_node(
         if_name,
         self_v4,
         routed,
-        self_v6: Some(self_v6),
+        self_v6: assigned_v6(node),
         routed_v6,
         lan_routes,
         lan_routes_v6,
         local_routes,
         local_routes_v6,
     }
+}
+
+/// The node's IPv6 address, or `None` on an IPv4-only tailnet, where
+/// [`tailnet_address`](ts_control::Node::tailnet_address) holds `::/128` instead.
+fn assigned_v6(node: &ts_control::Node) -> Option<ipnet::Ipv6Net> {
+    Some(node.tailnet_address.ipv6).filter(|net| !net.addr().is_unspecified())
 }
 
 /// The host routes of a withdrawn tunnel: none into the TUN, and no LAN or local exceptions.
@@ -757,7 +764,7 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
         netfilter: Default::default(),
         if_name,
         self_v4: node.tailnet_address.ipv4,
-        self_v6: Some(node.tailnet_address.ipv6),
+        self_v6: assigned_v6(node),
         routed: Vec::new(),
         routed_v6: Vec::new(),
         lan_routes: Vec::new(),
@@ -3443,6 +3450,26 @@ mod tests {
             routes.routed.contains(&"100.64.0.2/32".parse().unwrap()),
             "peer /32 must always be routed even with accept_routes false"
         );
+    }
+
+    /// An IPv4-only tailnet has `::/128` in place of the address, which no host may assign.
+    #[test]
+    fn host_routes_of_an_ipv4_only_node_have_no_ipv6_address() {
+        let mut node = fixture_node();
+        let routes_of = |node: &ts_control::Node| {
+            let name = || "utun9".to_owned();
+            [
+                host_routes_from_node(node, None, name(), false, None, false),
+                super::withdrawn_host_routes(node, name()),
+            ]
+        };
+        for routes in routes_of(&node) {
+            assert_eq!(routes.self_v6, Some(node.tailnet_address.ipv6));
+        }
+        node.tailnet_address.ipv6 = "::/128".parse().unwrap();
+        for routes in routes_of(&node) {
+            assert_eq!(routes.self_v6, None);
+        }
     }
 
     /// IPv6 prefixes are routed into `routed_v6` (self/peer non-`/0` subnets gated on
@@ -9940,7 +9967,7 @@ mod tests {
             let finish = async {
                 started_rx.await.unwrap();
                 // Fails once the teardown gave up waiting.
-                drop(finish_tx.send(()));
+                let _ignore = finish_tx.send(());
             };
             let shutdown = async {
                 let in_time = runtime

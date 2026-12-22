@@ -1938,6 +1938,11 @@ impl Device {
     ///
     /// Only NEW flows use the changed exit; in-flight connections are not torn down and continue
     /// egressing via the previously-selected exit until they close.
+    ///
+    /// # Errors
+    ///
+    /// In TUN mode on Windows a selector fails with
+    /// [`ConfigError::ExitNodeUnsupported`].
     pub async fn set_exit_node(&self, exit_node: Option<ExitNodeSelector>) -> Result<(), Error> {
         self.runtime
             .set_exit_node(exit_node)
@@ -2004,6 +2009,10 @@ impl Device {
     /// Only NEW flows are affected; in-flight connections are not torn down. In TUN transport mode the
     /// netstack data path honors the toggle immediately, but the host routing table is not re-steered
     /// until the device is rebuilt.
+    ///
+    /// # Errors
+    ///
+    /// In TUN mode on Windows `true` fails with [`ConfigError::AcceptRoutesUnsupported`].
     pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
         self.runtime
             .set_accept_routes(accept)

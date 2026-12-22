@@ -120,8 +120,8 @@ after this cycle:
 - **#25** `Device::tka_add`/`tka_remove`/`tka_log` — `tka_log` shipped (this cycle); add/remove
   designed (`docs/research/loop-asks25-27-tka-verbs.md`), consensus-critical, not yet built.
 - **#27** `Device::tka_local_disable` — designed, not yet built.
-- **#18 / #28** Windows host-net router and the SSH recorder remain
-  deferred/lower-priority. The CastV2 session-recording transport now ships (`src/ssh/recording.rs`).
+- **#18 / #28** The Windows host-net router ships for the common case (addresses, routes, NRPT DNS;
+  no exit node or subnet routes, not yet run on a Windows host) and the SSH recorder remains deferred/lower-priority. The CastV2 session-recording transport now ships (`src/ssh/recording.rs`).
 - **auto-update / webclient behavioral subsystems** — per direction, these are to mirror Go's
   *behavior* (a real updater + web client), not just carry the pref → genuinely large separate efforts.
 

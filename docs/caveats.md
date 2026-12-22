@@ -48,6 +48,24 @@ The following platforms and architectures are supported:
 - macOS (`ARM64`)
 - Windows (`x86_64`)
 
+### Windows: TUN mode
+
+TUN mode on Windows needs administrator rights and `wintun.dll` next to the program. It sets the
+interface addresses, the routes and the DNS rules. This backend is type-checked and its decisions are
+tested, but it has not run on a Windows host yet.
+
+- **No exit node and no subnet routes.** The sockets of the node do not bypass the tunnel yet, so
+  such a route could capture its own traffic. A config with `exit_node` or `accept_routes = true`
+  does not start, and `set_exit_node` and `set_accept_routes(true)` return an error and change
+  nothing.
+- **No DNS without IPv4.** The node gives Windows only the IPv4 address of MagicDNS. On an adapter
+  without IPv4 it leaves the DNS settings alone and reports that as a health warning.
+- **Routes of other programs.** The node deletes only routes it added. When another program replaces
+  one of them, the node sees that by the metric and the other fields, and leaves the new route alone.
+  It cannot see a replacement that is equal in every field, and deletes that one.
+- **One node per machine.** At start a node removes the DNS rules of every other node of this
+  library.
+
 ### macOS: two versions in TUN mode
 
 Nodes on the same Mac keep their DNS settings apart with file locks and with the interface name in

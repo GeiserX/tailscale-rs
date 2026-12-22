@@ -566,7 +566,8 @@ impl Config {
     /// [`TransportMode::Tun`](ts_control::TransportMode::Tun).
     ///
     /// `name` is the desired interface name (`None` takes the platform default: `tailscale0` on
-    /// Linux, `Tailscale` on Windows, the next free `utunN` on macOS); `mtu` is the interface MTU (`None` uses the transport default; Tailscale's overlay MTU is 1280).
+    /// Linux, `Tailscale` on Windows, the next free `utunN` on macOS); `mtu` is the interface MTU
+    /// (`None` uses the transport default; Tailscale's overlay MTU is 1280).
     /// TUN mode requires root / `CAP_NET_ADMIN` and the engine's `tun` feature to be enabled.
     /// Chainable: `Config::default().use_tun(Some("tailscale0".into()), None)`.
     #[must_use]
