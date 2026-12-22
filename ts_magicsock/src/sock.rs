@@ -4526,11 +4526,13 @@ impl MagicSock {
     /// server of its own still accepts the endpoints its peers allocate.
     ///
     /// Turning it off also forgets the relay servers, as Go hands its relay manager an empty set
-    /// (`magicsock.go:3213-3216`); the runtime supplies them again once it is back on.
+    /// (`magicsock.go:3213-3216`); the runtime supplies them again once it is back on. Offers still
+    /// waiting to be sent are dropped too: a peer that got one would start a bind we never join.
     pub fn set_relay_client_enabled(&self, enabled: bool) {
         self.relay_client_enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
             lock(&self.relay_manager).set_servers([]);
+            lock(&self.relay_outbox).clear();
         }
     }
 
@@ -4679,6 +4681,11 @@ impl MagicSock {
         ) {
             Ok(frame) => {
                 let mut outbox = lock(&self.relay_outbox);
+                // Checked under the lock `set_relay_client_enabled` clears the outbox under, so
+                // no offer is queued behind that clear.
+                if !self.relay_client_enabled() {
+                    return;
+                }
                 if outbox.len() < MAX_RELAY_OUTBOX {
                     outbox.push((allocated.peer_node, frame));
                     drop(outbox);
@@ -8627,8 +8634,12 @@ mod tests {
         // The real answer still works afterwards: the request stayed in flight.
         a.handle_relayed_disco(&mut respond(generation), derp_src_of(relay.node_key))
             .await;
-        assert_eq!(a.take_relay_outbox().len(), 1);
+        assert_eq!(lock(&a.relay_outbox).len(), 1);
         assert!(sends.try_recv().is_ok());
+
+        // Turning the relay client off drops an offer that is still waiting to be sent.
+        a.set_relay_client_enabled(false);
+        assert!(a.take_relay_outbox().is_empty());
     }
 
     /// An unanswered request is sent once more after three seconds, even for a peer that is no

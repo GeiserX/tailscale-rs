@@ -624,12 +624,13 @@ impl RelayPaths {
             .map(|(peer, p)| (*peer, p.key()))
     }
 
-    /// Cancel a running bind: drop the path, in use or candidate, and whatever this relay server
-    /// still attributes to `peer` for sending (the relay now forwards only the newer binding).
+    /// Cancel a running bind: drop the path, in use or candidate. The path in use takes with it
+    /// what its relay server attributes to `peer` for sending. A candidate has no attribution yet,
+    /// so cancelling one leaves the entries of the path in use alone, even on the same server.
     fn cancel(&mut self, peer: &DiscoPublicKey, key: PathKey) {
-        self.by_addr_vni
-            .retain(|_, a| !(a.peer == *peer && a.server == key.0 && a.receive_only.is_none()));
         if self.by_peer.get(peer).is_some_and(|p| p.key() == key) {
+            self.by_addr_vni
+                .retain(|_, a| !(a.peer == *peer && a.server == key.0 && a.receive_only.is_none()));
             self.by_peer.remove(peer);
         } else if let Some(cands) = self.candidates.get_mut(peer) {
             cands.retain(|c| c.key() != key);
@@ -1754,6 +1755,25 @@ mod tests {
         assert_eq!(paths.peer_for_server(&key(9), 7), Some(key(3)));
         // Another server may use the same VNI: no ordering between the two.
         assert!(paths.insert(key(2), endpoint_on(8, 1, 7, "192.0.2.11:41641"), 4));
+    }
+
+    /// An older offer that arrives late starts a candidate on the server of the path in use.
+    /// Offering the path in use again cancels that candidate, and must not take the inbound
+    /// attribution of the trusted path with it.
+    #[test]
+    fn cancelling_a_candidate_keeps_the_attribution_of_the_path_in_use() {
+        let peer = key(2);
+        let addr = "192.0.2.10:41641";
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(peer, endpoint_on(9, 10, 7, addr), 1));
+        let relay = confirm(&mut paths, peer, (key(9), 7), 1, Duration::from_millis(10));
+        paths.attribute(peer, key(9), [relay], 7, None);
+
+        assert!(paths.insert(peer, endpoint_on(9, 9, 8, addr), 2));
+        assert!(paths.path(&peer, (key(9), 8)).is_some(), "a candidate");
+        assert!(!paths.insert(peer, endpoint_on(9, 10, 7, addr), 3));
+        assert!(paths.path(&peer, (key(9), 8)).is_none(), "cancelled");
+        assert_eq!(paths.peer_for_addr(relay, 7, Instant::now()), Some(peer));
     }
 
     /// Minor: the first candidate to finish must not erase a bind still running on another
