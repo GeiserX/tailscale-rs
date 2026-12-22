@@ -69,6 +69,7 @@ mod peerapi_doh;
 #[cfg(feature = "portmapper")]
 mod portmap;
 mod route_updater;
+pub mod routecheck;
 mod security;
 /// Stored Serve config + accept-loop runtime (`tsnet`'s `Get/SetServeConfig` + serving runtime).
 pub mod serve;
@@ -238,6 +239,10 @@ pub struct Runtime {
     /// `feature/taildrop/delete.go` `fileDeleter`). `None` when no taildrop store is configured.
     /// Aborted on [`Drop`] so it cannot outlive the runtime (the `reauth_bridge` pattern).
     taildrop_reaper: Option<tokio::task::JoinHandle<()>>,
+    /// The cached route-reachability report (Go `routecheck.Client.report`).
+    route_check: Arc<routecheck::RouteCheck>,
+    /// The background routecheck refresh; aborted on [`Drop`] like `taildrop_reaper`.
+    routecheck_task: Option<tokio::task::JoinHandle<()>>,
     /// The opt-in OS network-link-change supervisor (`network-monitor` feature + the
     /// `Config::network_monitor` flag). Retained so the actor — and thus the
     /// `LinkMonitorHandle` it holds, which aborts the monitor's watcher task on drop — lives for the
@@ -763,6 +768,25 @@ impl Runtime {
             crate::taildrop::spawn_partial_reaper(store.clone(), shutdown_tx.subscribe())
         });
 
+        // Route reachability for overlapping routers (Go `feature/routecheck`): a background task
+        // that refreshes the cached report when the overlapping routers change, while control
+        // enables it. Aborted in `Drop`, like the reaper.
+        let route_check = Arc::new(routecheck::RouteCheck::default());
+        let routecheck_task = match peer_tracker.ask(peer_tracker::WatchNetmap).await {
+            Ok(netmap_rx) => Some(tokio::spawn(routecheck_loop(
+                control.downgrade(),
+                peer_tracker.downgrade(),
+                direct.downgrade(),
+                route_check.clone(),
+                netmap_rx,
+                std::env::var(routecheck::FORCE_ENV).ok(),
+            ))),
+            Err(e) => {
+                tracing::warn!(error = %e, "routecheck: no netmap watch; background refresh off");
+                None
+            }
+        };
+
         // Opt-in OS network-link monitor (`Config::network_monitor`, default off). When enabled it
         // spawns a `NetmonSupervisor` that, on a coalesced link change, asks the direct manager to
         // rebind + re-probe and republishes `MeasureNow` for a re-netcheck — the auto-recovery a
@@ -824,6 +848,8 @@ impl Runtime {
             hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
+            route_check,
+            routecheck_task,
             #[cfg(feature = "network-monitor")]
             netmon_supervisor,
             #[cfg(feature = "portmapper")]
@@ -1623,33 +1649,48 @@ impl Runtime {
         dst: core::net::IpAddr,
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
-        let peer_tracker = self.peer_tracker.upgrade().ok_or(Error {
-            kind: ErrorKind::ActorGone,
-            target_actor: None,
-            message_ty: None,
-        })?;
+        ping_disco(&self.peer_tracker, &self.direct, dst, timeout).await
+    }
 
-        let Some(node) = peer_tracker
-            .ask(peer_tracker::PeerByTailnetIp { ip: dst })
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(disco) = node.disco_key else {
-            return Ok(None);
-        };
+    /// The cached route-reachability report for routers that share a prefix (Go
+    /// `routecheck.Client.Report`, LocalAPI `routecheck`, `feature/routecheck/localapi.go`).
+    /// `None` until a report exists: the background refresh makes one only while control enables
+    /// routecheck, and [`route_check_probe`](Self::route_check_probe) makes one on demand.
+    pub fn route_check(&self) -> Option<Arc<routecheck::RouteCheckReport>> {
+        self.route_check.report()
+    }
 
-        // Cheap synchronous handle fetch, then await the ping OFF the actor mailbox.
-        let Some(sock) = self.direct.ask(direct::SockHandle).await? else {
+    /// Probe every router of every prefix that more than one peer routes, cache the report and
+    /// return it (Go `routecheck.Client.Refresh`, LocalAPI `routecheck?probe=true`). `timeout`
+    /// bounds each disco ping (default 5 s, clamped to 60 s as Go does). A newer cached report
+    /// wins over this one, as in Go. `Ok(None)` before a netmap, or when this node has no tailnet
+    /// address.
+    pub async fn route_check_probe(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Arc<routecheck::RouteCheckReport>>, Error> {
+        let timeout = routecheck::clamp_timeout(timeout);
+        let Some(self_node) = self.control.ask(control_runner::SelfNode).await? else {
             return Ok(None);
         };
-        // A `ping_now` error is an underlay UDP send failure (not an actor problem); surface it as a
-        // reply-level error. A timed-out / unanswered ping is `Ok(None)`, not an error.
-        sock.ping_now(&disco, timeout).await.map_err(|_| Error {
-            kind: ErrorKind::ReplyErr,
-            target_actor: None,
-            message_ty: None,
+        let peers = self
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error {
+                kind: ErrorKind::ActorGone,
+                target_actor: None,
+                message_ty: None,
+            })?
+            .ask(peer_tracker::AllPeers)
+            .await?;
+        let tracker = self.peer_tracker.clone();
+        let direct = self.direct.downgrade();
+        let report = routecheck::probe(&self_node, &peers, |ip| {
+            let (tracker, direct) = (tracker.clone(), direct.clone());
+            async move { ping_answers(&tracker, &direct, ip, timeout).await }
         })
+        .await;
+        Ok(report.map(|r| self.route_check.store(r)))
     }
 
     /// Change the selected exit node at runtime (the equivalent of Go `tsnet`'s
@@ -2190,6 +2231,9 @@ impl Drop for Runtime {
         if let Some(reaper) = self.taildrop_reaper.take() {
             reaper.abort();
         }
+        if let Some(task) = self.routecheck_task.take() {
+            task.abort();
+        }
 
         // We must have already run `graceful_shutdown`: on the happy path, this does nothing, but
         // if it timed out, we need to make sure the actors are dead so we don't leak them and their
@@ -2220,6 +2264,109 @@ fn try_shutdown(a: &ActorRef<impl kameo::Actor>) {
     if let Err(e) = a.mailbox_sender().try_send(Signal::Stop) {
         tracing::error!(error = %e, "graceful shutdown failed, killing actor");
         a.kill();
+    }
+}
+
+/// Send one disco ping to the peer holding tailnet IP `dst` and await the pong; see
+/// [`Runtime::ping_disco`].
+async fn ping_disco(
+    peer_tracker: &WeakActorRef<PeerTracker>,
+    direct: &ActorRef<DirectManager>,
+    dst: core::net::IpAddr,
+    timeout: Duration,
+) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
+    let peer_tracker = peer_tracker.upgrade().ok_or(Error {
+        kind: ErrorKind::ActorGone,
+        target_actor: None,
+        message_ty: None,
+    })?;
+
+    let Some(node) = peer_tracker
+        .ask(peer_tracker::PeerByTailnetIp { ip: dst })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(disco) = node.disco_key else {
+        return Ok(None);
+    };
+
+    // Cheap synchronous handle fetch, then await the ping OFF the actor mailbox.
+    let Some(sock) = direct.ask(direct::SockHandle).await? else {
+        return Ok(None);
+    };
+    // A `ping_now` error is an underlay UDP send failure (not an actor problem); surface it as a
+    // reply-level error. A timed-out / unanswered ping is `Ok(None)`, not an error.
+    sock.ping_now(&disco, timeout).await.map_err(|_| Error {
+        kind: ErrorKind::ReplyErr,
+        target_actor: None,
+        message_ty: None,
+    })
+}
+
+/// Whether a disco ping to `ip` is answered within `timeout`: Go's routecheck pinger
+/// (`net/routecheck/probe.go`). A gone actor or a send error reads as unanswered.
+async fn ping_answers(
+    peer_tracker: &WeakActorRef<PeerTracker>,
+    direct: &WeakActorRef<DirectManager>,
+    ip: core::net::IpAddr,
+    timeout: Duration,
+) -> bool {
+    let Some(direct) = direct.upgrade() else {
+        return false;
+    };
+    matches!(
+        ping_disco(peer_tracker, &direct, ip, timeout).await,
+        Ok(Some(_))
+    )
+}
+
+/// The background routecheck refresh (Go `routecheck.Client.Start` with the `RouterTracker`
+/// triggers, `net/routecheck/routecheck.go`, `feature/routecheck/routertracker.go`). On every
+/// netmap peer change, while routecheck is enabled: seed a report from control's online flags if
+/// there is none (Go `bootstrap`), then probe again when the overlapping routers changed. Ends when the netmap watch closes or the actors are gone.
+async fn routecheck_loop(
+    control: WeakActorRef<ControlRunner>,
+    peer_tracker: WeakActorRef<PeerTracker>,
+    direct: WeakActorRef<DirectManager>,
+    cache: Arc<routecheck::RouteCheck>,
+    mut netmap_rx: watch::Receiver<Vec<status::StatusNode>>,
+    force: Option<String>,
+) {
+    let mut refresher = routecheck::Refresher::default();
+    while netmap_rx.changed().await.is_ok() {
+        let (Some(control), Some(tracker)) = (control.upgrade(), peer_tracker.upgrade()) else {
+            return;
+        };
+        let self_node = match control.ask(control_runner::SelfNode).await {
+            Ok(Some(self_node)) => self_node,
+            Ok(None) => {
+                refresher.lost_netmap(&cache);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if !routecheck::is_enabled(Some(&self_node), force.as_deref()) {
+            refresher.disabled();
+            continue;
+        }
+        let Ok(peers) = tracker.ask(peer_tracker::AllPeers).await else {
+            continue;
+        };
+        if !refresher.needs_probe(&cache, &self_node, &peers) {
+            continue;
+        }
+        let report =
+            routecheck::probe(&self_node, &peers, |ip| {
+                let (tracker, direct) = (peer_tracker.clone(), direct.clone());
+                async move {
+                    ping_answers(&tracker, &direct, ip, routecheck::DEFAULT_PROBE_TIMEOUT).await
+                }
+            })
+            .await;
+        if let Some(report) = report {
+            cache.store(report);
+        }
     }
 }
 

@@ -679,14 +679,14 @@ pub(crate) fn build_file_targets(peers: Vec<Node>, self_user_id: UserId) -> Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
     use super::*;
 
-    fn node(stable: &str, hostname: &str, tailnet: Option<&str>, ipv4: &str) -> Node {
+    pub(crate) fn node(stable: &str, hostname: &str, tailnet: Option<&str>, ipv4: &str) -> Node {
         Node {
             id: 1,
             stable_id: StableNodeId(stable.to_string()),
