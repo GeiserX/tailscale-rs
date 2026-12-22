@@ -66,6 +66,11 @@ pub(crate) const DOH_HEAD_START: Duration = Duration::from_millis(500);
 /// (Go v1.106.0 `net/dns/resolver/forwarder.go:103`: `wellKnownHostBackupDelay = 200ms`).
 pub(crate) const WELL_KNOWN_HOST_BACKUP_DELAY: Duration = Duration::from_millis(200);
 
+/// How long an upstream REFUSED or SERVFAIL is held after the last resolver has started, in case a
+/// healthier one answers (Go v1.106.0 `net/dns/resolver/forwarder.go:123`:
+/// `rcodeHoldGrace = udpRaceTimeout`, 2 s).
+pub(crate) const RCODE_HOLD_GRACE: Duration = Duration::from_secs(2);
+
 /// Happy-eyeballs stagger between successive dial addresses of one DoH upstream
 /// (Go v1.106.0 `net/tsdial/tsdial.go:679`: `userDialFallbackDelay = 300 * time.Millisecond`).
 pub(crate) const USER_DIAL_FALLBACK_DELAY: Duration = Duration::from_millis(300);
@@ -727,9 +732,7 @@ pub(crate) async fn forward_scheduled(
     race_scheduled_upstreams(
         DNS_QUERY_TIMEOUT,
         scheduled,
-        query,
         servfail,
-        client,
         async |target| match target {
             UpstreamTarget::Encrypted(up) => {
                 match ask_encrypted_upstream(channel, up, query).await {
@@ -737,7 +740,7 @@ pub(crate) async fn forward_scheduled(
                         let resp = cap_doh_response(query, resp, client);
                         Ok((resp, addr))
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(e.cap(query, client)),
                 }
             }
             UpstreamTarget::Udp(addr) => {
@@ -750,7 +753,7 @@ pub(crate) async fn forward_scheduled(
                     if response_rcode(&resp) == Some(RCODE_REFUSED) {
                         Err(EncryptedAttemptError::Refused(resp))
                     } else {
-                        Err(EncryptedAttemptError::ServerFailure)
+                        Err(EncryptedAttemptError::Servfail(resp))
                     }
                 } else {
                     Ok((resp, *addr))
@@ -761,27 +764,44 @@ pub(crate) async fn forward_scheduled(
     .await
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum EncryptedAttemptError {
-    /// HTTP 5xx or DNS SERVFAIL (soft error; another resolver may answer).
+    /// HTTP 5xx: a failure that carries no DNS response.
     ServerFailure,
-    /// DNS REFUSED (soft error; relayed only if every resolver refused).
+    /// DNS SERVFAIL (soft error; relayed if no resolver answers).
+    Servfail(Vec<u8>),
+    /// DNS REFUSED (soft error; relayed only if every resolver that failed refused).
     Refused(Vec<u8>),
     /// Transport, TLS, timeout, HTTP non-200/non-5xx, Content-Type, or wire mismatch.
     Other,
+}
+
+impl EncryptedAttemptError {
+    /// Bound the response this failure carries to what `client` can receive.
+    fn cap(self, query: &[u8], client: ClientTransport) -> Self {
+        match self {
+            Self::Servfail(resp) => Self::Servfail(cap_doh_response(query, resp, client)),
+            Self::Refused(resp) => Self::Refused(cap_doh_response(query, resp, client)),
+            other => other,
+        }
+    }
 }
 
 /// Race every scheduled resolver independently under `query_timeout` (Go `forwarder.go:1438-1495`).
 ///
 /// Each entry sleeps its own `start_delay` before calling `ask`. The first non-soft-error answer
 /// wins and cancels all remaining in-flight attempts by dropping the `FuturesUnordered`.
-/// A `REFUSED` response is relayed only if every resolver refused; otherwise `servfail` is returned.
+///
+/// A SERVFAIL or REFUSED is held, not relayed at once: a healthier resolver may still answer. The
+/// hold ends [`RCODE_HOLD_GRACE`] after the last resolver's start, so a resolver that never answers
+/// cannot delay the failure until the client gives up. The client then gets the held upstream
+/// response, extended DNS error included, or `servfail` when the held failure carried none. A
+/// REFUSED never displaces another failure and any other failure displaces a REFUSED, so a refusal
+/// is relayed only when nothing else failed (Go `noteErr`, `deliverHeldResponse`).
 async fn race_scheduled_upstreams<'a, F, Fut>(
     query_timeout: Duration,
     scheduled: &'a [ScheduledUpstream],
-    query: &[u8],
     servfail: Vec<u8>,
-    client: ClientTransport,
     mut ask: F,
 ) -> (Vec<u8>, Vec<SocketAddr>)
 where
@@ -796,10 +816,6 @@ where
         })
         .collect();
 
-    if scheduled.is_empty() {
-        return (servfail, consulted);
-    }
-
     let mut futs = FuturesUnordered::new();
     for entry in scheduled {
         let delay = entry.start_delay;
@@ -812,33 +828,51 @@ where
         });
     }
 
-    let mut first_refused: Option<Vec<u8>> = None;
-    let mut all_refused = true;
+    let last_start = scheduled
+        .iter()
+        .map(|s| s.start_delay)
+        .max()
+        .unwrap_or_default();
+    let hold = sleep(last_start + RCODE_HOLD_GRACE);
+    let deadline = sleep(query_timeout);
+    tokio::pin!(hold, deadline);
+    let mut holding = false;
+    let mut held: Option<EncryptedAttemptError> = None;
 
-    let outcome = timeout(query_timeout, async {
-        while let Some(res) = futs.next().await {
-            match res {
-                Ok((resp, addr)) => return Some((resp, vec![addr])),
-                Err(EncryptedAttemptError::Refused(resp)) => {
-                    first_refused.get_or_insert(resp);
+    loop {
+        // Biased: an answer that is ready together with a timer wins.
+        tokio::select! {
+            biased;
+            res = futs.next() => match res {
+                Some(Ok((resp, addr))) => return (resp, vec![addr]),
+                Some(Err(err)) => {
+                    holding |= matches!(
+                        err,
+                        EncryptedAttemptError::Servfail(_) | EncryptedAttemptError::Refused(_)
+                    );
+                    let displaces = match &held {
+                        None => true,
+                        Some(EncryptedAttemptError::Refused(_)) => {
+                            !matches!(err, EncryptedAttemptError::Refused(_))
+                        }
+                        Some(_) => false,
+                    };
+                    if displaces {
+                        held = Some(err);
+                    }
                 }
-                Err(EncryptedAttemptError::ServerFailure | EncryptedAttemptError::Other) => {
-                    all_refused = false;
-                }
-            }
+                None => break,
+            },
+            () = &mut hold, if holding => break,
+            () = &mut deadline => break,
         }
-        None
-    })
-    .await;
-
-    match outcome {
-        Ok(Some(win)) => win,
-        Ok(None) if all_refused => match first_refused {
-            Some(refused) => (cap_doh_response(query, refused, client), consulted),
-            None => (servfail, consulted),
-        },
-        Ok(None) | Err(_) => (servfail, consulted),
     }
+
+    let resp = match held {
+        Some(EncryptedAttemptError::Servfail(resp) | EncryptedAttemptError::Refused(resp)) => resp,
+        _ => servfail,
+    };
+    (resp, consulted)
 }
 
 /// Interleave dial targets with IPv6 first, matching RFC 6555 / Go Happy Eyeballs
@@ -983,7 +1017,7 @@ async fn ask_encrypted_upstream_with(
                 if response_rcode(&body) == Some(RCODE_REFUSED) {
                     return Err(EncryptedAttemptError::Refused(body));
                 }
-                return Err(EncryptedAttemptError::ServerFailure);
+                return Err(EncryptedAttemptError::Servfail(body));
             }
             Ok((body, addr))
         }
@@ -1804,7 +1838,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn udp_only_schedule_races_concurrently_and_enforces_10s_query_deadline() {
-        let query = vec![0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let ok_udp = vec![0, 0, 0x80, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
         let servfail = vec![0, 0, 0x80, 0x02, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -1818,13 +1851,8 @@ mod tests {
 
         // Concurrent race: second UDP answers at 10ms while first stalls for 60s.
         let started = Instant::now();
-        let (resp, addrs) = race_scheduled_upstreams(
-            DNS_QUERY_TIMEOUT,
-            &scheduled,
-            &query,
-            servfail.clone(),
-            ClientTransport::Udp,
-            |target| {
+        let (resp, addrs) =
+            race_scheduled_upstreams(DNS_QUERY_TIMEOUT, &scheduled, servfail.clone(), |target| {
                 let ok_udp = ok_udp.clone();
                 async move {
                     match target {
@@ -1838,9 +1866,8 @@ mod tests {
                         }
                     }
                 }
-            },
-        )
-        .await;
+            })
+            .await;
         assert_eq!(resp, ok_udp);
         assert_eq!(addrs, vec!["10.0.0.54:53".parse().unwrap()]);
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1850,9 +1877,7 @@ mod tests {
         let (resp, _) = race_scheduled_upstreams(
             DNS_QUERY_TIMEOUT,
             &scheduled,
-            &query,
             servfail.clone(),
-            ClientTransport::Udp,
             async |_| {
                 sleep(Duration::from_secs(60)).await;
                 Err(EncryptedAttemptError::Other)
@@ -1865,7 +1890,6 @@ mod tests {
 
     #[tokio::test]
     async fn independent_race_does_not_delay_unrelated_udp_and_respects_query_deadline() {
-        let query = vec![0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let ok_udp = vec![0, 0, 0x80, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
         let servfail = vec![0, 0, 0x80, 0x02, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -1877,9 +1901,7 @@ mod tests {
         let (resp, addrs) = race_scheduled_upstreams(
             Duration::from_secs(5),
             &scheduled,
-            &query,
             servfail.clone(),
-            ClientTransport::Udp,
             |target| {
                 let ok_udp = ok_udp.clone();
                 async move {
@@ -1923,9 +1945,7 @@ mod tests {
         let (resp, _) = race_scheduled_upstreams(
             Duration::from_secs(2),
             &upgraded_only,
-            &query,
             servfail.clone(),
-            ClientTransport::Udp,
             |target| {
                 let ok_udp = ok_udp.clone();
                 let udp_hits = udp_hits.clone();
@@ -1953,9 +1973,7 @@ mod tests {
         let (resp, _) = race_scheduled_upstreams(
             Duration::from_millis(40),
             &upgraded_only,
-            &query,
             servfail.clone(),
-            ClientTransport::Udp,
             async |_| {
                 sleep(Duration::from_secs(5)).await;
                 Err(EncryptedAttemptError::Other)
@@ -1964,6 +1982,114 @@ mod tests {
         .await;
         assert_eq!(resp, servfail);
         assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    type Outcome = Result<Vec<u8>, EncryptedAttemptError>;
+
+    /// One UDP entry per outcome: how long it takes, and what it returns (`None`: it never
+    /// answers). Returns the relayed response and how long the client waited for it.
+    async fn race_outcomes(
+        outcomes: &[(u64, Option<Outcome>)],
+        servfail: &[u8],
+    ) -> (Vec<u8>, Duration) {
+        let scheduled: Vec<_> = (0..outcomes.len())
+            .map(|i| ScheduledUpstream {
+                target: UpstreamTarget::Udp(SocketAddr::from(([10, 0, 0, i as u8], 53))),
+                start_delay: Duration::ZERO,
+            })
+            .collect();
+        let started = Instant::now();
+        let (resp, _) = race_scheduled_upstreams(
+            DNS_QUERY_TIMEOUT,
+            &scheduled,
+            servfail.to_vec(),
+            async |target| {
+                let UpstreamTarget::Udp(addr) = target else {
+                    unreachable!()
+                };
+                let IpAddr::V4(ip) = addr.ip() else {
+                    unreachable!()
+                };
+                let (ms, outcome) = &outcomes[ip.octets()[3] as usize];
+                sleep(Duration::from_millis(*ms)).await;
+                match outcome.clone() {
+                    None => std::future::pending().await,
+                    Some(outcome) => outcome.map(|resp| (resp, *addr)),
+                }
+            },
+        )
+        .await;
+        (resp, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_rcode_is_held_for_a_healthier_answer_then_relayed() {
+        use EncryptedAttemptError::{Other, Refused, Servfail};
+        let synthesized = b"synthesized".to_vec();
+        let sf = b"upstream servfail".to_vec();
+        let rf = b"upstream refused".to_vec();
+        let ok = b"answer".to_vec();
+
+        // A resolver that never answers does not hold the upstream's SERVFAIL past the grace.
+        let (resp, waited) = race_outcomes(
+            &[(10, Some(Err(Servfail(sf.clone())))), (0, None)],
+            &synthesized,
+        )
+        .await;
+        assert_eq!(resp, sf);
+        assert_eq!(waited, RCODE_HOLD_GRACE);
+
+        // An answer inside the grace still wins.
+        let (resp, waited) = race_outcomes(
+            &[
+                (10, Some(Err(Servfail(sf.clone())))),
+                (1500, Some(Ok(ok.clone()))),
+            ],
+            &synthesized,
+        )
+        .await;
+        assert_eq!((resp, waited), (ok, Duration::from_millis(1500)));
+
+        // Every resolver failed: no hold. A refusal gives way to any other failure.
+        for (outcomes, want) in [
+            (
+                [
+                    (1, Some(Err(Refused(rf.clone())))),
+                    (2, Some(Err(Refused(sf.clone())))),
+                ],
+                &rf,
+            ),
+            (
+                [
+                    (1, Some(Err(Refused(rf.clone())))),
+                    (2, Some(Err(Servfail(sf.clone())))),
+                ],
+                &sf,
+            ),
+            (
+                [
+                    (1, Some(Err(Servfail(sf.clone())))),
+                    (2, Some(Err(Refused(rf.clone())))),
+                ],
+                &sf,
+            ),
+            (
+                [(1, Some(Err(Refused(rf.clone())))), (2, Some(Err(Other)))],
+                &synthesized,
+            ),
+        ] {
+            let (resp, waited) = race_outcomes(&outcomes, &synthesized).await;
+            assert_eq!(&resp, want);
+            assert_eq!(waited, Duration::from_millis(2));
+        }
+
+        // A failure without a response starts no hold: the slow resolver keeps its full budget.
+        let (resp, waited) = race_outcomes(
+            &[(1, Some(Err(Other))), (6000, Some(Ok(sf.clone())))],
+            &synthesized,
+        )
+        .await;
+        assert_eq!((resp, waited), (sf, Duration::from_secs(6)));
     }
 
     #[test]
