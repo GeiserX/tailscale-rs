@@ -80,7 +80,7 @@ pub use client_version::ClientVersion;
 pub use config::{
     C2nState, Config, ConfigError, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE,
     ExitProxyConfig, ExitProxyScheme, LinuxNetfilter, LocalApi, NetfilterMode, PortMapperOptions,
-    TransportMode, TunConfig, exit_node_routes, services_hash,
+    TransportMode, TunConfig, exit_node_routes, filter_advertise_routes, services_hash,
 };
 #[cfg(feature = "async_tokio")]
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};

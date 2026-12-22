@@ -113,8 +113,12 @@ pub struct Config {
     /// This is the equivalent of `tailscale up --advertise-routes`. Defaults to empty: this node
     /// advertises no routes. Each prefix is sent to the control server in `HostInfo.RoutableIPs`;
     /// once the route is approved, peers with `accept_routes` may send traffic for that subnet
-    /// through this node. Only IPv4 prefixes are advertised — IPv6 prefixes are dropped to uphold
-    /// the IPv6-off posture (we never forward IPv6, so advertising it would be a black hole).
+    /// through this node.
+    ///
+    /// IPv4 and IPv6 prefixes work the same, whatever [`enable_ipv6`](Config::enable_ipv6) says. A
+    /// 4via6 prefix (`fd7a:115c:a1e0:b1a:0:<site>::/96` or longer) stands for the IPv4 network inside
+    /// it. IPv6 prefixes inside link-local, multicast, the rest of the tailnet's own range and the
+    /// forms that hold an IPv4 address are dropped with a warning, because they are never forwarded.
     pub advertise_routes: Vec<ipnet::IpNet>,
 
     /// Whether to advertise this node as an exit node.
@@ -123,9 +127,9 @@ pub struct Config {
     /// `true`, the default routes `0.0.0.0/0` and `::/0` are advertised (official clients only offer
     /// an exit node that advertises both) so that, once approved, other peers may route their
     /// internet-bound traffic out through this node's real origin IP. Because that means *other*
-    /// peers' traffic egresses via our IP, it is strictly opt-in. IPv6 exit traffic is never
-    /// forwarded: the forwarder rejects it (TCP RST / ICMPv6 prohibited) so clients fall back to
-    /// IPv4 immediately.
+    /// peers' traffic egresses via our IP, it is strictly opt-in. On a host without IPv6, the
+    /// forwarder rejects IPv6 traffic (TCP RST / ICMPv6 prohibited) so clients fall back to IPv4
+    /// immediately.
     pub advertise_exit_node: bool,
 
     /// TCP ports the inbound forwarder accepts and splices to real OS sockets, for every advertised
@@ -153,8 +157,8 @@ pub struct Config {
     /// to `false`.
     pub forward_all_ports: bool,
 
-    /// Whether exit-node (`0.0.0.0/0`) inbound flows are actually egressed via **this host's real
-    /// origin IP**.
+    /// Whether exit-node (`0.0.0.0/0`, `::/0`) inbound flows are actually egressed via **this host's
+    /// real origin IP**, IPv4 or IPv6.
     ///
     /// Anti-leak opt-in, separate from [`advertise_exit_node`](Config::advertise_exit_node):
     /// advertising the default route only offers this node as an exit to control; it does not by

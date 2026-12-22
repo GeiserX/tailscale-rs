@@ -2703,8 +2703,8 @@ impl Runtime {
     /// 2. **Local** — swap the forwarder's accept/dial route table (so the node actually forwards the
     ///    prefixes it advertises). New flows see the new set; in-flight flows keep their routing.
     ///
-    /// `routes` is filtered to the IPv4-only, deduplicated set this fork can honor (IPv6 prefixes are
-    /// dropped under the IPv6-off posture — we never advertise a route we won't forward), so the wire
+    /// `routes` goes through [`ts_control::filter_advertise_routes`], which removes duplicates and the
+    /// prefixes that the forwarder always refuses, so the wire
     /// and forwarder are fed the identical final set. This sets the explicit subnet prefixes only; it
     /// does NOT touch the exit-node `0.0.0.0/0` advertisement (a separate concern).
     ///
@@ -3371,32 +3371,13 @@ fn netstack_config_from(
     c
 }
 
-/// Filter a requested advertise-route set to the IPv4-only, deduplicated set this fork can honor,
-/// mirroring [`ts_control::Config::advertised_routes`] so a runtime `set_advertise_routes` feeds the
-/// wire (control grant) and the forwarder (accept/dial table) the identical final set. IPv6 prefixes
-/// are dropped under the IPv6-off posture — we never advertise a route we won't forward. Order is
-/// preserved (first occurrence wins). Factored out so the filter is unit-testable without an actor.
-fn filter_advertise_routes(routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
-    let mut filtered: Vec<ipnet::IpNet> = Vec::new();
-    for net in routes {
-        if matches!(net, ipnet::IpNet::V4(_)) {
-            if !filtered.contains(&net) {
-                filtered.push(net);
-            }
-        } else {
-            tracing::warn!(prefix = %net, "dropping IPv6 advertise route (IPv6-off posture)");
-        }
-    }
-    filtered
-}
-
 /// Compose the final advertised-route set from the explicit subnet `routes` and the exit-node flag,
-/// mirroring [`ts_control::Config::advertised_routes`]: the IPv4-only, deduplicated subnet prefixes,
+/// mirroring [`ts_control::Config::advertised_routes`]: the filtered, deduplicated subnet prefixes,
 /// plus the exit-node pair `0.0.0.0/0` + `::/0` appended when `exit_node` is set. This is the
 /// single source of truth both runtime advertise mutators (`set_advertise_routes`,
 /// `set_advertise_exit_node`) feed, so the two compose instead of clobbering. Factored out so the composition is unit-testable without an actor.
 fn compose_advertised_routes(routes: Vec<ipnet::IpNet>, exit_node: bool) -> Vec<ipnet::IpNet> {
-    let mut filtered = filter_advertise_routes(routes);
+    let mut filtered = ts_control::filter_advertise_routes(routes);
     if exit_node {
         for net in ts_control::exit_node_routes() {
             if !filtered.contains(&net) {
@@ -5941,30 +5922,18 @@ mod tests {
         );
     }
 
-    /// `set_advertise_routes` must feed the wire and the forwarder the IDENTICAL filtered set:
-    /// IPv4-only (IPv6 dropped under the IPv6-off posture), deduplicated, order preserved.
+    /// `set_advertise_routes` keeps IPv6 prefixes, drops what the forwarder always refuses, and
+    /// collapses duplicates in order.
     #[test]
-    fn filter_advertise_routes_keeps_v4_dedups_drops_v6() {
-        let v4a: ipnet::IpNet = "10.0.0.0/24".parse().unwrap();
-        let v4b: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
-        let v6: ipnet::IpNet = "2001:db8::/32".parse().unwrap();
-
-        // Mixed input with a duplicate v4 and a v6 prefix.
-        let out = filter_advertise_routes(vec![v4a, v6, v4b, v4a]);
-
+    fn runtime_advertised_routes_keep_ipv6() {
+        let nets = |routes: &[&str]| -> Vec<ipnet::IpNet> {
+            routes.iter().map(|r| r.parse().unwrap()).collect()
+        };
+        let asked = nets(&["10.0.0.0/24", "2001:db8::/32", "fe80::/64", "10.0.0.0/24"]);
         assert_eq!(
-            out,
-            vec![v4a, v4b],
-            "v6 dropped, duplicate v4 collapsed, first-occurrence order preserved"
+            compose_advertised_routes(asked, false),
+            nets(&["10.0.0.0/24", "2001:db8::/32"])
         );
-    }
-
-    /// An all-IPv6 request filters to empty (we never advertise a route we won't forward) rather
-    /// than erroring — clearing the advertised set is a legitimate outcome.
-    #[test]
-    fn filter_advertise_routes_all_v6_is_empty() {
-        let v6: ipnet::IpNet = "2001:db8::/32".parse().unwrap();
-        assert!(filter_advertise_routes(vec![v6]).is_empty());
     }
 
     /// `compose_advertised_routes` folds the exit-node default-route pair onto the filtered subnet routes
