@@ -112,7 +112,10 @@ impl Netstack {
     pub(crate) fn process_stack_control(&mut self, command: stack_control::Command) -> Response {
         match command {
             stack_control::Command::SetIps { new_ips } => {
-                if !self.direct_set_ips(new_ips.iter().copied()) {
+                let all_fit = self.direct_set_ips(new_ips.iter().copied());
+                // A connect may have waited for the first address.
+                self.pump_waiters();
+                if !all_fit {
                     tracing::error!(
                         ?new_ips,
                         "not enough address storage space configured in smoltcp"
@@ -127,10 +130,13 @@ impl Netstack {
                 new_ips,
                 dial_sources,
             } => {
-                if !self.direct_set_ips_with_dial_sources(
+                let all_fit = self.direct_set_ips_with_dial_sources(
                     new_ips.iter().copied(),
                     dial_sources.iter().copied(),
-                ) {
+                );
+                // A connect may have waited for the first address.
+                self.pump_waiters();
+                if !all_fit {
                     tracing::error!(
                         ?new_ips,
                         "not enough address storage space configured in smoltcp"

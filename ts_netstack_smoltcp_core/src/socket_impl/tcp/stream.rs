@@ -77,6 +77,11 @@ impl Netstack {
         for handle in cancelled {
             self.abort_and_reclaim_tcp(handle);
         }
+        // A dial that waits for the first address has no socket yet.
+        if !self.addressed {
+            self.blocked_commands
+                .retain(|(req, _)| req.handle.is_some() || !req.resp.is_disconnected());
+        }
     }
 
     /// Process a TCP stream command.
@@ -102,6 +107,23 @@ impl Netstack {
             } => {
                 if let Some(handle) = handle {
                     return self.check_conn(handle, cmd);
+                }
+
+                // The netmap names this node's address a moment before the interface has it.
+                // smoltcp closes a socket whose local address is missing, so wait for the first
+                // addresses. Go has no such gap: `setNetMapLocked` itself updates the netstack
+                // (v1.106.0 ipn/ipnlocal/local.go:7751). The wait ends when the caller goes away
+                // or the stack stops. It has no limit of its own, as `awaitRunning` has none in
+                // Go (tsnet/tsnet.go:420-443).
+                let local_ip = local_endpoint.ip();
+                if !self.addressed
+                    && !local_ip.is_unspecified()
+                    && !self.iface.has_ip_addr(local_ip)
+                {
+                    return Response::WouldBlock {
+                        handle: None,
+                        command: cmd.into(),
+                    };
                 }
 
                 let local_endpoint = match self.tcp_dial_addr(local_endpoint, remote_endpoint) {
@@ -405,7 +427,7 @@ impl Netstack {
 
 #[cfg(test)]
 mod connect_tests {
-    use core::net::{Ipv4Addr, SocketAddr};
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use smoltcp::{
         phy::{ChecksumCapabilities, Medium},
@@ -432,6 +454,7 @@ mod connect_tests {
         use crate::tcp::listen::{Command::Listen, Response::Listening};
 
         let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        assert!(stack.direct_set_ips([LOCAL.into()]));
         let source = |port| SocketAddr::from((LOCAL, port));
         let dial = |local_endpoint| TcpStreamCommand::Connect {
             local_endpoint,
@@ -499,6 +522,7 @@ mod connect_tests {
     #[test]
     fn exhausted_dial_range_makes_one_pass_without_allocating_a_socket() {
         let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+        assert!(stack.direct_set_ips([LOCAL.into()]));
         let placeholder = stack.add_socket(stack.new_tcp_socket());
         for port in 49152..=u16::MAX {
             stack
@@ -692,6 +716,123 @@ mod connect_tests {
             sent.contains(&TcpControl::Rst),
             "the peer must get a RST, sent {sent:?}"
         );
+    }
+
+    /// Dial from `LOCAL` on a stack that nobody has given an address.
+    fn dial_without_an_address(config: Config) -> (Netstack, flume::Receiver<Response>) {
+        let mut stack = Netstack::new(config, Instant::ZERO);
+        let (resp, reply) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            handle: None,
+            command: connect_cmd().into(),
+            resp,
+        });
+        assert!(reply.is_empty(), "the dial waits");
+        (stack, reply)
+    }
+
+    /// A Connect that comes before the interface has its first address waits for it, then sends
+    /// its SYN from there. Loopback addresses, which a stack can have from the start, are not
+    /// that address.
+    #[test]
+    fn connect_waits_for_the_first_address() {
+        for loopback in [false, true] {
+            connect_waits(Config {
+                loopback,
+                ..Config::default()
+            });
+        }
+    }
+
+    fn connect_waits(config: Config) {
+        let (net, phy) = Pipe::unbounded();
+        let mut dev = PipeDev {
+            pipe: net,
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        let (mut stack, reply) = dial_without_an_address(config);
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        assert!(phy.rx.try_recv().is_err(), "no address to send from");
+
+        stack.process_stack_control(crate::command::stack_control::Command::SetIps {
+            new_ips: alloc::vec![LOCAL.into()],
+        });
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        let (control, ..) = parse_sent(&phy.rx.try_recv().expect("the SYN"));
+        assert_eq!(control, TcpControl::Syn);
+        assert!(reply.try_recv().is_err(), "the peer has not answered yet");
+    }
+
+    /// Addresses that do not all fit still end the wait: the ones that fit are set.
+    #[test]
+    fn too_many_addresses_wake_a_waiting_dial() {
+        use crate::command::stack_control::Command;
+
+        let mut new_ips = alloc::vec![IpAddr::from(LOCAL)];
+        new_ips.extend((0..=255).map(|n| IpAddr::from([198, 51, 100, n])));
+        let dial_sources = alloc::vec![IpAddr::from(LOCAL)];
+        for command in [
+            Command::SetIps {
+                new_ips: new_ips.clone(),
+            },
+            Command::SetIpsWithDialSources {
+                new_ips,
+                dial_sources,
+            },
+        ] {
+            let (mut stack, _reply) = dial_without_an_address(Config::default());
+            let response = stack.process_stack_control(command);
+            assert!(matches!(response, Response::Error(_)));
+            assert_eq!(
+                stack.socket_set.iter().count(),
+                1,
+                "the dial has its socket"
+            );
+        }
+    }
+
+    /// A caller that gives up, for example at its timeout, takes its waiting dial with it at once.
+    #[test]
+    fn a_cancelled_dial_stops_waiting_for_the_first_address() {
+        let (mut stack, reply) = dial_without_an_address(Config::default());
+        let (resp, other_reply) = flume::bounded(1);
+        stack.process_one_cmd(Request {
+            handle: None,
+            command: connect_cmd().into(),
+            resp,
+        });
+        drop(reply);
+        stack.process_tcp_stream(TcpStreamCommand::ReapCancelled, None);
+        assert_eq!(stack.blocked_commands.len(), 1, "only the live dial waits");
+        assert!(other_reply.is_empty());
+    }
+
+    /// A stack that stops, and one that gets no address at all, end the wait with an error.
+    #[test]
+    fn a_dial_does_not_wait_for_an_address_that_never_comes() {
+        let (stack, reply) = dial_without_an_address(Config::default());
+        drop(stack);
+        assert_eq!(
+            reply.try_recv().err(),
+            Some(flume::TryRecvError::Disconnected)
+        );
+
+        let (mut stack, reply) = dial_without_an_address(Config::default());
+        let (dev, _phy) = Pipe::unbounded();
+        let mut dev = PipeDev {
+            pipe: dev,
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        stack.process_stack_control(crate::command::stack_control::Command::SetIps {
+            new_ips: alloc::vec![],
+        });
+        // One poll opens the socket, the next one finds it closed.
+        for _ in 0..2 {
+            stack.poll_device_io(Instant::ZERO, &mut dev);
+        }
+        assert!(matches!(reply.try_recv(), Ok(Response::Error(_))));
     }
 
     /// A Connect whose caller went away before the actor first ran it opens no socket at all.

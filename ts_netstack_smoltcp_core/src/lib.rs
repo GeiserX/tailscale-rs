@@ -71,6 +71,9 @@ pub struct Netstack {
     /// Optional explicit allowlist of node-owned addresses for automatic outbound source selection.
     /// `None` means fall back to `iface.ip_addrs()` (legacy `set_ips` callers).
     dial_sources: Option<alloc::vec::Vec<IpAddr>>,
+    /// Whether the owner of the stack has set its addresses, if only to none. A dial that comes
+    /// before that waits; see [`Netstack::process_tcp_stream`].
+    pub(crate) addressed: bool,
     socket_set: smoltcp::iface::SocketSet<'static>,
 
     command_rx: flume::Receiver<Request>,
@@ -172,6 +175,7 @@ impl Netstack {
             targeted_replay: targeted_replay::TargetedReplay::from_env(now),
             iface,
             dial_sources: None,
+            addressed: false,
             socket_set: smoltcp::iface::SocketSet::new(vec![]),
             command_tx: tx,
             command_rx: rx,
@@ -356,6 +360,7 @@ impl Netstack {
         }
 
         self.dial_sources = None;
+        self.addressed = true;
         let mut ok = true;
 
         self.iface.update_ip_addrs(|stored_ips| {
@@ -1453,6 +1458,7 @@ mod handle_aba_tests {
         // Abandoned receives are skipped before execution and do not count as attempts.
         assert_eq!(stack.metrics.counts().replay_attempts, 2);
 
+        assert!(stack.direct_set_ips([[127, 0, 0, 1].into()]));
         let (connect, reply) = req(
             None,
             crate::tcp::stream::Command::Connect {
