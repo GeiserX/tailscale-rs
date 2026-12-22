@@ -6,7 +6,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use kameo::{
-    actor::{ActorRef, Spawn, WeakActorRef},
+    actor::{ActorRef, ReplyRecipient, Spawn, WeakActorRef},
     mailbox::Signal,
 };
 use netstack::netcore::Channel;
@@ -169,10 +169,9 @@ pub struct Runtime {
     /// Fallback TCP handler registry, bound to the application netstack. `None` in TUN transport
     /// mode (no application netstack exists to attach it to).
     fallback_tcp: Option<fallback_tcp::FallbackTcpManager>,
-    /// Reference to the MagicDNS responder, retained so [`Runtime::query_dns`] can run a query
-    /// through the live `100.100.100.100` forward path. `None` in TUN transport mode (no
-    /// `MagicDnsActor` is spawned there — TUN-mode MagicDNS is an in-packet intercept, not an actor).
-    magic_dns: Option<ActorRef<magic_dns::MagicDnsActor>>,
+    /// The actor that answers for `100.100.100.100`, so that [`Runtime::query_dns`] asks what the
+    /// programs of the tailnet ask: the `MagicDnsActor`, or the `TunActor` in TUN transport mode.
+    magic_dns: ReplyRecipient<magic_dns::Query, magic_dns::DnsQueryResult>,
     /// Reference to the forwarder actor, retained so [`Runtime::set_advertise_routes`] can push a
     /// new accept/dial route table onto the running forwarder (the local half of advertising
     /// routes). Without this the strong ref would drop after the startup `GetChannel` and the
@@ -776,7 +775,7 @@ impl Runtime {
                 (
                     Some(netstack.downgrade()),
                     Some(fallback_tcp),
-                    Some(magic_dns),
+                    magic_dns.reply_recipient(),
                 )
             }
 
@@ -831,7 +830,7 @@ impl Runtime {
                 security.ready(&actor).await?;
                 tun = Some(actor.downgrade());
 
-                (None, None, None)
+                (None, None, actor.reply_recipient())
             }
 
             #[cfg(not(feature = "tun"))]
@@ -1260,9 +1259,10 @@ impl Runtime {
     /// match exactly what a tailnet client observes. `qtype` is the raw RFC 1035 TYPE (`1`=A,
     /// `28`=AAAA, `12`=PTR, or any other).
     ///
-    /// Returns [`ErrorKind::UnsupportedInTunMode`] in TUN transport mode, where MagicDNS is an
-    /// in-packet intercept on the host's own resolver rather than an actor that can be queried, and
-    /// [`ErrorKind::ActorGone`] if the responder has shut down.
+    /// The same holds in TUN transport mode (Go v1.106.0 `ipn/ipnlocal/local.go:989-1031`). The
+    /// resolver of the host is never asked.
+    ///
+    /// Returns [`ErrorKind::ActorGone`] if the responder has shut down.
     pub async fn query_dns(
         &self,
         name: &str,
@@ -1292,12 +1292,6 @@ impl Runtime {
     ) -> Result<magic_dns::DnsQueryResult, Error> {
         let result = self
             .magic_dns
-            .as_ref()
-            .ok_or(Error {
-                kind: ErrorKind::UnsupportedInTunMode,
-                target_actor: None,
-                message_ty: None,
-            })?
             .ask(magic_dns::Query {
                 name: name.to_owned(),
                 qtype,
@@ -6281,6 +6275,118 @@ mod tests {
                 .graceful_shutdown(Some(Duration::from_secs(3)))
                 .await;
         }
+    }
+
+    /// The program gets the same answers from MagicDNS in both modes: records, routes, misses and
+    /// refusals. The resolver of the host is no part of them.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn a_dns_question_of_the_program_has_the_same_answer_in_tun_mode() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(server.local_addr().unwrap()),
+            use_with_exit_node: false,
+        };
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            loop {
+                let (_, from) = server.recv_from(&mut buf).await.unwrap();
+                let name = buf[12..].iter().position(|&b| b == 0).unwrap();
+                let mut answer = buf[..12 + name + 5].to_vec();
+                answer[2] |= 0x80; // a response
+                answer[6..12].copy_from_slice(&[0, 1, 0, 0, 0, 0]); // with one answer record
+                answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+                server.send_to(&answer, from).await.unwrap();
+            }
+        });
+        let map = ts_control::FoldedMap {
+            dns: Some(Arc::new(ts_control::DnsConfig {
+                magic_dns: true,
+                extra_records: vec![ts_control::ExtraRecord {
+                    name: "svc.corp.test".into(),
+                    addr: "100.64.0.7".parse().unwrap(),
+                }],
+                routes: [
+                    ("split.test".to_owned(), vec![upstream]),
+                    ("kept.test".to_owned(), vec![]),
+                ]
+                .into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let update = Arc::new(
+            crate::compat::LegacyProjection::default()
+                .project(ts_control::SessionOpen::Fresh, &map),
+        );
+
+        let mut by_mode = Vec::new();
+        for transport_mode in [
+            ts_control::TransportMode::Netstack,
+            ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+        ] {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode,
+                // A plain DNS server of the host is asked only as one of the LAN of a node that
+                // uses an exit node. All others are asked through the tailnet.
+                exit_node: Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("gone".into()),
+                )),
+                exit_node_allow_lan_access: true,
+                ..Default::default()
+            };
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let ask = async |name: &str| {
+                let udp = runtime.query_dns(name, 1).await.unwrap();
+                let tcp = runtime.query_dns_tcp(name, 1).await.unwrap();
+                assert_eq!(udp.response, tcp.response, "{name}");
+                tcp
+            };
+            // The settings and the preference reach the responder a moment later.
+            let until_rcode = async |rcode| {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while ask("svc.corp.test").await.rcode != rcode {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("no answer with RCODE {rcode}"));
+            };
+            let map = peer_tracker::MapInstalled(update.clone());
+            runtime.env.publish(map).await.unwrap();
+            until_rcode(0).await;
+
+            let mut answers = Vec::new();
+            for (name, address, rcode, kept_local) in [
+                ("svc.corp.test", Some("100.64.0.7"), 0, true),
+                ("a.split.test", Some("203.0.113.7"), 0, false),
+                ("a.kept.test", None, 3, true),
+                // Nobody to ask, so no answer, and not the one of the host.
+                ("localhost", None, 2, false),
+            ] {
+                let answer = ask(name).await;
+                let address = address.map(|ip| ip.parse().unwrap());
+                assert_eq!(answer.first_address(name, 1), address, "{name}");
+                assert_eq!(answer.rcode, rcode, "{name}");
+                assert_eq!(answer.kept_local(), kept_local, "{name}");
+                answers.push((answer.response, answer.resolvers_consulted));
+            }
+            runtime.set_accept_dns(false).await.unwrap();
+            until_rcode(5).await;
+            answers.push((ask("a.split.test").await.response, Vec::new()));
+            by_mode.push(answers);
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(3)))
+                .await;
+        }
+        assert_eq!(by_mode[0], by_mode[1]);
     }
 
     /// Builds without the `tun` feature must keep reporting `TunUnavailable` first, even when

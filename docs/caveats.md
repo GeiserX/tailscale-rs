@@ -118,8 +118,12 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   fragments go to the kernel.
 - **Funnel only from the tailnet.** `listen_funnel` serves the connections of peers. Public
   connections need the PeerAPI, which TUN mode does not have, so `funnel_only` returns an error.
-- **Not available:** `listen_service`, `register_fallback_tcp_handler`, `query_dns`, `peerapi_port`
-  and the app connector.
+- **Names as in netstack mode.** `dial` and `query_dns` ask the node's own MagicDNS, with
+  the tailnet's records, routes and DNS servers. They never ask the resolver of the host. With
+  `accept_dns` off, `dial` finds only the names of nodes. On Windows, DNS servers in the tailnet do
+  not answer yet.
+- **Not available:** `listen_service`, `register_fallback_tcp_handler`, `peerapi_port` and the app
+  connector.
 
 ### macOS: one node in TUN mode
 

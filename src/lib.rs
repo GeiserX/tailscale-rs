@@ -695,8 +695,7 @@ impl Device {
     /// egresses, recursive forwards delegate to the exit node when one is active, and only IPv4
     /// upstreams are dialed.
     ///
-    /// Returns an [`Error::Internal`] with `InternalErrorKind::UnsupportedInTunMode` in TUN
-    /// transport mode (MagicDNS there is an in-packet intercept, not a queryable responder).
+    /// TUN transport mode has the same answers. The resolver of the host is never asked.
     pub async fn query_dns(&self, name: &str, qtype: u16) -> Result<DnsQueryResult, Error> {
         self.runtime
             .query_dns(name, qtype)
