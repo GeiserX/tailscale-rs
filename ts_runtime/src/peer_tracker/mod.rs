@@ -17,7 +17,7 @@ use ts_keys::DiscoPublicKey;
 use ts_transport::PeerId;
 
 use crate::{
-    Error,
+    DeviceState, Error, ErrorKind,
     dataplane::PeerDiscoKeyAdvertisement,
     direct::DiscoKeyObserved,
     env::Env,
@@ -1033,9 +1033,53 @@ enum Pending {
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
-    Status(ReplySender<StatusSnapshot>),
     WhoIs(Whois, ReplySender<Option<crate::status::WhoIs>>),
     WhoIsNodeKey(WhoisNodeKey, ReplySender<Option<crate::status::WhoIs>>),
+}
+
+/// Answered once the tracker has handled every message ahead of it.
+struct Handled;
+
+impl Message<Handled> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Handled, _: &mut Context<Self, Self::Reply>) {}
+}
+
+/// Ask `tracker` for a lookup that waits for the first netmap. A netmap from the cache answers it
+/// at once. Without one it fails with [`ErrorKind::RegistrationRefused`] while control refuses this
+/// node's credentials: no netmap comes until that changes.
+pub(crate) async fn lookup<M>(
+    tracker: &ActorRef<PeerTracker>,
+    mut state: watch::Receiver<DeviceState>,
+    lookup: M,
+) -> Result<<<PeerTracker as Message<M>>::Reply as kameo::Reply>::Ok, Error>
+where
+    M: Send + 'static,
+    PeerTracker: Message<M>,
+{
+    let mut answer = core::pin::pin!(async { Ok(tracker.ask(lookup).await?) });
+    let refused = async {
+        // The cell closes with the control runner; the shutdown then answers the lookup.
+        if state.wait_for(DeviceState::is_refused).await.is_err() {
+            core::future::pending::<()>().await;
+        }
+        // The lookup is in the mailbox since its first poll. When this later message is handled,
+        // the tracker has answered the lookup or keeps it for the first netmap.
+        drop(tracker.ask::<Handled>(Handled).await);
+    };
+    tokio::select! {
+        biased;
+        answer = &mut answer => return answer,
+        () = refused => {}
+    }
+    futures::future::poll_immediate(answer)
+        .await
+        .unwrap_or(Err(Error {
+            kind: ErrorKind::RegistrationRefused,
+            target_actor: Some(tracker.into()),
+            message_ty: Some(core::any::type_name::<M>()),
+        }))
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -1150,24 +1194,11 @@ mod msg_impl {
         /// included here (it lives in the control runner); `Runtime::status` combines both and drops
         /// the ids.
         ///
-        /// Waits until we've received at least one peer update from control.
-        #[message(ctx)]
-        pub fn get_status(
-            &mut self,
-            ctx: &mut Context<Self, DelegatedReply<StatusSnapshot>>,
-        ) -> DelegatedReply<StatusSnapshot> {
-            let (deleg, sender) = ctx.reply_sender();
-            let Some(sender) = sender else { return deleg };
-
-            if !self.seen_state_update {
-                tracing::debug!("no peer state seen yet, queueing status request");
-                self.pending_requests.push(Pending::Status(sender));
-                return deleg;
-            }
-
-            sender.send(self.status_snapshot());
-
-            deleg
+        /// Answers at once, with no peers before the first netmap (Go `LocalBackend.Status`,
+        /// `ipn/ipnlocal/local.go:1310`).
+        #[message]
+        pub fn get_status(&self) -> StatusSnapshot {
+            self.status_snapshot()
         }
 
         /// Return every known peer's full domain [`Node`] (not the lossy [`StatusNode`]).
@@ -2680,9 +2711,6 @@ impl PeerTracker {
                             .collect(),
                     );
                 }
-                Pending::Status(reply) => {
-                    reply.send(self.status_snapshot());
-                }
                 Pending::WhoIs(Whois { addr }, reply) => {
                     reply.send(self.whois_opt(addr));
                 }
@@ -3424,9 +3452,9 @@ pub(crate) mod tka_tests {
 
     /// Control omits `Peers` when a node may see no peers (`omitempty`), so a netmap carrying the
     /// self node and no peer set is that node's complete initial state. Peer queries made before it
-    /// (status, lookups) must be answered — empty — instead of waiting forever for a peer set.
+    /// must be answered, with nothing, instead of waiting forever for a peer set.
     #[tokio::test]
-    async fn self_only_netmap_answers_pending_status() {
+    async fn self_only_netmap_answers_a_pending_lookup() {
         use kameo::actor::Spawn as _;
 
         let env = test_env();
@@ -3437,13 +3465,21 @@ pub(crate) mod tka_tests {
             tokio::sync::watch::channel(None).1,
             crate::peer_tracker::tka_tests::no_logout(),
         ));
-        let pending = tokio::spawn({
+        let mut pending = Box::pin({
             let tracker = tracker.clone();
-            async move { tracker.ask(GetStatus).await }
+            async move {
+                tracker
+                    .ask(PeerByName {
+                        name: "peer".into(),
+                    })
+                    .await
+            }
         });
-        // The status query is parked until control's first netmap.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!pending.is_finished());
+        // The first poll puts the lookup in the mailbox, ahead of the status. The lookup is parked
+        // until control's first netmap; the status is not.
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(tracker.ask(GetStatus).await.unwrap().peers.is_empty());
+        assert!(futures::poll!(&mut pending).is_pending());
 
         let mut update = netmap_with_peers(vec![]);
         update.peer_update = None;
@@ -3453,12 +3489,11 @@ pub(crate) mod tka_tests {
             .await
             .expect("publish netmap");
 
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+        let peer = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
             .await
-            .expect("status query still waiting after a self-only netmap")
-            .unwrap()
+            .expect("the lookup still waits after a self-only netmap")
             .expect("peer tracker is alive");
-        assert!(status.peers.is_empty());
+        assert!(peer.is_none());
     }
 
     /// End-to-end through the LIVE actor, which is the only thing that proves the wiring: the peer
@@ -5971,6 +6006,47 @@ pub(crate) mod tka_tests {
             })
             .await
             .unwrap()
+    }
+
+    /// While control refuses the node's credentials, a lookup is still answered from a netmap of the
+    /// cache. Without one it fails, whether it waits already or comes later, until control gives the
+    /// login another answer.
+    #[tokio::test]
+    async fn a_refused_registration_ends_only_lookups_without_a_netmap() {
+        use crate::RegistrationError;
+
+        let refused = DeviceState::Failed(RegistrationError::AuthRejected("invalid key".into()));
+        let (state, seen) = watch::channel(DeviceState::Connecting);
+        let tracker = spawn_tracker();
+        let whois = || {
+            let addr = "100.64.0.1:0".parse().unwrap();
+            lookup(&tracker, seen.clone(), Whois { addr })
+        };
+        let answered = |who: Result<Option<crate::status::WhoIs>, Error>| {
+            who.map(|who| who.map(|who| who.node.id))
+                .map_err(|e| e.kind)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for passing in [
+                DeviceState::Connecting,
+                DeviceState::Failed(RegistrationError::NetworkUnreachable),
+                DeviceState::NeedsLogin("https://login.example/x".parse().unwrap()),
+            ] {
+                state.send_replace(passing.clone());
+                let mut waiting = Box::pin(whois());
+                assert!(futures::poll!(&mut waiting).is_pending());
+                tracker.ask(GetStatus).await.unwrap();
+                assert!(futures::poll!(&mut waiting).is_pending(), "{passing:?}");
+                state.send_replace(refused.clone());
+                assert_eq!(answered(waiting.await), Err(ErrorKind::RegistrationRefused));
+                assert_eq!(answered(whois().await), Err(ErrorKind::RegistrationRefused));
+            }
+            let me = self_at(&["100.64.0.1/32"]);
+            install_fresh(&tracker, me, vec![], vec![]).await;
+            assert_eq!(answered(whois().await), Ok(Some(1000)));
+        })
+        .await
+        .expect("no lookup waits");
     }
 
     /// Go indexes the self node's addresses next to the peers' (`updateNodeByAddrLocked`,

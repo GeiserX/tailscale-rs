@@ -158,7 +158,8 @@ fn allowances() -> Vec<Allowance> {
     out
 }
 
-/// The base's transcripts by script, from the fixture.
+/// The base's transcripts by script, from the fixture. The base also parked a status query before
+/// the first map; a status is answered at once now, so those lines are left out.
 fn base_transcripts() -> BTreeMap<String, String> {
     let mut out = BTreeMap::<String, String>::new();
     let mut name = None::<String>;
@@ -166,7 +167,9 @@ fn base_transcripts() -> BTreeMap<String, String> {
         if let Some(n) = line.strip_prefix("## ") {
             name = Some(n.to_string());
         }
-        if let Some(n) = &name {
+        if let Some(n) = &name
+            && !line.starts_with("query status: ")
+        {
             let t = out.entry(n.clone()).or_default();
             t.push_str(line);
             t.push('\n');

@@ -13,10 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    peer_tracker::{PeerTracker, Whois},
-    status::WhoIs,
-};
+use crate::{peer_tracker::Whois, status::WhoIs};
 
 /// How long [`ProxyMapper::whois_ip_port`] waits before each look (Go `whoIsSleeps`,
 /// `proxymap/proxymap.go:80-86`). The backend can accept a connection, and ask who opened it,
@@ -106,13 +103,17 @@ impl ProxyMapper {
     /// The node behind `addr`: the owner of its IP, else the peer a proxied connection from it
     /// belongs to (Go `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1815-1843`). As in Go, port 0
     /// names no connection and is not looked up, and without a `proto` TCP is tried before UDP.
-    pub(crate) async fn whois(
+    /// `lookup` asks the peer tracker.
+    pub(crate) async fn whois<F>(
         &self,
-        tracker: &kameo::actor::ActorRef<PeerTracker>,
+        lookup: impl Fn(Whois) -> F,
         proto: Option<WhoIsProto>,
         addr: SocketAddr,
-    ) -> Result<Option<WhoIs>, crate::Error> {
-        let owner = tracker.ask(Whois { addr }).await?;
+    ) -> Result<Option<WhoIs>, crate::Error>
+    where
+        F: Future<Output = Result<Option<WhoIs>, crate::Error>>,
+    {
+        let owner = lookup(Whois { addr }).await?;
         if owner.is_some() || addr.port() == 0 {
             return Ok(owner);
         }
@@ -127,7 +128,7 @@ impl ProxyMapper {
             return Ok(None);
         };
         let addr = SocketAddr::new(peer, 0);
-        Ok(tracker.ask(Whois { addr }).await?)
+        lookup(Whois { addr }).await
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, IpAddr>> {

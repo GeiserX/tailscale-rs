@@ -63,7 +63,7 @@ pub(crate) async fn tka_init_begin_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/init/begin")?;
-    tracing::debug!(url = %url.as_str(), "TKA init/begin to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA init/begin to control");
     let (status, body) = send_limited(
         http2_conn,
         &url,
@@ -106,7 +106,7 @@ pub(crate) async fn tka_init_finish_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/init/finish")?;
-    tracing::debug!(url = %url.as_str(), "TKA init/finish to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA init/finish to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -142,7 +142,7 @@ pub(crate) async fn tka_submit_signature_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/sign")?;
-    tracing::debug!(url = %url.as_str(), "TKA sign to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA sign to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -178,7 +178,7 @@ pub(crate) async fn tka_disable_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/disable")?;
-    tracing::debug!(url = %url.as_str(), "TKA disable to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA disable to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -215,7 +215,7 @@ pub(crate) async fn tka_affected_sigs_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/affected-sigs")?;
-    tracing::debug!(url = %url.as_str(), "TKA affected-sigs to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA affected-sigs to control");
     let (status, body) = send_limited(
         http2_conn,
         &url,

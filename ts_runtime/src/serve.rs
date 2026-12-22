@@ -1720,13 +1720,14 @@ mod tests {
             .expect("the forward dials its backend")
             .unwrap();
 
-        let who = manager.proxy_map.whois(&tracker, None, seen).await.unwrap();
+        let lookup = async |whois| Ok(tracker.ask(whois).await?);
+        let who = manager.proxy_map.whois(&lookup, None, seen).await.unwrap();
         assert_eq!(who.expect("a known caller").node.stable_id, peer.stable_id);
         let no_port = SocketAddr::new(seen.ip(), 0);
         assert!(
             manager
                 .proxy_map
-                .whois(&tracker, None, no_port)
+                .whois(&lookup, None, no_port)
                 .await
                 .unwrap()
                 .is_none(),
@@ -1738,7 +1739,7 @@ mod tests {
         tokio::time::timeout(WAIT, async {
             while manager
                 .proxy_map
-                .whois(&tracker, None, seen)
+                .whois(&lookup, None, seen)
                 .await
                 .unwrap()
                 .is_some()

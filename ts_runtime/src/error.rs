@@ -189,6 +189,11 @@ pub enum ErrorKind {
     /// [`TunUnavailable`](Self::TunUnavailable)).
     NetworkMonitorUnavailable,
 
+    /// The lookup needs the first netmap, and control refused this node's credentials
+    /// ([`RegistrationError::is_permanent`](crate::RegistrationError::is_permanent)).
+    /// [`Runtime::device_state`](crate::Runtime::device_state) has the reason.
+    RegistrationRefused,
+
     /// Another runtime held the configured profile directory's Tailnet-Lock chain
     /// ([`netmap_cache_dir`](ts_control::Config::netmap_cache_dir)) for the whole start-up wait:
     /// one runtime owns a directory at a time. Retry once the other runtime has stopped.
@@ -213,6 +218,7 @@ impl core::fmt::Display for ErrorKind {
                 f,
                 "network monitor requested but the `network-monitor` feature is not enabled"
             ),
+            Self::RegistrationRefused => write!(f, "control refused to register this node"),
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
             Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
         }

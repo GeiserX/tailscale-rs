@@ -60,11 +60,29 @@ pub enum DeviceState {
     /// backs off and registers again, as Go `authRoutine` does, so a later attempt can still reach
     /// [`Running`](Self::Running). [`RegistrationError::is_permanent`] tells a reason that needs new
     /// credentials (a bad, expired or unknown auth key) from one that may clear by itself (control
-    /// unreachable). Only an invalid local configuration stops the runner.
+    /// unreachable). The wait between two tries grows until it is 15 to 45 s, and a program that
+    /// has no other key can stop the device. A reason that needs new credentials stays here while
+    /// the next tries fail for another reason, until control gives the login a new answer. Only a logout during the registration
+    /// ([`RegistrationError::LoggedOut`]) and an invalid local configuration end the retries.
     Failed(RegistrationError),
 }
 
 impl DeviceState {
+    /// Whether no netmap can come until something else happens first: a person logs in, an admin
+    /// approves the node, or a failing registration succeeds.
+    pub(crate) fn is_stalled(&self) -> bool {
+        matches!(
+            self,
+            Self::NeedsLogin(_) | Self::NeedsMachineAuth | Self::Failed(_)
+        )
+    }
+
+    /// Whether control refused this node's credentials during the first registration, or a logout
+    /// ended it.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(self, Self::Failed(reason) if reason.is_permanent())
+    }
+
     /// The URL control wants a person to visit, if it is waiting for that.
     pub fn auth_url(&self) -> Option<&url::Url> {
         match self {
@@ -93,7 +111,8 @@ pub enum RegistrationError {
     #[error("authentication rejected by control: {0}")]
     AuthRejected(String),
 
-    /// The node key has expired. **Permanent** until re-authentication.
+    /// The node key has expired. **Permanent** until re-authentication. The first registration
+    /// reports it too, when control answers that the start-up key is no good.
     #[error("node key expired; re-authentication required")]
     KeyExpired,
 
@@ -103,13 +122,20 @@ pub enum RegistrationError {
     /// [`is_permanent`](Self::is_permanent)). A caller using an auth key should not hit this; a
     /// caller doing interactive auth should drive it via
     /// [`watch_state`](crate::Runtime::watch_state) rather than treating this as a hard failure.
-    #[error("interactive login required at {0}")]
+    ///
+    /// Whoever has the URL can approve this node, so the text of the error does not show it.
+    #[error("interactive login required")]
     NeedsLogin(url::Url),
 
     /// The control plane was unreachable (network/transport error). **Transient**: retrying later
     /// may succeed.
     #[error("control plane unreachable")]
     NetworkUnreachable,
+
+    /// The device was logged out before control had authorized it. **Permanent**: this device does
+    /// not register again. A new one is the way to log in.
+    #[error("logged out while registering")]
+    LoggedOut,
 
     /// No settled state was reached before the caller's timeout elapsed. **Indeterminate**:
     /// registration may still be in flight (e.g. slow control plane); the caller may retry the wait.
@@ -119,13 +145,15 @@ pub enum RegistrationError {
 
 impl RegistrationError {
     /// Whether this outcome is **permanent** — re-pairing / new credentials are required and
-    /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`). Everything else is not
+    /// retrying as-is will not succeed (`AuthRejected`, `KeyExpired`, `LoggedOut`). Everything else is not
     /// permanent. A retry may succeed after `NetworkUnreachable` or `Timeout`. A new map can
     /// clear `NodeRemoved`, and authorizing the offered URL can resolve `NeedsLogin`.
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
-            RegistrationError::AuthRejected(_) | RegistrationError::KeyExpired
+            RegistrationError::AuthRejected(_)
+                | RegistrationError::KeyExpired
+                | RegistrationError::LoggedOut
         )
     }
 }
@@ -221,11 +249,19 @@ mod tests {
 
     use super::*;
 
+    /// The login URL lets whoever has it approve the node, so the text of the error leaves it out.
+    #[test]
+    fn the_text_of_a_login_error_has_no_url() {
+        let error = RegistrationError::NeedsLogin("https://login.example/x".parse().unwrap());
+        assert_eq!(error.to_string(), "interactive login required");
+    }
+
     #[test]
     fn permanence_classification() {
         // Permanent: re-pairing / new credentials required.
         assert!(RegistrationError::AuthRejected("bad key".into()).is_permanent());
         assert!(RegistrationError::KeyExpired.is_permanent());
+        assert!(RegistrationError::LoggedOut.is_permanent());
         // Not permanent: NeedsLogin recovers once the user authorizes (runtime keeps retrying);
         // network/timeout are transient.
         assert!(

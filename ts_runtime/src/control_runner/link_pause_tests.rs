@@ -36,7 +36,6 @@ async fn runner(stack: &Stack) -> (ActorRef<ControlRunner>, ts_control::ControlH
             direct: stack.direct.clone(),
             multiderp: stack.multiderp.clone(),
             dataplane: stack.dataplane.clone(),
-            startup_logout: watch::channel(false).1,
             registered: Some((registered.0, registered.1, registered.2, None)),
         },
         kameo::mailbox::unbounded(),

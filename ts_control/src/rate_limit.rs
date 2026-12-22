@@ -21,8 +21,8 @@ const DISPLAYED_MSG_CHARS: usize = 256;
 ///
 /// `Display` reads like Go's `Error()`, but shows the message escaped (`\n`, `\r` and other
 /// control characters as Rust escapes) and cut to its first 256 characters, because the message is
-/// control's response body, up to a mebibyte, and every rate-limit warning logs it. A body cannot
-/// then add lines to a log or fill it. [`msg`](Self::msg) keeps the whole trimmed body.
+/// control's response body, up to a mebibyte. A body cannot then add lines to a log or fill it.
+/// [`msg`](Self::msg) keeps the whole trimmed body.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
 #[error("rate limited: {} (retry after {retry_after:?})", DisplayMsg(.msg))]
 pub struct RateLimitError {

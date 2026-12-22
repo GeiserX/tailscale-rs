@@ -150,7 +150,7 @@ impl fmt::Display for ControlPublicKeys {
     }
 }
 
-#[tracing::instrument(skip_all, fields(%control_url), err)]
+#[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url)), err)]
 pub async fn connect(
     control_url: &Url,
     machine_keys: &MachineKeyPair,
@@ -216,7 +216,7 @@ fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, u
 /// Headscale on a `http://host:port` LAN endpoint), and only safe over a trusted network path. The
 /// compile-time `insecure-keyfetch` feature forces http unconditionally (build-time escape hatch);
 /// the runtime flag is the per-deployment knob and supersedes the need for that feature.
-#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
+#[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url), allow_http_key_fetch), ret, err, level = "trace")]
 pub async fn fetch_control_key(
     control_url: &Url,
     allow_http_key_fetch: bool,
@@ -253,7 +253,7 @@ pub async fn fetch_control_key(
     Ok(control_public_key)
 }
 
-#[tracing::instrument(skip_all, fields(%control_url, %init_msg), err)]
+#[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url), %init_msg), err)]
 pub async fn upgrade_ts2021(
     control_url: &Url,
     init_msg: &str,
@@ -262,10 +262,7 @@ pub async fn upgrade_ts2021(
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + 'static, ConnectionError> {
     let ts2021_url = control_url.join("/ts2021")?;
 
-    tracing::trace!(
-        %ts2021_url,
-        "started NoiseIK handshake, upgrading to TS2021"
-    );
+    tracing::trace!("started NoiseIK handshake, upgrading to TS2021");
 
     let resp = h1_client
         .send(ts_http_util::make_upgrade_req(

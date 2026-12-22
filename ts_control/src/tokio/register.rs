@@ -72,7 +72,13 @@ impl From<url::ParseError> for RegistrationError {
 
 impl From<serde_json::Error> for RegistrationError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "serialization/deserialization error in registration");
+        // The error's text can quote the response, which can hold a login URL.
+        tracing::error!(
+            kind = ?error.classify(),
+            line = error.line(),
+            column = error.column(),
+            "serialization/deserialization error in registration"
+        );
         RegistrationError::Internal(InternalErrorKind::SerDe)
     }
 }
@@ -138,6 +144,10 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
     }
 }
 
+/// Why a signature demand is an error until live re-signing exists.
+pub(super) const SIGNATURE_DEMAND: &str =
+    "control asked for a re-signed node key, which this client cannot do";
+
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
 /// A nonempty `Error` overrides all other fields (Go v1.106.0,
@@ -172,6 +182,24 @@ pub(super) enum LoginAnswer {
     Url(Url),
     /// Control answered with no error, demand, expiry or URL.
     Commit { authorized: bool },
+}
+
+impl LoginAnswer {
+    /// The answer as the result of a registration that cannot go on by itself: it makes no other
+    /// node key and re-signs none.
+    fn into_result(self) -> Result<(), RegistrationError> {
+        match self {
+            Self::Demand => Err(RegistrationError::Rejected(SIGNATURE_DEMAND.into())),
+            Self::Expired => Err(RegistrationError::Internal(
+                InternalErrorKind::NodeKeyExpired,
+            )),
+            Self::Url(url) => Err(RegistrationError::MachineNotAuthorized(Some(url))),
+            Self::Commit { authorized: false } => {
+                Err(RegistrationError::MachineNotAuthorized(None))
+            }
+            Self::Commit { authorized: true } => Ok(()),
+        }
+    }
 }
 
 /// Classify a submitted login's response (Go `doLogin`, `direct.go:857-899`): an `Error`, then a
@@ -269,7 +297,9 @@ pub(super) fn register_hostinfo<'a>(
     }
 }
 
-/// Register `node_keystate`'s node key with control. A non-empty `node_key_signature` goes out as
+/// Register `node_keystate`'s node key with control, as a reconnect does. An expired key or a
+/// signature demand is no error: the map poll that follows shows the self node with its expiry, and
+/// a login can then replace the key. A non-empty `node_key_signature` goes out as
 /// `RegisterRequest.NodeKeySignature`, which writes it as Go's `encoding/json` writes a `[]byte`
 /// (Go `doLogin`, `direct.go:771`); an empty one is left out.
 #[allow(clippy::too_many_arguments)]
@@ -297,6 +327,28 @@ pub async fn register(
     .await
 }
 
+/// Register the node once, before a client loop runs. An expired key and a signature demand are
+/// errors here, where [`register`] leaves them to the map poll that follows it.
+pub(super) async fn register_once(
+    config: &crate::Config,
+    auth_key: Option<&str>,
+    followup: Option<&Url>,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<(), RegistrationError> {
+    register_login(
+        config,
+        &CarriedNodeState::default(),
+        &config.server_url,
+        auth_key,
+        followup,
+        node_keystate,
+        http2_conn,
+    )
+    .await?
+    .into_result()
+}
+
 /// [`register`] for a submitted login: the answer is classified in Go's order, so the caller can
 /// tell a pending URL, an expiry and a signature demand from a commit.
 pub(super) async fn register_login(
@@ -322,7 +374,7 @@ pub(super) async fn register_login(
     .await
 }
 
-#[tracing::instrument(skip_all, fields(%control_url))]
+#[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url)))]
 #[allow(clippy::too_many_arguments)]
 async fn register_with<T>(
     config: &crate::Config,
@@ -437,18 +489,18 @@ async fn register_with<T>(
     let register_url = control_url.join("machine/register")?;
     if tracing::enabled!(tracing::Level::TRACE) {
         // The auth key is a secret (and a malformed wrapped one still carries the credential's
-        // private key), so the traced copy of the body names it only as redacted. Go logs no
-        // part of it (`direct.go:777-779`).
+        // private key), and the follow-up URL lets its holder approve this node, so the traced
+        // copy of the body leaves both out. Go logs no part of the key (`direct.go:777-779`).
         let redacted = RegisterRequest {
             auth: register_req
                 .auth
                 .as_ref()
-                .map(|_| RegisterAuth::from("<redacted>")),
+                .map(|_| RegisterAuth::from(REDACTED)),
+            followup: None,
             ..register_req.clone()
         };
         let body = serde_json::to_string(&redacted)?;
         tracing::trace!(
-            url = %register_url.as_str(),
             followup = followup.is_some(),
             %body,
             "sending registration request"
@@ -474,8 +526,9 @@ async fn register_with<T>(
     // message, so the caller waits that long instead of its own backoff. Checked before the generic
     // non-2xx arm, as Go `doLogin` does (`control/controlclient/direct.go`).
     if super::rate_limit::is_rate_limited_response(&response) {
-        let rle = super::rate_limit::parse_rate_limit_error(response).await;
-        tracing::warn!(%status, error = %rle, "control rate-limited registration");
+        let mut rle = super::rate_limit::parse_rate_limit_error(response).await;
+        rle.msg = scrub(rle.msg, auth_key, followup);
+        tracing::warn!(%status, retry_after = ?rle.retry_after, "control rate-limited registration");
         return Err(RegistrationError::RateLimited(rle));
     }
 
@@ -507,7 +560,36 @@ async fn register_with<T>(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    classify(&register_resp)
+    classify(&register_resp).map_err(|error| match error {
+        RegistrationError::Rejected(reason) => {
+            let offered = register_resp.auth_url.parse().ok();
+            let reason = scrub(reason, auth_key, followup);
+            RegistrationError::Rejected(scrub(reason, None, offered.as_ref()))
+        }
+        error => error,
+    })
+}
+
+/// What stands for a secret in a log line or a message.
+const REDACTED: &str = "<redacted>";
+
+/// `message` from control without `auth_key` and without `login_url`, which control can quote in
+/// it: the message goes to the caller. A wrapped key `<key>--TL<signature>-<private key>` is
+/// removed whole and in its parts, since control gets only the first. The URL is removed whole, and
+/// its path alone too, because the path is what approves the node.
+fn scrub(message: String, auth_key: Option<&str>, login_url: Option<&Url>) -> String {
+    let raw = auth_key.unwrap_or_default();
+    let (key, credential) = raw.split_once("--TL").unwrap_or((raw, ""));
+    let private = credential
+        .rsplit_once('-')
+        .map_or("", |(_, private)| private);
+    let url = login_url.map_or("", Url::as_str);
+    let path = login_url.map_or("", |url| &url[url::Position::BeforePath..]);
+    let path = if path == "/" { "" } else { path };
+    [raw, key, credential, private, url, path]
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(message, |message, secret| message.replace(secret, REDACTED))
 }
 
 /// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
@@ -1038,7 +1120,22 @@ mod tests {
         }
     }
 
-    /// The start-up classifier ignores `NodeKeyExpired` and a signature, and follows an auth URL
+    /// Every secret part of a wrapped key is removed, whether control quotes the key or a part.
+    #[test]
+    fn a_wrapped_auth_key_is_scrubbed_whole_and_in_parts() {
+        let raw = "tskey-auth-k--TLc2ln-cHJpdg";
+        for quoted in [raw, "tskey-auth-k", "c2ln-cHJpdg", "cHJpdg"] {
+            assert_eq!(
+                scrub(format!("bad key {quoted}!"), Some(raw), None),
+                "bad key <redacted>!",
+                "{quoted}"
+            );
+        }
+        assert_eq!(scrub("bad key".into(), Some(""), None), "bad key");
+        assert_eq!(scrub("bad key".into(), None, None), "bad key");
+    }
+
+    /// The classifier of a registration nobody submitted ignores `NodeKeyExpired` and a signature, and follows an auth URL
     /// whether or not the machine is authorized, as Go does (`direct.go:885-905`).
     #[test]
     fn classify_register_response_ignores_expiry_and_signature() {
@@ -1244,12 +1341,51 @@ mod tests {
         );
     }
 
+    /// A registration without a client loop cannot make or re-sign a key, so it reports an expired
+    /// key and a signature demand in Go's order (`direct.go:857-899`) instead of a success.
+    #[tokio::test]
+    async fn a_registration_without_a_loop_refuses_an_unusable_key() {
+        use std::sync::Arc;
+
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let expired = RegistrationError::Internal(InternalErrorKind::NodeKeyExpired);
+        let demand = RegistrationError::Rejected(SIGNATURE_DEMAND.into());
+        for (extra, want) in [
+            (r#""NodeKeyExpired":true"#, Err(expired)),
+            (
+                r#""NodeKeyExpired":false,"NodeKeySignature":"c2ln""#,
+                Err(demand),
+            ),
+            (r#""NodeKeyExpired":false"#, Ok(())),
+        ] {
+            let answer = format!(
+                r#"{{"User":{{"ID":1}},"Login":{{"ID":2,"Provider":"","LoginName":""}},"MachineAuthorized":true,"AuthURL":"","Error":"",{extra}}}"#
+            );
+            let (h2_client, _received) = connect_loopback_with(FakeControl {
+                register_script: Some(Arc::new(move |_| Some((answer.clone(), None)))),
+                ..Default::default()
+            })
+            .await;
+            let got = register_once(
+                &crate::Config::default(),
+                None,
+                None,
+                &ts_keys::NodeState::generate(),
+                &h2_client,
+            )
+            .await;
+            assert_eq!(got, want, "{extra}");
+        }
+    }
+
     /// The traced register body names the auth key only as redacted: neither the plain key nor a
-    /// wrapped key's suffix (which holds the credential's private key) reaches the logs. Go logs
-    /// no part of the key (`direct.go:777-779`).
+    /// wrapped key's suffix (which holds the credential's private key) reaches the logs, and the
+    /// follow-up URL and the control URL's password do not either. Go logs no part of the key
+    /// (`direct.go:777-779`).
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn register_trace_never_logs_the_auth_key() {
+    async fn register_trace_never_logs_the_auth_key_or_the_login_url() {
         use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
 
         let (_, priv_b64) = GO_WRAPPED_AUTH_KEY.rsplit_once('-').unwrap();
@@ -1261,9 +1397,9 @@ mod tests {
             register(
                 &crate::Config::default(),
                 &CarriedNodeState::default(),
-                &"http://127.0.0.1/".parse().unwrap(),
+                &"http://user:hunter2@127.0.0.1/".parse().unwrap(),
                 Some(auth_key),
-                None,
+                Some(&"https://login.example/a/visit-me".parse().unwrap()),
                 &ts_keys::NodeState::generate(),
                 &[],
                 &h2_client,
@@ -1272,6 +1408,9 @@ mod tests {
             .unwrap();
         }
         assert!(logs_contain("sending registration request"));
+        assert!(logs_contain("followup=true"));
+        assert!(!logs_contain("visit-me"), "the follow-up URL was logged");
+        assert!(!logs_contain("hunter2"), "a password was logged");
         assert!(logs_contain("<redacted>"));
         assert!(!logs_contain("k7UagY1CNTRL"), "the auth key was logged");
         assert!(

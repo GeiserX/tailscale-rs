@@ -241,19 +241,26 @@ pub struct AuthOutcome {
 pub enum AuthKind {
     /// Visit this URL to finish logging in (Go `authRoutine-url`). The goal stays.
     Url(Url),
+    /// Control no longer knows the last [`Url`](Self::Url) (HTTP 410): it was used or it ran out.
+    /// The goal stays, and the client registers again without it.
+    UrlGone,
     /// The login finished (Go `authRoutine-success`), reported only while the goal was current.
     Succeeded,
     /// The machine awaits an admin's approval and control offered no URL. The goal stays and the
     /// client retries; `logged_in` stays false. Go learns this from the next map's
     /// `MachineStatus`; the register path reports it first.
     NeedsMachineApproval,
-    /// Control rejected the credential, with its reason. The goal is cleared.
+    /// Control rejected the credential, with its reason. The goal is cleared, except the one of the
+    /// client's first registration ([`AsyncControlClient::start`](crate::AsyncControlClient::start)),
+    /// which stays: the client backs off and tries again.
     Rejected(String),
-    /// A transient failure, rate limits included. The goal stays and the client backs off.
+    /// The register failed. The goal stays and the client backs off. Most failures can clear by
+    /// themselves, a rate limit or a lost connection for example. An expired node key
+    /// ([`InternalErrorKind::NodeKeyExpired`](crate::InternalErrorKind::NodeKeyExpired)) does not.
     Failed(AuthFailure),
 }
 
-/// A transient login failure.
+/// A login failure that leaves the goal in place.
 #[derive(Clone, Debug)]
 pub struct AuthFailure {
     /// The error.
@@ -302,6 +309,7 @@ impl Status {
             self.auth.as_ref().map(|a| &a.kind),
             Some(
                 AuthKind::Url(_)
+                    | AuthKind::UrlGone
                     | AuthKind::Rejected(_)
                     | AuthKind::Failed(_)
                     | AuthKind::NeedsMachineApproval
@@ -322,6 +330,7 @@ impl PartialEq for AuthKind {
         match (self, other) {
             (Self::Url(a), Self::Url(b)) => a == b,
             (Self::Succeeded, Self::Succeeded)
+            | (Self::UrlGone, Self::UrlGone)
             | (Self::NeedsMachineApproval, Self::NeedsMachineApproval) => true,
             (Self::Rejected(a), Self::Rejected(b)) => a == b,
             // Go compares errors as interfaces: the same error value.

@@ -124,7 +124,7 @@ pub async fn wait_retry_after(
     let wait = rle.wait();
     tracing::warn!(
         routine,
-        error = %rle,
+        retry_after = ?rle.retry_after,
         ?wait,
         "control rate-limited the request; waiting before the next attempt"
     );

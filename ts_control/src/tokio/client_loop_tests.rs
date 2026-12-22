@@ -33,6 +33,9 @@ pub(super) struct Setup {
     pub(super) keys: ts_keys::NodeState,
     pub(super) login_gen: LoginGen,
     pub(super) cache: Option<NetmapCacheWriter>,
+    /// The loop does the first registration ([`AsyncControlClient::start`]).
+    pub(super) unregistered: bool,
+    pub(super) auth_key: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -42,6 +45,8 @@ impl Default for Setup {
             keys: ts_keys::NodeState::generate(),
             login_gen: LoginGen::next(),
             cache: None,
+            unregistered: false,
+            auth_key: None,
         }
     }
 }
@@ -100,15 +105,18 @@ pub(super) fn start_waiting(
         }
     }));
     let login_gen = setup.login_gen;
-    let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
+    let (mut client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
         config: setup.config,
         keys: setup.keys,
-        auth_key: None,
+        auth_key: setup.auth_key.map(str::to_owned),
         epoch: Epoch::initial(),
         login_gen,
         connector,
         netmap_cache: setup.cache,
     });
+    if setup.unregistered {
+        client_loop.register_first();
+    }
     Loop {
         handle,
         statuses,
@@ -3363,7 +3371,7 @@ async fn followup_410_clears_url_and_keeps_trial_while_500_keeps_url() {
     // Second follow-up still carries the URL and hits HTTP 410 Gone.
     let fup2 = next_followup(&mut client, &a).await;
     assert_eq!(fup2, first, "same trial key B with URL kept after 500");
-    assert!(matches!(next_auth(&mut client).await, AuthKind::Failed(_)));
+    assert_eq!(next_auth(&mut client).await, AuthKind::UrlGone);
 
     // After 410, the next retry clears Followup and keeps the same trial key B.
     let retry = next_reg(&mut client).await;
@@ -4466,4 +4474,322 @@ async fn plain_ingress_active_atomic_changes_reach_control_on_reconnect() {
         .await;
     assert_eq!(poll2["Hostinfo"]["IngressEnabled"].as_bool(), None);
     assert_eq!(poll2["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+}
+
+// ---- The first registration (`AsyncControlClient::start`) ----
+
+/// A loop that has yet to register, with the given controls, and its node key.
+fn unregistered(controls: impl Fn(usize) -> FakeControl + Send + Sync + 'static) -> (Loop, String) {
+    let keys = ts_keys::NodeState::generate();
+    let a = keys.node_keys.public.to_string();
+    let setup = Setup {
+        keys,
+        unregistered: true,
+        ..Default::default()
+    };
+    (start_with(setup, controls), a)
+}
+
+/// Go `authRoutine` (`control/controlclient/auto.go:314-425`): the loop registers until control
+/// authorizes the node, a rejection included. It follows the URL control sent last, at once when it
+/// is new and with a backoff when it is not. No poll starts before that, and none registers again.
+/// A hostname set meanwhile is in the next registration (`auto.go:681-705`).
+#[tokio::test(start_paused = true)]
+async fn the_first_registration_retries_until_control_authorizes_it() {
+    const A: &str = "https://login.example/a";
+    const B: &str = "https://login.example/b";
+    let answers = [
+        reply(false, "", false, None, "bad key"),
+        reply(false, A, false, None, ""),
+        reply(false, B, false, None, ""),
+        reply(false, B, false, None, ""),
+        unapproved(),
+        ok(),
+    ];
+    let (mut client, key) = unregistered(script(0, &answers, 99, &[SELF_AND_PEER]));
+    let mut kinds = Vec::new();
+    for _ in 0..answers.len() {
+        kinds.push(next_auth(&mut client).await);
+        if matches!(kinds.last(), Some(AuthKind::NeedsMachineApproval)) {
+            client.handle.set_hostname("renamed".to_owned());
+        }
+    }
+    assert!(
+        matches!(
+            &kinds[..],
+            [
+                AuthKind::Rejected(reason),
+                AuthKind::Url(a),
+                AuthKind::Url(b),
+                AuthKind::Url(b2),
+                AuthKind::NeedsMachineApproval,
+                AuthKind::Succeeded,
+            ] if reason == "bad key" && a.as_str() == A && b.as_str() == B && b2 == b
+        ),
+        "{kinds:?}"
+    );
+    next_map_status(&mut client).await;
+
+    let mut requests = Vec::new();
+    while let Ok(request) = client.received.try_recv() {
+        requests.push(request);
+    }
+    let (regs, rest) = requests.split_at(answers.len());
+    assert!(
+        regs.iter()
+            .all(|(path, json, _)| path == "/machine/register" && as_reg(json) == reg(&key, None))
+    );
+    let followups: Vec<_> = regs
+        .iter()
+        .map(|(_, j, _)| j["Followup"].as_str())
+        .collect();
+    assert_eq!(followups, [None, None, Some(A), Some(B), Some(B), None]);
+    let at: Vec<_> = regs.iter().map(|(_, _, at)| *at).collect();
+    assert_eq!(at[3], at[1], "a new URL is followed at once");
+    assert_eq!(at[5] - at[4], Duration::from_secs(5), "the approval poll");
+    assert_eq!(regs[5].1["Hostinfo"]["Hostname"], "renamed");
+    assert!(
+        rest.iter().all(|(path, _, _)| path == "/machine/map"),
+        "{rest:?}"
+    );
+}
+
+/// A rate limit is waited out for as long as control asked.
+#[tokio::test(start_paused = true)]
+async fn the_first_registration_waits_out_a_rate_limit() {
+    let refusals = AtomicUsize::new(0);
+    let refuse = Arc::new(move || refusals.fetch_add(1, Ordering::SeqCst) == 0);
+    let (mut client, _) = unregistered(move |_| {
+        let refuse = refuse.clone();
+        rejecting(move |path, _| {
+            (path == "/machine/register" && refuse())
+                .then(|| slow_down(429, "30"))
+                .flatten()
+        })
+    });
+    let (_, first) = client.next_request("/machine/register", |_| true).await;
+    assert!(matches!(
+        next_auth(&mut client).await,
+        AuthKind::Failed(failure) if matches!(*failure.error, Error::RateLimited(_))
+    ));
+    let (_, second) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(second - first, Duration::from_secs(30));
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
+}
+
+/// A logout ends the first registration, which can wait at control for a person, and expires the
+/// start-up key: control may have accepted it already.
+#[tokio::test(start_paused = true)]
+async fn a_logout_ends_the_first_registration() {
+    let (mut client, key) = unregistered(script(0, &[at_url(false)], 1, &[]));
+    assert_eq!(next_reg(&mut client).await, reg(&key, None));
+    assert_eq!(next_followup(&mut client, &key).await, reg(&key, None));
+    assert_eq!(logged_out_key(&mut client).await, expiry(&key));
+    let rest = settled(&mut client).await;
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
+/// Go tells an expired key and a signature demand from success before it reads the URL or the
+/// authorization (`direct.go:536-547`, `:857-872`). The first registration reports each as its own
+/// failure, sends the same key again, and opens no map poll on it.
+#[tokio::test(start_paused = true)]
+async fn the_first_registration_refuses_an_expired_key_and_a_signature_demand() {
+    let url = "https://login.example/a";
+    for authorized in [false, true] {
+        for with_url in ["", url] {
+            for signature in [None, Some("c2lnbmF0dXJl")] {
+                let answer = reply(authorized, with_url, signature.is_none(), signature, "");
+                let (mut client, key) =
+                    unregistered(script(0, &[answer.clone(), answer], 2, &[SELF_AND_PEER]));
+                let case = format!("{authorized} {with_url:?} {signature:?}");
+                for _ in 0..2 {
+                    let kind = next_auth(&mut client).await;
+                    match signature {
+                        None => assert!(is_expired_failure(&kind), "{case}: {kind:?}"),
+                        Some(_) => {
+                            assert_eq!(kind, AuthKind::Rejected(SIGNATURE_DEMAND.into()), "{case}")
+                        }
+                    }
+                }
+                // The third request is held, so nothing follows it.
+                for _ in 0..3 {
+                    assert_eq!(next_reg(&mut client).await, reg(&key, None), "{case}");
+                }
+                let rest = settled(&mut client).await;
+                assert!(rest.is_empty(), "{case}: {rest:?}");
+            }
+        }
+    }
+}
+
+/// A login URL is of no use once control has refused the only key a first registration sends. The
+/// refusal is reported, and the next requests ask anew instead of following up the old URL.
+#[tokio::test(start_paused = true)]
+async fn a_key_refused_during_a_followup_drops_the_login_url() {
+    const URL: &str = "https://login.example/a";
+    for refusal in [expired(), demand()] {
+        let answers = [at_url(false), refusal.clone(), refusal];
+        let (mut client, key) = unregistered(script(0, &answers, 3, &[]));
+        assert_eq!(
+            next_auth(&mut client).await,
+            AuthKind::Url(URL.parse().unwrap())
+        );
+        for _ in 0..2 {
+            let kind = next_auth(&mut client).await;
+            assert!(
+                is_expired_failure(&kind) || kind == AuthKind::Rejected(SIGNATURE_DEMAND.into()),
+                "{kind:?}"
+            );
+        }
+        let mut followups = Vec::new();
+        for _ in 0..4 {
+            let (json, _) = client.next_request("/machine/register", |_| true).await;
+            assert_eq!(as_reg(&json), reg(&key, None));
+            followups.push(json["Followup"].as_str().unwrap_or_default().to_owned());
+        }
+        assert_eq!(followups, ["", URL, "", ""]);
+    }
+}
+
+/// Control can quote the login URL of a pending follow-up in a refusal or a rate limit, whole or
+/// as its path. Whoever has it can approve the node, so neither the caller nor the log gets it.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_login_url_that_control_quotes_is_removed() {
+    let quoted = |url| {
+        reply(
+            false,
+            url,
+            false,
+            None,
+            "https://login.example/a/visit-me or /a/visit-me",
+        )
+    };
+    let answers = script(
+        0,
+        &[
+            quoted("https://login.example/a/visit-me"),
+            reply(false, "https://login.example/a/visit-me", false, None, ""),
+            quoted(""),
+        ],
+        99,
+        &[],
+    );
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            ..Default::default()
+        },
+        move |attempt| FakeControl {
+            reject: Some(Arc::new(move |path, _| {
+                (path == "/machine/register" && attempt == 2).then_some(Rejection {
+                    status: 429,
+                    retry_after: Some("1"),
+                    body: "wait for https://login.example/a/visit-me",
+                })
+            })),
+            ..answers(attempt)
+        },
+    );
+    let removed = AuthKind::Rejected("<redacted> or <redacted>".into());
+    assert_eq!(next_auth(&mut client).await, removed);
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Url(_)));
+    let limited = next_auth(&mut client).await;
+    let AuthKind::Failed(failure) = &limited else {
+        panic!("{limited:?}");
+    };
+    let Error::RateLimited(rle) = &*failure.error else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(rle.msg, "wait for <redacted>");
+    assert_eq!(next_auth(&mut client).await, removed);
+    assert!(logs_contain("rate-limited"));
+    assert!(!logs_contain("visit-me"));
+    assert!(!logs_contain("wait for"), "control's text was logged");
+}
+
+/// Go retries a refused key with a growing backoff (`auto.go:356-375`), whose maximum is 30 s
+/// (`auto.go:317`), and so does the first registration: every refusal is reported, and the waits
+/// grow to that maximum, each with Go's jitter of half to one and a half. The first wait is that of
+/// one failure (`util/backoff/backoff.go:82-91`).
+#[tokio::test(start_paused = true)]
+async fn a_refused_first_registration_backs_off_to_the_maximum() {
+    const TRIES: usize = 80;
+    let refusal = reply(false, "", false, None, "invalid key");
+    let (mut client, key) = unregistered(script(0, &vec![refusal; TRIES], TRIES, &[]));
+    let mut at = Vec::new();
+    for _ in 0..TRIES {
+        assert_eq!(
+            next_auth(&mut client).await,
+            AuthKind::Rejected("invalid key".into())
+        );
+        let (json, when) = client.next_request("/machine/register", |_| true).await;
+        assert_eq!(as_reg(&json), reg(&key, None));
+        at.push(when);
+    }
+    let max = Duration::from_secs(30);
+    for (n, pair) in at.windows(2).enumerate() {
+        let wait = pair[1] - pair[0];
+        let failures = n as u64 + 1;
+        let base = Duration::from_millis(10 * failures * failures).min(max);
+        assert!(
+            wait >= base / 2 && wait <= base * 3 / 2 + Duration::from_millis(1),
+            "wait {n}: {wait:?}"
+        );
+    }
+    assert!(
+        10 * (TRIES as u64 - 1).pow(2) > 30_000,
+        "reaches the maximum"
+    );
+}
+
+/// Control can quote the auth key in a refusal or a rate limit. The message goes to the log and to
+/// the caller, so the key is taken out, a wrapped one whole and in parts.
+#[tokio::test(start_paused = true)]
+async fn an_auth_key_that_control_quotes_is_removed() {
+    const KEY: &str = "tskey-auth-secret";
+    let refusal = reply(
+        false,
+        "",
+        false,
+        None,
+        "invalid key: tskey-auth-secret expired",
+    );
+    let answers = script(0, &[refusal], 99, &[]);
+    let limits = Arc::new(AtomicUsize::new(0));
+    let mut client = start_with(
+        Setup {
+            unregistered: true,
+            auth_key: Some(KEY),
+            ..Default::default()
+        },
+        move |attempt| {
+            let limits = limits.clone();
+            FakeControl {
+                reject: Some(Arc::new(move |path, _| {
+                    (path == "/machine/register" && limits.fetch_add(1, Ordering::SeqCst) == 0)
+                        .then_some(Rejection {
+                            status: 429,
+                            retry_after: Some("1"),
+                            body: "slow down tskey-auth-secret",
+                        })
+                })),
+                ..answers(attempt)
+            }
+        },
+    );
+    let limited = next_auth(&mut client).await;
+    let AuthKind::Failed(failure) = &limited else {
+        panic!("{limited:?}");
+    };
+    let Error::RateLimited(rle) = &*failure.error else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(rle.msg, "slow down <redacted>");
+    assert_eq!(
+        next_auth(&mut client).await,
+        AuthKind::Rejected("invalid key: <redacted> expired".into())
+    );
+    let (json, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(json["Auth"]["AuthKey"], KEY, "the key itself is sent");
 }
