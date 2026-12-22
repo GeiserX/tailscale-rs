@@ -502,17 +502,18 @@ async fn no_map_starts_while_a_parked_rule_is_deleted() {
 async fn a_parked_delete_validated_after_a_network_down_is_not_sent() {
     let r = rig().await;
     r.map().await.expect("mapped");
-    let now = r.clock.now();
-    let mut st = r.client.state();
-    let id = st.mapping.as_ref().unwrap().rule_id;
-    let service = crate::upnp::ServiceEndpoint {
-        kind: crate::upnp::ServiceKind::WanIp2,
-        port: 1900,
-        control_path: "/ctl".to_owned(),
-    };
-    st.owned_record_upnp_unconfirmed(id, service, NonZeroU16::new(PORT).unwrap(), true);
-    st.network_down("test", now);
-    drop(st);
+    {
+        let now = r.clock.now();
+        let mut st = r.client.state();
+        let id = st.mapping.as_ref().unwrap().rule_id;
+        let service = crate::upnp::ServiceEndpoint {
+            kind: crate::upnp::ServiceKind::WanIp2,
+            port: 1900,
+            control_path: "/ctl".to_owned(),
+        };
+        st.owned_record_upnp_unconfirmed(id, service, NonZeroU16::new(PORT).unwrap(), true);
+        st.network_down("test", now);
+    }
     assert_eq!(r.client.check_network().await, NetCheck::Changed);
     r.settle().await;
     r.advance(crate::owned::DELETE_RETRY_INTERVAL);
