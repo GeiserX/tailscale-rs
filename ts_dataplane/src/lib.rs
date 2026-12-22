@@ -2068,13 +2068,10 @@ impl DataPlane {
             authenticated.dedup();
         }
 
-        if let Some(hook) = &self.capture {
-            for packets in to_local.values() {
-                for p in packets {
-                    hook(CapturePath::FromPeer, p.as_ref());
-                }
-            }
-        }
+        // The capture tee runs per peer below, after the length trim and the source check: Go's
+        // capture hook is in `tstun.Wrapper.filterPacketInboundFromWireGuard`, which only sees what
+        // wireguard-go's receive loop wrote to the TUN (`device/receive.go:503-549`).
+        let capture = self.capture.as_ref();
 
         // The TSMP messages this batch consumes or synthesizes (Go `tstun.Wrapper`'s
         // `discoKeyAdvertisementPub` publisher, its `trackOpenPreFilterIn` hook, and its
@@ -2120,6 +2117,12 @@ impl DataPlane {
                     tracing::trace!(?src, verdict);
                     verdict
                 });
+
+                if let Some(hook) = capture {
+                    for p in &packets {
+                        hook(CapturePath::FromPeer, p.as_ref());
+                    }
+                }
 
                 (PeerId(peer_id.0), packets)
             })
@@ -4425,10 +4428,10 @@ mod tests {
     /// Both cases of wireguard-go `TestPriorityMessageOnEstablishment`. A is always the handshake
     /// initiator and stages one packet for B, as Go's `pair[1]` does; `sender_is_initiator` picks
     /// which side holds advertisement state (Go's `prioritySender`). The order is read off the
-    /// receiver's *decrypted* stream — its capture tee, which sees every inbound packet before any
-    /// filtering — so what is pinned is the order the peer actually observes, not the order of a
-    /// local vector. Go's callback-key check maps onto the receiver attributing the learned key to
-    /// the sender's WireGuard peer.
+    /// receiver's *decrypted* stream: its capture tee, which sees every inbound packet that passes
+    /// the length and source checks, before the packet filter. So what is pinned is the order the
+    /// peer actually observes, not the order of a local vector. Go's callback-key check maps onto the
+    /// receiver attributing the learned key to the sender's WireGuard peer.
     fn priority_message_on_establishment(sender_is_initiator: bool) {
         let underlay: UnderlayTransportId = 0.into();
         let wg_peer = ts_tunnel::PeerId(1);
@@ -4474,7 +4477,8 @@ mod tests {
         src_filter.insert(ipnet::IpNet::from(sender_addr), peer);
         receiver.src_filter_in = Arc::new(src_filter);
 
-        // Everything the receiver decrypts, in arrival order, before any filtering runs.
+        // Everything the receiver decrypts from the sender, in arrival order, before the packet
+        // filter.
         let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
         let sink = recorded.clone();
         receiver.capture = Some(Arc::new(move |path: CapturePath, bytes: &[u8]| {
@@ -4486,10 +4490,26 @@ mod tests {
         };
 
         // Traffic for a peer with no session yet: it stages on A, and a handshake starts.
-        const QUEUED: &[u8] = b"staged while the session was still coming up";
+        // A real datagram from A's address: the receiver drops anything that is not a well-formed
+        // IP packet from its peer before the capture tee, as wireguard-go does.
+        let a_addr = if sender_is_initiator {
+            sender_addr
+        } else {
+            receiver_addr
+        };
+        let b_addr = if sender_is_initiator {
+            receiver_addr
+        } else {
+            sender_addr
+        };
+        let queued = v4_udp_packet(
+            std::net::SocketAddr::new(a_addr, 4242),
+            std::net::SocketAddr::new(b_addr, 4343),
+            b"staged while the session was still coming up",
+        );
         let init = a
             .wireguard
-            .send([(wg_peer, vec![PacketMut::from(QUEUED)])])
+            .send([(wg_peer, vec![PacketMut::from(queued.clone())])])
             .to_peers
             .remove(&wg_peer)
             .expect("handshake initiation");
@@ -4548,20 +4568,19 @@ mod tests {
             .filter(|(path, _)| *path == CapturePath::FromPeer)
             .map(|(_, bytes)| bytes.as_slice())
             .collect::<Vec<_>>();
-        // The send path zero-pads each payload up to a 16-byte boundary and the receiver delivers
-        // it with that padding intact (see `session::PADDING_MULTIPLE`), so compare on the leading
-        // bytes rather than for equality.
-        assert!(
-            from_peer
-                .first()
-                .is_some_and(|first| first.starts_with(&advertisement)),
+        // The send path zero-pads each payload up to a 16-byte boundary; the receiver cuts it back to
+        // the IP length (wireguard-go `device/receive.go:509-520`), so the bytes compare exactly.
+        assert_eq!(
+            from_peer.first(),
+            Some(&advertisement.as_slice()),
             "the advertisement must be the first thing the receiver decrypts from the sender"
         );
         if sender_is_initiator {
             // Go: the responder's second message is the initiator's staged packet.
             assert_eq!(from_peer.len(), 2, "B must decrypt both of A's packets");
-            assert!(
-                from_peer[1].starts_with(QUEUED),
+            assert_eq!(
+                from_peer[1],
+                queued.as_slice(),
                 "the queued traffic follows the advertisement"
             );
         } else {
@@ -4799,7 +4818,7 @@ mod tests {
         src_filter.insert(ipnet::IpNet::from(a_addr), peer);
         b.src_filter_in = Arc::new(src_filter);
 
-        // Everything B decrypts, in arrival order, before any filtering runs.
+        // Everything B decrypts from A, in arrival order, before the packet filter.
         let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
         let sink = recorded.clone();
         b.capture = Some(Arc::new(move |path: CapturePath, bytes: &[u8]| {
@@ -4870,10 +4889,11 @@ mod tests {
             1,
             "exactly the one non-TSMP packet of the batch crosses the tunnel"
         );
-        // The send path zero-pads each payload up to a 16-byte boundary and the receiver delivers it
-        // with that padding intact (see `session::PADDING_MULTIPLE`), so compare on the leading bytes.
-        assert!(
-            delivered[0].starts_with(&control),
+        // The send path zero-pads each payload up to a 16-byte boundary; the receiver cuts it back to
+        // the IP length (wireguard-go `device/receive.go:509-520`), so the bytes compare exactly.
+        assert_eq!(
+            delivered[0],
+            control.as_slice(),
             "and it is the ordinary traffic, unaltered"
         );
 
@@ -6313,13 +6333,22 @@ mod tests {
     /// Two hybrid dataplanes with one peer each way: routed to [`DIRECT`], with [`DERP`] as the
     /// peer's DERP route, and A routing B's address to the peer.
     fn mirrored_pair(hybrid: bool) -> (DataPlane, DataPlane, std::net::IpAddr) {
+        let a_addr = std::net::IpAddr::from([192, 0, 2, 1]);
         let b_addr = std::net::IpAddr::from([192, 0, 2, 2]);
         let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
         let (mut a, mut b) = (
             DataPlane::new(a_static.clone()),
             DataPlane::new(b_static.clone()),
         );
-        for (dp, key) in [(&mut a, b_static.public), (&mut b, a_static.public)] {
+        for (dp, key, remote) in [
+            (&mut a, b_static.public, b_addr),
+            (&mut b, a_static.public, a_addr),
+        ] {
+            // The peer's address is attributed to it, as the runtime's source filter does; the
+            // capture hook only sees what passes that check (Go `device/receive.go:521`).
+            let mut src_filter = ts_bart::Table::default();
+            src_filter.insert(ipnet::IpNet::from(remote), PeerId(1));
+            dp.src_filter_in = Arc::new(src_filter);
             dp.wireguard.upsert_peer(
                 ts_tunnel::PeerId(1),
                 ts_tunnel::PeerConfig {
@@ -6378,7 +6407,7 @@ mod tests {
         }
     }
 
-    /// Record what `dp` decrypts from its peer, before any filtering.
+    /// Record what `dp` decrypts from its peer, before the packet filter.
     fn record_from_peer(dp: &mut DataPlane) -> CaptureLog {
         let recorded: CaptureLog = Arc::new(Mutex::new(Vec::new()));
         let sink = recorded.clone();
@@ -6814,14 +6843,16 @@ mod tests {
         (a, b, c)
     }
 
-    /// The local stack gets each packet without the sender's 16-byte padding, and nothing for a
-    /// keepalive or a packet whose header claims more than arrived. A spoofed source is still
-    /// refused, also when it shares a batch with good traffic (wireguard-go
-    /// `device/receive.go:503-549`).
+    /// wireguard-go cuts every decrypted packet to its IP length and drops one whose source the
+    /// peer may not use before it reaches the TUN (`device/receive.go:509-545`); tailscale's
+    /// capture hook sits behind that (`tstun.Wrapper.filterPacketInboundFromWireGuard`). So the
+    /// local stack and a packet capture both get each packet without the sender's 16-byte padding,
+    /// and neither ever sees a spoofed source, even when it shares a batch with good traffic.
     #[test]
-    fn decrypted_packets_reach_the_stack_unpadded_and_source_checked() {
+    fn decrypted_packets_reach_the_stack_and_the_capture_unpadded_and_source_checked() {
         let (mut a, mut b, _c) = three_nodes();
         let (a_addr, b_addr, c_addr) = node_addrs();
+        let captured = record_from_peer(&mut a);
 
         // 47 and 29 bytes: neither is a multiple of 16, so both travel padded.
         let long = udp(b_addr, a_addr, b"nineteen byte data!");
@@ -6844,7 +6875,17 @@ mod tests {
         assert_eq!(sealed.len(), 5);
         let at_a = a.process_inbound_from(Some(PeerId(1)), sealed);
 
-        assert_eq!(delivered(&at_a), vec![long, short]);
+        assert_eq!(delivered(&at_a), vec![long.clone(), short.clone()]);
+        assert_eq!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, bytes)| bytes.clone())
+                .collect::<Vec<_>>(),
+            vec![long.as_ref().to_vec(), short.as_ref().to_vec()],
+            "the capture sees exactly what is delivered, and not the spoofed packet"
+        );
     }
 
     /// A peer's TSMP ping to this node's accepted IPv4/IPv6 address is answered with exactly one
