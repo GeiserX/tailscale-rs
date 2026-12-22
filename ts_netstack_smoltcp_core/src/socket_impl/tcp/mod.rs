@@ -1,8 +1,9 @@
 use alloc::vec;
+use core::net::SocketAddr;
 
 use smoltcp::socket::tcp;
 
-use crate::{Netstack, TcpBinding};
+use crate::{Endpoint, EndpointChange, Netstack, TcpBinding};
 
 mod listener;
 mod stream;
@@ -25,6 +26,21 @@ impl Netstack {
             .expect("register_tcp_binding called with a handle that is not registered")
             .tcp_binding = Some(binding);
         self.tcp_bindings.insert(binding, handle);
+    }
+
+    /// Report the connection of `handle`, a live socket, and remember it for `remove_socket`:
+    /// smoltcp can clear the tuple before that.
+    fn open_tcp_flow(
+        &mut self,
+        handle: smoltcp::iface::SocketHandle,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) {
+        let flow = Endpoint::flow(local, remote);
+        if let Some(entry) = self.socket_registry.get_mut(&handle) {
+            entry.tcp_flow = Some(flow);
+            self.report_endpoint(flow, EndpointChange::Opened);
+        }
     }
 
     /// Build a TCP socket with the configured rx/tx buffers and the idle/dead-connection reaping

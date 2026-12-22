@@ -7,7 +7,7 @@ use core::{
 use smoltcp::{iface::SocketHandle, socket::tcp, wire::IpListenEndpoint};
 
 use crate::{
-    Netstack, TcpBinding,
+    Endpoint, EndpointChange, Netstack, TcpBinding,
     command::{
         Error, Response,
         tcp::listen::{Command as TcpListenCommand, Response as TcpListenResponse},
@@ -215,6 +215,7 @@ impl Netstack {
                         accept_queue: Default::default(),
                     },
                 );
+                self.report_endpoint(Endpoint::listener(local_endpoint), EndpointChange::Opened);
 
                 TcpListenResponse::Listening {
                     handle: listener_handle,
@@ -362,6 +363,11 @@ impl Netstack {
                     return Error::missing_listener().into();
                 };
 
+                self.report_endpoint(
+                    Endpoint::listener(listener.local_endpoint),
+                    EndpointChange::Closed,
+                );
+
                 let sock = self
                     .socket_set
                     .get_mut::<tcp::Socket>(listener.current_socket_handle);
@@ -447,6 +453,15 @@ impl Netstack {
 
             tcp::State::SynReceived => {
                 tracing::trace!("socket pending, not yet established");
+                // The connection outlives its listener, so it is an endpoint of its own.
+                if let (Some(local), Some(remote)) = (sock.local_endpoint(), sock.remote_endpoint())
+                {
+                    self.open_tcp_flow(
+                        current,
+                        SocketAddr::new(local.addr.into(), local.port),
+                        SocketAddr::new(remote.addr.into(), remote.port),
+                    );
+                }
                 // Enforce the accept backlog BEFORE enqueuing: a SYN/handshake flood would otherwise
                 // grow `half_open_queue` + the global socket set without bound. At the cap, abort
                 // (RST) and drop the oldest half-open to make room — mirroring a kernel/gVisor accept
