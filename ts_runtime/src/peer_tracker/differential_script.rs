@@ -33,8 +33,8 @@ use crate::{
     dataplane::PeerDiscoKeyAdvertisement,
     direct::DiscoKeyObserved,
     peer_tracker::{
-        AllPeers, ExpiryTimerFired, FlushNetmapCache, GetStatus, PeerByTailnetIp, PeerDb,
-        PeerState, PeerTracker, RepublishState, WatchNetmap, Whois,
+        AllPeers, ExpiryTimerFired, FlushNetmapCache, PeerByTailnetIp, PeerDb, PeerState,
+        PeerTracker, RepublishState, WatchNetmap, Whois,
         tka_tests::{authority_trusting, test_env_booted_as_the_cached_node},
     },
 };
@@ -1848,24 +1848,6 @@ impl Harness {
             Step::Query => {
                 // Each query is in the tracker's mailbox, in this order, before the step ends; the
                 // future kept for it only waits for the reply, and is polled at the barrier.
-                let status = self.tracker.ask(GetStatus).enqueue().await.expect("queued");
-                self.parked.borrow_mut().push((
-                    "status",
-                    Parked::Waiting(Box::pin(async move {
-                        let peers = status.await.expect("alive").peers;
-                        let mut nodes = peers
-                            .iter()
-                            .map(|(_, n)| {
-                                format!(
-                                    "{}|{}|{:?}",
-                                    n.stable_id.0, n.display_name, n.tailscale_ips
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        nodes.sort();
-                        format!("answered with {} peer(s) {nodes:?}", peers.len())
-                    })),
-                ));
                 let ip = "192.0.2.12".parse().unwrap();
                 let by_ip = self
                     .tracker

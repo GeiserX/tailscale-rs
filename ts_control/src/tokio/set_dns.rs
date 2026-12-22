@@ -189,7 +189,7 @@ pub(crate) async fn set_dns_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/set-dns")?;
 
-    tracing::debug!(url = %url.as_str(), name, record_type, "publishing dns record via control");
+    tracing::debug!(control_url = %crate::origin(control_url), name, record_type, "publishing dns record via control");
 
     let response = http2_conn
         .post(

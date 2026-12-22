@@ -18,7 +18,9 @@ use ts_control::{
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_transport::PeerId;
 
-use super::{ControlRunner, Params, SelfExpiryWake, TkaChainStore};
+use super::{
+    ControlRunner, Params, SelfExpiryWake, SetAdvertiseRoutes, SetHostname, TkaChainStore,
+};
 use crate::{
     DeviceState,
     control_runner::Logout,
@@ -196,20 +198,35 @@ struct Setup {
     /// Keep the test control client's command channel open so login submissions succeed.
     open_commands: bool,
     disable_reauth: bool,
-    /// The start-up logout signal; set, the node-key expiry may fetch control's key over HTTP,
-    /// so it dials the hanging listener and waits.
-    startup_logout: Option<watch::Receiver<bool>>,
-    /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
-    /// start-up. The rig then does not wait for the runner to start.
+    /// The node-key expiry of a logout may fetch control's key over HTTP, so it dials the hanging
+    /// listener and waits.
+    expiry_dials: bool,
+    /// Hold the registration until the test sends: `true` lets it finish, `false` stops the
+    /// runner.
     hold: Option<(
         tokio::sync::oneshot::Receiver<bool>,
         tokio::sync::oneshot::Sender<()>,
     )>,
+    /// Run a real control client over these streams.
+    connect: Option<Connect>,
 }
+
+type Connect =
+    Box<dyn Fn() -> futures::future::BoxFuture<'static, tokio::io::DuplexStream> + Send + Sync>;
 
 impl Rig {
     async fn start() -> Self {
         Self::with(Setup::default()).await
+    }
+
+    /// Wait for a released registration to finish.
+    #[cfg(unix)]
+    async fn registered(&self) {
+        let mut state = self.state.clone();
+        state
+            .wait_for(|state| *state != DeviceState::Connecting)
+            .await
+            .unwrap();
     }
 
     async fn with(setup: Setup) -> Self {
@@ -267,12 +284,13 @@ impl Rig {
             server_url: server.parse().unwrap(),
             netmap_cache_dir: cache_dir.clone(),
             reauth_on_expiry: !setup.disable_reauth,
-            allow_http_key_fetch: setup.startup_logout.is_some(),
+            allow_http_key_fetch: setup.expiry_dials,
             ..ts_control::Config::default()
         };
         let unused = LoginGen::next();
-        let held = setup.hold.is_some();
-        let registered = if setup.open_commands {
+        let registered = if let Some(connect) = setup.connect {
+            ts_control::AsyncControlClient::start_over_for_test(&config, &env.keys, connect)
+        } else if setup.open_commands {
             ts_control::AsyncControlClient::unstarted_with_open_commands_for_test(
                 &config,
                 &env.keys,
@@ -303,9 +321,6 @@ impl Rig {
                 direct,
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
-                startup_logout: setup
-                    .startup_logout
-                    .unwrap_or_else(|| watch::channel(false).1),
                 registered: Some((registered.0, registered.1, registered.2, setup.hold)),
                 key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
                 health: crate::health::HealthTracker::new(),
@@ -313,13 +328,9 @@ impl Rig {
             kameo::mailbox::unbounded(),
         );
         let own = env.keys.node_keys.public;
-        let login = if held {
-            unused
-        } else {
-            runner.wait_for_startup().await;
-            assert!(runner.is_alive(), "the runner starts");
-            runner.ask(CurrentLogin).await.unwrap().0
-        };
+        runner.wait_for_startup().await;
+        assert!(runner.is_alive(), "the runner starts");
+        let login = runner.ask(CurrentLogin).await.unwrap().0;
         let rig = Self {
             runner,
             dataplane,
@@ -1513,18 +1524,15 @@ mod replay {
     /// expiry, which control here never answers: the tunnel is down while the expiry is pending.
     #[tokio::test]
     async fn a_start_up_logout_withdraws_the_replayed_peers_before_the_expiry() {
-        use futures::FutureExt as _;
-
         let _clock = test_clock::install(at(0));
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (logout_tx, startup_logout) = watch::channel(false);
         let rig = Rig::with(Setup {
             cache: Some(Box::new(|key| {
                 cache_with("start-up-logout", &self_json(&rfc3339(3600), key), PEER)
             })),
             hanging_lock: true,
-            startup_logout: Some(startup_logout),
+            expiry_dials: true,
             hold: Some((hold_rx, entered_tx)),
             ..Setup::default()
         })
@@ -1536,24 +1544,26 @@ mod replay {
             rig.env.derp_map.borrow().is_some(),
             "the cached DERP map is there while registration waits"
         );
+        let peer = rig.peer("p");
 
-        logout_tx.send_replace(true);
+        let logout = tokio::spawn({
+            let runner = rig.runner.clone();
+            async move { runner.ask(Logout).await.is_ok() }
+        });
         let mut withdrawn = false;
         for _ in 0..100 {
             rig.settle().await;
-            if rig.last().withdrawn {
+            if rig.last().peers.peers().is_empty() {
                 withdrawn = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(withdrawn, "the peers are withdrawn");
-        assert!(rig.down("p", 2).await);
         assert_eq!(*rig.env.derp_map.borrow(), None, "a logout forgets the map");
-        assert!(
-            rig.runner.wait_for_startup().now_or_never().is_none(),
-            "the expiry is still pending"
-        );
+        assert!(rig.held_id(peer, 2).await.key.is_none());
+        assert!(!logout.is_finished(), "the expiry is still pending");
+        logout.abort();
         drop(hold_tx);
     }
 
@@ -2200,7 +2210,7 @@ mod held {
         rig.settle().await;
         assert_eq!(rig.blocks().await, 1);
         release.send(true).unwrap();
-        rig.runner.wait_for_startup().await;
+        rig.registered().await;
         rig.settle().await;
         assert_eq!(rig.blocks().await, 1, "no second block");
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
@@ -2228,7 +2238,7 @@ mod held {
         let (release, hold) = tokio::sync::oneshot::channel();
         let rig = held_rig("started", hold).await;
         release.send(true).unwrap();
-        rig.runner.wait_for_startup().await;
+        rig.registered().await;
         tokio::time::advance(Duration::from_secs(71)).await;
         rig.settle().await;
         assert_eq!(rig.blocks().await, 1);
@@ -2264,7 +2274,7 @@ mod held {
         assert_eq!(rig.blocks().await, 1);
         let _stepped = test_clock::install(at(-500));
         release.send(true).unwrap();
-        rig.runner.wait_for_startup().await;
+        rig.registered().await;
         rig.settle().await;
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
         assert_eq!(rig.blocks().await, 1, "no second block");
@@ -2281,7 +2291,7 @@ mod held {
         let rig = held_rig("tied", hold).await;
         release.send(true).unwrap();
         tokio::time::advance(Duration::from_secs(71)).await;
-        rig.runner.wait_for_startup().await;
+        rig.registered().await;
         rig.settle().await;
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
@@ -2302,7 +2312,7 @@ mod held {
         // The wall clock is past the deadline; tokio's clock, which the wait sleeps on, is not.
         let _stepped = test_clock::install(at(100));
         release.send(true).unwrap();
-        rig.runner.wait_for_startup().await;
+        rig.registered().await;
         rig.settle().await;
         assert_eq!(rig.blocks().await, 1);
         assert_eq!(*rig.state.borrow(), DeviceState::Expired);
@@ -2448,4 +2458,61 @@ async fn unlock_after_expiry(omitted_self: bool) {
         1,
         "already-blocked backend must not publish a second Block"
     );
+}
+
+/// A hostname and routes set through the runner's mailbox while the first registration dials are in
+/// the request that goes out when the connection is made (Go stores them in `Direct` and `doLogin`
+/// reads them, `control/controlclient/auto.go:681-705`, `direct.go:651`).
+#[tokio::test]
+async fn a_setting_made_while_the_node_registers_is_in_the_next_request() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (control, taken) = tokio::io::duplex(64 * 1024);
+    let (connected, connect) = tokio::sync::oneshot::channel::<()>();
+    let first = std::sync::Mutex::new(Some((taken, connect)));
+    let (_hold, held) = tokio::sync::oneshot::channel();
+    let rig = Rig::with(Setup {
+        connect: Some(Box::new(move || {
+            let first = first.lock().unwrap().take();
+            Box::pin(async move {
+                let Some((stream, connect)) = first else {
+                    return std::future::pending().await;
+                };
+                connect.await.unwrap();
+                stream
+            })
+        })),
+        hold: Some((held, tokio::sync::oneshot::channel().0)),
+        ..Setup::default()
+    })
+    .await;
+    rig.runner
+        .ask(SetHostname {
+            hostname: "renamed-while-registering".into(),
+        })
+        .await
+        .unwrap();
+    rig.runner
+        .ask(SetAdvertiseRoutes {
+            routes: vec!["198.51.100.0/24".parse().unwrap()],
+        })
+        .await
+        .unwrap();
+    connected.send(()).unwrap();
+
+    // The request's JSON goes out as it is, in the data of an HTTP/2 stream.
+    let mut control = control;
+    let mut sent = Vec::new();
+    let both = async {
+        loop {
+            assert_ne!(control.read_buf(&mut sent).await.unwrap(), 0);
+            let text = String::from_utf8_lossy(&sent);
+            if text.contains("renamed-while-registering") && text.contains("198.51.100.0/24") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the registration carries the hostname and the routes");
 }

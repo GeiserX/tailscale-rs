@@ -373,7 +373,7 @@ pub async fn handle_ping(
     // Go posts to `PingRequest.URL` as sent (`feature/c2n/c2n.go`), query included. This posts
     // over the Noise connection to control, so only the path and query are taken from it.
     let ping_response_url = noise_url(control_url, &ping_request.url)?;
-    tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
+    tracing::trace!(?c2n_response, "posting c2n response");
     let response = http2_client
         .post(&ping_response_url, None, c2n_response.into())
         .await?;

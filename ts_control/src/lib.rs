@@ -181,7 +181,9 @@ pub use ts_control_serde::{AUDIT_NODE_DISCONNECT, AuditLogRequest, ClientAuditAc
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum Error {
     /// A machine was not authorized by control to join tailnet; authorize via the supplied URL.
-    #[error("machine was not authorized by control to join tailnet, authorize at {0}")]
+    ///
+    /// Whoever has the URL can approve this node, so the text of the error does not show it.
+    #[error("machine was not authorized by control to join tailnet; a person has to authorize it")]
     MachineNotAuthorized(url::Url),
 
     /// A machine is not yet authorized and control offered **no** interactive auth URL — it is
@@ -199,7 +201,7 @@ pub enum Error {
     InvalidConfig(#[from] ConfigError),
 
     /// The user supplied an invalid URL.
-    #[error("invalid URL: {0}")]
+    #[error("invalid URL: {}", origin(.0))]
     InvalidUrl(url::Url),
 
     /// Control rejected registration with a specific reason (e.g. a bad/expired/unknown auth key).
@@ -230,7 +232,23 @@ pub enum Error {
     Internal(InternalErrorKind, Operation),
 }
 
+/// `url` without anything that can be a secret, for a log line or an error text: its scheme, host
+/// and port. A user name, a password, a path and a query stay out.
+pub(crate) fn origin(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
 impl Error {
+    /// This error's text for a log line, without the text that control sent. Control chooses that
+    /// text, and it can quote a login URL.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::Registration(_) => "control rejected registration".into(),
+            Self::RateLimited(rle) => format!("rate limited (retry after {:?})", rle.retry_after),
+            error => error.to_string(),
+        }
+    }
+
     #[cfg_attr(not(feature = "async_tokio"), expect(dead_code))]
     pub(crate) fn io_error(err: std::io::Error, op: Operation) -> Self {
         if crate::is_network_error(&err) {

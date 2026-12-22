@@ -32,7 +32,9 @@ use crate::{
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
         ping::{PingDedupe, handle_ping},
-        register::{LoginAnswer, RegistrationError, register_login},
+        register::{
+            LoginAnswer, RegistrationError, SIGNATURE_DEMAND, register_login, register_once,
+        },
         status::{
             AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
             FoldCursor, LoginGen, MapChange, MapUpdate, Outbox, Persist, STATUS_CHANNEL, SessionId,
@@ -295,17 +297,7 @@ impl AsyncControlClient {
         )
         .await?;
 
-        crate::tokio::register(
-            config,
-            &CarriedNodeState::default(),
-            control_url,
-            auth_key,
-            followup,
-            node_keys,
-            &[],
-            &h2_client,
-        )
-        .await?;
+        register_once(config, auth_key, followup, node_keys, &h2_client).await?;
 
         Ok(())
     }
@@ -318,9 +310,12 @@ impl AsyncControlClient {
     /// it. The caller records both before it calls this, so the first status it receives already
     /// matches what it accepts.
     ///
+    /// An expired node key fails with [`InternalErrorKind::NodeKeyExpired`](crate::InternalErrorKind)
+    /// and a demand for a re-signed key with [`Error::Registration`]: this call makes no other key.
+    ///
     /// The run loop ends when every [`ControlHandle`] is gone, when the [`StatusReceiver`] is
     /// dropped, or when this client is dropped.
-    #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
+    #[tracing::instrument(skip_all, fields(control_url = %crate::origin(&config.server_url)))]
     pub async fn start_registered(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
@@ -329,50 +324,69 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
-        let control_url = &config.server_url;
-        let connector = Connector::dial(config, node_keys);
-        let h2_client = connector.connect().await?;
+        let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
+        let h2_client = params.connector.connect().await?;
         tracing::info!("connected to control, registering");
-        crate::tokio::register(
-            config,
-            &CarriedNodeState::default(),
-            control_url,
-            auth_key,
-            None,
-            node_keys,
-            &[],
-            &h2_client,
-        )
-        .await?;
+        register_once(config, auth_key, None, node_keys, &h2_client).await?;
         tracing::info!("registered, starting the map poll");
 
-        // One writer for the life of the client, across map polls: a resumed map session continues
-        // the netmap it holds. `None` when the embedder configured no cache directory.
-        let netmap_cache = config
-            .netmap_cache_dir
-            .as_ref()
-            .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir)));
-        let (client_loop, handle, statuses, sideband) = ClientLoop::new(LoopParams {
-            config: config.clone(),
-            keys: node_keys.clone(),
-            auth_key: auth_key.map(ToOwned::to_owned),
-            epoch,
-            login_gen,
-            connector,
-            netmap_cache: netmap_cache.clone(),
-        });
+        Ok(Self::spawn(ClientLoop::new(params)))
+    }
+
+    /// Start the client's run loop and have the loop register this node, as Go's `NewNoStart`,
+    /// `Start` and `Login` do (`control/controlclient/auto.go:178`, `:209`, `:752`). It returns at
+    /// once.
+    ///
+    /// The loop registers until control authorizes the node, as `authRoutine` does
+    /// (`auto.go:314-425`), and reports each result as an [`AuthOutcome`] under `login_gen`. It
+    /// follows a login URL, waits out a rate limit, and tries again after every other error, a
+    /// rejected auth key included (`auto.go:356-375`). The wait between two tries grows to 30 s, Go's
+    /// maximum, and Go's random factor then makes it 15 to 45 s. [`AuthKind::Rejected`] tells the
+    /// caller, who can stop the client. The map poll starts after the first success. A value set
+    /// through the [`ControlHandle`] meanwhile goes into the next register request.
+    ///
+    /// Fails only for a configuration that no retry can fix.
+    pub fn start(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        auth_key: Option<&str>,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> Result<(Self, StatusReceiver, Sideband), Error> {
+        config.validate()?;
+        let url = &config.server_url;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(Error::InvalidUrl(url.clone()));
+        }
+        let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
+        let mut started = ClientLoop::new(params);
+        started.0.register_first();
+        Ok(Self::spawn(started))
+    }
+
+    /// Run `client_loop` in a task that ends with the client.
+    fn spawn(
+        (client_loop, handle, statuses, sideband): (
+            ClientLoop,
+            ControlHandle,
+            StatusReceiver,
+            Sideband,
+        ),
+    ) -> (Self, StatusReceiver, Sideband) {
+        let base_url = client_loop.shared.config.server_url.clone();
+        let netmap_cache = client_loop.shared.netmap_cache.clone();
         let mut tasks = JoinSet::new();
         tasks.spawn(client_loop.run());
-        Ok((
+        (
             Self {
-                base_url: control_url.clone(),
+                base_url,
                 handle,
                 netmap_cache,
                 _tasks: tasks,
             },
             statuses,
             sideband,
-        ))
+        )
     }
 
     /// A client as [`start_registered`](Self::start_registered) returns it, with no control: no
@@ -405,6 +419,33 @@ impl AsyncControlClient {
             statuses,
             sideband,
         )
+    }
+
+    /// [`start`](Self::start) over the streams `connect` makes, each an HTTP/2 connection to
+    /// control, instead of dialing. For other crates' tests of what reaches control. Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn start_over_for_test<S>(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        connect: impl Fn() -> BoxFuture<'static, S> + Send + Sync + 'static,
+    ) -> (Self, StatusReceiver, Sideband)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut params =
+            LoopParams::new(config, node_keys, None, Epoch::initial(), LoginGen::next());
+        params.connector = Connector::Fake(Arc::new(move || {
+            let stream = connect();
+            Box::pin(async move {
+                ts_http_util::http2::connect(stream.await)
+                    .await
+                    .map_err(|_| Error::NetworkError(crate::Operation::ConnectToControlServer))
+            })
+        }));
+        let mut started = ClientLoop::new(params);
+        started.0.register_first();
+        Self::spawn(started)
     }
 
     /// Like [`unstarted_for_test`](Self::unstarted_for_test), but keeps the unpolled `ClientLoop`
@@ -466,7 +507,7 @@ impl AsyncControlClient {
     /// no login pending, or by the first status of a new epoch (a logout). It is updated as the
     /// statuses are read for the stream, at most one response ahead of its reader, and also after
     /// the stream is dropped.
-    #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
+    #[tracing::instrument(skip_all, fields(control_url = %crate::origin(&config.server_url)))]
     pub async fn connect(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
@@ -998,6 +1039,13 @@ impl ControlBackoff {
         self.n = 0;
     }
 
+    /// The delay after a failed login. Go counts the failure before it computes the delay
+    /// (`util/backoff/backoff.go:82-91`), so the first one is not zero either.
+    fn next_login_delay(&mut self, rng: &mut impl rand::RngExt) -> core::time::Duration {
+        self.n = self.n.max(1);
+        self.next_delay(rng)
+    }
+
     /// The next backoff delay, advancing the counter. `n²·10ms` capped at [`MAP_BACKOFF_MAX`], then
     /// scaled by a random factor in `[0.5, 1.5)` (matching Go's `rand.Float64()+0.5`).
     fn next_delay(&mut self, rng: &mut impl rand::RngExt) -> core::time::Duration {
@@ -1073,7 +1121,7 @@ pub(super) enum Connector {
         /// Go's `Direct.serverNoiseKey` (`control/controlclient/direct.go:682-699,1719-1740`).
         control_key: Arc<ControlKeyCache>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     Fake(Arc<dyn Fn() -> BoxFuture<'static, Result<Http2<BytesBody>, Error>> + Send + Sync>),
 }
 
@@ -1104,7 +1152,7 @@ impl Connector {
                     .full_connect_next(control_url, machine_keys, *allow_http_key_fetch)
                     .await
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             Self::Fake(connect) => connect().await,
         }
     }
@@ -1118,7 +1166,7 @@ impl Connector {
                     *current = plan.clone();
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             Self::Fake(_) => {}
         }
     }
@@ -1150,14 +1198,16 @@ fn map_frames(
             if epoch.replace(st.epoch).is_some_and(|e| e != st.epoch) {
                 auth_url_tx.send_if_modified(|current| current.take().is_some());
             }
-            if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
+            let auth = st.auth.map(|auth| auth.kind);
+            if let Some(AuthKind::Url(url)) = auth {
                 auth_url_tx.send_if_modified(|current| {
                     let changed = current.as_ref() != Some(&url);
                     *current = Some(url);
                     changed
                 });
-            } else if st.logged_in {
-                // Logged in with no login pending: a URL shown before is stale.
+            } else if st.logged_in || matches!(auth, Some(AuthKind::UrlGone)) {
+                // Logged in with no login pending, or control consumed the URL: one shown before
+                // is stale.
                 auth_url_tx.send_if_modified(|current| current.take().is_some());
             }
             if let Some(map) = st.map {
@@ -1183,6 +1233,32 @@ pub(super) struct LoopParams {
     pub(super) netmap_cache: Option<NetmapCacheWriter>,
 }
 
+impl LoopParams {
+    fn new(
+        config: &crate::Config,
+        node_keys: &ts_keys::NodeState,
+        auth_key: Option<&str>,
+        epoch: Epoch,
+        login_gen: LoginGen,
+    ) -> Self {
+        Self {
+            config: config.clone(),
+            keys: node_keys.clone(),
+            auth_key: auth_key.map(ToOwned::to_owned),
+            epoch,
+            login_gen,
+            connector: Connector::dial(config, node_keys),
+            // One writer for the life of the client, across map polls: a resumed map session
+            // continues the netmap it holds. `None` when the embedder configured no cache
+            // directory.
+            netmap_cache: config
+                .netmap_cache_dir
+                .as_ref()
+                .map(|dir| NetmapCacheWriter::new(NetmapCache::new(dir))),
+        }
+    }
+}
+
 /// What every map attempt shares with the loop.
 struct Shared {
     config: crate::Config,
@@ -1196,6 +1272,12 @@ struct Shared {
 /// of the map poll. Reconnects can also report a URL or approval wait, but never make a key.
 #[derive(Debug, Default)]
 struct Goal {
+    /// The client's first registration ([`AsyncControlClient::start`]). A rejection does not end
+    /// it. It sends the start-up key and never makes one, where Go's makes one on `NodeKeyExpired`
+    /// (`direct.go:536-547`). Before the first netmap the node does not know whether Tailnet Lock
+    /// is on, and it cannot re-sign a new key yet, so the lock could shut a new key out. An
+    /// expired key and a signature demand are reported as such, and no map poll starts.
+    first: bool,
     url: Option<Url>,
     /// Go `tryingNewKey`: sent to control, but never used by a poll until committed.
     trial: Option<ts_keys::NodeKeyPair>,
@@ -1210,10 +1292,6 @@ fn install_trial(keys: &mut ts_keys::NodeState, trial: ts_keys::NodeKeyPair) {
     keys.old_node_key = Some(keys.node_keys.public);
     keys.node_keys = trial;
 }
-
-/// Why a signature demand ends the goal until live re-signing exists.
-const SIGNATURE_DEMAND: &str =
-    "control asked for a re-signed node key, which this client cannot do";
 
 type LoginResult = Result<(Http2<BytesBody>, LoginAnswer), RegistrationError>;
 
@@ -1244,8 +1322,10 @@ impl AuthMachine {
                 self.goal.get_or_insert_default();
                 AuthKind::NeedsMachineApproval
             }
+            Err(RegistrationError::FollowupGone) => AuthKind::UrlGone,
             Err(RegistrationError::Rejected(reason)) => {
-                self.goal = None;
+                // Go retries a rejected registration too (`auto.go:366-374`).
+                self.goal.take_if(|goal| !goal.first);
                 AuthKind::Rejected(reason)
             }
             Err(e) => AuthKind::Failed(AuthFailure {
@@ -1617,6 +1697,16 @@ impl ClientLoop {
         (client_loop, handle, StatusReceiver(status_rx), sideband)
     }
 
+    /// Begin the first registration, before [`run`](Self::run).
+    fn register_first(&mut self) {
+        self.auth.logged_in = false;
+        self.auth.goal = Some(Goal {
+            first: true,
+            ..Goal::default()
+        });
+        self.start_login(None, core::time::Duration::ZERO);
+    }
+
     pub(super) async fn run(mut self) {
         loop {
             // Commands: everything queued now, at most a queue's worth, before this iteration's
@@ -1785,6 +1875,7 @@ impl ClientLoop {
                 self.auth.login_gen = login_gen;
                 let trial = flags.new_node_key.then(ts_keys::NodeKeyPair::new);
                 self.auth.goal = Some(Goal {
+                    first: false,
                     url: None,
                     made_key: trial.is_some(),
                     guard,
@@ -1948,8 +2039,15 @@ impl ClientLoop {
         let Some(goal) = self.auth.goal.as_mut() else {
             return;
         };
+        // Control refuses the only key a first registration has, so the login at the old URL cannot
+        // end well either. The next request asks anew.
+        if goal.first && matches!(answer, Ok((_, LoginAnswer::Expired | LoginAnswer::Demand))) {
+            goal.url = None;
+        }
         let result = match answer {
-            Ok((conn, LoginAnswer::Expired)) if goal.url.is_none() && !goal.made_key => {
+            Ok((conn, LoginAnswer::Expired))
+                if goal.url.is_none() && !goal.made_key && !goal.first =>
+            {
                 // Go `doLoginOrRegen` (`direct.go:536-547`). Remember this key before the
                 // second call so a timeout or transport failure cannot regenerate again.
                 goal.trial = Some(ts_keys::NodeKeyPair::new());
@@ -1995,15 +2093,18 @@ impl ClientLoop {
             }
             Err(e) => Err(e),
         };
+        let first = self.auth.goal.as_ref().is_some_and(|goal| goal.first);
         let delay = match &result {
             Err(RegistrationError::RateLimited(rle)) => rle.wait(),
+            // Nothing changes until an admin acts.
+            Err(RegistrationError::MachineNotAuthorized(None)) if first => APPROVAL_POLL,
             Err(RegistrationError::MachineNotAuthorized(Some(url)))
                 if self.auth.goal.as_ref().and_then(|g| g.url.as_ref()) != Some(url) =>
             {
                 self.m.login_backoff.reset();
                 core::time::Duration::ZERO
             }
-            Err(_) => self.m.login_backoff.next_delay(&mut rand::rng()),
+            Err(_) => self.m.login_backoff.next_login_delay(&mut rand::rng()),
             Ok(()) => core::time::Duration::ZERO,
         };
         if let Some(outcome) = self.auth.on_registered(result) {
@@ -2163,12 +2264,12 @@ impl ClientLoop {
             ),
             Err(Error::RateLimited(rle)) => tracing::warn!(
                 routine = "mapRoutine",
-                error = %rle,
+                retry_after = ?rle.retry_after,
                 wait = ?delay,
                 "control rate-limited the map poll; waiting the delay it asked for"
             ),
             Err(e) => tracing::error!(
-                error = %e,
+                error = %e.for_log(),
                 backoff_ms = delay.as_millis() as u64,
                 "netmap stream failed, attempting restart"
             ),
@@ -2445,7 +2546,7 @@ impl ClientLoop {
             }
             Err(e) => {
                 let delay = lite.backoff.next_delay(&mut rand::rng());
-                tracing::warn!(error = %e, ?delay, "map update failed; retrying");
+                tracing::warn!(error = %e.for_log(), ?delay, "map update failed; retrying");
                 lite.pending = true;
                 lite.retry = Some(Box::pin(tokio::time::sleep(delay)));
             }
@@ -2465,6 +2566,9 @@ pub(super) fn go_zero_time() -> chrono::DateTime<chrono::Utc> {
 /// each request (the map request's two-minute watchdog, c2n's one minute to handle and one to
 /// reply).
 const SIDE_REQUEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
+
+/// How often the first registration asks again while the node waits for an admin's approval.
+const APPROVAL_POLL: core::time::Duration = core::time::Duration::from_secs(5);
 
 /// How many statuses one iteration hands to the channel before it does other work.
 const DELIVERY_BUDGET: usize = 4;
@@ -2605,7 +2709,7 @@ fn update_retry_deadline(rle: &RateLimitError) -> tokio::time::Instant {
     let wait = rle.wait();
     tracing::warn!(
         routine = "updateRoutine",
-        error = %rle,
+        retry_after = ?rle.retry_after,
         ?wait,
         "control rate-limited a map update; sending the current state after the delay"
     );

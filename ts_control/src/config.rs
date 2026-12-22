@@ -1110,7 +1110,7 @@ impl Debug for Config {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Config")
             .field("hostname", &self.hostname)
-            .field("server_url", &self.server_url.as_str())
+            .field("server_url", &crate::origin(&self.server_url))
             .field("client_name", &self.client_name)
             .finish()
     }
@@ -1226,6 +1226,45 @@ mod tests {
 
     fn v6(s: &str) -> ipnet::IpNet {
         ipnet::IpNet::V6(s.parse().unwrap())
+    }
+
+    /// A control URL can carry a user name and a password. Neither the configuration's debug text nor
+    /// an error shows them.
+    #[test]
+    fn no_text_shows_the_credentials_of_a_control_url() {
+        let url: url::Url = "https://user:hunter2@control.example:8443/a/visit-me?key=hunter3"
+            .parse()
+            .unwrap();
+        let shown = "https://control.example:8443";
+        let config = Config {
+            server_url: url.clone(),
+            ..Default::default()
+        };
+        for text in [
+            format!("{config:?}"),
+            crate::Error::InvalidUrl(url.clone()).to_string(),
+        ] {
+            assert!(text.contains(shown), "{text}");
+            for secret in ["user", "hunter2", "visit-me", "hunter3"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        let login = crate::Error::MachineNotAuthorized(url).to_string();
+        assert!(!login.contains("control.example"), "{login}");
+    }
+
+    /// Control chooses the text of a refusal and of a rate limit, so a log line leaves it out.
+    #[test]
+    fn a_log_line_leaves_out_the_text_control_sent() {
+        let limit = crate::RateLimitError::new(core::time::Duration::from_secs(3), "text");
+        assert_eq!(
+            crate::Error::Registration("text".into()).for_log(),
+            "control rejected registration"
+        );
+        assert_eq!(
+            crate::Error::RateLimited(limit).for_log(),
+            "rate limited (retry after 3s)"
+        );
     }
 
     #[test]

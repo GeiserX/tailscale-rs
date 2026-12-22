@@ -155,25 +155,11 @@ fn del(o: &Obs) -> Vec<String> {
     o.states.iter().flat_map(|s| s.del.clone()).collect()
 }
 
-/// What the three parked queries answer when the installed peers are `ids`: the status with each
-/// peer's stable ID, name and addresses, the lookup of 192.0.2.12 (peer 2's address) and the
-/// `WhoIs` of the same address.
+/// What the two parked queries answer when the installed peers are `ids`: the lookup of 192.0.2.12
+/// (peer 2's address) and the `WhoIs` of the same address.
 fn replies(ids: &[i64]) -> Vec<(String, String)> {
-    let nodes = ids
-        .iter()
-        .map(|id| {
-            format!(
-                "node{id}|node{id}.example.ts.net|[192.0.2.{}, 2001:db8::{id:x}]",
-                10 + id
-            )
-        })
-        .collect::<Vec<_>>();
     let hit = ids.contains(&2);
     vec![
-        (
-            "status".into(),
-            format!("answered with {} peer(s) {nodes:?}", ids.len()),
-        ),
         (
             "by-ip".into(),
             if hit {

@@ -53,12 +53,13 @@ defmodule Tailscale.Test do
   end
 
   # Without the ACME client in the binding, every certificate and so every Funnel listener is refused
-  # at once. With it, the call waits for control, which is needed to publish the DNS record.
-  test "the binding can obtain certificates" do
+  # as unimplemented. With it, the node looks at its certificate domains, and before the first netmap
+  # it has none.
+  test "the binding has the client that obtains certificates" do
     {:ok, dev} = offline_device()
-    issuing = Task.async(fn -> Tailscale.get_certificate(dev, "node.example.ts.net") end)
-    assert Task.yield(issuing, 1_000) == nil
-    Task.shutdown(issuing, :brutal_kill)
+
+    assert {:error, reason} = Tailscale.get_certificate(dev, "node.example.ts.net")
+    assert reason =~ "is not one of this node's certificate domains"
   end
 
   # A Funnel or Service listener needs a tailnet: before the first netmap these calls wait for one,

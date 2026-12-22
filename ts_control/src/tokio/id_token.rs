@@ -172,7 +172,7 @@ pub(crate) async fn fetch_id_token_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/id-token")?;
 
-    tracing::debug!(url = %url.as_str(), "requesting id token from control");
+    tracing::debug!(control_url = %crate::origin(control_url), "requesting id token from control");
 
     let response = http2_conn
         .post(

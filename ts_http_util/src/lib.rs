@@ -200,7 +200,7 @@ async fn dial_tcp(url: &url::Url, route: Route) -> Result<TcpStream, Error> {
         Route::System => ts_netns::connect_tcp_host(host, port).await,
     }
     .map_err(|e| {
-        tracing::error!(error = %e, %url, "dialing tcp");
+        tracing::error!(error = %e, url = %url.origin().ascii_serialization(), "dialing tcp");
         Error::Io
     })?;
 
@@ -214,7 +214,7 @@ async fn dial_tls(
 ) -> Result<ts_tls_util::TlsStream<TcpStream>, Error> {
     let server_name = ts_tls_util::server_name(url)
         .ok_or_else(|| {
-            tracing::error!(%url, "parsing server name");
+            tracing::error!(url = %url.origin().ascii_serialization(), "parsing server name");
             Error::InvalidInput
         })?
         .to_owned();

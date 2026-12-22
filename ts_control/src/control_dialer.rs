@@ -321,7 +321,7 @@ impl ControlDialer {
 
     /// Race every candidate of the plan through [`complete_connection`], falling back to
     /// the configured hostname only when no candidate succeeds.
-    #[tracing::instrument(skip_all, fields(control_url = %url))]
+    #[tracing::instrument(skip_all, fields(control_url = %crate::origin(url)))]
     pub async fn full_connect_next(
         &mut self,
         url: &Url,

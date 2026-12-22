@@ -176,7 +176,7 @@ pub(crate) async fn tka_sync_offer_with(
 
     let body = serde_json::to_string(&offer)?;
     let url = control_url.join("machine/tka/sync/offer")?;
-    tracing::debug!(url = %url.as_str(), "TKA sync/offer to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA sync/offer to control");
 
     let response = http2_conn
         .get_with_body(
@@ -231,7 +231,7 @@ pub(crate) async fn tka_sync_send_with(
 
     let body = serde_json::to_string(&send)?;
     let url = control_url.join("machine/tka/sync/send")?;
-    tracing::debug!(url = %url.as_str(), "TKA sync/send to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA sync/send to control");
 
     let response = http2_conn
         .get_with_body(
@@ -290,7 +290,7 @@ pub(crate) async fn tka_bootstrap_with(
     };
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/bootstrap")?;
-    tracing::debug!(url = %url.as_str(), "TKA bootstrap to control");
+    tracing::debug!(control_url = %crate::origin(control_url), "TKA bootstrap to control");
 
     let response = http2_conn
         .get_with_body(

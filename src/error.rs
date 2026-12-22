@@ -57,6 +57,12 @@ pub enum Error {
     #[error("the state directory is in use by another node")]
     ProfileBusy,
 
+    /// The node has no netmap, and none can come until something else happens first: a person logs
+    /// in, an admin approves the node, or a failing registration succeeds.
+    /// [`Device::watch_state`](crate::Device::watch_state) says which one.
+    #[error("the node is not connected to its tailnet")]
+    NotConnected,
+
     /// The caller supplied an invalid or unsupported configuration.
     #[error("invalid configuration: {0}")]
     InvalidConfig(#[from] ts_control::ConfigError),
@@ -173,6 +179,7 @@ impl From<ts_runtime::Error> for Error {
     fn from(value: ts_runtime::Error) -> Self {
         match value.kind {
             ts_runtime::ErrorKind::Timeout => Error::Timeout,
+            ts_runtime::ErrorKind::RegistrationRefused => Error::NotConnected,
             ts_runtime::ErrorKind::ActorGone
             | ts_runtime::ErrorKind::MailboxFull
             | ts_runtime::ErrorKind::ReplyErr => Error::Internal(InternalErrorKind::Actor),

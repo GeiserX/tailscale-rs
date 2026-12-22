@@ -240,7 +240,7 @@ pub(crate) async fn logout_with(
     let body = serde_json::to_string(&logout_req)?;
     let url = control_url.join("machine/register")?;
 
-    tracing::debug!(url = %url.as_str(), "logging out (expiring node key) via control");
+    tracing::debug!(control_url = %crate::origin(control_url), "logging out (expiring node key) via control");
 
     let response = http2_conn
         .post(

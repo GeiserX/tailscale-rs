@@ -148,9 +148,6 @@ pub(crate) struct MajorLinkChange;
 pub struct Runtime {
     /// Reference to the control actor.
     pub control: ActorRef<ControlRunner>,
-    /// Ends the control runner's start-up when [`logout`](Self::logout) is called before the node
-    /// came up.
-    startup_logout: watch::Sender<bool>,
     dataplane: ActorRef<DataplaneActor>,
     /// Reference to the direct (disco/UDP underlay) manager, retained so [`Runtime::rebind`] can
     /// ask it to re-bind the underlay socket on a network/link change.
@@ -806,7 +803,6 @@ impl Runtime {
             )));
         }
 
-        let startup_logout = watch::Sender::new(false);
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -824,7 +820,6 @@ impl Runtime {
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
                 health: health.clone(),
-                startup_logout: startup_logout.subscribe(),
                 #[cfg(test)]
                 registered: None,
             },
@@ -893,7 +888,6 @@ impl Runtime {
 
         Ok(Self {
             control,
-            startup_logout,
             dataplane,
             direct,
             peer_tracker: peer_tracker.downgrade(),
@@ -1215,30 +1209,12 @@ impl Runtime {
     /// Combines the self node held by the control runner with the peer set held by the peer
     /// tracker. Mirrors tsnet's `LocalClient::Status`.
     ///
-    /// Waits for the first netmap, with one exception: while the first registration waits for a
-    /// person or an admin, there may be no netmap for a long time, so this answers at once with
-    /// [`Status::state`], [`Status::tun`] and [`Status::health`] alone.
+    /// Answers at once in every [`DeviceState`], as Go does (`LocalBackend.Status`,
+    /// `ipn/ipnlocal/local.go:1310`). Before the first netmap there is no self node in it, and no
+    /// peers but those of a cached netmap.
     pub async fn status(&self) -> Result<Status, Error> {
-        use futures::FutureExt;
-
-        let state = self.device_state();
         let tun = self.netstack.is_none();
-        if matches!(
-            state,
-            DeviceState::NeedsLogin(_) | DeviceState::NeedsMachineAuth
-        ) && self.control.wait_for_startup().now_or_never().is_none()
-        {
-            return Ok(Status {
-                backend_state: BackendState::new(&state, false),
-                state,
-                tun,
-                health: self.health.strings(),
-                client_version: self.status_client_version(),
-                ..Default::default()
-            });
-        }
-
-        let self_node_domain = self.control.ask(control_runner::SelfNode).await?;
+        let self_node_domain = self.current_self_node().await?;
 
         let tracker = self.peer_tracker.upgrade().ok_or(Error {
             kind: ErrorKind::ActorGone,
@@ -1255,7 +1231,6 @@ impl Runtime {
         let counted = self.dataplane.ask(dataplane::EnginePeers).await;
         status::join_traffic(&mut peers_with_ids, &counted.unwrap_or_default());
 
-        // Read again: the wait for the first netmap ends as the state changes.
         let state = self.device_state();
         let backend_state = BackendState::new(&state, usable);
         let grants = self.cap_grants_rx.borrow().clone();
@@ -1303,6 +1278,13 @@ impl Runtime {
                 facts,
             )
         })
+    }
+
+    /// The self node of the last netmap, without waiting for the first one.
+    async fn current_self_node(&self) -> Result<Option<ts_control::Node>, Error> {
+        let cell = self.control.ask(control_runner::WatchSelfNode).await?;
+        let node = cell.borrow().clone();
+        Ok(node)
     }
 
     /// The WireGuard engine's byte counts, peers with a handshake and DERP connections (Go
@@ -1443,8 +1425,7 @@ impl Runtime {
     pub async fn file_targets(&self) -> Result<Vec<FileTarget>, Error> {
         // Node-level gate: this node must hold the file-sharing capability (Taildrop enabled by the
         // admin). Read it off the self node's cap map, like Go's `hasCapFileSharing()`.
-        let self_node = self.control.ask(control_runner::SelfNode).await?;
-        let Some(self_node) = self_node else {
+        let Some(self_node) = self.current_self_node().await? else {
             return Ok(Vec::new()); // no netmap yet
         };
         if !self_node.can_share_files() {
@@ -1548,7 +1529,6 @@ impl Runtime {
         &self,
         src: ts_control::NodeId,
     ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
-        self.web_client_ready()?;
         let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
         tokio::time::timeout(
             ts_control::WEB_CLIENT_INIT_TIMEOUT,
@@ -1599,7 +1579,6 @@ impl Runtime {
         id: String,
         timeout: core::time::Duration,
     ) -> Result<ts_control::WebClientAuthResponse, ts_control::WebClientError> {
-        self.web_client_ready()?;
         let bound = ts_control::clamp_web_client_wait_timeout(timeout);
         let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
         tokio::time::timeout(
@@ -1616,37 +1595,16 @@ impl Runtime {
         .map_err(flatten_web_client_send_err)
     }
 
-    /// Registration runs in the control runner's start-up, which handles no message and can last
-    /// as long as control is away. A request queued behind it could only time out.
-    fn web_client_ready(&self) -> Result<(), ts_control::WebClientError> {
-        use futures::FutureExt;
-
-        self.control
-            .wait_for_startup()
-            .now_or_never()
-            .ok_or(ts_control::WebClientError::NoSelfNode)
-    }
-
     /// Submit a login for a registered device. An interactive start may
-    /// reuse a recent URL. A plain login always replaces the previous goal.
+    /// reuse a recent URL. A plain login always replaces the previous goal. During the first
+    /// registration this fails with [`Starting`](control_runner::LoginError::Starting).
     pub async fn login(
         &self,
         flags: ts_control::LoginFlags,
         resume: bool,
     ) -> Result<control_runner::LoginProgress, control_runner::LoginError> {
         use control_runner::LoginError;
-        use futures::FutureExt;
 
-        // Registration can wait indefinitely for a user in on_start. Never
-        // queue a second login behind it that would run after approval.
-        // Running and Expired can already be visible just before on_start returns.
-        if !matches!(
-            self.device_state(),
-            DeviceState::Running | DeviceState::Expired
-        ) && self.control.wait_for_startup().now_or_never().is_none()
-        {
-            return Err(LoginError::Starting);
-        }
         self.control
             .ask(control_runner::Login { flags, resume })
             .await
@@ -1672,31 +1630,9 @@ impl Runtime {
     /// send failure (actor shutdown / mailbox closed) is surfaced as
     /// [`ts_control::LogoutError::NetworkError`].
     ///
-    /// A logout before the node came up (registration still retrying, or the session bring-up
-    /// still waiting) stops the start-up and sends the node-key expiry directly, as Go `Logout`
-    /// cancels its auth routine and calls `TryLogout` (`control/controlclient/auto.go:856-880`).
-    /// The result is that expiry's.
+    /// A logout during the first registration ends it, and expires the start-up node key, which
+    /// control may already hold (Go `control/controlclient/auto.go:856-880`).
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
-        use control_runner::ControlRunnerError::LoggedOut;
-        use futures::FutureExt;
-        use kameo::error::HookError;
-
-        if self.control.wait_for_startup().now_or_never().is_none() {
-            self.startup_logout.send_replace(true);
-        }
-        // Also read when start-up has ended: an earlier logout may have ended it, and its caller
-        // may not have waited for the result.
-        let stopped = self
-            .control
-            .wait_for_startup_with_result(|result| match result {
-                Ok(()) => None,
-                Err(HookError::Error(LoggedOut(expired))) => Some(expired.clone()),
-                Err(_) => Some(Err(ts_control::LogoutError::NetworkError)),
-            })
-            .await;
-        if let Some(expired) = stopped {
-            return expired;
-        }
         self.control
             .ask(control_runner::Logout)
             .await
@@ -2017,17 +1953,34 @@ impl Runtime {
         self.whois_any(Some(proto), addr).await
     }
 
-    async fn whois_any(
+    /// Ask the peer tracker for a node by name, address, route or key. A lookup that comes before
+    /// the first netmap waits for it. It fails with [`ErrorKind::RegistrationRefused`] while control
+    /// refuses this node's credentials, because no netmap can come then.
+    pub async fn lookup<M>(
         &self,
-        proto: Option<WhoIsProto>,
-        addr: core::net::SocketAddr,
-    ) -> Result<Option<WhoIs>, Error> {
+        lookup: M,
+    ) -> Result<<<PeerTracker as kameo::message::Message<M>>::Reply as kameo::Reply>::Ok, Error>
+    where
+        M: Send + 'static,
+        PeerTracker: kameo::message::Message<M>,
+    {
         let tracker = self.peer_tracker.upgrade().ok_or(Error {
             kind: ErrorKind::ActorGone,
             target_actor: None,
             message_ty: None,
         })?;
-        let whois = self.proxy_map.whois(&tracker, proto, addr).await?;
+        peer_tracker::lookup(&tracker, self.state_rx.clone(), lookup).await
+    }
+
+    async fn whois_any(
+        &self,
+        proto: Option<WhoIsProto>,
+        addr: core::net::SocketAddr,
+    ) -> Result<Option<WhoIs>, Error> {
+        let whois = self
+            .proxy_map
+            .whois(|whois| self.lookup(whois), proto, addr)
+            .await?;
         self.with_cap_map(whois).await
     }
 
@@ -2040,16 +1993,7 @@ impl Runtime {
         &self,
         key: ts_keys::NodePublicKey,
     ) -> Result<Option<WhoIs>, Error> {
-        let whois = self
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error {
-                kind: ErrorKind::ActorGone,
-                target_actor: None,
-                message_ty: None,
-            })?
-            .ask(peer_tracker::WhoisNodeKey { key })
-            .await?;
+        let whois = self.lookup(peer_tracker::WhoisNodeKey { key }).await?;
         self.with_cap_map(whois).await
     }
 
@@ -2063,7 +2007,7 @@ impl Runtime {
         // The updater retains grants even when the active filter denies all. Go installs
         // a filter with no grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726).
         if !self.env.block_incoming
-            && let Some(self_node) = self.control.ask(control_runner::SelfNode).await?
+            && let Some(self_node) = self.current_self_node().await?
             && self.invalid_filter_rx.borrow().is_none()
         {
             let grants = self.cap_grants_rx.borrow();
@@ -2085,16 +2029,10 @@ impl Runtime {
         &self,
         dst: core::net::IpAddr,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
-        let peer_tracker = self.peer_tracker.upgrade().ok_or(Error {
-            kind: ErrorKind::ActorGone,
-            target_actor: None,
-            message_ty: None,
-        })?;
-
         // Resolve the tailnet IP to its node, then to its disco key. No node / no disco key ⇒ no
         // direct path is possible (a peer with no disco key can only be reached via DERP).
-        let Some(node) = peer_tracker
-            .ask(peer_tracker::PeerByTailnetIp { ip: dst })
+        let Some(node) = self
+            .lookup(peer_tracker::PeerByTailnetIp { ip: dst })
             .await?
         else {
             return Ok(None);
@@ -2684,10 +2622,12 @@ impl Runtime {
     /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
     /// - `NetworkUnreachable` — control unreachable. **Transient**: the runner keeps registering
     ///   with backoff and reaches `Running` once control can be reached.
-    /// - `Timeout` — no settled state within `timeout`.
+    /// - `KeyExpired`: control says that the start-up key is no longer valid. **Permanent**. A key that
+    ///   expires later shows in [`watch_state`](Self::watch_state).
+    /// - `LoggedOut`: a [`logout`](Self::logout) ended the registration. **Permanent** for this
+    ///   runtime.
+    /// - `Timeout`: no settled state within `timeout`.
     ///
-    /// `KeyExpired` is not produced by this initial wait (a node key expires only *after* it has
-    /// come up); observe post-registration expiry via [`watch_state`](Self::watch_state).
     /// `timeout` of `None` waits indefinitely for a settled state.
     pub async fn wait_until_running(
         &self,
@@ -2715,6 +2655,9 @@ impl Runtime {
     /// the watcher discards pending notifications and closes. [`recv`](IpnBusWatcher::recv)
     /// reports lag once before closure. [`next`](IpnBusWatcher::next) returns `None` for
     /// both overflow and shutdown.
+    ///
+    /// This does not wait for control. A watcher that subscribes during the first registration
+    /// gets the state and the login URL, as in Go (`ipn/ipnlocal/local.go:3989-4013`).
     pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
         // The peer-set cell lives on the peer-tracker actor; obtain a receiver the same way
         // `watch_netmap` does. State + shutdown cells are held here.
@@ -4554,9 +4497,6 @@ mod tests {
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = profile_dir("status-login");
         let mut runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
-        let waits = tokio::time::timeout(Duration::from_millis(300), runtime.status())
-            .await
-            .is_err();
         let url: url::Url = "https://login.example.com/a/1".parse().unwrap();
         let (_state, state_rx) = watch::channel(DeviceState::NeedsLogin(url.clone()));
         runtime.state_rx = state_rx;
@@ -4566,11 +4506,337 @@ mod tests {
             .await;
         std::fs::remove_dir_all(&dir).ok();
 
-        assert!(waits, "a node that is still connecting has no status yet");
         let status = status.expect("an answer at once").expect("a status");
         assert_eq!(status.state.auth_url(), Some(&url));
         assert_eq!(status.backend_state, BackendState::NeedsLogin);
         assert_eq!(status.self_node, None);
+    }
+
+    /// Go registers a bus watcher under its own lock, never behind the login
+    /// (`ipn/ipnlocal/local.go:3989-4013`). A watcher that subscribes while the first registration
+    /// waits gets the state and the login URL at once, then the changes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bus_watcher_sees_the_login_url_during_the_first_registration() {
+        // Control never answers, so the registration stays in progress.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("bus-login");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let url: url::Url = "https://login.example.com/a/1".parse().unwrap();
+        let reported = async |kind| {
+            let report = control_runner::FirstAuthForTest(kind);
+            runtime.control.ask(report).await.unwrap();
+        };
+        let watcher = async || {
+            let mut watcher = runtime
+                .watch_ipn_bus(NotifyWatchOpt::INITIAL_STATE)
+                .await
+                .expect("a watcher");
+            let first = watcher.next().await.expect("the initial state");
+            (watcher, first)
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut early, connecting) = watcher().await;
+            assert_eq!(connecting.state, Some(DeviceState::Connecting));
+            reported(ts_control::AuthKind::Url(url.clone())).await;
+            let change = early.next().await.expect("the login");
+            assert_eq!(change.browse_to_url, Some(url.clone()));
+            // A follow-up that fails leaves the URL up, for new watchers too.
+            let offline = ts_control::Error::NetworkError(ts_control::Operation::Registration);
+            reported(ts_control::AuthKind::Failed(ts_control::AuthFailure {
+                error: Arc::new(offline),
+            }))
+            .await;
+            let (_watcher, first) = watcher().await;
+            // Control has used the URL up: a new watcher is not sent there.
+            reported(ts_control::AuthKind::UrlGone).await;
+            let (_watcher, gone) = watcher().await;
+            assert_eq!(gone.state, Some(DeviceState::Connecting));
+            assert_eq!(gone.browse_to_url, None);
+            let gone = early.next().await.expect("the withdrawal");
+            assert_eq!(gone.state, Some(DeviceState::Connecting));
+            reported(ts_control::AuthKind::NeedsMachineApproval).await;
+            (first, early.next().await.expect("the next state"))
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (first, next) = seen.expect("the watcher does not wait for the registration");
+        assert_eq!(first.state, Some(DeviceState::NeedsLogin(url.clone())));
+        assert_eq!(first.browse_to_url, Some(url));
+        assert_eq!(next.state, Some(DeviceState::NeedsMachineAuth));
+    }
+
+    /// Control offers a login URL and then refuses the key: the device says so, instead of sending a
+    /// person to a URL that no longer helps. A lost connection on the next try does not hide it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_key_replaces_the_login_url_and_outlasts_a_lost_connection() {
+        use ts_control::{AuthFailure, AuthKind, Error, InternalErrorKind, Operation};
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("refused-key");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let expired = Error::Internal(InternalErrorKind::NodeKeyExpired, Operation::Registration);
+        let failed = |error| {
+            AuthKind::Failed(AuthFailure {
+                error: Arc::new(error),
+            })
+        };
+        let mut states = Vec::new();
+        for kind in [
+            AuthKind::Url("https://login.example/x".parse().unwrap()),
+            failed(expired),
+            failed(Error::NetworkError(Operation::Registration)),
+        ] {
+            let report = control_runner::FirstAuthForTest(kind);
+            runtime.control.ask(report).await.unwrap();
+            states.push(runtime.device_state());
+        }
+        let waited = runtime.wait_until_running(None).await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(matches!(states[0], DeviceState::NeedsLogin(_)));
+        let expired = DeviceState::Failed(RegistrationError::KeyExpired);
+        assert_eq!(states[1..], [expired.clone(), expired]);
+        assert_eq!(waited, Err(RegistrationError::KeyExpired));
+    }
+
+    /// No netmap comes while control refuses the key, so every lookup that needs one ends: by
+    /// address, node key, name and route, both the waiting ones and the later ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_key_ends_every_lookup() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("refused-lookups");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let ip = core::net::IpAddr::from([100, 64, 0, 7]);
+        let key = ts_keys::NodeState::generate().node_keys.public;
+        let name = || peer_tracker::PeerByName {
+            name: "peer".into(),
+        };
+        let route = || peer_tracker::PeerByAcceptedRoute { ip };
+        let lookups = async || {
+            let (address, key, path, name, route) = tokio::join!(
+                runtime.whois((ip, 80).into()),
+                runtime.whois_node_key(key),
+                runtime.direct_path(ip),
+                runtime.lookup(name()),
+                runtime.lookup(route()),
+            );
+            [
+                address.map(drop),
+                key.map(drop),
+                path.map(drop),
+                name.map(drop),
+                route.map(drop),
+            ]
+            .map(|answer| answer.map_err(|error| error.kind))
+        };
+        let mut waiting = Box::pin(lookups());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let kind = ts_control::AuthKind::Rejected("invalid key".into());
+        let report = control_runner::FirstAuthForTest(kind);
+        runtime.control.ask(report).await.unwrap();
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            (waiting.await, lookups().await)
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let refused = [Err(ErrorKind::RegistrationRefused); 5];
+        let (waited, later) = answers.expect("no lookup waits");
+        assert_eq!(waited, refused);
+        assert_eq!(later, refused);
+    }
+
+    /// The calls that read the self node do not wait for the first registration. A route check has
+    /// nothing to probe, and a ping ends with its own timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_route_check_answers_during_the_first_registration() {
+        // Control never answers, so the registration stays in progress.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("route-check");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let peer = "100.64.0.7".parse().unwrap();
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                runtime.route_check_probe(Some(Duration::ZERO)).await,
+                runtime.file_targets().await.map(|targets| targets.len()),
+                runtime.ping_disco(peer, Duration::from_millis(20)).await,
+                runtime
+                    .watch_ipn_bus(NotifyWatchOpt::empty())
+                    .await
+                    .map(drop),
+            )
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let (route_check, targets, ping, watcher) = answers.expect("no call waits");
+        assert!(matches!(route_check, Ok(None)), "{route_check:?}");
+        assert_eq!(targets, Ok(0));
+        assert_eq!(ping, Ok(None));
+        assert!(watcher.is_ok());
+    }
+
+    /// A logout between the registration and the first netmap ends the calls that wait for that
+    /// netmap: the ones that wait already and the later ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logout_answers_whoever_waits_for_the_first_netmap() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("logout-no-map");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let registered = control_runner::FirstAuthForTest(ts_control::AuthKind::Succeeded);
+        runtime.control.ask(registered).await.unwrap();
+        let mut node = Box::pin(async { runtime.control.ask(control_runner::SelfNode).await });
+        assert!(futures::poll!(&mut node).is_pending());
+        let state = runtime.control.ask(control_runner::CurrentTkaStatus);
+        state.await.unwrap();
+        assert!(futures::poll!(&mut node).is_pending());
+
+        // The logout itself waits on control; it takes effect at once.
+        let mut logout = Box::pin(runtime.logout());
+        assert!(futures::poll!(&mut logout).is_pending());
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            let later = runtime.control.ask(control_runner::Ipv4);
+            (node.await.unwrap(), later.await.unwrap())
+        })
+        .await;
+        drop(logout);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(answers.expect("nobody waits"), (None, None));
+    }
+
+    /// A logout while the node registers answers everybody who waits for that registration: the
+    /// callers that wait already, those that come later, and a `wait_until_running` with no limit.
+    /// Nothing registers this runtime again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_logout_answers_whoever_waits_for_the_first_registration() {
+        // Control never answers, so the registration stays in progress.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("logout-waiters");
+        let runtime = Arc::new(runtime_at(silent.local_addr().unwrap(), &dir).await);
+        let mut node = Box::pin(async { runtime.control.ask(control_runner::SelfNode).await });
+        let mut running = Box::pin(runtime.wait_until_running(None));
+        assert!(futures::poll!(&mut node).is_pending());
+        assert!(futures::poll!(&mut running).is_pending());
+        // The actor has taken the first question once it answers this one.
+        runtime
+            .control
+            .ask(control_runner::CurrentTkaStatus)
+            .await
+            .unwrap();
+        assert!(futures::poll!(&mut node).is_pending());
+        // The expiry request waits on control. The logout itself takes effect at once.
+        let logout = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.logout().await }
+        });
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            let parked = (node.await.unwrap(), running.await);
+            let later = runtime.control.ask(control_runner::Ipv4).await.unwrap();
+            (parked, later, runtime.wait_until_running(None).await)
+        })
+        .await;
+        logout.abort();
+        drop(logout.await);
+        let control = runtime.control.clone();
+        drop(runtime);
+        control.wait_for_shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let ((node, running), later, again) = answers.expect("nobody waits after the logout");
+        assert_eq!((node, later), (None, None));
+        let logged_out = Err(RegistrationError::LoggedOut);
+        assert_eq!((running, again), (logged_out.clone(), logged_out));
+    }
+
+    /// Go's `Auto` stores what a program sets and its `LocalBackend` answers from what it knows,
+    /// while `authRoutine` registers (`control/controlclient/auto.go:314`, `:681-705`). None of
+    /// these waits for a control that never answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_are_answered_during_the_first_registration() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("answers");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let answers = tokio::time::timeout(Duration::from_secs(5), async {
+            runtime.set_hostname("renamed".into()).await.unwrap();
+            runtime
+                .set_advertise_routes(vec!["192.0.2.0/24".parse().unwrap()])
+                .await
+                .unwrap();
+            runtime.set_relay_server_port(Some(0)).await.unwrap();
+            let status = runtime.status().await.unwrap();
+            assert_eq!(status.state, DeviceState::Connecting);
+            assert_eq!(status.self_node, None);
+            assert!(runtime.file_targets().await.unwrap().is_empty());
+            assert!(runtime.derp_map().await.unwrap().is_none());
+            assert!(runtime.tka_log(1).await.unwrap().is_empty());
+            let control = &runtime.control;
+            let report = control.ask(control_runner::Netcheck).await.unwrap();
+            assert_eq!(report.preferred_derp, None);
+            assert!(
+                control
+                    .ask(control_runner::DnsConfig)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                control
+                    .ask(control_runner::CertDomains)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let login = runtime.login(Default::default(), false).await;
+            assert_eq!(login.unwrap_err(), control_runner::LoginError::Starting);
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        answers.expect("no request waits for the registration");
+    }
+
+    /// The self node and its addresses wait for the first netmap only while one is on its way: a
+    /// registration that fails, or waits for a person or an admin, answers `None` at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_self_node_is_not_awaited_behind_a_failing_registration() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let dir = profile_dir("self-node");
+        let runtime = runtime_at(refused, &dir).await;
+        let answers = tokio::time::timeout(Duration::from_secs(10), async {
+            (
+                runtime.control.ask(control_runner::SelfNode).await.unwrap(),
+                runtime.control.ask(control_runner::Ipv4).await.unwrap(),
+                runtime.control.ask(control_runner::Ipv6).await.unwrap(),
+            )
+        })
+        .await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(answers.expect("no wait"), (None, None, None));
     }
 
     /// Review 93 R1-B2: a runtime shut down while its registration waits on control (here a
@@ -4875,51 +5141,6 @@ mod tests {
         runtime
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
-    }
-
-    /// The result of the logout that ended start-up is still there for a later one, when the first
-    /// caller did not wait for it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_later_logout_reads_the_result_of_the_one_that_ended_start_up() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        // Answers every request with a body that is no control key, a different error from the
-        // `NetworkError` a stopped runner reports.
-        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = control.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            while let Ok((mut conn, _)) = control.accept().await {
-                tokio::spawn(async move {
-                    let mut request = [0; 4096];
-                    if matches!(conn.read(&mut request).await, Ok(n) if n > 0) {
-                        let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nnope";
-                        conn.write_all(reply).await.ok();
-                    }
-                });
-            }
-        });
-        let config = ts_control::Config {
-            server_url: format!("http://{addr}").parse().unwrap(),
-            allow_http_key_fetch: true,
-            disable_port_mapper: true,
-            ..Default::default()
-        };
-        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
-            .await
-            .expect("the runtime starts");
-
-        let logout = || tokio::time::timeout(Duration::from_secs(10), runtime.logout());
-        let first = logout().await.expect("the first logout ends");
-        assert!(
-            matches!(first, Err(ts_control::LogoutError::Internal(_))),
-            "{first:?}"
-        );
-        assert_eq!(logout().await.expect("the second logout ends"), first);
-
-        runtime
-            .graceful_shutdown(Some(Duration::from_secs(5)))
-            .await;
-        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

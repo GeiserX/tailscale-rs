@@ -567,23 +567,29 @@ impl Device {
     }
 
     /// Get this [`Device`]'s IPv4 tailnet address.
+    ///
+    /// Waits for the first netmap while the node comes up. Fails with [`Error::NotConnected`] when
+    /// that needs a login, an admin's approval or a registration that keeps failing.
     pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
         self.runtime
             .control
             .ask(ts_runtime::control_runner::Ipv4)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::NotConnected)
     }
 
     /// Get this [`Device`]'s IPv6 tailnet address.
+    ///
+    /// Waits for the first netmap while the node comes up. Fails with [`Error::NotConnected`] when
+    /// that needs a login, an admin's approval or a registration that keeps failing.
     pub async fn ipv6_addr(&self) -> Result<Ipv6Addr, Error> {
         self.runtime
             .control
             .ask(ts_runtime::control_runner::Ipv6)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::NotConnected)
     }
 
     /// This node's tailnet IPv4 and (when provisioned) IPv6 addresses as a pair — the Rust analog of
@@ -941,7 +947,7 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
         if me.borrow().is_none() {
-            return Err(Error::Internal(InternalErrorKind::Actor));
+            return Err(Error::NotConnected);
         }
         let peer_tracker = self.runtime.peer_tracker.clone();
         let resolve: loopback::Resolver = std::sync::Arc::new(move |name: String| {
@@ -986,14 +992,14 @@ impl Device {
         ))
     }
 
-    /// Get our node info.
+    /// Get our node info. Waits and fails like [`ipv4_addr`](Self::ipv4_addr).
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime
             .control
             .ask(ts_runtime::control_runner::SelfNode)
             .await
             .map_err(ts_runtime::Error::from)?
-            .ok_or(Error::Internal(InternalErrorKind::Actor))
+            .ok_or(Error::NotConnected)
     }
 
     /// The host facts this node advertises to control in every register and map request: Go
@@ -1184,32 +1190,23 @@ impl Device {
     }
 
     /// Look up a peer by name.
+    ///
+    /// Waits for the first netmap while the node comes up. Fails with [`Error::NotConnected`] while
+    /// control refuses this node's credentials.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
-        let pt = self
-            .runtime
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-
-        pt.ask(ts_runtime::peer_tracker::PeerByName {
-            name: name.to_string(),
-        })
-        .await
-        .map_err(ts_runtime::Error::from)
-        .map_err(Into::into)
+        self.runtime
+            .lookup(ts_runtime::peer_tracker::PeerByName {
+                name: name.to_string(),
+            })
+            .await
+            .map_err(Into::into)
     }
 
-    /// Look up a peer by ip.
+    /// Look up a peer by ip. Waits and fails like [`peer_by_name`](Self::peer_by_name).
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
-        let pt = self
-            .runtime
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-
-        pt.ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
+        self.runtime
+            .lookup(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
             .await
-            .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
     }
 
@@ -1237,16 +1234,12 @@ impl Device {
     /// `accept_routes` setting — analogous to the Go client's informational `PrimaryRoutes`. It is
     /// not a reachability oracle: with `accept_routes` off, the dataplane will not actually route
     /// to (or accept return traffic from) advertised subnet routes even if this returns a peer.
+    ///
+    /// Waits and fails like [`peer_by_name`](Self::peer_by_name).
     pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
-        let pt = self
-            .runtime
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
-
-        pt.ask(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })
+        self.runtime
+            .lookup(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })
             .await
-            .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
     }
 
@@ -1451,8 +1444,8 @@ impl Device {
     /// Combines what this node is doing ([`Status::state`]) with its own entry, its peers, its
     /// tailnet and the users in it. Go's byte counts and last-handshake times are not tracked here.
     ///
-    /// Waits for the first netmap, with one exception: while the first registration waits for a
-    /// person or an admin, it answers at once, and [`DeviceState::auth_url`] has the URL to visit.
+    /// Answers at once in every [`DeviceState`]. Before the first netmap there is no self node in
+    /// it. While a person has to log in, [`DeviceState::auth_url`] has the URL to visit.
     pub async fn status(&self) -> Result<Status, Error> {
         self.runtime.status().await.map_err(Into::into)
     }
@@ -2380,12 +2373,14 @@ impl Device {
     ///   The runner keeps retrying. Watch for a new map via [`watch_state`](Self::watch_state).
     /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient**: the runtime
     ///   keeps registering with backoff and reaches `Running` once control can be reached.
+    /// - [`KeyExpired`](RegistrationError::KeyExpired): control says that the start-up key is no
+    ///   good; **permanent**.
+    /// - [`LoggedOut`](RegistrationError::LoggedOut): [`logout`](Self::logout) was called before
+    ///   control had authorized the node; **permanent**. Only a new device logs in again.
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits
     ///   indefinitely).
     ///
-    /// [`KeyExpired`](RegistrationError::KeyExpired) is not produced here (a key expires only after
-    /// the node is up); observe it via [`watch_state`](Self::watch_state). Use
-    /// [`RegistrationError::is_permanent`] to branch "re-pair" vs. "retry / drive login".
+    /// Use [`RegistrationError::is_permanent`] to branch "re-pair" vs. "retry / drive login".
     pub async fn wait_until_running(
         &self,
         timeout: Option<Duration>,

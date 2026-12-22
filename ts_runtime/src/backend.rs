@@ -20,26 +20,27 @@ use crate::{
     control_runner::{LOG_TARGET, LoginProgress, accepts},
 };
 
-/// What a start-up registration attempt reported before the control client exists.
+/// What the client's first registration reported before it succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartupEvent {
-    /// Control asks for interactive authorization at this URL (the registration loop keeps the
-    /// first URL of a follow-up attempt).
+    /// Control asks for interactive authorization at this URL.
     Url(url::Url),
+    /// The URL is used up: control asks for nothing until the client has registered again.
+    UrlGone,
     /// The node is registered but waits for an admin's approval, with no URL to open.
     Approval,
-    /// Registration or the session bring-up failed; the runner backs off and tries again.
+    /// Registration failed; the client backs off and tries again.
     Failed(RegistrationError),
 }
 
-/// Where the runner is in bringing up its control client.
+/// Where the client's first registration is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Phase {
     /// Registering; the last thing the registration loop reported, if anything.
     Registering(Option<Registering>),
-    /// The client is started and reports through statuses.
+    /// Control authorized the node.
     Registered,
-    /// The last start-up attempt failed; the next one is pending.
+    /// The last start-up attempt failed and the next one is pending, or a logout ended them.
     Failed(RegistrationError),
 }
 
@@ -208,6 +209,12 @@ impl Backend {
                 self.phase = Phase::Registering(Some(Registering::Url(url)));
                 self.publish_if_modified();
             }
+            StartupEvent::UrlGone => {
+                if !self.refused() {
+                    self.phase = Phase::Registering(None);
+                    self.publish_if_modified();
+                }
+            }
             StartupEvent::Approval => {
                 self.phase = Phase::Registering(Some(Registering::Approval));
                 self.publish_replace();
@@ -215,20 +222,36 @@ impl Backend {
             StartupEvent::Failed(reason) => {
                 // Registration retries after a failure, so the same reason can repeat on every
                 // attempt; watchers hear of it once.
-                self.phase = Phase::Failed(reason);
-                self.publish_if_modified();
+                if reason.is_permanent() || !self.refused() {
+                    self.phase = Phase::Failed(reason);
+                    self.publish_if_modified();
+                }
             }
         }
     }
 
-    /// The control client is started under `epoch` and the goal `login_gen`: the node is up
-    /// until a status says otherwise. Publishes the state, then the epoch.
-    pub(crate) fn on_registered(&mut self, epoch: Epoch, login_gen: LoginGen) {
-        self.phase = Phase::Registered;
+    /// Whether the last answer control gave about this node's credentials refused them. A network or
+    /// HTTP error, or a login URL that ran out, says nothing about them, so the refusal stands.
+    fn refused(&self) -> bool {
+        matches!(&self.phase, Phase::Failed(reason) if reason.is_permanent())
+    }
+
+    /// The control client is started under `epoch` and registers for the goal `login_gen`.
+    pub(crate) fn on_started(&mut self, epoch: Epoch, login_gen: LoginGen) {
         self.epoch = epoch;
         self.current_login = Some(login_gen);
-        self.publish_replace();
         self.epoch_cell.send_replace(epoch);
+    }
+
+    /// Whether the client's first registration has not succeeded yet.
+    pub(crate) fn registering(&self) -> bool {
+        !matches!(self.phase, Phase::Registered)
+    }
+
+    /// The first registration succeeded: the node is up until a status says otherwise.
+    pub(crate) fn on_registered(&mut self) {
+        self.phase = Phase::Registered;
+        self.publish_replace();
     }
 
     /// Whether `st` is accepted: produced in the current epoch and, for a login result,
@@ -284,7 +307,7 @@ impl Backend {
     /// not a completed login (Go ipn/ipnlocal/local.go:2045-2048).
     pub(crate) fn login_event(&mut self, kind: &AuthKind) {
         let terminal = matches!(kind, AuthKind::Succeeded | AuthKind::Rejected(_));
-        if terminal || matches!(kind, AuthKind::NeedsMachineApproval) {
+        if terminal || matches!(kind, AuthKind::NeedsMachineApproval | AuthKind::UrlGone) {
             self.auth_url = None;
             self.publish_if_modified();
         }
@@ -402,7 +425,8 @@ impl Backend {
 
     /// Log out: `submit` hands the logout under the next epoch to the client. Unless the
     /// queue is full, the epoch moves (the cell first) and no login goal is current any more.
-    /// The device state does not change.
+    /// The device state changes only during the first registration, which has failed for good:
+    /// nothing registers this device again, so whoever waits for it is told.
     pub(crate) fn logout<F>(
         &mut self,
         submit: impl FnOnce(Epoch) -> Result<F, SubmitError>,
@@ -428,6 +452,10 @@ impl Backend {
         self.epoch_cell.send_replace(epoch);
         self.current_login = None;
         self.login_events = None;
+        if self.registering() {
+            self.phase = Phase::Failed(RegistrationError::LoggedOut);
+            self.publish_if_modified();
+        }
     }
 }
 
@@ -467,7 +495,8 @@ mod tests {
     ) {
         let (mut b, mut rx, mut erx) = backend();
         let goal = LoginGen::next();
-        b.on_registered(Epoch::initial(), goal);
+        b.on_started(Epoch::initial(), goal);
+        b.on_registered();
         rx.mark_unchanged();
         erx.mark_unchanged();
         (b, rx, erx, goal)
@@ -565,6 +594,55 @@ mod tests {
         );
     }
 
+    /// A used-up URL is withdrawn at once, so nobody is sent to it, and the next failure shows.
+    #[test]
+    fn a_used_up_url_is_withdrawn() {
+        let visit = url("https://login.example/1");
+        let (mut b, mut rx, _) = backend();
+        b.on_startup(StartupEvent::Url(visit.clone()));
+        rx.mark_unchanged();
+        b.on_startup(StartupEvent::UrlGone);
+        assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
+
+        let (mut b, mut rx, ..) = registered();
+        b.on_auth_url(visit);
+        let progress = b.watch_login();
+        b.on_auth_url(url("https://login.example/2"));
+        rx.mark_unchanged();
+        b.login_event(&AuthKind::UrlGone);
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+        assert_eq!(*progress.borrow(), Some(AuthKind::UrlGone));
+        assert!(b.resume_login().is_none(), "no prompt to show again");
+        assert!(progress.has_changed().is_ok(), "the login goes on");
+    }
+
+    /// A logout ends a first registration for good, whatever it last reported, and tells whoever
+    /// waits for it without a limit.
+    #[tokio::test]
+    async fn a_logout_fails_the_first_registration() {
+        for before in [
+            None,
+            Some(StartupEvent::Url(url("https://login.example/1"))),
+            Some(StartupEvent::Approval),
+            Some(StartupEvent::Failed(RegistrationError::NetworkUnreachable)),
+        ] {
+            let (mut b, mut rx, _) = backend();
+            b.on_started(Epoch::initial(), LoginGen::next());
+            if let Some(event) = before {
+                b.on_startup(event);
+            }
+            rx.mark_unchanged();
+            let step = b.logout(Ok::<_, SubmitError>);
+            assert!(matches!(step, LogoutStep::Submitted(_)));
+            let failed = DeviceState::Failed(RegistrationError::LoggedOut);
+            assert_eq!(take(&mut rx), (failed, true));
+            assert_eq!(
+                crate::device_state::wait_for_running(rx, None).await,
+                Err(RegistrationError::LoggedOut)
+            );
+        }
+    }
+
     /// The started client publishes `Running` (also after a URL or an approval wait), then
     /// the epoch, each with a notification; the goal it was started under is the accepted one.
     #[test]
@@ -580,7 +658,8 @@ mod tests {
                 rx.mark_unchanged();
             }
             let goal = LoginGen::next();
-            b.on_registered(Epoch::initial(), goal);
+            b.on_started(Epoch::initial(), goal);
+            b.on_registered();
             assert_eq!(take(&mut rx), (DeviceState::Running, true));
             assert!(erx.has_changed().unwrap(), "the epoch is published");
             assert_eq!(*erx.borrow_and_update(), Epoch::initial());
@@ -638,7 +717,8 @@ mod tests {
         let (epoch, _) = watch::channel(Epoch::initial());
         let health = crate::health::HealthTracker::new();
         let mut b = Backend::new(state, epoch, health.clone());
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         rx.mark_unchanged();
 
         assert!(!health.is_unhealthy(crate::health::codes::NODE_REMOVED));
@@ -875,7 +955,8 @@ mod tests {
             !erx.has_changed().unwrap(),
             "no epoch before the client starts"
         );
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         seen.push(take(&mut rx));
         assert_eq!(
             seen,
@@ -899,7 +980,8 @@ mod tests {
         let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
         state.send_replace(DeviceState::Running);
         rx.mark_unchanged();
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
     }
 
@@ -923,6 +1005,48 @@ mod tests {
         assert_eq!(take(&mut rx), (DeviceState::Failed(rejected), true));
     }
 
+    /// A refusal of the key stays while the next tries fail for a reason that says nothing about the
+    /// key. An answer to the login, another refusal and a logout replace it.
+    #[test]
+    fn a_refusal_stays_until_control_answers_the_login() {
+        let refused = || RegistrationError::AuthRejected("invalid key".into());
+        let visit = url("https://login.example/1");
+        let answers = [
+            (
+                StartupEvent::Url(visit.clone()),
+                DeviceState::NeedsLogin(visit),
+            ),
+            (StartupEvent::Approval, DeviceState::NeedsMachineAuth),
+            (
+                StartupEvent::Failed(RegistrationError::KeyExpired),
+                DeviceState::Failed(RegistrationError::KeyExpired),
+            ),
+        ];
+        for (event, state) in answers {
+            let (mut b, mut rx, _) = backend();
+            b.on_startup(StartupEvent::Failed(refused()));
+            assert_eq!(take(&mut rx), (DeviceState::Failed(refused()), true));
+            for silent in [
+                StartupEvent::Failed(RegistrationError::NetworkUnreachable),
+                StartupEvent::UrlGone,
+            ] {
+                b.on_startup(silent.clone());
+                assert!(!rx.has_changed().unwrap(), "{silent:?}");
+                assert_eq!(b.project(), DeviceState::Failed(refused()), "{silent:?}");
+            }
+            b.on_startup(event);
+            assert_eq!(take(&mut rx), (state, true));
+        }
+
+        let (mut b, _rx, _) = backend();
+        b.on_startup(StartupEvent::Failed(refused()));
+        assert!(matches!(b.logout(|_| Ok(())), LogoutStep::Submitted(())));
+        assert_eq!(
+            b.project(),
+            DeviceState::Failed(RegistrationError::LoggedOut)
+        );
+    }
+
     /// Decisions read the backend, never the cell: a value written into the cell behind the
     /// backend's back changes no decision and is overwritten by the next publication.
     #[test]
@@ -930,7 +1054,8 @@ mod tests {
         let (state, mut rx) = watch::channel(DeviceState::Connecting);
         let (epoch, _) = watch::channel(Epoch::initial());
         let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         b.on_self_expiry();
         b.on_auto_login(expired_key());
 
@@ -959,7 +1084,8 @@ mod tests {
         assert!(!b.blocked(), "before a client");
         b.on_startup(StartupEvent::Url(url("https://login.example/1")));
         assert!(!b.blocked(), "a start-up URL");
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         assert!(!b.blocked());
 
         b.on_self_node(Some(expired_key()));
@@ -1027,7 +1153,8 @@ mod tests {
         let (mut b, mut rx, _) = backend();
         b.on_self_expiry();
         assert_eq!(take(&mut rx), (DeviceState::Connecting, false));
-        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_started(Epoch::initial(), LoginGen::next());
+        b.on_registered();
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
         assert!(b.blocked());
     }

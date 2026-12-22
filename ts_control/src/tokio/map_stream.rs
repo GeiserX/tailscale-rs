@@ -795,7 +795,7 @@ fn cap_grants(map_response: &MapResponse<'_>) -> Option<Vec<ts_packetfilter_stat
     Some(grants)
 }
 
-#[tracing::instrument(skip_all, fields(map_url = %url.as_str()))]
+#[tracing::instrument(skip_all, fields(control_url = %crate::origin(url)))]
 pub async fn send_map_request(
     map_request: MapRequest<'_>,
     url: &Url,
@@ -822,7 +822,11 @@ pub async fn send_map_request(
     // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`).
     if super::rate_limit::is_rate_limited_response(&resp) {
         let rle = super::rate_limit::parse_rate_limit_error(resp).await;
-        tracing::warn!(status = status.as_u16(), error = %rle, "control rate-limited the map request");
+        tracing::warn!(
+            status = status.as_u16(),
+            retry_after = ?rle.retry_after,
+            "control rate-limited the map request"
+        );
         return Err(MapStreamError::RateLimited(rle));
     }
 
