@@ -38,7 +38,10 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use futures_util::stream::{self, StreamExt as _};
-use tokio::{sync::Notify, task::JoinSet};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinSet,
+};
 use tokio_rustls::rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -480,9 +483,11 @@ pub struct CertCache {
     /// Per-domain async locks to deduplicate concurrent issuances (Go `e.lockDomain`,
     /// `feature/acme/cert.go:347-349`).
     domain_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Wakes the background renewal loop when a domain is registered or a handshake observes a
-    /// certificate past its renewal threshold.
-    wake: Notify,
+    /// Wakes every background renewal loop when a domain is registered or a handshake observes a
+    /// certificate past its renewal threshold. A version counter rather than a `Notify`: several
+    /// loops (one per node) can share one cache and each renews only its own domains, so a wake
+    /// must reach all of them. Each loop subscribes before it starts, so no wake is lost.
+    wake: watch::Sender<u64>,
     /// Maximum number of concurrent background renewals.
     max_concurrent_renewals: usize,
     /// How long a background renewal attempt waits for the per-domain lock.
@@ -523,7 +528,7 @@ impl CertCache {
             clock,
             state: RwLock::new(CacheState::default()),
             domain_locks: Mutex::new(BTreeMap::new()),
-            wake: Notify::new(),
+            wake: watch::Sender::new(0),
             max_concurrent_renewals: MAX_CONCURRENT_RENEWALS,
             renewal_timeout: RENEWAL_ATTEMPT_TIMEOUT,
         }
@@ -637,7 +642,7 @@ impl CertCache {
             }
         };
         if inserted {
-            self.wake.notify_one();
+            self.wake_loops();
         }
     }
 
@@ -659,7 +664,7 @@ impl CertCache {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             *state.watched.entry(domain.clone()).or_insert(0) += 1;
         }
-        self.wake.notify_one();
+        self.wake_loops();
         Ok(Arc::new(DomainCertResolver {
             domain,
             cache: Arc::clone(self),
@@ -791,6 +796,8 @@ impl CertCache {
         let cancel_flag = Arc::clone(&cancelled);
         let cancel_notify = Arc::new(Notify::new());
         let cancel_wait = Arc::clone(&cancel_notify);
+        // Subscribe before the task starts so a wake sent before its first wait is not lost.
+        let mut wake = self.wake.subscribe();
 
         let task = runtime.spawn(async move {
             let mut in_flight: JoinSet<()> = JoinSet::new();
@@ -847,7 +854,7 @@ impl CertCache {
                                 break;
                             }
                             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
-                            _ = cache.wake.notified() => {}
+                            _ = wake.changed() => {}
                             _ = tokio::time::sleep(delay) => {}
                         }
                     }
@@ -858,7 +865,7 @@ impl CertCache {
                                 break;
                             }
                             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
-                            _ = cache.wake.notified() => {}
+                            _ = wake.changed() => {}
                         }
                     }
                 }
@@ -913,7 +920,7 @@ impl CertCache {
             )
         };
         if should_wake {
-            self.wake.notify_one();
+            self.wake_loops();
         }
         cert
     }
@@ -1136,7 +1143,7 @@ impl CertCache {
             state.watched.contains_key(domain)
         };
         if should_wake {
-            self.wake.notify_one();
+            self.wake_loops();
         }
         Ok(())
     }
@@ -1213,7 +1220,12 @@ impl CertCache {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             state.renewing.remove(domain);
         }
-        self.wake.notify_one();
+        self.wake_loops();
+    }
+
+    /// Wake every renewal loop sharing this cache (Go `refresh.go` re-checks all domains).
+    fn wake_loops(&self) {
+        self.wake.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     fn domain_lock(&self, domain: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1955,6 +1967,65 @@ mod tests {
         loop_b.cancel();
     }
 
+    /// A registration wakes every idle loop on a shared cache, not just one: with a single-waiter
+    /// wake the non-owning loop could take it and the owner would sleep until its next refresh.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_wakes_the_owning_loop_when_two_are_idle() {
+        struct Owner {
+            inner: FakeIssuer,
+            domain: &'static str,
+            issued: std::sync::Mutex<Vec<String>>,
+        }
+        impl CertIssuer for Owner {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>>
+            {
+                self.issued.lock().unwrap().push(domain.to_string());
+                self.inner.issue(domain)
+            }
+            fn owns(&self, domain: &str) -> bool {
+                domain == self.domain
+            }
+        }
+        let (a, b) = ("a.tail.ts.net", "b.tail.ts.net");
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let owner = |domain| {
+            Arc::new(Owner {
+                inner: FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)),
+                domain,
+                issued: std::sync::Mutex::new(Vec::new()),
+            })
+        };
+        let (owner_a, owner_b) = (owner(a), owner(b));
+        cache.get_or_issue(b, None, owner_b.as_ref()).await.unwrap();
+
+        // Nothing is watched yet, so both loops park waiting for a wake (A first).
+        let mut loop_a = cache.spawn_renewal_loop(Arc::clone(&owner_a) as Arc<dyn CertIssuer>);
+        tokio::task::yield_now().await;
+        let mut loop_b = cache.spawn_renewal_loop(Arc::clone(&owner_b) as Arc<dyn CertIssuer>);
+        tokio::task::yield_now().await;
+
+        // B's certificate is due; registering its resolver must reach B's loop.
+        clock.advance(TimeDelta::days(61));
+        let _resolver = cache.resolver_for(b).unwrap();
+        for _ in 0..64 {
+            if owner_b.issued.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*owner_b.issued.lock().unwrap(), [b, b]);
+        assert!(owner_a.issued.lock().unwrap().is_empty());
+
+        loop_a.cancel();
+        loop_b.cancel();
+    }
     #[test]
     fn status_reports_not_yet_valid_when_clock_is_before_not_before() {
         let domain = "node.tail.ts.net";

@@ -1,4 +1,6 @@
 * **control:** `CertIssuer::owns` (default: every domain) lets a renewal loop skip domains its
   issuer cannot issue. Two runtimes that share one `CertCache` now each renew only the domains
   in their own `CertDomains`, with their own keys; before, either loop could renew the other's
-  domains and fail.
+  domains and fail. A registration or a due handshake now wakes every loop on the cache, so the
+  owning loop never misses the wake, and a wildcard belongs to a node only while control grants
+  it `dns-subdomain-resolve`.
