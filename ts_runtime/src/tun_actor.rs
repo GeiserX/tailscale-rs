@@ -237,6 +237,42 @@ struct HostGuard {
     /// The last desired [`ts_host_net::HostDns`] handed to [`Self::reconcile_dns`], kept so a
     /// major link change can re-apply it unconditionally (Go `e.lastDNSConfig`).
     last_desired_dns: Option<ts_host_net::HostDns>,
+    /// What the applied config leaves out, published as a health warning while it is in place.
+    dns_gaps: DnsGaps,
+}
+
+/// The parts of the tailnet's DNS config that this host does not get.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DnsGaps {
+    /// See [`ts_host_net::HostDns::drop_invalid_domains`].
+    invalid_domains: Vec<String>,
+    /// See [`unreachable_resolvers`].
+    unreachable_resolvers: Vec<String>,
+}
+
+impl DnsGaps {
+    fn warning(&self) -> Option<String> {
+        let mut gaps = Vec::new();
+        if !self.invalid_domains.is_empty() {
+            gaps.push(format!(
+                "skipped invalid domains {:?}",
+                self.invalid_domains
+            ));
+        }
+        if !self.unreachable_resolvers.is_empty() {
+            gaps.push(format!(
+                "cannot reach the DNS server {} through the tailnet, so this device keeps using its \
+                 own DNS server for names outside the tailnet",
+                self.unreachable_resolvers.join(" or ")
+            ));
+        }
+        (!gaps.is_empty()).then(|| {
+            format!(
+                "Tailscale failed to set the DNS configuration of your device: {}",
+                gaps.join("; ")
+            )
+        })
+    }
 }
 
 /// Which host DNS operation last failed and still needs a bounded-backoff retry.
@@ -255,6 +291,7 @@ impl HostGuard {
             host,
             last_applied_dns: None,
             last_desired_dns: None,
+            dns_gaps: DnsGaps::default(),
         }
     }
 
@@ -277,13 +314,21 @@ impl HostGuard {
     /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`). Passing an empty config
     /// withdraws host DNS. Returns `None` when `desired` is in place (or already applied), or the
     /// pending retry kind for the config that failed.
+    ///
+    /// `unreachable_resolvers` can change alone, so the warning about them is updated even then.
     fn reconcile_dns(
         &mut self,
         desired: ts_host_net::HostDns,
+        unreachable_resolvers: Vec<String>,
         dns_health_tx: &FailureTx,
     ) -> Option<PendingDnsRetry> {
+        let changed = self.dns_gaps.unreachable_resolvers != unreachable_resolvers;
+        self.dns_gaps.unreachable_resolvers = unreachable_resolvers;
         self.last_desired_dns = Some(desired.clone());
         if self.last_applied_dns.as_ref() == Some(&desired) {
+            if changed {
+                publish_failure(dns_health_tx, self.dns_gaps.warning());
+            }
             return None;
         }
         self.apply_dns_now(desired, dns_health_tx)
@@ -309,6 +354,7 @@ impl HostGuard {
             desired.search_domains.clear();
             desired.match_domains.clear();
             self.last_desired_dns = Some(desired.clone());
+            self.dns_gaps.unreachable_resolvers.clear();
         }
         self.apply_dns_now(desired, dns_health_tx)
     }
@@ -329,15 +375,8 @@ impl HostGuard {
         match self.host.apply_dns(&config) {
             Ok(()) => {
                 self.last_applied_dns = Some(desired);
-                publish_failure(
-                    dns_health_tx,
-                    (!skipped.is_empty()).then(|| {
-                        format!(
-                            "Tailscale failed to set the DNS configuration of your device: \
-                             skipped invalid domains {skipped:?}"
-                        )
-                    }),
-                );
+                self.dns_gaps.invalid_domains = skipped;
+                publish_failure(dns_health_tx, self.dns_gaps.warning());
                 None
             }
             Err(e) => {
@@ -776,21 +815,14 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
 
 /// Whether quad-100 must be the host's **primary** resolver rather than a split-DNS one.
 ///
-/// Ports when Go fills `DefaultResolvers` (v1.106.0 `ipn/ipnlocal/node_backend.go:1674-1730`),
-/// which `net/dns/manager.go:394-400` turns into quad-100 as the OS's only nameserver:
-///
-/// 1. The active exit node proxies DNS over peerAPI DoH (`node_backend.go:1674-1690`).
-/// 2. Control sends global resolvers (`node_backend.go:1695-1696`).
-/// 3. A WireGuard-only exit node advertises resolvers (`node_backend.go:1697-1701`).
-/// 4. An exit node is active and control sends fallback resolvers (`node_backend.go:1715-1729`).
+/// It must when there are [`default_resolvers`](crate::magic_dns::default_resolvers), which is when
+/// Go fills `DefaultResolvers`; `net/dns/manager.go:394-400` turns those into quad-100 as the OS's
+/// only nameserver.
 ///
 /// Unlike Go, it also asks whether quad-100 can answer every other name: through the exit node's
-/// DoH proxy, or over an IPv4 recursive upstream (`DnsView::route_for`) that the overlay routes
-/// (`routed`: the selected exit node's default route or an installed peer route covers it). The
-/// responder sends upstream queries only through the overlay, where Go's forwarder may use the
-/// host's own network; it drops non-UDP and IPv6 upstreams and does not use a WireGuard-only exit
-/// node's resolvers yet. A primary resolver that can only answer SERVFAIL would break every lookup
-/// on the host, so in those cases the host keeps its own resolver and quad-100 stays split.
+/// DoH proxy or over one of the default resolvers ([`can_reach`]). A primary resolver that can only
+/// answer SERVFAIL would break every lookup on the host, so otherwise the host keeps its own resolver
+/// and quad-100 stays split. [`unreachable_resolvers`] reports that.
 fn has_default_resolvers(
     dns: &ts_control::DnsConfig,
     exit_node: Option<&ts_control::Node>,
@@ -798,42 +830,80 @@ fn has_default_resolvers(
     routed: &dyn Fn(IpAddr) -> bool,
     view: Option<&DnsView>,
 ) -> bool {
-    let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
-    let go_default = exit_doh
-        || !dns.resolvers.is_empty()
-        || exit_node.is_some_and(|n| n.is_wireguard_only && !n.exit_node_dns_resolvers.is_empty())
-        || (exit_node.is_some() && !dns.fallback_resolvers.is_empty());
-    // The same list, in the same order, as `DnsView::route_for` recurses to.
-    let recursive = if dns.fallback_resolvers.is_empty() {
-        &dns.resolvers
-    } else {
-        &dns.fallback_resolvers
+    host_default_resolvers(dns, exit_node, view).is_some_and(|resolvers| {
+        resolvers.is_empty() || can_reach(resolvers, exit_node, enable_ipv6, routed, view)
+    })
+}
+
+/// The names of the default resolvers of the tailnet if this node can use none of them, so the
+/// host's own resolver stays in place of them.
+fn unreachable_resolvers(
+    dns: &ts_control::DnsConfig,
+    exit_node: Option<&ts_control::Node>,
+    enable_ipv6: bool,
+    routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
+) -> Vec<String> {
+    let resolvers = host_default_resolvers(dns, exit_node, view).unwrap_or_default();
+    if can_reach(resolvers, exit_node, enable_ipv6, routed, view) {
+        return Vec::new();
+    }
+    let name = |resolver: &ts_control::DnsResolver| match &resolver.transport {
+        ts_control::ResolverTransport::Udp(addr) if addr.port() == 53 => addr.ip().to_string(),
+        ts_control::ResolverTransport::Udp(addr) => addr.to_string(),
+        ts_control::ResolverTransport::Doh { url, .. }
+        | ts_control::ResolverTransport::Http(url)
+        | ts_control::ResolverTransport::Dot { url, .. } => url.clone(),
     };
-    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(view, recursive);
-    go_default
-        && (exit_doh
-            || scheduled.iter().any(|entry| match &entry.target {
-                crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
-                    if view.is_some() {
-                        // `plan_scheduled_upstreams(Some(view), ..)` already filtered
-                        // `dial_addrs` against the live view's `enable_ipv6` and exit node.
-                        !up.dial_addrs.is_empty()
+    resolvers.iter().map(name).collect()
+}
+
+fn host_default_resolvers<'a>(
+    dns: &'a ts_control::DnsConfig,
+    exit_node: Option<&ts_control::Node>,
+    view: Option<&DnsView>,
+) -> Option<&'a [ts_control::DnsResolver]> {
+    crate::magic_dns::default_resolvers(
+        dns,
+        exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some()),
+        exit_node.is_some() || view.is_some_and(DnsView::exit_node_is_selected),
+    )
+}
+
+/// Whether the responder can ask one of `resolvers`. It sends plain DNS only through the overlay, so
+/// `routed` must cover the address: the selected exit node's default route or an installed peer
+/// route. Go's forwarder may use the host's own network. Encrypted DNS also goes out of a host socket
+/// that bypasses the TUN, but not past an exit node.
+fn can_reach(
+    resolvers: &[ts_control::DnsResolver],
+    exit_node: Option<&ts_control::Node>,
+    enable_ipv6: bool,
+    routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
+) -> bool {
+    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(view, resolvers);
+    scheduled.iter().any(|entry| match &entry.target {
+        crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
+            if view.is_some() {
+                // `plan_scheduled_upstreams(Some(view), ..)` already filtered `dial_addrs` against
+                // the live view's `enable_ipv6` and exit node.
+                !up.dial_addrs.is_empty()
+            } else {
+                up.dial_addrs.iter().any(|target| {
+                    let ip = target.addr.ip();
+                    if routed(ip) {
+                        ip.is_ipv4() || enable_ipv6
                     } else {
-                        up.dial_addrs.iter().any(|target| {
-                            let ip = target.addr.ip();
-                            if routed(ip) {
-                                ip.is_ipv4() || enable_ipv6
-                            } else {
-                                exit_node.is_none()
-                            }
-                        })
+                        exit_node.is_none()
                     }
-                }
-                crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => {
-                    let ip = addr.ip();
-                    routed(ip) && (ip.is_ipv4() || enable_ipv6)
-                }
-            }))
+                })
+            }
+        }
+        crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => {
+            let ip = addr.ip();
+            routed(ip) && (ip.is_ipv4() || enable_ipv6)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -857,19 +927,20 @@ pub(crate) fn host_dns_from_dns_config(
 /// Translate the control DNS config into the host resolver programming for the TUN (the
 /// `ts_runtime` boundary, mirroring [`tun_config_from_control`]).
 ///
-/// When MagicDNS is enabled the host resolver is pointed at the MagicDNS service IP
+/// The host resolver is pointed at the MagicDNS service IP
 /// `100.100.100.100` — Go's model: the host sends queries to quad-100, the UP pump intercepts them
 /// in the datapath and answers in-process via the shared responder ([`plan_intercept`]). There
-/// is NO host loopback socket. When MagicDNS is disabled, `nameservers` stays empty so we never
-/// point the resolver at a responder that refuses every query — fail-closed. Go fills
-/// `DefaultResolvers` whether or not MagicDNS is on (`node_backend.go:1695-1696`) and so still
-/// installs quad-100; our responder serves nothing with MagicDNS off (`magic_dns::decide`), so we
-/// do not.
+/// is NO host loopback socket.
 ///
-/// `accept_dns` (`--accept-dns` / `CorpDNS`) gates this exactly like `magic_dns`: when `false` the
+/// MagicDNS (`magic_dns`, Go `Proxied`) decides only whether the tailnet's own zones are routed
+/// there. The default resolvers, split-DNS routes and extra records count without it too (Go
+/// v1.106.0 `ipn/ipnlocal/node_backend.go:1587-1615,1695-1706`). With MagicDNS off and none of
+/// those, nothing is installed.
+///
+/// `accept_dns` (`--accept-dns` / `CorpDNS`) gates all of it: when `false` the
 /// node ignores the tailnet DNS config, so the host resolver is NOT pointed at quad-100 (the
 /// responder would `REFUSED` every query anyway) and no search domains are programmed — fail-closed,
-/// the same empty-config behavior as MagicDNS off.
+/// an empty config.
 ///
 /// `search_domains` are control's search domains, in its order (Go `OSConfig.SearchDomains`,
 /// `net/dns/manager.go:363-367`).
@@ -881,7 +952,9 @@ pub(crate) fn host_dns_from_dns_config(
 /// Otherwise `match_domains` holds the routing-only suffixes the host resolver is **scoped** to (Go
 /// `dns.Config.matchDomains`, the `Routes` keys): the split-DNS route suffixes, then the MagicDNS
 /// suffix `magic_dns_suffix` and the tailnet reverse zones, which Go routes to quad-100 whenever
-/// MagicDNS is on (`ipn/ipnlocal/node_backend.go:1603-1606`, `local.go:6892-6914`). The route keys
+/// MagicDNS is on (`ipn/ipnlocal/node_backend.go:1603-1606`, `local.go:6892-6914`). Last come the
+/// names of control's extra records that none of these covers: only the responder can answer them
+/// (`node_backend.go:1643-1669`, `coverExtraRecords`). The route keys
 /// are already canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time,
 /// so this can never re-introduce a catch-all scope. When there is no search domain and no match
 /// domain, the result is empty and the host layer installs **no** resolver rather than a global
@@ -902,7 +975,7 @@ fn host_dns_from_dns_config_with_exit(
         search_domains: vec![],
         match_domains: vec![],
     };
-    let Some(d) = dns.filter(|d| accept_dns && d.magic_dns) else {
+    let Some(d) = dns.filter(|_| accept_dns) else {
         return empty(if_name);
     };
 
@@ -912,7 +985,7 @@ fn host_dns_from_dns_config_with_exit(
         match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
     } else {
         let root_domains = magic_dns_suffix
-            .filter(|suffix| !suffix.is_empty())
+            .filter(|suffix| d.magic_dns && !suffix.is_empty())
             .map(|suffix| {
                 let mut zones = vec![suffix.to_owned()];
                 zones.extend(ts_host_net::tailnet_reverse_zones());
@@ -924,7 +997,18 @@ fn host_dns_from_dns_config_with_exit(
                 match_domains.push(suffix);
             }
         }
-        if search_domains.is_empty() && match_domains.is_empty() {
+        for record in &d.extra_records {
+            let covered = match_domains.iter().any(|domain| {
+                record
+                    .name
+                    .strip_suffix(domain.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            });
+            if !covered && !record.name.is_empty() {
+                match_domains.push(record.name.clone());
+            }
+        }
+        if match_domains.is_empty() && (search_domains.is_empty() || !d.magic_dns) {
             return empty(if_name);
         }
     }
@@ -2265,7 +2349,14 @@ impl TunActor {
             self.self_node.as_deref().and_then(|n| n.tailnet.as_deref()),
             Some(&view),
         );
-        self.reconcile_host_dns_with(desired);
+        // Without the peers no route is known yet, so nothing can be said about a resolver.
+        let unreachable = match &self.dns_config {
+            Some(dns) if peers.is_some() && self.env.accept_dns() && !self_expired => {
+                unreachable_resolvers(dns, exit_node, self.env.enable_ipv6, &routed, Some(&view))
+            }
+            _ => Vec::new(),
+        };
+        self.reconcile_host_dns_with(desired, unreachable);
     }
 
     /// Reconcile the host resolver toward an explicit `desired` [`ts_host_net::HostDns`].
@@ -2274,9 +2365,14 @@ impl TunActor {
     /// desired config (so a subsequent major link change does not resurrect stale settings).
     /// This is also the hook point for future key-expiry / node-removal engine-block withdrawal
     /// (Go v1.106.0 `ipn/ipnlocal/local.go:7199-7204`).
-    fn reconcile_host_dns_with(&mut self, desired: ts_host_net::HostDns) {
+    fn reconcile_host_dns_with(
+        &mut self,
+        desired: ts_host_net::HostDns,
+        unreachable_resolvers: Vec<String>,
+    ) {
         if let Some(guard) = self.host_guard.as_mut() {
-            self.dns_retry_pending = guard.reconcile_dns(desired, &self.dns_health_tx);
+            self.dns_retry_pending =
+                guard.reconcile_dns(desired, unreachable_resolvers, &self.dns_health_tx);
         }
     }
 
@@ -3081,7 +3177,7 @@ impl Message<ReconcileExplicitDnsForTest> for TunActor {
         msg: ReconcileExplicitDnsForTest,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        self.reconcile_host_dns_with(msg.0);
+        self.reconcile_host_dns_with(msg.0, Vec::new());
     }
 }
 
@@ -4320,7 +4416,7 @@ mod tests {
 
         // accept_dns OFF ⇒ even with MagicDNS on, the host resolver is NOT pointed at quad-100 and
         // no search domains are programmed (the node ignores the tailnet DNS config — fail-closed,
-        // same as MagicDNS off).
+        // same as an empty config).
         let dns_no_accept = host_dns_from_dns_config(Some(&on), "utun9".to_owned(), false);
         assert!(
             dns_no_accept.nameservers.is_empty(),
@@ -4331,7 +4427,7 @@ mod tests {
             "accept_dns off must program no search domains"
         );
 
-        // MagicDNS off ⇒ empty nameservers (no dead address) AND no search domains.
+        // MagicDNS off and nothing else to serve ⇒ empty nameservers AND no search domains.
         let off = ts_control::DnsConfig {
             magic_dns: false,
             search_domains: vec!["user.ts.net.".to_owned()],
@@ -4340,7 +4436,7 @@ mod tests {
         let dns_off = host_dns_from_dns_config(Some(&off), "utun9".to_owned(), true);
         assert!(
             dns_off.nameservers.is_empty(),
-            "nameservers must stay empty when MagicDNS is disabled"
+            "nameservers must stay empty when there is nothing to serve"
         );
         assert!(dns_off.match_domains.is_empty());
     }
@@ -4447,6 +4543,93 @@ mod tests {
         assert_eq!(
             host.match_domains,
             vec![ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+        );
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1643-1669: only quad-100 knows the extra records, so
+    // the host must send it their names, but not those a wider match domain already covers.
+    #[test]
+    fn host_dns_covers_extra_records_outside_the_match_domains() {
+        let record = |name: &str| ts_control::ExtraRecord {
+            name: name.to_owned(),
+            addr: "192.0.2.1".parse().unwrap(),
+        };
+        let mut d = ts_control::DnsConfig {
+            magic_dns: true,
+            extra_records: [
+                "app.example",
+                "app.example",
+                "db.corp.example",
+                "corp.example",
+                "notcorp.example",
+                "x.user.ts.net",
+                "",
+            ]
+            .map(record)
+            .to_vec(),
+            ..Default::default()
+        };
+        d.routes.insert("corp.example".to_owned(), Vec::new());
+        let host_dns = |d: &ts_control::DnsConfig| {
+            super::host_dns_from_dns_config_with_exit(
+                Some(d),
+                "utun9".to_owned(),
+                true,
+                None,
+                false,
+                &|_| false,
+                Some("user.ts.net"),
+                None,
+            )
+            .match_domains
+        };
+        let with_records = host_dns(&d);
+        d.extra_records.clear();
+        let mut want = host_dns(&d);
+        want.extend(["app.example".to_owned(), "notcorp.example".to_owned()]);
+        assert_eq!(with_records, want);
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1587-1615,1695-1706: `Proxied` decides only about the
+    // tailnet's own zones.
+    #[test]
+    fn host_dns_keeps_routes_records_and_resolvers_with_magic_dns_off() {
+        let mut d = ts_control::DnsConfig {
+            magic_dns: false,
+            search_domains: vec!["user.ts.net".to_owned()],
+            extra_records: vec![ts_control::ExtraRecord {
+                name: "app.example".to_owned(),
+                addr: "192.0.2.1".parse().unwrap(),
+            }],
+            ..Default::default()
+        };
+        d.routes.insert("corp.example".to_owned(), Vec::new());
+        let host_dns = |d: &ts_control::DnsConfig| {
+            super::host_dns_from_dns_config_with_exit(
+                Some(d),
+                "utun9".to_owned(),
+                true,
+                None,
+                false,
+                &|_| true,
+                Some("user.ts.net"),
+                None,
+            )
+        };
+        let split = host_dns(&d);
+        assert_eq!(split.nameservers, [super::MAGIC_DNS_IP]);
+        assert_eq!(split.search_domains, ["user.ts.net"]);
+        assert_eq!(split.match_domains, ["corp.example", "app.example"]);
+
+        d.resolvers = vec![ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("1.1.1.1:53".parse().unwrap()),
+            use_with_exit_node: false,
+        }];
+        let primary = host_dns(&d);
+        assert_eq!(primary.nameservers, [super::MAGIC_DNS_IP]);
+        assert_eq!(
+            primary.match_domains,
+            [ts_host_net::PRIMARY_RESOLVER_DOMAIN]
         );
     }
 
@@ -4599,6 +4782,20 @@ mod tests {
             split
         );
         assert_eq!(domains(&v6_private_global, None), split);
+
+        // Global resolvers come before the fallback ones, so only they count.
+        let private_and_fallback = cfg(
+            vec![udp_resolver("198.51.100.53:53")],
+            vec![udp_resolver("10.0.0.53:53")],
+        );
+        assert_eq!(
+            domains_via(&private_and_fallback, None, &["10.0.0.0/8"]),
+            split
+        );
+        assert_eq!(
+            domains_via(&private_and_fallback, None, &["198.51.100.0/24"]),
+            primary
+        );
 
         // 2. An exit node that proxies DNS, even with no resolver configured.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
@@ -7907,6 +8104,60 @@ mod tests {
             // Identical PeerState retries the failed DNS apply and clears the warning.
             actor.ask(empty_peer_state()).await.unwrap();
             assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+            assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // The responder sends plain DNS only through the tailnet. Taking over the host's resolver
+        // would then break every other name, so the host keeps it and the user is told.
+        #[tokio::test]
+        async fn an_unreachable_global_resolver_is_a_health_warning_and_not_the_host_resolver() {
+            let (actor, _env, _prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let with_resolver = |addr: &str| {
+                let dns = DnsConfig {
+                    resolvers: vec![super::udp_resolver(addr)],
+                    ..dns_cfg(&["tailnet.ts.net"])
+                };
+                state_update(None, Some(dns))
+            };
+            let primary = || {
+                let log = log.lock().unwrap();
+                let domains = &log.dns_calls.last().unwrap().match_domains;
+                domains == &[ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+            };
+            actor.ask(with_resolver("192.0.2.53:53")).await.unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            assert!(!primary());
+            assert!(
+                dns_health_rx.borrow().is_none(),
+                "no peer is known yet, so neither is a route"
+            );
+
+            // The host's settings stay the same, and only the warning is new.
+            let calls = log.lock().unwrap().dns_calls.len();
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), calls);
+            let warning = dns_health_rx.borrow().clone().unwrap();
+            assert!(warning.contains("192.0.2.53"), "{warning:?}");
+
+            // Public resolvers are asked over HTTPS, from a socket that bypasses the TUN.
+            actor.ask(with_resolver("1.1.1.1:53")).await.unwrap();
+            assert!(primary());
+            assert!(dns_health_rx.borrow().is_none());
+
+            actor.ask(with_resolver("192.0.2.53:53")).await.unwrap();
+            assert!(!primary());
+            assert!(dns_health_rx.borrow().is_some());
+            let no_resolver = state_update(None, Some(dns_cfg(&["tailnet.ts.net"])));
+            actor.ask(no_resolver).await.unwrap();
+            assert!(!primary());
             assert!(dns_health_rx.borrow().is_none());
         }
 

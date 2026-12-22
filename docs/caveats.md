@@ -66,6 +66,13 @@ tested, but it has not run on a Windows host yet.
 - **One node per machine.** At start a node removes the DNS rules of every other node of this
   library.
 
+### TUN mode: DNS servers outside the tailnet
+
+A tailnet can set global DNS servers. In TUN mode the node asks a plain DNS server only through the
+tailnet. If no subnet router or exit node leads to it, the host keeps its own DNS server for names
+outside the tailnet, and a health warning names the server that the node cannot reach. Public DNS
+servers that offer DNS over HTTPS, such as `1.1.1.1`, and `https://` servers work without a route.
+
 ### macOS: two versions in TUN mode
 
 Nodes on the same Mac keep their DNS settings apart with file locks and with the interface name in

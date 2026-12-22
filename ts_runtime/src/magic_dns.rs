@@ -12,9 +12,9 @@
 //!   to one of that route's upstream resolvers. A route with an **empty** upstream list is a
 //!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
 //!   us that means fail-closed unless an overlay/extra record matched first).
-//! - **Recursive** ([`DnsConfig::fallback_resolvers`] / [`DnsConfig::resolvers`]): names matching
-//!   no route are forwarded to the fallback resolvers, else the global resolvers, else the active
-//!   exit node's DoH proxy.
+//! - **Recursive** ([`default_resolvers`]): names matching no route are forwarded to the active
+//!   exit node's DoH proxy, else the global resolvers ([`DnsConfig::resolvers`]), else, only with an
+//!   exit node selected, the fallback resolvers ([`DnsConfig::fallback_resolvers`]).
 //! - **Fail closed**: if no route and no resolver is configured, an unknown name is `NXDOMAIN`.
 //! - **A refusing upstream does not end a forward**: a `REFUSED` or `SERVFAIL` from one upstream is
 //!   a *soft* error — the next upstream on the route (or in the fallback list) is tried. A refusal
@@ -30,10 +30,11 @@
 //! answered from overlay data (the v6 overlay addr), as historically. AAAA for tailnet names is
 //! never forwarded to a recursive upstream regardless of the gate.
 //!
-//! - MagicDNS disabled (`dns_config == None` or `magic_dns == false`), OR the node does not accept
-//!   the tailnet DNS config ([`DnsView::accept_dns`] is `false`, i.e. `--accept-dns` / `CorpDNS`
-//!   off) => `REFUSED` for every query (the responder serves nothing, mirroring Go applying an empty
-//!   `dns.Config` when `CorpDNS` is off).
+//! - The node does not accept the tailnet DNS config ([`DnsView::accept_dns`] is `false`, i.e.
+//!   `--accept-dns` / `CorpDNS` off) => `REFUSED` for every query (the responder serves nothing,
+//!   mirroring Go applying an empty `dns.Config` when `CorpDNS` is off).
+//! - MagicDNS disabled (`magic_dns == false`) => extra records, split-DNS routes, resolvers and the
+//!   full names of nodes still work, but the tailnet's zones are not ours.
 //! - A qtype/class we don't serve authoritatively (anything but IN-class A/AAAA/PTR — TXT, SRV, MX,
 //!   HTTPS/SVCB, a CHAOS-class query, …) => NODATA (empty NOERROR) for a tailnet-authoritative name,
 //!   forwarded verbatim to upstream for an off-tailnet name — exactly like Go's resolver, NOT
@@ -159,7 +160,9 @@ const MAGIC_DNS_PORT: u16 = 53;
 /// updates) and read fresh by the answer loop for every packet.
 #[derive(Clone, Default)]
 pub(crate) struct DnsView {
-    /// The DNS configuration. `magic_dns == false` (the default) means serve nothing.
+    /// The DNS configuration. With `magic_dns == false` the tailnet's zones are not ours, but its
+    /// records, routes and resolvers still count (Go v1.106.0
+    /// `ipn/ipnlocal/node_backend.go:1603-1615,1703-1706`).
     pub(crate) cfg: DnsConfig,
     /// The current peer database, if we've seen a peer update.
     pub(crate) peers: Option<Arc<PeerDb>>,
@@ -210,8 +213,14 @@ pub(crate) struct DnsView {
 }
 
 impl DnsView {
-    /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
+    /// Find the node (peer or self) that answers to `name`, case/dot-insensitively. With MagicDNS
+    /// off only its full name counts (Go v1.106.0 `ipn/ipnlocal`, `nodeByFQDNLocked`).
     fn node_by_name(&self, name: &str) -> Option<Node> {
+        self.node_by_any_name(name)
+            .filter(|node| self.cfg.magic_dns || node.fqdn(false).eq_ignore_ascii_case(name))
+    }
+
+    fn node_by_any_name(&self, name: &str) -> Option<Node> {
         if let Some(node) = self
             .peers
             .as_ref()
@@ -240,7 +249,7 @@ impl DnsView {
     /// - It stops at a **tailnet search domain**. `user.ts.net` is the zone apex, not a host under
     ///   it, so the walk never climbs past it into names this node is not authoritative for.
     /// - A candidate parent must be **fully qualified** (at least two labels) and is matched
-    ///   *exactly*, with no search-domain qualification. Unlike [`DnsView::resolve_addr`]'s exact
+    ///   *exactly*, with no search-domain qualification. Unlike [`DnsView::local_addrs`]'s exact
     ///   lookup, the walk must not expand a short name against the search list: the peer-name index
     ///   also holds bare hostnames, so a peer named after a public suffix (`com`, `dev`) carrying
     ///   the attribute would otherwise swallow every name under that suffix — a hijack Go cannot
@@ -268,58 +277,60 @@ impl DnsView {
         None
     }
 
-    /// Resolve `canon` to an answer address of the requested family. A tailnet peer/self match
+    /// The addresses of `canon` if it is a name this node answers itself, whatever the query type:
+    /// of a node IPv4 first, of an extra record in control's order. A tailnet peer/self match
     /// wins first — tried as written and then qualified by each tailnet search domain (so a
     /// short/partially-qualified name like `host` or `host.user` still resolves to
-    /// `host.user.ts.net`). Failing that, a control-pushed [`ExtraRecord`] of the matching family
-    /// answers, matched as a fully-qualified name only (no search-domain expansion — like Go tsnet,
+    /// `host.user.ts.net`). Failing that, the control-pushed [`ExtraRecord`]s of the name answer,
+    /// matched as a fully-qualified name only (no search-domain expansion — like Go tsnet,
     /// ExtraRecords are authoritative FQDN entries, not subject to client search-list qualification).
     /// Only when nothing matched the name *exactly* does the subdomain-host parent walk run
     /// ([`DnsView::subdomain_host_for`]) — so an exact name always beats a parent match, as it does
     /// upstream, where the parent walk is the lookup-miss path.
     /// Still fail-closed: only ever resolves to a known tailnet peer/self or an explicitly
     /// control-pushed static record — never anything else.
-    fn resolve_addr(&self, canon: &str, want_v4: bool) -> Option<IpAddr> {
-        let addr_of = |node: Node| -> IpAddr {
-            if want_v4 {
-                IpAddr::from(node.tailnet_address.ipv4.addr())
-            } else {
-                IpAddr::from(node.tailnet_address.ipv6.addr())
+    ///
+    /// `Some` without an address of the queried family is NODATA: the name exists (Go v1.106.0
+    /// `net/dns/resolver/tsdns.go:813-839`).
+    fn local_addrs(&self, canon: &str) -> Option<Vec<IpAddr>> {
+        let search_domains = self
+            .cfg
+            .search_domains
+            .iter()
+            .filter(|_| self.cfg.magic_dns);
+        let node = self.node_by_name(canon).or_else(|| {
+            search_domains
+                .map(|suffix| format!("{canon}.{suffix}"))
+                .find_map(|name| self.node_by_name(&name))
+        });
+        if node.is_none() {
+            let records = self.cfg.extra_records.iter();
+            let addrs: Vec<IpAddr> = records
+                .filter(|rec| rec.name == canon)
+                .map(|rec| rec.addr)
+                .collect();
+            if !addrs.is_empty() {
+                return Some(addrs);
             }
-        };
+        }
+        let addrs = node
+            .or_else(|| self.subdomain_host_for(canon))?
+            .tailnet_address;
+        Some(vec![addrs.ipv4.addr().into(), addrs.ipv6.addr().into()])
+    }
 
-        if let Some(node) = self.node_by_name(canon) {
-            return Some(addr_of(node));
-        }
-        for suffix in &self.cfg.search_domains {
-            if let Some(node) = self.node_by_name(&format!("{canon}.{suffix}")) {
-                return Some(addr_of(node));
-            }
-        }
+    /// Whether an exit node is selected.
+    pub(crate) fn exit_node_is_selected(&self) -> bool {
+        self.exit_node_id.is_some()
+    }
 
-        // Control-pushed static records match the fully-qualified query name only.
-        let mut named_by_extra_record = false;
-        for rec in &self.cfg.extra_records {
-            if rec.name != canon {
-                continue;
-            }
-            named_by_extra_record = true;
-            if matches!(
-                (rec.addr, want_v4),
-                (IpAddr::V4(_), true) | (IpAddr::V6(_), false)
-            ) {
-                return Some(rec.addr);
-            }
-        }
-        // An extra record for this exact name but of the other family means the name *exists* and
-        // simply holds no address of the queried type — Go's lookup found it, so the parent walk
-        // (its miss path) does not run and the answer stays NODATA.
-        if named_by_extra_record {
-            return None;
-        }
-
-        // Nothing answers this name exactly: fall back to a parent that resolves its subdomains.
-        self.subdomain_host_for(canon).map(addr_of)
+    /// Whether a split-DNS route with these upstreams counts. While an exit node proxies DNS, only
+    /// the ones marked for it do, and negative routes (Go v1.106.0
+    /// `ipn/ipnlocal/node_backend.go:1468-1486`).
+    fn route_applies(&self, upstreams: &[DnsResolver]) -> bool {
+        upstreams.is_empty()
+            || self.exit_doh.is_none()
+            || upstreams.iter().any(|r| r.use_with_exit_node)
     }
 
     /// Find the node (peer or self) that owns the tailnet IP `ip`.
@@ -347,9 +358,8 @@ impl DnsView {
     /// Longest-suffix wins among [`DnsConfig::routes`]: a route's suffix matches `name` if `name`
     /// equals it or ends with `.suffix`. A matched route with a non-empty upstream list forwards
     /// there; a matched route with an **empty** list is a negative route ([`Upstreams::Block`] =>
-    /// NXDOMAIN). With no route match, [`DnsConfig::fallback_resolvers`] (preferred) or
-    /// [`DnsConfig::resolvers`] resolve recursively; if neither is configured we stay fail-closed
-    /// ([`Upstreams::None`] => NXDOMAIN).
+    /// NXDOMAIN). With no route match, the [`default_resolvers`] resolve recursively; without any we
+    /// stay fail-closed ([`Upstreams::None`] => SERVFAIL).
     fn route_for(&self, name: &str) -> Upstreams<'_> {
         // Go v1.106.0 ipn/ipnlocal/node_backend.go:1468-1486, 1685: when an exit node proxies DNS,
         // filter split-DNS routes BEFORE longest-suffix selection. Negative routes (empty lists)
@@ -366,15 +376,15 @@ impl DnsView {
             }
             if upstreams.is_empty() {
                 best = Some((suffix.as_str(), Vec::new()));
+            } else if !self.route_applies(upstreams) {
+                continue;
             } else if exit_active {
                 let kept: Vec<DnsResolver> = upstreams
                     .iter()
                     .filter(|r| r.use_with_exit_node)
                     .cloned()
                     .collect();
-                if !kept.is_empty() {
-                    best = Some((suffix.as_str(), kept));
-                }
+                best = Some((suffix.as_str(), kept));
             } else {
                 best = Some((suffix.as_str(), upstreams.clone()));
             }
@@ -391,19 +401,22 @@ impl DnsView {
             };
         }
 
-        if !self.cfg.fallback_resolvers.is_empty() {
-            return Upstreams::Recursive(&self.cfg.fallback_resolvers);
+        // An extra record that no route covers is a zone of its own: a name under it does not exist
+        // (Go v1.106.0 `ipn/ipnlocal/node_backend.go:1643-1669`, `coverExtraRecords`). A route that
+        // covers the record would have matched `name` above.
+        if self
+            .cfg
+            .extra_records
+            .iter()
+            .any(|rec| suffix_matches(name, &rec.name))
+        {
+            return Upstreams::Block;
         }
-        if !self.cfg.resolvers.is_empty() {
-            return Upstreams::Recursive(&self.cfg.resolvers);
-        }
-        // An active exit node that proxies DNS is itself the default resolver when nothing else
-        // is configured (Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690 adds its DoH URL to
-        // `DefaultResolvers`). `recursive_plan` delegates the empty list to it.
-        if self.exit_doh.is_some() {
-            return Upstreams::Recursive(&[]);
-        }
-        Upstreams::None
+
+        // `forward_plan_with_encrypted` delegates an empty list to the exit node's DoH proxy.
+        let (exit_doh, exit_node) = (self.exit_doh.is_some(), self.exit_node_is_selected());
+        default_resolvers(&self.cfg, exit_doh, exit_node)
+            .map_or(Upstreams::None, Upstreams::Recursive)
     }
 
     /// Whether the forwarder may use TCP to an upstream resolver — to re-ask a truncated answer, or
@@ -428,6 +441,28 @@ impl DnsView {
     }
 }
 
+/// The resolvers for the names that no route covers, `None` if there are none (Go v1.106.0
+/// `ipn/ipnlocal/node_backend.go:1674-1730`, `DefaultResolvers`). An empty list is the exit node's
+/// DoH proxy. Both the forwarder and the host's resolver settings go by this.
+///
+/// Fallback resolvers count only while an exit node is selected: the resolvers of the local
+/// network are then out of reach.
+pub(crate) fn default_resolvers(
+    dns: &DnsConfig,
+    exit_node_proxies_dns: bool,
+    exit_node_selected: bool,
+) -> Option<&[DnsResolver]> {
+    if exit_node_proxies_dns {
+        Some(&[])
+    } else if !dns.resolvers.is_empty() {
+        Some(&dns.resolvers)
+    } else if exit_node_selected && !dns.fallback_resolvers.is_empty() {
+        Some(&dns.fallback_resolvers)
+    } else {
+        None
+    }
+}
+
 /// Whether the forwarder may ask an upstream over **TCP** at all — to re-ask a truncated answer, or
 /// to race a slow or failed UDP hop. Decided per query from the current view
 /// ([`DnsView::upstream_tcp_retry`]) and carried to [`ask_upstream`], which is the only thing that
@@ -449,7 +484,8 @@ enum Upstreams<'a> {
     /// No route matched: forward to these recursive (fallback/global) resolvers. Eligible for
     /// exit-node DoH delegation in the client serve loop.
     Recursive(&'a [DnsResolver]),
-    /// A negative split-DNS route matched: do not resolve (NXDOMAIN). The route's suffix is a zone
+    /// A negative split-DNS route or the zone of an extra record matched: do not resolve
+    /// (NXDOMAIN). The route's suffix is a zone
     /// this node is authoritative for — Go's `localDomains` is exactly the set of routes configured
     /// with no resolvers — so [`authoritative_zone_for`] finds it again when naming the negative
     /// answer's SOA zone.
@@ -503,11 +539,16 @@ fn suffix_matches(name: &str, suffix: &str) -> bool {
 /// Returns `true` if `name` falls under one of the tailnet search domains. Such names are
 /// authoritative MagicDNS names and are NEVER forwarded to an upstream resolver — anti-leak: a
 /// tailnet name (and the fact that it was queried) must not escape to a third-party resolver.
+///
+/// With MagicDNS off there are none: a search domain can then belong to a split-DNS route or to a
+/// public zone (Go v1.106.0 `ipn/ipnlocal/node_backend.go:1603-1615`).
 fn is_tailnet_name(view: &DnsView, name: &str) -> bool {
-    view.cfg
-        .search_domains
-        .iter()
-        .any(|suffix| suffix_matches(name, suffix))
+    view.cfg.magic_dns
+        && view
+            .cfg
+            .search_domains
+            .iter()
+            .any(|suffix| suffix_matches(name, suffix))
 }
 
 /// Whether `name` is an IPv6 reverse-DNS (`PTR`) name (ends in `ip6.arpa`). This fork is IPv4-only
@@ -537,6 +578,8 @@ fn is_tailnet_cgnat(ip: Ipv4Addr) -> bool {
 ///   NXDOMAIN belongs to;
 /// - the negative split-DNS routes (a route with an empty upstream list), the literal shape of
 ///   Go's `localDomains`;
+/// - the extra records that neither of these nor another route covers, each a zone of its own (Go
+///   `coverExtraRecords`);
 /// - the CGNAT reverse zone `<b>.100.in-addr.arpa` covering a `100.64.0.0/10` reverse name.
 ///   Synthesized rather than read from the routes: this fork's reverse guard is structural
 ///   ([`is_tailnet_cgnat`]) and holds whether or not control pushed the matching route, and the
@@ -558,17 +601,26 @@ fn authoritative_zone_for(view: &DnsView, name: &Name, canon: &str) -> Option<St
         }
     }
 
+    let routes = &view.cfg.routes;
+    let records = view.cfg.extra_records.iter().map(|rec| rec.name.as_str());
     view.cfg
         .search_domains
         .iter()
+        .filter(|_| view.cfg.magic_dns)
         .map(String::as_str)
         .chain(
-            view.cfg
-                .routes
+            routes
                 .iter()
                 .filter(|(_, upstreams)| upstreams.is_empty())
                 .map(|(suffix, _)| suffix.as_str()),
         )
+        .chain(records.filter(|name| {
+            suffix_matches(canon, name)
+                && !is_tailnet_name(view, name)
+                && !routes
+                    .iter()
+                    .any(|(suffix, up)| suffix_matches(name, suffix) && view.route_applies(up))
+        }))
         .filter(|zone| suffix_matches(canon, zone))
         .max_by_key(|zone| zone.len())
         .map(str::to_owned)
@@ -661,12 +713,13 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         ))
     };
 
-    // Fail closed: MagicDNS off, or the node doesn't accept the tailnet's DNS config
-    // (`--accept-dns` / `CorpDNS` is false) => serve nothing. The `accept_dns` gate mirrors Go
+    // Fail closed: the node doesn't accept the tailnet's DNS config (`--accept-dns` / `CorpDNS` is
+    // false) => serve nothing. MagicDNS off is no reason to: the host still sends the names of the
+    // extra records and split-DNS routes here. The `accept_dns` gate mirrors Go
     // applying an empty `dns.Config` when `CorpDNS` is off: the node ignores the control-pushed DNS
     // config and refuses every query. This one read site covers the netstack responder, the peerAPI
     // DoH server that shares the view, and (via `tun_actor::plan_intercept`) the TUN query path.
-    if !view.cfg.magic_dns || !view.accept_dns {
+    if !view.accept_dns {
         return Some(reply(Rcode::Refused, &[]));
     }
 
@@ -697,29 +750,35 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         return Some(forward_or_nodata(view, &canon, buf, id, q, query_flags));
     }
 
-    Some(match &q.qtype {
-        QType::A => match view.resolve_addr(&canon, true) {
+    // The first of `addrs` that the query asks for. IPv6 only with the gate on: with it OFF
+    // (default) the client is IPv4-only, so the overlay v6 address would be unroutable — dead
+    // connections plus a fingerprint. Without an address it is NODATA with the SOA, as Go sets
+    // `SOAZone` on exactly this case (`rcode == RCodeSuccess && !ip.IsValid()` for an A/AAAA/ALL
+    // question). The name exists, so it is never forwarded either way.
+    let reply_addr = |addrs: Vec<IpAddr>, wanted: fn(&IpAddr) -> bool| {
+        let usable = |ip: &IpAddr| wanted(ip) && (ip.is_ipv4() || view.enable_ipv6);
+        match addrs.into_iter().find(usable) {
             Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
-            // No overlay/extra-record answer: try split-DNS / recursive upstreams.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
+            Some(IpAddr::V6(v6)) => reply(Rcode::NoError, &[RData::Aaaa(v6.octets())]),
+            None => reply_negative(Rcode::NoError, &canon),
+        }
+    };
+
+    Some(match &q.qtype {
+        QType::A => match view.local_addrs(&canon) {
+            Some(addrs) => reply_addr(addrs, IpAddr::is_ipv4),
+            // Split-DNS / recursive upstreams (off-tailnet names); tailnet names fail closed to
+            // NXDOMAIN inside `forward_or_nxdomain`.
+            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
-        QType::Aaaa => match view.resolve_addr(&canon, false) {
-            // A tailnet/overlay/self (or extra-record) AAAA match. Gate on IPv6: with IPv6 OFF
-            // (default) the client is IPv4-only, so answering with the overlay v6 address would
-            // only hand out an unroutable address — dead connections plus a fingerprint. Return
-            // NoError with an empty answer (NODATA) instead. With the gate ON, answer from overlay
-            // data as historically. We never forward this name to a recursive upstream either way:
-            // a positive overlay match is authoritative.
-            Some(IpAddr::V6(v6)) if view.enable_ipv6 => {
-                reply(Rcode::NoError, &[RData::Aaaa(v6.octets())])
-            }
-            // NODATA: the name exists but we hold no address of the queried family for it, so it
-            // takes the SOA — Go sets `SOAZone` on exactly this case (`rcode == RCodeSuccess &&
-            // !ip.IsValid()` for an A/AAAA/ALL question).
-            Some(IpAddr::V6(_)) => reply_negative(Rcode::NoError, &canon),
-            // No overlay/extra-record answer: split-DNS / recursive upstreams (off-tailnet names);
-            // tailnet names fail closed to NXDOMAIN inside `forward_or_nxdomain`.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
+        QType::Aaaa => match view.local_addrs(&canon) {
+            Some(addrs) => reply_addr(addrs, IpAddr::is_ipv6),
+            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
+        },
+        // ANY: one address is enough (Go v1.106.0 `net/dns/resolver/tsdns.go:840-849`).
+        QType::Other(QTYPE_ANY) => match view.local_addrs(&canon) {
+            Some(addrs) => reply_addr(addrs, |_| true),
+            None => forward_or_nodata(view, &canon, buf, id, q, query_flags),
         },
         QType::Ptr if has_rdns_bonjour_prefix(&canon) => {
             // Go v1.106.0 net/dns/resolver/tsdns.go:1447-1450 delegates Bonjour PTR queries out
@@ -751,6 +810,8 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
             // [`authoritative_zone_for`]).
             None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
+            // The name of a host, which has no PTR record.
+            None if view.local_addrs(&canon).is_some() => reply(Rcode::NoError, &[]),
             None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
@@ -913,6 +974,9 @@ fn nxdomain_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8>
     resp
 }
 
+/// The `ANY` query type (Go `dns.TypeALL`).
+const QTYPE_ANY: u16 = 255;
+
 /// The DNS query types Go's resolver explicitly leaves unimplemented for a tailnet-authoritative
 /// name, answering `RCodeNotImplemented` (NOTIMP) rather than NODATA (`net/dns/resolver/tsdns.go`
 /// `resolveLocal`: `case dns.TypeNS, dns.TypeSOA, dns.TypeAXFR, dns.TypeHINFO`). The numeric type
@@ -953,8 +1017,9 @@ fn forward_or_nodata(
     // answer NOTIMP, not NODATA — a `dig NS`/`SOA`/`HINFO` against the tailnet zone is otherwise a
     // clean fingerprint distinguishing this fork from real tailscaled. Off-tailnet names are
     // unaffected (they forward below regardless of type); this NOTIMP applies only to a name we are
-    // authoritative for.
-    if is_tailnet_name(view, canon) {
+    // authoritative for. Any other name that has an address here exists too: the full name of a node
+    // with MagicDNS off, or of an extra record.
+    if is_tailnet_name(view, canon) || view.local_addrs(canon).is_some() {
         let rcode = if is_unimplemented_tailnet_qtype(&q.qtype) {
             Rcode::NotImpl
         } else {
@@ -3415,16 +3480,22 @@ mod tests {
     }
 
     #[test]
-    fn magic_dns_off_is_refused() {
-        // Fail closed: with MagicDNS disabled, even a known name is refused.
+    fn magic_dns_off_answers_nodes_but_leaves_their_zone() {
+        // Go v1.106.0 ipn/ipnlocal/node_backend.go:1603-1615: the names of nodes still resolve, but
+        // the tailnet's zone is not ours, so an unknown name in it goes to the resolvers. There are
+        // none here.
         let mut view = view_with_peer();
         view.cfg.magic_dns = false;
-        let buf = build_query(0xAB, &["host", "user", "ts", "net"], 1, 1);
-
-        let resp = answer(&view, &buf).expect("answers");
-        let (_, rcode, ancount) = parse_header(&resp);
-        assert_eq!(rcode, 5, "Refused");
-        assert_eq!(ancount, 0);
+        for (name, want) in [
+            (&["host", "user", "ts", "net"][..], (0, 1)),
+            (&["nope", "user", "ts", "net"], (2, 0)),
+            // A short name does not (`nodeByFQDNLocked`).
+            (&["host"], (2, 0)),
+        ] {
+            let resp = answer(&view, &build_query(0xAB, name, 1, 1)).expect("answers");
+            let (_, rcode, ancount) = parse_header(&resp);
+            assert_eq!((rcode, ancount), want, "{name:?}");
+        }
     }
 
     #[test]
@@ -3455,7 +3526,7 @@ mod tests {
 
     #[test]
     fn default_view_serves_nothing() {
-        // The default (no dns_config seen) has magic_dns == false: fail closed.
+        // The default does not accept the tailnet's DNS: fail closed.
         let view = DnsView::default();
         let buf = build_query(0x1, &["host", "user", "ts", "net"], 1, 1);
 
@@ -3476,6 +3547,119 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!(rcode, 0, "NoError (NODATA), not Refused");
         assert_eq!(ancount, 0, "no answer records (NODATA)");
+    }
+
+    // Go v1.106.0 net/dns/resolver/tsdns.go:775-866 looks the name up before it looks at the type. A
+    // name with an address here must not go to a resolver on the internet with an HTTPS query.
+    #[test]
+    fn every_type_of_a_name_with_an_address_is_answered_here() {
+        let mut other_tailnet = test_node();
+        other_tailnet.tailnet = Some("other.ts.net".to_string());
+        other_tailnet
+            .cap_map
+            .insert(DNS_SUBDOMAIN_RESOLVE.to_string(), vec![]);
+        let mut db = PeerDb::default();
+        db.upsert(&other_tailnet);
+        let mut shared = view_with_peer();
+        shared.peers = Some(Arc::new(db));
+        let mut magic_dns_off = view_with_peer();
+        magic_dns_off.cfg.magic_dns = false;
+        let mut record = view_with_peer();
+        record.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "app.example".to_string(),
+            addr: "192.0.2.1".parse().unwrap(),
+        });
+        for (mut view, known, sibling) in [
+            (
+                shared.clone(),
+                &["host", "other", "ts", "net"][..],
+                &["nobody", "other", "ts", "net"][..],
+            ),
+            (
+                shared,
+                &["www", "host", "other", "ts", "net"],
+                &["www", "nobody", "other", "ts", "net"],
+            ),
+            (
+                magic_dns_off,
+                &["host", "user", "ts", "net"],
+                &["nobody", "user", "ts", "net"],
+            ),
+            (view_with_peer(), &["host"], &["nobody"]),
+            (record, &["app", "example"], &["www", "example"]),
+        ] {
+            view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+            // HTTPS, TXT, SRV and PTR have no record; NS, SOA, HINFO and AXFR are not implemented.
+            for (qtype, want) in [
+                (65, 0),
+                (16, 0),
+                (33, 0),
+                (12, 0),
+                (2, 4),
+                (6, 4),
+                (13, 4),
+                (252, 4),
+            ] {
+                let resp = answer(&view, &build_query(0x1, known, qtype, 1)).expect("answers");
+                assert_eq!(parse_header(&resp), (0x1, want, 0), "{known:?} {qtype}");
+            }
+            let sibling = build_query(0x1, sibling, 65, 1);
+            assert!(
+                matches!(decide(&view, &sibling), Some(Decision::Forward { .. })),
+                "a name nobody has goes upstream"
+            );
+        }
+    }
+
+    // Go v1.106.0 net/dns/resolver/tsdns.go:840-849.
+    #[test]
+    fn any_query_answers_with_one_address() {
+        const ANY: u16 = 255;
+        // The type and the length of the only answer, which ends the message.
+        let address = |view: &DnsView, labels: &[&str]| -> Option<IpAddr> {
+            let query = build_query(0x1, labels, ANY, 1);
+            let resp = answer(view, &query).expect("answers");
+            let (_, rcode, ancount) = parse_header(&resp);
+            assert_eq!(rcode, 0);
+            if ancount == 0 {
+                assert_eq!(nscount(&resp), 1, "NODATA with the SOA");
+                return None;
+            }
+            assert_eq!(ancount, 1);
+            // NAME (as in the question), TYPE, CLASS, TTL, RDLENGTH, RDATA.
+            let (_, off) = read_name(&resp, query.len());
+            let rdata = &resp[off + 10..];
+            match resp[off + 1] {
+                1 => Some(<[u8; 4]>::try_from(rdata).unwrap().into()),
+                28 => Some(<[u8; 16]>::try_from(rdata).unwrap().into()),
+                other => panic!("answered with type {other}"),
+            }
+        };
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        let v6 = |name: &str| ts_control::ExtraRecord {
+            name: name.to_string(),
+            addr: "2001:db8::1".parse().unwrap(),
+        };
+        let v4 = |name: &str| ts_control::ExtraRecord {
+            addr: "192.0.2.1".parse().unwrap(),
+            ..v6(name)
+        };
+        view.cfg.extra_records = vec![v6("six.example"), v6("both.example"), v4("both.example")];
+        let peer = &["host", "user", "ts", "net"][..];
+        let six = &["six", "example"][..];
+        let both = &["both", "example"][..];
+        assert_eq!(address(&view, peer), "100.64.0.1".parse().ok());
+        assert_eq!(address(&view, six), None, "IPv6 is off");
+        assert_eq!(address(&view, both), "192.0.2.1".parse().ok());
+        view.enable_ipv6 = true;
+        assert_eq!(address(&view, peer), "100.64.0.1".parse().ok());
+        assert_eq!(address(&view, six), "2001:db8::1".parse().ok());
+        assert_eq!(address(&view, both), "2001:db8::1".parse().ok());
+
+        let unknown = build_query(0x1, &["example", "com"], ANY, 1);
+        let decision = decide(&view, &unknown);
+        assert!(matches!(decision, Some(Decision::Forward { .. })));
     }
 
     #[test]
@@ -3840,7 +4024,8 @@ mod tests {
 
     #[test]
     fn extra_record_aaaa_family_is_isolated() {
-        // An A-only extra record must NOT answer an AAAA query for the same name (NxDomain).
+        // An A-only extra record must NOT answer an AAAA query for the same name. The name exists,
+        // so that is NODATA (Go v1.106.0 net/dns/resolver/tsdns.go:813-839).
         let mut view = view_with_peer();
         view.cfg.extra_records = vec![ts_control::ExtraRecord {
             name: "v4only.user.ts.net".to_string(),
@@ -3849,24 +4034,104 @@ mod tests {
         let buf = build_query(0x78, &["v4only", "user", "ts", "net"], 28, 1);
 
         let resp = answer(&view, &buf).expect("answers");
-        let (_, rcode, _) = parse_header(&resp);
-        assert_eq!(rcode, 3, "NxDomain: A record does not satisfy AAAA");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!((rcode, ancount), (0, 0), "NODATA");
     }
 
+    /// The names of the extra records go to this responder and to no other, so it must know every
+    /// answer in their zones (Go v1.106.0 `ipn/ipnlocal/node_backend.go:1643-1669`,
+    /// `net/dns/manager.go:346-352`, `net/dns/resolver/tsdns.go:802-839`). MagicDNS on or off, and
+    /// with a global resolver that would otherwise get the queries.
     #[test]
-    fn extra_record_ignored_when_magic_dns_off() {
-        // Fail closed: extra records are never served while MagicDNS is disabled.
+    fn extra_records_are_zones_of_their_own() {
+        const A: u16 = 1;
+        const NS: u16 = 2;
+        const TXT: u16 = 16;
+        const AAAA: u16 = 28;
+        let resolver = DnsResolver {
+            transport: ts_control::ResolverTransport::Udp("1.1.1.1:53".parse().unwrap()),
+            use_with_exit_node: false,
+        };
+        let record = |name: &str| ts_control::ExtraRecord {
+            name: name.to_owned(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        };
+        for magic_dns in [true, false] {
+            let mut view = view_with_peer();
+            view.cfg.magic_dns = magic_dns;
+            view.cfg.resolvers = vec![resolver.clone()];
+            view.cfg.extra_records = vec![record("app.example"), record("db.corp.example")];
+            view.cfg
+                .routes
+                .insert("corp.example".to_owned(), vec![resolver.clone()]);
+            let ask = |labels: &[&str], qtype| {
+                let query = build_query(0x79, labels, qtype, 1);
+                match decide(&view, &query).expect("a decision") {
+                    Decision::Reply(resp) => {
+                        let (_, rcode, ancount) = parse_header(&resp);
+                        Some((rcode, ancount, nscount(&resp)))
+                    }
+                    Decision::Forward { .. } => None,
+                }
+            };
+            for (labels, qtype, want) in [
+                (&["app", "example"][..], A, Some((0, 1, 0))),
+                (&["app", "example"], AAAA, Some((0, 0, 1))),
+                (&["app", "example"], TXT, Some((0, 0, 0))),
+                (&["app", "example"], NS, Some((4, 0, 0))),
+                (&["x", "app", "example"], A, Some((3, 0, 1))),
+                (&["x", "app", "example"], TXT, Some((3, 0, 1))),
+                (&["example"], A, None),
+                (&["myapp", "example"], A, None),
+                // The route covers this record, so its resolvers know the names below it.
+                (&["db", "corp", "example"], A, Some((0, 1, 0))),
+                (&["db", "corp", "example"], AAAA, Some((0, 0, 0))),
+                (&["x", "db", "corp", "example"], A, None),
+            ] {
+                assert_eq!(ask(labels, qtype), want, "{labels:?} {qtype} {magic_dns}");
+            }
+        }
+    }
+
+    /// While an exit node proxies DNS, a route without `use_with_exit_node` covers no record.
+    #[test]
+    fn extra_record_is_a_zone_when_the_exit_node_replaces_its_route() {
+        let mut view = view_with_peer();
+        view.exit_doh = Some("100.64.0.7:8080".parse().unwrap());
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "db.corp.example".to_owned(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        }];
+        view.cfg
+            .routes
+            .insert("corp.example".to_owned(), vec![udp("10.0.0.53:53")]);
+        let query = build_query(0x7D, &["x", "db", "corp", "example"], 1, 1);
+        let resp = answer(&view, &query).expect("a local answer");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(nscount(&resp), 1);
+    }
+
+    /// With MagicDNS off, a search domain with a split-DNS route belongs to the route's resolvers.
+    #[test]
+    fn split_routes_work_with_magic_dns_off() {
         let mut view = view_with_peer();
         view.cfg.magic_dns = false;
-        view.cfg.extra_records = vec![ts_control::ExtraRecord {
-            name: "static.user.ts.net".to_string(),
-            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
-        }];
-        let buf = build_query(0x79, &["static", "user", "ts", "net"], 1, 1);
-
-        let resp = answer(&view, &buf).expect("answers");
-        let (_, rcode, _) = parse_header(&resp);
-        assert_eq!(rcode, 5, "Refused");
+        view.cfg.search_domains = vec!["corp.example".to_owned()];
+        view.cfg.routes.insert(
+            "corp.example".to_owned(),
+            vec![DnsResolver {
+                transport: ts_control::ResolverTransport::Udp("10.0.0.53:53".parse().unwrap()),
+                use_with_exit_node: false,
+            }],
+        );
+        let query = build_query(0x7C, &["wiki", "corp", "example"], 1, 1);
+        assert!(matches!(
+            decide(&view, &query),
+            Some(Decision::Forward {
+                recursive: false,
+                ..
+            })
+        ));
     }
 
     /// The node attribute control sets to make every subdomain of a node resolve to it (Go
@@ -4148,7 +4413,7 @@ mod tests {
             let query = build_query(42, &["footest", "OnIoN"], qtype, class);
             let response = answer(&view, &query).expect("local reply");
             assert_eq!(parse_header(&response), (42, 3, 0));
-            assert_eq!(nscount(&response), 0, "no authoritative zone");
+            assert_eq!(nscount(&response), 1, "the record is a zone of its own");
         }
     }
 
@@ -4976,26 +5241,30 @@ mod tests {
         }
     }
 
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1730.
     #[test]
-    fn unrouted_name_forwards_to_fallback_then_global() {
-        // No route matches: fallback resolvers are preferred over global resolvers.
-        let view = view_with_routes(
-            std::collections::BTreeMap::new(),
-            vec![udp("8.8.8.8:53")],
-            vec![udp("1.1.1.1:53")],
-        );
-        let buf = build_query(0x103, &["example", "com"], 1, 1);
-
-        match decide(&view, &buf).expect("decides") {
-            Decision::Forward { upstreams, .. } => {
-                assert_eq!(
-                    upstreams,
-                    vec!["1.1.1.1:53".parse().unwrap()],
-                    "fallback preferred"
-                );
+    fn unrouted_name_forwards_to_the_default_resolvers_in_gos_order() {
+        let global = || vec![udp("8.8.8.8:53")];
+        let fallback = || vec![udp("1.1.1.1:53")];
+        let forwarded = |resolvers, fallback, exit_node: bool| {
+            let mut view = view_with_routes(Default::default(), resolvers, fallback);
+            view.exit_node_id = exit_node.then(|| StableNodeId("exit".to_string()));
+            let buf = build_query(0x103, &["example", "com"], 1, 1);
+            match decide(&view, &buf).expect("decides") {
+                Decision::Forward { upstreams, .. } => Some(upstreams[0].to_string()),
+                Decision::Reply(resp) => {
+                    assert_eq!(parse_header(&resp).1, 2, "SERVFAIL");
+                    None
+                }
             }
-            Decision::Reply(_) => panic!("expected forward to fallback"),
+        };
+        for exit_node in [false, true] {
+            let upstream = forwarded(global(), fallback(), exit_node);
+            assert_eq!(upstream.as_deref(), Some("8.8.8.8:53"));
         }
+        let upstream = forwarded(vec![], fallback(), true);
+        assert_eq!(upstream.as_deref(), Some("1.1.1.1:53"));
+        assert_eq!(forwarded(vec![], fallback(), false), None);
     }
 
     #[test]
@@ -5706,7 +5975,7 @@ mod tests {
         ];
 
         let mut base = view_with_peer();
-        base.cfg.fallback_resolvers = vec![udp("192.0.2.53:53")];
+        base.cfg.resolvers = vec![udp("192.0.2.53:53")];
         base.cfg
             .routes
             .insert("corp.example".to_string(), vec![udp("192.0.2.54:53")]);
@@ -7143,9 +7412,9 @@ mod tests {
         assert_eq!(parse_header(&ip6).1, 3, "NXDOMAIN");
         assert_eq!(nscount(&ip6), 0, "ip6.arpa NXDOMAIN carries no SOA");
 
-        // MagicDNS off => REFUSED, which asserts nothing about the name.
+        // DNS not accepted => REFUSED, which asserts nothing about the name.
         let mut off = view_with_peer();
-        off.cfg.magic_dns = false;
+        off.accept_dns = false;
         let refused = answer(
             &off,
             &build_query(0x8, &["host", "user", "ts", "net"], 1, 1),
