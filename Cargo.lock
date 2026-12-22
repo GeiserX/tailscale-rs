@@ -2127,6 +2127,7 @@ dependencies = [
  "cbindgen",
  "geiserx_tailscale",
  "geiserx_ts_keys",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2414,6 +2415,7 @@ version = "0.68.0"
 dependencies = [
  "geiserx_tailscale",
  "geiserx_ts_control",
+ "geiserx_ts_runtime",
  "hex",
  "pyo3",
  "pyo3-async-runtimes",

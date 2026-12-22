@@ -29,6 +29,7 @@ use tracing::level_filters::LevelFilter;
 
 mod capture;
 mod config;
+mod ipn;
 mod keys;
 mod loopback;
 mod net_types;
@@ -42,6 +43,11 @@ mod udp;
 mod util;
 
 pub use capture::{ts_capture_pcap, ts_stop_capture};
+pub use ipn::{
+    NOTIFY_INITIAL_NETMAP, NOTIFY_INITIAL_STATE, NOTIFY_PEER_CHANGES, NOTIFY_PEER_PATCHES,
+    ipn_bus_watcher, ts_ipn_bus_close, ts_ipn_bus_next, ts_logout, ts_set_exit_node,
+    ts_set_exit_node_id, ts_set_serve_config, ts_suggest_exit_node, ts_watch_ipn_bus,
+};
 pub use loopback::{loopback_handle, ts_loopback, ts_loopback_stop};
 pub use net_types::{
     AF_INET, AF_INET6, in_addr_t, in6_addr_t, sa_family_t, sockaddr, sockaddr_data, sockaddr_in,
