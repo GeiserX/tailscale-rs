@@ -39,11 +39,33 @@ fn overlay(name: &str, iface: &Interface) -> bool {
             }))
 }
 
-// Go net/netmon/state.go:768-795, excluding cloud-specific link-local exceptions.
-fn usable(ip: IpAddr) -> bool {
+// Go v1.106.0 hostinfo/hostinfo.go:362-371 (`inAWSLambda`) and :381-387 (`inAzureAppService`).
+// Both platforms use 169.254.x.x link-local IPv4 addresses behind NAT for WAN connectivity.
+fn allow_link_local_v4_from(get_env: impl Fn(&str) -> Option<String>) -> bool {
+    let nonempty = |k: &str| get_env(k).is_some_and(|v| !v.is_empty());
+    let in_aws_lambda = nonempty("AWS_LAMBDA_FUNCTION_NAME")
+        && nonempty("AWS_LAMBDA_FUNCTION_VERSION")
+        && nonempty("AWS_LAMBDA_INITIALIZATION_TYPE")
+        && nonempty("AWS_LAMBDA_RUNTIME_API");
+    let in_azure_app_service = nonempty("APPSVC_RUN_ZIP")
+        && nonempty("WEBSITE_STACK")
+        && nonempty("WEBSITE_AUTH_AUTO_AAD");
+    in_aws_lambda || in_azure_app_service
+}
+
+fn allow_link_local_v4() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOW.get_or_init(|| allow_link_local_v4_from(|k| std::env::var(k).ok()))
+}
+
+// Go v1.106.0 net/netmon/state.go:768-795 (`isUsableV4` / `isUsableV6`).
+fn usable_with(ip: IpAddr, allow_link_local_v4: bool) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
+            !ip.is_loopback()
+                && (!ip.is_link_local() || allow_link_local_v4)
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
         }
         IpAddr::V6(ip) => {
             ip.octets()[0] & 0xe0 == 0x20
@@ -83,25 +105,37 @@ impl NetworkState {
         iface.prefixes.iter().map(|(ip, _)| *ip).collect()
     }
 
-    fn paths(&self) -> impl Iterator<Item = (&str, bool, IpAddr, u8)> {
+    fn paths_with(
+        &self,
+        allow_link_local_v4: bool,
+    ) -> impl Iterator<Item = (&str, bool, IpAddr, u8)> {
         self.interfaces
             .iter()
             .filter(|(name, iface)| !overlay(name, iface))
-            .flat_map(|(name, iface)| {
+            .flat_map(move |(name, iface)| {
                 iface
                     .prefixes
                     .iter()
-                    .filter(|(ip, _)| usable(*ip))
+                    .filter(move |(ip, _)| usable_with(*ip, allow_link_local_v4))
                     .map(move |&(ip, len)| (name.as_str(), iface.up, ip, len))
             })
     }
 
     pub(crate) fn change(&self, old: &Self, elapsed: Duration) -> Option<LinkAction> {
+        self.change_with(old, elapsed, allow_link_local_v4())
+    }
+
+    fn change_with(
+        &self,
+        old: &Self,
+        elapsed: Duration,
+        allow_link_local_v4: bool,
+    ) -> Option<LinkAction> {
         // Go net/netmon/netmon.go:28-42,736-749. A brief wake warrants only a STUN refresh.
         if self == old && elapsed <= Duration::from_millis(22_500) {
             return None;
         }
-        if !self.paths().any(|(_, up, _, _)| up) {
+        if !self.paths_with(allow_link_local_v4).any(|(_, up, _, _)| up) {
             return Some(LinkAction::Offline);
         }
         let viable = self.default_route.as_ref().is_some_and(|name| {
@@ -113,7 +147,9 @@ impl NetworkState {
         if viable
             && (elapsed >= Duration::from_secs(600)
                 || self.default_route != old.default_route
-                || !self.paths().eq(old.paths()))
+                || !self
+                    .paths_with(allow_link_local_v4)
+                    .eq(old.paths_with(allow_link_local_v4)))
         {
             Some(LinkAction::Major)
         } else {
@@ -210,5 +246,95 @@ mod tests {
         );
         let none = NetworkState::default();
         assert!(none.default_route_ips().is_empty());
+    }
+
+    fn link_local_only() -> NetworkState {
+        let mut s = NetworkState::new(Some("en0".into()));
+        s.record(
+            "en0",
+            true,
+            true,
+            Some(("169.254.1.1".parse().unwrap(), 16)),
+        );
+        s
+    }
+
+    /// Go v1.106.0 `isUsableV4` (`net/netmon/state.go:772-775`) + `inAWSLambda`
+    /// (`hostinfo/hostinfo.go:362-371`): 169.254.x.x is usable on AWS Lambda so a long wake does
+    /// not falsely report `Offline`.
+    #[test]
+    fn aws_lambda_treats_ipv4_link_local_as_usable() {
+        let env = |k: &str| match k {
+            "AWS_LAMBDA_FUNCTION_NAME" => Some("fn".to_owned()),
+            "AWS_LAMBDA_FUNCTION_VERSION" => Some("$LATEST".to_owned()),
+            "AWS_LAMBDA_INITIALIZATION_TYPE" => Some("on-demand".to_owned()),
+            "AWS_LAMBDA_RUNTIME_API" => Some("127.0.0.1:9001".to_owned()),
+            _ => None,
+        };
+        let allow = allow_link_local_v4_from(env);
+        assert!(allow);
+        assert!(usable_with("169.254.1.1".parse().unwrap(), allow));
+        assert!(!usable_with("fe80::1".parse().unwrap(), allow));
+
+        let s = link_local_only();
+        assert_eq!(
+            s.change_with(&s, Duration::from_secs(600), allow),
+            Some(Major)
+        );
+
+        // Missing any one of the four required Lambda variables disables the exception.
+        assert!(!allow_link_local_v4_from(|k| match k {
+            "AWS_LAMBDA_FUNCTION_NAME" => Some("fn".to_owned()),
+            "AWS_LAMBDA_FUNCTION_VERSION" => Some("$LATEST".to_owned()),
+            "AWS_LAMBDA_INITIALIZATION_TYPE" => Some("on-demand".to_owned()),
+            _ => None,
+        }));
+    }
+
+    /// Go v1.106.0 `isUsableV4` (`net/netmon/state.go:772-777`) + `inAzureAppService`
+    /// (`hostinfo/hostinfo.go:381-387`): 169.254.x.x is usable on Azure App Service so a long wake
+    /// does not falsely report `Offline`.
+    #[test]
+    fn azure_app_service_treats_ipv4_link_local_as_usable() {
+        let env = |k: &str| match k {
+            "APPSVC_RUN_ZIP" => Some("1".to_owned()),
+            "WEBSITE_STACK" => Some("NODE".to_owned()),
+            "WEBSITE_AUTH_AUTO_AAD" => Some("False".to_owned()),
+            _ => None,
+        };
+        let allow = allow_link_local_v4_from(env);
+        assert!(allow);
+        assert!(usable_with("169.254.1.1".parse().unwrap(), allow));
+        assert!(!usable_with("fe80::1".parse().unwrap(), allow));
+
+        let s = link_local_only();
+        assert_eq!(
+            s.change_with(&s, Duration::from_secs(600), allow),
+            Some(Major)
+        );
+
+        // Missing any one of the three required Azure App Service variables disables the exception.
+        assert!(!allow_link_local_v4_from(|k| match k {
+            "APPSVC_RUN_ZIP" => Some("1".to_owned()),
+            "WEBSITE_STACK" => Some("NODE".to_owned()),
+            _ => None,
+        }));
+    }
+
+    /// On a plain host (neither AWS Lambda nor Azure App Service), link-local addresses stay
+    /// unusable and a link-local-only snapshot reports `Offline`
+    /// (`net/netmon/state.go:772-780`).
+    #[test]
+    fn plain_host_treats_link_local_as_unusable() {
+        let allow = allow_link_local_v4_from(|_| None);
+        assert!(!allow);
+        assert!(!usable_with("169.254.1.1".parse().unwrap(), allow));
+        assert!(!usable_with("fe80::1".parse().unwrap(), allow));
+
+        let s = link_local_only();
+        assert_eq!(
+            s.change_with(&s, Duration::from_secs(600), allow),
+            Some(Offline)
+        );
     }
 }
