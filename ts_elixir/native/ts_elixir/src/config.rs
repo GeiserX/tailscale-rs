@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use rustler::{Atom, Encoder, NifResult, Term};
 
-use crate::Bytes;
+use crate::{Bytes, Fits};
 
 mod atoms {
     rustler::atoms! {
@@ -114,11 +114,11 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
     }
 
     if let Some(value) = erl_config.get(&atoms::forward_tcp_ports()) {
-        config.forward_tcp_ports = value.decode()?;
+        config.forward_tcp_ports = ports_from_erl(*value)?;
     }
 
     if let Some(value) = erl_config.get(&atoms::forward_udp_ports()) {
-        config.forward_udp_ports = value.decode()?;
+        config.forward_udp_ports = ports_from_erl(*value)?;
     }
 
     if let Some(value) = erl_config.get(&atoms::forward_all_ports()) {
@@ -138,6 +138,11 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
         auth_key,
         persist_path,
     })
+}
+
+fn ports_from_erl(ports: Term<'_>) -> NifResult<Vec<u16>> {
+    let ports: Vec<Fits<u16>> = ports.decode()?;
+    Ok(ports.into_iter().map(|Fits(port)| port).collect())
 }
 
 #[derive(rustler::NifStruct, Debug, Clone)]
