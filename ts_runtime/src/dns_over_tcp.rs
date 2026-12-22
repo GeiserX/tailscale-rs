@@ -36,7 +36,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use netstack::{netcore::Channel, netsock::TcpListener};
+use netstack::netsock::TcpListener;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -44,9 +44,12 @@ use tokio::{
     time::{Duration, Instant, sleep_until, timeout},
 };
 
-use crate::magic_dns::{
-    ClientTransport, Decision, DnsView, RecursivePlan, check_response_size_and_set_tc, decide,
-    forward_plan_with_encrypted,
+use crate::{
+    magic_dns::{
+        ClientTransport, Decision, DnsView, RecursivePlan, check_response_size_and_set_tc, decide,
+        forward_plan_with_encrypted,
+    },
+    overlay_dialer::OverlayDialer,
 };
 
 /// How a query is answered: at once, or by a forward that has to wait on an upstream.
@@ -61,10 +64,10 @@ enum Answer {
 /// round trip that [`forward_plan`] selected. It returns `None` when the query yields no reply
 /// (dropped without closing the connection, matching Go `net/dns/manager.go:747-752`).
 ///
-/// Anti-leak: every forward rides `channel` (the overlay netstack), never a host socket.
+/// Anti-leak: every forward rides `channel`, which reaches only the tailnet ([`OverlayDialer`]).
 fn overlay_resolver(
     view_rx: watch::Receiver<Arc<DnsView>>,
-    channel: Channel,
+    channel: OverlayDialer,
 ) -> impl FnMut(Vec<u8>) -> Option<Answer> {
     move |query| {
         // Read the view fresh per query, exactly as the UDP responder does. The forward owns its
@@ -181,7 +184,7 @@ const MAX_PENDING_QUERIES_PER_CONN: usize = 4;
 pub(crate) async fn serve(
     listener: TcpListener,
     view_rx: watch::Receiver<Arc<DnsView>>,
-    forward_channel: Channel,
+    forward_channel: OverlayDialer,
 ) {
     tracing::debug!(addr = %listener.local_addr(), "magic dns tcp accepting");
 
@@ -217,7 +220,7 @@ pub(crate) async fn serve(
 ///
 /// Generic over the stream so the loop that actually ships — framing, pipelining, the
 /// unanswered-query disposition — is the one exercised by tests, without standing up a netstack.
-async fn serve_conn<S>(stream: S, view_rx: watch::Receiver<Arc<DnsView>>, channel: Channel)
+async fn serve_conn<S>(stream: S, view_rx: watch::Receiver<Arc<DnsView>>, channel: OverlayDialer)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -567,7 +570,7 @@ mod tests {
     /// channel is never touched.
     async fn framed_exchange(view: DnsView, queries: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
-        let channel = netstack.command_channel();
+        let channel = netstack.command_channel().into();
         let (_view_tx, view_rx) = watch::channel(Arc::new(view));
 
         let (client, server) = tokio::io::duplex(64 * 1024);
@@ -644,7 +647,7 @@ mod tests {
         client.write_all(&query).await.unwrap();
 
         let started = tokio::time::Instant::now();
-        let served = serve_conn(server, view_rx, netstack.command_channel());
+        let served = serve_conn(server, view_rx, netstack.command_channel().into());
         timeout(Duration::from_secs(46), served)
             .await
             .expect("a stalled response must close the connection");
@@ -782,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_length_prefix_closes_before_any_body_is_read() {
         let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
-        let channel = netstack.command_channel();
+        let channel = netstack.command_channel().into();
         let (_view_tx, view_rx) = watch::channel(Arc::new(forwardless_view()));
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -1107,7 +1110,7 @@ mod tests {
         cli.set_ips([remote.ip()]).await.unwrap();
         let listener = srv.tcp_listen(local).await.unwrap();
         let (view_tx, view_rx) = watch::channel(Arc::new(forwardless_view()));
-        let served = tokio::spawn(serve(listener, view_rx, srv));
+        let served = tokio::spawn(serve(listener, view_rx, srv.into()));
         let mut stream = timeout(Duration::from_secs(5), cli.tcp_connect(remote, local))
             .await
             .expect("in-memory handshake")

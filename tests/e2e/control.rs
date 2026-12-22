@@ -47,6 +47,8 @@ pub struct Node {
     name: String,
     disco: Value,
     endpoints: Value,
+    /// The services it offers to peers, such as its PeerAPI.
+    services: Value,
     home_derp: u64,
     user: u64,
     tags: Vec<String>,
@@ -86,6 +88,7 @@ impl Node {
             "CapMap": { "magicdns-aaaa": null },
             "PrimaryRoutes": self.routes,
             "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
+            "Hostinfo": { "Services": self.services },
             "HomeDERP": self.home_derp,
             "Created": "2026-01-01T00:00:00Z",
             "MachineAuthorized": true,
@@ -101,6 +104,9 @@ struct State {
     with_endpoints: bool,
     derp_map: Value,
     ssh_policy: Value,
+    /// DNS settings besides the names of the nodes: `Resolvers` and `Routes`.
+    dns: Value,
+    without_services: bool,
     /// Why control refuses every login, if it does.
     refusal: String,
     /// Tasks of the open connections.
@@ -200,6 +206,16 @@ impl Control {
         self.inner.change(|s| s.ssh_policy = policy);
     }
 
+    /// Give every node these `Resolvers` and `Routes`.
+    pub fn set_dns(&self, dns: Value) {
+        self.inner.change(|s| s.dns = dns);
+    }
+
+    /// Whether peers learn of each other's services from the map.
+    pub fn hand_out_services(&self, on: bool) {
+        self.inner.change(|s| s.without_services = !on);
+    }
+
     /// The next SSH check a node holds.
     pub async fn ssh_hold(&self) -> SshHold {
         self.held.lock().await.recv().await.unwrap()
@@ -297,6 +313,7 @@ impl State {
                 name: name.to_owned(),
                 disco: Value::Null,
                 endpoints: Value::Null,
+                services: Value::Null,
                 home_derp: 0,
                 ipv6: Some(ipv6(id)),
                 user: 1,
@@ -465,6 +482,9 @@ impl Inner {
             if req["Endpoints"].is_array() {
                 node.endpoints = req["Endpoints"].clone();
             }
+            if req["Hostinfo"]["Services"].is_array() {
+                node.services = req["Hostinfo"]["Services"].clone();
+            }
             if let Some(region) = req["Hostinfo"]["NetInfo"]["PreferredDERP"].as_u64() {
                 node.home_derp = region;
             }
@@ -501,13 +521,23 @@ impl Inner {
             .values()
             .filter(|n| n.machine != machine)
             .map(|n| n.to_json(s.with_endpoints))
+            .map(|mut n| {
+                if s.without_services {
+                    n["Hostinfo"] = json!({});
+                }
+                n
+            })
             .collect();
+        // MagicDNS for the names of the nodes.
+        let mut dns = json!({ "Proxied": true, "Domains": ["example.ts.net"] });
+        for (key, value) in s.dns.as_object().into_iter().flatten() {
+            dns[key] = value.clone();
+        }
         json!({
             "Node": s.nodes[machine].to_json(true),
             "DERPMap": s.derp_map,
             "Domain": "example.com",
-            // MagicDNS for the names of the nodes.
-            "DNSConfig": { "Proxied": true, "Domains": ["example.ts.net"] },
+            "DNSConfig": dns,
             "Peers": peers,
             "PacketFilter": [{
                 "SrcIPs": ["*"],

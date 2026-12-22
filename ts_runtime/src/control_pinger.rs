@@ -19,6 +19,7 @@ use crate::{
     direct::{self, DirectManager},
     multiderp::{self, Multiderp},
     netstack_actor::{self, NetstackActor},
+    overlay_dialer::bind_to_interface,
     peer_tracker::{self, PeerTracker},
 };
 
@@ -706,7 +707,7 @@ impl ControlPinger {
                     .ok_or("PeerAPI ping in TUN mode requires an active TUN interface")?;
                 let socket =
                     tokio::net::TcpSocket::new_v4().map_err(|e| format!("create socket: {e}"))?;
-                bind_socket_to_interface(&socket, &iface)?;
+                bind_to_interface(&socket, &iface, false).map_err(|e| e.to_string())?;
                 tokio::time::timeout(timeout, async {
                     let mut stream = socket.connect(dst).await.map_err(|e| {
                         format!(
@@ -725,134 +726,6 @@ impl ControlPinger {
         }
         Ok((peer, format!("http://{dst}")))
     }
-}
-
-/// Bind `socket` to the exact OS TUN interface identified by `iface` (name + OS index captured at
-/// device creation) so packets cannot follow a non-TUN host route or a renamed/reused interface
-/// name (fail-closed).
-#[cfg(target_os = "macos")]
-fn bind_socket_to_interface(
-    socket: &tokio::net::TcpSocket,
-    iface: &crate::env::TunInterface,
-) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
-    let c_name = std::ffi::CString::new(iface.name.as_str())
-        .map_err(|_| format!("invalid TUN interface name {}", iface.name))?;
-    // SAFETY: `c_name` is a valid NUL-terminated C string.
-    let current_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-    if current_idx == 0 {
-        return Err(format!("TUN interface {} not found", iface.name));
-    }
-    let idx_u32 = iface.index.get();
-    if current_idx != idx_u32 {
-        return Err(format!(
-            "TUN interface {} index mismatch: expected {idx_u32}, found {current_idx}",
-            iface.name
-        ));
-    }
-    // SAFETY: `socket.as_raw_fd()` is a live IPv4 socket fd and `&idx_u32` points to `u32`.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_BOUND_IF,
-            (&idx_u32 as *const u32).cast::<libc::c_void>(),
-            core::mem::size_of::<u32>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "bind PeerAPI socket to {} (ifindex {idx_u32}): {}",
-            iface.name,
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
-
-/// Bind `socket` to the exact OS TUN interface identified by `iface` (name + OS index captured at
-/// device creation) so packets cannot follow a non-TUN host route or a renamed/reused interface
-/// name (fail-closed).
-#[cfg(target_os = "linux")]
-fn bind_socket_to_interface(
-    socket: &tokio::net::TcpSocket,
-    iface: &crate::env::TunInterface,
-) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
-    let c_name = std::ffi::CString::new(iface.name.as_str())
-        .map_err(|_| format!("invalid TUN interface name {}", iface.name))?;
-    // SAFETY: `c_name` is a valid NUL-terminated C string.
-    let current_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-    if current_idx == 0 {
-        return Err(format!("TUN interface {} not found", iface.name));
-    }
-    let idx_u32 = iface.index.get();
-    if current_idx != idx_u32 {
-        return Err(format!(
-            "TUN interface {} index mismatch: expected {idx_u32}, found {current_idx}",
-            iface.name
-        ));
-    }
-    // Prefer `SO_BINDTOIFINDEX` (Linux 5.0+, binds directly by index).
-    // SAFETY: `socket.as_raw_fd()` is a live socket fd and `&idx_u32` points to `u32`.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTOIFINDEX,
-            (&idx_u32 as *const u32).cast::<libc::c_void>(),
-            core::mem::size_of::<u32>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::ENOPROTOOPT) {
-        return Err(format!(
-            "bind PeerAPI socket to {} (ifindex {idx_u32}): {err}",
-            iface.name
-        ));
-    }
-    // Older kernel fallback: bind by name and re-verify the index matches ours.
-    let bytes = c_name.as_bytes_with_nul();
-    // SAFETY: `socket.as_raw_fd()` is a live socket fd and `bytes` is a NUL-terminated name.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            bytes.as_ptr().cast::<libc::c_void>(),
-            bytes.len() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "bind PeerAPI socket to {} (ifindex {idx_u32}): {}",
-            iface.name,
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `c_name` is a valid NUL-terminated C string.
-    let after_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-    if after_idx != idx_u32 {
-        return Err(format!(
-            "TUN interface {} index changed during bind: expected {idx_u32}, found {after_idx}",
-            iface.name
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn bind_socket_to_interface(
-    _socket: &tokio::net::TcpSocket,
-    iface: &crate::env::TunInterface,
-) -> Result<(), String> {
-    Err(format!(
-        "binding PeerAPI ping socket to TUN interface {} (ifindex {}) is unsupported on this platform",
-        iface.name, iface.index
-    ))
 }
 
 /// Send `HEAD / HTTP/1.1` to `dst` on `stream` and read the HTTP status code.

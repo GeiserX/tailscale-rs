@@ -31,10 +31,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use netstack::{
-    CreateSocket, HasChannel,
-    netcore::{Channel, NetstackControl},
-};
+use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
 use tokio::{sync::watch, task::JoinSet};
 // The tailnet's CGNAT range `100.64.0.0/10` (Go `tsaddr.CGNATRange`). Every node address control
 // hands out comes from it, so the host route set carries one `/32` out of this range per peer —
@@ -53,24 +50,12 @@ use crate::{
     env::Env,
     failure::{FailureTx, publish_failure},
     magic_dns::{
-        ClientTransport, Decision, DnsView, RecursivePlan, check_response_size_and_set_tc, decide,
-        truncated_response,
+        ClientTransport, Decision, DnsView, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, RecursivePlan,
+        check_response_size_and_set_tc, decide, truncated_response,
     },
+    overlay_dialer::{OverlayDialer, TunDialer},
     peer_tracker::{MapInstalled, PeerState},
 };
-
-/// The MagicDNS service IP. Mirrors `magic_dns::MAGIC_DNS_IP` (kept private to that module). In TUN
-/// mode the host routes queries to this address into the TUN (see [`host_routes_from_node`]) where
-/// the UP pump intercepts them.
-const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
-
-/// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
-///
-/// The UP pump serves UDP/53 and TCP/53 MagicDNS, resets unserved TCP ports, answers ICMPv6 echo
-/// requests, and absorbs every other packet to this address (Go v1.106.0
-/// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`). [`host_routes_from_node`] routes
-/// it into the TUN when the node has an IPv6 address.
-const MAGIC_DNS_IP_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 
 /// The DNS service port.
 const MAGIC_DNS_PORT: u16 = 53;
@@ -208,12 +193,6 @@ pub struct TunActor {
     /// reads it fresh for every intercepted query; `exit_doh` is populated from the active exit
     /// peer (see [`DnsView::refresh_exit`]) so recursive / exit-node-DoH forwarding works in TUN mode.
     dns_view: watch::Sender<Arc<DnsView>>,
-
-    /// The overlay netstack `Channel` (the forwarder netstack's, reused — TUN mode has no
-    /// application netstack of its own) used by the UP pump's spawned [`run_forward`] to forward
-    /// recursive / split-DNS queries over the overlay (anti-leak: a fresh `0.0.0.0:0` overlay UDP
-    /// socket per query, never a host socket). Cloned into the UP pump when the device is built.
-    channel: Channel,
 
     /// Optional deterministic LAN-subnet scan result for unit tests, bypassing `getifaddrs`.
     #[cfg(test)]
@@ -933,8 +912,9 @@ fn can_reach(
             }
         }
         crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => {
+            // With a view, `plan_scheduled_upstreams` has left out the IPv6 servers out of reach.
             let ip = addr.ip();
-            routed(ip) && (ip.is_ipv4() || enable_ipv6)
+            routed(ip) && (ip.is_ipv4() || enable_ipv6 || view.is_some())
         }
     })
 }
@@ -1916,7 +1896,7 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 /// Run the SLOW [`Decision::Forward`] overlay round-trip and write the synthesized DNS reply back
 /// into the TUN. Spawned onto the pump's `JoinSet` so it never blocks the uplink (see
 /// [`plan_intercept`] / the UP pump). Mirrors the spawned forward in the netstack serve loop
-/// (`magic_dns.rs:614-627`): forward over the overlay (anti-leak: never a host socket), falling back
+/// (`magic_dns.rs:614-627`): forward over the overlay (anti-leak: [`OverlayDialer`]), falling back
 /// to the pre-built `servfail` on failure (a soft failure for an off-tailnet name we couldn't
 /// forward), then write the reply packet into the TUN.
 /// The upstreams are carried in `plan` (from `decide`/`recursive_plan`, already v4-only filtered);
@@ -1952,7 +1932,7 @@ async fn up_pump(
     dev_up: Arc<AsyncTunTransport>,
     up: OverlayToDataplane,
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
-    dns_channel: Channel,
+    dns_channel: OverlayDialer,
     dns_tcp_tx: netstack::WakingPipeSender,
     own_ip: Option<Ipv4Addr>,
 ) {
@@ -2108,7 +2088,7 @@ fn admit_forward(forwards: &mut JoinSet<()>) -> bool {
 
 async fn run_forward(
     device: Arc<AsyncTunTransport>,
-    channel: Channel,
+    channel: OverlayDialer,
     plan: RecursivePlan,
     scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
     query: Vec<u8>,
@@ -2172,8 +2152,8 @@ const DNS_TCP_BACKLOG: usize = 16;
 /// - packets in: the UP pump injects quad-100 TCP/53 segments into the returned pipe sender;
 /// - packets out: this stack's downlink is written straight back into the TUN, never to the overlay;
 /// - queries: [`dns_over_tcp::serve`] answers them through the same [`DnsView`] the UDP responder
-///   uses, forwarding (when it must) over `forward_channel`, the OVERLAY netstack — anti-leak, a
-///   host socket is never involved.
+///   uses, forwarding (when it must) over `forward_channel`, which reaches only the
+///   tailnet.
 ///
 /// It is deliberately not the forwarder netstack: that one has any-IP acceptance on and its
 /// downlink goes to the dataplane, which would put the node's own service-IP traffic on the wire.
@@ -2186,7 +2166,7 @@ async fn spawn_dns_tcp_service(
     device: Arc<AsyncTunTransport>,
     mtu: u16,
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
-    forward_channel: Channel,
+    forward_channel: OverlayDialer,
 ) -> netstack::WakingPipeSender {
     let (up_tx, mut down_rx) =
         spawn_dns_tcp_netstack(joinset, mtu, dns_view_rx, forward_channel).await;
@@ -2212,7 +2192,7 @@ async fn spawn_dns_tcp_netstack(
     joinset: &mut JoinSet<()>,
     mtu: u16,
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
-    forward_channel: Channel,
+    forward_channel: OverlayDialer,
 ) -> (netstack::WakingPipeSender, netstack::WakingPipeReceiver) {
     let config = netstack::netcore::Config {
         // Match the TUN's MTU so the MSS this stack advertises fits the interface the segments
@@ -2307,8 +2287,12 @@ impl TunActor {
         let accept_routes = self.env.accept_routes();
         let exit_id = exit_node.map(|n| n.stable_id.clone());
         let peers = self.peers.as_deref();
+        let own = self.self_node.as_deref().map(|n| &n.tailnet_address);
         let routed = |ip: IpAddr| {
-            peers.is_some_and(|peers| {
+            // A DNS server on this host itself. A family without an address has the unspecified one.
+            own.is_some_and(|own| {
+                !ip.is_unspecified() && (ip == own.ipv4.addr() || ip == own.ipv6.addr())
+            }) || peers.is_some_and(|peers| {
                 crate::src_filter::peer_routes(peers, accept_routes, exit_id.as_ref())
                     .any(|(_, route)| route.contains(&ip))
             })
@@ -2506,9 +2490,6 @@ impl kameo::Actor for TunActor {
         ts_control::TunConfig,
         OverlayToDataplane,
         OverlayFromDataplane,
-        // The overlay netstack `Channel` (the forwarder netstack's, reused) used by
-        // `plan_intercept`/`run_forward` to forward recursive / split-DNS queries over the overlay.
-        Channel,
         // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
         FailureTx,
         // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
@@ -2522,7 +2503,6 @@ impl kameo::Actor for TunActor {
             tun_config,
             overlay_to_dataplane,
             overlay_from_dataplane,
-            channel,
             dns_health_tx,
             router_health_tx,
         ): Self::Args,
@@ -2564,7 +2544,6 @@ impl kameo::Actor for TunActor {
             withdrawal_cleanup_attempt: 0,
             withdrawal_cleanup_gen: 0,
             dns_view,
-            channel,
             #[cfg(test)]
             lan_subnets_override: None,
         })
@@ -2751,9 +2730,12 @@ impl TunActor {
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
         let dns_view_rx = self.dns_view.subscribe();
-        // The overlay `Channel` used by the MagicDNS responder to forward recursive / split-DNS
-        // queries (the forwarder netstack's; egresses over the overlay — anti-leak).
-        let dns_channel = self.channel.clone();
+        // Forwards the questions of the MagicDNS responders. Not through the forwarder's netstack:
+        // it has none of the node's addresses, and the replies come here.
+        let dns_channel = OverlayDialer::Tun(TunDialer {
+            iface: self.env.tun_iface.subscribe(),
+            view: self.dns_view.subscribe(),
+        });
         // Stand up the service netstack that terminates quad-100 TCP/53 (DNS over TCP), and take
         // the pipe the UP pump injects those segments into. Built before the pump is spawned so the
         // listener is already accepting when the first SYN arrives.
@@ -4791,6 +4773,29 @@ mod tests {
             split
         );
         assert_eq!(domains(&v6_private_global, None), split);
+        // Except when the host has its tailnet IPv6 address and the server is behind a peer.
+        let router = tailnet_peer("router", 5, "100.64.0.5", &["fd7a::/64"]);
+        for (tailnet_ipv6, expected) in [(true, &primary), (false, &split)] {
+            let view = DnsView {
+                peers: Some(peer_db_with(&router)),
+                accept_routes: true,
+                tailnet_ipv6,
+                ..DnsView::default()
+            };
+            let dns = super::desired_host_dns(
+                Some(&v6_private_global),
+                "tun0".into(),
+                true,
+                false,
+                None,
+                false,
+                &|_| true,
+                None,
+                Some(&view),
+            );
+            let domains = [dns.search_domains, dns.match_domains].concat();
+            assert_eq!(&domains, expected, "tailnet_ipv6: {tailnet_ipv6}");
+        }
 
         // Global resolvers come before the fallback ones, so only they count.
         let private_and_fallback = cfg(
@@ -5197,9 +5202,13 @@ mod tests {
         let mut joinset = tokio::task::JoinSet::new();
         let (_view_tx, view_rx) = watch::channel(Arc::new(DnsView::default()));
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let (service_tx, mut service_rx) =
-            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, unused_stack.command_channel())
-                .await;
+        let (service_tx, mut service_rx) = spawn_dns_tcp_netstack(
+            &mut joinset,
+            1280,
+            view_rx,
+            unused_stack.command_channel().into(),
+        )
+        .await;
 
         for i in 0..SYNS {
             let client = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 20_000 + i);
@@ -5261,7 +5270,7 @@ mod tests {
 
         // The forwarding channel: a netstack that is never run, because nothing here forwards.
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let forward_channel = unused_stack.command_channel();
+        let forward_channel = unused_stack.command_channel().into();
 
         let (service_tx, mut service_rx) =
             spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
@@ -6909,7 +6918,7 @@ mod tests {
         let (_view_tx, view_rx) = watch::channel(Arc::new(view));
 
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let forward_channel = unused_stack.command_channel();
+        let forward_channel = unused_stack.command_channel().into();
 
         let (service_tx, mut service_rx) =
             spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
@@ -7215,7 +7224,7 @@ mod tests {
         let (_view_tx, view_rx) = watch::channel(view.clone());
 
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let forward_channel = unused_stack.command_channel();
+        let forward_channel = unused_stack.command_channel().into();
 
         let (service_tx, mut service_rx) =
             spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
@@ -7363,9 +7372,13 @@ mod tests {
         ));
         let (_view_tx, view_rx) = watch::channel(view.clone());
         let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
-        let (service_tx, mut service_rx) =
-            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, unused_stack.command_channel())
-                .await;
+        let (service_tx, mut service_rx) = spawn_dns_tcp_netstack(
+            &mut joinset,
+            1280,
+            view_rx,
+            unused_stack.command_channel().into(),
+        )
+        .await;
         let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
             mtu: 1280,
             ..Default::default()
@@ -7720,7 +7733,6 @@ mod tests {
         };
 
         use kameo::actor::{ActorRef, Spawn};
-        use netstack::HasChannel as _;
         use tokio::sync::watch;
         use ts_control::{DnsConfig, StateUpdate, TunConfig};
         use ts_host_net::{HostDns, HostNet, HostNetError, HostRoutes};
@@ -8005,8 +8017,6 @@ mod tests {
             );
             let (up, _up_rx) = OverlayToDataplane::for_test(env.datapath_activity.clone());
             let (_down_tx, down) = tokio::sync::mpsc::unbounded_channel();
-            let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
-            let channel = ns.command_channel();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
             let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
@@ -8014,7 +8024,6 @@ mod tests {
                 tun_config,
                 up,
                 down,
-                channel,
                 dns_health_tx,
                 router_health_tx,
             ));
@@ -8355,6 +8364,11 @@ mod tests {
 
             // Public resolvers are asked over HTTPS, from a socket that bypasses the TUN.
             actor.ask(with_resolver("1.1.1.1:53")).await.unwrap();
+            assert!(primary());
+            assert!(dns_health_rx.borrow().is_none());
+
+            // So is a server on this host's own address, over the loopback.
+            actor.ask(with_resolver("100.64.0.1:53")).await.unwrap();
             assert!(primary());
             assert!(dns_health_rx.borrow().is_none());
 

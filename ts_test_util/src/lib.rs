@@ -67,7 +67,7 @@ pub async fn refusing_port() -> (impl Sized, SocketAddr) {
 /// Returns `true` in the process inside the namespace, where the test does its work. Returns
 /// `false` in the first process once the inner one has passed. The namespace starts with nothing
 /// but a loopback interface that is down, and it goes away with the inner process, also when the
-/// test fails.
+/// test fails. Mounts made in there stay in there too.
 ///
 /// It is a process and not a thread, because `/proc/net` shows the namespace of the main thread.
 ///
@@ -81,7 +81,7 @@ pub fn in_new_netns(name: &str) -> bool {
         return true;
     }
     let out = std::process::Command::new("unshare")
-        .arg("--net")
+        .args(["--net", "--mount"])
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "--nocapture", name])
         .env(INSIDE, "1")

@@ -2301,9 +2301,9 @@ Re-checked against this pin and against this tree; none moved.
   **already covered, by a stronger rule.** Upstream's `sendUDP` opened a host-stack socket and
   ignored `UseNetstackForIP`, so in userspace-networking mode a split-DNS query aimed at a *tailnet*
   resolver blackholed until the TCP fallback answered; it now dispatches through the netstack dialer.
-  This fork never had the host-socket path: `ts_runtime::magic_dns`'s forwarder sends every upstream
-  query over the overlay netstack `Channel`, and says why in its own doc comment — it is an anti-leak
-  invariant here, not a mode.
+  This fork never had that defect: `ts_runtime::overlay_dialer` sends every query for the tailnet
+  through the netstack in netstack mode, and through sockets of the host bound to the TUN interface
+  in TUN mode. If neither works, the query fails; it never goes out over the network of the host.
 - **`ipn/ipnlocal`, `net/dns/resolver`: no bare-name resolution when MagicDNS is disabled**
   (`1ec348784`) — **ported**. Upstream's `nodeByFQDNLocked` refuses a short name when
   `nm.DNS.Proxied` is false, because `nodeByName` intentionally holds both FQDNs and short names for

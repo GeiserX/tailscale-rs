@@ -60,6 +60,9 @@ tested, but it has not run on a Windows host yet.
   nothing.
 - **No DNS without IPv4.** The node gives Windows only the IPv4 address of MagicDNS. On an adapter
   without IPv4 it leaves the DNS settings alone and reports that as a health warning.
+- **No DNS servers in the tailnet.** MagicDNS answers the names of the tailnet, but it cannot ask a
+  DNS server that is reached through the tunnel. Such a query fails and never goes out over another
+  interface.
 - **Routes of other programs.** The node deletes only routes it added. When another program replaces
   one of them, the node sees that by the metric and the other fields, and leaves the new route alone.
   It cannot see a replacement that is equal in every field, and deletes that one.
@@ -72,6 +75,9 @@ A tailnet can set global DNS servers. In TUN mode the node asks a plain DNS serv
 tailnet. If no subnet router or exit node leads to it, the host keeps its own DNS server for names
 outside the tailnet, and a health warning names the server that the node cannot reach. Public DNS
 servers that offer DNS over HTTPS, such as `1.1.1.1`, and `https://` servers work without a route.
+
+The node binds the sockets for DNS servers in the tailnet to the TUN interface. If the interface is
+gone, the query fails. It never goes out over another network.
 
 ### TUN mode: IPv6
 
@@ -90,8 +96,9 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   is 1280.
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
   tailnet sets the `magicdns-aaaa` attribute. It gives no names for IPv6 addresses (reverse lookups).
-  DNS servers of the tailnet that have only an IPv6 address inside it are not used without
-  `enable_ipv6`.
+  DNS servers with an IPv6 address in the tailnet or behind a subnet router are used without
+  `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
+  IPv6 DNS server needs it, except public ones that are asked over HTTPS.
 
 ### macOS: one node in TUN mode
 

@@ -16,7 +16,7 @@ use crate::{
     within,
 };
 
-const NAME: &str = "tsrs-e2e";
+pub const NAME: &str = "tsrs-e2e";
 const SECOND: &str = "tsrs-second";
 /// The addresses of MagicDNS.
 const DNS_V4: &str = "100.100.100.100";
@@ -49,7 +49,7 @@ fn network_state() -> String {
 }
 
 /// Wait until what `command` prints contains `text`.
-async fn prints(command: &str, text: &str) {
+pub async fn prints(command: &str, text: &str) {
     within(command, async {
         while !try_sh(command).is_ok_and(|out| out.contains(text)) {
             tokio::time::sleep(core::time::Duration::from_millis(20)).await;
@@ -132,7 +132,7 @@ async fn join_and_check(net: &Net, peer: &Device) -> Device {
     tun
 }
 
-fn tun_config(net: &Net) -> Config {
+pub fn tun_config(net: &Net) -> Config {
     let mut config = net.config("tun").use_tun(Some(NAME.to_owned()), None);
     config.linux_netfilter = LinuxNetfilter {
         mode: NetfilterMode::On,

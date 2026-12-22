@@ -82,16 +82,12 @@
 //! path opens is to that resolver. A saturated server drops the flow (fail-closed).
 //! Requests are size-capped; one request is answered per connection then it is closed.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::Engine;
-use netstack::{CreateSocket, netcore::Channel, netsock::TcpStream};
+use netstack::{netcore::Channel, netsock::TcpStream};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::watch,
     time::timeout,
 };
@@ -107,6 +103,7 @@ use crate::{
         ClientTransport, Decision, DnsView, RecursivePlan, cap_doh_response, decide,
         default_resolvers, encode_formerr_header,
     },
+    overlay_dialer::OverlayDialer,
     packetfilter::LiveFilterRx,
 };
 
@@ -147,9 +144,9 @@ const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
 /// query (and this host's real IP) to a local upstream. The caller supplies the rcode: the client
 /// recursive path passes a SERVFAIL (a forward failure is soft, not a cacheable non-existence).
 ///
-/// Anti-leak: the connection is made over the overlay (`channel.tcp_connect(0.0.0.0:0, doh_addr)`),
-/// so it rides the encrypted WireGuard tunnel to the peer — never a host socket, and only while
-/// `plan` still names this exit node.
+/// Anti-leak: the connection is made over the overlay (`channel.tcp_connect(doh_addr)`), so it rides
+/// the encrypted WireGuard tunnel to the peer ([`OverlayDialer`]), and only while `plan` still names
+/// this exit node.
 ///
 /// When the delegated answer is relayed back to a **UDP** stub resolver it is marked truncated if
 /// it exceeds the buffer size `query` advertised (see [`check_response_size_and_set_tc`]), exactly
@@ -160,7 +157,7 @@ const MAX_CLIENT_RESPONSE: usize = u16::MAX as usize;
 /// on the `http://` (peerAPI DoH) branch, and `fq.family` is the *requesting client's* transport,
 /// not HTTP.
 pub(crate) async fn forward_doh(
-    channel: &Channel,
+    channel: &OverlayDialer,
     doh_addr: SocketAddr,
     query: &[u8],
     fallback: Vec<u8>,
@@ -200,18 +197,11 @@ pub(crate) async fn forward_doh(
 /// Perform one DoH `POST /dns-query` round trip to `doh_addr` over the overlay and return the
 /// response body (the DNS answer). Errors on connect/write/read failure or a malformed HTTP reply.
 async fn doh_round_trip(
-    channel: &Channel,
+    channel: &OverlayDialer,
     doh_addr: SocketAddr,
     query: &[u8],
 ) -> std::io::Result<Vec<u8>> {
-    let local: IpAddr = match doh_addr {
-        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let mut stream = channel
-        .tcp_connect(SocketAddr::new(local, 0), doh_addr)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut stream = channel.tcp_connect(doh_addr).await?;
 
     let request = format!(
         "POST /dns-query HTTP/1.1\r\nHost: {doh_addr}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -227,7 +217,7 @@ async fn doh_round_trip(
 /// Read an HTTP/1.1 DoH response from `stream` and return its body (the DNS answer). Requires a
 /// `200` status; any other status, a missing/oversized body, or a malformed response is an error
 /// (the caller maps that to NXDOMAIN — fail-closed). Reads the body by `Content-Length`.
-async fn read_doh_response(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_doh_response(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
 
@@ -606,7 +596,7 @@ async fn resolve(
             servfail,
         } => {
             let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
-                channel,
+                &channel.clone().into(),
                 &scheduled,
                 &upstreams,
                 &query,
@@ -983,6 +973,10 @@ pub(crate) async fn write_status(stream: &mut TcpStream, status: &str) -> std::i
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
+    use netstack::CreateSocket as _;
+
     use super::*;
 
     #[test]
