@@ -70,7 +70,7 @@
 //!   ([`DnsView::upstream_tcp_retry`]); the TCP hop is on by default.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -175,6 +175,15 @@ pub(crate) struct DnsView {
     /// recursively itself (gated by `forward_exit_egress`), it never re-delegates to its own exit
     /// node. `None` means no active exit node / no DoH delegation — recursion stays local.
     pub(crate) exit_doh: Option<SocketAddr>,
+    /// The stable ID of the currently-selected exit node, even when that exit node is
+    /// WireGuard-only and does not offer a peerAPI DoH proxy (`exit_doh == None`). Used with
+    /// [`Self::accept_routes`] and [`crate::src_filter::peer_routes`] so encrypted DNS dialing
+    /// knows the exact installed overlay route set.
+    pub(crate) exit_node_id: Option<ts_control::StableNodeId>,
+    /// Whether this node accepts peer-advertised subnet routes (`--accept-routes`, from
+    /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
+    /// the installed overlay routes.
+    pub(crate) accept_routes: bool,
     /// Whether IPv6 is enabled on the tailnet overlay (from [`Env::enable_ipv6`], default `false`).
     ///
     /// Governs the AAAA answer path only: with the gate OFF (default) an AAAA query for a
@@ -1135,11 +1144,17 @@ pub(crate) fn forward_plan(
 /// instead by the two-byte length prefix it arrived under (64 KiB), the same bound
 /// `dns_over_tcp`'s framing and [`crate::peerapi_doh`]'s `MAX_CLIENT_RESPONSE` already impose on the
 /// way back out.
-/// Cap a DoH response for a UDP client to [`MAX_UPSTREAM_RESPONSE`] (4095 bytes) with `TC` set
-/// so the netstack's 4096-byte UDP send buffer never drops it as `big_packet`, while leaving a
-/// TCP client's retry response intact.
+/// Cap a DoH response for a UDP client so the netstack's 4096-byte UDP send buffer never drops it
+/// as `big_packet`, while leaving a TCP client's retry response intact.
+///
+/// When a UDP response exceeds [`MAX_UPSTREAM_RESPONSE`] (4095 bytes), return
+/// [`truncated_response`] (header with `TC` set, zeroed answer/authority/additional counts, and
+/// the uncompressed question) rather than chopping raw bytes mid-record.
 pub(crate) fn cap_doh_response(query: &[u8], resp: Vec<u8>, client: ClientTransport) -> Vec<u8> {
-    cap_response(query, resp, client, UpstreamTransport::Tcp)
+    if client == ClientTransport::Udp && resp.len() > MAX_UPSTREAM_RESPONSE {
+        return truncated_response(&resp);
+    }
+    check_response_size_and_set_tc(query, resp, client)
 }
 
 fn cap_response(
@@ -1224,7 +1239,6 @@ pub(crate) fn check_response_size_and_set_tc(
 ///
 /// Used where a response is too large for the UDP packet that has to carry it, which
 /// [`check_response_size_and_set_tc`] cannot fix: it sets `TC` and leaves the body intact.
-#[cfg(feature = "tun")]
 pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; DNS_HEADER_LEN];
     let header_len = resp.len().min(DNS_HEADER_LEN);
@@ -1791,10 +1805,11 @@ async fn ask_upstream_udp(
     upstream: SocketAddr,
     query: &[u8],
 ) -> Option<(SocketAddr, Vec<u8>)> {
-    let socket = match channel
-        .udp_bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
-        .await
-    {
+    let local = match upstream {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let socket = match channel.udp_bind(local).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, %upstream, "magic dns upstream bind failed");
@@ -1834,7 +1849,10 @@ async fn ask_upstream_tcp(
     upstream: SocketAddr,
     query: &[u8],
 ) -> Option<Vec<u8>> {
-    let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let local = match upstream {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
     let exchange = async {
         let mut stream = channel
             .tcp_connect(local, upstream)
@@ -2300,6 +2318,7 @@ impl kameo::Actor for MagicDnsActor {
         let (view_tx, view_rx) = watch::channel(Arc::new(DnsView {
             enable_ipv6: env.enable_ipv6,
             accept_dns: env.accept_dns(),
+            accept_routes: env.accept_routes(),
             ..DnsView::default()
         }));
 
@@ -2484,6 +2503,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
         // Re-read the live accept-dns cell on every rebuild (it is runtime-settable via
         // `Device::set_accept_dns`); `enable_ipv6` is preserved from the seed (set once at spawn).
         let accept_dns = self.env.accept_dns();
+        let accept_routes = self.env.accept_routes();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             // Most responses are deltas that carry neither the DNS config nor the self node; keep
@@ -2497,6 +2517,7 @@ impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
                 next.self_node = Some(node.clone());
             }
             next.accept_dns = accept_dns;
+            next.accept_routes = accept_routes;
             *view = Arc::new(next);
         });
     }
@@ -2510,10 +2531,12 @@ impl Message<Arc<PeerState>> for MagicDnsActor {
         // `RepublishState` that lands here, so this is the path that re-applies the gate after a
         // runtime toggle (covers the netstack responder AND the peerAPI DoH server sharing the view).
         let accept_dns = self.env.accept_dns();
+        let accept_routes = self.env.accept_routes();
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.accept_dns = accept_dns;
+            next.accept_routes = accept_routes;
             *view = Arc::new(next);
         });
     }
@@ -2532,9 +2555,11 @@ impl Message<crate::route_updater::ActiveExitNode> for MagicDnsActor {
         // the address here — once, from the route updater's authoritative selection — means the
         // serve loop never re-resolves the selector.
         let exit_doh = active.node.as_ref().and_then(|n| n.peerapi_doh_addr());
+        let exit_node_id = active.node.as_ref().map(|n| n.stable_id.clone());
         self.view_tx.send_modify(|view| {
             let mut next = (**view).clone();
             next.exit_doh = exit_doh;
+            next.exit_node_id = exit_node_id;
             *view = Arc::new(next);
         });
     }
@@ -2613,6 +2638,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         }
@@ -3005,6 +3032,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         };
@@ -3240,6 +3269,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         };
@@ -3278,6 +3309,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         };
@@ -3371,6 +3404,8 @@ mod tests {
             peers: None,
             self_node: Some(test_node()),
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         };
@@ -3746,6 +3781,8 @@ mod tests {
             peers: None,
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         }
@@ -4796,6 +4833,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         };

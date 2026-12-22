@@ -511,6 +511,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         }

@@ -747,7 +747,7 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
 fn has_default_resolvers(
     dns: &ts_control::DnsConfig,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    routed: &dyn Fn(IpAddr) -> bool,
 ) -> bool {
     let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
     let go_default = exit_doh
@@ -760,18 +760,17 @@ fn has_default_resolvers(
     } else {
         &dns.fallback_resolvers
     };
+    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(None, recursive);
     go_default
         && (exit_doh
-            || recursive.iter().any(|r| match r.udp_addr() {
-                Some(SocketAddr::V4(addr)) => routed(*addr.ip()),
-                Some(SocketAddr::V6(_)) => false,
-                None => crate::dns_forward_encrypted::resolve_encrypted_upstream(None, r)
-                    .is_some_and(|up| {
-                        up.dial_addrs.iter().any(|target| match target.addr {
-                            SocketAddr::V4(v4) => routed(*v4.ip()),
-                            SocketAddr::V6(_) => false,
-                        })
-                    }),
+            || scheduled.iter().any(|entry| match &entry.target {
+                // Any dialable DoH/HTTP upstream (including public DoH, IPv6-only bootstrap DoH,
+                // and upgraded public IPv4/IPv6 resolvers) is reachable through either the host
+                // dialer or the overlay netstack.
+                crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
+                    !up.dial_addrs.is_empty()
+                }
+                crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => routed(addr.ip()),
             }))
 }
 
@@ -818,7 +817,7 @@ fn host_dns_from_dns_config_with_exit(
     if_name: String,
     accept_dns: bool,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    routed: &dyn Fn(IpAddr) -> bool,
 ) -> ts_host_net::HostDns {
     let empty = |if_name| ts_host_net::HostDns {
         if_name,
@@ -866,7 +865,7 @@ pub(crate) fn desired_host_dns(
     accept_dns: bool,
     self_expired: bool,
     exit_node: Option<&ts_control::Node>,
-    routed: &dyn Fn(Ipv4Addr) -> bool,
+    routed: &dyn Fn(IpAddr) -> bool,
 ) -> ts_host_net::HostDns {
     if self_expired {
         return ts_host_net::HostDns {
@@ -1469,13 +1468,16 @@ fn build_dns_view(
     // `active_exit_peer.and_then(|n| n.peerapi_doh_addr())` (`magic_dns.rs:751`). The two-line peer
     // resolution mirrors `route_updater.rs:191-272` (selector -> stable id -> peer); replicated
     // locally (no shared-fn extraction) to keep S3 inside `tun_actor.rs`.
-    let exit_doh = env.exit_node().as_ref().and_then(|sel| {
+    let exit_node_id = env.exit_node().as_ref().and_then(|sel| {
         let peers = peers.as_ref()?;
-        let id = sel.resolve(peers.peers().values())?;
+        sel.resolve(peers.peers().values())
+    });
+    let exit_doh = exit_node_id.as_ref().and_then(|id| {
+        let peers = peers.as_ref()?;
         peers
             .peers()
             .values()
-            .find(|peer| peer.stable_id == id)
+            .find(|peer| &peer.stable_id == id)
             .and_then(|n| n.peerapi_doh_addr())
     });
 
@@ -1484,6 +1486,8 @@ fn build_dns_view(
         peers,
         self_node: update.node.clone(),
         exit_doh,
+        exit_node_id,
+        accept_routes: env.accept_routes(),
         enable_ipv6,
         // Re-read the live accept-dns cell on every view rebuild (it is runtime-settable via
         // `Device::set_accept_dns`); the in-datapath responder's `decide` gate refuses every query
@@ -2036,12 +2040,10 @@ impl TunActor {
         let accept_routes = self.env.accept_routes();
         let exit_id = exit_node.map(|n| n.stable_id.clone());
         let peers = self.peers.as_deref();
-        let routed = |ip: Ipv4Addr| {
+        let routed = |ip: IpAddr| {
             peers.is_some_and(|peers| {
-                peers.peers().values().any(|peer| {
-                    peer.routes_to_install(accept_routes, exit_id.as_ref())
-                        .any(|route| route.contains(&IpAddr::V4(ip)))
-                })
+                crate::src_filter::peer_routes(peers, accept_routes, exit_id.as_ref())
+                    .any(|(_, route)| route.contains(&ip))
             })
         };
         let desired = desired_host_dns(
@@ -2260,6 +2262,7 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             let mut next = rebuild_dns_view(env, &msg, view);
             if withdrawn {
                 next.exit_doh = None;
+                next.exit_node_id = None;
             }
             *view = Arc::new(next);
         });
@@ -2443,29 +2446,32 @@ impl Message<Arc<PeerState>> for TunActor {
         // while withdrawn: Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947
         // reconfigures DNS with an empty `dns.Config{}` on withdrawal, so retained peer rows must
         // not drive exit-node DoH while withdrawn).
-        let exit_doh = if state.withdrawn {
-            None
+        let (exit_node_id, exit_doh) = if state.withdrawn {
+            (None, None)
         } else {
             let exit_id = exit_node
                 .as_ref()
                 .and_then(|sel| sel.resolve(state.peers.peers().values()));
-            exit_id.as_ref().and_then(|id| {
+            let doh = exit_id.as_ref().and_then(|id| {
                 state
                     .peers
                     .peers()
                     .values()
                     .find(|peer| &peer.stable_id == id)
                     .and_then(|n| n.peerapi_doh_addr())
-            })
+            });
+            (exit_id, doh)
         };
-        // Re-read the live accept-dns cell on this rebuild (it is runtime-settable): a
-        // `Device::set_accept_dns` republish lands here, re-applying the in-datapath `decide` gate.
+        // Re-read the live accept-dns and accept-routes cells on this rebuild.
         let accept_dns = self.env.accept_dns();
+        let accept_routes = self.env.accept_routes();
         self.dns_view.send_modify(|view| {
             let mut next = (**view).clone();
             next.peers = Some(state.peers.clone());
             next.exit_doh = exit_doh;
+            next.exit_node_id = exit_node_id;
             next.accept_dns = accept_dns;
+            next.accept_routes = accept_routes;
             *view = Arc::new(next);
         });
 
@@ -4114,8 +4120,7 @@ mod tests {
                            exit: Option<&ts_control::Node>,
                            subnets: &[&str]| {
             let subnets: Vec<ipnet::IpNet> = subnets.iter().map(|r| r.parse().unwrap()).collect();
-            let routed = |ip: Ipv4Addr| {
-                let ip = IpAddr::V4(ip);
+            let routed = |ip: IpAddr| {
                 subnets.iter().any(|net| net.contains(&ip))
                     || exit.is_some_and(|n| {
                         n.routes_to_install(false, Some(&n.stable_id))
@@ -4135,11 +4140,38 @@ mod tests {
         wg_exit.is_wireguard_only = true;
         wg_exit.exit_node_dns_resolvers = vec![udp_resolver("10.0.0.53:53")];
 
-        // 1. Control-pushed global resolvers the overlay routes: an accepted subnet route, or the
-        // selected exit node's default route.
-        let global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
-        assert_eq!(domains_via(&global, None, &["1.1.1.0/24"]), primary);
-        assert_eq!(domains(&global, Some(&plain_exit)), primary);
+        // 1. Control-pushed global resolvers:
+        //    - Public DoH / upgraded public DNS (1.1.1.1, IPv6-only bootstrap DoH) is reachable
+        //      through the host dialer even without an overlay route -> primary.
+        //    - Non-public UDP (198.51.100.53 or fd7a::53) requires an overlay route -> primary
+        //      when routed, split when unrouted.
+        let public_global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
+        assert_eq!(domains(&public_global, None), primary);
+        let v6_bootstrap_doh = cfg(
+            vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Doh {
+                    url: "https://dns.v6.example/dns-query".into(),
+                    bootstrap_resolution: vec!["2001:db8::53".parse().unwrap()],
+                },
+                use_with_exit_node: false,
+            }],
+            vec![],
+        );
+        assert_eq!(domains(&v6_bootstrap_doh, None), primary);
+
+        let private_global = cfg(vec![udp_resolver("198.51.100.53:53")], vec![]);
+        assert_eq!(
+            domains_via(&private_global, None, &["198.51.100.0/24"]),
+            primary
+        );
+        assert_eq!(domains(&private_global, Some(&plain_exit)), primary);
+        let v6_private_global = cfg(vec![udp_resolver("[fd7a::53]:53")], vec![]);
+        assert_eq!(
+            domains_via(&v6_private_global, None, &["fd7a::/64"]),
+            primary
+        );
+        assert_eq!(domains(&v6_private_global, None), split);
+
         // 2. An exit node that proxies DNS, even with no resolver configured.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
         // 3. A WireGuard-only exit node's resolvers, when quad-100 has a fallback to use.
@@ -4150,12 +4182,12 @@ mod tests {
 
         // Split DNS stays when Go would not promote: no exit node, fallback resolvers only.
         assert_eq!(domains(&fallback, None), split);
-        // ...and when the overlay has no route to the global resolver: the responder sends upstream
-        // queries only through the overlay, so quad-100 could not answer public names.
-        assert_eq!(domains(&global, None), split);
-        assert_eq!(domains_via(&global, None, &["10.0.0.0/8"]), split);
+        // ...and when the overlay has no route to a non-public UDP global resolver.
+        assert_eq!(domains(&private_global, None), split);
+        assert_eq!(domains_via(&private_global, None, &["10.0.0.0/8"]), split);
         // ...and when quad-100 could not answer the other names: the WireGuard-only exit node's
-        // resolvers are not used by the responder, and IPv6 upstreams are dropped.
+        // resolvers are not used by the responder, and an unrouted non-public IPv6 UDP upstream
+        // has no host-dialable DoH upgrade.
         assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), split);
         assert_eq!(
             domains(
@@ -4168,7 +4200,7 @@ mod tests {
         // accept_dns=false or self_expired=true still withdraws even with global resolvers.
         for (accept_dns, expired) in [(false, false), (true, true)] {
             let dns = super::desired_host_dns(
-                Some(&global),
+                Some(&public_global),
                 "tun0".into(),
                 accept_dns,
                 expired,

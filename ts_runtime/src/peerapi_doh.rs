@@ -99,7 +99,7 @@ use ts_dns_wire::{Rcode, decode_query, encode_response_with_query_flags};
 use ts_packetfilter::FilterExt;
 
 use crate::{
-    magic_dns::{ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide},
+    magic_dns::{ClientTransport, Decision, DnsView, cap_doh_response, decide},
     packetfilter::LiveFilterRx,
 };
 
@@ -160,7 +160,7 @@ pub(crate) async fn forward_doh(
     client: ClientTransport,
 ) -> Vec<u8> {
     match timeout(CLIENT_TIMEOUT, doh_round_trip(channel, doh_addr, query)).await {
-        Ok(Ok(resp)) if !resp.is_empty() => check_response_size_and_set_tc(query, resp, client),
+        Ok(Ok(resp)) if !resp.is_empty() => cap_doh_response(query, resp, client),
         Ok(Ok(_)) => {
             // A broken exit-node recursive resolver silently fails every delegated query, so
             // surface delegation failures at warn (default level) — the operator needs the signal.
@@ -1271,7 +1271,11 @@ mod tests {
         answer[2] |= 0x80; // QR=1
         answer.resize(900, 0xAB); // over the 512 bytes a query with no OPT record advertises
 
-        let out = check_response_size_and_set_tc(&query, answer.clone(), PEER_CLIENT_TRANSPORT);
+        let out = crate::magic_dns::check_response_size_and_set_tc(
+            &query,
+            answer.clone(),
+            PEER_CLIENT_TRANSPORT,
+        );
         assert_eq!(
             out, answer,
             "the DoH server relays the peer's answer byte-for-byte"
