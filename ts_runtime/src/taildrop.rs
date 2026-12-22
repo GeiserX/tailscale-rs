@@ -21,14 +21,150 @@
 //! root is fixed at construction; all I/O is confined to it by joining only validated base names.
 
 use std::{
-    collections::HashSet,
-    io::{self, Seek, Write},
+    collections::{HashMap, HashSet},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Block size used to hash partial files for resume (Go `feature/taildrop/resume.go:17`: `64 << 10`).
+pub const BLOCK_SIZE: usize = 64 << 10;
+
+/// Hash algorithm name on the wire for resume block checksums (Go `feature/taildrop/resume.go:18`).
+pub const HASH_ALGORITHM: &str = "sha256";
+
+/// Maximum length in bytes of a per-peer client ID used in partial filenames.
+const MAX_CLIENT_ID_LEN: usize = 64;
+
+/// Maximum concurrent partial-file hash streams allowed per sending peer, preventing one peer from
+/// stalling the node or exhausting file descriptors via parallel `GET /v0/put/<name>` requests.
+pub const MAX_CONCURRENT_HASHES_PER_PEER: usize = 1;
+
+/// Maximum concurrent partial-file hash streams allowed across all peers combined.
+pub const MAX_CONCURRENT_HASHES_TOTAL: usize = 8;
+
+/// Checksum for one block of a partial file (Go `feature/taildrop/resume.go:21-26`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlockChecksum {
+    /// Lowercase hex SHA-256 digest of the block.
+    pub checksum: String,
+    /// Hash algorithm name (`"sha256"`).
+    pub algo: String,
+    /// Number of bytes covered by this block (`1..=BLOCK_SIZE`).
+    pub size: u64,
+}
+
+/// Compute lowercase hex SHA-256 of `data`.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Validate a per-peer client ID used to scope partial filenames (Go `feature/taildrop/taildrop.go:50-58`).
+///
+/// An empty client ID is allowed (legacy/unscoped `.partial` suffix). A non-empty ID must be
+/// ASCII alphanumeric plus `-` or `_` (matching Tailscale `StableNodeID` values like
+/// `"n12345CNTRL"`) and at most 64 bytes so a peer-supplied or unexpected ID can never inject
+/// path separators, dots, or traversal segments into a partial filename.
+pub(crate) fn validate_client_id(client_id: &str) -> Result<(), TaildropError> {
+    if client_id.is_empty() {
+        return Ok(());
+    }
+    if client_id.len() > MAX_CLIENT_ID_LEN
+        || !client_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(TaildropError::InvalidFileName);
+    }
+    Ok(())
+}
+
+/// Partial filename suffix for `client_id` (Go `clientID.partialSuffix`,
+/// `feature/taildrop/taildrop.go:52-57`).
+pub(crate) fn partial_suffix_for_client(client_id: &str) -> String {
+    if client_id.is_empty() {
+        PARTIAL_SUFFIX.to_owned()
+    } else {
+        format!(".{client_id}{PARTIAL_SUFFIX}")
+    }
+}
+
+/// RAII permit accounting for one active partial-file hash stream.
+struct HashPermit {
+    active: Arc<Mutex<HashMap<String, usize>>>,
+    client_id: String,
+}
+
+impl Drop for HashPermit {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(&self.client_id) {
+            if *count <= 1 {
+                map.remove(&self.client_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Streaming block hasher over an on-disk partial file (Go `manager.HashPartialFile`,
+/// `feature/taildrop/resume.go:71-103`).
+pub struct PartialFileHasher {
+    file: Option<std::fs::File>,
+    buf: Vec<u8>,
+    _permit: HashPermit,
+}
+
+impl PartialFileHasher {
+    /// Return the next [`BlockChecksum`], or `Ok(None)` at EOF.
+    pub fn next_block(&mut self) -> Result<Option<BlockChecksum>, TaildropError> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(None);
+        };
+        let mut filled = 0;
+        while filled < self.buf.len() {
+            match file.read(&mut self.buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if filled == 0 {
+            self.file = None;
+            return Ok(None);
+        }
+        Ok(Some(BlockChecksum {
+            checksum: sha256_hex(&self.buf[..filled]),
+            algo: HASH_ALGORITHM.to_owned(),
+            size: filled as u64,
+        }))
+    }
+
+    /// Hash up to `max_blocks` consecutive blocks in one blocking call. Returns an empty `Vec`
+    /// once EOF has been reached.
+    pub fn next_blocks(&mut self, max_blocks: usize) -> Result<Vec<BlockChecksum>, TaildropError> {
+        let mut out = Vec::with_capacity(max_blocks.min(16));
+        for _ in 0..max_blocks {
+            match self.next_block()? {
+                Some(cs) => out.push(cs),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+}
 
 /// How long an abandoned `.partial` is kept before the reaper deletes it (Go
 /// `feature/taildrop/delete.go` `deleteDelay = time.Hour`). A resume within the window keeps the
@@ -53,6 +189,9 @@ pub enum TaildropError {
     InvalidFileName,
     /// A transfer for this exact base name is already in progress. Maps to peerAPI `409 Conflict`.
     FileExists,
+    /// Too many concurrent partial-file hash streams are already active for this peer or globally.
+    /// Maps to peerAPI `503 Service Unavailable` (senders treat non-200 as "no resume").
+    Busy,
     /// Underlying filesystem I/O failure. Maps to peerAPI `500`.
     Io(io::Error),
 }
@@ -64,6 +203,7 @@ impl core::fmt::Display for TaildropError {
             TaildropError::FileExists => {
                 write!(f, "a transfer for this file is already in progress")
             }
+            TaildropError::Busy => write!(f, "too many concurrent taildrop hash requests"),
             TaildropError::Io(e) => write!(f, "taildrop I/O error: {e}"),
         }
     }
@@ -94,32 +234,58 @@ pub struct WaitingFile {
     pub size: u64,
 }
 
-/// Validate a Taildrop base name, mirroring Go `taildrop.validateBaseName`.
+/// Case-insensitive ASCII suffix check (prevents case-folding filesystems such as macOS APFS from
+/// treating `report.nB.PARTIAL` as a partial file owned by another peer).
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether `ch` is allowed in a Taildrop base name, mirroring Go `validFilenameRune`
+/// (`feature/taildrop/taildrop.go:130-143`).
+fn is_valid_filename_char(ch: char) -> bool {
+    match ch {
+        '/' | '\\' | ':' | '*' | '"' | '<' | '>' | '|' | '\0' => false,
+        // Line/paragraph separators and bidi/zero-width format controls rejected by Go's
+        // `unicode.IsGraphic`.
+        '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{FEFF}' => false,
+        c if c.is_control() => false,
+        // Only ASCII space is permitted among whitespace characters (non-ASCII spaces such as
+        // NBSP U+00A0 or ideographic space U+3000 are rejected, matching Go).
+        c if c.is_whitespace() && c != ' ' => false,
+        _ => true,
+    }
+}
+
+/// Validate a Taildrop base name, mirroring Go `taildrop.validateBaseName`
+/// (`feature/taildrop/taildrop.go:130-185`).
 ///
 /// Returns the name unchanged when it is a safe, single, local path component; otherwise `None`.
-/// Rejection rules (any one fails): empty or `> 255` bytes; leading/trailing ASCII space; contains
-/// a path separator (`/` or `\`), a NUL, or an ASCII control char; is `.` or `..`; equals a cleaned
-/// path other than itself (catches embedded `..`/`.` segments and absolute paths); or ends in the
-/// reserved `.partial` / `.deleted` suffixes.
+/// Rejection rules (any one fails): empty or `> 255` bytes; leading/trailing whitespace (ASCII or
+/// Unicode); contains `/`, `\`, `:`, `*`, `"`, `<`, `>`, `|`, NUL, control chars, non-ASCII
+/// spaces, or zero-width/bidi format runes; is `.` or `..`; does not normalize to a single path
+/// component; or ends in `.partial` / `.deleted` (matched case-insensitively).
 pub fn validate_base_name(name: &str) -> Option<&str> {
     if name.is_empty() || name.len() > MAX_BASE_NAME_LEN {
         return None;
     }
-    if name.starts_with(' ') || name.ends_with(' ') {
+    if name.trim() != name {
         return None;
     }
     if name == "." || name == ".." {
         return None;
     }
-    if name.ends_with(PARTIAL_SUFFIX) || name.ends_with(DELETED_SUFFIX) {
+    if ends_with_ignore_ascii_case(name, PARTIAL_SUFFIX)
+        || ends_with_ignore_ascii_case(name, DELETED_SUFFIX)
+    {
         return None;
     }
-    // Reject any separator, NUL, or control character outright. This is the core traversal guard:
-    // with no `/`, `\`, or `..` segment possible, the name can only ever be a leaf in the store dir.
-    for ch in name.chars() {
-        if ch == '/' || ch == '\\' || ch == '\0' || ch.is_control() {
-            return None;
-        }
+    // Reject any separator, Windows-disallowed rune, NUL, control, or non-graphic character.
+    if !name.chars().all(is_valid_filename_char) {
+        return None;
     }
     // Defense in depth: a name that does not survive `Path` normalization as a single normal
     // component is rejected (catches `..`, absolute paths, and any platform-specific oddity).
@@ -181,28 +347,22 @@ fn next_available_name(dir: &Path, base: &str) -> io::Result<String> {
 }
 
 /// Reject a path that is (or whose final component is) a symlink. This is hardening **beyond**
-/// upstream Go, whose taildrop (`feature/taildrop/fileops_fs.go` at v1.100.0) opens with a plain
+/// upstream Go, whose taildrop (`feature/taildrop/fileops_fs.go` at v1.106.0) opens with a plain
 /// `os.OpenFile(O_CREATE|O_RDWR)` / `os.Open` and refuses symlinks nowhere — it relies on name
 /// validation (`joinDir`) alone. `validate_base_name` already blocks a traversing *name*,
-/// but not a symlink **component already planted in the store root** by a local attacker (e.g.
-/// `root/foo.txt -> /etc/cron.d/x`), which a plain `open`/`rename`/`remove` would follow. Uses
-/// `symlink_metadata` (lstat — does NOT follow the final symlink); a non-existent path is fine
-/// (returns `Ok(())`), only an existing symlink is refused.
+/// but not a symlink **component already planted in the store root** by a local attacker, which a
+/// plain `open`/`rename`/`remove` would follow. Uses `symlink_metadata` (lstat — does NOT follow
+/// the final symlink); a non-existent path is fine (returns `Ok(())`), only an existing symlink is
+/// refused.
 ///
 /// This is a check-then-act guard, so it is not atomic with the open/rename/remove that follows.
-/// It kills the **persistent-plant** attack (a symlink left in the store root is no longer followed
-/// deterministically), and the per-name in-flight lock serializes our OWN operations on a name, but
-/// on its own it does not close a sub-millisecond race where an external process swaps the path for
-/// a symlink between this lstat and the syscall. The two paths that actually *open* a store file —
-/// the `offset > 0` resume write-open and the read-open — additionally pass `O_NOFOLLOW`
-/// ([`open_nofollow`]) so the kernel refuses a final-component symlink atomically, closing that
-/// residual race; `refuse_symlink` is retained ahead of them as a
-/// portable defense-in-depth check that also yields a clean typed error. The `offset == 0` put is
-/// atomically protected by `create_new` (`O_EXCL`, which refuses an existing symlink), and the
-/// non-opening ops (`rename`/`remove_file`/`read_dir`) act on the link itself rather than following
-/// it, so the advisory check is sufficient there. The residual external-swap window therefore only
-/// requires an external writer who already holds store-dir write access (the threat bound for this
-/// hardening).
+/// All paths that open a store file — offset-0 puts, resumed `offset > 0` puts, partial-file
+/// hashers, and waiting-file reads — additionally open with `O_NOFOLLOW | O_NONBLOCK`
+/// ([`open_nofollow`]) and verify on the opened descriptor that it is a regular file (refusing
+/// FIFOs, sockets, and device nodes without blocking) and, for partial files
+/// ([`open_partial_safe`]), that its hard-link count is 1 before any truncation or write.
+/// `refuse_symlink` is retained ahead of them as a portable defense-in-depth check that also
+/// covers non-opening ops (`rename`/`remove_file`).
 fn refuse_symlink(path: &Path) -> Result<(), TaildropError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(TaildropError::Io(io::Error::new(
@@ -216,30 +376,41 @@ fn refuse_symlink(path: &Path) -> Result<(), TaildropError> {
     }
 }
 
-/// Open an existing store file with the given [`OpenOptions`](std::fs::OpenOptions), refusing a
-/// final-component symlink **atomically** in the kernel via `O_NOFOLLOW` on Unix. This is the atomic
-/// counterpart to the advisory [`refuse_symlink`] check: where `refuse_symlink` lstat's the path
-/// first (a check-then-act guard with a sub-millisecond swap window), `O_NOFOLLOW` makes the kernel
-/// fail the `open` itself (`ELOOP`) if the final path component is a symlink, so an external process
-/// cannot win a race by swapping the path for a symlink after the lstat. This is fork hardening with
-/// no upstream-Go equivalent (Go's taildrop opens without `O_NOFOLLOW`).
-///
-/// On non-Unix targets `O_NOFOLLOW` has no portable equivalent, so this is a plain `open` and the
-/// preceding `refuse_symlink` advisory check is the only symlink defense there (Windows does not use
-/// the Unix symlink threat model for this store).
+/// Open a store file with the given [`OpenOptions`](std::fs::OpenOptions), refusing a
+/// final-component symlink **atomically** in the kernel via `O_NOFOLLOW` and refusing to block on
+/// a planted FIFO via `O_NONBLOCK` on Unix.
 fn open_nofollow(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // `custom_flags` sets the raw `open(2)` flag set, which `open()` then ORs with the access
-        // mode (`O_RDONLY`/`O_WRONLY`) derived from `.read`/`.write` — so the access mode is
-        // preserved alongside `O_NOFOLLOW`. `O_NOFOLLOW` makes the kernel return `ELOOP` instead of
-        // following a final-component symlink. It does not affect non-final components, but the store
-        // root is fixed and names are validated to a single component, so the final component is the
-        // only attacker-influenceable one.
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     opts.open(path)
+}
+
+/// Open a partial file with `O_NOFOLLOW | O_NONBLOCK` and verify on the opened descriptor that it
+/// is a regular file with link count 1 (preventing planted FIFOs from blocking and planted hard
+/// links from having an external target overwritten or hashed).
+fn open_partial_safe(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
+    let f = open_nofollow(opts, path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "taildrop partial path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taildrop partial path has multiple hard links",
+            ));
+        }
+    }
+    Ok(f)
 }
 
 /// A Taildrop file store rooted at a fixed directory. All operations are confined to this root by
@@ -247,12 +418,15 @@ fn open_nofollow(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std
 #[derive(Debug, Clone)]
 pub struct TaildropStore {
     root: PathBuf,
-    /// Base names with a transfer currently in flight. A `put_file` claims its base name here for
-    /// the whole receive (both a fresh `offset == 0` transfer and a resumed `offset > 0` one), so
-    /// two concurrent PUTs for the same name cannot interleave `set_len`/`seek`/`write_all` and
-    /// corrupt the shared `.partial`. Shared (`Arc`) so it survives `TaildropStore::clone()` — the
-    /// store is handed around as `Arc<TaildropStore>` but cloning it must not fork the guard set.
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// `(client_id, base_name)` keys with a transfer currently in flight (Go `incomingFileKey`,
+    /// `feature/taildrop/send.go:18-21`). A `put_file_for_client` claims its key here for the whole
+    /// receive (both a fresh `offset == 0` transfer and a resumed `offset > 0` one), so two
+    /// concurrent PUTs for the same peer and name cannot interleave `set_len`/`seek`/`write_all`
+    /// and corrupt the shared `.partial`. Shared (`Arc`) so it survives `TaildropStore::clone()`.
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Active partial-file hash streams per `client_id`, enforcing
+    /// [`MAX_CONCURRENT_HASHES_PER_PEER`] and [`MAX_CONCURRENT_HASHES_TOTAL`].
+    active_hashes: Arc<Mutex<HashMap<String, usize>>>,
     /// Woken (`notify_waiters`) each time `put_file` commits a received file under its final name,
     /// so [`await_waiting_files`](Self::await_waiting_files) can wait without polling. This is Go's
     /// `fileWaiters` set, woken after a completed put (`feature/taildrop/send.go:163`,
@@ -261,20 +435,20 @@ pub struct TaildropStore {
     arrivals: Arc<tokio::sync::Notify>,
 }
 
-/// RAII claim on an in-flight transfer name; releasing it (on drop) frees the name for the next
+/// RAII claim on an in-flight transfer key; releasing it (on drop) frees the key for the next
 /// transfer. Holds the shared guard set so the entry is removed even on an early return / error /
-/// panic in `put_file`.
+/// panic in `put_file_for_client`.
 struct InFlightGuard {
-    set: Arc<Mutex<HashSet<String>>>,
-    name: String,
+    set: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        // A poisoned lock still lets us recover the set and remove our entry — leaving a stale name
+        // A poisoned lock still lets us recover the set and remove our entry — leaving a stale key
         // claimed would wedge all future transfers of that name behind a phantom conflict.
         let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
-        set.remove(&self.name);
+        set.remove(&self.key);
     }
 }
 
@@ -286,29 +460,131 @@ impl TaildropStore {
         Ok(Self {
             root,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            active_hashes: Arc::new(Mutex::new(HashMap::new())),
             arrivals: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
-    /// Claim `base` as in-flight, returning an RAII guard that frees it on drop. Returns
-    /// [`TaildropError::FileExists`] if another transfer already holds the name — this is the
-    /// concurrency analog of the on-disk `.partial` conflict, and it serializes all transfers of one
-    /// name so a resume (`offset > 0`) cannot race a concurrent transfer's `set_len`/`seek`/`write`.
-    fn claim_in_flight(&self, base: &str) -> Result<InFlightGuard, TaildropError> {
-        let name = base.to_string();
+    /// Acquire a concurrency permit for hashing one partial file for `client_id`.
+    fn acquire_hash_permit(&self, client_id: &str) -> Result<HashPermit, TaildropError> {
+        let mut map = self.active_hashes.lock().unwrap_or_else(|p| p.into_inner());
+        let total: usize = map.values().sum();
+        let peer_count = map.get(client_id).copied().unwrap_or(0);
+        if peer_count >= MAX_CONCURRENT_HASHES_PER_PEER || total >= MAX_CONCURRENT_HASHES_TOTAL {
+            return Err(TaildropError::Busy);
+        }
+        *map.entry(client_id.to_owned()).or_insert(0) += 1;
+        Ok(HashPermit {
+            active: self.active_hashes.clone(),
+            client_id: client_id.to_owned(),
+        })
+    }
+
+    /// Claim `(client_id, base)` as in-flight, returning an RAII guard that frees it on drop.
+    /// Returns [`TaildropError::FileExists`] if another transfer already holds the key (Go
+    /// `feature/taildrop/send.go:106-123`).
+    fn claim_in_flight_for(
+        &self,
+        client_id: &str,
+        base: &str,
+    ) -> Result<InFlightGuard, TaildropError> {
+        let key = (client_id.to_string(), base.to_string());
         let mut set = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(name.clone()) {
+        if !set.insert(key.clone()) {
             return Err(TaildropError::FileExists);
         }
         Ok(InFlightGuard {
             set: self.in_flight.clone(),
-            name,
+            key,
         })
     }
 
-    /// The partial-file path for an already-validated base name.
-    fn partial_path(&self, base: &str) -> PathBuf {
-        self.root.join(format!("{base}{PARTIAL_SUFFIX}"))
+    #[cfg(test)]
+    fn claim_in_flight(&self, base: &str) -> Result<InFlightGuard, TaildropError> {
+        self.claim_in_flight_for("", base)
+    }
+
+    /// The partial-file path for an already-validated `(client_id, base)`.
+    fn partial_path_for(&self, client_id: &str, base: &str) -> PathBuf {
+        self.root
+            .join(format!("{base}{}", partial_suffix_for_client(client_id)))
+    }
+
+    /// List partial filenames in the store root belonging to `client_id`, sorted by name (Go
+    /// `manager.PartialFiles`, `feature/taildrop/resume.go:50-69`). Symlinks are skipped.
+    pub fn partial_files(&self, client_id: &str) -> Result<Vec<String>, TaildropError> {
+        validate_client_id(client_id)?;
+        let suffix = partial_suffix_for_client(client_id);
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(&suffix) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            out.push(name);
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Open a streaming [`PartialFileHasher`] for `name`'s partial file owned by `client_id`
+    /// (Go `manager.HashPartialFile`, `feature/taildrop/resume.go:71-103`).
+    ///
+    /// Validates both `client_id` and `name`, enforces per-peer and global hash concurrency caps
+    /// ([`TaildropError::Busy`]), refuses symlinks, FIFOs, and hard links (`O_NOFOLLOW |
+    /// O_NONBLOCK`, regular file, `nlink == 1`), and returns an empty hasher when no partial file
+    /// exists yet.
+    pub fn open_partial_hasher(
+        &self,
+        client_id: &str,
+        name: &str,
+    ) -> Result<PartialFileHasher, TaildropError> {
+        validate_client_id(client_id)?;
+        let base = validate_base_name(name).ok_or(TaildropError::InvalidFileName)?;
+        let permit = self.acquire_hash_permit(client_id)?;
+        let partial = self.partial_path_for(client_id, base);
+        refuse_symlink(&partial)?;
+        let file = match open_partial_safe(std::fs::OpenOptions::new().read(true), &partial) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(PartialFileHasher {
+            file,
+            buf: vec![0u8; BLOCK_SIZE],
+            _permit: permit,
+        })
+    }
+
+    /// Compute all block checksums of `name`'s partial file for `client_id`. Returns an empty
+    /// vector when no partial file exists.
+    pub fn hash_partial_file(
+        &self,
+        client_id: &str,
+        name: &str,
+    ) -> Result<Vec<BlockChecksum>, TaildropError> {
+        let mut hasher = self.open_partial_hasher(client_id, name)?;
+        let mut out = Vec::new();
+        while let Some(cs) = hasher.next_block()? {
+            out.push(cs);
+        }
+        Ok(out)
     }
 
     /// Reap abandoned `.partial` files: delete every `<base>.partial` in the store root whose last
@@ -322,9 +598,7 @@ impl TaildropStore {
     /// signals are both honored: an **active** transfer's base name is in `in_flight` (skipped here,
     /// the analog of Go's "no active put" check), and a **resumed** transfer advances the partial's
     /// mtime on every write (so a partial resumed within the window looks recent and is spared). A
-    /// permanently-abandoned partial is neither, so it ages out and is deleted, reclaiming the disk
-    /// and clearing the stale-partial `409` that would otherwise block an `offset == 0` re-send of
-    /// the same name forever.
+    /// permanently-abandoned partial is neither, so it ages out and is deleted, reclaiming the disk.
     ///
     /// `now` and `delete_delay` are parameters (not read from the clock here) so the reap logic is
     /// deterministically testable. A partial whose mtime is unreadable or in the future is treated as
@@ -338,12 +612,27 @@ impl TaildropStore {
                 return 0;
             }
         };
-        // Snapshot the in-flight names once; an active transfer must never have its partial reaped.
-        let in_flight: HashSet<String> = self
+        // Snapshot the in-flight keys once; an active transfer must never have its partial reaped.
+        let in_flight: HashSet<(String, String)> = self
             .in_flight
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+
+        let is_in_flight = |set: &HashSet<(String, String)>, stripped: &str| -> bool {
+            // Unscoped `<base>.partial`
+            if set.contains(&(String::new(), stripped.to_owned())) {
+                return true;
+            }
+            // Per-client `<base>.<client_id>.partial` (Go `feature/taildrop/delete.go:88-96`)
+            if let Some((base, client_id)) = stripped.rsplit_once('.')
+                && !base.is_empty()
+                && set.contains(&(client_id.to_owned(), base.to_owned()))
+            {
+                return true;
+            }
+            false
+        };
 
         let mut deleted = 0usize;
         for entry in entries.flatten() {
@@ -357,10 +646,14 @@ impl TaildropStore {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let Some(base) = name.strip_suffix(PARTIAL_SUFFIX) else {
-                continue; // not a partial
-            };
-            if in_flight.contains(base) {
+            let is_partial = name.strip_suffix(PARTIAL_SUFFIX);
+            let is_deleted_marker = name.strip_suffix(DELETED_SUFFIX);
+            if is_partial.is_none() && is_deleted_marker.is_none() {
+                continue;
+            }
+            if let Some(stripped) = is_partial
+                && is_in_flight(&in_flight, stripped)
+            {
                 continue; // an active transfer owns this partial — never reap it (Go "no active put")
             }
             // Age check: keep anything modified within `delete_delay` of `now`. An unreadable or
@@ -373,28 +666,43 @@ impl TaildropStore {
             if !age_ok {
                 continue;
             }
-            // Final guard against the snapshot TOCTOU: re-check in-flight membership under the lock
-            // immediately before deleting, so a transfer that claimed this base AFTER the upfront
-            // snapshot (the microsecond window between the snapshot and here) still spares its
-            // partial. The mtime check above already makes a wrong delete unreachable in practice (a
-            // live partial is < delete_delay old), but this closes the window completely and cheaply
-            // (one lock per aged candidate, which is rare).
-            if self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(base)
+            // Hold `in_flight` across the final check and `remove_file` for aged partials so a
+            // newly-starting PUT cannot claim this key and have its partial unlinked concurrently.
+            let _in_flight_guard = if let Some(stripped) = is_partial {
+                let guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                if is_in_flight(&guard, stripped) {
+                    continue;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            // For `.deleted` tombstones (Go `feature/taildrop/delete.go:152-163`), remove the
+            // target file first (refusing symlinks) before removing the tombstone itself.
+            if let Some(target_name) = is_deleted_marker
+                && validate_base_name(target_name).is_some()
             {
-                continue;
+                let target_path = self.root.join(target_name);
+                if refuse_symlink(&target_path).is_err() {
+                    continue;
+                }
+                match std::fs::remove_file(&target_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, target = %target_name, "taildrop reaper: target delete failed");
+                        continue;
+                    }
+                }
             }
             match std::fs::remove_file(entry.path()) {
                 Ok(()) => {
                     deleted += 1;
-                    tracing::info!(partial = %name, "taildrop reaper: deleted abandoned partial");
+                    tracing::info!(file = %name, "taildrop reaper: deleted abandoned file");
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {} // already gone, fine
                 Err(e) => {
-                    tracing::warn!(error = %e, partial = %name, "taildrop reaper: delete failed")
+                    tracing::warn!(error = %e, file = %name, "taildrop reaper: delete failed")
                 }
             }
         }
@@ -410,22 +718,36 @@ impl TaildropStore {
     /// `Content-Length` plus `offset`); the transfer is finalized only if exactly that many bytes are
     /// present. Returns the total number of bytes in the completed file.
     ///
-    /// Fail-closed: an invalid name is rejected before any path is built; an in-progress partial for
-    /// the same name yields [`TaildropError::FileExists`]; an out-of-range resume `offset` (past the
+    /// Fail-closed: an invalid name is rejected before any path is built; an active transfer of the
+    /// same name yields [`TaildropError::FileExists`]; an out-of-range resume `offset` (past the
     /// current partial length) is rejected; an I/O error mid-transfer — or a body that ends before
     /// `expected_len` (a short/interrupted stream) — leaves the `.partial` on disk and the final name
     /// is never created. This matches Go `feature/taildrop/send.go`, which errors when the copied
     /// length does not equal the declared length rather than publishing a truncated file.
     ///
-    /// The retained `.partial` is resumable only by a peer that issues a ranged retry (an `offset > 0`
-    /// PUT); a sender that always restarts at `offset == 0` will instead hit the in-progress-conflict
-    /// path ([`TaildropError::FileExists`]) until the stale partial is cleared. A permanently-abandoned
-    /// partial is reclaimed by the background reaper after [`DELETE_DELAY`] (Go's `fileDeleter`
-    /// equivalent — see [`reap_abandoned_partials`](Self::reap_abandoned_partials) /
-    /// [`spawn_partial_reaper`]), which also clears that `offset == 0` conflict once the stale partial
-    /// ages out.
+    /// A later `offset > 0` put resumes the retained `.partial`, and an `offset == 0` put overwrites
+    /// it. One that is never picked up again is deleted by the background reaper after
+    /// [`DELETE_DELAY`] (Go's `fileDeleter`; see
+    /// [`reap_abandoned_partials`](Self::reap_abandoned_partials) and [`spawn_partial_reaper`]).
     pub async fn put_file<R>(
         &self,
+        name: &str,
+        reader: R,
+        offset: u64,
+        expected_len: u64,
+    ) -> Result<u64, TaildropError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        self.put_file_for_client("", name, reader, offset, expected_len)
+            .await
+    }
+
+    /// Like [`put_file`](Self::put_file), scoped to `client_id` so each sending peer owns its own
+    /// `<name>.<client_id>.partial` file (Go `feature/taildrop/send.go:73,93`, `peerapi.go:125`).
+    pub async fn put_file_for_client<R>(
+        &self,
+        client_id: &str,
         name: &str,
         mut reader: R,
         offset: u64,
@@ -434,48 +756,40 @@ impl TaildropStore {
     where
         R: AsyncRead + Unpin,
     {
+        validate_client_id(client_id)?;
         let base = validate_base_name(name).ok_or(TaildropError::InvalidFileName)?;
-        let partial = self.partial_path(base);
+        let partial = self.partial_path_for(client_id, base);
 
-        // Claim the name for the whole transfer FIRST, so two concurrent PUTs for the same base name
-        // (especially two resumes, `offset > 0`, which reopen the same `.partial`) cannot interleave
-        // their `set_len`/`seek`/`write_all` and corrupt the shared partial. The fresh-transfer path
-        // is already protected on disk by `create_new`, but the resume path opens with plain
-        // `write(true)` and needs this lock. The guard frees the name on drop (incl. early return /
-        // error / panic). Held across the await — it is a cheap `HashSet` membership marker, not a
-        // lock held during I/O, so it never blocks the runtime.
-        let claim = self.claim_in_flight(base)?;
+        // Claim `(client_id, base)` for the whole transfer FIRST, so two concurrent PUTs for the
+        // same peer and base name cannot interleave their `set_len`/`seek`/`write_all` and corrupt
+        // the shared partial (Go `incomingFiles.LoadOrInit`, `feature/taildrop/send.go:106-123`).
+        let claim = self.claim_in_flight_for(client_id, base)?;
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
         // equivalent): the partial must be a regular file we create/own, never a pre-existing
         // symlink to elsewhere.
         refuse_symlink(&partial)?;
 
-        // A fresh transfer (offset 0) must not collide with another in-flight transfer of the same
-        // name; a resume (offset > 0) reopens the existing partial. File handles are std (the tokio
-        // `fs` feature is intentionally not enabled in this crate); the body is read async off the
-        // overlay stream and written to the blocking handle in a bounded loop.
+        // Open the partial file with `O_NOFOLLOW` so a symlink swapped in after `refuse_symlink`
+        // is refused atomically by the kernel.
+        //
+        // For `offset == 0`: open or create the partial and truncate to 0, matching Go
+        // `feature/taildrop/fileops_fs.go:42-70` (`O_CREATE|O_RDWR`) so a sender whose resume check
+        // yields offset 0 (for example after a 0-byte failure or a changed file) can overwrite its
+        // own abandoned partial rather than failing with 409 for an hour. Active transfers are
+        // already serialized by `claim_in_flight_for` above.
+        //
+        // For `offset > 0`: reopen the existing partial, verify `offset <= current_len`, truncate
+        // any stale tail past `offset`, and seek to `offset` (Go `fileops_fs.go:53-69`).
         let mut file = if offset == 0 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&partial)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(TaildropError::FileExists);
-                }
-                Err(e) => return Err(e.into()),
-            }
+            let f = open_partial_safe(
+                std::fs::OpenOptions::new().write(true).create(true),
+                &partial,
+            )?;
+            f.set_len(0)?;
+            f
         } else {
-            // Resume open: `O_NOFOLLOW` so a symlink swapped in for the partial after the
-            // `refuse_symlink` lstat above is refused atomically by the kernel rather than followed.
-            let mut f = open_nofollow(std::fs::OpenOptions::new().write(true), &partial)?;
-            // Bound the resume offset to the current partial length and truncate any bytes past it,
-            // matching Go `feature/taildrop/fileops_fs.go` (`OpenWriter` rejects `offset > curr` and
-            // `Truncate(offset)`s). Without the bound a too-large offset would leave a zero-filled
-            // sparse hole; without the truncate a shorter resumed body would leave a prior attempt's
-            // stale tail past the new end. `metadata().len()` is the partial's current size.
+            let mut f = open_partial_safe(std::fs::OpenOptions::new().write(true), &partial)?;
             let current = f.metadata()?.len();
             if offset > current {
                 return Err(TaildropError::Io(io::Error::new(
@@ -980,18 +1294,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_file_in_progress_partial_is_conflict() {
+    async fn put_file_overwrites_abandoned_partial_at_offset_zero() {
         let root = tmp_root();
         let store = TaildropStore::new(&root).unwrap();
 
-        // Simulate an in-flight transfer by pre-creating the .partial file.
-        std::fs::write(root.join("busy.txt.partial"), b"partial").unwrap();
+        // An abandoned (not in-flight) partial from a prior failed transfer can be overwritten by
+        // a fresh offset-0 put, matching Go `fileops_fs.go:42-70` and `resume_test.go`.
+        std::fs::write(root.join("retry0.txt.partial"), b"stale-longer-partial").unwrap();
 
-        let err = store
-            .put_file("busy.txt", &b"x"[..], 0, 1)
+        let n = store
+            .put_file("retry0.txt", &b"fresh"[..], 0, 5)
             .await
-            .unwrap_err();
-        assert!(matches!(err, TaildropError::FileExists));
+            .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(std::fs::read(root.join("retry0.txt")).unwrap(), b"fresh");
+        assert!(!root.join("retry0.txt.partial").exists());
 
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1787,5 +2104,247 @@ mod tests {
             other => panic!("a listing error must end the wait, got {other:?}"),
         }
         std::fs::remove_file(&root).ok();
+    }
+
+    #[test]
+    fn hash_partial_file_streams_64k_sha256_blocks_and_isolates_clients() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Missing partial returns empty list of checksums (Go `resume.go:84-86`).
+        assert!(
+            store
+                .hash_partial_file("nPeerA", "doc.bin")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Write 1.5 blocks (96 KiB) for Peer A.
+        let mut data = vec![0u8; BLOCK_SIZE + 32_768];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(root.join("doc.bin.nPeerA.partial"), &data).unwrap();
+
+        let blocks = store.hash_partial_file("nPeerA", "doc.bin").unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].algo, HASH_ALGORITHM);
+        assert_eq!(blocks[0].size, BLOCK_SIZE as u64);
+        assert_eq!(blocks[0].checksum, sha256_hex(&data[..BLOCK_SIZE]));
+        assert_eq!(blocks[1].algo, HASH_ALGORITHM);
+        assert_eq!(blocks[1].size, 32_768);
+        assert_eq!(blocks[1].checksum, sha256_hex(&data[BLOCK_SIZE..]));
+
+        // Peer B cannot see or hash Peer A's partial file.
+        assert!(
+            store
+                .hash_partial_file("nPeerB", "doc.bin")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.partial_files("nPeerA").unwrap(),
+            vec!["doc.bin.nPeerA.partial"]
+        );
+        assert!(store.partial_files("nPeerB").unwrap().is_empty());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn hash_partial_file_rejects_hostile_names_and_client_ids() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        for bad_name in [
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "foo.partial",
+            "foo.deleted",
+            "bad\0name",
+            " leading",
+        ] {
+            assert!(
+                matches!(
+                    store.hash_partial_file("nPeerA", bad_name),
+                    Err(TaildropError::InvalidFileName)
+                ),
+                "expected InvalidFileName for {bad_name:?}"
+            );
+        }
+
+        for bad_client in ["../evil", "a/b", "peer.dot", "a b", "peer\0id"] {
+            assert!(
+                matches!(
+                    store.hash_partial_file(bad_client, "ok.txt"),
+                    Err(TaildropError::InvalidFileName)
+                ),
+                "expected InvalidFileName for client_id {bad_client:?}"
+            );
+            assert!(
+                matches!(
+                    store.partial_files(bad_client),
+                    Err(TaildropError::InvalidFileName)
+                ),
+                "expected InvalidFileName in partial_files for client_id {bad_client:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_partial_file_refuses_symlink() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        let outside = tmp_root();
+        std::fs::write(&outside, b"secret-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link.txt.nPeerA.partial")).unwrap();
+
+        assert!(matches!(
+            store.hash_partial_file("nPeerA", "link.txt"),
+            Err(TaildropError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        assert!(store.partial_files("nPeerA").unwrap().is_empty());
+
+        std::fs::remove_file(&outside).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn reap_handles_client_scoped_partials_and_deleted_tombstones() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let partial = root.join("video.mp4.nPeerA.partial");
+        std::fs::write(&partial, b"part").unwrap();
+
+        // Active transfer for (nPeerA, video.mp4) must be spared even if aged.
+        let claim = store.claim_in_flight_for("nPeerA", "video.mp4").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        assert_eq!(store.reap_abandoned_partials(future, DELETE_DELAY), 0);
+        assert!(partial.exists());
+
+        // Once the transfer ends, the aged client-scoped partial is reaped.
+        drop(claim);
+        assert_eq!(store.reap_abandoned_partials(future, DELETE_DELAY), 1);
+        assert!(!partial.exists());
+
+        // Aged `.deleted` tombstone removes both the target and the tombstone (Go `delete.go:152-163`).
+        let target = root.join("old.txt");
+        let tombstone = root.join("old.txt.deleted");
+        std::fs::write(&target, b"gone").unwrap();
+        std::fs::write(&tombstone, b"").unwrap();
+        assert_eq!(store.reap_abandoned_partials(future, DELETE_DELAY), 1);
+        assert!(!target.exists());
+        assert!(!tombstone.exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn put_and_hash_refuse_hardlink_and_fifo() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Hardlink to a test-created temp file must never be truncated or overwritten.
+        let victim = tmp_root();
+        std::fs::write(&victim, b"victim-content").unwrap();
+        std::fs::hard_link(&victim, root.join("hl.bin.nA.partial")).unwrap();
+        let res = store
+            .put_file_for_client("nA", "hl.bin", &b"EVIL"[..], 0, 4)
+            .await;
+        assert!(
+            matches!(res, Err(TaildropError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput),
+            "hardlink must be refused, got {res:?}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-content");
+        assert!(matches!(
+            store.open_partial_hasher("nA", "hl.bin"),
+            Err(TaildropError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        std::fs::remove_file(&victim).ok();
+
+        // FIFO at partial path must fail immediately without blocking on both hash and put.
+        let fifo = root.join("fifo.bin.nA.partial");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(store.open_partial_hasher("nA", "fifo.bin").is_err());
+        assert!(
+            store
+                .put_file_for_client("nA", "fifo.bin", &b"x"[..], 0, 1)
+                .await
+                .is_err()
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn validate_rejects_case_folded_suffixes_and_go_disallowed_runes() {
+        for bad in [
+            "report.nB.PARTIAL",
+            "foo.Partial",
+            "foo.DELETED",
+            "a:b",
+            "a*b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{2028}b",
+            "a\u{00a0}",
+            "\u{3000}a",
+        ] {
+            assert_eq!(
+                validate_base_name(bad),
+                None,
+                "expected validate_base_name to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_concurrency_caps_enforce_per_peer_and_total_limits() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let h1 = store.open_partial_hasher("peerA", "a.bin").unwrap();
+        // Second concurrent hash for the same peer is refused with Busy.
+        assert!(matches!(
+            store.open_partial_hasher("peerA", "b.bin"),
+            Err(TaildropError::Busy)
+        ));
+        // Dropping the first releases the permit.
+        drop(h1);
+        let _h2 = store.open_partial_hasher("peerA", "b.bin").unwrap();
+
+        // Fill up the global cap across distinct peers.
+        let mut guards = Vec::new();
+        for i in 1..MAX_CONCURRENT_HASHES_TOTAL {
+            guards.push(
+                store
+                    .open_partial_hasher(&format!("peer{i}"), "x.bin")
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            store.open_partial_hasher("peerOverflow", "x.bin"),
+            Err(TaildropError::Busy)
+        ));
+        drop(guards);
+        drop(store.open_partial_hasher("peerOverflow", "x.bin").unwrap());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

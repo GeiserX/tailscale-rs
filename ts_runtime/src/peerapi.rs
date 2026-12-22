@@ -242,10 +242,22 @@ async fn route_conn(
     let full_path = req.path.unwrap_or("");
 
     match classify_route(method, full_path) {
-        Route::TaildropPut { name } => {
+        Route::TaildropGet { encoded_name } => {
+            let src = stream.remote_addr();
+            handle_taildrop_get(
+                stream,
+                encoded_name,
+                src,
+                view_rx,
+                filter_rx,
+                cap_grants_rx,
+                taildrop,
+            )
+            .await
+        }
+        Route::TaildropPut { encoded_name } => {
             // Extract everything we need from the borrowed `req` into owned values *before* moving
-            // `seed` into the handler (the parsed `req` borrows `seed`). `content_length` is `None`
-            // when absent/unparseable → the handler answers `400`.
+            // `seed` into the handler (the parsed `req` borrows `seed`).
             let offset = parse_range_offset(&req);
             let content_length =
                 header_value(&req, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
@@ -256,7 +268,7 @@ async fn route_conn(
                 stream,
                 seed,
                 header_end,
-                name,
+                encoded_name,
                 offset,
                 content_length,
                 src,
@@ -343,9 +355,12 @@ const INGRESS_SRC_HEADER: &str = "Tailscale-Ingress-Src";
 /// The route a peerAPI request maps to, derived purely from its method and path.
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
-    /// `PUT /v0/put/<name>` — a Taildrop file upload; `name` is the percent-decoded base name.
-    TaildropPut { name: String },
-    /// A `/v0/put/` path with a non-`PUT` method → `405`.
+    /// `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums for resume).
+    TaildropGet { encoded_name: String },
+    /// `PUT /v0/put/<name>` — a Taildrop file upload; `encoded_name` is the raw path suffix before
+    /// percent-decoding (Go `feature/taildrop/peerapi.go:73-82`).
+    TaildropPut { encoded_name: String },
+    /// A `/v0/put/` path with a method other than `GET` or `PUT` → `405`.
     TaildropMethodNotAllowed,
     /// `POST /v0/ingress` — a Tailscale ingress-relay Funnel hand-off to hijack + TLS-terminate.
     Ingress,
@@ -358,17 +373,20 @@ enum Route {
 }
 
 /// Classify a request by `method` and `full_path` (which may carry a `?query`). Mirrors Go's
-/// `strings.CutPrefix(path, "/v0/put/")` for the Taildrop route (percent-decoding the name) and the
-/// exact `/v0/ingress` match for the Funnel ingress route. Pure so the routing decision is
-/// unit-testable without a live stream.
+/// `strings.CutPrefix(path, "/v0/put/")` for the Taildrop route (`GET` and `PUT`) and the exact
+/// `/v0/ingress` match for the Funnel ingress route. Pure so the routing decision is unit-testable
+/// without a live stream.
 fn classify_route(method: &str, full_path: &str) -> Route {
     let raw_path = full_path.split('?').next().unwrap_or(full_path);
     if let Some(encoded_name) = raw_path.strip_prefix("/v0/put/") {
-        if method != "PUT" {
-            return Route::TaildropMethodNotAllowed;
-        }
-        return Route::TaildropPut {
-            name: percent_decode(encoded_name),
+        return match method {
+            "GET" => Route::TaildropGet {
+                encoded_name: encoded_name.to_owned(),
+            },
+            "PUT" => Route::TaildropPut {
+                encoded_name: encoded_name.to_owned(),
+            },
+            _ => Route::TaildropMethodNotAllowed,
         };
     }
     if raw_path == "/v0/ingress" {
@@ -619,6 +637,26 @@ fn gate_ingress(
     }
 }
 
+/// Run [`gate_taildrop`] against the live view and grants, returning the authorized peer's
+/// stable node ID (Go `clientID(h.Peer().StableID())`, `feature/taildrop/peerapi.go:86,125`) when
+/// allowed.
+fn taildrop_authorized_client_id(
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    src: SocketAddr,
+    store_configured: bool,
+) -> Option<String> {
+    let view = view_rx.borrow().clone();
+    let grants = current_cap_grants(filter_rx, cap_grants_rx);
+    let grants = grants.as_deref().map_or(&[][..], Vec::as_slice);
+    if gate_taildrop(&view, grants, src, store_configured) != GateDecision::Allow {
+        return None;
+    }
+    let peer = resolve_source_node(&view, src.ip())?;
+    Some(peer.stable_id.0.clone())
+}
+
 /// Run [`gate_taildrop`] against the live view and grants.
 fn taildrop_allowed(
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -627,10 +665,8 @@ fn taildrop_allowed(
     src: SocketAddr,
     store_configured: bool,
 ) -> bool {
-    let view = view_rx.borrow().clone();
-    let grants = current_cap_grants(filter_rx, cap_grants_rx);
-    let grants = grants.as_deref().map_or(&[][..], Vec::as_slice);
-    gate_taildrop(&view, grants, src, store_configured) == GateDecision::Allow
+    taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, store_configured)
+        .is_some()
 }
 
 /// Run [`gate_ingress`] against the live view and grants.
@@ -719,61 +755,250 @@ async fn handle_ingress(
     Ok(())
 }
 
-/// Parse the optional resume `Range: bytes=<start>-` header into a starting offset. Mirrors Go's
-/// single-range support: a malformed or absent range yields offset `0` (transfer from the start).
-fn parse_range_offset(req: &httparse::Request<'_, '_>) -> u64 {
-    let Some(val) = header_value(req, "range") else {
-        return 0;
+/// Parse the optional resume `Range: bytes=<start>-` header into a starting offset (Go
+/// `feature/taildrop/peerapi.go:129-135`).
+///
+/// Absent header → `Ok(0)`. When present, only a single `Range` header containing valid UTF-8 and
+/// a single open-ended byte range (`bytes=<u64>-`) is accepted; invalid UTF-8, multiple `Range`
+/// headers, closed ranges (`bytes=0-10`), suffix ranges (`bytes=-5`), multi-ranges, wrong units,
+/// or overflowing offsets return `Err(())` so the handler replies `400 Bad Request`.
+fn parse_range_offset(req: &httparse::Request<'_, '_>) -> Result<u64, ()> {
+    let mut found: Option<&[u8]> = None;
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("range") {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(h.value);
+        }
+    }
+    let Some(raw) = found else {
+        return Ok(0);
     };
-    let val = val.trim();
-    let Some(rest) = val.strip_prefix("bytes=") else {
-        return 0;
-    };
-    // Only a single range is supported; `<start>-` (open-ended) is what a resumed Taildrop sends.
-    let Some((start, _end)) = rest.split_once('-') else {
-        return 0;
-    };
-    start.trim().parse::<u64>().unwrap_or(0)
+    let val = std::str::from_utf8(raw).map_err(|_| ())?.trim();
+    if val.is_empty() {
+        return Ok(0);
+    }
+    let rest = val.strip_prefix("bytes=").ok_or(())?;
+    // Reject multiple ranges or closed ranges (`Length != 0` in Go's `httphdr.ParseRange`).
+    let (start, end) = rest.split_once('-').ok_or(())?;
+    if !end.trim().is_empty() || start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    start.parse::<u64>().map_err(|_| ())
 }
 
-/// Minimal percent-decode of a URL path segment (`%XX` → byte). Invalid escapes are left verbatim,
-/// matching a permissive decoder; the result is handed to [`TaildropStore::put_file`], which
-/// validates the name and rejects anything unsafe (so a decode that produces a `/` or `..` is still
-/// caught downstream with a `400`). Hand-rolled to avoid pulling a new dependency into this crate.
-fn percent_decode(s: &str) -> String {
+/// Strict percent-decode of a URL path segment (`%XX` → byte), matching Go `url.PathUnescape`
+/// (`feature/taildrop/peerapi.go:78-82`). Returns `None` on malformed `%` escapes or invalid
+/// UTF-8 so callers answer `400 Bad Request`.
+fn percent_decode_strict(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
             }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
+}
+
+/// Write an empty-body HTTP/1.1 status response to any async stream.
+async fn write_http_status<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    status: &str,
+) -> std::io::Result<()> {
+    let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await
+}
+
+/// Handle one `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums)
+/// Taildrop resume request (Go `feature/taildrop/peerapi.go:85-123`).
+async fn handle_taildrop_get(
+    stream: TcpStream,
+    encoded_name: String,
+    src: SocketAddr,
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    taildrop: Option<Arc<TaildropStore>>,
+) -> std::io::Result<()> {
+    handle_taildrop_get_stream(
+        stream,
+        encoded_name,
+        src,
+        view_rx,
+        filter_rx,
+        cap_grants_rx,
+        taildrop,
+    )
+    .await
+}
+
+/// Stream-generic implementation of [`handle_taildrop_get`] so tests drive the real production
+/// handler over `tokio::io::duplex`.
+async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
+    mut stream: S,
+    encoded_name: String,
+    src: SocketAddr,
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    taildrop: Option<Arc<TaildropStore>>,
+) -> std::io::Result<()> {
+    let Some(store) = taildrop else {
+        return write_http_status(&mut stream, "403 Forbidden").await;
+    };
+    let Some(client_id) =
+        taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
+    else {
+        return write_http_status(&mut stream, "403 Forbidden").await;
+    };
+
+    if encoded_name.is_empty() {
+        // `GET /v0/put/`: return JSON array of this peer's partial filenames, or `null\n` when
+        // empty (matching Go `var ret []string`, `feature/taildrop/resume.go:61`, `peerapi.go:93`).
+        let list_res = tokio::task::spawn_blocking(move || store.partial_files(&client_id))
+            .await
+            .map_err(std::io::Error::other)?;
+        match list_res {
+            Ok(files) => {
+                let mut body = if files.is_empty() {
+                    b"null".to_vec()
+                } else {
+                    serde_json::to_vec(&files).unwrap_or_else(|_| b"null".to_vec())
+                };
+                body.push(b'\n');
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(&body).await?;
+                stream.flush().await
+            }
+            Err(TaildropError::InvalidFileName) => {
+                write_http_status(&mut stream, "400 Bad Request").await
+            }
+            Err(TaildropError::Busy) => {
+                write_http_status(&mut stream, "503 Service Unavailable").await
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %src, "taildrop get partial list: error");
+                write_http_status(&mut stream, "500 Internal Server Error").await
+            }
+        }
+    } else {
+        // `GET /v0/put/<name>`: stream newline-delimited `BlockChecksum` JSON objects.
+        // Run file open, disk reads, and SHA-256 hashing on blocking threads so a peer cannot
+        // starve the async runtime; enforce per-peer and global concurrency caps (`503`).
+        let Some(name) = percent_decode_strict(&encoded_name) else {
+            return write_http_status(&mut stream, "400 Bad Request").await;
+        };
+        let open_res =
+            tokio::task::spawn_blocking(move || store.open_partial_hasher(&client_id, &name))
+                .await
+                .map_err(std::io::Error::other)?;
+        let mut hasher = match open_res {
+            Ok(h) => h,
+            Err(TaildropError::InvalidFileName) => {
+                return write_http_status(&mut stream, "400 Bad Request").await;
+            }
+            Err(TaildropError::Busy) => {
+                return write_http_status(&mut stream, "503 Service Unavailable").await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %src, "taildrop get partial hashes: open error");
+                return write_http_status(&mut stream, "500 Internal Server Error").await;
+            }
+        };
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await?;
+        const BLOCKS_PER_BATCH: usize = 16;
+        loop {
+            let (returned_hasher, batch_res) = tokio::task::spawn_blocking(move || {
+                let res = hasher.next_blocks(BLOCKS_PER_BATCH);
+                (hasher, res)
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            hasher = returned_hasher;
+            match batch_res {
+                Ok(blocks) if blocks.is_empty() => break,
+                Ok(blocks) => {
+                    for cs in blocks {
+                        let mut line = serde_json::to_vec(&cs).unwrap_or_default();
+                        line.push(b'\n');
+                        stream.write_all(&line).await?;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, %src, "taildrop get partial hashes: read error");
+                    break;
+                }
+            }
+        }
+        stream.flush().await
+    }
 }
 
 /// Handle one `PUT /v0/put/<name>` Taildrop transfer.
 ///
 /// On success writes `200 OK` with body `"{}\n"` (Go's `taildropResp`). The access gate
 /// ([`gate_taildrop`]) is enforced first (fail-closed `403`). The file name is percent-decoded then
-/// handed to [`TaildropStore::put_file`], whose [`validate_base_name`][crate::taildrop::validate_base_name]
-/// is the security boundary. Error mapping mirrors Go: `InvalidFileName` → `400`, `FileExists` →
-/// `409 Conflict`, `Io` → `500`.
+/// handed to [`TaildropStore::put_file_for_client`], whose
+/// [`validate_base_name`][crate::taildrop::validate_base_name] is the security boundary. Error
+/// mapping mirrors Go: `InvalidFileName` → `400`, `FileExists` → `409 Conflict`, `Io` → `500`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_put(
-    mut stream: TcpStream,
+    stream: TcpStream,
     seed: Vec<u8>,
     header_end: usize,
-    name: String,
-    offset: u64,
+    encoded_name: String,
+    offset: Result<u64, ()>,
+    content_length: Option<u64>,
+    src: SocketAddr,
+    view_rx: &watch::Receiver<Arc<DnsView>>,
+    filter_rx: &LiveFilterRx,
+    cap_grants_rx: &watch::Receiver<CapGrants>,
+    taildrop: Option<Arc<TaildropStore>>,
+) -> std::io::Result<()> {
+    handle_taildrop_put_stream(
+        stream,
+        seed,
+        header_end,
+        encoded_name,
+        offset,
+        content_length,
+        src,
+        view_rx,
+        filter_rx,
+        cap_grants_rx,
+        taildrop,
+    )
+    .await
+}
+
+/// Stream-generic implementation of [`handle_taildrop_put`] so tests drive the real production
+/// handler over `tokio::io::duplex`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut stream: S,
+    seed: Vec<u8>,
+    header_end: usize,
+    encoded_name: String,
+    offset: Result<u64, ()>,
     content_length: Option<u64>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -783,35 +1008,50 @@ async fn handle_taildrop_put(
 ) -> std::io::Result<()> {
     // Access gate first — before any name decode or filesystem path is built.
     let Some(store) = taildrop else {
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden").await;
     };
-    if !taildrop_allowed(view_rx, filter_rx, cap_grants_rx, src, true) {
-        return write_status(&mut stream, "403 Forbidden").await;
-    }
+    let Some(client_id) =
+        taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
+    else {
+        return write_http_status(&mut stream, "403 Forbidden").await;
+    };
+
+    let Some(name) = percent_decode_strict(&encoded_name) else {
+        return write_http_status(&mut stream, "400 Bad Request").await;
+    };
+    let Ok(offset) = offset else {
+        return write_http_status(&mut stream, "400 Bad Request").await;
+    };
 
     // Content-Length bounds the body. A missing length is a 400 (we don't support chunked uploads).
     let Some(content_length) = content_length else {
-        return write_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request").await;
+    };
+    let Some(expected_len) = offset.checked_add(content_length) else {
+        return write_http_status(&mut stream, "400 Bad Request").await;
     };
 
     // Stream the body to the store: feed the already-read seed body bytes first, then the rest of
-    // the stream, capped at exactly `content_length`. `put_file` reads to EOF, so wrap the source in
-    // a reader that yields precisely the declared body length. The completed file's expected total
-    // length is `offset + content_length` (this request contributes `content_length` bytes starting
-    // at `offset`); `put_file` finalizes only if exactly that many bytes land, so a short/interrupted
-    // body leaves the partial on disk instead of publishing a truncated file (resumable by a ranged
-    // retry; a fresh offset-0 retry hits the in-progress-conflict 409 until the partial is cleared).
+    // the stream, capped at exactly `content_length`.
     let body_seed = seed[header_end..].to_vec();
     let reader = BodyReader::new(body_seed, &mut stream, content_length);
-    let expected_len = offset.saturating_add(content_length);
 
-    match store.put_file(&name, reader, offset, expected_len).await {
-        Ok(_total) => write_taildrop_ok(&mut stream).await,
-        Err(TaildropError::InvalidFileName) => write_status(&mut stream, "400 Bad Request").await,
-        Err(TaildropError::FileExists) => write_status(&mut stream, "409 Conflict").await,
+    match store
+        .put_file_for_client(&client_id, &name, reader, offset, expected_len)
+        .await
+    {
+        Ok(_total) => {
+            stream.write_all(&taildrop_ok_response()).await?;
+            stream.flush().await
+        }
+        Err(TaildropError::InvalidFileName) => {
+            write_http_status(&mut stream, "400 Bad Request").await
+        }
+        Err(TaildropError::FileExists) => write_http_status(&mut stream, "409 Conflict").await,
+        Err(TaildropError::Busy) => write_http_status(&mut stream, "503 Service Unavailable").await,
         Err(TaildropError::Io(e)) => {
             tracing::warn!(error = %e, %src, "taildrop put: I/O error");
-            write_status(&mut stream, "500 Internal Server Error").await
+            write_http_status(&mut stream, "500 Internal Server Error").await
         }
     }
 }
@@ -827,12 +1067,6 @@ fn taildrop_ok_response() -> Vec<u8> {
     let mut out = head.into_bytes();
     out.extend_from_slice(BODY);
     out
-}
-
-/// Write the Taildrop success response (see [`taildrop_ok_response`]).
-async fn write_taildrop_ok(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(&taildrop_ok_response()).await?;
-    stream.flush().await
 }
 
 /// An [`AsyncRead`] over a request body that yields exactly `remaining` bytes: first the bytes
@@ -1061,12 +1295,21 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_decodes_escapes() {
-        assert_eq!(percent_decode("photo.jpg"), "photo.jpg");
-        assert_eq!(percent_decode("my%20file.txt"), "my file.txt");
-        assert_eq!(percent_decode("a%2Fb"), "a/b"); // decodes to a slash; put_file rejects it
-        // Invalid escape left verbatim.
-        assert_eq!(percent_decode("100%done"), "100%done");
+    fn percent_decode_strict_decodes_and_rejects_malformed() {
+        assert_eq!(
+            percent_decode_strict("photo.jpg").as_deref(),
+            Some("photo.jpg")
+        );
+        assert_eq!(
+            percent_decode_strict("my%20file.txt").as_deref(),
+            Some("my file.txt")
+        );
+        // Decodes to a slash; put_file / open_partial_hasher then rejects it.
+        assert_eq!(percent_decode_strict("a%2Fb").as_deref(), Some("a/b"));
+        // Invalid percent-escape or invalid UTF-8 is rejected (Go `url.PathUnescape` → 400).
+        assert_eq!(percent_decode_strict("100%done"), None);
+        assert_eq!(percent_decode_strict("bad%2"), None);
+        assert_eq!(percent_decode_strict("%FF"), None);
     }
 
     #[test]
@@ -1074,20 +1317,51 @@ mod tests {
         let buf = b"PUT /v0/put/x HTTP/1.1\r\nRange: bytes=1024-\r\n\r\n";
         let mut headers = [httparse::EMPTY_HEADER; 8];
         let req = req_with(buf, &mut headers);
-        assert_eq!(parse_range_offset(&req), 1024);
+        assert_eq!(parse_range_offset(&req), Ok(1024));
     }
 
     #[test]
-    fn parse_range_offset_defaults_zero() {
+    fn parse_range_offset_defaults_zero_and_rejects_hostile_ranges() {
         let buf = b"PUT /v0/put/x HTTP/1.1\r\nContent-Length: 3\r\n\r\n";
         let mut headers = [httparse::EMPTY_HEADER; 8];
         let req = req_with(buf, &mut headers);
-        assert_eq!(parse_range_offset(&req), 0);
+        assert_eq!(parse_range_offset(&req), Ok(0));
 
-        let buf2 = b"PUT /v0/put/x HTTP/1.1\r\nRange: items=1-2\r\n\r\n";
-        let mut headers2 = [httparse::EMPTY_HEADER; 8];
-        let req2 = req_with(buf2, &mut headers2);
-        assert_eq!(parse_range_offset(&req2), 0);
+        // Go `feature/taildrop/peerapi.go:129-135` rejects any malformed, closed, suffix,
+        // multi-range, or overflowing Range header with 400 Bad Request.
+        for bad in [
+            "items=1-2",
+            "bytes=0-10",
+            "bytes=-5",
+            "bytes=10-, 20-",
+            "bytes=abc-",
+            "bytes=999999999999999999999999999999-",
+        ] {
+            let raw = format!("PUT /v0/put/x HTTP/1.1\r\nRange: {bad}\r\n\r\n");
+            let mut h = [httparse::EMPTY_HEADER; 8];
+            let r = req_with(raw.as_bytes(), &mut h);
+            assert_eq!(
+                parse_range_offset(&r),
+                Err(()),
+                "expected Err(()) for Range: {bad}"
+            );
+        }
+
+        // Non-UTF-8 Range header must return Err(()) (400), never Ok(0).
+        let raw_non_utf8: &[u8] = b"PUT /v0/put/x HTTP/1.1\r\nRange: bytes=\xff\xfe-\r\n\r\n";
+        let mut h = [httparse::EMPTY_HEADER; 8];
+        let r = req_with(raw_non_utf8, &mut h);
+        assert_eq!(
+            parse_range_offset(&r),
+            Err(()),
+            "non-UTF-8 Range must be rejected"
+        );
+
+        // Multiple Range headers must be rejected.
+        let raw_dup = b"PUT /v0/put/x HTTP/1.1\r\nRange: bytes=0-\r\nRange: bytes=1-\r\n\r\n";
+        let mut h2 = [httparse::EMPTY_HEADER; 8];
+        let r2 = req_with(raw_dup, &mut h2);
+        assert_eq!(parse_range_offset(&r2), Err(()));
     }
 
     /// Build a minimal tailnet `Node` at `ipv4` with the given stable id.
@@ -1466,33 +1740,45 @@ mod tests {
         assert_eq!(
             classify_route("PUT", "/v0/put/photo.jpg"),
             Route::TaildropPut {
-                name: "photo.jpg".to_string()
+                encoded_name: "photo.jpg".to_string()
             }
         );
-        // Percent-decoding applies to the name.
         assert_eq!(
             classify_route("PUT", "/v0/put/my%20file.txt"),
             Route::TaildropPut {
-                name: "my file.txt".to_string()
+                encoded_name: "my%20file.txt".to_string()
             }
         );
         // A query string after the path is ignored when extracting the route.
         assert_eq!(
             classify_route("PUT", "/v0/put/a.bin?x=1"),
             Route::TaildropPut {
-                name: "a.bin".to_string()
+                encoded_name: "a.bin".to_string()
+            }
+        );
+        // GET /v0/put/ and GET /v0/put/<name> serve resume metadata (Go `peerapi.go:85-123`).
+        assert_eq!(
+            classify_route("GET", "/v0/put/"),
+            Route::TaildropGet {
+                encoded_name: String::new()
+            }
+        );
+        assert_eq!(
+            classify_route("GET", "/v0/put/photo.jpg"),
+            Route::TaildropGet {
+                encoded_name: "photo.jpg".to_string()
             }
         );
     }
 
     #[test]
-    fn classify_route_non_put_on_taildrop_is_405() {
+    fn classify_route_non_get_or_put_on_taildrop_is_405() {
         assert_eq!(
-            classify_route("GET", "/v0/put/photo.jpg"),
+            classify_route("POST", "/v0/put/photo.jpg"),
             Route::TaildropMethodNotAllowed
         );
         assert_eq!(
-            classify_route("POST", "/v0/put/photo.jpg"),
+            classify_route("DELETE", "/v0/put/photo.jpg"),
             Route::TaildropMethodNotAllowed
         );
     }
@@ -1574,14 +1860,13 @@ mod tests {
         (root, store)
     }
 
-    /// Drive the exact decision sequence of `route_conn` → `handle_taildrop_put` against a real
-    /// async body stream, returning the production response status line (first line) plus body. This
-    /// mirrors the production control flow seam-for-seam: classify the route, run the gate, require a
-    /// Content-Length, then stream the `BodyReader` into `TaildropStore::put_file` and map the result
-    /// through the same status codes.
-    async fn taildrop_request_path(
+    /// Drive the real production `handle_taildrop_get_stream` / `handle_taildrop_put_stream`
+    /// handlers (and `classify_route` + `taildrop_allowed` for method-not-allowed) over a real
+    /// `tokio::io::duplex` stream, returning `(status_line, response_body)`.
+    async fn drive_real_taildrop_handler(
         method: &str,
         full_path: &str,
+        offset: Result<u64, ()>,
         content_length: Option<u64>,
         body: &[u8],
         store: Option<Arc<TaildropStore>>,
@@ -1589,62 +1874,92 @@ mod tests {
         cap_grants: &[ts_packetfilter_state::CapGrant],
         src: SocketAddr,
     ) -> (String, Vec<u8>) {
-        // Status helper mirroring `peerapi_doh::write_status`'s wire shape closely enough for the
-        // assertions (status line is what we check).
-        fn status(code: &str) -> (String, Vec<u8>) {
-            (format!("HTTP/1.1 {code}"), Vec::new())
-        }
+        let (_v_tx, view_rx) = watch::channel(Arc::new(view.clone()));
+        let filter = (!cap_grants.is_empty()).then(|| {
+            crate::packetfilter::PacketFilterState(Arc::new(
+                ts_packetfilter::HashbrownFilter::default(),
+            ))
+        });
+        let (_f_tx, filter_rx) = watch::channel(filter);
+        let (_g_tx, grants_rx) = watch::channel(Arc::new(cap_grants.to_vec()));
 
         match classify_route(method, full_path) {
-            // The gate runs before the method check, as in `route_conn`.
             Route::TaildropMethodNotAllowed => {
-                if store.is_none()
-                    || gate_taildrop(view, cap_grants, src, true) == GateDecision::Deny
-                {
-                    return status("403 Forbidden");
-                }
-                status("405 Method Not Allowed")
+                let allowed =
+                    taildrop_allowed(&view_rx, &filter_rx, &grants_rx, src, store.is_some());
+                let code = if allowed {
+                    "405 Method Not Allowed"
+                } else {
+                    "403 Forbidden"
+                };
+                (format!("HTTP/1.1 {code}"), Vec::new())
             }
-            Route::IngressMethodNotAllowed => status("INGRESS 405"),
-            // This helper only drives Taildrop request paths; the ingress route is covered by its own
-            // pure tests (classify / gate / 101 bytes), so it is not exercised here.
-            Route::Ingress => status("INGRESS"),
-            Route::Root => status("200 OK"),
-            Route::DohOrOther => status("DOH"), // would be handed to the DoH handler
-            Route::TaildropPut { name } => {
-                // Gate (fail-closed): no store → 403; gate Deny → 403.
-                let Some(store) = store else {
-                    return status("403 Forbidden");
-                };
-                if gate_taildrop(view, cap_grants, src, true) == GateDecision::Deny {
-                    return status("403 Forbidden");
-                }
-                let Some(content_length) = content_length else {
-                    return status("400 Bad Request");
-                };
-
-                // Real async stream carrying the body, fed through the production BodyReader.
+            Route::TaildropGet { encoded_name } => {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                let h = tokio::spawn(async move {
+                    handle_taildrop_get_stream(
+                        server,
+                        encoded_name,
+                        src,
+                        &view_rx,
+                        &filter_rx,
+                        &grants_rx,
+                        store,
+                    )
+                    .await
+                    .unwrap();
+                });
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                h.await.unwrap();
+                let hdr_end = find_header_end(&resp).expect("complete HTTP response head");
+                let line = std::str::from_utf8(&resp[..hdr_end])
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                (line, resp[hdr_end..].to_vec())
+            }
+            Route::TaildropPut { encoded_name } => {
                 let (mut client, server) = tokio::io::duplex(64 * 1024);
                 let body = body.to_vec();
-                tokio::spawn(async move {
-                    client.write_all(&body).await.ok();
-                    client.shutdown().await.ok();
+                let h = tokio::spawn(async move {
+                    handle_taildrop_put_stream(
+                        server,
+                        Vec::new(),
+                        0,
+                        encoded_name,
+                        offset,
+                        content_length,
+                        src,
+                        &view_rx,
+                        &filter_rx,
+                        &grants_rx,
+                        store,
+                    )
+                    .await
+                    .unwrap();
                 });
-                let reader = BodyReader::new(Vec::new(), server, content_length);
-
-                match store.put_file(&name, reader, 0, content_length).await {
-                    Ok(_) => {
-                        let resp = taildrop_ok_response();
-                        // Split off the status line + body for the assertions.
-                        let text = String::from_utf8_lossy(&resp).into_owned();
-                        let line = text.lines().next().unwrap_or("").to_string();
-                        (line, b"{}\n".to_vec())
-                    }
-                    Err(TaildropError::InvalidFileName) => status("400 Bad Request"),
-                    Err(TaildropError::FileExists) => status("409 Conflict"),
-                    Err(TaildropError::Io(_)) => status("500 Internal Server Error"),
-                }
+                let write_task = tokio::spawn(async move {
+                    drop(client.write_all(&body).await);
+                    drop(client.shutdown().await);
+                    let mut resp = Vec::new();
+                    drop(client.read_to_end(&mut resp).await);
+                    resp
+                });
+                h.await.unwrap();
+                let resp = write_task.await.unwrap();
+                let hdr_end = find_header_end(&resp).expect("complete HTTP response head");
+                let line = std::str::from_utf8(&resp[..hdr_end])
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                (line, resp[hdr_end..].to_vec())
             }
+            other => panic!("unexpected route {other:?}"),
         }
     }
 
@@ -1654,9 +1969,10 @@ mod tests {
         let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
         let body = b"hello over the wire";
 
-        let (line, resp_body) = taildrop_request_path(
+        let (line, resp_body) = drive_real_taildrop_handler(
             "PUT",
             "/v0/put/wire.txt",
+            Ok(0),
             Some(body.len() as u64),
             body,
             Some(store.clone()),
@@ -1671,6 +1987,104 @@ mod tests {
         // The file landed in the store with the exact body.
         assert_eq!(std::fs::read(root.join("wire.txt")).unwrap(), body);
 
+        // A bad Range header (Err(())) must return 400 Bad Request, never fall back to offset 0.
+        let (line, _) = drive_real_taildrop_handler(
+            "PUT",
+            "/v0/put/bad_range.txt",
+            Err(()),
+            Some(1),
+            b"x",
+            Some(store.clone()),
+            &view,
+            &[],
+            src("100.64.0.9"),
+        )
+        .await;
+        assert_eq!(line, "HTTP/1.1 400 Bad Request");
+        assert!(!root.join("bad_range.txt").exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn put_and_get_denied_for_other_user_without_cap_and_allowed_with_cap() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let mut other_user = node_at("other", "100.64.0.20");
+        other_user.id = 2;
+        other_user.user_id = 20;
+        let view = view_with_nodes(self_node, &[other_user]);
+        let (root, store) = tmp_store();
+
+        // Without capability grant: both real GET and real PUT handlers return 403.
+        let (get_line, _) = drive_real_taildrop_handler(
+            "GET",
+            "/v0/put/",
+            Ok(0),
+            None,
+            b"",
+            Some(store.clone()),
+            &view,
+            &[],
+            src("100.64.0.20"),
+        )
+        .await;
+        assert_eq!(get_line, "HTTP/1.1 403 Forbidden");
+
+        let (put_line, _) = drive_real_taildrop_handler(
+            "PUT",
+            "/v0/put/denied.txt",
+            Ok(0),
+            Some(1),
+            b"x",
+            Some(store.clone()),
+            &view,
+            &[],
+            src("100.64.0.20"),
+        )
+        .await;
+        assert_eq!(put_line, "HTTP/1.1 403 Forbidden");
+        assert!(!root.join("denied.txt").exists());
+
+        // With `file-send` capability grant: both real GET and real PUT handlers return 200.
+        let grants = [cap_grant(
+            "100.64.0.20/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        let (get_line, get_body) = drive_real_taildrop_handler(
+            "GET",
+            "/v0/put/",
+            Ok(0),
+            None,
+            b"",
+            Some(store.clone()),
+            &view,
+            &grants,
+            src("100.64.0.20"),
+        )
+        .await;
+        assert_eq!(get_line, "HTTP/1.1 200 OK");
+        assert_eq!(get_body, b"null\n");
+
+        let (put_line, _) = drive_real_taildrop_handler(
+            "PUT",
+            "/v0/put/allowed.txt",
+            Ok(0),
+            Some(2),
+            b"ok",
+            Some(store.clone()),
+            &view,
+            &grants,
+            src("100.64.0.20"),
+        )
+        .await;
+        assert_eq!(put_line, "HTTP/1.1 200 OK");
+        assert_eq!(std::fs::read(root.join("allowed.txt")).unwrap(), b"ok");
+
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1679,9 +2093,10 @@ mod tests {
         let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
 
         // No store configured → 403.
-        let (line, _) = taildrop_request_path(
+        let (line, _) = drive_real_taildrop_handler(
             "PUT",
             "/v0/put/x.txt",
+            Ok(0),
             Some(1),
             b"x",
             None,
@@ -1695,9 +2110,10 @@ mod tests {
         // Store present but node lacks the file-sharing cap → gate Deny → 403.
         let (root, store) = tmp_store();
         let no_cap = view_with(false, &["100.64.0.9".parse().unwrap()]);
-        let (line, _) = taildrop_request_path(
+        let (line, _) = drive_real_taildrop_handler(
             "PUT",
             "/v0/put/x.txt",
+            Ok(0),
             Some(1),
             b"x",
             Some(store.clone()),
@@ -1717,9 +2133,10 @@ mod tests {
         let mut other = node_at("other", "100.64.0.9");
         other.user_id = 20;
         let other_view = view_with_nodes(self_node, &[other]);
-        let (line, _) = taildrop_request_path(
+        let (line, _) = drive_real_taildrop_handler(
             "PUT",
             "/v0/put/x.txt",
+            Ok(0),
             Some(1),
             b"x",
             Some(store),
@@ -1739,9 +2156,10 @@ mod tests {
 
         // `../escape` percent-encoded as `%2E%2E%2Fescape`; classify percent-decodes it to
         // `../escape`, which `put_file` rejects → InvalidFileName → 400.
-        let (line, _) = taildrop_request_path(
+        let (line, _) = drive_real_taildrop_handler(
             "PUT",
             "/v0/put/%2E%2E%2Fescape",
+            Ok(0),
             Some(1),
             b"x",
             Some(store),
@@ -1756,12 +2174,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_on_taildrop_path_is_405() {
+    async fn post_on_taildrop_path_is_405() {
         let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
         let (root, store) = tmp_store();
-        let (line, _) = taildrop_request_path(
-            "GET",
+        let (line, _) = drive_real_taildrop_handler(
+            "POST",
             "/v0/put/x.txt",
+            Ok(0),
             Some(1),
             b"x",
             Some(store),
@@ -1774,6 +2193,152 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[tokio::test]
+    async fn get_on_taildrop_serves_partial_list_and_hashes_and_rejects_hostile_names() {
+        let mut self_node = node_at("self", "100.64.0.1");
+        self_node.user_id = 10;
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let mut peer_a_node = node_at("peerA", "100.64.0.9");
+        peer_a_node.id = 2;
+        peer_a_node.user_id = 10;
+        let mut peer_b_node = node_at("peerB", "100.64.0.10");
+        peer_b_node.id = 3;
+        peer_b_node.user_id = 10;
+        let view = view_with_nodes(self_node, &[peer_a_node, peer_b_node]);
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+        let (_filter_tx, filter_rx) = watch::channel(None);
+        let (_grants_tx, grants_rx) = watch::channel(Arc::new(Vec::new()));
+        let (root, store) = tmp_store();
+
+        // Drive the real production `handle_taildrop_get_stream` over a duplex stream.
+        let run_get = |encoded: &str, peer_src: SocketAddr| {
+            let encoded = encoded.to_string();
+            let view_rx = view_rx.clone();
+            let filter_rx = filter_rx.clone();
+            let grants_rx = grants_rx.clone();
+            let store = store.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                let h = tokio::spawn(async move {
+                    handle_taildrop_get_stream(
+                        server,
+                        encoded,
+                        peer_src,
+                        &view_rx,
+                        &filter_rx,
+                        &grants_rx,
+                        Some(store),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                h.await.unwrap();
+                let hdr_end = find_header_end(&resp).expect("complete HTTP response head");
+                let head = std::str::from_utf8(&resp[..hdr_end]).unwrap();
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = resp[hdr_end..].to_vec();
+                (line, body)
+            }
+        };
+
+        // Empty partial list encodes as `null\n` in Go (resume.go:61, peerapi.go:93).
+        let (line, body) = run_get("", src("100.64.0.9")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        assert_eq!(body, b"null\n");
+
+        // Write a 2-block partial owned by peer A so NDJSON line separation is exercised.
+        let mut two_blocks = vec![0x42u8; crate::taildrop::BLOCK_SIZE + 5];
+        two_blocks[crate::taildrop::BLOCK_SIZE..].copy_from_slice(b"hello");
+        std::fs::write(root.join("resume.bin.peerA.partial"), &two_blocks).unwrap();
+
+        // Peer A sees its partial in GET /v0/put/ and both NDJSON lines in GET /v0/put/resume.bin.
+        let (line, body) = run_get("", src("100.64.0.9")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        let list: Vec<String> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list, vec!["resume.bin.peerA.partial"]);
+
+        let (line, body) = run_get("resume.bin", src("100.64.0.9")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        let lines: Vec<&str> = std::str::from_utf8(&body).unwrap().lines().collect();
+        assert_eq!(lines.len(), 2);
+        let b0: crate::taildrop::BlockChecksum = serde_json::from_str(lines[0]).unwrap();
+        let b1: crate::taildrop::BlockChecksum = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(b0.algo, "sha256");
+        assert_eq!(b0.size, crate::taildrop::BLOCK_SIZE as u64);
+        assert_eq!(b1.size, 5);
+
+        // Peer B cannot list or hash Peer A's partial.
+        let (line, body) = run_get("", src("100.64.0.10")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        assert_eq!(body, b"null\n");
+        let (line, body) = run_get("resume.bin", src("100.64.0.10")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        assert!(body.is_empty());
+
+        // Hostile names in GET /v0/put/<name> return 400 (separators, `..`, bad escapes,
+        // NUL, >255 bytes, reserved suffixes).
+        let overlong = "a".repeat(256);
+        for bad in [
+            "%2E%2E%2Fescape",
+            "bad%ZZname",
+            "foo.partial",
+            "foo.deleted",
+            "bad%00name",
+            "a%5Cb",
+            overlong.as_str(),
+        ] {
+            let (line, _) = run_get(bad, src("100.64.0.9")).await;
+            assert_eq!(line, "HTTP/1.1 400 Bad Request", "expected 400 for {bad}");
+        }
+
+        // Double percent-encoding (`%252E%252E%252Fescape`) is decoded once into literal
+        // `%2E%2E%2Fescape` (no traversal) and returns 200 with empty body (no such partial),
+        // never reading outside the store root.
+        let (line, body) = run_get("%252E%252E%252Fescape", src("100.64.0.9")).await;
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        assert!(body.is_empty());
+
+        // Hostile Range overflow (`offset + content_length` overflows u64) via real PUT handler -> 400.
+        let (mut client, server) = tokio::io::duplex(4096);
+        let h = tokio::spawn({
+            let view_rx = view_rx.clone();
+            let filter_rx = filter_rx.clone();
+            let grants_rx = grants_rx.clone();
+            let store = store.clone();
+            async move {
+                handle_taildrop_put_stream(
+                    server,
+                    Vec::new(),
+                    0,
+                    "ok.bin".to_string(),
+                    Ok(u64::MAX),
+                    Some(1),
+                    src("100.64.0.9"),
+                    &view_rx,
+                    &filter_rx,
+                    &grants_rx,
+                    Some(store),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let mut put_resp = Vec::new();
+        client.read_to_end(&mut put_resp).await.unwrap();
+        h.await.unwrap();
+        assert!(
+            std::str::from_utf8(&put_resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 400 Bad Request\r\n")
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Go runs the Taildrop access check before its method switch
     /// (`feature/taildrop/peerapi.go:64-71,84`): a source that may not send files gets `403` for any
     /// method, so it cannot tell the route exists.
@@ -1781,9 +2346,10 @@ mod tests {
     async fn get_on_taildrop_path_without_access_is_403() {
         let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
         let (root, store) = tmp_store();
-        let (line, _) = taildrop_request_path(
+        let (line, _) = drive_real_taildrop_handler(
             "GET",
             "/v0/put/x.txt",
+            Ok(0),
             None,
             b"",
             Some(store),

@@ -298,7 +298,9 @@ fn taildrop_err(e: ts_runtime::taildrop::TaildropError) -> Error {
     use ts_runtime::taildrop::TaildropError;
     match e {
         TaildropError::InvalidFileName => Error::Internal(InternalErrorKind::BadRequest),
-        TaildropError::FileExists => Error::Internal(InternalErrorKind::AlreadyExists),
+        TaildropError::FileExists | TaildropError::Busy => {
+            Error::Internal(InternalErrorKind::AlreadyExists)
+        }
         TaildropError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
             Error::Internal(InternalErrorKind::NotFound)
         }
