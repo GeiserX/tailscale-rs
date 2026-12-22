@@ -474,6 +474,8 @@ pub(crate) enum Server<'a> {
     Proxy,
     /// A plain resolver, over UDP or TCP.
     Plain,
+    /// The resolver of this host, for a question of a peer.
+    HostResolver,
     /// The [`EncryptedUpstream`] with this URL.
     Encrypted(&'a str),
 }
@@ -486,6 +488,9 @@ impl Attempt<'_> {
             Server::Plain => {
                 (scheduled.iter()).any(|s| s.target == UpstreamTarget::Udp(addr))
                     && udp_transport(now, addr.ip()) == transport
+            }
+            Server::HostResolver => {
+                (scheduled.iter()).any(|s| s.target == UpstreamTarget::Udp(addr))
             }
             Server::Encrypted(url) => scheduled.iter().any(|s| {
                 matches!(&s.target, UpstreamTarget::Encrypted(up)

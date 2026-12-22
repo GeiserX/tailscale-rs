@@ -2655,6 +2655,7 @@ impl kameo::Actor for MagicDnsActor {
         Channel,
         crate::packetfilter::LiveFilterRx,
         watch::Receiver<crate::packetfilter::CapGrants>,
+        Option<Arc<crate::app_connector::AppConnector>>,
     );
     type Error = Error;
 
@@ -2666,7 +2667,7 @@ impl kameo::Actor for MagicDnsActor {
     /// are not DNS data and update on their own cadence (a netmap can carry a new filter without a
     /// new DNS config, and the other way round).
     async fn on_start(
-        (env, channel, filter_rx, cap_grants_rx): Self::Args,
+        (env, channel, filter_rx, cap_grants_rx, app_connector): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
@@ -2711,9 +2712,10 @@ impl kameo::Actor for MagicDnsActor {
                 filter_rx,
                 cap_grants_rx,
                 env.forward_exit_egress,
-                env.exit_host_resolver(),
+                env.peer_dns_resolver(app_connector.is_some()),
                 env.taildrop_store.clone(),
                 env.funnel_ingress.clone(),
+                app_connector,
             );
             // A terminal accept error must also reach the runtime's supervisor.
             let actor = slf.downgrade();
@@ -2995,7 +2997,7 @@ mod tests {
         let stack = tokio::spawn(async move { stack.run_tokio().await });
         let (_filter_tx, filter_rx) = watch::channel(None);
         let (_grants_tx, grants_rx) = watch::channel(Default::default());
-        let actor = MagicDnsActor::spawn((env, channel, filter_rx, grants_rx));
+        let actor = MagicDnsActor::spawn((env, channel, filter_rx, grants_rx, None));
         let public = async || {
             let view = actor.ask(GetView).await.unwrap();
             select_dial_transport(Some(&view), "8.8.8.8".parse().unwrap())
@@ -8134,6 +8136,7 @@ mod tests {
             channel,
             watch::channel(None).1,
             watch::channel(Default::default()).1,
+            None,
         ));
         timeout(deadline, actor.wait_for_startup())
             .await
@@ -8287,6 +8290,7 @@ mod tests {
             channel,
             watch::channel(None).1,
             watch::channel(Default::default()).1,
+            None,
         ));
         let view = async || actor.ask(GetView).await.unwrap();
 

@@ -51,6 +51,11 @@ impl RouteTable {
         None
     }
 
+    /// The advertised prefixes, longest first.
+    pub fn prefixes(&self) -> &[IpNet] {
+        &self.prefixes
+    }
+
     /// Whether any routes are advertised at all.
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()

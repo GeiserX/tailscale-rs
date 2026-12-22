@@ -450,6 +450,23 @@ impl ForwarderActor {
     }
 }
 
+/// Reads the prefixes that the running forwarder accepts.
+#[cfg(test)]
+pub(crate) struct InstalledRoutes;
+
+#[cfg(test)]
+impl kameo::message::Message<InstalledRoutes> for ForwarderActor {
+    type Reply = Vec<ipnet::IpNet>;
+
+    async fn handle(
+        &mut self,
+        _msg: InstalledRoutes,
+        _ctx: &mut kameo::message::Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.route_updater.current().prefixes().to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The IPv6 rejection budget allows a burst of `PER_SEC`, then refuses until it refills.

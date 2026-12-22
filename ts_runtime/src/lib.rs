@@ -19,6 +19,7 @@ use crate::{
     forwarder_actor::ForwarderActor, multiderp::Multiderp, netstack_actor::NetstackActor,
 };
 
+mod app_connector;
 pub mod audit_log;
 mod backend;
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
@@ -234,6 +235,9 @@ pub struct Runtime {
     /// mutate their part under this lock then re-send the composed set, so the two compose.
     /// Shared (`Arc`) with the c2n `/debug/prefs` state adapter so live updates are visible there.
     advertise: Arc<std::sync::Mutex<AdvertiseState>>,
+    /// Held across a change of `advertise` and its apply to the forwarder and to control, so an
+    /// older route set never overwrites a newer one.
+    advertise_apply: Arc<tokio::sync::Mutex<()>>,
     /// Held by [`Runtime::set_hostname`] across its two updates, so concurrent calls leave control
     /// and [`advertise`](Self::advertise) with the same name.
     hostname_update: tokio::sync::Mutex<()>,
@@ -255,6 +259,10 @@ pub struct Runtime {
     route_check: Arc<routecheck::RouteCheck>,
     /// The background routecheck refresh; aborted on [`Drop`] like `taildrop_reaper`.
     routecheck_task: Option<tokio::task::JoinHandle<()>>,
+    /// The subnet-mode App Connector, when this node advertises itself as one.
+    app_connector: Option<Arc<app_connector::AppConnector>>,
+    /// The task that applies the connector's routes; aborted on [`Drop`].
+    app_connector_routes: Option<tokio::task::JoinHandle<()>>,
     /// The NAT port mapper's client, when it runs, behind its release guard:
     /// [`graceful_shutdown`](Self::graceful_shutdown) closes it (bounded, deletes acknowledged),
     /// and dropping the guard, which every drop of the runtime does, sends one unacknowledged
@@ -715,6 +723,16 @@ impl Runtime {
         //   mismatch knowable at spawn time). NEVER silently fall back to netstack.
         #[cfg(feature = "tun")]
         let mut tun = None;
+        let app_connector = if config.advertise_app_connector {
+            let connector = Arc::new(app_connector::AppConnector::default());
+            let observer =
+                c2n_state::AppConnectorObserver::spawn((env.clone(), Arc::clone(&connector)));
+            security.watch(&observer);
+            security.ready(&observer).await?;
+            Some(connector)
+        } else {
+            None
+        };
         let (netstack, fallback_tcp, magic_dns) = match &config.transport_mode {
             ts_control::TransportMode::Netstack => {
                 let netstack = NetstackActor::spawn((
@@ -740,6 +758,7 @@ impl Runtime {
                     channel,
                     live_filter_rx,
                     cap_grants_rx.clone(),
+                    app_connector.clone(),
                 ));
                 security.watch(&magic_dns);
                 security.ready(&magic_dns).await?;
@@ -818,6 +837,7 @@ impl Runtime {
         // into the control runner, so the runtime setters compose against the configured baseline.
         let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState {
             routes: config.advertise_routes.clone(),
+            connector_routes: Vec::new(),
             exit_node: config.advertise_exit_node,
             hostname: config.hostname.clone().unwrap_or_default(),
         }));
@@ -891,6 +911,7 @@ impl Runtime {
                 health.clone(),
                 snapshot,
                 auto_update_check.subscribe(),
+                app_connector.clone(),
             )));
         }
 
@@ -930,7 +951,17 @@ impl Runtime {
         // Route reachability for overlapping routers (Go `feature/routecheck`): a background task
         // that refreshes the cached report when the overlapping routers change, while control
         // enables it. Aborted in `Drop`, like the reaper.
+        let advertise_apply = Arc::new(tokio::sync::Mutex::new(()));
         let route_check = Arc::new(routecheck::RouteCheck::default());
+        let app_connector_routes = app_connector.as_ref().map(|connector| {
+            tokio::spawn(app_connector_routes_loop(
+                Arc::clone(connector),
+                Arc::clone(&advertise),
+                Arc::clone(&advertise_apply),
+                forwarder.downgrade(),
+                control.downgrade(),
+            ))
+        });
         let routecheck_task = match peer_tracker.ask(peer_tracker::WatchNetmap).await {
             Ok(netmap_rx) => Some(tokio::spawn(routecheck_loop(
                 control.downgrade(),
@@ -1028,12 +1059,15 @@ impl Runtime {
             health,
             client_version_rx,
             advertise,
+            advertise_apply,
             hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
             proxy_map: Default::default(),
             taildrop_reaper,
             route_check,
             routecheck_task,
+            app_connector,
+            app_connector_routes,
             #[cfg(feature = "portmapper")]
             portmap,
             #[cfg(feature = "acme")]
@@ -2562,16 +2596,23 @@ impl Runtime {
     /// dropped under the IPv6-off posture — we never advertise a route we won't forward), so the wire
     /// and forwarder are fed the identical final set. This sets the explicit subnet prefixes only; it
     /// does NOT touch the exit-node `0.0.0.0/0` advertisement (a separate concern).
+    ///
+    /// On an App Connector this also forgets the addresses learned from DNS answers, as in Go; the
+    /// routes from control stay. Peers' next lookups bring the addresses back.
     pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
+        let _ordered = self.advertise_apply.lock().await;
+        // Go `ipn/ipnlocal/local.go:5521-5534` (`MaybeClearAppConnector`).
+        if let Some(connector) = &self.app_connector {
+            connector.forget_learned();
+        }
         // Update the explicit-subnet part of the live preference, keep the exit-node flag, and
         // re-send the composed set. Composes with `set_advertise_exit_node` (neither clobbers the
         // other's contribution to `Hostinfo.RoutableIPs`).
-        let composed = {
-            let mut adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
-            adv.routes = routes;
-            compose_advertised_routes(adv.routes.clone(), adv.exit_node)
-        };
-        self.apply_advertised_routes(composed).await
+        self.advertise
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .routes = routes;
+        self.apply_advertised_routes().await
     }
 
     /// Advertise (or stop advertising) this node as an **exit node** — the `0.0.0.0/0` + `::/0`
@@ -2582,28 +2623,27 @@ impl Runtime {
     /// control AND updates the forwarder's accept/dial set, applied together. Control still gates
     /// whether the advertised exit node is actually *usable* by peers (this only advertises it).
     pub async fn set_advertise_exit_node(&self, enable: bool) -> Result<(), Error> {
-        let composed = {
-            let mut adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
-            adv.exit_node = enable;
-            compose_advertised_routes(adv.routes.clone(), adv.exit_node)
-        };
-        self.apply_advertised_routes(composed).await
+        let _ordered = self.advertise_apply.lock().await;
+        self.advertise
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .exit_node = enable;
+        self.apply_advertised_routes().await
     }
 
-    /// Push a freshly-composed advertised-route set to BOTH halves: the forwarder's accept/dial
-    /// table (local) FIRST — so the node forwards a prefix before control grants it, never the
-    /// reverse — then re-advertise `Hostinfo.RoutableIPs` to control on the live map-poll connection
-    /// (wire). `composed` is already filtered + exit-node-folded by [`compose_advertised_routes`].
-    async fn apply_advertised_routes(&self, composed: Vec<ipnet::IpNet>) -> Result<(), Error> {
-        self.forwarder
-            .ask(forwarder_actor::UpdateRoutes {
-                routes: composed.clone(),
-            })
-            .await?;
-        self.control
-            .ask(control_runner::SetAdvertiseRoutes { routes: composed })
-            .await
-            .map_err(Into::into)
+    /// [`apply_advertised_routes`] for a caller that holds `advertise_apply`.
+    async fn apply_advertised_routes(&self) -> Result<(), Error> {
+        let connector_routes = self.app_connector.as_ref().map_or_else(Vec::new, |c| {
+            let adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
+            c.routes(&adv.routes)
+        });
+        apply_advertised_routes(
+            &self.advertise,
+            connector_routes,
+            &self.forwarder,
+            &self.control,
+        )
+        .await
     }
 
     /// Change this node's hostname at runtime (Go `tailscale set --hostname`), re-reporting
@@ -2965,6 +3005,9 @@ impl Drop for Runtime {
         if let Some(task) = self.routecheck_task.take() {
             task.abort();
         }
+        if let Some(task) = self.app_connector_routes.take() {
+            task.abort();
+        }
 
         // A teardown that has not finished ends here, with the holds on the profile it still has.
         if let Some(task) = self.teardown_task.get() {
@@ -3248,11 +3291,80 @@ fn compose_advertised_routes(routes: Vec<ipnet::IpNet>, exit_node: bool) -> Vec<
 struct AdvertiseState {
     /// The explicit subnet prefixes (pre-filter; the last value passed to `set_advertise_routes`).
     routes: Vec<ipnet::IpNet>,
+    /// The App Connector's routes, as last applied. Apart from `routes`, so that neither the
+    /// connector nor a logout changes what the user asked for.
+    connector_routes: Vec<ipnet::IpNet>,
     /// Whether this node advertises the exit-node default routes (`0.0.0.0/0` + `::/0`).
     exit_node: bool,
     /// The configured hostname (the last value passed to `set_hostname`), which c2n
     /// `/debug/prefs` reports.
     hostname: String,
+}
+
+impl AdvertiseState {
+    /// Everything this node advertises. The connector leaves out what `routes` covers.
+    fn advertised(&self) -> Vec<ipnet::IpNet> {
+        let mut advertised = compose_advertised_routes(self.routes.clone(), self.exit_node);
+        advertised.extend(&self.connector_routes);
+        advertised
+    }
+}
+
+/// Push the advertised routes, with `connector_routes` as the App Connector's part, to BOTH halves:
+/// the forwarder's accept/dial table (local) FIRST, so the node forwards a prefix before control
+/// grants it, never the reverse; then `Hostinfo.RoutableIPs` at control on the live map-poll
+/// connection (wire).
+async fn apply_advertised_routes(
+    advertise: &std::sync::Mutex<AdvertiseState>,
+    connector_routes: Vec<ipnet::IpNet>,
+    forwarder: &ActorRef<ForwarderActor>,
+    control: &ActorRef<ControlRunner>,
+) -> Result<(), Error> {
+    let mut next = advertise.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    next.connector_routes = connector_routes;
+    let routes = next.advertised();
+    forwarder
+        .ask(forwarder_actor::UpdateRoutes {
+            routes: routes.clone(),
+        })
+        .await?;
+    control
+        .ask(control_runner::SetAdvertiseRoutes { routes })
+        .await?;
+    // Only now: after a failure, the next change must find a difference and try again.
+    advertise
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .connector_routes = next.connector_routes;
+    Ok(())
+}
+
+/// Advertise the App Connector's routes each time they change.
+async fn app_connector_routes_loop(
+    connector: Arc<app_connector::AppConnector>,
+    advertise: Arc<std::sync::Mutex<AdvertiseState>>,
+    advertise_apply: Arc<tokio::sync::Mutex<()>>,
+    forwarder: WeakActorRef<ForwarderActor>,
+    control: WeakActorRef<ControlRunner>,
+) {
+    loop {
+        connector.changed().await;
+        let _ordered = advertise_apply.lock().await;
+        let routes = {
+            let adv = advertise.lock().unwrap_or_else(|p| p.into_inner());
+            let routes = connector.routes(&adv.routes);
+            if routes == adv.connector_routes {
+                continue;
+            }
+            routes
+        };
+        let (Some(forwarder), Some(control)) = (forwarder.upgrade(), control.upgrade()) else {
+            return;
+        };
+        if let Err(e) = apply_advertised_routes(&advertise, routes, &forwarder, &control).await {
+            tracing::warn!(error = %e, "could not advertise the app connector's routes");
+        }
+    }
 }
 
 /// Runtime installer for [`ts_control::C2nState`], backing the four stateful c2n debug routes
@@ -3274,7 +3386,8 @@ mod c2n_state {
     use tokio::sync::watch;
 
     use crate::{
-        AdvertiseState, DeviceState, Env, Error, compose_advertised_routes,
+        AdvertiseState, DeviceState, Env, Error,
+        app_connector::AppConnector,
         health::HealthTracker,
         peer_tracker::{PeerState, Reset},
     };
@@ -3373,12 +3486,54 @@ mod c2n_state {
         }
     }
 
+    /// Feeds each self node, and the [`Reset`] of a logout, to the App Connector.
+    pub(super) struct AppConnectorObserver {
+        connector: Arc<AppConnector>,
+    }
+
+    impl kameo::Actor for AppConnectorObserver {
+        type Args = (Env, Arc<AppConnector>);
+        type Error = Error;
+
+        async fn on_start(
+            (env, connector): Self::Args,
+            slf: kameo::actor::ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+            env.subscribe::<Reset>(&slf).await?;
+            Ok(Self { connector })
+        }
+    }
+
+    impl Message<Reset> for AppConnectorObserver {
+        type Reply = ();
+
+        async fn handle(&mut self, _reset: Reset, _ctx: &mut Context<Self, Self::Reply>) {
+            self.connector.reset();
+        }
+    }
+
+    impl Message<Arc<ts_control::StateUpdate>> for AppConnectorObserver {
+        type Reply = ();
+
+        async fn handle(
+            &mut self,
+            update: Arc<ts_control::StateUpdate>,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            if let Some(node) = &update.node {
+                self.connector.reconfig_from_self_node(node);
+            }
+        }
+    }
+
     /// Non-secret static prefs cloned from [`ts_control::Config`] at `Runtime::spawn`.
     struct StaticPrefs {
         control_url: String,
         tags: Vec<String>,
         shields_up: bool,
         advertise_services: Vec<String>,
+        advertise_app_connector: bool,
         operator_user: Option<String>,
         profile_name: Option<String>,
         auto_update_apply: Option<bool>,
@@ -3406,6 +3561,7 @@ mod c2n_state {
         snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
         initial_node_public_key: ts_keys::NodePublicKey,
         machine_public_key: ts_keys::MachinePublicKey,
+        app_connector: Option<Arc<AppConnector>>,
     }
 
     impl RuntimeC2nState {
@@ -3420,6 +3576,7 @@ mod c2n_state {
             health: HealthTracker,
             snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
             auto_update_check_rx: watch::Receiver<bool>,
+            app_connector: Option<Arc<AppConnector>>,
         ) -> Self {
             Self {
                 static_prefs: StaticPrefs {
@@ -3427,6 +3584,7 @@ mod c2n_state {
                     tags: config.tags.clone(),
                     shields_up: config.block_incoming,
                     advertise_services: config.advertise_services.clone(),
+                    advertise_app_connector: config.advertise_app_connector,
                     operator_user: config.operator_user.clone(),
                     profile_name: config.node_nickname.clone(),
                     auto_update_apply: config.auto_update_apply,
@@ -3449,6 +3607,7 @@ mod c2n_state {
                 snapshot,
                 initial_node_public_key: env.keys.node_keys.public,
                 machine_public_key: env.keys.machine_keys.public,
+                app_connector,
             }
         }
     }
@@ -3476,10 +3635,7 @@ mod c2n_state {
 
             let (adv_routes, hostname) = {
                 let adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    compose_advertised_routes(adv.routes.clone(), adv.exit_node),
-                    adv.hostname.clone(),
-                )
+                (adv.advertised(), adv.hostname.clone())
             };
             let advertise_routes_val = if adv_routes.is_empty() {
                 serde_json::Value::Null
@@ -3624,7 +3780,7 @@ mod c2n_state {
             map.insert(
                 "AppConnector".into(),
                 serde_json::json!({
-                    "Advertise": false,
+                    "Advertise": self.static_prefs.advertise_app_connector,
                 }),
             );
             map.insert(
@@ -3790,6 +3946,12 @@ mod c2n_state {
             // The embedder owns the log filter here, so no component has a switch, `magicsock`
             // included. An OK would tell control that logging changed.
             Err(format!("unknown component {component:?}"))
+        }
+
+        fn app_connector_domain_routes(
+            &self,
+        ) -> Option<std::collections::BTreeMap<String, Vec<std::net::IpAddr>>> {
+            self.app_connector.as_ref().map(|ac| ac.domain_routes())
         }
     }
 
@@ -4290,46 +4452,131 @@ mod tests {
         assert!(!dialled, "control was never dialled");
     }
 
-    #[tokio::test]
-    async fn advertise_app_connector_stops_the_start_before_control() {
-        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = control.local_addr().unwrap();
-        let connections = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let counter = connections.clone();
-        let accept_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = control.accept().await {
-                counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-
+    /// A runtime that is an App Connector, before any netmap.
+    ///
+    /// A control that never answers keeps the runtime's own control runner in its registration. The
+    /// routes loop starts again with a registered runner of `stack`.
+    async fn app_connector_runtime(stack: &key_handoff::tests::Stack) -> Runtime {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = ts_control::Config {
-            server_url: format!("http://{addr}").parse().unwrap(),
-            allow_http_key_fetch: true,
+            server_url: format!("http://{}", silent.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            disable_port_mapper: true,
             advertise_app_connector: true,
+            peerapi_port: Some(41234),
+            advertise_routes: vec!["10.0.0.0/24".parse().unwrap()],
+            // Without a port the forwarder has nothing to run.
+            forward_tcp_ports: vec![443],
             ..Default::default()
         };
-        let res = Runtime::spawn(config, None, ts_keys::NodeState::generate()).await;
-        tokio::task::yield_now().await;
-        accept_task.abort();
+        let mut runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+        let started = runtime.app_connector_routes.take();
+        started.expect("the routes loop runs").abort();
+        runtime.control = control_runner::status_handoff_tests::runner(stack).await.0;
+        runtime.app_connector_routes = Some(tokio::spawn(app_connector_routes_loop(
+            runtime.app_connector.clone().unwrap(),
+            Arc::clone(&runtime.advertise),
+            Arc::clone(&runtime.advertise_apply),
+            runtime.forwarder.downgrade(),
+            runtime.control.downgrade(),
+        )));
+        runtime
+    }
 
-        let err = match res {
-            Ok(_) => panic!("Runtime::spawn must reject advertise_app_connector = true"),
-            Err(err) => err,
+    /// Wait until the running forwarder accepts exactly `expected`, and this node's Hostinfo
+    /// advertises it.
+    async fn delivered_routes_become(runtime: &Runtime, expected: &[&str]) {
+        let sorted = |mut routes: Vec<ipnet::IpNet>| {
+            routes.sort();
+            routes
         };
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidConfig(ts_control::ConfigError::AppConnectorUnsupported)
+        let expected = sorted(expected.iter().map(|r| r.parse().unwrap()).collect());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let installed = runtime.forwarder.ask(forwarder_actor::InstalledRoutes);
+            let installed = sorted(installed.await.unwrap());
+            let sent = runtime.control.ask(control_runner::RoutableIpsForTest);
+            let sent = sent.await.unwrap().map(sorted);
+            if installed == expected && sent.as_ref() == Some(&expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {expected:?}, the forwarder has {installed:?}, Hostinfo has {sent:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The connector's routes come and go beside the user's, at the forwarder and in the Hostinfo:
+    /// with a netmap, a DNS answer, an edit of the user's routes and a logout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_connector_routes_are_advertised_beside_the_users_routes() {
+        let stack = key_handoff::tests::Stack::start().await;
+        let runtime = app_connector_runtime(&stack).await;
+        let connector = runtime.app_connector.clone().unwrap();
+        let answer = |last| app_connector::tests::answer("app.example", &[last]);
+
+        let mut self_node = peer_tracker::tka_tests::peer_node("self", [7; 32], vec![]);
+        self_node.cap_map.insert(
+            app_connector::APP_CONNECTORS_CAP.into(),
+            vec![
+                r#"{"domains":["app.example"],"routes":["10.0.0.0/24","198.51.100.0/24"],"connectors":["*"]}"#
+                    .into(),
+            ],
         );
-        assert!(
-            err.to_string().contains("advertise_app_connector"),
-            "error should be actionable: {err}"
+        let map = ts_control::FoldedMap {
+            self_node: Some(Arc::new(self_node)),
+            ..Default::default()
+        };
+        let update = Arc::new(
+            crate::compat::LegacyProjection::default()
+                .project(ts_control::SessionOpen::Fresh, &map),
         );
-        assert_eq!(
-            connections.load(core::sync::atomic::Ordering::SeqCst),
-            0,
-            "control was never dialled"
-        );
+        runtime.env.publish(update).await.unwrap();
+        delivered_routes_become(&runtime, &["10.0.0.0/24", "198.51.100.0/24"]).await;
+
+        connector.learn(&answer(5));
+        let learned = ["10.0.0.0/24", "198.51.100.0/24", "192.0.2.5/32"];
+        delivered_routes_become(&runtime, &learned).await;
+
+        // An exit-node toggle keeps the connector's routes.
+        runtime.set_advertise_exit_node(true).await.unwrap();
+        let mut with_exit = learned.to_vec();
+        with_exit.extend(["0.0.0.0/0", "::/0"]);
+        delivered_routes_become(&runtime, &with_exit).await;
+        runtime.set_advertise_exit_node(false).await.unwrap();
+        delivered_routes_become(&runtime, &learned).await;
+
+        // The user drops 10.0.0.0/24, so control's route for it now counts. The learned address goes.
+        let set = |route: &str| runtime.set_advertise_routes(vec![route.parse().unwrap()]);
+        set("10.9.0.0/24").await.unwrap();
+        let edited = ["10.9.0.0/24", "10.0.0.0/24", "198.51.100.0/24"];
+        delivered_routes_become(&runtime, &edited).await;
+        connector.learn(&answer(6));
+        let mut learned = edited.to_vec();
+        learned.push("192.0.2.6/32");
+        delivered_routes_become(&runtime, &learned).await;
+
+        // Unset: only control's routes stay.
+        runtime.set_advertise_routes(vec![]).await.unwrap();
+        delivered_routes_become(&runtime, &edited[1..]).await;
+        set("10.9.0.0/24").await.unwrap();
+        connector.learn(&answer(7));
+
+        let epoch = ts_control::Epoch::initial();
+        runtime
+            .env
+            .publish(peer_tracker::Reset { epoch })
+            .await
+            .unwrap();
+        delivered_routes_become(&runtime, &["10.9.0.0/24"]).await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     /// CodeRabbit on #740: a profile path that cannot be made absolute (here an empty one) stays
@@ -6065,6 +6312,7 @@ mod tests {
             accept_routes: false,
             accept_dns: true,
             tags: vec!["tag:debug".into()],
+            advertise_app_connector: true,
             ..Default::default()
         };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -6094,7 +6342,13 @@ mod tests {
             health.clone(),
             Arc::clone(&snapshot),
             auto_update_check.subscribe(),
+            Some(Arc::new(app_connector::tests::connector(
+                &["app.example"],
+                &[],
+            ))),
         );
+        let domains = c2n.app_connector_domain_routes().unwrap();
+        assert_eq!(domains, [("app.example".to_owned(), vec![])].into());
 
         // Prefs reflect live watch cells and never contain private keys.
         let prefs_before = c2n.prefs_json();
@@ -6108,6 +6362,8 @@ mod tests {
         assert_eq!(prefs_before["CorpDNS"], true);
         assert_eq!(prefs_before["NoSNAT"], false);
         assert_eq!(prefs_before["NetfilterMode"], 0);
+        assert_eq!(prefs_before["AppConnector"]["Advertise"], true);
+        assert!(prefs_before["AdvertiseRoutes"].is_null());
         assert_eq!(prefs_before["Config"]["PrivateNodeKey"], "");
         assert_eq!(prefs_before["Config"]["OldPrivateNodeKey"], "");
         assert_eq!(prefs_before["Config"]["NetworkLockKey"], "");
@@ -6121,10 +6377,19 @@ mod tests {
             ..Default::default()
         });
         advertise.lock().unwrap().hostname = "renamed".into();
+        {
+            let mut advertise = advertise.lock().unwrap();
+            advertise.hostname = "renamed".into();
+            advertise.connector_routes = vec!["192.0.2.5/32".parse().unwrap()];
+        }
         let prefs_after = c2n.prefs_json();
         assert_eq!(prefs_after["NoSNAT"], true);
         assert_eq!(prefs_after["NetfilterMode"], 2);
         assert_eq!(prefs_after["Hostname"], "renamed");
+        assert_eq!(
+            prefs_after["AdvertiseRoutes"],
+            serde_json::json!(["192.0.2.5/32"])
+        );
         assert_eq!(prefs_after["RouteAll"], true);
         assert_eq!(prefs_after["CorpDNS"], false);
 

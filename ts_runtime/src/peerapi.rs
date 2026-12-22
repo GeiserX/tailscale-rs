@@ -134,9 +134,10 @@ pub(crate) async fn serve(
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
-    host_resolver: watch::Receiver<Option<SocketAddr>>,
+    host_resolver: crate::peerapi_doh::PeerDnsResolver,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
+    app_connector: Option<Arc<crate::app_connector::AppConnector>>,
 ) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
@@ -164,9 +165,10 @@ pub(crate) async fn serve(
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
         let cap_grants_rx = cap_grants_rx.clone();
-        let host_resolver_rx = host_resolver.clone();
+        let host_resolver = host_resolver.clone();
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
+        let app_connector = app_connector.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(e) = timeout(
@@ -178,9 +180,10 @@ pub(crate) async fn serve(
                     &filter_rx,
                     &cap_grants_rx,
                     forward_exit_egress,
-                    &host_resolver_rx,
+                    &host_resolver,
                     taildrop,
                     &funnel_ingress,
+                    app_connector.as_deref(),
                 ),
             )
             .await
@@ -202,9 +205,10 @@ async fn route_conn(
     filter_rx: &LiveFilterRx,
     cap_grants_rx: &watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
-    host_resolver_rx: &watch::Receiver<Option<SocketAddr>>,
+    host_resolver: &crate::peerapi_doh::PeerDnsResolver,
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: &FunnelIngressSlot,
+    app_connector: Option<&crate::app_connector::AppConnector>,
 ) -> std::io::Result<()> {
     let (seed, header_end) = match read_headers(&mut stream).await? {
         Some(v) => v,
@@ -337,7 +341,8 @@ async fn route_conn(
                 view_rx,
                 filter_rx,
                 forward_exit_egress,
-                host_resolver_rx,
+                host_resolver,
+                app_connector,
             )
             .await
         }
@@ -1174,6 +1179,7 @@ mod tests {
             channel,
             watch::channel(None).1,
             watch::channel(Default::default()).1,
+            None,
         ));
         guard.watch(&actor);
         (guard, actor, env)

@@ -616,6 +616,14 @@ impl AsyncControlClient {
         self.handle.peer_relay()
     }
 
+    /// The `Hostinfo.RoutableIPs` that every later map request carries, `None` before the first
+    /// [`set_routable_ips`](Self::set_routable_ips). For other crates' tests. Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn routable_ips_for_test(&self) -> Option<Vec<ipnet::IpNet>> {
+        self.handle.carried.borrow().routes.clone()
+    }
+
     /// Construct the URL that should be used to fetch the netmap.
     pub fn map_url(&self) -> Url {
         self.base_url
@@ -2821,12 +2829,10 @@ fn with_hostinfo<'a>(
         .wire_ingress(config.wire_ingress && !ingress_enabled)
         .ingress_enabled(ingress_enabled)
         .peer_relay(config.relay_server_port.is_some())
-        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
-        // connector (`b.appConnector != nil`). This engine has no app connector (classic or
-        // conn25), so map requests never advertise `true` and always send explicit `false`
-        // (`Config::validate` rejects `advertise_app_connector = true` before connecting).
+        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from whether the
+        // node is running an app connector (explicit `true` or `false`, never omitted).
         // Auto-update-apply advertise follows Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`.
-        .app_connector(false)
+        .app_connector(config.advertise_app_connector)
         .allows_update(config.auto_update_apply == Some(true))
         // Go `hi.RemoteConfig`: the pref and a registered `/remoteapi/localapi/*` handler.
         .remote_config(config.advertises_remote_config())
@@ -3552,79 +3558,10 @@ mod tests {
         assert!(hi.remote_config);
     }
 
-    /// Direct control client entry points (`check_auth`, `start_registered`, `connect`) reject
-    /// `advertise_app_connector = true` with an actionable config error before any connection or
-    /// request is sent to control.
-    #[tokio::test]
-    async fn direct_entry_points_reject_advertise_app_connector_before_control() {
-        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = control.local_addr().unwrap();
-        let connections = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let counter = connections.clone();
-        let accept_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = control.accept().await {
-                counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-                drop(stream);
-            }
-        });
-
-        let config = crate::Config {
-            server_url: format!("http://{addr}").parse().unwrap(),
-            allow_http_key_fetch: true,
-            advertise_app_connector: true,
-            ..Default::default()
-        };
-        let node_keys = ts_keys::NodeState::generate();
-
-        let err = AsyncControlClient::check_auth(&config, &node_keys, None, None)
-            .await
-            .expect_err("check_auth must reject advertise_app_connector = true");
-        assert_eq!(
-            err,
-            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
-        );
-        assert!(
-            err.to_string().contains("advertise_app_connector"),
-            "error should be actionable: {err}"
-        );
-
-        let err = AsyncControlClient::start_registered(
-            &config,
-            &node_keys,
-            None,
-            Epoch::initial(),
-            LoginGen::next(),
-        )
-        .await
-        .expect_err("start_registered must reject advertise_app_connector = true");
-        assert_eq!(
-            err,
-            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
-        );
-
-        let (auth_url_tx, _auth_url_rx) = watch::channel(None);
-        let err = match AsyncControlClient::connect(&config, &node_keys, None, auth_url_tx).await {
-            Ok(_) => panic!("connect must reject advertise_app_connector = true"),
-            Err(err) => err,
-        };
-        assert_eq!(
-            err,
-            Error::InvalidConfig(crate::ConfigError::AppConnectorUnsupported)
-        );
-
-        tokio::task::yield_now().await;
-        accept_task.abort();
-        assert_eq!(
-            connections.load(core::sync::atomic::Ordering::SeqCst),
-            0,
-            "no connection or request may reach control"
-        );
-    }
-
-    /// Even if a caller reaches the register or map Hostinfo builders directly with
-    /// `advertise_app_connector = true`, neither ever advertises `true` (explicit `false` stays).
+    /// Register and map Hostinfo builders advertise `AppConnector: true` when
+    /// `advertise_app_connector = true`, and explicit `false` when disabled.
     #[test]
-    fn register_and_map_never_advertise_app_connector_true() {
+    fn register_and_map_advertise_app_connector_matches_config() {
         let node_keys = ts_keys::NodeState::generate();
         let config = crate::Config {
             advertise_app_connector: true,
@@ -3642,7 +3579,7 @@ mod tests {
             "",
             &[],
         );
-        assert_eq!(reg_hi.app_connector, Some(false));
+        assert_eq!(reg_hi.app_connector, Some(true));
 
         let map_req = with_hostinfo(
             MapRequestBuilder::new(&node_keys),
@@ -3652,7 +3589,7 @@ mod tests {
             "",
         )
         .build();
-        assert_eq!(map_req.host_info.unwrap().app_connector, Some(false));
+        assert_eq!(map_req.host_info.unwrap().app_connector, Some(true));
     }
 
     /// A LocalAPI for a config whose Hostinfo is built but whose c2n proxy is never called.

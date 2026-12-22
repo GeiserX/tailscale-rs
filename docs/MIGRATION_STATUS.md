@@ -12,7 +12,7 @@ the beads (`bd list --status open`, prefix `tsr-`) — every open bead is cross-
 > opt-in: on Linux and macOS, enabling the monitor detects link changes, refreshes endpoints after
 > minor changes and rebinds after major changes with a usable route. It is off by default
 > (`src/config.rs:239-247`); with it off, a network change needs a manual `Device::rebind`. What remains is
-> **edge-clustered**: the app-connector data path is genuinely absent,
+> **edge-clustered**: conn25 app connectors are absent,
 > and the rest is a set of partial subsystems with named hardening/parity gaps plus a tail of small surface polish. None
 > of it blocks the engine's mission (embed a Tailscale node + the residential-proxy exit path).
 
@@ -41,7 +41,7 @@ Verdict legend: **PRESENT** = works, no material gap · **PARTIAL** = works with
 | SSH server | **PARTIAL** | login-shell PTY, check mode (`HoldAndDelegate`, #849) and policy-driven session recording work; nonzero `SessionDuration` limits are still refused | `tsr-v5gw` (no exec/SFTP/port-forward; userLogin principals) |
 | Exit nodes / subnet routes (using and being) | **PARTIAL** | accept-routes + exit-node + `suggest_exit_node` shipped. Being one ships too: `advertise_routes`, `advertise_exit_node`, `forward_exit_egress`, `exit_proxy` (`src/config.rs:109`, `:118`, `:155`, `:174`) and runtime setters (`src/lib.rs:1574`, `:1592`), served by `ts_forwarder`. The forwarder refuses a dead backend with RST (#841) and relays no ICMP echo (2026-10-14 row N4) | row N4 has no bead |
 | netmon / link-change | **PARTIAL** | opt-in Linux netlink and macOS PF_ROUTE event sources, supervisor + debouncer + rebind/re-probe shipped (#833); off by default, other platforms unsupported | — |
-| App-connector / 4via6 | **ABSENT** | `advertise_app_connector = true` rejected before connecting; no classic or conn25 data path (clients cannot reach conn25 apps, as in Go `tsnet`) | `tsr-o7m8` |
+| App-connector / 4via6 | **PARTIAL** | subnet-mode app connector in netstack mode with `peerapi_port` set (`ts_runtime/src/app_connector.rs`): advertises control's routes and IPv4 addresses learned from peerAPI DNS answers. TUN mode is refused, IPv6 is skipped, Windows needs `exit_node_dns`, learned addresses are not saved across a restart. No 4via6 and no conn25 (clients cannot reach conn25 apps, as in Go `tsnet`) | `tsr-o7m8` |
 | ACME / cert | **PARTIAL** | full issuance works, but nothing renews: each TLS listener holds the one certificate it got at start (2026-10-14 row R1) | `tsr-pyc9` (no cert cache → re-issues, rate-limit risk); renewal has no bead |
 
 ```mermaid

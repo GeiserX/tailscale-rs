@@ -598,20 +598,22 @@ pub struct Config {
     #[serde(skip, default)]
     pub ssh_servers: std::sync::Arc<crate::SshServers>,
 
-    /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
-    /// `tailscale set --advertise-connector`). Defaults to `false`.
+    /// Whether to advertise this node as a subnet-mode **app connector** (Go
+    /// `Prefs.AppConnector.Advertise` / `tailscale set --advertise-connector`). Defaults to
+    /// `false`.
     ///
-    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] (and every
-    /// client, runtime, and facade entry point) with [`ConfigError::AppConnectorUnsupported`]
-    /// before any request is sent to control. Go distinguishes live connector state from requested
-    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
-    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
-    /// engine does not implement the app-connector data path (classic or conn25), so register and
-    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    /// When `true`, registration and map requests send `HostInfo.AppConnector = true` and the
+    /// runtime runs the subnet-mode App Connector subsystem (`ts_runtime::app_connector`): it
+    /// learns IPv4 addresses from PeerAPI DNS answers for configured domains, advertises
+    /// control's routes and the learned ones, and serves c2n `GET /appconnector/routes`. What it
+    /// learned is not saved: `store-appc-routes` (Go `ipn/ipnlocal/local.go:9118-9160`) does nothing.
+    /// Peers reach an advertised address only on the ports that the forwarder serves
+    /// ([`forward_tcp_ports`](Self::forward_tcp_ports), [`forward_udp_ports`](Self::forward_udp_ports)
+    /// or [`forward_all_ports`](Self::forward_all_ports)), and none is on by default.
     ///
     /// Note that conn25 (`"mode": "magicip"`) client routing is selected separately from this
-    /// setting (Go `feature/conn25/conn25.go:787-809`); because this engine omits `conn25` (as Go
-    /// `tsnet` does), clients built on it cannot reach conn25 apps either.
+    /// setting (Go `feature/conn25/conn25.go:787-809`); this engine implements subnet-mode app
+    /// connectors only.
     #[serde(default)]
     pub advertise_app_connector: bool,
 
@@ -835,6 +837,18 @@ pub trait C2nState: Send + Sync {
     /// Returns `Err(msg)` for an unknown or unavailable component (Go formats
     /// `unknown component "<name>"`).
     fn set_component_debug_logging(&self, component: &str, secs: i64) -> Result<(), String>;
+
+    /// Learned App Connector domain -> IP routes for c2n `GET /appconnector/routes`
+    /// (Go v1.106.0 `feature/appconnectors/appconnectors.go:20-43`,
+    /// `tailcfg.C2NAppConnectorDomainRoutesResponse`). Returns `None` when this node is not
+    /// running an App Connector.
+    fn app_connector_domain_routes(
+        &self,
+    ) -> Option<
+        alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<core::net::IpAddr>>,
+    > {
+        None
+    }
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -904,11 +918,10 @@ impl Config {
     /// [`ConfigError::ControlUrlUnsupported`]: no retry could reach it.
     ///
     /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
-    /// [`ConfigError::AppConnectorUnsupported`]. Go distinguishes live connector state from
-    /// requested preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
-    /// `Hostinfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
-    /// engine has no app-connector data path (classic or conn25), so it refuses the unsupported
-    /// request before sending any traffic to control.
+    /// [`ConfigError::AppConnectorUnsupported`] when [`transport_mode`](Self::transport_mode) is
+    /// [`TransportMode::Tun`] or [`peerapi_port`](Self::peerapi_port) is `None`, because App
+    /// Connector DNS observation runs on the PeerAPI DoH listener which is only available in
+    /// netstack mode with a configured PeerAPI port.
     ///
     /// On Windows, rejects an [`exit_node`](Self::exit_node) and
     /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]. The engine's own UDP, DERP
@@ -925,7 +938,9 @@ impl Config {
         if !matches!(self.server_url.scheme(), "http" | "https") {
             return Err(ConfigError::ControlUrlUnsupported);
         }
-        if self.advertise_app_connector {
+        if self.advertise_app_connector
+            && (matches!(self.transport_mode, TransportMode::Tun(_)) || self.peerapi_port.is_none())
+        {
             return Err(ConfigError::AppConnectorUnsupported);
         }
         if windows && matches!(self.transport_mode, TransportMode::Tun(_)) {
@@ -1192,10 +1207,10 @@ pub enum ConfigError {
     #[error("the control server URL must start with http:// or https://")]
     ControlUrlUnsupported,
 
-    /// `advertise_app_connector = true` was configured, but this engine does not implement an
-    /// app connector (classic or conn25) and refuses to advertise a connector it cannot serve.
+    /// `advertise_app_connector = true` was configured without a usable PeerAPI DoH listener
+    /// (`TransportMode::Tun`, or `TransportMode::Netstack` with `peerapi_port = None`).
     #[error(
-        "advertise_app_connector = true is not supported: this engine does not implement an app connector (classic or conn25); set advertise_app_connector = false"
+        "advertise_app_connector = true requires TransportMode::Netstack with peerapi_port set: PeerAPI DoH is needed to observe client DNS queries and is not yet available in TUN mode"
     )]
     AppConnectorUnsupported,
 
@@ -1883,8 +1898,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_advertise_app_connector() {
-        // Default (unset) and explicit false stay allowed.
+    fn validate_app_connector_requires_netstack_and_peerapi_port() {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,
@@ -1892,18 +1906,39 @@ mod tests {
         };
         assert_eq!(explicit_false.validate(), Ok(()));
 
-        // Explicit true is rejected with an actionable error.
-        let enabled = Config {
+        // Netstack without peerapi_port cannot observe PeerAPI DoH queries -> refused.
+        let netstack_no_peerapi = Config {
             advertise_app_connector: true,
+            peerapi_port: None,
             ..Default::default()
         };
-        let err = enabled.validate().unwrap_err();
-        assert_eq!(err, ConfigError::AppConnectorUnsupported);
-        let msg = err.to_string();
-        assert!(
-            msg.contains("advertise_app_connector"),
-            "error message should name the offending field: {msg}"
+        assert_eq!(
+            netstack_no_peerapi.validate(),
+            Err(ConfigError::AppConnectorUnsupported)
         );
+
+        // TUN mode has no PeerAPI listener -> refused even when peerapi_port is set.
+        let tun_connector = Config {
+            advertise_app_connector: true,
+            peerapi_port: Some(41234),
+            transport_mode: TransportMode::Tun(TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            tun_connector.validate(),
+            Err(ConfigError::AppConnectorUnsupported)
+        );
+
+        // Netstack with peerapi_port set -> accepted.
+        let enabled = Config {
+            advertise_app_connector: true,
+            peerapi_port: Some(41234),
+            ..Default::default()
+        };
+        assert_eq!(enabled.validate(), Ok(()));
     }
 
     // The sockets of the engine do not bypass the TUN on Windows. A start checks this before it

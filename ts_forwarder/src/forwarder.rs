@@ -328,4 +328,9 @@ impl RouteUpdater {
         // shut down, in which case there is nothing to update.
         let _result = self.tx.send(routes);
     }
+
+    /// The route table that newly accepted flows see.
+    pub fn current(&self) -> RouteTable {
+        self.tx.borrow().clone()
+    }
 }
