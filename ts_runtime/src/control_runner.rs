@@ -979,12 +979,19 @@ mod msg_impl {
 
         /// Fetch the current Tailscale SSH policy, if control has pushed one.
         ///
-        /// Returns `None` when control has not sent an SSH policy (the SSH server treats this as
-        /// deny-all — fail-closed). Unlike `self_node` this does not block waiting
+        /// Returns `None` when control has not sent an SSH policy, or after a logout (the SSH server
+        /// treats this as deny-all — fail-closed). Unlike `self_node` this does not block waiting
         /// for a value: an absent policy is a legitimate, immediate answer.
         #[message]
         pub fn current_ssh_policy(&self) -> Option<SshPolicy> {
             self.ssh_policy.borrow().clone()
+        }
+
+        /// Subscribe to the SSH policy cell, the one [`CurrentSshPolicy`] reads. The SSH server
+        /// watches it to end the sessions a new policy no longer allows.
+        #[message(derive(Clone))]
+        pub fn watch_ssh_policy(&self) -> watch::Receiver<Option<SshPolicy>> {
+            self.ssh_policy.subscribe()
         }
 
         /// Create the client that one SSH check hold uses for all its requests to control.
@@ -3065,6 +3072,9 @@ impl ControlRunner {
         end_epoch(&env, self.backend.epoch(), self.finish_tka_task()).await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
+        // Nobody may log in over SSH any more, and the open sessions end (Go shuts its SSH server
+        // down in `Logout`'s prefs edit, `ipn/ipnlocal/local.go:7506-7512,5900-5905`).
+        self.ssh_policy.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
     }

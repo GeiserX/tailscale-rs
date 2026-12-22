@@ -232,12 +232,27 @@ impl SshPolicy {
         requested_user: &str,
         now_unix_secs: i64,
     ) -> SshDecision {
+        self.evaluate_with_end_at_unix(id, requested_user, now_unix_secs)
+            .0
+    }
+
+    /// [`evaluate_at_unix`](Self::evaluate_at_unix), and the first Unix second at which the rule
+    /// that decided has expired. `None` when it does not expire, or when no rule matched.
+    pub fn evaluate_with_end_at_unix(
+        &self,
+        id: &SshConnIdentity,
+        requested_user: &str,
+        now_unix_secs: i64,
+    ) -> (SshDecision, Option<i64>) {
         // An out-of-`DateTime`-range timestamp (e.g. the `i64::MAX` a caller uses to signal an
         // unreadable clock) clamps to the far future so time-limited rules look expired — deny,
         // fail-closed. Do NOT clamp to the epoch (`unwrap_or_default`), which would make every
         // future-dated rule look live (fail-open).
         let now = DateTime::from_timestamp(now_unix_secs, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
-        self.evaluate(id, requested_user, now)
+        let (decision, rule) = self.first_match(id, requested_user, now);
+        // A rule still matches at its expiry (Go `ruleExpired`).
+        let end = rule.and_then(|r| r.rule_expires);
+        (decision, end.map(|t| t.timestamp().saturating_add(1)))
     }
 
     /// Evaluate this policy against an incoming connection requesting `requested_user`, as of
@@ -251,21 +266,32 @@ impl SshPolicy {
         requested_user: &str,
         now: DateTime<Utc>,
     ) -> SshDecision {
+        self.first_match(id, requested_user, now).0
+    }
+
+    /// The decision, and the rule that made it.
+    fn first_match(
+        &self,
+        id: &SshConnIdentity,
+        requested_user: &str,
+        now: DateTime<Utc>,
+    ) -> (SshDecision, Option<&SshRule>) {
         let mut failed_on_user = false;
 
         for rule in &self.rules {
             match rule.try_match(id, requested_user, now) {
-                Ok(decision) => return decision,
+                Ok(decision) => return (decision, Some(rule)),
                 Err(RuleSkip::UserMatch) => failed_on_user = true,
                 Err(RuleSkip::NoMatch) => {}
             }
         }
 
-        SshDecision::Deny(if failed_on_user {
+        let reason = if failed_on_user {
             SshDenyReason::NoUserMapping
         } else {
             SshDenyReason::NoRuleMatched
-        })
+        };
+        (SshDecision::Deny(reason), None)
     }
 }
 

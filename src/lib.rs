@@ -1174,7 +1174,7 @@ impl Device {
 
     /// Fetch the current Tailscale SSH policy pushed by control, if any.
     ///
-    /// Returns `Ok(None)` when control has not sent an SSH policy. The SSH server treats an absent
+    /// Returns `Ok(None)` when control has not sent an SSH policy, or after a logout. The SSH server treats an absent
     /// or empty policy as **deny-all** (fail-closed). Used by the SSH auth path
     /// ([`SshPolicy::evaluate`][ts_control::SshPolicy::evaluate]) to authorize incoming
     /// connections.
@@ -1182,6 +1182,19 @@ impl Device {
         self.runtime
             .control
             .ask(ts_runtime::control_runner::CurrentSshPolicy)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Subscribe to the policy that [`ssh_policy`](Self::ssh_policy) reads.
+    #[cfg(feature = "ssh")]
+    pub(crate) async fn watch_ssh_policy(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<ts_control::SshPolicy>>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::WatchSshPolicy)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

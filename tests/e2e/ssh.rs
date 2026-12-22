@@ -1,7 +1,11 @@
 //! SSH check mode (`holdAndDelegate`) through the real server: a client logs in over the tailnet,
-//! the server holds it and asks control, and control decides. And who a policy lets in.
+//! the server holds it and asks control, and control decides. Who a policy lets in, and when it ends
+//! the sessions of a client that is in.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
 use serde_json::{Value, json};
 use tailscale::{
@@ -10,7 +14,7 @@ use tailscale::{
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshDecision, SshDenyReason,
         russh::{
-            self, ChannelId, ChannelMsg,
+            self, Channel, ChannelId, ChannelMsg,
             client::{AuthResult, KeyboardInteractiveAuthResponse as Interactive},
             keys::{Algorithm, PrivateKey, PublicKeyOrCertificate},
             server::Handle,
@@ -24,11 +28,15 @@ use crate::{
     within,
 };
 
+/// The SSH username of each session that was told to end.
+static ENDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// A session that answers all input with the local user it runs as.
 struct WhoAmI {
     session: Handle,
     channel: ChannelId,
     user: String,
+    ssh_user: String,
 }
 
 impl ChannelHandler for WhoAmI {
@@ -45,13 +53,18 @@ impl ChannelHandler for WhoAmI {
             session,
             channel,
             user: ctx.accept.local_user.clone(),
+            ssh_user: ctx.ssh_user.clone(),
         })
     }
 
     async fn handle_event(&mut self, event: &ChannelEvent) -> Result<(), Self::Error> {
-        if let ChannelEvent::Data(_) = event {
-            let user = self.user.clone().into_bytes();
-            self.session.data(self.channel, user).await.unwrap();
+        match event {
+            ChannelEvent::Data(_) => {
+                let user = self.user.clone().into_bytes();
+                self.session.data(self.channel, user).await.unwrap();
+            }
+            ChannelEvent::Close => ENDED.lock().unwrap().push(self.ssh_user.clone()),
+            _ => {}
         }
         Ok(())
     }
@@ -87,6 +100,17 @@ impl Fixture {
         }] }));
         let (client, server) = tokio::join!(net.join("client"), net.join("server"));
         let server = Arc::new(server);
+        within("the policy", async {
+            while server
+                .ssh_policy()
+                .await
+                .unwrap()
+                .is_none_or(|p| p.rules.is_empty())
+            {
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let addr = (server.ipv4_addr().await.unwrap(), 22).into();
         let config = russh::server::Config {
             keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
@@ -108,6 +132,38 @@ impl Fixture {
         }
     }
 
+    /// Change the policy, and wait until the server has it.
+    async fn set_policy(&self, mut rules: Vec<Value>) {
+        // No node has this ID. It tells this policy from the one before.
+        let mark = format!("mark-{}", rand::random::<u64>());
+        rules.push(json!({
+            "principals": [{ "node": mark }],
+            "sshUsers": { "*": "nobody" },
+            "action": { "accept": true },
+        }));
+        self.net.control.set_ssh_policy(json!({ "rules": rules }));
+        within("the policy", async {
+            while self
+                .server
+                .ssh_policy()
+                .await
+                .unwrap()
+                .is_none_or(|p| p.rules.last().is_none_or(|r| r.principals[0].node != mark))
+            {
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Log in as `user`, whom the policy accepts at once.
+    async fn login(&self, user: &str) -> russh::client::Handle<Client> {
+        let mut ssh = self.connect().await;
+        let result = within("the login", ssh.authenticate_none(user)).await;
+        assert!(matches!(result, Ok(AuthResult::Success)), "{result:?}");
+        ssh
+    }
+
     /// Open an SSH connection and do the key exchange.
     async fn connect(&self) -> russh::client::Handle<Client> {
         let addr = (self.server.ipv4_addr().await.unwrap(), 22).into();
@@ -127,8 +183,13 @@ impl Fixture {
 
 /// Open a session and return what it says it runs as.
 async fn who_am_i(ssh: &russh::client::Handle<Client>) -> String {
-    within("the session", async {
-        let mut channel = ssh.channel_open_session().await.unwrap();
+    let channel = within("the session", ssh.channel_open_session()).await;
+    ask(&mut channel.unwrap()).await
+}
+
+/// Ask an open session who it runs as.
+async fn ask(channel: &mut Channel<russh::client::Msg>) -> String {
+    within("the answer", async {
         channel.data(&b"?"[..]).await.unwrap();
         loop {
             if let ChannelMsg::Data { data } = channel.wait().await.unwrap() {
@@ -137,6 +198,53 @@ async fn who_am_i(ssh: &russh::client::Handle<Client>) -> String {
         }
     })
     .await
+}
+
+/// Wait until the server ends the session, and return what the user reads on standard error.
+async fn last_words(mut channel: Channel<russh::client::Msg>) -> String {
+    within("the end of the session", async {
+        let mut stderr = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            if let ChannelMsg::ExtendedData { data, ext: 1 } = msg {
+                stderr.extend_from_slice(&data);
+            }
+        }
+        String::from_utf8(stderr).unwrap()
+    })
+    .await
+}
+
+/// Wait until `sessions` sessions of `user` were told to end. The server tells them on tasks of
+/// their own, so the client can see the end of the connection first.
+async fn told_to_end(user: &str, sessions: usize) {
+    within("the end of every session", async {
+        while ENDED.lock().unwrap().iter().filter(|u| *u == user).count() < sessions {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// Wait until the server closes the connection.
+async fn closed(ssh: &russh::client::Handle<Client>) {
+    within("the end of the connection", async {
+        while !ssh.is_closed() {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// What Go writes to a session whose access is revoked (`ssh/tailssh/tailssh.go:1097-1101,1402-1406`).
+const REVOKED: &str = "\r\n\r\nAccess revoked.\r\n\r\n\r\n";
+
+/// A rule for the nodes of `user@example.com`, who own every node that a test does not change.
+fn rule(local_user: &str, action: Value) -> Value {
+    json!({
+        "principals": [{ "userLogin": "user@example.com" }],
+        "sshUsers": { "*": local_user },
+        "action": action,
+    })
 }
 
 /// Where the policy sends a check. Any host will do: the node asks its own control server.
@@ -405,4 +513,117 @@ async fn a_reject_rule_for_a_user_wins_over_a_later_accept_rule() {
         decide("10.9.0.5".parse().unwrap()).await,
         SshDecision::Deny(SshDenyReason::NoRuleMatched)
     );
+}
+
+/// A policy that no longer gives a client what it logged in with ends its sessions at once and
+/// closes its connection (Go `OnPolicyChange`, `ssh/tailssh/tailssh.go:269-283`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_ends_the_sessions_it_no_longer_allows() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = || rule("guest", json!({ "accept": true }));
+    for (user, rules) in [
+        (
+            "rejected",
+            vec![rule("guest", json!({ "reject": true })), accept()],
+        ),
+        ("no-rule", vec![]),
+        ("other-user", vec![rule("other", json!({ "accept": true }))]),
+        (
+            "check",
+            vec![rule("guest", json!({ "holdAndDelegate": DELEGATE }))],
+        ),
+    ] {
+        fixture.set_policy(vec![accept()]).await;
+        let ssh = fixture.login(user).await;
+        let mut busy = ssh.channel_open_session().await.unwrap();
+        assert_eq!(ask(&mut busy).await, "guest", "{user}");
+        let mut idle = ssh.channel_open_session().await.unwrap();
+        assert_eq!(ask(&mut idle).await, "guest", "{user}");
+
+        fixture.set_policy(rules).await;
+        assert_eq!(last_words(busy).await, REVOKED, "{user}");
+        assert_eq!(last_words(idle).await, REVOKED, "{user}");
+        closed(&ssh).await;
+        told_to_end(user, 2).await;
+    }
+}
+
+/// A logout ends the open sessions, as Go's does (`ipn/ipnlocal/local.go:5900-5905`). No policy is
+/// left to let anybody in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logout_ends_the_open_sessions() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = rule("guest", json!({ "accept": true }));
+    fixture.set_policy(vec![accept]).await;
+    let ssh = fixture.login("logged-out").await;
+    let mut session = ssh.channel_open_session().await.unwrap();
+    assert_eq!(ask(&mut session).await, "guest");
+
+    within("the logout", fixture.server.logout()).await.unwrap();
+    told_to_end("logged-out", 1).await;
+    assert_eq!(fixture.server.ssh_policy().await.unwrap(), None);
+}
+
+/// A policy change that still gives a client what it logged in with leaves its sessions open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_that_still_allows_a_session_leaves_it_open() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let first = rule("guest", json!({ "accept": true }));
+    fixture.set_policy(vec![first]).await;
+    let ssh = fixture.login("still-allowed").await;
+    let mut session = ssh.channel_open_session().await.unwrap();
+    assert_eq!(ask(&mut session).await, "guest");
+    // Another rule accepts it, with more rights and the same local user.
+    let wider = json!({ "accept": true, "allowLocalPortForwarding": true });
+    for _ in 0..3 {
+        fixture.set_policy(vec![rule("guest", wider.clone())]).await;
+        tokio::time::sleep(core::time::Duration::from_millis(200)).await;
+        assert_eq!(ask(&mut session).await, "guest");
+    }
+    assert_eq!(who_am_i(&ssh).await, "guest");
+}
+
+/// A client whose access is revoked while control decides on it does not get in, whatever control
+/// decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_revoked_while_it_is_held_does_not_get_in() {
+    let fixture = Fixture::start(json!({ "holdAndDelegate": DELEGATE })).await;
+    for rules in [vec![], vec![rule("other", json!({ "accept": true }))]] {
+        let check = json!({ "holdAndDelegate": DELEGATE });
+        fixture.set_policy(vec![rule("guest", check)]).await;
+        let mut ssh = fixture.connect().await;
+        let login = tokio::spawn(async move { ssh.authenticate_none("held").await });
+        let hold = within("the check", fixture.net.control.ssh_hold()).await;
+        fixture.set_policy(rules).await;
+        hold.answer.send(json!({ "accept": true })).unwrap();
+        let result = within("the refusal", login).await.unwrap();
+        assert!(!matches!(result, Ok(AuthResult::Success)), "{result:?}");
+    }
+}
+
+/// A session belongs to the node and the owner that logged in. A new owner alone does not end it,
+/// and neither does a policy change after that which still allows the old one (Go compares with
+/// `conn.info`, `ssh/tailssh/tailssh.go:1788-1807`). A new session is for the new owner, so it is
+/// refused and ends the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_owner_does_not_end_a_session_but_gets_no_new_one() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = || vec![rule("guest", json!({ "accept": true }))];
+    fixture.set_policy(accept()).await;
+    let ssh = fixture.login("new-owner").await;
+    let mut session = ssh.channel_open_session().await.unwrap();
+    assert_eq!(ask(&mut session).await, "guest");
+
+    let control = &fixture.net.control;
+    control.set_owner("client", 2, &["tag:ci"]);
+    let id = format!("n{}", control.node("client").id);
+    sees_peer(&fixture.server, |p| p.stable_id.0 == id && p.user_id == 2).await;
+    fixture.set_policy(accept()).await;
+    tokio::time::sleep(core::time::Duration::from_millis(200)).await;
+    assert_eq!(ask(&mut session).await, "guest");
+
+    let refused = within("the refusal", ssh.channel_open_session()).await;
+    assert!(refused.is_err(), "the new owner has no access");
+    assert_eq!(last_words(session).await, REVOKED);
+    closed(&ssh).await;
 }

@@ -82,6 +82,11 @@ const ALL_DIAL_ATTEMPTS_TIMEOUT: Duration = Duration::from_secs(30);
 /// recorder under an idle session.
 pub const UPLOAD_ACK_WINDOW: Duration = Duration::from_secs(30);
 
+/// How long an upload may take to finish once its session is over: to send what is queued and to
+/// read the recorder's answer. A recorder that stops reading would otherwise keep the connection
+/// open for ever.
+const UPLOAD_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long the V1 connect waits for the recorder's `100 Continue` before giving up on it.
 ///
 /// Go has no equivalent bound: `connectV1` selects on the `Got100Continue` trace against the
@@ -364,7 +369,7 @@ struct RecorderUpload {
     /// Sink for cast lines.
     body: mpsc::Sender<Bytes>,
     /// Resolves once the upload ends: `Ok(())` on a clean end, `Err(msg)` on failure. Go's
-    /// `errChan`.
+    /// `errChan`. Dropping it ends the upload and closes its connection.
     done: oneshot::Receiver<Result<(), String>>,
 }
 
@@ -524,15 +529,31 @@ impl SessionRecording {
 /// (ssh/tailssh/tailssh.go:1905-1940).
 ///
 /// `alive` closes when the session's [`SessionRecording`] is dropped. `terminate` carries the
-/// policy's message to the session's output pump.
+/// policy's message to the session's output pump. After the session, the upload has
+/// [`UPLOAD_FINISH_TIMEOUT`] to finish.
 async fn watch_upload(
-    done: oneshot::Receiver<Result<(), String>>,
+    mut done: oneshot::Receiver<Result<(), String>>,
     mut alive: oneshot::Receiver<()>,
     action: UploadFailure,
     terminate: oneshot::Sender<String>,
     recorder: SocketAddr,
 ) {
-    let err = match done.await {
+    let mut over = false;
+    let result = tokio::select! {
+        biased;
+        result = &mut done => result,
+        _ = &mut alive => {
+            over = true;
+            match tokio::time::timeout(UPLOAD_FINISH_TIMEOUT, &mut done).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(%recorder, "recording: the recorder did not finish; closing the upload");
+                    return;
+                }
+            }
+        }
+    };
+    let err = match result {
         Ok(Err(e)) => e,
         // The upload ended cleanly (`Ok(Ok(()))`), or its task went away without a result
         // (`Err(_)`: it panicked or was dropped). Go reads both as a nil error and checks the
@@ -540,7 +561,7 @@ async fn watch_upload(
         // recording, and only an upload that ends *while the session runs* is a failure. A task
         // that vanished must never fail open on a policy that says terminate.
         clean => {
-            if matches!(alive.try_recv(), Err(oneshot::error::TryRecvError::Closed)) {
+            if over || matches!(alive.try_recv(), Err(oneshot::error::TryRecvError::Closed)) {
                 tracing::debug!(%recorder, "recording: finished uploading recording");
                 return;
             }
@@ -745,9 +766,7 @@ async fn connect_v2(
     tokio::spawn(async move {
         // Hold the client for the upload's lifetime: dropping it tears down the h2 connection.
         let _client = client;
-        if done_tx.send(read_acks(&mut acks).await).is_err() {
-            tracing::debug!(%addr, "recording: session ended before the upload result was read");
-        }
+        report_upload(done_tx, read_acks(&mut acks), addr).await;
     });
 
     Ok(RecorderUpload {
@@ -867,12 +886,7 @@ async fn connect_v1<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (done_tx, done_rx) = oneshot::channel();
 
     tokio::spawn(async move {
-        if done_tx
-            .send(pump_v1(&mut body_rx, &mut read, &mut write).await)
-            .is_err()
-        {
-            tracing::debug!(%addr, "recording: session ended before the upload result was read");
-        }
+        report_upload(done_tx, pump_v1(&mut body_rx, &mut read, &mut write), addr).await;
     });
 
     Ok(RecorderUpload {
@@ -880,6 +894,25 @@ async fn connect_v1<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         body: body_tx,
         done: done_rx,
     })
+}
+
+/// Run `upload` and report its result, or stop it once nobody waits for the result.
+async fn report_upload(
+    mut done: oneshot::Sender<Result<(), String>>,
+    upload: impl Future<Output = Result<(), String>>,
+    addr: SocketAddr,
+) {
+    let result = tokio::select! {
+        biased;
+        result = upload => result,
+        () = done.closed() => {
+            tracing::debug!(%addr, "recording: stopped an upload nobody waits for");
+            return;
+        }
+    };
+    if done.send(result).is_err() {
+        tracing::debug!(%addr, "recording: session ended before the upload result was read");
+    }
 }
 
 /// Stream the cast to a V1 recorder as HTTP/1.1 chunked body, then read its final status.
@@ -988,7 +1021,7 @@ fn parse_status(head: &str) -> Option<u16> {
 }
 
 #[cfg(all(test, feature = "ssh"))]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::VecDeque,
         sync::Mutex as StdMutex,
@@ -1448,6 +1481,43 @@ mod tests {
             drop(write.flush().await);
             // Returning drops both halves, which is the recorder vanishing mid-session.
         });
+    }
+
+    /// A live recording whose recorder accepts the upload and then reads nothing, and that
+    /// recorder's end of the connection.
+    pub(crate) async fn recorder_that_stalls() -> (SessionRecording, DuplexStream) {
+        let (client_io, mut server_io) = tokio::io::duplex(512);
+        let dialer = ScriptedDialer::new([dead_connection(), client_io]);
+        let header = CastHeader::new(0, "xterm");
+        let addrs = [recorder_addr()];
+        let accept = async {
+            read_request_head(&mut BufReader::new(&mut server_io)).await;
+            let accepted = b"HTTP/1.1 100 Continue\r\n\r\n";
+            server_io.write_all(accepted).await.expect("100-continue");
+        };
+        let (recording, ()) = tokio::join!(
+            SessionRecording::start(&addrs, None, &header, &dialer),
+            accept
+        );
+        let recording = recording.expect("the recorder accepted the recording");
+        (recording.expect("recording must be live"), server_io)
+    }
+
+    /// Once its session is over, an upload has a bounded time to finish, also when the recorder
+    /// took the whole cast and does not answer.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_does_not_finish_is_closed() {
+        let (mut recording, mut recorder) = recorder_that_stalls().await;
+        recording.record_output(b"bye").await.expect("recorded");
+        let start = tokio::time::Instant::now();
+        drop(recording);
+        let mut cast = Vec::new();
+        tokio::time::timeout(UPLOAD_FINISH_TIMEOUT * 2, recorder.read_to_end(&mut cast))
+            .await
+            .expect("the connection is closed")
+            .expect("read");
+        assert_eq!(start.elapsed(), UPLOAD_FINISH_TIMEOUT);
+        assert!(cast.ends_with(b"0\r\n\r\n"), "the cast is finalised");
     }
 
     /// Keep recording until the broken upload is noticed, and report what `record_output` said.
