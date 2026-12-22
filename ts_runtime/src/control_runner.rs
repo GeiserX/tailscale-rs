@@ -2,7 +2,11 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Instant,
+};
 
 use kameo::{
     actor::{ActorRef, WeakActorRef},
@@ -12,10 +16,11 @@ use kameo::{
 };
 use tokio::sync::watch;
 use ts_control::{
-    AsyncControlClient, AuthKind, ClientVersion, ControlTimeSample, Endpoint, EndpointType, Epoch,
-    Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
-    SessionOpen, SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus,
-    TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
+    AsyncControlClient, AuthKind, ClientVersion, ControlTimeSample, DisplayMessage, Endpoint,
+    EndpointType, Epoch, Error as ControlError, FoldedMap, IdTokenError, LoginFlags, LoginGen,
+    LogoutError, MapChange, Node, SessionOpen, SetDnsError, Sideband, SshPolicy, StateUpdate,
+    Status, StatusReceiver, TkaStatus, TkaSyncError, tka_disable, tka_init_begin, tka_init_finish,
+    tka_submit_signature,
 };
 use ts_magicsock::SelfEndpointType;
 
@@ -3077,6 +3082,8 @@ impl ControlRunner {
         self.ssh_policy.send_replace(None);
         // The bus subscribers hold the old epoch's netmap; the next map restates everything.
         self.legacy.reset();
+        // Go `setNetMapLocked(nil)` (`ipn/ipnlocal/local.go:8864,7815`).
+        self.params.health.set_control_health(BTreeMap::new());
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
@@ -3420,9 +3427,50 @@ impl Message<Status> for ControlRunner {
         }
         if let Some(m) = taken {
             let folded = m.install.map.clone();
+            self.params
+                .health
+                .set_control_health(control_health(&folded, &self.params.config.server_url));
             self.on_map_frame(m.update, m.install, folded.tka.as_ref(), m.self_key, ctx)
                 .await;
         }
+    }
+}
+
+/// The messages of `map` that health shows. A message loses its action when its URL is none that
+/// the control server at `server` may send (Go `setNetMapLocked`, `ipn/ipnlocal/local.go:7805-7813`).
+fn control_health(map: &FoldedMap, server: &url::Url) -> BTreeMap<String, DisplayMessage> {
+    let mut messages = map.display_messages_with_health();
+    for msg in messages.values_mut() {
+        msg.primary_action
+            .take_if(|(url, _)| !valid_pop_browser_url(url, server));
+    }
+    messages
+}
+
+/// Whether the control server at `server` may send `url` for the user to open (Go
+/// `validPopBrowserURLLocked`, `ipn/ipnlocal/local.go:4694-4722`): Tailscale's own control server
+/// only one of `tailscale.com`, and any server only `https`, or `http` when it uses `http` itself.
+fn valid_pop_browser_url(url: &str, server: &url::Url) -> bool {
+    // The parser drops or keeps these, but health shows `url` as it came.
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    // Go `IsLoginServerSynonym` (`ipn/prefs.go:52`).
+    let tailscale = matches!(
+        server.as_str(),
+        "https://login.tailscale.com/" | "https://controlplane.tailscale.com/"
+    );
+    let host = url.host_str().unwrap_or_default();
+    if tailscale && host != "tailscale.com" && !host.ends_with(".tailscale.com") {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => server.scheme() == "http",
+        _ => false,
     }
 }
 
@@ -4294,6 +4342,117 @@ mod retain_self_node_tests {
                 .and_then(|n| n.stable_tailnet_id.clone()),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod valid_pop_browser_url_tests {
+    /// Go's `TestValidPopBrowserURL` (`ipn/ipnlocal/local_test.go:6093-6124`).
+    #[test]
+    fn matches_go() {
+        for (server, url, want) in [
+            (
+                "https://login.tailscale.com",
+                "https://login.tailscale.com/a/foo",
+                true,
+            ),
+            (
+                "https://controlplane.tailscale.com",
+                "https://controlplane.tailscale.com/a/foo",
+                true,
+            ),
+            (
+                "https://login.tailscale.com",
+                "https://tailscale.com/a/foo",
+                true,
+            ),
+            (
+                "https://login.tailscale.com",
+                "https://example.com/a/foo",
+                false,
+            ),
+            (
+                "https://login.tailscale.com",
+                "https://eviltailscale.com/a/foo",
+                false,
+            ),
+            (
+                "https://login.tailscale.com",
+                "http://login.tailscale.com/a/foo",
+                false,
+            ),
+            ("http://localhost", "http://localhost/a/foo", true),
+            (
+                "https://example.com",
+                "https://login.example.com/a/foo",
+                true,
+            ),
+            ("https://example.com", "https://other.com/a/foo", true),
+            ("http://example.com", "http://login.example.com/a/foo", true),
+            ("http://example.com", "http://other.com/a/foo", true),
+            (
+                "https://example.com",
+                "http://login.example.com/a/foo",
+                false,
+            ),
+            ("https://example.com", "javascript:alert(1)", false),
+            ("https://example.com", "/a/foo", false),
+            ("https://example.com", "", false),
+        ] {
+            assert_eq!(
+                super::valid_pop_browser_url(url, &server.parse().unwrap()),
+                want,
+                "{server} {url:?}"
+            );
+        }
+    }
+
+    /// The parser takes these out or leaves them in, and health shows the text as it came.
+    #[test]
+    fn refuses_what_a_terminal_could_act_on() {
+        let server = "https://controlplane.tailscale.com".parse().unwrap();
+        assert!(super::valid_pop_browser_url(
+            "https://tailscale.com/a",
+            &server
+        ));
+        for url in [
+            "ht\ntps://tailscale.com/a",
+            "https://tailscale.com/a\r\nmore",
+            "https://tailscale.com/a\t",
+            "https://tailscale.com/a\x1b[31m",
+            "https://tailscale.com/a\x7f",
+            "https://tailscale.com/a\u{9b}31m",
+            "\0https://tailscale.com/a",
+            " https://tailscale.com/a",
+        ] {
+            assert!(!super::valid_pop_browser_url(url, &server), "{url:?}");
+        }
+    }
+
+    /// Go's `TestDisplayMessagesURLFilter` (`ipn/ipnlocal/local_test.go:9162-9201`): the message
+    /// stays and its action goes.
+    #[test]
+    fn a_message_loses_an_action_with_a_bad_url() {
+        let message = |url: &str| ts_control::DisplayMessage {
+            title: "Testing".to_owned(),
+            primary_action: Some((url.to_owned(), "Open".to_owned())),
+            ..Default::default()
+        };
+        let good = message("https://login.tailscale.com/a/foo");
+        let map = ts_control::FoldedMap {
+            display_messages: std::sync::Arc::new(
+                [
+                    ("bad".to_owned(), message("https://www.evil.com")),
+                    ("good".to_owned(), good.clone()),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let got = super::control_health(&map, &ts_control::DEFAULT_CONTROL_SERVER);
+        assert_eq!(got["good"], good);
+        assert_eq!(got["bad"].title, "Testing");
+        assert_eq!(got["bad"].primary_action, None);
     }
 }
 
