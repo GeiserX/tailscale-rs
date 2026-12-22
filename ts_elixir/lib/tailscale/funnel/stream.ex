@@ -12,7 +12,13 @@ defmodule Tailscale.Funnel.Stream do
 
   @spec send(t(), binary()) :: {:ok, non_neg_integer()} | {:error, any()}
   @doc """
-  Send data to the client, returning the number of bytes actually sent.
+  Send data to the client, returning the number of bytes actually sent. They are the start of `msg`:
+  send the rest with another call.
+
+  There is no timeout, because a call that gave up could not tell how much it had sent. When a process
+  is killed while it waits here, the start of its `msg` may still go out, once, with the next `send/2`
+  or `close/1`, and nobody learns how much of it. So do not go on with the stream after that, unless the
+  client can find where the next message starts. A call holds no thread of the VM while it waits.
   """
   def send(stream, msg), do: Native.funnel_send(stream, msg)
 
@@ -34,7 +40,8 @@ defmodule Tailscale.Funnel.Stream do
 
   @spec close(t()) :: :ok | {:error, any()}
   @doc """
-  Finish sending, so that the client sees the end of the stream. `recv/2` still works.
+  Finish sending, so that the client sees the end of the stream. `recv/2` still works. This waits for a
+  `send/2` of another process.
   """
   def close(stream), do: Native.funnel_close(stream)
 

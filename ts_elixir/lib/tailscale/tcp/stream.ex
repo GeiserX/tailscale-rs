@@ -14,7 +14,13 @@ defmodule Tailscale.Tcp.Stream do
   @doc """
   Send data over the TCP socket, blocking until at least one byte can be sent.
 
-  Returns the number of bytes actually sent.
+  Returns the number of bytes actually sent. They are the start of `msg`: send the rest with another
+  call, or use `send_all/2`.
+
+  There is no timeout, because a call that gave up could not tell how much it had sent. When a process
+  is killed while it waits here, the start of its `msg` may still go out, once, and nobody learns how
+  much of it. So do not go on with the stream after that, unless the other side can find where the next
+  message starts. A call holds no thread of the VM while it waits.
   """
   def send(res, msg) do
     Tailscale.Native.tcp_send(res, msg)
@@ -23,6 +29,9 @@ defmodule Tailscale.Tcp.Stream do
   @spec send_all(t(), binary()) :: :ok | {:error, any()}
   @doc """
   Send the payload over the TCP socket, blocking until it is fully sent.
+
+  After an error, or when the process is killed, a part of the payload may have been sent. Use `send/2`
+  to know how much.
   """
   def send_all(res, msg) do
     len = byte_size(msg)

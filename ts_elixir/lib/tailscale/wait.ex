@@ -1,7 +1,7 @@
 defmodule Tailscale.Wait do
   @moduledoc false
 
-  # Waits for native events without a native call that waits: one would hold a dirty IO thread, which
+  # Waits for native events and calls without a NIF that waits: one would hold a dirty IO thread, which
   # the VM has few of and needs for files.
   #
   # The native side waits on its own threads and sends `{ref, :ready}`. The message says only that it
@@ -46,6 +46,23 @@ defmodule Tailscale.Wait do
 
   def receive_from(take, start, timeout) when is_integer(timeout) and timeout >= 0 do
     with :timeout <- next(take, start, timeout), do: {:error, :timeout}
+  end
+
+  @doc """
+  Return the result of a native call, or `:timeout` once `timeout_ms` milliseconds have passed. The
+  call is over then, as it is when this process is killed.
+
+  `start` gets a reference and starts the call, which sends `{ref, :ready}` when it has its result.
+  """
+  @spec call((reference() -> Native.call()), integer()) :: result | :timeout when result: any()
+  def call(start, timeout_ms \\ -1) do
+    ref = make_ref()
+    # This process has the only reference to `call`, so the call ends when the process is killed.
+    call = start.(ref)
+    await(ref, deadline(timeout_ms))
+    result = Native.call_finish(call)
+    flush(ref)
+    result
   end
 
   defp next_until(take, start, cancel, deadline) do

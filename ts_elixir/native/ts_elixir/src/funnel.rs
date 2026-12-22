@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rustler::{Encoder, ResourceArc, Term};
+use rustler::{Encoder, NifResult, ResourceArc, Term};
 use tailscale::WatchError;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf},
@@ -11,8 +11,8 @@ use tokio::{
 use ts_runtime::{funnel::FunnelAccepted, serve::AsyncReadWrite};
 
 use crate::{
-    Bytes, Device, Result, TOKIO_RUNTIME, atoms, erl_result,
-    wait::{Events, Inbound, Subscription, Wait, received_to_erl},
+    Bytes, Device, Result, TOKIO_RUNTIME, atoms, outgoing,
+    wait::{Call, Events, Inbound, Subscription, Wait, received_to_erl},
 };
 
 /// The most bytes one `funnel_recv` returns.
@@ -102,6 +102,8 @@ impl<S: AsyncRead + AsyncWrite> Halves<S> {
         }
     }
 
+    /// Send some of `msg`, and tell how much. Dropped, it leaves nothing of `msg` behind, or the start
+    /// that TLS took: the next `send` or `close` sends that first.
     async fn send(&self, msg: &[u8]) -> Result<usize> {
         let mut write = self.write.lock().await;
         let n = write.write(msg).await?;
@@ -152,13 +154,16 @@ fn funnel_close_listener(listener: ResourceArc<FunnelListener>) -> rustler::Atom
     atoms::ok()
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn funnel_send(
+#[rustler::nif]
+fn funnel_send_start(
     env: rustler::Env<'_>,
     stream: ResourceArc<FunnelStream>,
-    msg: Bytes,
-) -> impl Encoder {
-    erl_result(env, TOKIO_RUNTIME.block_on(stream.io.send(&msg.0)))
+    msg: Term<'_>,
+    reference: Term<'_>,
+) -> NifResult<ResourceArc<Call>> {
+    let (io, msg) = (Arc::clone(&stream.io), outgoing(msg)?);
+    let sent = async move { io.send(&msg.0).await };
+    Ok(Call::start(env, reference, sent, |env, n| n.encode(env)))
 }
 
 #[rustler::nif]
@@ -177,12 +182,15 @@ fn funnel_recv_wait(
     ResourceArc::new(Wait::start(env, reference, stream.received.ready()))
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn funnel_close(env: rustler::Env<'_>, stream: ResourceArc<FunnelStream>) -> rustler::Term<'_> {
-    match TOKIO_RUNTIME.block_on(stream.io.close()) {
-        Ok(()) => atoms::ok().encode(env),
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+#[rustler::nif]
+fn funnel_close_start(
+    env: rustler::Env<'_>,
+    stream: ResourceArc<FunnelStream>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let io = Arc::clone(&stream.io);
+    let closed = async move { io.close().await };
+    Call::start(env, reference, closed, |env, ()| atoms::ok().encode(env))
 }
 
 #[rustler::nif]
@@ -261,5 +269,29 @@ mod tests {
         assert_eq!(soon(reading).await.unwrap(), b"pong");
         drop(far);
         assert!(soon(stream.recv()).await.unwrap().is_empty());
+    }
+
+    /// The client does not read. TLS takes a message whole and sends it as there is room, like the
+    /// buffer here. A dropped send leaves its message there, or nothing, and `close` sends it once.
+    #[tokio::test]
+    async fn a_dropped_send_leaves_its_whole_message_or_nothing() {
+        let (near, mut far) = tokio::io::duplex(16);
+        let stream = Halves::new(tokio::io::BufStream::with_capacity(16, 48, near));
+        let limit = std::time::Duration::from_millis(50);
+        for msg in [
+            "the first of the messages",
+            "too much for what is left of the buffer",
+        ] {
+            let sending = stream.send(msg.as_bytes());
+            assert!(tokio::time::timeout(limit, sending).await.is_err());
+        }
+
+        let mut got = Vec::new();
+        let (closed, read) =
+            soon(async { tokio::join!(stream.close(), async { far.read_to_end(&mut got).await }) })
+                .await;
+        closed.unwrap();
+        read.unwrap();
+        assert_eq!(got, b"the first of the messages");
     }
 }

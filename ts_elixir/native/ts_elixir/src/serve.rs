@@ -7,7 +7,7 @@
 
 use rustler::{Encoder, ResourceArc, Term};
 
-use crate::{Device, TOKIO_RUNTIME, atoms};
+use crate::{Device, atoms, funnel::FunnelListener, tcp::TcpListener, wait::Call};
 
 mod atoms_serve {
     rustler::atoms! {
@@ -54,28 +54,32 @@ fn serve_target_from_erl(term: Term) -> Option<tailscale::ServeTarget> {
     None
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn get_certificate(env: rustler::Env<'_>, dev: ResourceArc<Device>, name: &str) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let name = name.to_owned();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.get_certificate(&name).await }) {
-        Ok(_cert) => (atoms::ok(), atoms::ok()).encode(env),
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+#[rustler::nif]
+fn get_certificate_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    name: String,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let certificate = async move { Ok(dev.inner.get_certificate(&name).await?) };
+    Call::start(env, reference, certificate, |env, _| {
+        atoms::ok().encode(env)
+    })
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn listen_tls(env: rustler::Env<'_>, dev: ResourceArc<Device>, config: Term) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let Some(cfg) = serve_config_from_erl(config) else {
-        return env.error_tuple("invalid serve config");
+#[rustler::nif]
+fn listen_tls_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    config: Term<'_>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let cfg = serve_config_from_erl(config);
+    let acceptor = async move {
+        let cfg = cfg.ok_or("invalid serve config")?;
+        Ok(dev.inner.listen_tls(&cfg).await?)
     };
-
-    match TOKIO_RUNTIME.block_on(async move { dev.listen_tls(&cfg).await }) {
-        Ok(_acceptor) => (atoms::ok(), atoms::ok()).encode(env),
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+    Call::start(env, reference, acceptor, |env, _| atoms::ok().encode(env))
 }
 
 /// Expose a tailnet TLS service to the public internet via Tailscale Funnel (mirrors `listen_tls`).
@@ -83,28 +87,27 @@ fn listen_tls(env: rustler::Env<'_>, dev: ResourceArc<Device>, config: Term) -> 
 /// `funnel_only` maps to [`tailscale::FunnelOptions::funnel_only`]. Like [`listen_tls`], this is
 /// **fail-closed**: the node-attribute/port gate is enforced first, then the node's `*.ts.net` cert
 /// is obtained via the ACME-aware path (`Cert` error if unavailable — never a self-signed cert or
-/// plaintext downgrade). On success the result is a [`FunnelListener`](crate::funnel::FunnelListener)
+/// plaintext downgrade). On success the result is a [`FunnelListener`]
 /// that yields the connections. The public ingress relay that feeds it is Tailscale infrastructure,
 /// present only against real Tailscale SaaS.
-#[rustler::nif(schedule = "DirtyIo")]
-fn listen_funnel(
+#[rustler::nif]
+fn listen_funnel_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<Device>,
-    config: Term,
+    config: Term<'_>,
     funnel_only: bool,
-) -> impl Encoder {
-    let Some(cfg) = serve_config_from_erl(config) else {
-        return env.error_tuple("invalid serve config");
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let cfg = serve_config_from_erl(config);
+    let listener = async move {
+        let cfg = cfg.ok_or("invalid serve config")?;
+        let opts = ts_control::FunnelOptions { funnel_only };
+        let incoming = dev.inner.listen_funnel(&cfg, opts).await?;
+        Ok(FunnelListener::new(incoming, dev))
     };
-    let opts = ts_control::FunnelOptions { funnel_only };
-
-    match TOKIO_RUNTIME.block_on(dev.inner.listen_funnel(&cfg, opts)) {
-        Ok(incoming) => {
-            let listener = ResourceArc::new(crate::funnel::FunnelListener::new(incoming, dev));
-            (atoms::ok(), listener).encode(env)
-        }
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+    Call::start(env, reference, listener, |env, listener| {
+        ResourceArc::new(listener).encode(env)
+    })
 }
 
 /// Host a Tailscale VIP service (`svc:<label>`) on its control-assigned VIP (mirrors `listen_tls`).
@@ -112,25 +115,24 @@ fn listen_funnel(
 /// `mode` is a `{:tcp, port}` or `{:http, port}` tuple. **Fail-closed**: an invalid name, an
 /// untagged host, or a missing control-assigned VIP all return a typed
 /// [`tailscale::ServiceError`] before any listener is bound. On success the result is the bound
-/// [`TcpListener`](crate::tcp::TcpListener); the service is advertised until Erlang collects it.
-#[rustler::nif(schedule = "DirtyIo")]
-fn listen_service(
+/// [`TcpListener`]; the service is advertised until Erlang collects it.
+#[rustler::nif]
+fn listen_service_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<Device>,
-    name: &str,
-    mode: Term,
-) -> impl Encoder {
-    let Some(mode) = service_mode_from_erl(mode) else {
-        return env.error_tuple("invalid service mode");
+    name: String,
+    mode: Term<'_>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let mode = service_mode_from_erl(mode);
+    let listener = async move {
+        let mode = mode.ok_or("invalid service mode")?;
+        let listener = dev.inner.listen_service(&name, mode).await?;
+        Ok(TcpListener::new(listener, dev))
     };
-
-    match TOKIO_RUNTIME.block_on(dev.inner.listen_service(name, mode)) {
-        Ok(listener) => {
-            let listener = ResourceArc::new(crate::tcp::TcpListener::new(listener, dev));
-            (atoms::ok(), listener).encode(env)
-        }
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+    Call::start(env, reference, listener, |env, listener| {
+        ResourceArc::new(listener).encode(env)
+    })
 }
 
 /// Decode a `{:tcp, port}` / `{:http, port}` tuple into a [`tailscale::ServiceMode`].

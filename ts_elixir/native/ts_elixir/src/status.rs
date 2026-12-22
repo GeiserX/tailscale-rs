@@ -9,7 +9,7 @@ use std::{collections::HashMap, net::IpAddr};
 
 use rustler::{Encoder, ResourceArc, Term};
 
-use crate::{Device, NodeInfo, TOKIO_RUNTIME, atoms, ip_to_erl, sockaddr_from_erl};
+use crate::{Device, NodeInfo, TOKIO_RUNTIME, atoms, ip_to_erl, sockaddr_from_erl, wait::Call};
 
 /// An IP address as an `:inet` tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,18 +308,21 @@ fn client_version(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encod
     (atoms::ok(), version).encode(env)
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn whois(env: rustler::Env<'_>, dev: ResourceArc<Device>, addr: Term) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let Some(sockaddr) = sockaddr_from_erl(addr) else {
-        return env.error_tuple("invalid sockaddr");
+#[rustler::nif]
+fn whois_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    addr: Term<'_>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let addr = sockaddr_from_erl(addr);
+    let whois = async move {
+        let addr = addr.ok_or("invalid sockaddr")?;
+        Ok(dev.inner.whois(addr).await?)
     };
-
-    match TOKIO_RUNTIME.block_on(async move { dev.whois(sockaddr).await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(None) => (atoms::ok(), Option::<()>::None).encode(env),
-        Ok(Some(whois)) => (atoms::ok(), WhoIs::from_whois(env, whois)).encode(env),
-    }
+    Call::start(env, reference, whois, |env, whois| {
+        whois.map(|whois| WhoIs::from_whois(env, whois)).encode(env)
+    })
 }
 
 /// Snapshot the current netmap (the peer set the netmap watcher currently holds).

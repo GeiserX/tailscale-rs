@@ -66,14 +66,8 @@ defmodule Tailscale.IpnBus do
 
   def watch(dev, opts, timeout_ms) when is_list(opts), do: watch(dev, mask(opts), timeout_ms)
 
-  def watch(dev, mask, timeout_ms) when is_integer(mask) do
-    ref = make_ref()
-    opening = Native.watch_ipn_bus_start(dev, mask, ref)
-    Wait.await(ref, Wait.deadline(timeout_ms))
-    result = Native.watch_ipn_bus_finish(opening)
-    Wait.flush(ref)
-    result
-  end
+  def watch(dev, mask, timeout_ms) when is_integer(mask),
+    do: Wait.call(&Native.watch_ipn_bus_start(dev, mask, &1), timeout_ms)
 
   @doc """
   Wait for the next notification, for at most `timeout_ms` milliseconds (or without limit when
