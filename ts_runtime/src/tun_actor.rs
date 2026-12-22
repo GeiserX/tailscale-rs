@@ -1906,18 +1906,23 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 const HOST_SENDS_SELF_TRAFFIC_TO_TUN: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
 /// What the UP pump does with one packet from the host: [`plan_intercept`], then
-/// [`Intercept::ToSelf`] for a packet to `own_ip`. That is the address of the interface where the OS
-/// needs it ([`HOST_SENDS_SELF_TRAFFIC_TO_TUN`]). Without it, a ping or a connection from the host
-/// to its own tailnet IP is lost: no peer owns the address (Go v1.106.0
-/// `wgengine/userspace.go:654-672`, `handleLocalPackets`, which netstack's own check precedes).
-///
-/// Go also does this for the node's IPv6 address, which it gives the interface. Here the interface
-/// has none, so the host would not take such a packet back.
+/// [`Intercept::ToSelf`] for a packet to an address of the interface: `own_ip` or the node's IPv6
+/// address. `own_ip` is set where the OS needs this ([`HOST_SENDS_SELF_TRAFFIC_TO_TUN`]). Without
+/// it, a ping or a connection from the host to its own tailnet IP is lost: no peer owns the address
+/// (Go v1.106.0 `wgengine/userspace.go:654-672`, `handleLocalPackets`, which netstack's own check
+/// precedes).
 fn plan_outbound(view: &DnsView, pkt: &[u8], own_ip: Option<Ipv4Addr>) -> Intercept {
     match plan_intercept(view, pkt) {
         Intercept::NotIntercepted
             if own_ip.is_some_and(|own| {
-                base_header_addrs(pkt).is_some_and(|(_, dst)| dst == IpAddr::from(own))
+                base_header_addrs(pkt).is_some_and(|(_, dst)| match dst {
+                    IpAddr::V4(dst) => dst == own,
+                    IpAddr::V6(dst) => view
+                        .self_node
+                        .as_ref()
+                        .and_then(assigned_v6)
+                        .is_some_and(|v6| v6.addr() == dst),
+                })
             }) =>
         {
             Intercept::ToSelf
@@ -2759,7 +2764,8 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             dns_channel.clone(),
         )
         .await;
-        // The address the device was built with. It keeps this one if control assigns another.
+        // The IPv4 address the device was built with. It keeps this one if control assigns
+        // another. The IPv6 address follows control.
         let own_ip =
             HOST_SENDS_SELF_TRAFFIC_TO_TUN.then_some(self_node.tailnet_address.ipv4.addr());
         self.joinset.spawn(up_pump(
@@ -2914,13 +2920,10 @@ fn stop_on_start_failure<R: kameo::Reply>(
     ctx.stop();
 }
 
-/// Whether the routes of an apply are in the host: it succeeded, or only the deletion of old
-/// routes failed ([`ts_host_net::HostNetError::RouteCleanup`]).
+/// Whether the routes of an apply are in the host: it succeeded, or only something next to the
+/// routes failed ([`ts_host_net::HostNetError::routes_in_place`]).
 fn routes_went_in(result: &Result<(), ts_host_net::HostNetError>) -> bool {
-    matches!(
-        result,
-        Ok(()) | Err(ts_host_net::HostNetError::RouteCleanup(_))
-    )
+    result.as_ref().err().is_none_or(|e| e.routes_in_place())
 }
 
 /// A live route update failed on a device whose routes were already in place.
@@ -7524,11 +7527,15 @@ mod tests {
                 "tcp {tcp}: this OS delivers it itself"
             );
         }
-        // The interface has neither the node's IPv6 address nor the `::` an IPv4-only node gets.
+        let pkt = service_probe(node.ipv6.addr().into(), true, 80);
+        assert!(matches!(plan_outbound(&view, &pkt, own), Intercept::ToSelf));
+        assert!(matches!(
+            plan_outbound(&view, &pkt, None),
+            Intercept::NotIntercepted
+        ));
         for dst in [
             "100.64.0.99".parse().unwrap(),
             "192.0.2.1".parse().unwrap(),
-            IpAddr::from(node.ipv6.addr()),
             "::".parse().unwrap(),
         ] {
             let pkt = service_probe(dst, true, 80);

@@ -106,6 +106,27 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet, table: &str) -> Vec<Str
     ]
 }
 
+/// Build the argv that puts the node's own address `net` on `if_name`. `replace` accepts an
+/// address that is already there, as Go's `AddrReplace` does (v1.106.0
+/// `wgengine/router/osrouter/router_linux.go:1001-1025`).
+pub(crate) fn addr_replace_argv(if_name: &str, net: &IpNet) -> Vec<String> {
+    vec![
+        dash_fam(net).to_owned(),
+        "addr".to_owned(),
+        "replace".to_owned(),
+        net.to_string(),
+        "dev".to_owned(),
+        if_name.to_owned(),
+    ]
+}
+
+/// Build the argv that takes `net` off `if_name` (Go `delAddress`, `router_linux.go:1030-1052`).
+pub(crate) fn addr_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
+    let mut argv = addr_replace_argv(if_name, net);
+    argv[2] = "del".to_owned();
+    argv
+}
+
 /// Address family of a set of `ip rule`s or of table 52 (Go v1.106.0
 /// `wgengine/router/osrouter/router_linux.go:1502-1507`, `addrFamilies`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,7 +503,6 @@ impl InstalledRoutes {
     /// Drop `prefixes` from the tracked installed and refused sets without issuing deletes
     /// (used when another route in the same table replaced them and was later rolled back, and when
     /// someone else removed them).
-    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn forget(&mut self, prefixes: &[IpNet]) {
         if prefixes.is_empty() {
             return;
@@ -523,9 +543,10 @@ mod imp {
 
     use super::{
         Family, InstalledRoutes, MAIN_ROUTE_TABLE, TAILSCALE_ROUTE_TABLE, THROW_ROUTE_PROTO,
-        delete_route, policy_rules_add_argvs, policy_rules_del_argvs, resolvectl_dns_argv,
-        resolvectl_domain_argv, resolvectl_revert_argv, route_add_argv, route_del_argv,
-        route_replace_argv, throw_del_argv, throw_replace_argv,
+        addr_del_argv, addr_replace_argv, delete_route, policy_rules_add_argvs,
+        policy_rules_del_argvs, resolvectl_dns_argv, resolvectl_domain_argv,
+        resolvectl_revert_argv, route_add_argv, route_del_argv, route_replace_argv, throw_del_argv,
+        throw_replace_argv,
     };
     use crate::{
         HostDns, HostNet, HostNetError, HostRoutes, expand_all_routes, expand_best_effort,
@@ -601,6 +622,8 @@ mod imp {
         fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError>;
         fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
+        fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
+        fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
     }
 
     /// Linux host-networking implementation.
@@ -610,6 +633,8 @@ mod imp {
     pub(crate) struct LinuxHostNet {
         /// Expanded route prefixes currently installed, in [`Self::route_table`].
         installed_routes: InstalledRoutes,
+        /// The node's IPv6 address on the TUN, while it is there.
+        address: InstalledRoutes,
         #[cfg(target_os = "linux")]
         firewall: crate::linux_netfilter::Firewall,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
@@ -649,6 +674,7 @@ mod imp {
         pub(crate) fn new() -> Self {
             Self {
                 installed_routes: InstalledRoutes::default(),
+                address: InstalledRoutes::default(),
                 #[cfg(target_os = "linux")]
                 firewall: Default::default(),
                 throw_routes: InstalledRoutes::default(),
@@ -685,6 +711,49 @@ mod imp {
                     .families
                     .iter()
                     .all(|f| self.rules_installed[f.index()].iter().all(|&r| r))
+        }
+
+        /// Install `routes` and the node's IPv6 address.
+        ///
+        /// The address goes on wherever IPv6 routes do, and stays off where IPv6 is unavailable
+        /// (Go `getV6Available`, `wgengine/router/osrouter/router_linux.go:1001-1004`). It comes
+        /// after the routes, which do not need it, so a failed address never keeps an exit
+        /// node's routes out.
+        pub(super) fn apply_routes_with(
+            &mut self,
+            routes: &HostRoutes,
+            v6_usable: bool,
+            ops: &impl IpOps,
+        ) -> Result<(), HostNetError> {
+            let result = self.apply_route_tables(routes, v6_usable, ops);
+            if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
+                return result;
+            }
+            if !v6_usable {
+                // The kernel drops every IPv6 address when IPv6 goes off on an interface.
+                let gone = self.address.installed().to_vec();
+                self.address.forget(&gone);
+            }
+            let want: Vec<IpNet> = routes
+                .self_v6
+                .filter(|_| self.v6_routed(v6_usable))
+                .map(IpNet::V6)
+                .into_iter()
+                .collect();
+            let address = self.address.apply_sets(
+                &routes.if_name,
+                &want,
+                &[],
+                |iface, net| ops.addr_add(iface, net),
+                |iface, net| ops.addr_del(iface, net),
+            );
+            result.and(address.map_err(|e| HostNetError::Address(e.to_string())))
+        }
+
+        /// Whether IPv6 routes go into the TUN: it has IPv6, and with policy routing also the
+        /// IPv6 rules.
+        fn v6_routed(&self, v6_usable: bool) -> bool {
+            v6_usable && (self.policy_routing != Some(true) || self.families.contains(&Family::V6))
         }
 
         /// Check `routes` and claim this network namespace, before anything in it changes. Returns
@@ -776,7 +845,7 @@ mod imp {
             Ok(true)
         }
 
-        /// Install `routes`, and on the first call the policy rules.
+        /// Install the routes, and on the first call the policy rules.
         ///
         /// `ops.policy_routing` answers whether the kernel has policy routing (Go runs
         /// `ip rule`, `wgengine/router/osrouter/router_linux.go:157-158`). It
@@ -792,7 +861,7 @@ mod imp {
         /// They are never installed with policy routing but without the IPv6 rules: in table 52
         /// they would do nothing, and in `main` they would capture the marked IPv6 underlay
         /// sockets the rules exist to exempt.
-        pub(super) fn apply_routes_with(
+        fn apply_route_tables(
             &mut self,
             routes: &HostRoutes,
             v6_usable: bool,
@@ -822,7 +891,7 @@ mod imp {
                 self.add_v6_rules(ops);
             }
 
-            let include_v6 = v6_usable && (!policy_routing || self.families.contains(&Family::V6));
+            let include_v6 = self.v6_routed(v6_usable);
             let table = self.route_table();
             let required = expand_all_routes(routes, include_v6);
             // Every prefix routed into the TUN in table 52: required, then best-effort LAN.
@@ -1230,6 +1299,7 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
+            self.address.teardown(|iface, net| ops.addr_del(iface, net));
             self.applied_throws.clear();
             self.pending_throw_restores.clear();
             self.fallback_throws.clear();
@@ -1361,6 +1431,28 @@ mod imp {
             }
             Ok(output.stdout)
         })
+    }
+
+    /// Take an address off with `argv`. One that is already gone, alone or with its interface, is
+    /// what was asked for.
+    fn run_ip_addr_del(argv: &[String]) -> Result<(), HostNetError> {
+        let output = Command::new(IP_BIN)
+            .env("LC_ALL", "C")
+            .args(argv)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success()
+            || stderr.contains("Cannot assign requested address")
+            || stderr.contains("Cannot find device")
+        {
+            return Ok(());
+        }
+        Err(HostNetError::Address(format!(
+            "{IP_BIN} {} exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            stderr.trim()
+        )))
     }
 
     fn run_resolvectl(argv: &[String]) -> Result<(), HostNetError> {
@@ -1581,6 +1673,14 @@ mod imp {
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
             run_ip_rule_del(argv)
         }
+
+        fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
+            run_ip(&addr_replace_argv(if_name, net))
+        }
+
+        fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
+            run_ip_addr_del(&addr_del_argv(if_name, net))
+        }
     }
 
     impl HostNet for LinuxHostNet {
@@ -1597,7 +1697,7 @@ mod imp {
             }
             let result = self.apply_routes_with(routes, v6, &SystemIp);
             #[cfg(target_os = "linux")]
-            if !matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+            if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                 self.firewall.restore(&previous);
             }
             result
@@ -2437,6 +2537,8 @@ mod tests {
         fail_route_del: std::cell::Cell<Option<&'static str>>,
         fail_throw: Option<&'static str>,
         fail_throw_del: Option<&'static str>,
+        fail_addr_add: std::cell::Cell<bool>,
+        fail_addr_del: std::cell::Cell<bool>,
         table_dump: &'static [u8],
         /// Model of table 52: prefix -> `"unicast"` (a TUN route) or `"throw"`. Each successful
         /// add replaces the entry, as `ip route replace` does; a successful delete removes only
@@ -2606,6 +2708,26 @@ mod tests {
                 return Err(HostNetError::Route("operation not permitted".into()));
             }
             self.set52("52", net, None, "throw");
+            Ok(())
+        }
+
+        fn addr_add(&self, iface: &str, net: &IpNet) -> Result<(), HostNetError> {
+            self.log
+                .borrow_mut()
+                .push(format!("addr-add {iface} {net}"));
+            if self.fail_addr_add.get() {
+                return Err(HostNetError::Route("no buffer space".into()));
+            }
+            Ok(())
+        }
+
+        fn addr_del(&self, iface: &str, net: &IpNet) -> Result<(), HostNetError> {
+            self.log
+                .borrow_mut()
+                .push(format!("addr-del {iface} {net}"));
+            if self.fail_addr_del.get() {
+                return Err(HostNetError::Route("operation not permitted".into()));
+            }
             Ok(())
         }
 
@@ -3218,6 +3340,113 @@ mod tests {
         let log = fake.take();
         assert_eq!(log[..2], ["claim", "throw-del 192.168.9.0/24"]);
         assert!(log.contains(&"route-add tun0 0.0.0.0/1 table 52".to_owned()));
+    }
+
+    fn v6_node(addr: &str) -> HostRoutes {
+        HostRoutes {
+            self_v6: Some(format!("{addr}/128").parse().unwrap()),
+            ..exit_routes()
+        }
+    }
+
+    /// The node's own IPv6 address goes on the TUN with the IPv6 routes, once; a new address goes
+    /// on before the old one comes off; the teardown takes it off (Go v1.106.0
+    /// router_linux.go:483-500,1001-1052).
+    #[test]
+    fn the_nodes_ipv6_address_is_on_the_tun() {
+        let fake = FakeIp {
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        let addr_calls = |fake: &FakeIp| -> Vec<String> {
+            let log = fake.take();
+            log.into_iter().filter(|c| c.starts_with("addr")).collect()
+        };
+        let mut host = LinuxHostNet::new();
+        let (one, two) = (v6_node("fd7a::1"), v6_node("fd7a::2"));
+        host.apply_routes_with(&one, true, &fake).unwrap();
+        assert_eq!(addr_calls(&fake), ["addr-add tun0 fd7a::1/128"]);
+        host.apply_routes_with(&one, true, &fake).unwrap();
+        assert!(fake.take().is_empty(), "nothing changed");
+
+        host.apply_routes_with(&two, true, &fake).unwrap();
+        assert_eq!(
+            addr_calls(&fake),
+            ["addr-add tun0 fd7a::2/128", "addr-del tun0 fd7a::1/128"]
+        );
+
+        // IPv6 goes off on the TUN, which drops the address, and on again.
+        host.apply_routes_with(&two, false, &fake).unwrap();
+        assert!(addr_calls(&fake).is_empty());
+        host.apply_routes_with(&two, true, &fake).unwrap();
+        assert_eq!(addr_calls(&fake), ["addr-add tun0 fd7a::2/128"]);
+
+        fake.teardown(&mut host);
+        assert_eq!(addr_calls(&fake), ["addr-del tun0 fd7a::2/128"]);
+    }
+
+    /// No address where the IPv6 routes stay out: IPv6 off on the TUN, or no IPv6 policy routing.
+    #[test]
+    fn no_ipv6_address_without_ipv6_routes() {
+        for (usable, policy_v6) in [(false, true), (true, false)] {
+            let fake = FakeIp {
+                policy_v6,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            LinuxHostNet::new()
+                .apply_routes_with(&v6_node("fd7a::1"), usable, &fake)
+                .unwrap();
+            let log = fake.take();
+            assert!(!log.iter().any(|c| c.starts_with("addr")), "{log:?}");
+        }
+    }
+
+    /// A refused address is reported and tried again, and does not take the routes out. An address
+    /// that cannot be deleted stays tracked.
+    #[test]
+    fn a_refused_ipv6_address_keeps_the_routes() {
+        let fake = FakeIp {
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        fake.fail_addr_add.set(true);
+        let mut host = LinuxHostNet::new();
+        let one = v6_node("fd7a::1");
+        let error = host.apply_routes_with(&one, true, &fake).unwrap_err();
+        assert!(matches!(error, HostNetError::Address(_)), "{error}");
+        assert!(error.routes_in_place());
+        assert_eq!(fake.kernel_entry("::/1"), Some("unicast"));
+        fake.take();
+
+        fake.fail_addr_add.set(false);
+        host.apply_routes_with(&one, true, &fake).unwrap();
+        assert_eq!(fake.take(), ["addr-add tun0 fd7a::1/128"]);
+
+        fake.fail_addr_del.set(true);
+        let error = host
+            .apply_routes_with(&exit_routes(), true, &fake)
+            .unwrap_err();
+        assert!(matches!(error, HostNetError::Address(_)), "{error}");
+        fake.fail_addr_del.set(false);
+        fake.take();
+        host.apply_routes_with(&exit_routes(), true, &fake).unwrap();
+        assert_eq!(fake.take(), ["addr-del tun0 fd7a::1/128"]);
+    }
+
+    #[test]
+    fn addr_argv_exact() {
+        let net: IpNet = "fd7a:115c:a1e0::1/128".parse().unwrap();
+        assert_eq!(
+            addr_replace_argv("tailscale0", &net).join(" "),
+            "-6 addr replace fd7a:115c:a1e0::1/128 dev tailscale0"
+        );
+        assert_eq!(
+            addr_del_argv("tailscale0", &net).join(" "),
+            "-6 addr del fd7a:115c:a1e0::1/128 dev tailscale0"
+        );
     }
 
     /// IPv6 enabled on the TUN after the first apply: the IPv6 rules join the IPv4 ones, which
