@@ -3,24 +3,28 @@
 //! Shells out to the system `route(8)` and `scutil(8)` binaries, mirroring Go
 //! `tailscaled`'s `router_darwin`. No new crate dependencies: pure `std`.
 //!
-//! Route programming uses the `-interface` form (point-to-point on the TUN);
-//! DNS programming writes a `State:/Network/Service/tailscale-rs/DNS`
-//! dictionary via `scutil`. All argv/script construction is factored into pure
-//! free functions ([`route_add_argv`], [`route_del_argv`],
-//! [`scutil_set_script`], [`scutil_teardown_script`]) so they can be unit-tested
-//! without root.
+//! Route programming uses the `-interface` form (point-to-point on the TUN).
+//! DNS follows Go v1.106.0 `net/dns/manager_darwin.go`: split DNS is one file per match domain
+//! in `/etc/resolver` (see `resolver(5)`), and a primary resolver is a
+//! `State:/Network/Service/tailscale-rs/DNS` dictionary set with `scutil`. All argv/script
+//! construction is factored into pure free functions ([`route_add_argv`], [`route_del_argv`],
+//! [`scutil_set_script`], [`scutil_teardown_script`]), and the resolver directory and the
+//! `scutil` runner are parameters, so tests need no root and touch no system state.
 
 use core::net::Ipv4Addr;
 use std::{
-    io::Write as _,
+    collections::BTreeMap,
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
 use ipnet::IpNet;
 
 use crate::{
-    HostDns, HostNet, HostNetError, HostRoutes, is_tailnet_reverse_zone, linux::InstalledRoutes,
-    primary_and_domains, valid_dns_name,
+    HostDns, HostNet, HostNetError, HostRoutes, linux::InstalledRoutes, primary_and_domains,
+    valid_dns_name,
 };
 
 /// `route(8)` binary path. On macOS `route(8)` lives in `/sbin` (NOT `/usr/sbin`, which is the
@@ -32,62 +36,231 @@ const ROUTE_BIN: &str = "/sbin/route";
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 /// SCDynamicStore DNS key owned by this fork.
 const DNS_KEY: &str = "State:/Network/Service/tailscale-rs/DNS";
+/// Where macOS reads one resolver configuration per domain (`resolver(5)`).
+#[cfg(target_os = "macos")]
+const RESOLVER_DIR: &str = "/etc/resolver";
+/// First line of every resolver file this crate writes. A file without it belongs to someone else
+/// (an administrator, or Go's tailscaled with its `# Added by tailscaled`) and is never changed.
+const RESOLVER_FILE_HEADER: &str = "# Added by tailscale-rs\n";
+/// Made-up domain whose file only carries the search domains (Go `manager_darwin.go:91-107`).
+const SEARCH_FILE: &str = "search.tailscale";
+/// Written first, then renamed onto the real name. The leading dot keeps it apart from every
+/// name [`valid_dns_name`] accepts.
+const TEMP_FILE: &str = ".tailscale-rs.tmp";
 
 /// macOS host-networking implementation.
 ///
-/// Tracks exactly what it installed so [`HostNet::teardown`] (and
-/// rollback-on-partial-failure) reverses precisely that and nothing else.
+/// Routes are tracked, so [`HostNet::teardown`] (and rollback-on-partial-failure) reverses exactly
+/// what was installed. DNS state is recognised on the host itself, by [`DNS_KEY`] and
+/// [`RESOLVER_FILE_HEADER`], so what a crashed process left behind is removed too.
 pub(crate) struct MacOsHostNet {
     /// Route prefixes currently installed in the host FIB by this instance.
     installed_routes: InstalledRoutes,
-    /// Whether a `scutil` DNS dictionary key is currently installed.
-    dns_set: bool,
+    /// [`RESOLVER_DIR`], except in tests.
+    resolver_dir: PathBuf,
+}
+
+/// What is at a path in the resolver directory.
+enum ResolverFile {
+    Absent,
+    /// A regular file that starts with [`RESOLVER_FILE_HEADER`].
+    Ours(Vec<u8>),
+    /// Anything else, symlinks included.
+    Foreign,
+}
+
+impl ResolverFile {
+    fn at(path: &Path) -> io::Result<Self> {
+        let read = || -> io::Result<Self> {
+            // Does not follow a symlink.
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Ok(Self::Foreign);
+            }
+            let contents = fs::read(path)?;
+            Ok(if contents.starts_with(RESOLVER_FILE_HEADER.as_bytes()) {
+                Self::Ours(contents)
+            } else {
+                Self::Foreign
+            })
+        };
+        match read() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::Absent),
+            other => other,
+        }
+    }
 }
 
 impl MacOsHostNet {
-    /// Construct an empty instance that has installed nothing yet.
+    /// Construct an instance that has installed nothing yet. Touches no system state.
+    #[cfg(target_os = "macos")]
     pub(crate) fn new() -> Self {
+        Self::with_resolver_dir(RESOLVER_DIR.into())
+    }
+
+    fn with_resolver_dir(resolver_dir: PathBuf) -> Self {
         Self {
             installed_routes: InstalledRoutes::default(),
-            dns_set: false,
+            resolver_dir,
         }
     }
 
+    /// Remove the primary resolver and every resolver file of ours, also those of an earlier
+    /// process.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clean_up_dns(&self) -> Result<(), HostNetError> {
+        self.remove_dns(&mut run_scutil)
+    }
+
+    /// Go `manager_darwin.go:60-122`. Only an explicit root entry installs a primary resolver.
+    /// Everything else is written as files that each cover one domain, so split DNS can never
+    /// become a resolver for every name.
+    ///
+    /// The domains come from the untrusted control server and end up in file names, resolver files
+    /// and a newline-delimited `scutil` script. All of them are checked ([`valid_dns_name`]) before
+    /// anything is changed. A later failure removes all our DNS settings.
     fn apply_dns_with(
-        &mut self,
+        &self,
         dns: &HostDns,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
-        // Go net/dns/manager_darwin.go:61-70,123. An empty scope withdraws:
-        // only an explicit root entry installs a primary resolver.
-        let remove = dns.is_withdrawal();
-        let script = if remove {
-            if !self.dns_set {
-                return Ok(());
-            }
-            scutil_teardown_script()
-        } else {
-            scutil_set_script(&dns.nameservers, &dns.search_domains, &dns.match_domains)?
-        };
-        match run(&script).and_then(|out| check_scutil(out, remove)) {
-            Ok(()) => {
-                self.dns_set = !remove;
-                Ok(())
-            }
-            // A failed removal may have left the key: keep ownership so a retry removes it.
-            Err(e) if remove => Err(e),
-            Err(e) => {
-                // scutil keeps going past a rejected verb, so a failed install can still have
-                // set the key, possibly without its SupplementalMatchDomains (a global
-                // resolver). Remove it now. If that fails too, keep ownership so withdrawal or
-                // teardown retries the removal instead of leaving the key untracked.
-                self.dns_set = run(&scutil_teardown_script())
-                    .and_then(|out| check_scutil(out, true))
-                    .is_err();
-                Err(e)
+        if dns.is_withdrawal() {
+            return self.remove_dns(&mut run);
+        }
+        let (primary, match_domains) = primary_and_domains(&dns.match_domains);
+        for d in match_domains.iter().chain(&dns.search_domains) {
+            if !valid_dns_name(d) {
+                return Err(HostNetError::Dns(format!("invalid DNS domain: {d:?}")));
             }
         }
+        let result = if primary {
+            run(&scutil_set_script(&dns.nameservers, &dns.search_domains))
+                .and_then(|out| check_scutil(out, false))
+                .and_then(|()| self.remove_resolver_files(|_| false))
+        } else {
+            remove_primary(&mut run).and_then(|()| self.write_resolver_files(dns, &match_domains))
+        };
+        if result.is_err()
+            && let Err(e) = self.remove_dns(&mut run)
+        {
+            tracing::warn!(error = %e, "could not remove the DNS settings of a failed apply");
+        }
+        result
     }
+
+    /// Remove all our DNS settings. A failure to remove one kind does not keep the other.
+    fn remove_dns(
+        &self,
+        run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let primary = remove_primary(run);
+        let files = self.remove_resolver_files(|_| false);
+        primary.and(files)
+    }
+
+    /// Write one file per match domain, plus one for the search domains, and remove our files for
+    /// other domains (Go `manager_darwin.go:71-122`). Names are lowercased: the file system
+    /// ignores case, so two spellings of a domain are one file.
+    fn write_resolver_files(
+        &self,
+        dns: &HostDns,
+        match_domains: &[String],
+    ) -> Result<(), HostNetError> {
+        let mut files = BTreeMap::new();
+        if !dns.search_domains.is_empty() {
+            files.insert(
+                SEARCH_FILE.to_owned(),
+                format!(
+                    "{RESOLVER_FILE_HEADER}search {}\n",
+                    dns.search_domains.join(" ")
+                ),
+            );
+        }
+        let mut resolver = RESOLVER_FILE_HEADER.to_owned();
+        for ip in &dns.nameservers {
+            resolver.push_str(&format!("nameserver {ip}\n"));
+        }
+        for domain in match_domains {
+            files.insert(domain.to_ascii_lowercase(), resolver.clone());
+        }
+
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o755);
+        dir.create(&self.resolver_dir)?;
+        for (name, contents) in &files {
+            self.write_resolver_file(name, contents)?;
+        }
+        self.remove_resolver_files(|name| files.contains_key(&name.to_ascii_lowercase()))
+    }
+
+    /// Put `contents` at `name` in one step: a new file is renamed into place, and neither the
+    /// exclusive create nor the rename follows a symlink. Something at `name` that is not ours
+    /// stays, and its domain keeps the resolver the administrator gave it (Go overwrites it).
+    fn write_resolver_file(&self, name: &str, contents: &str) -> Result<(), HostNetError> {
+        let path = self.resolver_dir.join(name);
+        match ResolverFile::at(&path)? {
+            ResolverFile::Ours(current) if current == contents.as_bytes() => return Ok(()),
+            ResolverFile::Ours(_) | ResolverFile::Absent => {}
+            ResolverFile::Foreign => {
+                tracing::warn!(path = %path.display(), "keeping a resolver file that is not ours");
+                return Ok(());
+            }
+        }
+        let temp = self.resolver_dir.join(TEMP_FILE);
+        remove_if_present(&temp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+        let written = options
+            .open(&temp)
+            .and_then(|mut file| file.write_all(contents.as_bytes()))
+            .and_then(|()| fs::rename(&temp, &path));
+        if written.is_err() {
+            // Best effort: the rollback and the next write remove it too.
+            drop(fs::remove_file(&temp));
+        }
+        Ok(written?)
+    }
+
+    /// Remove every resolver file of ours whose name `keep` does not accept
+    /// (Go `manager_darwin.go:258-297`). One that cannot be removed does not keep the others; the
+    /// first error is returned.
+    fn remove_resolver_files(&self, keep: impl Fn(&str) -> bool) -> Result<(), HostNetError> {
+        let entries = match fs::read_dir(&self.resolver_dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        let remove = |entry: io::Result<fs::DirEntry>| {
+            let entry = entry?;
+            let (name, path) = (entry.file_name(), entry.path());
+            let ours = name == TEMP_FILE
+                || (!name.to_str().is_some_and(&keep)
+                    && matches!(ResolverFile::at(&path)?, ResolverFile::Ours(_)));
+            if ours {
+                remove_if_present(&path)
+            } else {
+                Ok(())
+            }
+        };
+        Ok(entries.map(remove).fold(Ok(()), io::Result::and)?)
+    }
+}
+
+/// Delete the file (or symlink) at `path`; a missing one is fine.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Remove the primary resolver, if there is one (Go `manager_darwin.go:169-180`).
+fn remove_primary(
+    run: &mut impl FnMut(&str) -> Result<Output, HostNetError>,
+) -> Result<(), HostNetError> {
+    run(&scutil_teardown_script()).and_then(|out| check_scutil(out, true))
 }
 
 /// Family flag for macOS `route(8)` (Go v1.106.0 `wgengine/router/osrouter/router_userspace_bsd.go:96-101`).
@@ -124,98 +297,33 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     ]
 }
 
-/// Whether `scutil` takes `domains` as the values of one `d.add` line. It refuses more than 99
-/// values ("too many arguments"), and silently cuts a line off at about 2048 bytes.
-fn fits_scutil(domains: &[&str]) -> bool {
-    const MAX_VALUES: usize = 99;
-    /// Leaves room on the line for the verb and the key.
-    const MAX_BYTES: usize = 1900;
-    domains.len() <= MAX_VALUES && domains.iter().map(|d| d.len() + 1).sum::<usize>() <= MAX_BYTES
-}
-
-/// Build the `scutil` script that installs the DNS dictionary.
+/// Build the `scutil` script that installs the primary resolver, with its search domains
+/// (Go `manager_darwin.go:130-167`).
 ///
-/// A primary resolver (a [`PRIMARY_RESOLVER_DOMAIN`](crate::PRIMARY_RESOLVER_DOMAIN) match entry)
-/// keeps `search_domains` as its search domains. Split DNS scopes the resolver to the search
-/// domains and the match domains together, as before the two were separate. `scutil` limits that
-/// list ([`fits_scutil`]), so the 65 tailnet reverse zones are left out when it is too long. Go
-/// writes one `/etc/resolver` file per domain instead (v1.106.0
-/// `net/dns/manager_darwin.go:71-122`), which has no such limit. A scope that holds only reverse
-/// zones never becomes an empty one: that would install a resolver for every name.
-///
-/// The domains originate from the untrusted control server and are
-/// interpolated into a newline-delimited `scutil` interpreter script, so each is
-/// validated as a strict DNS name first ([`valid_dns_name`]). A domain
-/// containing a newline could otherwise inject an arbitrary `scutil` verb (e.g.
-/// repoint the system global resolver) — this is the host-side anti-leak
-/// chokepoint, so it fails closed (`Err(Dns)`) on any invalid domain rather than
-/// feeding the interpreter attacker-shaped input. `nameservers` are
-/// `Ipv4Addr`-typed and thus structurally safe.
-///
-/// # Panics
-///
-/// Empty `nameservers` require removing the dictionary instead of setting it.
-pub(crate) fn scutil_set_script(
-    nameservers: &[Ipv4Addr],
-    search_domains: &[String],
-    match_domains: &[String],
-) -> Result<String, HostNetError> {
-    debug_assert!(
-        !nameservers.is_empty(),
-        "scutil_set_script must not be called with empty nameservers"
-    );
+/// `search_domains` must have passed [`valid_dns_name`]: one with a newline could otherwise add
+/// a `scutil` verb of its own.
+fn scutil_set_script(nameservers: &[Ipv4Addr], search_domains: &[String]) -> String {
     let servers = nameservers
         .iter()
         .map(Ipv4Addr::to_string)
         .collect::<Vec<_>>()
         .join(" ");
-    let mut script = String::new();
-    script.push_str("open\n");
-    script.push_str("d.init\n");
-    let (primary, matches) = primary_and_domains(match_domains);
-    for d in matches.iter().chain(search_domains) {
-        if !valid_dns_name(d) {
-            return Err(HostNetError::Dns(format!("invalid match domain: {d:?}")));
-        }
+    let mut script = format!(
+        "open\n\
+         d.init\n\
+         d.add SearchOrder # 100000\n\
+         d.add ServerAddresses * {servers}\n"
+    );
+    // An empty SupplementalMatchDomains entry makes this a default resolver.
+    script.push_str("d.add SupplementalMatchDomains * \"\"\n");
+    if !search_domains.is_empty() {
+        script.push_str(&format!(
+            "d.add SearchDomains * {}\n",
+            search_domains.join(" ")
+        ));
     }
-    let domains = if primary {
-        search_domains.join(" ")
-    } else {
-        let mut scope: Vec<&str> = Vec::new();
-        for d in search_domains.iter().chain(&matches) {
-            if !scope.contains(&d.as_str()) {
-                scope.push(d);
-            }
-        }
-        if !fits_scutil(&scope) {
-            scope.retain(|d| {
-                !is_tailnet_reverse_zone(d) || search_domains.iter().any(|search| search == d)
-            });
-            if scope.is_empty() {
-                return Err(HostNetError::Dns("too many match domains".into()));
-            }
-        }
-        scope.join(" ")
-    };
-    if primary {
-        // Go v1.106.0 net/dns/manager_darwin.go:135-158: a default resolver
-        // with the search domains kept.
-        script.push_str("d.add SearchOrder # 100000\n");
-        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
-        // An empty SupplementalMatchDomains entry makes this a default resolver.
-        script.push_str("d.add SupplementalMatchDomains * \"\"\n");
-        if !domains.is_empty() {
-            script.push_str(&format!("d.add SearchDomains * {domains}\n"));
-        }
-    } else {
-        script.push_str(&format!("d.add ServerAddresses * {servers}\n"));
-        if !domains.is_empty() {
-            script.push_str(&format!("d.add SupplementalMatchDomains * {domains}\n"));
-        }
-    }
-    script.push_str(&format!("set {DNS_KEY}\n"));
-    script.push_str("quit\n");
-    Ok(script)
+    script.push_str(&format!("set {DNS_KEY}\nquit\n"));
+    script
 }
 
 /// Build the `scutil` script that removes the DNS dictionary on teardown.
@@ -321,7 +429,7 @@ impl HostNet for MacOsHostNet {
             .teardown(|iface, net| run_route(&route_del_argv(iface, net), true));
 
         if let Err(e) = self.apply_dns(&HostDns::default()) {
-            tracing::debug!(error = %e, "ignoring scutil DNS teardown failure");
+            tracing::warn!(error = %e, "could not remove the host DNS settings");
         }
     }
 }
@@ -359,66 +467,79 @@ mod tests {
         assert!(check_route(&add_iface_named_delete, false, true, missing).is_err());
     }
 
-    fn scoped_dns() -> HostDns {
+    /// A resolver directory under the system's temporary directory, removed on drop.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("ts-resolver-{}-{n}", std::process::id()));
+            drop(fs::remove_dir_all(&root));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn resolver_dir(&self) -> PathBuf {
+            self.0.join("resolver")
+        }
+
+        fn host(&self) -> MacOsHostNet {
+            MacOsHostNet::with_resolver_dir(self.resolver_dir())
+        }
+
+        /// Put a file in the resolver directory, as someone else or an earlier process.
+        fn put(&self, name: &str, contents: &str) {
+            fs::create_dir_all(self.resolver_dir()).unwrap();
+            fs::write(self.resolver_dir().join(name), contents).unwrap();
+        }
+
+        /// Every file in the resolver directory with its contents.
+        fn files(&self) -> BTreeMap<String, String> {
+            let Ok(entries) = fs::read_dir(self.resolver_dir()) else {
+                return BTreeMap::new();
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let contents = fs::read_to_string(entry.path()).unwrap();
+                    (entry.file_name().into_string().unwrap(), contents)
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    const OURS: &str = "# Added by tailscale-rs\nnameserver 100.100.100.100\n";
+    const ADMIN: &str = "# not ours\nnameserver 192.0.2.1\n";
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    fn dns(search_domains: &[&str], match_domains: &[&str]) -> HostDns {
         HostDns {
             if_name: "utun9".into(),
             nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
-            search_domains: vec!["corp.example".into()],
-            match_domains: vec![],
+            search_domains: owned(search_domains),
+            match_domains: owned(match_domains),
         }
     }
 
-    fn split_scope(search_domains: &[String], match_domains: &[String]) -> Vec<String> {
-        let script = scutil_set_script(
-            &[Ipv4Addr::new(100, 100, 100, 100)],
-            search_domains,
-            match_domains,
-        )
-        .unwrap();
-        let (_, scope) = script
-            .split_once("d.add SupplementalMatchDomains * ")
-            .expect("a split resolver is always scoped");
-        let (scope, _) = scope.split_once('\n').unwrap();
-        scope.split(' ').map(str::to_owned).collect()
+    fn primary() -> HostDns {
+        dns(&["corp.example"], &[crate::PRIMARY_RESOLVER_DOMAIN])
     }
 
-    // Split DNS scopes the resolver to the search and match domains together, each once.
-    #[test]
-    fn split_dns_scopes_search_and_match_domains_with_reverse_zones() {
-        let zones = crate::tailnet_reverse_zones();
-        let mut match_domains = vec!["routed.example".to_owned(), "corp.example".to_owned()];
-        match_domains.extend(zones.clone());
-        let mut want = vec!["corp.example".to_owned(), "routed.example".to_owned()];
-        want.extend(zones);
-        assert_eq!(
-            split_scope(&["corp.example".to_owned()], &match_domains),
-            want
-        );
-    }
-
-    // scutil refuses more than 99 values and cuts a long line off, so the tailnet reverse zones
-    // are the ones to go. An explicit search domain or reverse route stays.
-    #[test]
-    fn split_dns_drops_reverse_zones_when_scutil_would_not_take_them() {
-        let zones = crate::tailnet_reverse_zones();
-        let many = (0..35).map(|n| format!("d{n}.example")).collect::<Vec<_>>();
-        let long = (0..12)
-            .map(|n| format!("{n}{}.example", "x".repeat(50)))
-            .collect::<Vec<_>>();
-        for names in [many, long] {
-            let mut own = names;
-            own.push("10.in-addr.arpa".to_owned());
-            let mut match_domains = own.clone();
-            match_domains.extend(zones.clone());
-            assert_eq!(split_scope(&[], &match_domains), own);
-        }
-    }
-
-    // A scope of reverse zones only must not become a resolver for every name.
-    #[test]
-    fn reverse_zones_alone_never_install_a_global_resolver() {
-        let zones = crate::tailnet_reverse_zones();
-        assert_eq!(split_scope(&[], &zones), zones);
+    fn files(expected: &[(&str, &str)]) -> BTreeMap<String, String> {
+        expected
+            .iter()
+            .map(|(name, contents)| ((*name).to_owned(), (*contents).to_owned()))
+            .collect()
     }
 
     fn output(stdout: &str, stderr: &str) -> Output {
@@ -429,144 +550,357 @@ mod tests {
         }
     }
 
-    // Go net/dns/manager_darwin.go:61-70,123,176-180.
-    #[test]
-    fn empty_dns_removes_owned_key_once() {
-        check_withdrawal(HostDns::default());
+    /// A `scutil` that has no key of ours and accepts everything.
+    fn no_key(script: &str) -> Result<Output, HostNetError> {
+        Ok(output(
+            if script == scutil_teardown_script() {
+                "No such key\n"
+            } else {
+                ""
+            },
+            "",
+        ))
     }
 
-    #[test]
-    fn empty_scope_with_nameservers_withdraws_dns() {
-        check_withdrawal(HostDns {
-            search_domains: vec![],
-            match_domains: vec![],
-            ..scoped_dns()
-        });
+    /// Apply `dns` and return the scripts `scutil` got.
+    fn apply(host: &MacOsHostNet, dns: &HostDns) -> Vec<String> {
+        let mut scripts = Vec::new();
+        host.apply_dns_with(dns, |script| {
+            scripts.push(script.to_owned());
+            no_key(script)
+        })
+        .unwrap();
+        scripts
     }
 
-    // Go v1.106.0 net/dns/manager_darwin.go:61-67,135-158. The root entry
-    // installs a default resolver that keeps the search domains; split DNS
-    // replaces it, and an empty config removes the key.
+    // Go net/dns/manager_darwin_test.go TestSetDNS.
     #[test]
-    fn primary_dns_installs_default_resolver_with_search_domains() {
-        let primary = HostDns {
-            match_domains: vec![crate::PRIMARY_RESOLVER_DOMAIN.into()],
-            ..scoped_dns()
-        };
-        let mut host = MacOsHostNet::new();
-        let mut calls = Vec::new();
-        for dns in [&primary, &scoped_dns(), &HostDns::default()] {
-            host.apply_dns_with(dns, |script| {
-                calls.push(script.to_owned());
-                Ok(output("", ""))
-            })
-            .unwrap();
-        }
+    fn split_dns_writes_one_file_per_match_domain_and_one_for_search() {
+        let dir = TestDir::new();
+        let host = dir.host();
+        apply(&host, &dns(&[], &["example.com", "ts.net"]));
         assert_eq!(
-            calls,
-            [
-                "open\n\
-                 d.init\n\
-                 d.add SearchOrder # 100000\n\
-                 d.add ServerAddresses * 100.100.100.100\n\
-                 d.add SupplementalMatchDomains * \"\"\n\
-                 d.add SearchDomains * corp.example\n\
-                 set State:/Network/Service/tailscale-rs/DNS\n\
-                 quit\n"
-                    .to_owned(),
-                "open\n\
-                 d.init\n\
-                 d.add ServerAddresses * 100.100.100.100\n\
-                 d.add SupplementalMatchDomains * corp.example\n\
-                 set State:/Network/Service/tailscale-rs/DNS\n\
-                 quit\n"
-                    .to_owned(),
-                scutil_teardown_script(),
-            ]
+            dir.files(),
+            files(&[("example.com", OURS), ("ts.net", OURS)])
         );
-        assert!(!host.dns_set);
+
+        // The search domains only expand bare names. The domain that is gone loses its file.
+        apply(&host, &dns(&["tail1.ts.net", "corp.example"], &["ts.net"]));
+        assert_eq!(
+            dir.files(),
+            files(&[
+                (
+                    "search.tailscale",
+                    "# Added by tailscale-rs\nsearch tail1.ts.net corp.example\n"
+                ),
+                ("ts.net", OURS),
+            ])
+        );
     }
 
-    fn check_withdrawal(empty: HostDns) {
-        let mut host = MacOsHostNet::new();
-        host.apply_dns_with(&scoped_dns(), |_| Ok(output("", "")))
-            .unwrap();
-        let mut calls = Vec::new();
-        for _ in 0..2 {
-            host.apply_dns_with(&empty, |script| {
-                calls.push(script.to_owned());
-                Ok(output("No such key\n", ""))
-            })
-            .unwrap();
-        }
-        assert_eq!(calls, [scutil_teardown_script()]);
-        assert!(!host.dns_set);
-    }
-
-    // Go net/dns/manager_darwin.go:159-166,191-198.
+    // scutil takes at most 99 values, so before the files a longer list lost the reverse zones.
     #[test]
-    fn scutil_errors_on_either_stream_fail_even_on_zero_exit() {
+    fn split_dns_keeps_every_reverse_zone_next_to_many_domains() {
+        let dir = TestDir::new();
+        let mut config = dns(&[], &[]);
+        config.match_domains = (0..200).map(|n| format!("d{n}.example")).collect();
+        config.match_domains.extend(crate::tailnet_reverse_zones());
+        apply(&dir.host(), &config);
+        let written: Vec<_> = dir.files().into_keys().collect();
+        let mut want = config.match_domains;
+        want.sort();
+        assert_eq!(written, want);
+    }
+
+    // Split DNS never sets the scutil key, whatever its scope holds, so it cannot turn into a
+    // resolver for every name.
+    #[test]
+    fn split_dns_never_installs_a_primary_resolver() {
+        let mut zones = dns(&[], &[]);
+        zones.match_domains = crate::tailnet_reverse_zones();
+        for config in [zones, dns(&["corp.example"], &[]), dns(&[], &["ts.net"])] {
+            let dir = TestDir::new();
+            // It only removes a primary resolver (Go TestSetDNSSplitRemovesGlobal).
+            assert_eq!(apply(&dir.host(), &config), [scutil_teardown_script()]);
+        }
+        // A search domain alone gets no nameserver at all.
+        let dir = TestDir::new();
+        apply(&dir.host(), &dns(&["corp.example"], &[]));
+        assert_eq!(
+            dir.files(),
+            files(&[(
+                "search.tailscale",
+                "# Added by tailscale-rs\nsearch corp.example\n"
+            )])
+        );
+    }
+
+    // Go TestSetDNSGlobal.
+    #[test]
+    fn primary_dns_sets_the_key_and_removes_the_split_files() {
+        let dir = TestDir::new();
+        let host = dir.host();
+        apply(&host, &dns(&["corp.example"], &["ts.net"]));
+        dir.put("other.example", ADMIN);
+        assert_eq!(
+            apply(&host, &primary()),
+            ["open\n\
+              d.init\n\
+              d.add SearchOrder # 100000\n\
+              d.add ServerAddresses * 100.100.100.100\n\
+              d.add SupplementalMatchDomains * \"\"\n\
+              d.add SearchDomains * corp.example\n\
+              set State:/Network/Service/tailscale-rs/DNS\n\
+              quit\n"]
+        );
+        assert_eq!(dir.files(), files(&[("other.example", ADMIN)]));
+    }
+
+    // Shutdown, and the next start after a crash: a fresh instance removes what an earlier process
+    // left, half-written file included, and nothing else (Go TestRemoveResolverFiles).
+    #[test]
+    fn withdrawal_removes_only_our_settings_even_from_another_process() {
+        let mut no_nameservers = dns(&["corp.example"], &["ts.net"]);
+        no_nameservers.nameservers.clear();
+        for empty in [HostDns::default(), dns(&[], &[]), no_nameservers] {
+            let dir = TestDir::new();
+            let go = "# Added by tailscaled\nnameserver 100.100.100.100\n";
+            dir.put("ts.net", OURS);
+            dir.put("search.tailscale", OURS);
+            dir.put(TEMP_FILE, "# Add");
+            dir.put("admin.example", ADMIN);
+            dir.put("go.example", go);
+            dir.put("empty.example", "");
+            assert_eq!(apply(&dir.host(), &empty), [scutil_teardown_script()]);
+            assert_eq!(
+                dir.files(),
+                files(&[
+                    ("admin.example", ADMIN),
+                    ("empty.example", ""),
+                    ("go.example", go)
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn withdrawal_does_not_need_the_resolver_directory() {
+        let dir = TestDir::new();
+        apply(&dir.host(), &HostDns::default());
+        assert!(!dir.resolver_dir().exists());
+    }
+
+    #[test]
+    fn a_domain_with_an_administrators_file_keeps_it() {
+        let dir = TestDir::new();
+        dir.put("corp.example", ADMIN);
+        let host = dir.host();
+        apply(&host, &dns(&[], &["corp.example", "ts.net"]));
+        assert_eq!(
+            dir.files(),
+            files(&[("corp.example", ADMIN), ("ts.net", OURS)])
+        );
+    }
+
+    #[test]
+    fn a_changed_file_is_replaced_and_domain_case_does_not_matter() {
+        let dir = TestDir::new();
+        dir.put("ts.net", "# Added by tailscale-rs\nnameserver 192.0.2.7\n");
+        apply(&dir.host(), &dns(&[], &["TS.net", "ts.NET"]));
+        assert_eq!(dir.files(), files(&[("ts.net", OURS)]));
+    }
+
+    // Active Directory split DNS.
+    #[test]
+    fn a_domain_with_an_underscore_gets_its_file() {
+        let dir = TestDir::new();
+        apply(
+            &dir.host(),
+            &dns(&["_sites.corp.example"], &["_msdcs.corp.example"]),
+        );
+        assert_eq!(
+            dir.files(),
+            files(&[
+                ("_msdcs.corp.example", OURS),
+                (
+                    "search.tailscale",
+                    "# Added by tailscale-rs\nsearch _sites.corp.example\n"
+                ),
+            ])
+        );
+    }
+
+    // With the bad domains dropped, the good ones are applied. When the only match domain goes, no
+    // resolver is left: not a primary one, and no file with a nameserver.
+    #[test]
+    fn a_dropped_domain_leaves_the_others_and_no_wider_resolver() {
+        let dir = TestDir::new();
+        let host = dir.host();
+        let mut some = dns(&[], &["corp.example", "../evil", "ts.net"]);
+        assert_eq!(some.drop_invalid_domains(), ["../evil"]);
+        assert_eq!(apply(&host, &some), [scutil_teardown_script()]);
+        assert_eq!(
+            dir.files(),
+            files(&[("corp.example", OURS), ("ts.net", OURS)])
+        );
+
+        let search = "# Added by tailscale-rs\nsearch corp.example\n";
+        for (search_domains, left) in [
+            (&[][..], files(&[])),
+            (&["corp.example"], files(&[("search.tailscale", search)])),
+        ] {
+            let mut only = dns(search_domains, &["../evil"]);
+            assert_eq!(only.drop_invalid_domains(), ["../evil"]);
+            assert_eq!(apply(&host, &only), [scutil_teardown_script()]);
+            assert_eq!(dir.files(), left);
+        }
+    }
+
+    // Control names the domains. Go TestSetDNS_PathTraversal.
+    #[test]
+    fn a_hostile_domain_changes_nothing_in_or_outside_the_directory() {
+        for evil in [
+            "../evil",
+            "../../evil",
+            "sub/../../evil",
+            "/evil",
+            "a/evil",
+            "a\\evil",
+            "a:evil",
+            "..",
+            ".evil",
+            "evil.",
+            "a..evil",
+            "evil\0.example",
+            "",
+            TEMP_FILE,
+            "x\nnameserver 192.0.2.66",
+            "x\nd.add ServerAddresses * 192.0.2.66",
+        ] {
+            for config in [
+                dns(&[], &["ts.net", evil]),
+                dns(&[evil], &["ts.net"]),
+                dns(&[evil], &[crate::PRIMARY_RESOLVER_DOMAIN]),
+            ] {
+                let dir = TestDir::new();
+                dir.put("old.example", OURS);
+                let result = dir
+                    .host()
+                    .apply_dns_with(&config, |script| panic!("{evil:?} ran scutil: {script}"));
+                assert!(matches!(result, Err(HostNetError::Dns(_))), "{evil:?}");
+                assert_eq!(dir.files(), files(&[("old.example", OURS)]), "{evil:?}");
+                let around: Vec<_> = fs::read_dir(&dir.0)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(around, ["resolver"], "{evil:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_neither_followed_nor_removed() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new();
+        let target = dir.0.join("target");
+        fs::write(&target, OURS).unwrap();
+        fs::create_dir(dir.resolver_dir()).unwrap();
+        // One in the way of a domain, one in the way of the temporary file, one that is stale.
+        for name in ["corp.example", TEMP_FILE, "old.example"] {
+            symlink(&target, dir.resolver_dir().join(name)).unwrap();
+        }
+        let mut config = dns(&[], &["corp.example", "ts.net"]);
+        config.nameservers = vec![Ipv4Addr::new(192, 0, 2, 1)];
+        let host = dir.host();
+        apply(&host, &config);
+        apply(&host, &HostDns::default());
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), OURS);
+        let mut left: Vec<_> = fs::read_dir(dir.resolver_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["corp.example", "old.example"]);
+    }
+
+    // The new contents arrive by rename: a reader that has the old file open keeps the old
+    // contents and never sees a partial file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_replaced_not_rewritten() {
+        use std::{io::Read as _, os::unix::fs::PermissionsExt as _};
+        let old = "# Added by tailscale-rs\nnameserver 192.0.2.7\n";
+        let dir = TestDir::new();
+        dir.put("ts.net", old);
+        let path = dir.resolver_dir().join("ts.net");
+        let mut reader = fs::File::open(&path).unwrap();
+        apply(&dir.host(), &dns(&[], &["ts.net"]));
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, old);
+        assert_eq!(dir.files(), files(&[("ts.net", OURS)]));
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o133, 0, "nobody but root may write it: {mode:o}");
+    }
+
+    // scutil can fail with exit 0 and still have set the key (Go manager_darwin.go:159-166). The
+    // failed apply is rolled back.
+    #[test]
+    fn a_failed_primary_install_is_removed() {
         for (stdout, stderr) in [("No such key", ""), ("", "Access denied")] {
-            let mut host = MacOsHostNet::new();
-            let mut calls = Vec::new();
-            let err = host.apply_dns_with(&scoped_dns(), |script| {
-                calls.push(script.to_owned());
-                Ok(if calls.len() == 1 {
+            let dir = TestDir::new();
+            let host = dir.host();
+            apply(&host, &dns(&[], &["ts.net"]));
+            let mut scripts = Vec::new();
+            let result = host.apply_dns_with(&primary(), |script| {
+                scripts.push(script.to_owned());
+                Ok(if scripts.len() == 1 {
                     output(stdout, stderr)
                 } else {
                     output("", "")
                 })
             });
-            assert!(matches!(err, Err(HostNetError::Dns(_))));
-            // The failed install is rolled back, and only a clean rollback drops ownership.
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[1], scutil_teardown_script());
-            assert!(!host.dns_set);
+            assert!(matches!(result, Err(HostNetError::Dns(_))));
+            assert_eq!(scripts.len(), 2);
+            assert_eq!(scripts[1], scutil_teardown_script());
+            assert!(dir.files().is_empty());
         }
     }
 
-    // scutil rejects a verb (e.g. more than 99 SupplementalMatchDomains values) yet still runs
-    // `set` and exits 0. If the rollback fails too, the key may be installed: keep ownership so
-    // withdrawal and teardown still remove it.
     #[test]
-    fn failed_install_with_failed_rollback_keeps_ownership() {
-        let mut host = MacOsHostNet::new();
-        let err = host.apply_dns_with(&scoped_dns(), |_| Ok(output("d.add: too many values", "")));
-        assert!(matches!(err, Err(HostNetError::Dns(_))));
-        assert!(host.dns_set);
-
-        let mut calls = Vec::new();
-        host.apply_dns_with(&HostDns::default(), |script| {
-            calls.push(script.to_owned());
-            Ok(output("", ""))
-        })
-        .unwrap();
-        assert_eq!(calls, [scutil_teardown_script()]);
-        assert!(!host.dns_set);
+    fn a_failed_split_install_is_removed() {
+        let dir = TestDir::new();
+        dir.put("a.example", OURS);
+        // A directory in the way of the temporary file: the write fails.
+        fs::create_dir(dir.resolver_dir().join(TEMP_FILE)).unwrap();
+        let mut scripts = 0;
+        let result = dir
+            .host()
+            .apply_dns_with(&dns(&[], &["a.example", "b.example"]), |script| {
+                scripts += 1;
+                no_key(script)
+            });
+        assert!(matches!(result, Err(HostNetError::Io(_))));
+        assert_eq!(scripts, 2, "the rollback also removes the key");
+        assert!(!dir.resolver_dir().join("a.example").exists());
+        assert!(!dir.resolver_dir().join("b.example").exists());
     }
 
-    // A spawn failure before scutil ran is also rolled back; a failed rollback keeps ownership.
+    // A failed removal is an error, so the caller retries it, and the files still go.
     #[test]
-    fn failed_spawn_with_failed_rollback_keeps_ownership() {
-        let mut host = MacOsHostNet::new();
-        let err = host.apply_dns_with(&scoped_dns(), |_| {
-            Err(HostNetError::Dns("scutil stdin unavailable".into()))
-        });
-        assert!(matches!(err, Err(HostNetError::Dns(_))));
-        assert!(host.dns_set);
-    }
-
-    #[test]
-    fn scutil_failed_remove_can_be_retried() {
-        let mut host = MacOsHostNet::new();
-        host.apply_dns_with(&scoped_dns(), |_| Ok(output("", "")))
-            .unwrap();
-        let empty = HostDns::default();
-        let err = host.apply_dns_with(&empty, |_| Ok(output("Access denied", "")));
-        assert!(matches!(err, Err(HostNetError::Dns(_))));
-        assert!(host.dns_set);
-        host.apply_dns_with(&empty, |_| Ok(output("", ""))).unwrap();
-        assert!(!host.dns_set);
+    fn a_failed_key_removal_is_reported_and_can_be_retried() {
+        let dir = TestDir::new();
+        dir.put("ts.net", OURS);
+        let host = dir.host();
+        let result = host.apply_dns_with(&HostDns::default(), |_| Ok(output("Access denied", "")));
+        assert!(matches!(result, Err(HostNetError::Dns(_))));
+        assert!(dir.files().is_empty());
+        assert_eq!(
+            apply(&host, &HostDns::default()),
+            [scutil_teardown_script()]
+        );
     }
 
     #[test]
@@ -635,119 +969,10 @@ mod tests {
     }
 
     #[test]
-    fn scutil_set_script_with_match_domains() {
-        let script = scutil_set_script(
-            &[Ipv4Addr::new(100, 100, 100, 100)],
-            &[],
-            &["ts.net".to_owned(), "example.com".to_owned()],
-        )
-        .unwrap();
-        assert_eq!(
-            script,
-            "open\n\
-             d.init\n\
-             d.add ServerAddresses * 100.100.100.100\n\
-             d.add SupplementalMatchDomains * ts.net example.com\n\
-             set State:/Network/Service/tailscale-rs/DNS\n\
-             quit\n"
-        );
-    }
-
-    /// The script `scutil_set_script` produces with NO match domains is a `ServerAddresses`-only
-    /// dict — which macOS configd treats as the PRIMARY/GLOBAL resolver (it captures all host DNS).
-    /// `scutil_set_script` still produces it (it is a pure builder), but `apply_dns` now refuses to
-    /// CALL it with empty match domains (see `apply_dns_skips_when_no_match_domains`). A primary
-    /// resolver is only ever installed through the explicit root entry, in Go's shape (see
-    /// `primary_dns_installs_default_resolver_with_search_domains`). The test pins the shape so the
-    /// hazard is documented and a future caller that bypasses the guard is reminded what it would
-    /// emit.
-    #[test]
-    fn scutil_set_script_no_match_domains_omits_line() {
-        let script = scutil_set_script(
-            &[Ipv4Addr::new(100, 100, 100, 100), Ipv4Addr::new(8, 8, 8, 8)],
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            script,
-            "open\n\
-             d.init\n\
-             d.add ServerAddresses * 100.100.100.100 8.8.8.8\n\
-             set State:/Network/Service/tailscale-rs/DNS\n\
-             quit\n"
-        );
-        assert!(!script.contains("SupplementalMatchDomains"));
-    }
-
-    /// `apply_dns` must NOT install a resolver when there are no match domains: a `ServerAddresses`-
-    /// only dict would be the global/primary resolver (all host DNS captured), so with nothing to
-    /// scope to we install nothing (Go `manager_darwin.go` writes zero resolver files). This is the
-    /// host-side anti-leak invariant — the MagicDNS resolver is split-DNS only. We assert the
-    /// early-return: `dns_set` stays false and no `scutil` is run (the call returns `Ok` without
-    /// touching the system). With nameservers present but match domains empty, `apply_dns` returns
-    /// `Ok(())` and leaves `dns_set == false`.
-    #[test]
-    fn apply_dns_skips_when_no_match_domains() {
-        let dns = HostDns {
-            if_name: "utun9".to_owned(),
-            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
-            search_domains: vec![],
-            match_domains: vec![], // nothing to scope to
-        };
-        let mut host = MacOsHostNet::new();
-        host.apply_dns_with(&dns, |_| panic!("no key to remove"))
-            .expect("empty match domains is a clean no-op, not an error");
-        assert!(
-            !host.dns_set,
-            "no resolver installed when there is nothing to scope to (no global capture)"
-        );
-    }
-
-    #[test]
     fn scutil_teardown_script_exact() {
         assert_eq!(
             scutil_teardown_script(),
             "open\nremove State:/Network/Service/tailscale-rs/DNS\nquit\n"
         );
-    }
-
-    #[test]
-    fn scutil_set_script_rejects_injection_via_match_domain() {
-        // A newline in a control-supplied domain would otherwise inject a fresh
-        // scutil verb (e.g. repoint the global resolver). It must fail closed.
-        let evil = "x\nd.add ServerAddresses * 6.6.6.6\nset State:/Network/Global/DNS";
-        let err = scutil_set_script(
-            &[Ipv4Addr::new(100, 100, 100, 100)],
-            &[],
-            &[evil.to_owned()],
-        );
-        assert!(matches!(err, Err(HostNetError::Dns(_))));
-        let err = scutil_set_script(
-            &[Ipv4Addr::new(100, 100, 100, 100)],
-            &[evil.to_owned()],
-            &[],
-        );
-        assert!(matches!(err, Err(HostNetError::Dns(_))));
-    }
-
-    #[test]
-    fn empty_nameservers_never_builds_script() {
-        // apply_dns short-circuits to Ok before constructing any script. Mirror
-        // that invariant: callers must not reach scutil_set_script with empty
-        // nameservers. We assert the guard precondition holds here so the build
-        // path is never exercised with an empty set.
-        let dns = HostDns {
-            if_name: "utun9".to_owned(),
-            nameservers: vec![],
-            search_domains: vec![],
-            match_domains: vec!["ts.net".to_owned()],
-        };
-        let mut net = MacOsHostNet::new();
-        assert!(
-            net.apply_dns_with(&dns, |_| panic!("no key to remove"))
-                .is_ok()
-        );
-        assert!(!net.dns_set, "no DNS key should be installed on no-op");
     }
 }

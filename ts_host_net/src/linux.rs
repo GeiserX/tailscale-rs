@@ -1694,6 +1694,29 @@ mod tests {
         );
     }
 
+    // Dropping a bad match domain never makes the link a resolver for every name.
+    #[test]
+    fn a_dropped_match_domain_never_makes_the_link_the_default() {
+        for match_domains in [&["~.", "_msdcs.corp.example"][..], &["~."]] {
+            let mut dns = scoped_dns();
+            dns.match_domains = match_domains.iter().map(|d| (*d).into()).collect();
+            assert_eq!(dns.drop_invalid_domains(), ["~."]);
+            let mut calls = Vec::new();
+            LinuxHostNet::new()
+                .apply_dns_with(&dns, |argv| {
+                    calls.push(argv.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(calls[0], ["default-route", dns.if_name.as_str(), "false"]);
+            assert!(!calls.iter().flatten().any(|arg| arg == "~."));
+            assert_eq!(
+                calls.iter().flatten().any(|a| a == "~_msdcs.corp.example"),
+                match_domains.len() == 2
+            );
+        }
+    }
+
     // Go net/dns/manager.go:375-379. The empty config itself need not name a link.
     #[test]
     fn empty_dns_reverts_only_the_owned_link_once() {
