@@ -132,6 +132,25 @@ impl<'a> NodeInfo<'a> {
     }
 }
 
+/// Bytes as an Erlang binary. A plain `Vec<u8>` is a list of integers on the Erlang side, both as
+/// an argument and as a result. Iodata is taken too, so a list of bytes still works as an argument.
+#[derive(Clone, Debug, PartialEq)]
+struct Bytes(Vec<u8>);
+
+impl Encoder for Bytes {
+    fn encode<'a>(&self, env: rustler::Env<'a>) -> Term<'a> {
+        let mut out = rustler::NewBinary::new(env, self.0.len());
+        out.copy_from_slice(&self.0);
+        out.into()
+    }
+}
+
+impl<'a> rustler::Decoder<'a> for Bytes {
+    fn decode(term: Term<'a>) -> NifResult<Self> {
+        rustler::Binary::from_iolist(term).map(|bytes| Self(bytes.to_vec()))
+    }
+}
+
 type Result<T> = core::result::Result<T, Box<dyn core::error::Error + Send + Sync + 'static>>;
 
 #[rustler::resource_impl]

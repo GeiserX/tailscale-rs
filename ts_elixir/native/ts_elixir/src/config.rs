@@ -2,6 +2,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 use rustler::{Atom, Encoder, NifResult, Term};
 
+use crate::Bytes;
+
 mod atoms {
     rustler::atoms! {
         keys,
@@ -134,19 +136,19 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
 
 #[derive(rustler::NifStruct, Debug, Clone)]
 #[module = "Tailscale.Keystate"]
-pub struct Keystate {
-    pub machine: Vec<u8>,
-    pub node: Vec<u8>,
-    pub network_lock: Vec<u8>,
+pub(crate) struct Keystate {
+    pub machine: Bytes,
+    pub node: Bytes,
+    pub network_lock: Bytes,
     pub disallowed_tka_state_ids: Vec<String>,
 }
 
 impl From<tailscale::keys::PersistState> for Keystate {
     fn from(value: tailscale::keys::PersistState) -> Self {
         Self {
-            machine: value.machine_key.to_bytes().into(),
-            node: value.node_key.to_bytes().into(),
-            network_lock: value.network_lock_key.to_bytes().into(),
+            machine: Bytes(value.machine_key.to_bytes().into()),
+            node: Bytes(value.node_key.to_bytes().into()),
+            network_lock: Bytes(value.network_lock_key.to_bytes().into()),
             disallowed_tka_state_ids: value.disallowed_tka_state_ids,
         }
     }
@@ -156,11 +158,11 @@ impl TryFrom<Keystate> for tailscale::keys::PersistState {
     type Error = ();
 
     fn try_from(value: Keystate) -> Result<Self, ()> {
-        fn key<T>(v: Vec<u8>) -> Result<T, ()>
+        fn key<T>(v: Bytes) -> Result<T, ()>
         where
             T: From<[u8; 32]>,
         {
-            Ok(<[u8; 32]>::try_from(v).map_err(|_| ())?.into())
+            Ok(<[u8; 32]>::try_from(v.0).map_err(|_| ())?.into())
         }
 
         Ok(Self {
