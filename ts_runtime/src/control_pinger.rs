@@ -454,8 +454,9 @@ impl ControlPinger {
         Ok(res)
     }
 
-    /// Go `userspaceEngine.sendICMPEchoRequest` (`wgengine/userspace.go:1330-1376`): an echo from
-    /// this node's own address of the same family, over the overlay netstack.
+    /// Go `userspaceEngine.sendICMPEchoRequest` (`wgengine/userspace.go:1329-1376`): inject an
+    /// ICMPv4 or ICMPv6 echo request from this node's matching-family address directly into the
+    /// dataplane, working in both userspace netstack and TUN modes.
     async fn ping_icmp(
         &self,
         ip: IpAddr,
@@ -463,20 +464,41 @@ impl ControlPinger {
         mut res: PingResult,
         timeout: Duration,
     ) -> Result<PingResult, String> {
-        let netstack = self
-            .netstack
-            .as_ref()
-            .and_then(WeakActorRef::upgrade)
-            .ok_or("ICMP ping needs the userspace netstack")?;
-        let (channel,) = netstack
-            .ask(netstack_actor::GetChannel)
+        let src = match self.self_ip_matching_family(ip).await {
+            Ok(src) => src,
+            Err(err) => {
+                res.err = err;
+                return Ok(res);
+            }
+        };
+        let peer_id = self.peer_id_for_node(peer).await?;
+        let dataplane = self.dataplane.upgrade().ok_or("dataplane gone")?;
+        let id: u16 = rand::random();
+        let seq: u16 = rand::random();
+        let mut payload_token = [0u8; 8];
+        rand::fill(&mut payload_token);
+        let (waiter,) = dataplane
+            .ask(dataplane::RegisterIcmpPing {
+                peer_id,
+                expected_src: ip,
+                expected_dst: src,
+                id,
+                seq,
+                payload_token,
+            })
             .await
-            .map_err(|e| format!("netstack: {e}"))?;
-        let src = self.self_ipv4().await?;
-        let rtt = netstack::ping(&channel, src, ip, timeout)
+            .map_err(|e| format!("ICMP waiter: {e}"))?;
+        let packet = ts_dataplane::build_icmp_echo_request(src, ip, id, seq, &payload_token)
+            .ok_or_else(|| "no self address matching address family".to_string())?;
+        let start = tokio::time::Instant::now();
+        dataplane
+            .ask(dataplane::InjectOutbound { packet })
             .await
-            .map_err(|e| format!("ICMP ping: {e:?}"))?;
-        res.latency_seconds = rtt.as_secs_f64();
+            .map_err(|e| format!("ICMP inject: {e}"))?;
+        if !waiter.wait(timeout).await {
+            return Err("ICMP ping timed out".into());
+        }
+        res.latency_seconds = start.elapsed().as_secs_f64();
         res.node_ip = ip.to_string();
         res.node_name = peer.hostname.clone();
         Ok(res)
@@ -799,6 +821,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.err, "control runner gone");
+    }
+
+    /// ICMP ping in TUN mode (`netstack: None`) uses dataplane injection rather than requiring
+    /// the userspace netstack (Go `userspaceEngine.sendICMPEchoRequest`, `userspace.go:1329-1376`).
+    #[tokio::test]
+    async fn icmp_ping_in_tun_mode_does_not_require_netstack() {
+        let (mut pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
+        pinger.enable_ipv6 = true;
+        for ip in [PEER_IP, "2001:db8::1"] {
+            let res = pinger
+                .ping_target(
+                    ip.parse().unwrap(),
+                    PingType::Icmp,
+                    Target::Peer(Box::new(peer())),
+                    Duration::from_millis(50),
+                )
+                .await
+                .expect("TUN-mode ICMP ping must not fail with missing netstack");
+            assert_eq!(res.err, "control runner gone", "{ip}");
+        }
     }
 
     /// Go `pingPeerAPI`'s refusals (`ipn/ipnlocal/local.go:5092-5105`) reach control in the
@@ -1242,6 +1284,12 @@ mod tests {
             ipnet::IpNet::from(self_v6),
             ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
         );
+        // Accept a second local address so the negative wrong-destination reply reaches the ICMP
+        // waiter hook and is rejected by destination matching rather than dropped by `or_in`.
+        or_in.insert(
+            "100.64.0.99/32".parse().unwrap(),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
         dataplane
             .tell(crate::route_updater::SelfRouteUpdate {
                 overlay_in_routes: Arc::new(or_in),
@@ -1268,10 +1316,10 @@ mod tests {
                 hybrid: false,
             },
         );
-        peer_dp
-            .ur_out
-            .table
-            .insert(ts_transport::PeerId(1), ts_transport::UnderlayTransportId(0));
+        peer_dp.ur_out.table.insert(
+            ts_transport::PeerId(1),
+            ts_transport::UnderlayTransportId(0),
+        );
         let mut p_src_in = ts_bart::Table::default();
         p_src_in.insert(ipnet::IpNet::from(self_v4), ts_transport::PeerId(1));
         p_src_in.insert(ipnet::IpNet::from(self_v6), ts_transport::PeerId(1));
@@ -1411,6 +1459,302 @@ mod tests {
         assert!(
             waiter_peer.wait(Duration::from_millis(50)).await.is_none(),
             "TSMP pong from wrong authenticated peer must not satisfy waiter"
+        );
+
+        peer_task.abort();
+    }
+
+    /// Real dataplane-pair end-to-end ICMPv4 & ICMPv6 ping through `ControlPinger` in TUN mode
+    /// (`netstack: None`), proving the echo request is injected, encrypted, answered by the peer,
+    /// and matched on `(peer_id, src, dst, id, seq, payload_token)`.
+    #[tokio::test]
+    async fn icmp_ping_end_to_end_over_real_dataplane_pair() {
+        use std::collections::HashMap;
+        use ts_bart::RoutingTable;
+
+        let self_keys = ts_keys::NodeKeyPair::new();
+        let peer_keys = ts_keys::NodeKeyPair::new();
+        let self_v4: IpAddr = "100.64.0.1".parse().unwrap();
+        let self_v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let peer_v4: IpAddr = "100.64.0.2".parse().unwrap();
+        let peer_v6: IpAddr = "fd7a:115c:a1e0::2".parse().unwrap();
+
+        let mut env = test_env();
+        env.enable_ipv6 = true;
+
+        let mut p = peer_node("icmp-peer", [7; 32], vec![]);
+        p.id = 43;
+        p.node_key = peer_keys.public;
+        p.addresses = vec![
+            "100.64.0.2/32".parse().unwrap(),
+            "fd7a:115c:a1e0::2/128".parse().unwrap(),
+        ];
+        p.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+        p.tailnet_address.ipv6 = "fd7a:115c:a1e0::2/128".parse().unwrap();
+
+        let mut own = peer_node("self-node", [8; 32], vec![]);
+        own.id = 1;
+        own.node_key = self_keys.public;
+        own.addresses = vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ];
+
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp =
+            crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+
+        dataplane
+            .ask(crate::dataplane::SetPrivateKey {
+                keys: Arc::new(self_keys.clone()),
+            })
+            .await
+            .unwrap();
+        let (utid, mut from_dp, to_dp) = dataplane
+            .ask(crate::dataplane::NewUnderlayTransport)
+            .await
+            .unwrap();
+        let (otid, _ov_to_dp, _ov_from_dp) = dataplane
+            .ask(crate::dataplane::NewOverlayTransport)
+            .await
+            .unwrap();
+
+        let map = ts_control::FoldedMap {
+            peers: Arc::new(std::collections::BTreeMap::from([(
+                p.id,
+                Arc::new(p.clone()),
+            )])),
+            ..Default::default()
+        };
+        let opening = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+        let peer_pid = tracker
+            .ask(peer_tracker::PeerIdByControlId { id: p.id })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut or_out = ts_bart::Table::default();
+        or_out.insert(
+            ipnet::IpNet::from(peer_v4),
+            ts_overlay_router::outbound::RouteAction::Wireguard(peer_pid),
+        );
+        or_out.insert(
+            ipnet::IpNet::from(peer_v6),
+            ts_overlay_router::outbound::RouteAction::Wireguard(peer_pid),
+        );
+        dataplane
+            .tell(crate::route_updater::PeerRouteUpdate {
+                inner: Arc::new(crate::route_updater::PeerRoutesInner {
+                    overlay_out_routes: or_out,
+                    underlay_routes: HashMap::from([(peer_pid, utid)]),
+                    derp_routes: Default::default(),
+                    udp_mirror_routes: Default::default(),
+                }),
+            })
+            .await
+            .unwrap();
+        let mut or_in = ts_bart::Table::default();
+        or_in.insert(
+            ipnet::IpNet::from(self_v4),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
+        or_in.insert(
+            ipnet::IpNet::from(self_v6),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
+        // Accept a second local address so the negative wrong-destination reply reaches the ICMP
+        // waiter hook and is rejected by destination matching rather than dropped by `or_in`.
+        or_in.insert(
+            "100.64.0.99/32".parse().unwrap(),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(otid),
+        );
+        dataplane
+            .tell(crate::route_updater::SelfRouteUpdate {
+                overlay_in_routes: Arc::new(or_in),
+            })
+            .await
+            .unwrap();
+        let mut src_in = ts_bart::Table::default();
+        src_in.insert(ipnet::IpNet::from(peer_v4), peer_pid);
+        src_in.insert(ipnet::IpNet::from(peer_v6), peer_pid);
+        dataplane
+            .tell(crate::src_filter::SourceFilterState(Arc::new(src_in)))
+            .await
+            .unwrap();
+        drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);
+
+        // Peer DataPlane: accept ICMP echo requests and synthesize ICMPv4/ICMPv6 echo replies.
+        struct AcceptAll;
+        impl ts_packetfilter::Filter for AcceptAll {
+            fn match_for(
+                &self,
+                _info: &ts_packetfilter::PacketInfo,
+                _caps: &mut dyn Iterator<Item = &str>,
+            ) -> Option<&str> {
+                Some("test")
+            }
+        }
+        let mut peer_dp = ts_dataplane::DataPlane::new(peer_keys);
+        peer_dp.packet_filter = Arc::new(AcceptAll);
+        peer_dp.wireguard.upsert_peer(
+            ts_tunnel::PeerId(1),
+            ts_tunnel::PeerConfig {
+                key: self_keys.public,
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            },
+        );
+        peer_dp.ur_out.table.insert(
+            ts_transport::PeerId(1),
+            ts_transport::UnderlayTransportId(0),
+        );
+        let mut p_or_out = ts_bart::Table::default();
+        p_or_out.insert(
+            ipnet::IpNet::from(self_v4),
+            ts_overlay_router::outbound::RouteAction::Wireguard(ts_transport::PeerId(1)),
+        );
+        p_or_out.insert(
+            ipnet::IpNet::from(self_v6),
+            ts_overlay_router::outbound::RouteAction::Wireguard(ts_transport::PeerId(1)),
+        );
+        peer_dp.or_out.swap(p_or_out);
+        let mut p_src_in = ts_bart::Table::default();
+        p_src_in.insert(ipnet::IpNet::from(self_v4), ts_transport::PeerId(1));
+        p_src_in.insert(ipnet::IpNet::from(self_v6), ts_transport::PeerId(1));
+        peer_dp.src_filter_in = p_src_in.into();
+        let mut p_or_in = ts_bart::Table::default();
+        p_or_in.insert(
+            ipnet::IpNet::from(peer_v4),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        p_or_in.insert(
+            ipnet::IpNet::from(peer_v6),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(0)),
+        );
+        peer_dp.or_in.swap(p_or_in);
+
+        let (spoof_tx, mut spoof_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ts_packet::PacketMut>();
+        let peer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some((_pid, pkts)) = from_dp.recv() => {
+                        let res = peer_dp.process_inbound(pkts);
+                        let mut replies: Vec<_> = res.to_peers.into_values().flatten().collect();
+                        for pkt in res.to_local.into_values().flatten() {
+                            if let Some(reply_pkt) =
+                                ts_dataplane::build_icmp_echo_reply_for_request(pkt.as_ref())
+                            {
+                                let out = peer_dp.inject_outbound(reply_pkt);
+                                replies.extend(out.to_peers.into_values().flatten());
+                            }
+                        }
+                        if !replies.is_empty() {
+                            drop(to_dp.send((peer_pid, replies)));
+                        }
+                    }
+                    Some(pkt) = spoof_rx.recv() => {
+                        let sealed: Vec<_> = peer_dp
+                            .wireguard
+                            .send([(ts_tunnel::PeerId(1), vec![pkt])])
+                            .to_peers
+                            .into_values()
+                            .flatten()
+                            .collect();
+                        if !sealed.is_empty() {
+                            drop(to_dp.send((peer_pid, sealed)));
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        let pinger = ControlPinger {
+            peer_tracker: tracker.downgrade(),
+            dataplane: dataplane.downgrade(),
+            direct: direct.downgrade(),
+            multiderp: multiderp.downgrade(),
+            netstack: None,
+            control: Arc::new(OnceLock::new()),
+            enable_ipv6: true,
+            test_self_node: Some(own),
+        };
+
+        for dst in [peer_v4, peer_v6] {
+            let res = pinger
+                .ping_with_timeout(dst, PingType::Icmp, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(
+                res.err.is_empty(),
+                "ICMP ping to {dst} failed: {:?}",
+                res.err
+            );
+            assert_eq!(res.node_ip, dst.to_string());
+            assert_eq!(res.node_name, "icmp-peer");
+        }
+
+        // Negative cases over the live, authenticated WireGuard session:
+        // 1) Wrong destination (only `dst` differs) must NOT satisfy the waiter.
+        let (waiter_dst,) = dataplane
+            .ask(crate::dataplane::RegisterIcmpPing {
+                peer_id: peer_pid,
+                expected_src: peer_v4,
+                expected_dst: self_v4,
+                id: 0x4242,
+                seq: 7,
+                payload_token: [0x11; 8],
+            })
+            .await
+            .unwrap();
+        let req_wrong_dst = ts_dataplane::build_icmp_echo_request(
+            "100.64.0.99".parse().unwrap(),
+            peer_v4,
+            0x4242,
+            7,
+            &[0x11; 8],
+        )
+        .unwrap();
+        let wrong_dst_reply =
+            ts_dataplane::build_icmp_echo_reply_for_request(req_wrong_dst.as_ref()).unwrap();
+        spoof_tx.send(wrong_dst_reply).unwrap();
+        assert!(
+            !waiter_dst.wait(Duration::from_millis(50)).await,
+            "ICMP reply with wrong destination must not satisfy waiter"
+        );
+
+        // 2) Wrong peer (only `peer_id` differs) must NOT satisfy the waiter.
+        let (waiter_peer,) = dataplane
+            .ask(crate::dataplane::RegisterIcmpPing {
+                peer_id: ts_transport::PeerId(999),
+                expected_src: peer_v4,
+                expected_dst: self_v4,
+                id: 0x4343,
+                seq: 8,
+                payload_token: [0x22; 8],
+            })
+            .await
+            .unwrap();
+        let req_wrong_peer =
+            ts_dataplane::build_icmp_echo_request(self_v4, peer_v4, 0x4343, 8, &[0x22; 8]).unwrap();
+        let wrong_peer_reply =
+            ts_dataplane::build_icmp_echo_reply_for_request(req_wrong_peer.as_ref()).unwrap();
+        spoof_tx.send(wrong_peer_reply).unwrap();
+        assert!(
+            !waiter_peer.wait(Duration::from_millis(50)).await,
+            "ICMP reply from wrong authenticated peer must not satisfy waiter"
         );
 
         peer_task.abort();

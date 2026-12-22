@@ -43,6 +43,10 @@ pub type DataplaneFromUnderlay = mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>
 type TsmpWaiterKey = (PeerId, IpAddr, IpAddr, [u8; 8]);
 type TsmpWaiterMap =
     std::sync::Mutex<HashMap<TsmpWaiterKey, (u64, oneshot::Sender<ts_packet::tsmp::TsmpPong>)>>;
+/// Key binding an in-flight ICMP echo ping waiter to its authenticated peer, both endpoints,
+/// `(id, seq)`, and random payload token.
+type IcmpWaiterKey = (PeerId, IpAddr, IpAddr, u16, u16, [u8; 8]);
+type IcmpWaiterMap = std::sync::Mutex<HashMap<IcmpWaiterKey, (u64, oneshot::Sender<()>)>>;
 
 /// Waiter for an in-flight TSMP ping ([`DataPlane::register_tsmp_ping`]).
 ///
@@ -69,6 +73,45 @@ impl TsmpPingWaiter {
 }
 
 impl Drop for TsmpPingWaiter {
+    fn drop(&mut self) {
+        if let Some(waiters) = self.waiters.upgrade()
+            && let Ok(mut map) = waiters.lock()
+        {
+            let removed = matches!(map.get(&self.key), Some((t, _)) if *t == self.token)
+                && map.remove(&self.key).is_some();
+            drop(map);
+            if removed && let Some(count) = self.count.upgrade() {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Waiter for an in-flight ICMPv4/ICMPv6 echo ping ([`DataPlane::register_icmp_ping`]).
+///
+/// Holds a [`Weak`] reference to the dataplane's waiter table so dropping [`DataPlane`]
+/// immediately drops all pending senders and wakes every waiter. Dropping this handle
+/// removes only its own registration token.
+pub struct IcmpPingWaiter {
+    waiters: Weak<IcmpWaiterMap>,
+    count: Weak<AtomicUsize>,
+    key: IcmpWaiterKey,
+    token: u64,
+    rx: oneshot::Receiver<()>,
+}
+
+impl IcmpPingWaiter {
+    /// Await the matching ICMP echo reply, bounded by `timeout`. Returns `true` if the reply
+    /// arrived before `timeout`.
+    pub async fn wait(mut self, timeout: Duration) -> bool {
+        matches!(
+            tokio::time::timeout(timeout, &mut self.rx).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+impl Drop for IcmpPingWaiter {
     fn drop(&mut self) {
         if let Some(waiters) = self.waiters.upgrade()
             && let Ok(mut map) = waiters.lock()
@@ -114,6 +157,10 @@ pub struct DataPlane {
     /// Waiters for in-flight TSMP pings, keyed by `(peer_id, expected_src, expected_dst, data)`.
     tsmp_waiters: Arc<TsmpWaiterMap>,
     tsmp_waiter_count: Arc<AtomicUsize>,
+    /// Waiters for in-flight ICMPv4/ICMPv6 echo pings, keyed by
+    /// `(peer_id, expected_src, expected_dst, id, seq, payload_token)`.
+    icmp_waiters: Arc<IcmpWaiterMap>,
+    icmp_waiter_count: Arc<AtomicUsize>,
     next_waiter_token: AtomicU64,
 }
 
@@ -157,20 +204,44 @@ impl DataPlane {
         let mut sync = crate::DataPlane::new(my_key);
         let tsmp_waiters: Arc<TsmpWaiterMap> = Default::default();
         let tsmp_waiter_count = Arc::new(AtomicUsize::new(0));
-        let hook_waiters = Arc::downgrade(&tsmp_waiters);
-        let hook_count = Arc::clone(&tsmp_waiter_count);
+        let tsmp_hook_waiters = Arc::downgrade(&tsmp_waiters);
+        let tsmp_hook_count = Arc::clone(&tsmp_waiter_count);
         sync.tsmp_pong_hook = Some(Arc::new(move |peer_id, pong| {
-            if hook_count.load(Ordering::Relaxed) == 0 {
+            if tsmp_hook_count.load(Ordering::Relaxed) == 0 {
                 return;
             }
-            if let Some(waiters) = hook_waiters.upgrade()
+            if let Some(waiters) = tsmp_hook_waiters.upgrade()
                 && let Ok(mut map) = waiters.lock()
                 && let Some((_, tx)) = map.remove(&(peer_id, pong.src, pong.dst, pong.data))
             {
-                hook_count.fetch_sub(1, Ordering::Relaxed);
+                tsmp_hook_count.fetch_sub(1, Ordering::Relaxed);
                 let _ = tx.send(pong);
             }
         }));
+
+        let icmp_waiters: Arc<IcmpWaiterMap> = Default::default();
+        let icmp_waiter_count = Arc::new(AtomicUsize::new(0));
+        let icmp_hook_waiters = Arc::downgrade(&icmp_waiters);
+        let icmp_hook_count = Arc::clone(&icmp_waiter_count);
+        sync.icmp_waiter_count = Some(Arc::clone(&icmp_waiter_count));
+        sync.icmp_echo_response_hook =
+            Some(Arc::new(move |peer_id, src, dst, id, seq, payload| {
+                if icmp_hook_count.load(Ordering::Relaxed) == 0 {
+                    return false;
+                }
+                let Ok(token): Result<[u8; 8], _> = payload.try_into() else {
+                    return false;
+                };
+                if let Some(waiters) = icmp_hook_waiters.upgrade()
+                    && let Ok(mut map) = waiters.lock()
+                    && let Some((_, tx)) = map.remove(&(peer_id, src, dst, id, seq, token))
+                {
+                    icmp_hook_count.fetch_sub(1, Ordering::Relaxed);
+                    let _ = tx.send(());
+                    return true;
+                }
+                false
+            }));
 
         Self {
             underlay_down,
@@ -184,6 +255,8 @@ impl DataPlane {
 
             tsmp_waiters,
             tsmp_waiter_count,
+            icmp_waiters,
+            icmp_waiter_count,
             next_waiter_token: AtomicU64::new(1),
 
             core_state: Mutex::new(CoreState {
@@ -439,6 +512,48 @@ impl DataPlane {
     #[doc(hidden)]
     pub async fn set_activity_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.core_state.lock().await.sync.set_activity_hook(hook);
+    }
+
+    /// Register a waiter for an ICMPv4/ICMPv6 echo reply authenticated from `peer_id` matching
+    /// `(expected_src, expected_dst, id, seq, payload_token)`.
+    ///
+    /// Register before calling [`inject_outbound`](Self::inject_outbound). Dropping the returned
+    /// [`IcmpPingWaiter`] removes only its own token, and dropping this [`DataPlane`] immediately
+    /// wakes the waiter.
+    #[doc(hidden)]
+    pub fn register_icmp_ping(
+        &self,
+        peer_id: PeerId,
+        expected_src: IpAddr,
+        expected_dst: IpAddr,
+        id: u16,
+        seq: u16,
+        payload_token: [u8; 8],
+    ) -> IcmpPingWaiter {
+        let (tx, rx) = oneshot::channel();
+        let key = (peer_id, expected_src, expected_dst, id, seq, payload_token);
+        let token = self.next_waiter_token.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.icmp_waiters.lock()
+            && map.insert(key, (token, tx)).is_none()
+        {
+            self.icmp_waiter_count.fetch_add(1, Ordering::Relaxed);
+        }
+        IcmpPingWaiter {
+            waiters: Arc::downgrade(&self.icmp_waiters),
+            count: Arc::downgrade(&self.icmp_waiter_count),
+            key,
+            token,
+            rx,
+        }
+    }
+
+    /// Whether the ICMP ping waiter registry is empty. Test-observability only.
+    #[doc(hidden)]
+    pub fn icmp_waiters_is_empty(&self) -> bool {
+        self.icmp_waiters
+            .lock()
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
     }
 
     /// Inject an engine-generated outbound IP packet (such as a TSMP ping or ICMP echo request)
@@ -853,15 +968,35 @@ mod tests {
         drop(second);
         assert!(dp.tsmp_waiters_is_empty());
 
-        // Dropping DataPlane immediately wakes pending waiters.
-        let pending = dp.register_tsmp_ping(PeerId(1), dst, src, *b"dropownr");
+        let iw1 = dp.register_icmp_ping(PeerId(1), dst, src, 1, 2, *b"icmptok1");
+        assert!(!dp.icmp_waiters_is_empty());
+        assert!(!iw1.wait(Duration::from_millis(15)).await);
+        assert!(dp.icmp_waiters_is_empty());
+
+        let iw_first = dp.register_icmp_ping(PeerId(1), dst, src, 3, 4, *b"icmptok2");
+        let iw_second = dp.register_icmp_ping(PeerId(1), dst, src, 3, 4, *b"icmptok2");
+        drop(iw_first);
+        assert!(!dp.icmp_waiters_is_empty());
+        drop(iw_second);
+        assert!(dp.icmp_waiters_is_empty());
+
+        // Dropping DataPlane immediately wakes pending TSMP and ICMP waiters.
+        let pending_tsmp = dp.register_tsmp_ping(PeerId(1), dst, src, *b"dropownr");
+        let pending_icmp = dp.register_icmp_ping(PeerId(1), dst, src, 5, 6, *b"dropicmp");
         drop(dp);
-        let res = tokio::time::timeout(
+        let res_tsmp = tokio::time::timeout(
             Duration::from_millis(200),
-            pending.wait(Duration::from_secs(60)),
+            pending_tsmp.wait(Duration::from_secs(60)),
         )
         .await
         .expect("TSMP waiter must wake promptly when DataPlane is dropped");
-        assert!(res.is_none());
+        assert!(res_tsmp.is_none());
+        let res_icmp = tokio::time::timeout(
+            Duration::from_millis(200),
+            pending_icmp.wait(Duration::from_secs(60)),
+        )
+        .await
+        .expect("ICMP waiter must wake promptly when DataPlane is dropped");
+        assert!(!res_icmp);
     }
 }
