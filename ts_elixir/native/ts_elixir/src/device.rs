@@ -5,7 +5,7 @@
 //! Each NIF mirrors the crate-level idiom in [`crate`]: a [`ResourceArc<Device>`] is cloned, the
 //! async `Device` method is driven via [`TOKIO_RUNTIME`]`.block_on`, and the result is encoded as
 //! an `{:ok, _}` / `{:error, reason}` tuple. NIFs that touch the filesystem or the network run on
-//! the `DirtyIo` scheduler.
+//! the `DirtyIo` scheduler. One that can wait without a limit is a [`Call`] instead.
 //!
 //! Two surfaces could not be handed back to the BEAM directly and are adapted:
 //! - Taildrop *save* takes a destination path and copies the received file there, because a NIF
@@ -16,9 +16,9 @@
 
 use std::sync::Mutex;
 
-use rustler::{Encoder, ResourceArc};
+use rustler::{Encoder, ResourceArc, Term};
 
-use crate::{Device, TOKIO_RUNTIME, atoms};
+use crate::{Device, TOKIO_RUNTIME, atoms, wait::Call};
 
 /// Resource wrapping the SOCKS5 loopback proxy handle. Dropping the inner [`tailscale::LoopbackHandle`]
 /// stops the proxy listener, so [`loopback_stop`] takes the handle out of the `Mutex` and drops it.
@@ -74,25 +74,25 @@ fn metrics(dev: ResourceArc<Device>) -> String {
 }
 
 /// This node's key-expiry instant as Unix seconds, or `{:ok, nil}` if the key never expires.
-#[rustler::nif(schedule = "DirtyIo")]
-fn self_key_expiry_unix(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encoder {
-    let dev = dev.inner.clone();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.self_key_expiry_unix().await }) {
-        Ok(expiry) => (atoms::ok(), expiry).encode(env),
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+#[rustler::nif]
+fn self_key_expiry_unix_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let expiry = async move { Ok(dev.inner.self_key_expiry_unix().await?) };
+    Call::start(env, reference, expiry, |env, expiry| expiry.encode(env))
 }
 
 /// Whether this node's key has expired as of now.
-#[rustler::nif(schedule = "DirtyIo")]
-fn self_key_expired(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encoder {
-    let dev = dev.inner.clone();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.self_key_expired().await }) {
-        Ok(expired) => (atoms::ok(), expired).encode(env),
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-    }
+#[rustler::nif]
+fn self_key_expired_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let expired = async move { Ok(dev.inner.self_key_expired().await?) };
+    Call::start(env, reference, expired, |env, expired| expired.encode(env))
 }
 
 /// List the Taildrop files this device has fully received and not yet consumed.
@@ -147,38 +147,25 @@ fn taildrop_save_file(
 
 /// Send a local file at `src_path` to `peer_name` via Taildrop. The peer is resolved with
 /// [`tailscale::Device::peer_by_name`]; the file is opened as a tokio file and streamed.
-#[rustler::nif(schedule = "DirtyIo")]
-fn taildrop_send_file(
+#[rustler::nif]
+fn taildrop_send_file_start(
     env: rustler::Env<'_>,
     dev: ResourceArc<Device>,
-    peer_name: &str,
-    file_name: &str,
-    src_path: &str,
-) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let peer_name = peer_name.to_owned();
-    let file_name = file_name.to_owned();
-    let src_path = src_path.to_owned();
-
-    let result = TOKIO_RUNTIME.block_on(async move {
-        let peer = dev
-            .peer_by_name(&peer_name)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "no such peer".to_string())?;
-        let file = tokio::fs::File::open(&src_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        let len = file.metadata().await.map_err(|e| e.to_string())?.len();
-        dev.send_file(&peer, &file_name, len, file)
-            .await
-            .map_err(|e| e.to_string())
-    });
-
-    match result {
-        Ok(()) => (atoms::ok(), atoms::ok()).encode(env),
-        Err(e) => (atoms::error(), e).encode(env),
-    }
+    peer_name: String,
+    file_name: String,
+    src_path: String,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let sent = async move {
+        let peer = dev.inner.peer_by_name(&peer_name).await?;
+        let peer = peer.ok_or("no such peer")?;
+        let file = tokio::fs::File::open(&src_path).await?;
+        let len = file.metadata().await?.len();
+        // Too large for the stack of a scheduler, where the NIF makes this future.
+        let sending = Box::pin(dev.inner.send_file(&peer, &file_name, len, file));
+        Ok(sending.await?)
+    };
+    Call::start(env, reference, sent, |env, ()| atoms::ok().encode(env))
 }
 
 /// Begin a debug packet capture, writing a pcap of every dataplane packet to `dst_path`.

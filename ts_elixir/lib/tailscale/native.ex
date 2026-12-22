@@ -65,11 +65,23 @@ defmodule Tailscale.Native do
   @opaque wait :: reference()
 
   @typedoc """
-  An IPN bus subscription that waits for the device to answer. It ends when it is GC'd.
+  A native call that runs without a thread of the VM. It is dropped when it is GC'd.
   """
-  @opaque ipn_bus_opening :: reference()
+  @opaque call :: reference()
 
   defp err, do: :erlang.nif_error(:nif_not_loaded)
+
+  # The calls that can wait for long are two NIFs. `*_start` begins the call, takes a reference as its
+  # last argument and returns a `t:call/0`. `call_finish/1` gives the result. `Tailscale.Wait.call/2`
+  # waits in between.
+  defp wait_for(start), do: Tailscale.Wait.call(start)
+
+  @doc """
+  Take the result of a call, or give up on it with `:timeout` when there is none yet. No message comes
+  after this.
+  """
+  @spec call_finish(call()) :: result | :timeout when result: any()
+  def call_finish(_call), do: err()
 
   @doc """
   Open a new tailnet connection.
@@ -89,7 +101,10 @@ defmodule Tailscale.Native do
   """
   @spec udp_bind(device(), Tailscale.ip_addr() | :ip4 | :ip6, :inet.port_number()) ::
           {:ok, udp_socket()} | {:error, any()}
-  def udp_bind(_dev, _addr, _port), do: err()
+  def udp_bind(dev, addr, port), do: wait_for(&udp_bind_start(dev, addr, port, &1))
+
+  @doc false
+  def udp_bind_start(_dev, _addr, _port, _ref), do: err()
 
   @doc """
   Send a packet to an address from a udp socket.
@@ -136,7 +151,10 @@ defmodule Tailscale.Native do
   """
   @spec tcp_listen(device(), Tailscale.ip_addr() | :ip4 | :ip6, :inet.port_number()) ::
           {:ok, tcp_listener()} | {:error, any()}
-  def tcp_listen(_dev, _addr, _port), do: err()
+  def tcp_listen(dev, addr, port), do: wait_for(&tcp_listen_start(dev, addr, port, &1))
+
+  @doc false
+  def tcp_listen_start(_dev, _addr, _port, _ref), do: err()
 
   @doc """
   Get the local address to which the given TCP listener is bound.
@@ -149,7 +167,10 @@ defmodule Tailscale.Native do
   """
   @spec tcp_connect(device(), Tailscale.ip_addr(), :inet.port_number()) ::
           {:ok, tcp_stream()} | {:error, any()}
-  def tcp_connect(_dev, _addr, _port), do: err()
+  def tcp_connect(dev, addr, port), do: wait_for(&tcp_connect_start(dev, addr, port, &1))
+
+  @doc false
+  def tcp_connect_start(_dev, _addr, _port, _ref), do: err()
 
   @doc """
   Take the next connection of the listener, or `:wait` when there is none yet. Non-blocking.
@@ -165,13 +186,16 @@ defmodule Tailscale.Native do
   def tcp_accept_wait(_listener, _ref), do: err()
 
   @doc """
-  Send a message to the remote peer on the given tcp socket, blocking until at least one byte can be
+  Send a message to the remote peer on the given tcp socket, waiting until at least one byte can be
   sent.
 
   Returns the number of bytes actually written to the remote.
   """
-  @spec tcp_send(tcp_stream(), binary()) :: {:ok, integer()} | {:error, any()}
-  def tcp_send(_stream, _msg), do: err()
+  @spec tcp_send(tcp_stream(), iodata()) :: {:ok, integer()} | {:error, any()}
+  def tcp_send(stream, msg), do: wait_for(&tcp_send_start(stream, msg, &1))
+
+  @doc false
+  def tcp_send_start(_stream, _msg, _ref), do: err()
 
   @doc """
   Take the next data of the stream, or `:wait` when there is none yet. Non-blocking.
@@ -204,7 +228,10 @@ defmodule Tailscale.Native do
   Blocks until the device is connected and gets its address from control.
   """
   @spec ipv4_addr(device()) :: {:ok, :inet.ip4_address()} | {:error, any()}
-  def ipv4_addr(_dev), do: err()
+  def ipv4_addr(dev), do: wait_for(&ipv4_addr_start(dev, &1))
+
+  @doc false
+  def ipv4_addr_start(_dev, _ref), do: err()
 
   @doc """
   Retrieve the IPv6 address for the given tailscale device.
@@ -212,31 +239,46 @@ defmodule Tailscale.Native do
   Blocks until the device is connected and gets its address from control.
   """
   @spec ipv6_addr(device()) :: {:ok, :inet.ip6_address()} | {:error, any()}
-  def ipv6_addr(_dev), do: err()
+  def ipv6_addr(dev), do: wait_for(&ipv6_addr_start(dev, &1))
+
+  @doc false
+  def ipv6_addr_start(_dev, _ref), do: err()
 
   @doc """
   Retrieve a peer by name.
   """
   @spec peer_by_name(device(), String.t()) :: {:ok, %{} | nil} | {:error, any()}
-  def peer_by_name(_dev, _name), do: err()
+  def peer_by_name(dev, name), do: wait_for(&peer_by_name_start(dev, name, &1))
+
+  @doc false
+  def peer_by_name_start(_dev, _name, _ref), do: err()
 
   @doc """
   Retrieve this node's info
   """
   @spec self_node(device()) :: {:ok, %{}} | {:error, any()}
-  def self_node(_dev), do: err()
+  def self_node(dev), do: wait_for(&self_node_start(dev, &1))
+
+  @doc false
+  def self_node_start(_dev, _ref), do: err()
 
   @doc """
   Retrieve a peer by its tailnet IP.
   """
   @spec peer_by_tailnet_ip(device(), Tailscale.ip_addr()) :: {:ok, %{} | nil} | {:error, any()}
-  def peer_by_tailnet_ip(_dev, _ip), do: err()
+  def peer_by_tailnet_ip(dev, ip), do: wait_for(&peer_by_tailnet_ip_start(dev, ip, &1))
+
+  @doc false
+  def peer_by_tailnet_ip_start(_dev, _ip, _ref), do: err()
 
   @doc """
   Retrieve the most narrow set of peers that accept packets for the specified IP.
   """
   @spec peers_with_route(device(), Tailscale.ip_addr()) :: {:ok, [%{}]} | {:error, any()}
-  def peers_with_route(_dev, _ip), do: err()
+  def peers_with_route(dev, ip), do: wait_for(&peers_with_route_start(dev, ip, &1))
+
+  @doc false
+  def peers_with_route_start(_dev, _ip, _ref), do: err()
 
   @doc """
   Load key state from the specified path, generating a new state if the file doesn't exist.
@@ -299,16 +341,8 @@ defmodule Tailscale.Native do
   Subscribe to IPN bus notifications using Go's `NotifyWatchOpt` bitmask, and send `{ref, :ready}` to
   the caller when that is done. Non-blocking.
   """
-  @spec watch_ipn_bus_start(device(), non_neg_integer(), reference()) :: ipn_bus_opening()
+  @spec watch_ipn_bus_start(device(), non_neg_integer(), reference()) :: call()
   def watch_ipn_bus_start(_dev, _mask, _ref), do: err()
-
-  @doc """
-  Take the subscription of `watch_ipn_bus_start/3`, or give up on it with `:timeout` when it is not
-  done. No message comes after this. The subscription keeps its device running until closed or GC'd.
-  """
-  @spec watch_ipn_bus_finish(ipn_bus_opening()) ::
-          {:ok, ipn_bus_watcher()} | :timeout | {:error, any()}
-  def watch_ipn_bus_finish(_opening), do: err()
 
   @doc """
   Take the next IPN bus notification, or `:wait` when there is none yet. Non-blocking.
@@ -340,7 +374,10 @@ defmodule Tailscale.Native do
   """
   @spec whois(device(), {Tailscale.ip_addr(), :inet.port_number()}) ::
           {:ok, Tailscale.WhoIs.t() | nil} | {:error, any()}
-  def whois(_dev, _sockaddr), do: err()
+  def whois(dev, sockaddr), do: wait_for(&whois_start(dev, sockaddr, &1))
+
+  @doc false
+  def whois_start(_dev, _sockaddr, _ref), do: err()
 
   @doc """
   Snapshot the current netmap: the current set of peer `t:Tailscale.StatusNode.t/0`s.
@@ -355,14 +392,21 @@ defmodule Tailscale.Native do
   """
   @spec resolve(device(), String.t()) ::
           {:ok, :inet.ip4_address() | nil} | {:error, any()}
-  def resolve(_dev, _name), do: err()
+  def resolve(dev, name), do: wait_for(&resolve_start(dev, name, &1))
+
+  @doc false
+  def resolve_start(_dev, _name, _ref), do: err()
 
   @doc """
   Connect to a tailnet peer by MagicDNS name and port over TCP.
   """
   @spec tcp_connect_by_name(device(), String.t(), :inet.port_number()) ::
           {:ok, tcp_stream()} | {:error, any()}
-  def tcp_connect_by_name(_dev, _name, _port), do: err()
+  def tcp_connect_by_name(dev, name, port),
+    do: wait_for(&tcp_connect_by_name_start(dev, name, port, &1))
+
+  @doc false
+  def tcp_connect_by_name_start(_dev, _name, _port, _ref), do: err()
 
   @doc """
   Ping a tailnet peer over the overlay, returning the round-trip time in milliseconds.
@@ -387,7 +431,10 @@ defmodule Tailscale.Native do
   Obtain a TLS certificate for a node's MagicDNS `name`.
   """
   @spec get_certificate(device(), String.t()) :: {:ok, :ok} | {:error, any()}
-  def get_certificate(_dev, _name), do: err()
+  def get_certificate(dev, name), do: wait_for(&get_certificate_start(dev, name, &1))
+
+  @doc false
+  def get_certificate_start(_dev, _name, _ref), do: err()
 
   @doc """
   Obtain the TLS certificate for a serve config.
@@ -396,7 +443,10 @@ defmodule Tailscale.Native do
   """
   @spec listen_tls(device(), {String.t(), :inet.port_number(), :accept | {:proxy, String.t()}}) ::
           {:ok, :ok} | {:error, any()}
-  def listen_tls(_dev, _config), do: err()
+  def listen_tls(dev, config), do: wait_for(&listen_tls_start(dev, config, &1))
+
+  @doc false
+  def listen_tls_start(_dev, _config, _ref), do: err()
 
   @doc """
   Expose a tailnet TLS service to the public internet via Tailscale Funnel.
@@ -409,7 +459,11 @@ defmodule Tailscale.Native do
           {String.t(), :inet.port_number(), :accept | {:proxy, String.t()}},
           boolean()
         ) :: {:ok, funnel_listener()} | {:error, any()}
-  def listen_funnel(_dev, _config, _funnel_only), do: err()
+  def listen_funnel(dev, config, funnel_only),
+    do: wait_for(&listen_funnel_start(dev, config, funnel_only, &1))
+
+  @doc false
+  def listen_funnel_start(_dev, _config, _funnel_only, _ref), do: err()
 
   @doc """
   Take the next connection of the Funnel listener, or `:wait` when there is none yet. Non-blocking.
@@ -433,8 +487,11 @@ defmodule Tailscale.Native do
   @doc """
   Send bytes over a Funnel stream, returning how many were sent.
   """
-  @spec funnel_send(funnel_stream(), binary()) :: {:ok, non_neg_integer()} | {:error, any()}
-  def funnel_send(_stream, _msg), do: err()
+  @spec funnel_send(funnel_stream(), iodata()) :: {:ok, non_neg_integer()} | {:error, any()}
+  def funnel_send(stream, msg), do: wait_for(&funnel_send_start(stream, msg, &1))
+
+  @doc false
+  def funnel_send_start(_stream, _msg, _ref), do: err()
 
   @doc """
   Take the next data of the Funnel stream, or `:wait` when there is none yet. Non-blocking. An
@@ -454,7 +511,12 @@ defmodule Tailscale.Native do
   Finish sending on a Funnel stream.
   """
   @spec funnel_close(funnel_stream()) :: :ok | {:error, any()}
-  def funnel_close(_stream), do: err()
+  def funnel_close(stream) do
+    with {:ok, :ok} <- wait_for(&funnel_close_start(stream, &1)), do: :ok
+  end
+
+  @doc false
+  def funnel_close_start(_stream, _ref), do: err()
 
   @doc """
   The `host:port` the client of a Funnel stream connected to.
@@ -476,7 +538,10 @@ defmodule Tailscale.Native do
   """
   @spec listen_service(device(), String.t(), {:tcp | :http, :inet.port_number()}) ::
           {:ok, tcp_listener()} | {:error, any()}
-  def listen_service(_dev, _name, _mode), do: err()
+  def listen_service(dev, name, mode), do: wait_for(&listen_service_start(dev, name, mode, &1))
+
+  @doc false
+  def listen_service_start(_dev, _name, _mode, _ref), do: err()
 
   @doc """
   Request an OIDC ID token (a signed JWT) for this node, scoped to `audience`.
@@ -494,13 +559,19 @@ defmodule Tailscale.Native do
   This node's key-expiry instant as Unix seconds, or `{:ok, nil}` if the key never expires.
   """
   @spec self_key_expiry_unix(device()) :: {:ok, integer() | nil} | {:error, any()}
-  def self_key_expiry_unix(_dev), do: err()
+  def self_key_expiry_unix(dev), do: wait_for(&self_key_expiry_unix_start(dev, &1))
+
+  @doc false
+  def self_key_expiry_unix_start(_dev, _ref), do: err()
 
   @doc """
   Whether this node's key has expired as of now.
   """
   @spec self_key_expired(device()) :: {:ok, boolean()} | {:error, any()}
-  def self_key_expired(_dev), do: err()
+  def self_key_expired(dev), do: wait_for(&self_key_expired_start(dev, &1))
+
+  @doc false
+  def self_key_expired_start(_dev, _ref), do: err()
 
   @doc """
   List the Taildrop files this device has fully received and not yet consumed.
@@ -527,7 +598,11 @@ defmodule Tailscale.Native do
   """
   @spec taildrop_send_file(device(), String.t(), String.t(), String.t()) ::
           {:ok, :ok} | {:error, any()}
-  def taildrop_send_file(_dev, _peer_name, _file_name, _src_path), do: err()
+  def taildrop_send_file(dev, peer_name, file_name, src_path),
+    do: wait_for(&taildrop_send_file_start(dev, peer_name, file_name, src_path, &1))
+
+  @doc false
+  def taildrop_send_file_start(_dev, _peer_name, _file_name, _src_path, _ref), do: err()
 
   @doc """
   Begin a debug packet capture, writing a pcap of every dataplane packet to `dst_path`.

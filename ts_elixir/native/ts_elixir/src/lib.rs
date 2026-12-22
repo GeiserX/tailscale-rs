@@ -25,11 +25,11 @@ mod wait;
 
 use device::LoopbackHandleResource;
 use funnel::{FunnelListener, FunnelStream};
-use ipn::{ClientVersionWatcherResource, IpnBusOpening, IpnBusWatcherResource};
+use ipn::{ClientVersionWatcherResource, IpnBusWatcherResource};
 use server::{LocalClientResource, ServerResource};
 use tcp::{TcpListener, TcpStream};
 use udp::UdpSocket;
-use wait::Wait;
+use wait::{Call, Wait};
 
 use crate::config::Keystate;
 
@@ -166,6 +166,16 @@ impl<'a> rustler::Decoder<'a> for Bytes {
     }
 }
 
+/// The most bytes that one send takes: the send buffer of a stream has no room for more. Copying them
+/// is short enough for a normal scheduler.
+const SEND_CHUNK: usize = 256 * 1024;
+
+/// The start of `msg`, as much as one send can take. The caller sends the rest with the next one.
+fn outgoing(msg: Term<'_>) -> NifResult<Bytes> {
+    let msg = rustler::Binary::from_iolist(msg)?;
+    Ok(Bytes(msg[..msg.len().min(SEND_CHUNK)].to_vec()))
+}
+
 type Result<T> = core::result::Result<T, Box<dyn core::error::Error + Send + Sync + 'static>>;
 
 #[rustler::resource_impl]
@@ -239,90 +249,97 @@ fn load_key_file(env: rustler::Env, path: &str) -> impl Encoder {
     erl_result(env, result)
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn ipv4_addr(env: rustler::Env, dev: ResourceArc<Device>) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let addr = TOKIO_RUNTIME.block_on(dev.ipv4_addr());
-
-    erl_result(env, addr.map(|ip| ip_to_erl(env, ip)).map_err(Into::into))
+#[rustler::nif]
+fn ipv4_addr_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let addr = async move { Ok(dev.inner.ipv4_addr().await?) };
+    Call::start(env, reference, addr, ip_to_erl)
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn ipv6_addr(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encoder {
-    let dev = dev.inner.clone();
-
-    match TOKIO_RUNTIME.block_on(dev.ipv6_addr()) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(ip) => (atoms::ok(), ip_to_erl(env, ip)).encode(env),
-    }
+#[rustler::nif]
+fn ipv6_addr_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let addr = async move { Ok(dev.inner.ipv6_addr().await?) };
+    Call::start(env, reference, addr, ip_to_erl)
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn peer_by_name(env: rustler::Env<'_>, dev: ResourceArc<Device>, name: &str) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let name = name.to_owned();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.peer_by_name(&name).await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(None) => (atoms::ok(), Option::<()>::None).encode(env),
-        Ok(Some(peer)) => (atoms::ok(), NodeInfo::from_node(env, peer)).encode(env),
-    }
+#[rustler::nif]
+fn peer_by_name_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    name: String,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let peer = async move { Ok(dev.inner.peer_by_name(&name).await?) };
+    Call::start(env, reference, peer, |env, peer| {
+        peer.map(|peer| NodeInfo::from_node(env, peer)).encode(env)
+    })
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn self_node(env: rustler::Env<'_>, dev: ResourceArc<Device>) -> impl Encoder {
-    let dev = dev.inner.clone();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.self_node().await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(peer) => (atoms::ok(), NodeInfo::from_node(env, peer)).encode(env),
-    }
+#[rustler::nif]
+fn self_node_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let node = async move { Ok(dev.inner.self_node().await?) };
+    Call::start(env, reference, node, |env, node| {
+        NodeInfo::from_node(env, node).encode(env)
+    })
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn peer_by_tailnet_ip(env: rustler::Env<'_>, dev: ResourceArc<Device>, ip: Term) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let Some(ip) = ip_from_erl(ip) else {
-        return env.error_tuple("invalid ip");
+#[rustler::nif]
+fn peer_by_tailnet_ip_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    ip: Term<'_>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let ip = ip_from_erl(ip);
+    let peer = async move {
+        let ip = ip.ok_or("invalid ip")?;
+        Ok(dev.inner.peer_by_tailnet_ip(ip).await?)
     };
-
-    match TOKIO_RUNTIME.block_on(async move { dev.peer_by_tailnet_ip(ip).await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(None) => (atoms::ok(), Option::<()>::None).encode(env),
-        Ok(Some(peer)) => (atoms::ok(), NodeInfo::from_node(env, peer)).encode(env),
-    }
+    Call::start(env, reference, peer, |env, peer| {
+        peer.map(|peer| NodeInfo::from_node(env, peer)).encode(env)
+    })
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn peers_with_route(env: rustler::Env<'_>, dev: ResourceArc<Device>, ip: Term) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let Some(ip) = ip_from_erl(ip) else {
-        return env.error_tuple("invalid ip");
+#[rustler::nif]
+fn peers_with_route_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    ip: Term<'_>,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let ip = ip_from_erl(ip);
+    let peers = async move {
+        let ip = ip.ok_or("invalid ip")?;
+        Ok(dev.inner.peers_with_route(ip).await?)
     };
-
-    match TOKIO_RUNTIME.block_on(async move { dev.peers_with_route(ip).await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(peers) => (
-            atoms::ok(),
-            peers
-                .into_iter()
-                .map(|x| NodeInfo::from_node(env, x))
-                .collect::<Vec<_>>(),
-        )
-            .encode(env),
-    }
+    Call::start(env, reference, peers, |env, peers| {
+        let peers = peers.into_iter().map(|x| NodeInfo::from_node(env, x));
+        peers.collect::<Vec<_>>().encode(env)
+    })
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn resolve(env: rustler::Env<'_>, dev: ResourceArc<Device>, name: &str) -> impl Encoder {
-    let dev = dev.inner.clone();
-    let name = name.to_owned();
-
-    match TOKIO_RUNTIME.block_on(async move { dev.resolve(&name).await }) {
-        Err(e) => (atoms::error(), e.to_string()).encode(env),
-        Ok(None) => (atoms::ok(), Option::<()>::None).encode(env),
-        Ok(Some(ip)) => (atoms::ok(), ip_to_erl(env, ip)).encode(env),
-    }
+#[rustler::nif]
+fn resolve_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    name: String,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let addr = async move { Ok(dev.inner.resolve(&name).await?) };
+    Call::start(env, reference, addr, |env, ip| {
+        ip.map(|ip| ip_to_erl(env, ip)).encode(env)
+    })
 }
 
 fn ip_to_erl(env: rustler::Env, ip: impl Into<IpAddr>) -> Term {
@@ -468,7 +485,7 @@ fn load(env: rustler::Env, _term: Term) -> bool {
         && env.register::<LocalClientResource>().is_ok()
         && env.register::<IpnBusWatcherResource>().is_ok()
         && env.register::<ClientVersionWatcherResource>().is_ok()
-        && env.register::<IpnBusOpening>().is_ok()
+        && env.register::<Call>().is_ok()
         && env.register::<Wait>().is_ok();
     if ret {
         tracing::debug!("loaded tailscale nifs");

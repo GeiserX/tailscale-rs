@@ -3,10 +3,7 @@
 //! A subscription keeps its device running until it is closed or collected. No call here waits: see
 //! [`wait`](crate::wait).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 use rustler::{Encoder, Env, NifResult, ResourceArc, Term};
 use tailscale::WatchError;
@@ -15,7 +12,7 @@ use tokio::sync::watch;
 use crate::{
     Device, atoms,
     status::{ClientVersion, PeerState, StatusNode},
-    wait::{Events, Subscription, Wait, lock},
+    wait::{Call, Events, Subscription, Wait},
 };
 
 pub(crate) const NOTIFY_INITIAL_STATE: u64 = 1 << 1;
@@ -246,50 +243,20 @@ pub(crate) struct IpnBusWatcherResource(
 #[rustler::resource_impl]
 impl rustler::Resource for IpnBusWatcherResource {}
 
-/// A subscription to the IPN bus that waits for the device to answer.
-pub(crate) struct IpnBusOpening {
-    wait: Wait,
-    opened: Arc<Mutex<Option<Result<tailscale::IpnBusWatcher, tailscale::Error>>>>,
-    device: ResourceArc<Device>,
-}
-
-#[rustler::resource_impl]
-impl rustler::Resource for IpnBusOpening {}
-
 #[rustler::nif]
-fn watch_ipn_bus_start<'a>(
-    env: Env<'a>,
+fn watch_ipn_bus_start(
+    env: Env<'_>,
     dev: ResourceArc<Device>,
     mask: u64,
-    reference: Term<'a>,
-) -> Term<'a> {
-    let opened = Arc::new(Mutex::new(None));
-    let (slot, device) = (Arc::clone(&opened), dev.clone());
-    let wait = Wait::start(env, reference, async move {
-        let result = device.inner.watch_ipn_bus(watch_opts(mask)).await;
-        *lock(&slot) = Some(result);
-    });
-    let opening = IpnBusOpening {
-        wait,
-        opened,
-        device: dev,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
+    let watch = async move {
+        let watcher = dev.inner.watch_ipn_bus(watch_opts(mask)).await?;
+        Ok(Subscription::new(watcher, dev))
     };
-    ResourceArc::new(opening).encode(env)
-}
-
-/// End the wait of `watch_ipn_bus_start` and give its subscription, or `:timeout` when there is none.
-#[rustler::nif]
-fn watch_ipn_bus_finish<'a>(env: Env<'a>, opening: ResourceArc<IpnBusOpening>) -> Term<'a> {
-    opening.wait.cancel();
-    match lock(&opening.opened).take() {
-        None => atoms::timeout().encode(env),
-        Some(Ok(watcher)) => {
-            let subscription = Subscription::new(watcher, opening.device.clone());
-            let watcher = ResourceArc::new(IpnBusWatcherResource(subscription));
-            (atoms::ok(), watcher).encode(env)
-        }
-        Some(Err(e)) => (atoms::error(), e.to_string()).encode(env),
-    }
+    Call::start(env, reference, watch, |env, subscription| {
+        ResourceArc::new(IpnBusWatcherResource(subscription)).encode(env)
+    })
 }
 
 // On a CPU thread, since a notification can have every peer of a large tailnet.

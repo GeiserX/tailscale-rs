@@ -7,6 +7,9 @@
 //!
 //! The message does not carry the result. So one that comes too late, or that goes to a process that
 //! was killed, loses nothing: the result stays where the next caller finds it.
+//!
+//! A [`Subscription`] is for what comes again and again: events, connections, data. A [`Call`] is for
+//! a call with one result.
 
 use std::{
     pin::{Pin, pin},
@@ -14,7 +17,10 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use rustler::{Encoder, Env, ResourceArc, Term, env::OwnedEnv};
+use rustler::{
+    Encoder, Env, LocalPid, ResourceArc, Term,
+    env::{OwnedEnv, SavedTerm},
+};
 use tailscale::WatchError;
 use tokio::{sync::watch, task::AbortHandle};
 
@@ -27,7 +33,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A wait on the runtime for one process. It ends when it is cancelled or dropped. The process holds
 /// the only reference, so the BEAM drops it when the process is killed.
 pub(crate) struct Wait {
-    /// Whether the message may still be sent. The task sends while it holds the lock, so no message
+    /// Whether the message is still to be sent. The task sends while it holds the lock, so no message
     /// comes after [`cancel`](Self::cancel) has returned.
     open: Arc<Mutex<bool>>,
     task: AbortHandle,
@@ -44,19 +50,19 @@ impl Wait {
         ready: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         let caller = env.pid();
-        let mut message = OwnedEnv::new();
+        let message = OwnedEnv::new();
         let reference = message.save(reference);
         let open = Arc::new(Mutex::new(true));
-        let may_send = Arc::clone(&open);
+        let signal = Signal {
+            open: Arc::clone(&open),
+            caller,
+            message,
+            reference,
+        };
         let task = TOKIO_RUNTIME.spawn(async move {
+            // Dropped, and so sent, when `ready` panics too. The caller would wait forever otherwise.
+            let _signal = signal;
             ready.await;
-            let may_send = lock(&may_send);
-            if *may_send {
-                // An error means that the caller is gone.
-                let _gone = message.send_and_clear(&caller, |env| {
-                    (reference.load(env), atoms::ready()).encode(env)
-                });
-            }
         });
         Self {
             open,
@@ -64,9 +70,37 @@ impl Wait {
         }
     }
 
-    pub(crate) fn cancel(&self) {
-        *lock(&self.open) = false;
+    /// End the wait. Returns whether it had ended by itself.
+    pub(crate) fn cancel(&self) -> bool {
+        let ended = !std::mem::replace(&mut *lock(&self.open), false);
         self.task.abort();
+        ended
+    }
+}
+
+/// Sends the message of a [`Wait`] when it is dropped, unless the wait was cancelled.
+struct Signal {
+    open: Arc<Mutex<bool>>,
+    caller: LocalPid,
+    message: OwnedEnv,
+    reference: SavedTerm,
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let Self {
+            open,
+            caller,
+            message,
+            reference,
+        } = self;
+        let mut open = lock(open);
+        if std::mem::replace(&mut *open, false) {
+            // An error means that the caller is gone.
+            let _gone = message.send_and_clear(caller, |env| {
+                (reference.load(env), atoms::ready()).encode(env)
+            });
+        }
     }
 }
 
@@ -80,6 +114,57 @@ impl Drop for Wait {
 fn wait_cancel(wait: ResourceArc<Wait>) -> rustler::Atom {
     wait.cancel();
     atoms::ok()
+}
+
+/// Makes the result of a [`Call`] a term.
+type Answer = Box<dyn for<'a> FnOnce(Env<'a>) -> Term<'a> + Send>;
+
+/// A call with one result that may take long. The caller waits for the message and then calls
+/// `call_finish`. When it is killed instead, the call is dropped where it is.
+pub(crate) struct Call {
+    wait: Wait,
+    answer: Arc<Mutex<Option<Answer>>>,
+}
+
+#[rustler::resource_impl]
+impl rustler::Resource for Call {}
+
+impl Call {
+    /// Run `call` on the runtime, then send `{reference, :ready}` to the calling process. The result
+    /// is `{:ok, value}`, with the value that `to_erl` makes, or `{:error, reason}`.
+    ///
+    /// The NIF makes `call` on the stack of a scheduler, which has 1 MB: a future of 100 KB or more has
+    /// to be in a `Box` inside of it.
+    pub(crate) fn start<T: Send + 'static>(
+        env: Env<'_>,
+        reference: Term<'_>,
+        call: impl Future<Output = ErlResult<T>> + Send + 'static,
+        to_erl: impl for<'a> FnOnce(Env<'a>, T) -> Term<'a> + Send + 'static,
+    ) -> ResourceArc<Self> {
+        let answer = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&answer);
+        let wait = Wait::start(env, reference, async move {
+            let result = call.await;
+            let answer: Answer = Box::new(move |env| match result {
+                Ok(value) => (atoms::ok(), to_erl(env, value)).encode(env),
+                Err(e) => (atoms::error(), e.to_string()).encode(env),
+            });
+            *lock(&slot) = Some(answer);
+        });
+        ResourceArc::new(Self { wait, answer })
+    }
+}
+
+/// The result of a call, or `:timeout` when there is none yet. The call is over then.
+#[rustler::nif]
+fn call_finish(env: Env<'_>, call: ResourceArc<Call>) -> Term<'_> {
+    let ended = call.wait.cancel();
+    let answer = lock(&call.answer).take();
+    match answer {
+        Some(answer) => answer(env),
+        None if ended => (atoms::error(), "the call failed unexpectedly").encode(env),
+        None => atoms::timeout().encode(env),
+    }
 }
 
 /// Where a [`Subscription`] gets its events.
@@ -385,6 +470,17 @@ pub(crate) mod tests {
         channels
     }
 
+    /// The two ends of a TCP connection between the [`stacks`].
+    pub(crate) async fn connection() -> (
+        tailscale::netstack::TcpStream,
+        tailscale::netstack::TcpStream,
+    ) {
+        let (client, server) = stacks().await;
+        let at = (ip(2), 80).into();
+        let listener = server.tcp_listen(at).await.unwrap();
+        tokio::try_join!(client.tcp_connect((ip(1), 0).into(), at), listener.accept()).unwrap()
+    }
+
     pub(crate) async fn soon<T>(what: impl Future<Output = T>) -> T {
         let limit = Duration::from_secs(10);
         tokio::time::timeout(limit, what).await.expect("it ends")
@@ -421,11 +517,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn abandoned_waits_lose_no_byte_of_a_stream() {
-        let (client, server) = stacks().await;
-        let at = (ip(2), 80).into();
-        let listener = server.tcp_listen(at).await.unwrap();
-        let (client, server) =
-            tokio::try_join!(client.tcp_connect((ip(1), 0).into(), at), listener.accept()).unwrap();
+        let (client, server) = connection().await;
         let received = tcp::receiving(&Arc::new(server));
         let want: String = (0..300).map(|n| format!("{n};")).collect();
         let send = async |n| {

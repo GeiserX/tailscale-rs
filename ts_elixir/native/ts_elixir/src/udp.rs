@@ -3,9 +3,8 @@ use std::{net::SocketAddr, sync::Arc};
 use rustler::{Binary, Encoder, ResourceArc, Term};
 
 use crate::{
-    Bytes, Device, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ip_to_erl,
-    ok_arc,
-    wait::{Inbound, Wait, received_to_erl},
+    Bytes, Device, IpOrSelf, Result, TOKIO_RUNTIME, atoms, ip_from_erl, ip_to_erl,
+    wait::{Call, Inbound, Wait, received_to_erl},
 };
 
 pub struct UdpSocket {
@@ -42,18 +41,23 @@ pub(crate) fn receiving(
 #[rustler::resource_impl]
 impl rustler::Resource for UdpSocket {}
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn udp_bind(env: rustler::Env, dev: ResourceArc<Device>, ip: Term, port: u16) -> impl Encoder {
+#[rustler::nif]
+fn udp_bind_start(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    ip: Term<'_>,
+    port: u16,
+    reference: Term<'_>,
+) -> ResourceArc<Call> {
     let ip = IpOrSelf::new(ip);
-
-    let sock = TOKIO_RUNTIME.block_on(async move {
+    let sock = async move {
         let addr = ip.ok_or("invalid ip addr")?.resolve(&dev.inner).await?;
         let sock = dev.inner.udp_bind((addr, port).into()).await?;
-
-        ok_arc(UdpSocket::new(sock, dev))
-    });
-
-    erl_result(env, sock)
+        Ok((sock, dev))
+    };
+    Call::start(env, reference, sock, |env, (sock, dev)| {
+        ResourceArc::new(UdpSocket::new(sock, dev)).encode(env)
+    })
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
