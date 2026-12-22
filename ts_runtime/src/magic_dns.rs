@@ -1661,35 +1661,29 @@ struct UpstreamAnswer {
     via: UpstreamTransport,
 }
 
-/// How one upstream failed, both hops taken together: Go's per-resolver error, which `Race.Start`
-/// hands back as `errors.Join` of each hop's error, in the order the hops settled
-/// (util/race/race.go @ `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`).
+/// How one upstream failed: Go's per-resolver error. At most one hop's soft error is in it. One over
+/// UDP ends the race, and Go's `send` then returns that error alone (v1.106.0
+/// `net/dns/resolver/forwarder.go:775-783,828-836`). One over TCP counts only when the UDP hop fails
+/// without a response.
 ///
-/// [`forward_walk`] asks two things of that joined error, and these are the two answers. Everything
-/// else a hop can fail with — a timeout, a connect or framing error, a message that does not answer
-/// the query — carries no bytes and no refusal, so it only ever leaves the default behind.
+/// Everything else a hop can fail with — a timeout, a connect or framing error, a message that does
+/// not answer the query — carries no bytes and no refusal, so it only ever leaves the default behind.
 #[derive(Debug, Default)]
 struct UpstreamFailure {
-    /// The first soft-error response (SERVFAIL or REFUSED, [`is_soft_error`]) either hop brought
-    /// back: what Go's `errors.AsType[rcodeResponseError]` finds first in the joined error.
-    first_soft: Option<UpstreamAnswer>,
-    /// Whether either hop was answered REFUSED: Go's `errors.Is(err, errRefused)`, which is true of
-    /// a joined error when any part of it refused.
+    /// The soft-error response (SERVFAIL or REFUSED, [`is_soft_error`]) the upstream failed with:
+    /// Go's `errors.AsType[rcodeResponseError]`.
+    soft: Option<UpstreamAnswer>,
+    /// Whether that response is a REFUSED: Go's `errors.Is(err, errRefused)`.
     refused: bool,
 }
 
 impl UpstreamFailure {
-    /// A failure whose first soft error is `soft`.
+    /// A failure that carries the soft error `soft`.
     fn soft(soft: UpstreamAnswer) -> Self {
-        let mut failure = Self::default();
-        failure.note(soft);
-        failure
-    }
-
-    /// Add the soft error the next hop to settle came back with.
-    fn note(&mut self, soft: UpstreamAnswer) {
-        self.refused |= response_rcode(&soft.resp) == Some(RCODE_REFUSED);
-        self.first_soft.get_or_insert(soft);
+        Self {
+            refused: response_rcode(&soft.resp) == Some(RCODE_REFUSED),
+            soft: Some(soft),
+        }
     }
 }
 
@@ -1719,11 +1713,9 @@ const UDP_RACE_TIMEOUT: Duration = Duration::from_secs(2);
 ///   whenever the UDP hop has already failed.
 /// - **A truncated answer is re-asked over TCP**, RFC 1035 §4.2.1. `firstUDP` maps it to an error so
 ///   the race waits for the TCP hop.
-/// - **A SERVFAIL or REFUSED is a failed hop, not an answer**, on either hop. Go's `sendUDP` and
-///   `sendTCP` both turn RCODE 2 and 5 into an `rcodeResponseError`, so a soft error over UDP starts
-///   the TCP hop at once, and a soft error over TCP leaves the race to the UDP hop. The resolver
-///   answers if either hop does; only when neither does is it a failure, carrying both hops' soft
-///   errors for [`forward_walk`] to weigh.
+/// - **A SERVFAIL or REFUSED over UDP ends the race at once**, as a failure that carries it. It is
+///   the resolver's complete answer, so the TCP hop is not started, or not waited for (Go v1.106.0
+///   `net/dns/resolver/forwarder.go:775-783,828-836`). Over TCP it leaves the race to the UDP hop.
 /// - **The same resolver, never the next one.** Walking on to the next upstream would send the
 ///   query to a resolver the first one already answered — a second party learning a name it was
 ///   never asked about. [`forward_walk`] does the walking; this function only ever talks to the
@@ -1788,9 +1780,8 @@ enum UdpOutcome {
     /// A genuine answer that did not fit the datagram ([`did_not_fit_the_datagram`]): the race
     /// waits for the TCP hop, and falls back to this if that hop fails.
     Truncated(UpstreamAnswer),
-    /// A SERVFAIL or REFUSED that does answer this query ([`is_soft_error`]). A failed hop, as Go's
-    /// `sendUDP` returns it as an `rcodeResponseError`: it starts the TCP hop at once, and it is
-    /// kept, because it is what [`forward_walk`] relays if the TCP hop does no better.
+    /// A SERVFAIL or REFUSED that does answer this query ([`is_soft_error`]): the resolver's
+    /// complete answer. It ends the race as a failure, and [`forward_walk`] may relay it.
     SoftError(UpstreamAnswer),
     /// A datagram from the wrong source, or one that does not echo the question we asked. It is
     /// not an answer, and it does not start the TCP hop either — see [`race_udp_and_tcp`].
@@ -1835,22 +1826,22 @@ enum TcpOutcome {
     /// A good answer: it wins the race.
     Answer(UpstreamAnswer),
     /// A SERVFAIL or REFUSED that answers this query: a failed hop, as Go's `sendTCP` returns it as
-    /// an `rcodeResponseError`, kept for [`forward_walk`] as the UDP one is.
+    /// an `rcodeResponseError`, kept for [`forward_walk`] in case the UDP hop brings nothing.
     SoftError(UpstreamAnswer),
     /// Nothing usable came back — including a message that does not answer this query.
     Failed,
 }
 
-/// Close out a race no hop won. `failure` is what the hops failed with; `unmatched` is a datagram
+/// Close out a race no hop won. `failure` is what the TCP hop failed with; `unmatched` is a datagram
 /// the UDP hop brought that does not answer the query, which goes back for [`forward_walk`] to
-/// discard, as it always has — unless a hop failed with a soft error, whose bytes the walk may
+/// discard, as it always has — unless that hop failed with a soft error, whose bytes the walk may
 /// relay and which the discard would throw away.
 fn race_lost(
     failure: UpstreamFailure,
     unmatched: Option<UpstreamAnswer>,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     match unmatched {
-        Some(datagram) if failure.first_soft.is_none() => Ok(datagram),
+        Some(datagram) if failure.soft.is_none() => Ok(datagram),
         _ => Err(failure),
     }
 }
@@ -1865,16 +1856,17 @@ fn race_lost(
 ///
 /// 1. The UDP hop starts at once. For a [`ClientTransport::Udp`] client it runs alone for
 ///    [`UDP_RACE_TIMEOUT`]; if it settles inside that window, its answer is returned, except that a
-///    **failed** hop starts TCP straight away (Go closes `startFallback`) — a SERVFAIL or REFUSED
-///    being one — and a **truncated** one does too (Go's `truncatedResponseError`).
+///    **failed** hop starts TCP straight away (Go closes `startFallback`), and a **truncated** one
+///    does too (Go's `truncatedResponseError`).
 /// 2. Otherwise — the head start ran out, or the client asked over TCP and there is none — the TCP
 ///    hop starts and both run. The first good answer wins; a hop that fails leaves the race to the
 ///    other; a truncated UDP answer is held and returned only if TCP does not produce one.
 ///
-/// When neither hop answers, the result is an [`UpstreamFailure`] holding every soft error the
-/// hops brought back, in the order they settled — Go's `errors.Join` of the two hops' errors. A
-/// held truncated answer beats it, as Go's `send` returns a `truncatedResponseError` it finds in the
-/// joined error in place of the error.
+/// A SERVFAIL or REFUSED over UDP ends the race in either step, as an [`UpstreamFailure`] that
+/// carries it: Go's `firstUDP` returns it as the race's result and `send` turns it back into an
+/// error. When both hops fail, the result is an [`UpstreamFailure`] with the TCP hop's soft error, if
+/// it had one. A held truncated answer beats it, as Go's `send` returns a `truncatedResponseError` it
+/// finds in the joined error in place of the error.
 ///
 /// A datagram that does not match the query ([`UdpOutcome::Unmatched`]) is the one divergence in
 /// how a failed UDP hop is treated. Go's `sendUDP` turns a transaction-id mismatch into an error,
@@ -1926,33 +1918,24 @@ where
             TcpOutcome::Answer(answer)
         }
     };
-    // The UDP hop has failed — `failure` is how, `unmatched` any datagram it brought that does not
-    // answer the query — and the race is the TCP hop's.
-    let then_tcp = |mut failure: UpstreamFailure,
-                    unmatched: Option<UpstreamAnswer>,
-                    got: Option<Vec<u8>>| match over_tcp(got) {
+    // The UDP hop has failed — `unmatched` is any datagram it brought that does not answer the
+    // query — and the race is the TCP hop's.
+    let then_tcp = |unmatched: Option<UpstreamAnswer>, got: Option<Vec<u8>>| match over_tcp(got) {
         TcpOutcome::Answer(answer) => Ok(answer),
-        TcpOutcome::SoftError(soft) => {
-            failure.note(soft);
-            race_lost(failure, unmatched)
-        }
-        TcpOutcome::Failed => race_lost(failure, unmatched),
+        TcpOutcome::SoftError(soft) => race_lost(UpstreamFailure::soft(soft), unmatched),
+        TcpOutcome::Failed => race_lost(UpstreamFailure::default(), unmatched),
     };
     // The TCP hop has failed — `failure` is how — or is not in the race at all, and the race is the
     // UDP hop's, whatever it brings: a truncated answer included, which Go returns in place of the
-    // error.
-    let then_udp =
-        |mut failure: UpstreamFailure, got: Option<(SocketAddr, Vec<u8>)>| match classify_udp(
-            upstream, query, got,
-        ) {
-            UdpOutcome::Answer(answer) | UdpOutcome::Truncated(answer) => Ok(answer),
-            UdpOutcome::SoftError(soft) => {
-                failure.note(soft);
-                Err(failure)
-            }
-            UdpOutcome::Unmatched(datagram) => race_lost(failure, Some(datagram)),
-            UdpOutcome::Failed => Err(failure),
-        };
+    // error, and a soft error, which replaces the TCP hop's.
+    let then_udp = |failure: UpstreamFailure, got: Option<(SocketAddr, Vec<u8>)>| match classify_udp(
+        upstream, query, got,
+    ) {
+        UdpOutcome::Answer(answer) | UdpOutcome::Truncated(answer) => Ok(answer),
+        UdpOutcome::SoftError(soft) => Err(UpstreamFailure::soft(soft)),
+        UdpOutcome::Unmatched(datagram) => race_lost(failure, Some(datagram)),
+        UdpOutcome::Failed => Err(failure),
+    };
     // A truncated UDP answer is held while the TCP hop retries it; anything short of a TCP answer
     // — a failed hop, a mismatched message, a SERVFAIL or REFUSED — returns the held answer.
     let retry_truncated = |truncated: UpstreamAnswer, got: Option<Vec<u8>>| match over_tcp(got) {
@@ -1994,13 +1977,13 @@ where
                 tracing::debug!(
                     %upstream,
                     rcode = response_rcode(&soft.resp),
-                    "magic dns upstream udp soft error, trying tcp"
+                    "magic dns upstream udp soft error"
                 );
-                return then_tcp(UpstreamFailure::soft(soft), None, tcp().await);
+                return Err(UpstreamFailure::soft(soft));
             }
             Some(UdpOutcome::Failed) => {
                 tracing::debug!(%upstream, "magic dns upstream udp hop failed, trying tcp");
-                return then_tcp(UpstreamFailure::default(), None, tcp().await);
+                return then_tcp(None, tcp().await);
             }
             None => {
                 tracing::debug!(%upstream, "magic dns upstream udp hop slow, racing tcp");
@@ -2015,13 +1998,9 @@ where
         got = &mut udp => match classify_udp(upstream, query, got) {
             UdpOutcome::Answer(answer) => Ok(answer),
             UdpOutcome::Truncated(held) => Ok(retry_truncated(held, tcp.await)),
-            UdpOutcome::SoftError(soft) => {
-                then_tcp(UpstreamFailure::soft(soft), None, tcp.await)
-            }
-            UdpOutcome::Unmatched(held) => {
-                then_tcp(UpstreamFailure::default(), Some(held), tcp.await)
-            }
-            UdpOutcome::Failed => then_tcp(UpstreamFailure::default(), None, tcp.await),
+            UdpOutcome::SoftError(soft) => Err(UpstreamFailure::soft(soft)),
+            UdpOutcome::Unmatched(held) => then_tcp(Some(held), tcp.await),
+            UdpOutcome::Failed => then_tcp(None, tcp.await),
         },
         got = &mut tcp => match over_tcp(got) {
             TcpOutcome::Answer(answer) => Ok(answer),
@@ -2177,9 +2156,7 @@ where
 /// ([`ask_upstream`]).
 ///
 /// **REFUSED and SERVFAIL are soft errors, not answers** ([`is_soft_error`]). An upstream that
-/// answers `REFUSED` (RCODE 5) or `SERVFAIL` (RCODE 2) — on both of [`ask_upstream`]'s hops, since
-/// a soft error over UDP is first retried over TCP to the same resolver — does not end the forward:
-/// the walk continues to the next upstream, and how the first failure looked is remembered for when
+/// answers `REFUSED` (RCODE 5) or `SERVFAIL` (RCODE 2) does not end the forward: the walk continues to the next upstream, and how the first failure looked is remembered for when
 /// the list is exhausted with nothing better. Otherwise a broken or misconfigured resolver that
 /// refuses instantly beats a healthy one still doing the work, and the stub resolver is handed the
 /// refusal as though it were the answer — complete DNS failure exactly where a split-DNS route or a
@@ -2194,8 +2171,8 @@ where
 /// them (net/dns/resolver/forwarder.go @ e2ed432399c9b0fda7aa14e9eb27784d2d893c55, `firstErr` /
 /// `sawNonRefused`, lines 1309-1383):
 ///
-/// - **every** upstream was refused: the first failure's first soft error is relayed;
-/// - otherwise, the first failure's first soft error is relayed only if it is a SERVFAIL.
+/// - **every** upstream was refused: the first failure's soft error is relayed;
+/// - otherwise, the first failure's soft error is relayed only if it is a SERVFAIL.
 ///
 /// Anything else gets `fallback`. So a REFUSED followed by a SERVFAIL, or by an upstream that never
 /// answered, is a SERVFAIL — the refusal describes one resolver's policy, not why the forward as a
@@ -2203,11 +2180,6 @@ where
 /// datagrams the anti-poisoning check discarded; it counts as a failure that is not a refusal, as
 /// Go's transport errors (and its transaction-id mismatch) do.
 ///
-/// An upstream's failure is both of its hops together ([`UpstreamFailure`]), read the way Go reads
-/// the joined error its race returns: the upstream *was refused* when either hop was answered
-/// REFUSED (`errors.Is(err, errRefused)`), and its soft error is whichever hop's settled first
-/// (`errors.AsType[rcodeResponseError]`). So a SERVFAIL over UDP and a REFUSED over TCP is a
-/// refusal whose relayed bytes are the SERVFAIL, as it is in Go.
 /// "First" upstream is the walk's order here; Go takes it by arrival, since it asks every resolver
 /// at once.
 ///
@@ -2257,7 +2229,7 @@ where
         tracing::debug!(
             %upstream,
             refused = failure.refused,
-            rcode = failure.first_soft.as_ref().and_then(|soft| response_rcode(&soft.resp)),
+            rcode = failure.soft.as_ref().and_then(|soft| response_rcode(&soft.resp)),
             "magic dns upstream failed, trying the next upstream"
         );
         saw_non_refused |= !failure.refused;
@@ -2268,7 +2240,7 @@ where
     // Go does: the first failure's soft error when every upstream was refused, or when that soft
     // error is itself a SERVFAIL. A refusal mixed with any other failure, or nobody answering, is
     // `fallback`.
-    match first_failure.and_then(|failure| failure.first_soft) {
+    match first_failure.and_then(|failure| failure.soft) {
         Some(soft) if !saw_non_refused || response_rcode(&soft.resp) == Some(RCODE_SERVFAIL) => {
             relay_soft_error(soft, client)
         }
@@ -6522,101 +6494,92 @@ mod tests {
         assert!(!tcp_started.get(), "and no TCP connection is opened");
     }
 
-    /// A SERVFAIL or REFUSED over UDP is a failed hop, not an answer: Go's `sendUDP` returns it as
-    /// an `rcodeResponseError`, so `Race.Start` starts the TCP hop to the same resolver at once, and
-    /// that hop's answer is the resolver's answer. Before this, the datagram won the race and the TCP
-    /// hop was never tried, so a resolver that soft-fails over UDP but answers over TCP did not
-    /// resolve here.
+    /// A SERVFAIL or REFUSED over UDP is the resolver's complete answer (Go v1.106.0
+    /// `net/dns/resolver/forwarder.go:775-783`). It ends the race at once and alone: a TCP hop is not
+    /// started for a UDP client, and one that hangs or has already soft-failed changes nothing.
     #[tokio::test(start_paused = true)]
-    async fn a_udp_soft_error_starts_the_tcp_hop_at_once_and_its_answer_wins() {
+    async fn a_udp_soft_error_ends_the_race_without_waiting_for_tcp() {
         let query = build_query(0x412, &["example", "com"], 1, 1);
         let upstream = upstream_addr(1);
-        let over_tcp = upstream_response(&query, 0, 1, b"answered over tcp");
-
-        for rcode in [RCODE_SERVFAIL, RCODE_REFUSED] {
+        for (rcode, other) in [
+            (RCODE_SERVFAIL, RCODE_REFUSED),
+            (RCODE_REFUSED, RCODE_SERVFAIL),
+        ] {
             let soft = upstream_response(&query, rcode, 0, b"soft over udp");
+            let soft_tcp = upstream_response(&query, other, 0, b"soft over tcp");
             for client in BOTH_CLIENTS {
-                let started = tokio::time::Instant::now();
-                let tcp_started_at = std::cell::Cell::new(None);
-                let answer = race_udp_and_tcp(
-                    upstream,
-                    &query,
-                    client,
-                    TcpRetry::Enabled,
-                    || std::future::ready(Some((upstream, soft.clone()))),
-                    || {
-                        tcp_started_at.set(Some(started.elapsed()));
-                        std::future::ready(Some(over_tcp.clone()))
-                    },
-                )
-                .await
-                .expect("the TCP hop answered");
+                for (tcp_hangs, delay) in [
+                    (true, Duration::from_millis(100)),
+                    (false, Duration::from_millis(100)),
+                    // After the head start of UDP, when TCP is under way.
+                    (true, UDP_RACE_TIMEOUT + Duration::from_millis(100)),
+                    (false, UDP_RACE_TIMEOUT + Duration::from_millis(100)),
+                ] {
+                    let started = tokio::time::Instant::now();
+                    let dialled = std::cell::Cell::new(false);
+                    let race = race_udp_and_tcp(
+                        upstream,
+                        &query,
+                        client,
+                        TcpRetry::Enabled,
+                        async || {
+                            tokio::time::sleep(delay).await;
+                            Some((upstream, soft.clone()))
+                        },
+                        async || {
+                            dialled.set(true);
+                            if tcp_hangs {
+                                std::future::pending::<()>().await;
+                            }
+                            Some(soft_tcp.clone())
+                        },
+                    );
+                    let case =
+                        format!("rcode {rcode}, {client:?}, tcp hangs: {tcp_hangs}, {delay:?}");
+                    let failure = tokio::time::timeout(UPSTREAM_TIMEOUT, race)
+                        .await
+                        .unwrap_or_else(|_| panic!("the race waited for TCP: {case}"))
+                        .expect_err("a soft error is not an answer");
 
-                assert_eq!(
-                    answer.resp, over_tcp,
-                    "rcode {rcode}, {client:?}: the TCP answer, not the soft error"
-                );
-                assert_eq!(answer.via, UpstreamTransport::Tcp);
-                assert_eq!(answer.from, upstream, "the same resolver");
-                assert_eq!(
-                    tcp_started_at.get(),
-                    Some(Duration::ZERO),
-                    "rcode {rcode}, {client:?}: no head start is waited out after a soft error"
-                );
+                    assert_eq!(started.elapsed(), delay, "{case}");
+                    let late = client == ClientTransport::Tcp || delay > UDP_RACE_TIMEOUT;
+                    assert_eq!(dialled.get(), late, "{case}");
+                    assert_eq!(failure.refused, rcode == RCODE_REFUSED, "{case}");
+                    assert_eq!(
+                        failure.soft.map(|soft| soft.resp),
+                        Some(soft.clone()),
+                        "{case}"
+                    );
+                }
             }
         }
     }
 
-    /// When both hops soft-fail the resolver has failed, and the failure is Go's joined error read
-    /// the way `forwardWithDestChan` reads it: refused if EITHER hop refused, and carrying the soft
-    /// error of the hop that settled first.
+    /// A UDP hop that fails without a response leaves the TCP hop's soft error as the failure.
     #[tokio::test]
-    async fn both_hops_soft_failing_is_a_failure_carrying_the_first_soft_error() {
+    async fn a_tcp_soft_error_is_the_failure_when_udp_brings_nothing() {
         let query = build_query(0x413, &["example", "com"], 1, 1);
         let upstream = upstream_addr(1);
-        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over udp");
-        let refused = upstream_response(&query, RCODE_REFUSED, 0, b"refused over tcp");
-
-        let failure = race_udp_and_tcp(
-            upstream,
-            &query,
-            ClientTransport::Udp,
-            TcpRetry::Enabled,
-            || std::future::ready(Some((upstream, servfail.clone()))),
-            || std::future::ready(Some(refused.clone())),
-        )
-        .await
-        .expect_err("neither hop answered");
-        assert!(
-            failure.refused,
-            "a REFUSED on either hop makes the resolver refused (errors.Is on the joined error)"
-        );
-        assert_eq!(
-            failure.first_soft.map(|soft| soft.resp),
-            Some(servfail.clone()),
-            "the soft error kept is the first to settle — the UDP hop's SERVFAIL"
-        );
-
-        // A soft error and a transport failure: the soft error is all there is to keep, and the
-        // resolver is refused only if that soft error is a refusal.
         for (rcode, refused) in [(RCODE_SERVFAIL, false), (RCODE_REFUSED, true)] {
-            let soft = upstream_response(&query, rcode, 0, b"soft over udp");
-            let failure = race_udp_and_tcp(
-                upstream,
-                &query,
-                ClientTransport::Udp,
-                TcpRetry::Enabled,
-                || std::future::ready(Some((upstream, soft.clone()))),
-                || std::future::ready(None),
-            )
-            .await
-            .expect_err("neither hop answered");
-            assert_eq!(failure.refused, refused, "rcode {rcode}");
-            assert_eq!(failure.first_soft.map(|soft| soft.resp), Some(soft));
+            let soft = upstream_response(&query, rcode, 0, b"soft over tcp");
+            for client in BOTH_CLIENTS {
+                let failure = race_udp_and_tcp(
+                    upstream,
+                    &query,
+                    client,
+                    TcpRetry::Enabled,
+                    || std::future::ready(None),
+                    || std::future::ready(Some(soft.clone())),
+                )
+                .await
+                .expect_err("neither hop answered");
+                assert_eq!(failure.refused, refused, "rcode {rcode}, {client:?}");
+                assert_eq!(failure.soft.map(|soft| soft.resp), Some(soft.clone()));
+            }
         }
     }
 
-    /// The same rule on the other hop: a SERVFAIL or REFUSED over TCP (Go's `sendTCP` returns it as
+    /// The other hop is different: a SERVFAIL or REFUSED over TCP (Go's `sendTCP` returns it as
     /// an `rcodeResponseError`) leaves the race to the UDP hop, which is waited for rather than
     /// beaten by the soft error.
     #[tokio::test(start_paused = true)]
@@ -6699,10 +6662,7 @@ mod tests {
 
             assert!(!dialled.get(), "{client:?}: TCP is off");
             assert!(failure.refused, "{client:?}");
-            assert_eq!(
-                failure.first_soft.map(|soft| soft.resp),
-                Some(refused.clone())
-            );
+            assert_eq!(failure.soft.map(|soft| soft.resp), Some(refused.clone()));
         }
     }
 
@@ -6747,13 +6707,13 @@ mod tests {
         (response, asked.into_inner())
     }
 
-    /// Consequence (1) of the audit: a resolver that soft-fails over UDP but answers over TCP
-    /// resolves, and the walk never hands the query to a second resolver Go would not have asked.
+    /// A resolver that soft-fails over UDP has answered, so the walk goes on to the next resolver
+    /// and does not ask the first one again over TCP.
     #[tokio::test]
-    async fn a_resolver_that_soft_fails_over_udp_but_answers_over_tcp_ends_the_walk() {
+    async fn a_soft_error_over_udp_sends_the_walk_to_the_next_resolver() {
         let query = build_query(0x417, &["example", "com"], 1, 1);
         let (first, second) = (upstream_addr(1), upstream_addr(2));
-        let over_tcp = upstream_response(&query, 0, 1, b"the first resolver over tcp");
+        let from_second = upstream_response(&query, 0, 1, b"the second resolver");
         let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
 
         for rcode in [RCODE_SERVFAIL, RCODE_REFUSED] {
@@ -6762,97 +6722,41 @@ mod tests {
                     (
                         first,
                         Some(upstream_response(&query, rcode, 0, b"soft over udp")),
-                        Some(over_tcp.clone()),
+                        Some(upstream_response(&query, 0, 1, b"first over tcp")),
                     ),
-                    (
-                        second,
-                        Some(upstream_response(&query, 0, 1, b"the second resolver")),
-                        None,
-                    ),
+                    (second, Some(from_second.clone()), None),
                 ],
                 &query,
                 fallback.clone(),
             )
             .await;
 
-            assert_eq!(
-                got, over_tcp,
-                "rcode {rcode}: the first resolver's TCP answer"
-            );
-            assert_eq!(
-                asked,
-                vec![first],
-                "rcode {rcode}: the second is never asked"
-            );
+            assert_eq!(got, from_second, "rcode {rcode}");
+            assert_eq!(asked, vec![first, second], "rcode {rcode}");
         }
     }
 
-    /// Consequence (2): the refused tally counts a refusal on either hop. The second resolver's UDP
-    /// SERVFAIL is followed by a TCP REFUSED, which Go counts as refused, so every resolver refused
-    /// and the first refusal is relayed. Scored on the UDP datagram alone, the SERVFAIL made it a
-    /// non-refusal and the client got the synthesized SERVFAIL instead.
+    /// Only the UDP response counts toward "every upstream refused": what TCP would have said is
+    /// never asked. A REFUSED and then a SERVFAIL is `fallback`, and a lone SERVFAIL is relayed.
     #[tokio::test]
-    async fn a_refusal_on_either_hop_counts_toward_every_upstream_refusing() {
+    async fn the_udp_soft_error_alone_decides_what_is_relayed() {
         let query = build_query(0x418, &["example", "com"], 1, 1);
         let (first, second) = (upstream_addr(1), upstream_addr(2));
-        let first_refusal = upstream_response(&query, RCODE_REFUSED, 0, b"first refusal");
+        let refused = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over udp");
         let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+        let servfail_then_refused = (second, Some(servfail.clone()), Some(refused.clone()));
 
-        let (got, asked) = run_forward_walk_over_both_hops(
-            &[
-                (first, Some(first_refusal.clone()), None),
-                (
-                    second,
-                    Some(upstream_response(
-                        &query,
-                        RCODE_SERVFAIL,
-                        0,
-                        b"servfail over udp",
-                    )),
-                    Some(upstream_response(
-                        &query,
-                        RCODE_REFUSED,
-                        0,
-                        b"refused over tcp",
-                    )),
-                ),
-            ],
+        let (got, _) = run_forward_walk_over_both_hops(
+            &[(first, Some(refused), None), servfail_then_refused.clone()],
             &query,
             fallback.clone(),
         )
         .await;
+        assert_eq!(got, fallback);
 
-        assert_eq!(asked, vec![first, second]);
-        assert_eq!(got, first_refusal, "every resolver was refused on some hop");
-        assert_ne!(got, fallback);
-    }
-
-    /// And the relayed bytes are the first soft error to settle, whatever its code: a lone resolver
-    /// that answers SERVFAIL over UDP and REFUSED over TCP is refused, and Go relays the SERVFAIL
-    /// it found first in the joined error.
-    #[tokio::test]
-    async fn an_all_refused_forward_relays_the_first_soft_error_to_settle() {
-        let query = build_query(0x419, &["example", "com"], 1, 1);
-        let only = upstream_addr(1);
-        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over udp");
-        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
-
-        let (got, _asked) = run_forward_walk_over_both_hops(
-            &[(
-                only,
-                Some(servfail.clone()),
-                Some(upstream_response(
-                    &query,
-                    RCODE_REFUSED,
-                    0,
-                    b"refused over tcp",
-                )),
-            )],
-            &query,
-            fallback,
-        )
-        .await;
-
+        let (got, _) =
+            run_forward_walk_over_both_hops(&[servfail_then_refused], &query, fallback).await;
         assert_eq!(got, servfail);
     }
 

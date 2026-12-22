@@ -685,28 +685,16 @@ last one.
   is a version this node will not act on, must be forwarded **unmodified**, exactly as
   `find_opt_record` already refuses to read it.
 
-- **A `SERVFAIL` or `REFUSED` datagram wins the race here, where in Go it starts the TCP hop against
-  the same resolver** (`net/dns/resolver/forwarder.go:850`, `:855` `sendUDP`; `:767`
-  `rcodeResponseError`; `util/race/race.go:102`) — **needs port**, and *new at this revision from
-  auditing #462*. Go's `sendUDP` does not return a soft-error answer; it returns
-  `rcodeResponseError{rcode, out}`, an **error** carrying the bytes. `firstUDP` propagates it
-  unchanged, and `Race.Start` closes `startFallback` on any error from the first function
-  (`race.go:102`), so `thenTCP` dials the same resolver **immediately** — not after
-  `udpRaceTimeout`. The resolver gets a second chance on a different transport before the query
-  moves anywhere else, and only if TCP also fails do the bytes reach `forwardWithDestChan`'s
-  tally as `firstErr`. Here `classify_udp` (`ts_runtime/src/magic_dns.rs:1300`) reads exactly two
-  things — does the datagram match the query, and did it fit — so a matching, well-fitting `SERVFAIL`
-  is `UdpOutcome::Answer`, wins the race, and `ask_upstream` returns it; `forward_walk` (`:1612`)
-  then applies `is_soft_error` (`:1145`) and moves to the *next* upstream, having never asked this
-  one over TCP. The two behaviours are not the same even in the single-resolver case: Go retries the
-  transport, this tree does not. Note that Go does the same thing on the TCP side (`:1047`, `:1052`),
-  so a resolver that refuses on both transports still ends as a refusal — the difference is only
-  whether the second transport is tried. The port has a natural shape here, because the truncated
-  arm already is it: score a soft-error datagram like `UdpOutcome::Truncated` — hold the bytes,
-  start the TCP hop, and fall back to the held bytes if TCP brings nothing — which leaves
-  `forward_walk`'s soft-error precedence untouched. `TcpRetry::Disabled` must shut this arm out too,
-  as it shuts out the others. Resolver-observable (a connection Go opens and this tree does not) and
-  client-observable (a name that resolves over the refusing resolver's TCP path).
+- **A `SERVFAIL` or `REFUSED` datagram ends the race with its resolver**
+  (`net/dns/resolver/forwarder.go:775`-`:783` `firstUDP`, `:830`-`:840`) — **ported**, *changed from
+  "needs port"*. Go v1.106.0 returns the refusal as the result of the race, so the race neither waits
+  for the TCP hop nor starts it for a UDP client, and `send` turns it back into an error that carries
+  the UDP bytes. An earlier version of Go did start the TCP hop here. `race_udp_and_tcp`
+  (`ts_runtime/src/magic_dns.rs`) now does the same, and the walk goes on to the next resolver at
+  once. A soft error over TCP is still an error of the race, which keeps waiting for UDP, as in Go.
+  Tests: `a_udp_soft_error_ends_the_race_without_waiting_for_tcp`,
+  `a_soft_error_over_udp_sends_the_walk_to_the_next_resolver`,
+  `the_udp_soft_error_alone_decides_what_is_relayed`.
 
 - **The upstream walk asks one resolver at a time, where Go asks all of them at once**
   (`net/dns/resolver/forwarder.go:1282`–`:1305`; `:287` `resolverAndDelay`, whose `startDelay` is
