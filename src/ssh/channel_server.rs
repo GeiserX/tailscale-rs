@@ -42,6 +42,9 @@ pub struct ChannelContext {
     pub remote: SocketAddr,
     /// The connecting tailnet peer, when the source address resolved to one.
     pub src_node: Option<crate::NodeInfo>,
+    /// The login name of that peer's owner, as control supplies it. For a tagged peer, control
+    /// names the user `tagged-devices`.
+    pub src_login: String,
     /// Identifier shared by every session multiplexed on this connection, recorded in a session
     /// recording's cast header so the recordings of one connection can be grouped.
     pub conn_id: String,
@@ -1094,12 +1097,12 @@ impl<H: ChannelHandler> ChannelServer<H> {
         final_action: &SshAccept,
         ssh_user: &str,
     ) -> Result<(), String> {
-        let (fresh, _) = self
+        let fresh = self
             .dev
             .ssh_decision(self.remote, ssh_user)
             .await
             .map_err(|e| format!("policy lookup failed: {e}"))?;
-        if let Some(reason) = material_policy_change(initial, final_action, &fresh) {
+        if let Some(reason) = material_policy_change(initial, final_action, &fresh.decision) {
             return Err(reason);
         }
         Ok(())
@@ -1180,14 +1183,17 @@ where
     #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
         self.pending = None;
-        let (accept, src_node) = match self.dev.ssh_decision(self.remote, user).await {
-            Ok((SshDecision::Accept(accept), src)) => (accept, src),
-            Ok((SshDecision::Deny(reason), _)) => {
-                tracing::warn!(?reason, "ssh: policy denied connection");
-                return Ok(Auth::reject());
-            }
+        let judged = match self.dev.ssh_decision(self.remote, user).await {
+            Ok(judged) => judged,
             Err(error) => {
                 tracing::error!(%error, "ssh: authorization failed; rejecting");
+                return Ok(Auth::reject());
+            }
+        };
+        let accept = match judged.decision {
+            SshDecision::Accept(accept) => accept,
+            SshDecision::Deny(reason) => {
+                tracing::warn!(?reason, "ssh: policy denied connection");
                 return Ok(Auth::reject());
             }
         };
@@ -1196,7 +1202,8 @@ where
             accept,
             ssh_user: user.to_string(),
             remote: self.remote,
-            src_node,
+            src_node: judged.src_node,
+            src_login: judged.src_login,
             conn_id: self.conn_id.clone(),
         };
         if !ctx.accept.hold_and_delegate.is_empty()
@@ -1546,6 +1553,7 @@ pub(crate) mod tests {
             ssh_user: "alice".to_owned(),
             remote,
             src_node: None,
+            src_login: String::new(),
             conn_id: String::new(),
         };
         // A check first waits for this node, which has no netmap. That wait does not move the
@@ -1676,6 +1684,7 @@ pub(crate) mod tests {
             ssh_user: "alice".to_owned(),
             remote: "192.0.2.1:1234".parse().unwrap(),
             src_node: None,
+            src_login: String::new(),
             conn_id: String::new(),
         };
         let initial = ctx.accept.clone();
@@ -2163,6 +2172,7 @@ pub(crate) mod tests {
             ssh_user: "alice".to_owned(),
             remote: "192.0.2.1:1234".parse().unwrap(),
             src_node: None,
+            src_login: String::new(),
             conn_id: String::new(),
         };
         let (pending, _) = super::PendingCheck::offer(ctx, initial_hold, true);

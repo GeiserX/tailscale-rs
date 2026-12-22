@@ -192,17 +192,15 @@ impl crate::Device {
     ) -> Result<SshDecision, crate::Error> {
         self.ssh_decision(remote, requested_user)
             .await
-            .map(|(decision, _)| decision)
+            .map(|judged| judged.decision)
     }
 
-    // Keep the same peer snapshot for authorization and $SRC_NODE_ID.
+    /// Judge a login from `remote`. The peer and its owner are those the policy was asked about.
     async fn ssh_decision(
         &self,
         remote: SocketAddr,
         requested_user: &str,
-    ) -> Result<(SshDecision, Option<crate::NodeInfo>), crate::Error> {
-        use ts_control::SshDenyReason;
-
+    ) -> Result<Judged, crate::Error> {
         // One answer of the peer tracker, so the node and its owner come from the same netmap.
         let who = self
             .runtime
@@ -210,27 +208,49 @@ impl crate::Device {
             .await?;
         let Some(who) = who else {
             tracing::warn!(remote = %remote, "ssh: source IP does not match a known tailnet node");
-            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
+            return Ok(Judged::unknown());
         };
         let Some(owner) = who.user_profile else {
             tracing::warn!(remote = %remote, "ssh: control sent no profile for the node's owner");
-            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
+            return Ok(Judged::unknown());
         };
         let peer = who.node;
 
         let Some(policy) = self.ssh_policy().await? else {
             tracing::warn!(remote = %remote, "ssh: no SSH policy pushed by control; deny-all");
-            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
+            return Ok(Judged::unknown());
         };
 
         let id = SshConnIdentity {
             stable_id: peer.stable_id.0.clone(),
             src_ip: remote.ip().to_canonical(),
-            user_login: Some(owner.login_name),
+            user_login: Some(owner.login_name.clone()),
         };
 
-        let decision = policy.evaluate_at_unix(&id, requested_user, now_unix_secs());
-        Ok((decision, Some(peer)))
+        Ok(Judged {
+            decision: policy.evaluate_at_unix(&id, requested_user, now_unix_secs()),
+            src_node: Some(peer),
+            src_login: owner.login_name,
+        })
+    }
+}
+
+/// What the SSH policy says about a login, and the peer it comes from.
+struct Judged {
+    decision: SshDecision,
+    src_node: Option<crate::NodeInfo>,
+    /// The login name of the peer's owner.
+    src_login: String,
+}
+
+impl Judged {
+    /// Denied before any rule was asked.
+    fn unknown() -> Self {
+        Self {
+            decision: SshDecision::Deny(SshDenyReason::NoRuleMatched),
+            src_node: None,
+            src_login: String::new(),
+        }
     }
 }
 

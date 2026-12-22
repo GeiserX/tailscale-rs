@@ -160,6 +160,7 @@ fn session_cast_header(ctx: &ChannelContext, user: &ResolvedUser) -> CastHeader 
             node.stable_id.0.clone(),
             &node.tags,
             node.user_id,
+            &ctx.src_login,
         );
     }
 
@@ -168,19 +169,20 @@ fn session_cast_header(ctx: &ChannelContext, user: &ResolvedUser) -> CastHeader 
 
 /// Record the originating node in `header`.
 ///
-/// Go records the *owner* of an untagged node and the *tags* of a tagged one, never both.
-/// [`ChannelContext`] does not carry the owner's login name, so an untagged node contributes only
-/// its numeric user id.
+/// Go records the *owner* of an untagged node and the *tags* of a tagged one, never both
+/// (`ssh/tailssh/tailssh.go:1978-1983`).
 fn set_src_node(
     header: &mut CastHeader,
     fqdn: String,
     stable_id: String,
     tags: &[String],
     user_id: i64,
+    login: &str,
 ) {
     header.src_node = fqdn;
     header.src_node_id = stable_id;
     if tags.is_empty() {
+        header.src_node_user = login.to_owned();
         header.src_node_user_id = user_id;
     } else {
         header.src_node_tags = tags.to_vec();
@@ -1117,6 +1119,7 @@ mod tests {
             ssh_user: "operator".to_string(),
             remote: "100.64.0.7:52344".parse().unwrap(),
             src_node: None,
+            src_login: String::new(),
             conn_id: "ssh-conn-20231114T221320-0011223344".to_string(),
         }
     }
@@ -1149,7 +1152,7 @@ mod tests {
         assert!(header.src_node_tags.is_empty());
     }
 
-    /// An untagged node contributes its owner id; a tagged node contributes its tags. Never both,
+    /// An untagged node contributes its owner; a tagged node contributes its tags. Never both,
     /// which is Go's rule.
     #[test]
     fn src_node_records_owner_or_tags_never_both() {
@@ -1160,10 +1163,12 @@ mod tests {
             "nodeid-abc".to_string(),
             &[],
             42,
+            "user@example.com",
         );
         assert_eq!(untagged.src_node, "laptop.tail-scale.ts.net");
         assert_eq!(untagged.src_node_id, "nodeid-abc");
         assert_eq!(untagged.src_node_user_id, 42);
+        assert_eq!(untagged.src_node_user, "user@example.com");
         assert!(untagged.src_node_tags.is_empty());
 
         let mut tagged = CastHeader::new(0, DEFAULT_TERM);
@@ -1173,12 +1178,14 @@ mod tests {
             "nodeid-def".to_string(),
             &["tag:ci".to_string()],
             42,
+            "tagged-devices",
         );
         assert_eq!(tagged.src_node_tags, vec!["tag:ci".to_string()]);
         assert_eq!(
             tagged.src_node_user_id, 0,
             "a tagged node has no human owner to record"
         );
+        assert_eq!(tagged.src_node_user, "");
     }
 
     /// The refusal exit status is the one Go reserves for a denied recording-required session.
