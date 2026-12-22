@@ -26,6 +26,8 @@ mod ssh;
 mod tun;
 #[cfg(all(feature = "tun", target_os = "linux"))]
 mod tun_dns;
+#[cfg(all(feature = "tun", target_os = "linux"))]
+mod tun_listen;
 
 use core::{future::Future, time::Duration};
 
