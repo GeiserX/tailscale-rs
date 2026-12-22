@@ -97,11 +97,14 @@ const NO_SOCKSTAT_LOGGER: &str = go_http_error!("500 Internal Server Error", "no
 /// (`ipn/ipnlocal/c2n.go:300` and `:311`).
 const NOT_IMPLEMENTED: &str = go_http_error!("501 Not Implemented", "not implemented");
 
-/// Answer `request` if one of this module's routes serves its path and method, following Go
+/// Answer `request` if one of this module's routes serves `path`, its [`url_path`], and its method, following Go
 /// `handleC2N`: an exact method-and-path entry first, then a no-method entry for the path. `None`
 /// means no route here serves it, so the caller goes on to the prefix routes and the refusals.
-pub(super) fn answer(request: &Request<String>, config: &crate::Config) -> Option<String> {
-    let path = request.uri().path();
+pub(super) fn answer(
+    request: &Request<String>,
+    path: &str,
+    config: &crate::Config,
+) -> Option<String> {
     let method = request.method();
     if let Some(route) = ROUTES
         .iter()
@@ -388,8 +391,33 @@ fn form_value(query: &str, key: &str) -> Vec<u8> {
     form_value_opt(query, key).unwrap_or_default()
 }
 
+/// The request's path, percent-decoded once: Go's `URL.Path`, which every c2n route matches on.
+/// `None` for a bad escape. Bytes that are not UTF-8 become U+FFFD, which is in no route.
+pub(super) fn url_path(request: &Request<String>) -> Option<String> {
+    let path = unescape(request.uri().path(), false)?;
+    Some(String::from_utf8_lossy(&path).into_owned())
+}
+
+/// Escape a decoded path for use in a request target.
+pub(super) fn escape_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_graphic() && !b"%?#".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&alloc::format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Go `url.QueryUnescape`: `+` is a space and `%` must start two hex digits, else `None`.
 fn query_unescape(s: &str) -> Option<Vec<u8>> {
+    unescape(s, true)
+}
+
+/// Go `url.unescape`. In a query, `+` is a space; in a path it is itself.
+fn unescape(s: &str, query: bool) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -401,7 +429,7 @@ fn query_unescape(s: &str) -> Option<Vec<u8>> {
                 out.push((hi * 16 + lo) as u8);
                 i += 3;
             }
-            b'+' => {
+            b'+' if query => {
                 out.push(b' ');
                 i += 1;
             }
@@ -639,12 +667,19 @@ mod tests {
             .unwrap()
         };
         let cfg = crate::Config::default();
-        assert!(answer(&get("/logtail/flush"), &cfg).is_none());
+        assert!(answer(&get("/logtail/flush"), "/logtail/flush", &cfg).is_none());
         assert!(in_bad_method_set("/logtail/flush"));
         assert!(!in_bad_method_set("/tls-cert-status"));
-        assert!(answer(&get("/debug/pprof/heap"), &cfg).is_some());
-        assert!(answer(&get("/debug/metrics"), &cfg).is_some());
-        assert!(answer(&get("/debug/pprof/goroutine"), &cfg).is_none());
+        assert!(answer(&get("/debug/pprof/heap"), "/debug/pprof/heap", &cfg).is_some());
+        assert!(answer(&get("/debug/metrics"), "/debug/metrics", &cfg).is_some());
+        assert!(
+            answer(
+                &get("/debug/pprof/goroutine"),
+                "/debug/pprof/goroutine",
+                &cfg
+            )
+            .is_none()
+        );
         assert!(!in_bad_method_set("/debug/pprof/goroutine"));
         assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
     }
