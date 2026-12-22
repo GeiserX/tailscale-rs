@@ -307,13 +307,13 @@ pub enum FunnelError {
         /// Names exactly what is missing to serve public Funnel ingress.
         detail: String,
     },
-    /// The tailnet side of a listener without `funnel_only` could not bind `port` on this node's
-    /// overlay, most often because another listener already holds it (Go
-    /// `tsnet: listener already open`, `tsnet/tsnet.go:2239-2242`). `detail` is the bind error.
+    /// Another Funnel listener is open on `port`, or the tailnet side of a listener without
+    /// `funnel_only` could not bind it on this node's overlay, most often because another listener
+    /// already holds it (Go `tsnet: listener already open`, `tsnet/tsnet.go:2239-2242`).
     Listen {
-        /// The tailnet port that could not be bound.
+        /// The port that is taken.
         port: u16,
-        /// The overlay bind error.
+        /// The overlay bind error, or that a listener is already open.
         detail: String,
     },
 }
@@ -333,7 +333,7 @@ impl core::fmt::Display for FunnelError {
                 write!(f, "Funnel ingress is unsupported in this fork: {detail}")
             }
             FunnelError::Listen { port, detail } => {
-                write!(f, "Funnel tailnet listener on port {port}: {detail}")
+                write!(f, "Funnel listener on port {port}: {detail}")
             }
         }
     }

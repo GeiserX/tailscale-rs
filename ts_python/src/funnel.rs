@@ -101,7 +101,7 @@ impl<T> Queue<T> {
 /// A Tailscale Funnel listener.
 ///
 /// It listens until `close` is called or this object is collected. A pending `accept` does not keep
-/// it alive: hold on to the listener for as long as the program should listen.
+/// it alive: hold on to the listener, and to its `Device`, for as long as the program should listen.
 #[pyclass(frozen, module = "_internal")]
 pub struct FunnelListener {
     queue: Arc<Queue<FunnelAccepted>>,
@@ -128,8 +128,9 @@ impl FunnelListener {
     /// Accept a new incoming connection, as a `FunnelStream`.
     ///
     /// Blocks indefinitely until a connection is ready to be accepted. Raises `ValueError` once the
-    /// listener is closed, or replaced by a new `listen_funnel` call. Cancelling it loses no
-    /// connection: the next `accept` gets it.
+    /// listener is closed or its `Device` has shut down. A second `listen_funnel` call for the same
+    /// port fails and does not affect this listener. Cancelling it loses no connection: the next
+    /// `accept` gets it.
     pub fn accept(&self) -> Awaitable {
         Awaitable::new(self.queue.clone())
     }

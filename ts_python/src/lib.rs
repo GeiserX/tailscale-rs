@@ -739,8 +739,12 @@ impl Device {
     /// **Fail-closed.** Enforces the node-attribute / port gates first, then obtains the node's
     /// `*.ts.net` cert via the ACME-aware path (raising `FunnelError` on cert failure — never
     /// plaintext or a self-signed cert). The relay that brings in public connections is Tailscale
-    /// infrastructure, present only against real Tailscale SaaS. A second call replaces the listener
-    /// of the first.
+    /// infrastructure, present only against real Tailscale SaaS.
+    ///
+    /// Listeners on different ports serve side by side. A second call for a port whose listener is
+    /// open, or still being set up, raises `ValueError`, and the first listener stays active: close
+    /// it before you listen on that port again. Keep this `Device` for as long as the listener is in
+    /// use, because the listener does not keep it running.
     #[pyo3(signature = (serve_config, funnel_only=false))]
     pub fn listen_funnel<'p>(
         &self,

@@ -436,14 +436,14 @@ pub struct Env {
     /// it on each map request to set `HostInfo.IngressEnabled`. See [`ForwarderConfig::ingress_active`].
     pub ingress_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
-    /// The active Funnel ingress sink, shared (runtime-lifetime) between the peerAPI server and
+    /// The Funnel ingress sinks by public `host:port`, shared (runtime-lifetime) between the peerAPI server and
     /// `Device::listen_funnel`.
     ///
     /// The peerAPI server (spawned at startup, before any `listen_funnel`) holds a clone of this
     /// `Arc` and reads it per connection: when a `FunnelManager` is registered (the embedder called
     /// `Device::listen_funnel`) the slot holds its [`FunnelIngressSink`](crate::funnel::FunnelIngressSink)
-    /// and a `POST /v0/ingress` is membership-gated, `101`-hijacked, and pushed to the sink; when
-    /// `None` (the default, no funnel listener active) the route fails closed (`404`) without
+    /// and a `POST /v0/ingress` for its target is membership-gated, `101`-hijacked, and pushed to the sink; without
+    /// an entry (the default, no funnel listener active) the route fails closed (`404`) without
     /// hijacking. Installing the sink here at `listen_funnel` time makes the route live without
     /// restarting the peerAPI server.
     pub funnel_ingress: crate::funnel::FunnelIngressSlot,
@@ -692,7 +692,7 @@ impl Env {
             relay_server_static_endpoints: Vec::new(),
             persistent_keepalive_interval,
             ingress_active,
-            funnel_ingress: Arc::new(std::sync::Mutex::new(None)),
+            funnel_ingress: Default::default(),
             derp_activity: Default::default(),
             // The idleness clock starts at construction with no send recorded, so a runtime that
             // never carries a packet reads as idle from `Runtime::spawn` onwards — the same reading

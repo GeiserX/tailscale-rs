@@ -694,8 +694,8 @@ fn ingress_101_response() -> &'static [u8] {
 /// Fail-closed in order (Go `ipn/ipnlocal/serve.go:1684-1739`): (1) the source must hold
 /// [`INGRESS_PEER_CAP`] ([`gate_ingress`]) else `403` (checked first so an unauthorized peer cannot
 /// probe whether a funnel listener is active); (2) the `Tailscale-Ingress-Target` header must be
-/// present (a malformed relay POST → `400`); (3) a funnel listener must be active — the shared slot
-/// must hold a [`FunnelIngressSink`](crate::funnel::FunnelIngressSink) — else `404` (no
+/// a `host:port` (a malformed relay POST → `400`); (3) a funnel listener must be active for exactly
+/// that target — the shared slot must hold its [`FunnelIngressSink`](crate::funnel::FunnelIngressSink) — else `404` (no
 /// `listen_funnel` was called, so we must NOT hijack a conn nothing will serve). Only then do we
 /// write `101 Switching Protocols` to hijack the connection into a raw stream and push it (with the
 /// parsed target/src) to the funnel manager's sink. If the sink is full/closed at push time, the
@@ -721,15 +721,15 @@ async fn handle_ingress(
     }
 
     // (2) The target header is mandatory — it names the service this node must serve.
-    let Some(target) = target else {
+    let Some(target) = target.filter(|target| crate::funnel::is_host_port(target)) else {
         return write_status(&mut stream, "400 Bad Request").await;
     };
 
-    // (3) A funnel listener must be active (sink installed). Snapshot the sink under the lock, then
+    // (3) A funnel listener must be active for that target (sink installed). Snapshot the sink under the lock, then
     // release it before any await — never hold a std Mutex across `.await`.
     let sink = {
         let guard = funnel_ingress.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clone()
+        guard.get(&target).cloned()
     };
     let Some(sink) = sink else {
         return write_status(&mut stream, "404 Not Found").await;
@@ -2436,6 +2436,89 @@ mod tests {
         );
         assert_eq!(gate_ingress(&v, &[], mapped), GateDecision::Deny);
         assert_eq!(gate_ingress(&v, &grants, mapped), GateDecision::Allow);
+    }
+
+    /// Each hand-off goes to the listener of the port the public client hit. A port without one
+    /// answers 404 and a target without a port 400, both without a hijack.
+    #[tokio::test]
+    async fn an_ingress_connection_reaches_the_listener_of_its_port() {
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = tokio::task::JoinSet::new();
+        stacks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        stacks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        let local = src("100.64.0.1");
+        srv.set_ips([local.ip()]).await.unwrap();
+        cli.set_ips([src("100.64.0.9").ip()]).await.unwrap();
+        let listener = srv.tcp_listen(local).await.unwrap();
+
+        let mut relay = node_at("relay", "100.64.0.9");
+        relay.user_id = 20;
+        let view_rx = watch::channel(Arc::new(view_with_nodes(
+            node_at("self", "100.64.0.1"),
+            &[relay],
+        )))
+        .1;
+        let filter_rx = watch::channel(Some(crate::packetfilter::PacketFilterState(Arc::new(
+            ts_packetfilter::HashbrownFilter::default(),
+        ))))
+        .1;
+        let grants_rx = watch::channel(Arc::new(vec![cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )]))
+        .1;
+        let slot = FunnelIngressSlot::default();
+        let (https, mut on_443) = tokio::sync::mpsc::channel(1);
+        let (alt, mut on_8443) = tokio::sync::mpsc::channel(1);
+        slot.lock().unwrap().extend([
+            ("node.example:443".to_owned(), https),
+            ("node.example:8443".to_owned(), alt),
+        ]);
+
+        let mut port = 40000;
+        let mut hand_off = async |target: &'static str| {
+            port += 1;
+            let from = SocketAddr::new(src("100.64.0.9").ip(), port);
+            let (accepted, dialed) = tokio::join!(listener.accept(), cli.tcp_connect(from, local));
+            let mut dialed = dialed.unwrap();
+            handle_ingress(
+                accepted.unwrap(),
+                Some(target.to_owned()),
+                None,
+                from,
+                &view_rx,
+                &filter_rx,
+                &grants_rx,
+                &slot,
+            )
+            .await
+            .unwrap();
+            let mut status = [0; 12];
+            dialed.read_exact(&mut status).await.unwrap();
+            String::from_utf8(status.to_vec()).unwrap()
+        };
+        let all = async {
+            assert_eq!(hand_off("node.example:8443").await, "HTTP/1.1 101");
+            assert_eq!(on_8443.try_recv().unwrap().target, "node.example:8443");
+            assert_eq!(hand_off("node.example:443").await, "HTTP/1.1 101");
+            assert_eq!(on_443.try_recv().unwrap().target, "node.example:443");
+            assert_eq!(hand_off("node.example:10000").await, "HTTP/1.1 404");
+            assert_eq!(hand_off("other.example:443").await, "HTTP/1.1 404");
+            assert_eq!(hand_off("node.example").await, "HTTP/1.1 400");
+            assert_eq!(hand_off("a:node.example:443").await, "HTTP/1.1 400");
+            assert!(on_443.try_recv().is_err() && on_8443.try_recv().is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(20), all)
+            .await
+            .expect("every hand-off is answered");
     }
 
     #[test]
