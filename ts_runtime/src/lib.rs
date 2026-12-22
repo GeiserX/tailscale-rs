@@ -137,6 +137,9 @@ pub(crate) struct MajorLinkChange;
 pub struct Runtime {
     /// Reference to the control actor.
     pub control: ActorRef<ControlRunner>,
+    /// Ends the control runner's start-up when [`logout`](Self::logout) is called before the node
+    /// came up.
+    startup_logout: watch::Sender<bool>,
     dataplane: ActorRef<DataplaneActor>,
     /// Reference to the direct (disco/UDP underlay) manager, retained so [`Runtime::rebind`] can
     /// ask it to re-bind the underlay socket on a network/link change.
@@ -737,6 +740,7 @@ impl Runtime {
             )));
         }
 
+        let startup_logout = watch::Sender::new(false);
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -753,6 +757,7 @@ impl Runtime {
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
                 health: health.clone(),
+                startup_logout: startup_logout.subscribe(),
                 #[cfg(test)]
                 registered: None,
             },
@@ -821,6 +826,7 @@ impl Runtime {
 
         Ok(Self {
             control,
+            startup_logout,
             dataplane,
             direct,
             peer_tracker: peer_tracker.downgrade(),
@@ -1404,7 +1410,30 @@ impl Runtime {
     /// as `fetch_id_token`: a handler error carries the real [`ts_control::LogoutError`]; any other
     /// send failure (actor shutdown / mailbox closed) is surfaced as
     /// [`ts_control::LogoutError::NetworkError`].
+    ///
+    /// A logout before the node came up (registration still retrying, or the session bring-up
+    /// still waiting) stops the start-up and sends the node-key expiry directly, as Go `Logout`
+    /// cancels its auth routine and calls `TryLogout` (`control/controlclient/auto.go:856-880`).
+    /// The result is that expiry's.
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
+        use control_runner::ControlRunnerError::LoggedOut;
+        use futures::FutureExt;
+        use kameo::error::HookError;
+
+        if self.control.wait_for_startup().now_or_never().is_none() {
+            self.startup_logout.send_replace(true);
+            let stopped = self
+                .control
+                .wait_for_startup_with_result(|result| match result {
+                    Ok(()) => None,
+                    Err(HookError::Error(LoggedOut(expired))) => Some(expired.clone()),
+                    Err(_) => Some(Err(ts_control::LogoutError::NetworkError)),
+                })
+                .await;
+            if let Some(expired) = stopped {
+                return expired;
+            }
+        }
         self.control
             .ask(control_runner::Logout)
             .await
@@ -2253,7 +2282,8 @@ impl Runtime {
     ///   should ignore this return and instead drive the flow via [`watch_state`](Self::watch_state)
     ///   (this method returns the URL eagerly rather than blocking for the whole login).
     /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
-    /// - `NetworkUnreachable` — control unreachable. **Transient** (retry).
+    /// - `NetworkUnreachable` — control unreachable. **Transient**: the runner keeps registering
+    ///   with backoff and reaches `Running` once control can be reached.
     /// - `Timeout` — no settled state within `timeout`.
     ///
     /// `KeyExpired` is not produced by this initial wait (a node key expires only *after* it has
@@ -4319,6 +4349,41 @@ mod tests {
             flatten_tka_send_err(e),
             ts_control::TkaSyncError::Unsupported
         );
+    }
+
+    /// A logout while registration keeps failing ends the retries instead of queueing behind them
+    /// forever (Go `Logout` cancels the auth routine, `control/controlclient/auto.go:856-880`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn logout_ends_a_registration_that_keeps_failing() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let config = ts_control::Config {
+            server_url: format!("http://{refused}").parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts");
+        assert_eq!(
+            runtime
+                .wait_until_running(Some(Duration::from_secs(10)))
+                .await,
+            Err(RegistrationError::NetworkUnreachable),
+            "registration fails and keeps retrying"
+        );
+
+        let logout = tokio::time::timeout(Duration::from_secs(5), runtime.logout()).await;
+        assert_eq!(
+            logout.expect("the logout must not wait for registration"),
+            Err(ts_control::LogoutError::NetworkError)
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -196,6 +196,9 @@ struct Setup {
     /// Keep the test control client's command channel open so login submissions succeed.
     open_commands: bool,
     disable_reauth: bool,
+    /// The start-up logout signal; set, the node-key expiry may fetch control's key over HTTP,
+    /// so it dials the hanging listener and waits.
+    startup_logout: Option<watch::Receiver<bool>>,
     /// Hold the registration until the test sends: `true` lets it finish, `false` fails the
     /// start-up. The rig then does not wait for the runner to start.
     hold: Option<(
@@ -264,6 +267,7 @@ impl Rig {
             server_url: server.parse().unwrap(),
             netmap_cache_dir: cache_dir.clone(),
             reauth_on_expiry: !setup.disable_reauth,
+            allow_http_key_fetch: setup.startup_logout.is_some(),
             ..ts_control::Config::default()
         };
         let unused = LoginGen::next();
@@ -298,6 +302,9 @@ impl Rig {
                 direct,
                 multiderp: multiderp.clone(),
                 dataplane: dataplane.clone(),
+                startup_logout: setup
+                    .startup_logout
+                    .unwrap_or_else(|| watch::channel(false).1),
                 registered: Some((registered.0, registered.1, registered.2, setup.hold)),
                 key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
                 health: crate::health::HealthTracker::new(),
@@ -1499,6 +1506,49 @@ mod replay {
         .await;
         assert!(rig.last().withdrawn);
         assert!(rig.down("p", 2).await);
+    }
+
+    /// A logout during start-up withdraws the replayed peers before it waits for the node-key
+    /// expiry, which control here never answers: the tunnel is down while the expiry is pending.
+    #[tokio::test]
+    async fn a_start_up_logout_withdraws_the_replayed_peers_before_the_expiry() {
+        use futures::FutureExt as _;
+
+        let _clock = test_clock::install(at(0));
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (logout_tx, startup_logout) = watch::channel(false);
+        let rig = Rig::with(Setup {
+            cache: Some(Box::new(|key| {
+                cache_with("start-up-logout", &self_json(&rfc3339(3600), key), PEER)
+            })),
+            hanging_lock: true,
+            startup_logout: Some(startup_logout),
+            hold: Some((hold_rx, entered_tx)),
+            ..Setup::default()
+        })
+        .await;
+        entered_rx.await.unwrap();
+        rig.settle().await;
+        assert!(!rig.last().withdrawn, "the cache's peers are installed");
+
+        logout_tx.send_replace(true);
+        let mut withdrawn = false;
+        for _ in 0..100 {
+            rig.settle().await;
+            if rig.last().withdrawn {
+                withdrawn = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(withdrawn, "the peers are withdrawn");
+        assert!(rig.down("p", 2).await);
+        assert!(
+            rig.runner.wait_for_startup().now_or_never().is_none(),
+            "the expiry is still pending"
+        );
+        drop(hold_tx);
     }
 
     /// An expired cached self takes its verdict before the node shows as registered: with no auth

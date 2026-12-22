@@ -141,18 +141,19 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
 /// A nonempty `Error` overrides all other fields (Go v1.106.0,
-/// `control/controlclient/direct.go:857-859`). Otherwise, an unauthorized machine needs
-/// interactive login if control supplied an auth URL, or admin approval if it did not.
+/// `control/controlclient/direct.go:857-859`). Otherwise an auth URL means an interactive login,
+/// authorized or not: Go returns it either way and `authRoutine` follows it
+/// (`direct.go:885-905`). Without one, an unauthorized machine waits for admin approval.
 fn classify_register_response(resp: &RegisterResponse) -> Result<(), RegistrationError> {
     if !resp.error.is_empty() {
         return Err(RegistrationError::Rejected(resp.error.to_string()));
     }
+    if !resp.auth_url.is_empty() {
+        return Err(RegistrationError::MachineNotAuthorized(Some(
+            resp.auth_url.parse()?,
+        )));
+    }
     if !resp.machine_authorized {
-        if !resp.auth_url.is_empty() {
-            return Err(RegistrationError::MachineNotAuthorized(Some(
-                resp.auth_url.parse()?,
-            )));
-        }
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
     Ok(())
@@ -1021,21 +1022,30 @@ mod tests {
         }
     }
 
-    /// The old classifier keeps its matrix: it ignores `NodeKeyExpired` and a signature, polls on
-    /// any authorized answer without an `Error`, and reads the URL only when unauthorized.
+    /// The start-up classifier ignores `NodeKeyExpired` and a signature, and follows an auth URL
+    /// whether or not the machine is authorized, as Go does (`direct.go:885-905`).
     #[test]
     fn classify_register_response_ignores_expiry_and_signature() {
-        let body = response("", Some("c2ln"), true, "https://login.example/a", true);
+        let body = response("", Some("c2ln"), true, "", true);
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(classify_register_response(&resp), Ok(()));
-        let body = response("", None, true, "https://login.example/a", false);
-        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            classify_register_response(&resp),
-            Err(RegistrationError::MachineNotAuthorized(Some(
-                "https://login.example/a".parse().unwrap()
-            )))
-        );
+        for authorized in [false, true] {
+            let body = response(
+                "",
+                Some("c2ln"),
+                true,
+                "https://login.example/a",
+                authorized,
+            );
+            let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                classify_register_response(&resp),
+                Err(RegistrationError::MachineNotAuthorized(Some(
+                    "https://login.example/a".parse().unwrap()
+                ))),
+                "authorized={authorized}"
+            );
+        }
     }
 
     /// Literal wrapped auth key from Go `tka/sig_test.go:479`.
