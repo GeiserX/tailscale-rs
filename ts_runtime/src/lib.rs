@@ -3654,7 +3654,7 @@ mod c2n_state {
                             "ID": profile.id,
                             "LoginName": profile.login_name,
                             "DisplayName": profile.display_name.as_deref().unwrap_or(""),
-                            "ProfilePicURL": "",
+                            "ProfilePicURL": profile.profile_pic_url.as_deref().unwrap_or(""),
                             "Groups": profile.groups,
                         }),
                     );

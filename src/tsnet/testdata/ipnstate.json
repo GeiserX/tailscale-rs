@@ -227,6 +227,7 @@
         "ID": 10,
         "LoginName": "alice@example.com",
         "DisplayName": "Alice",
+        "ProfilePicURL": "https://pics.example.com/a?s=1\u0026v=2",
         "Groups": [
           "group:eng"
         ]

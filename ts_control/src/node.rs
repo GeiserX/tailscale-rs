@@ -1732,6 +1732,9 @@ pub struct UserProfile {
     pub login_name: String,
     /// The user's display name (e.g. `Alice Smith`), if the IdP provided one.
     pub display_name: Option<String>,
+    /// The URL of the user's profile picture (Go `tailcfg.UserProfile.ProfilePicURL`), as control
+    /// sent it: it is not checked to be a URL. `None` when control sent none.
+    pub profile_pic_url: Option<String>,
     /// The groups that contain this user and that the coordination server was configured to report
     /// to this node (Go `tailcfg.UserProfile.Groups`): SCIM groups (e.g.
     /// `engineering@example.com`) or tailnet-policy group names (e.g. `group:eng`).
@@ -1750,6 +1753,11 @@ impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {
             id: value.id,
             login_name: value.login_name.to_string(),
             display_name: value.display_name.as_deref().map(str::to_string),
+            profile_pic_url: value
+                .profile_pic_url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .map(str::to_string),
             groups: value.groups.iter().map(|g| g.to_string()).collect(),
         }
     }

@@ -110,6 +110,8 @@ struct GoUser<'a> {
     id: i64,
     login_name: &'a str,
     display_name: &'a str,
+    #[serde(rename = "ProfilePicURL", skip_serializing_if = "str::is_empty")]
+    profile_pic_url: &'a str,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     groups: &'a [String],
 }
@@ -394,6 +396,7 @@ pub(super) fn status_json(s: &Status) -> Vec<u8> {
                         id,
                         login_name: &u.login_name,
                         display_name: u.display_name.as_deref().unwrap_or_default(),
+                        profile_pic_url: u.profile_pic_url.as_deref().unwrap_or_default(),
                         groups: &u.groups,
                     };
                     (id, user)
@@ -513,6 +516,7 @@ mod tests {
                 id,
                 login_name: login.into(),
                 display_name: display.map(Into::into),
+                profile_pic_url: display.map(|_| "https://pics.example.com/a?s=1&v=2".into()),
                 groups: groups.iter().map(|g| g.to_string()).collect(),
             };
             (id, profile)
