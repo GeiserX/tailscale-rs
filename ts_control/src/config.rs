@@ -148,7 +148,9 @@ impl Default for LinuxNetfilter {
 /// user-choosable knobs live here.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TunConfig {
-    /// Desired interface name (e.g. `tailscale0`). `None` lets the OS pick (e.g. `utunN` on macOS).
+    /// Desired interface name. `None` takes the platform default, as Go's `tailscaled` does:
+    /// `tailscale0` on Linux, `Tailscale` on Windows, and the next free `utunN` on macOS (which a
+    /// bare `utun` also asks for).
     #[serde(default)]
     pub name: Option<String>,
 

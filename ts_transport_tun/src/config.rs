@@ -5,6 +5,11 @@ use core::num::NonZeroU16;
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Config {
     /// The name of the network interface.
+    ///
+    /// On macOS the kernel names these interfaces: use `utunN` for a given number, or `utun` for
+    /// the next free one, as wireguard-go does. [`AsyncTunTransport::name`] tells which one it was.
+    ///
+    /// [`AsyncTunTransport::name`]: crate::AsyncTunTransport::name
     pub name: String,
 
     /// The MTU (Maximum Transmission Unit) of the network interface. Must be between 1
