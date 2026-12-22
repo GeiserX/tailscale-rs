@@ -17,7 +17,7 @@ use tokio::{
     time::Instant,
 };
 
-use ts_control::SshAction;
+use ts_control::{SshAction, SshConnIdentity, SshPolicy};
 
 use crate::{
     Device,
@@ -128,6 +128,15 @@ pub trait ChannelHandler: Sized {
 /// cannot send an auth banner from inside a hold, so the server uses instructions
 /// with zero prompts. Holds without a message can complete with none authentication.
 ///
+/// # Revocation
+///
+/// The policy is asked again when it changes and when the rule that matched expires, for as long as
+/// the connection is open (Go `recheckPolicy`, `ssh/tailssh/tailssh.go:1107-1146`). When it no
+/// longer gives what the login was granted, every session gets `Access revoked.` on its standard
+/// error and a [`ChannelEvent::Close`], and the connection is closed. As in Go, this check keeps
+/// the node and the owner that logged in: a new owner alone does not end a running session. Unlike
+/// Go, it does not look at the local account again, so a session outlives its deleted account.
+///
 /// [`auth_none`]: russh::server::Handler::auth_none
 pub struct ChannelServer<H> {
     channel_state: HashMap<ChannelId, ChannelState>,
@@ -146,6 +155,14 @@ pub struct ChannelServer<H> {
     /// config (Go `conn.finalAction`, `ssh/tailssh/tailssh.go:520,1212-1232`). Policy rechecks
     /// compare against this, not against [`ChannelContext::accept`].
     final_action: Option<SshAccept>,
+    /// The first Unix second at which the rule that matched at login has expired, if it expires
+    /// (Go `conn.latchedRule`).
+    rule_end: Option<i64>,
+    /// Ends the connection when the policy no longer allows it. Set once the client has logged in.
+    revoker: Option<Revoker>,
+    /// The policy watch and a revocation in progress. They end with the connection.
+    tasks: JoinSet<()>,
+    close: Option<Arc<tokio::sync::Notify>>,
     /// Identifier for this connection, shared by every session multiplexed on it.
     conn_id: String,
     /// How a "check" rule's `holdAndDelegate` URL reaches control. `None` refuses check rules.
@@ -711,11 +728,12 @@ fn accept_env_narrowed(old: &[String], fresh: &[String]) -> bool {
 /// (Go `materialPolicyChange`, `ssh/tailssh/tailssh.go:1148-1255`).
 ///
 /// Returns `Some(reason)` when the connection or channel must be refused, and `None` when the
-/// grant remains valid.
+/// grant remains valid. `rule_expired` says that the rule that matched at login has expired.
 fn material_policy_change(
     initial: &SshAccept,
     final_accept: &SshAccept,
     fresh: &SshDecision,
+    rule_expired: bool,
 ) -> Option<String> {
     let fresh = match fresh {
         SshDecision::Accept(a) => a,
@@ -734,7 +752,9 @@ fn material_policy_change(
     }
     let (old_recs, old_fail) = effective_recording(initial, final_accept);
     let (fresh_recs, fresh_fail) = if !fresh.hold_and_delegate.is_empty() {
-        if initial.hold_and_delegate.is_empty() {
+        // An accept rule that expired is not an edit of the policy: control ends a check's approval
+        // that way, and only new connections are checked again (Go tailssh.go:1221-1229).
+        if initial.hold_and_delegate.is_empty() && !rule_expired {
             return Some("rule changed from Accept to HoldAndDelegate".to_owned());
         }
         effective_recording(fresh, final_accept)
@@ -766,6 +786,128 @@ fn material_policy_change(
         return Some("session duration cap shortened".to_owned());
     }
     None
+}
+
+/// What a connection was granted at login, and to whom.
+struct Grant {
+    id: SshConnIdentity,
+    ssh_user: String,
+    initial: SshAccept,
+    final_accept: SshAccept,
+    rule_end: Option<i64>,
+}
+
+/// Whether the rule that ends at `rule_end` has expired.
+fn rule_expired(rule_end: Option<i64>, now: i64) -> bool {
+    rule_end.is_some_and(|end| end <= now)
+}
+
+/// Judge `grant` now, on every change of `policy` and when the matching rule expires (Go
+/// `OnPolicyChange` and `armRuleExpiryLocked`, `ssh/tailssh/tailssh.go:269-283,1034-1059`). Returns
+/// why the grant no longer holds, or `None` when the policy has no sender left.
+///
+/// The first judgement covers a change since the login was decided (Go `AuthLogCallback`,
+/// `ssh/tailssh/tailssh.go:573-579`).
+async fn grant_revoked(
+    grant: &Grant,
+    mut policy: tokio::sync::watch::Receiver<Option<SshPolicy>>,
+) -> Option<String> {
+    loop {
+        let now = crate::ssh::now_unix_secs();
+        let (fresh, rule_end) = match &*policy.borrow_and_update() {
+            Some(policy) => policy.evaluate_with_end_at_unix(&grant.id, &grant.ssh_user, now),
+            None => return Some("no SSH policy".to_owned()),
+        };
+        let expired = rule_expired(grant.rule_end, now);
+        let change = material_policy_change(&grant.initial, &grant.final_accept, &fresh, expired);
+        if change.is_some() {
+            return change;
+        }
+        let rule_ends = async {
+            match rule_end {
+                Some(end) => {
+                    let left = u64::try_from(end.saturating_sub(now)).unwrap_or_default();
+                    tokio::time::sleep(Duration::from_secs(left.max(1))).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            changed = policy.changed() => changed.ok()?,
+            () = rule_ends => {}
+        }
+    }
+}
+
+/// What a session's user reads when its access is revoked (Go `revokeConn` and
+/// `killProcessOnContextDone`, `ssh/tailssh/tailssh.go:1097-1101,1402-1406`).
+const ACCESS_REVOKED: &[u8] = b"\r\n\r\nAccess revoked.\r\n\r\n\r\n";
+
+/// The SSH data type of standard error (RFC 4254 section 5.2).
+const STDERR: u32 = 1;
+
+/// The shutdown signal of each open channel.
+type OpenChannels = HashMap<ChannelId, tokio::sync::watch::Sender<bool>>;
+
+/// Ends a connection and its sessions (Go `revokeConn`, `ssh/tailssh/tailssh.go:1088-1105`).
+#[derive(Clone)]
+struct Revoker {
+    session: Handle,
+    /// `None` once access is revoked: no channel opens after that.
+    channels: Arc<std::sync::Mutex<Option<OpenChannels>>>,
+    close: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Revoker {
+    fn channels(&self) -> std::sync::MutexGuard<'_, Option<OpenChannels>> {
+        self.channels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// End every session, tell its user, and close the connection. A client that does not read
+    /// delays only the close, by at most [`REVOKED_GRACE`](crate::ssh::REVOKED_GRACE).
+    ///
+    /// The deadline runs on a task of its own. russh drops the handler and this future with the
+    /// session, and the last bytes can still wait for the client after that.
+    async fn revoke(self) {
+        let Some(channels) = self.channels().take() else {
+            return;
+        };
+        if let Some(close) = self.close.clone() {
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::ssh::REVOKED_GRACE).await;
+                close.notify_one();
+            });
+        }
+        let mut sessions = JoinSet::new();
+        for (id, shutdown) in channels {
+            let session = self.session.clone();
+            sessions.spawn(async move {
+                let notice = session.extended_data(id, STDERR, ACCESS_REVOKED.to_vec());
+                tokio::pin!(notice);
+                // A session that ends closes its channel, so the notice goes first if it can. It
+                // must not hold the end up.
+                let sent = tokio::select! {
+                    biased;
+                    _ = &mut notice => true,
+                    () = std::future::ready(()) => false,
+                };
+                shutdown.send_replace(true);
+                if !sent {
+                    drop(notice.await);
+                }
+            });
+        }
+        while sessions.join_next().await.is_some() {}
+        let reason = russh::Disconnect::ByApplication;
+        let text = "Access revoked.".to_owned();
+        drop(self.session.disconnect(reason, text, String::new()).await);
+    }
+
+    fn close_now(&self) {
+        if let Some(close) = &self.close {
+            close.notify_one();
+        }
+    }
 }
 
 /// The fail-closed gate for policy actions this server cannot honor, extracted as a pure predicate
@@ -1012,6 +1154,10 @@ impl<H> TailnetServer for ChannelServer<H> {
             accepted: None,
             initial_action: None,
             final_action: None,
+            rule_end: None,
+            revoker: None,
+            tasks: JoinSet::new(),
+            close: None,
             conn_id: crate::ssh::new_conn_id(crate::ssh::now_unix_secs()),
             local: None,
             held: None,
@@ -1028,6 +1174,10 @@ impl<H> TailnetServer for ChannelServer<H> {
 
     fn set_login_deadline(&mut self, deadline: tokio::sync::watch::Sender<Instant>) {
         self.login = Some(deadline);
+    }
+
+    fn set_close(&mut self, close: Arc<tokio::sync::Notify>) {
+        self.close = Some(close);
     }
 }
 
@@ -1102,10 +1252,11 @@ impl<H: ChannelHandler> ChannelServer<H> {
             .ssh_decision(self.remote, ssh_user)
             .await
             .map_err(|e| format!("policy lookup failed: {e}"))?;
-        if let Some(reason) = material_policy_change(initial, final_action, &fresh.decision) {
-            return Err(reason);
+        let expired = rule_expired(self.rule_end, crate::ssh::now_unix_secs());
+        match material_policy_change(initial, final_action, &fresh.decision, expired) {
+            Some(reason) => Err(reason),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn finish_auth(
@@ -1190,6 +1341,7 @@ where
                 return Ok(Auth::reject());
             }
         };
+        self.rule_end = judged.rule_end;
         let accept = match judged.decision {
             SshDecision::Accept(accept) => accept,
             SshDecision::Deny(reason) => {
@@ -1237,6 +1389,50 @@ where
         Ok(self.offer_check(check.context, check.initial_action, true))
     }
 
+    /// Watch the grant for as long as the connection is open.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        let (Some(ctx), Some(initial), Some(final_accept)) =
+            (&self.accepted, &self.initial_action, &self.final_action)
+        else {
+            return Err("ssh: logged in with no accepted identity".into());
+        };
+        let src = ctx.src_node.as_ref().ok_or("ssh: missing source node")?;
+        let grant = Grant {
+            id: SshConnIdentity {
+                stable_id: src.stable_id.0.clone(),
+                src_ip: self.remote.ip().to_canonical(),
+                user_login: Some(ctx.src_login.clone()),
+            },
+            ssh_user: ctx.ssh_user.clone(),
+            initial: initial.clone(),
+            final_accept: final_accept.clone(),
+            rule_end: self.rule_end,
+        };
+        let policy = self.dev.watch_ssh_policy().await?;
+        let revoker = Revoker {
+            session: session.handle(),
+            channels: Arc::new(std::sync::Mutex::new(Some(HashMap::new()))),
+            close: self.close.clone(),
+        };
+        self.revoker = Some(revoker.clone());
+        let remote = self.remote;
+        self.tasks.spawn(async move {
+            match grant_revoked(&grant, policy).await {
+                Some(reason) => {
+                    tracing::warn!(
+                        %remote,
+                        %reason,
+                        "ssh: session no longer valid per new SSH policy; closing connection"
+                    );
+                    revoker.revoke().await;
+                }
+                // The device is gone.
+                None => revoker.close_now(),
+            }
+        });
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -1248,10 +1444,11 @@ where
         // Fail closed: a channel open must be preceded by a successful `auth_none` that stashed
         // the accepted identity. If it is somehow absent, refuse to open the channel rather than
         // run a handler with no authorized user.
-        let (Some(ctx), Some(initial_action), Some(final_action)) = (
+        let (Some(ctx), Some(initial_action), Some(final_action), Some(revoker)) = (
             self.accepted.clone(),
             self.initial_action.as_ref(),
             self.final_action.as_ref(),
+            self.revoker.clone(),
         ) else {
             tracing::error!(
                 channel = ?channel.id(),
@@ -1265,9 +1462,7 @@ where
 
         // Re-evaluate the current SSH policy before opening a new session on this connection
         // (Go `handleSessionPostSSHAuth`, ssh/tailssh/tailssh.go:850-861). A revoked or narrowed
-        // grant revokes the whole connection, as Go `revokeConn` does (tailssh.go:1090-1105):
-        // refuse the channel, then end the connection with an error. Dropping this server hands
-        // every open channel's handler a close, so no session outlives the revoked grant.
+        // grant revokes the whole connection, as Go `revokeConn` does (tailssh.go:1090-1105).
         if let Err(reason) = self
             .recheck_policy(initial_action, final_action, &ctx.ssh_user)
             .await
@@ -1283,7 +1478,9 @@ where
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
-            return Err(format!("access revoked: {reason}").into());
+            // On a task: russh sends the notices only after this returns.
+            self.tasks.spawn(revoker.revoke());
+            return Ok(());
         }
 
         // Bound the number of concurrent channels (each opens a session/handler — e.g. a login
@@ -1301,6 +1498,19 @@ where
 
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = match &mut *revoker.channels() {
+            Some(open) => {
+                open.insert(channel.id(), shutdown.clone());
+                false
+            }
+            None => true,
+        };
+        if revoked {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         let mut joinset = JoinSet::new();
 
         let (channel_id, session_handle) = (channel.id(), session.handle());
@@ -1353,6 +1563,11 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?channel, "session closed");
 
+        if let Some(revoker) = &self.revoker
+            && let Some(open) = &mut *revoker.channels()
+        {
+            open.remove(&channel);
+        }
         // Dropping the state delivers the close to the handler.
         self.channel_state.remove(&channel).ok_or(NoChannel)?;
 
@@ -1443,15 +1658,156 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        collections::VecDeque, future::Future, net::IpAddr, pin::Pin, sync::Mutex, time::Duration,
+        collections::{HashMap, VecDeque},
+        future::Future,
+        net::IpAddr,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+        time::Duration,
     };
+
+    use tokio::task::JoinSet;
 
     use super::{
         DEFAULT_UNSUPPORTED_REFUSAL, DELEGATE_FETCH_TIMEOUT, DelegateUrlVars, InitialRecording,
-        MAX_CHANNELS_PER_CONN, SshActionFetcher, SshActionResponse, at_channel_cap,
+        MAX_CHANNELS_PER_CONN, Revoker, SshActionFetcher, SshActionResponse, at_channel_cap,
         delegate_target, expand_delegate_url, unsupported_action_refusal,
     };
     use crate::ssh::SshAccept;
+
+    /// A transport that stops taking bytes when it is told to.
+    struct Stalling {
+        io: tokio::io::DuplexStream,
+        stalled: Arc<AtomicBool>,
+    }
+
+    impl tokio::io::AsyncRead for Stalling {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Stalling {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.stalled.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// Accepts every client, then stops its transport and revokes its access.
+    struct RevokedAtLogin {
+        stalled: Arc<AtomicBool>,
+        close: Option<Arc<tokio::sync::Notify>>,
+        tasks: JoinSet<()>,
+    }
+
+    impl crate::ssh::TailnetServer for RevokedAtLogin {
+        fn new_client(_: Arc<crate::Device>, _: std::net::SocketAddr) -> Self {
+            unreachable!("the test builds it")
+        }
+
+        fn set_close(&mut self, close: Arc<tokio::sync::Notify>) {
+            self.close = Some(close);
+        }
+    }
+
+    impl russh::server::Handler for RevokedAtLogin {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_succeeded(
+            &mut self,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.stalled.store(true, Ordering::SeqCst);
+            let revoker = Revoker {
+                session: session.handle(),
+                channels: Arc::new(Mutex::new(Some(HashMap::new()))),
+                close: self.close.clone(),
+            };
+            self.tasks.spawn(revoker.revoke());
+            Ok(())
+        }
+    }
+
+    struct AnyHost;
+
+    impl russh::client::Handler for AnyHost {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// The connection of a client whose access is revoked closes on time, also when russh has ended
+    /// its session and only the last bytes still wait for the client.
+    #[tokio::test(start_paused = true)]
+    async fn a_revoked_connection_closes_on_time_while_its_last_bytes_wait() {
+        let ed25519 = russh::keys::Algorithm::Ed25519;
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::PrivateKey::random(&mut rand::rng(), ed25519).unwrap()],
+            ..Default::default()
+        });
+        let stalled = Arc::new(AtomicBool::new(false));
+        let handler = RevokedAtLogin {
+            stalled: stalled.clone(),
+            close: None,
+            tasks: JoinSet::new(),
+        };
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let transport = Stalling {
+            io: far,
+            stalled: stalled.clone(),
+        };
+        let addr = "100.64.0.1:22".parse().unwrap();
+        let limiter = crate::ssh::HeldCheckLimiter::default_limits();
+        let serving = crate::ssh::serve_conn(config, transport, addr, addr, handler, limiter);
+        let serving = tokio::spawn(serving);
+        let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
+            .await
+            .expect("the key exchange works");
+        let start = tokio::time::Instant::now();
+        let login = tokio::spawn(async move { client.authenticate_none("guest").await });
+        while !stalled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // russh ends its session once the client has hung up. That drops the handler.
+        login.abort();
+        serving.await.unwrap();
+        assert_eq!(start.elapsed(), crate::ssh::REVOKED_GRACE);
+    }
 
     async fn resolve_hold(
         held: SshAccept,
@@ -2260,7 +2616,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &initial_hold,
                 &final_action,
-                &SshDecision::Accept(fresh_hold)
+                &SshDecision::Accept(fresh_hold),
+                false
             )
             .is_some(),
             "a changed hold-rule recorder must revoke an approval that inherited it"
@@ -2269,7 +2626,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &initial_hold,
                 &final_action,
-                &SshDecision::Accept(initial_hold.clone())
+                &SshDecision::Accept(initial_hold.clone()),
+                false
             ),
             None,
             "an unchanged hold rule keeps the approval"
@@ -2508,7 +2866,7 @@ pub(crate) mod tests {
 
         let base = accept(&[], "", "");
         assert_eq!(
-            material_policy_change(&base, &base, &SshDecision::Accept(base.clone())),
+            material_policy_change(&base, &base, &SshDecision::Accept(base.clone()), false),
             None
         );
 
@@ -2517,7 +2875,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &base,
                 &base,
-                &SshDecision::Deny(SshDenyReason::NoRuleMatched)
+                &SshDecision::Deny(SshDenyReason::NoRuleMatched),
+                false
             )
             .is_some()
         );
@@ -2525,21 +2884,30 @@ pub(crate) mod tests {
         // Local user changed -> material.
         let mut other_user = base.clone();
         other_user.local_user = "ubuntu".to_string();
-        assert!(material_policy_change(&base, &base, &SshDecision::Accept(other_user)).is_some());
+        assert!(
+            material_policy_change(&base, &base, &SshDecision::Accept(other_user), false).is_some()
+        );
 
         // Accept changed to HoldAndDelegate -> material.
         let fresh_hold = accept(&[], "https://unused/check", "");
-        assert!(material_policy_change(&base, &base, &SshDecision::Accept(fresh_hold)).is_some());
+        assert!(
+            material_policy_change(&base, &base, &SshDecision::Accept(fresh_hold), false).is_some()
+        );
 
         // Forwarding revoked -> material; newly granted -> non-material.
         let mut with_fwd = base.clone();
         with_fwd.allow_agent_forwarding = true;
         assert!(
-            material_policy_change(&with_fwd, &with_fwd, &SshDecision::Accept(base.clone()))
-                .is_some()
+            material_policy_change(
+                &with_fwd,
+                &with_fwd,
+                &SshDecision::Accept(base.clone()),
+                false
+            )
+            .is_some()
         );
         assert_eq!(
-            material_policy_change(&base, &base, &SshDecision::Accept(with_fwd)),
+            material_policy_change(&base, &base, &SshDecision::Accept(with_fwd), false),
             None
         );
 
@@ -2549,11 +2917,14 @@ pub(crate) mod tests {
         let mut cap_30 = base.clone();
         cap_30.session_duration_nanos = Some(30_000_000_000);
         assert!(
-            material_policy_change(&base, &base, &SshDecision::Accept(cap_60.clone())).is_some()
+            material_policy_change(&base, &base, &SshDecision::Accept(cap_60.clone()), false)
+                .is_some()
         );
-        assert!(material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(cap_30)).is_some());
+        assert!(
+            material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(cap_30), false).is_some()
+        );
         assert_eq!(
-            material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(base.clone())),
+            material_policy_change(&cap_60, &cap_60, &SshDecision::Accept(base.clone()), false),
             None
         );
     }
@@ -2589,7 +2960,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &old_env,
                 &old_env,
-                &SshDecision::Accept(widened_env.clone())
+                &SshDecision::Accept(widened_env.clone()),
+                false
             ),
             None
         );
@@ -2598,7 +2970,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &widened_env,
                 &widened_env,
-                &SshDecision::Accept(old_env.clone())
+                &SshDecision::Accept(old_env.clone()),
+                false
             )
             .is_some()
         );
@@ -2609,16 +2982,23 @@ pub(crate) mod tests {
         let rec_ba = accept(&["192.0.2.11:80", "192.0.2.10:80"], "", "");
         let rec_aa = accept(&["192.0.2.10:80", "192.0.2.10:80"], "", "");
         assert_eq!(
-            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_ba)),
+            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_ba), false),
             None
         );
-        assert!(material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_aa)).is_some());
+        assert!(
+            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_aa), false).is_some()
+        );
 
         // None and empty default SSHRecorderFailureAction are equivalent.
         let mut rec_empty_fail = rec_ab.clone();
         rec_empty_fail.on_recording_failure = Some(ts_control::SshRecorderFailureAction::default());
         assert_eq!(
-            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_empty_fail)),
+            material_policy_change(
+                &rec_ab,
+                &rec_ab,
+                &SshDecision::Accept(rec_empty_fail),
+                false
+            ),
             None
         );
         let mut rec_reject_fail = rec_ab.clone();
@@ -2627,8 +3007,13 @@ pub(crate) mod tests {
             ..Default::default()
         });
         assert!(
-            material_policy_change(&rec_ab, &rec_ab, &SshDecision::Accept(rec_reject_fail))
-                .is_some()
+            material_policy_change(
+                &rec_ab,
+                &rec_ab,
+                &SshDecision::Accept(rec_reject_fail),
+                false
+            )
+            .is_some()
         );
     }
 
@@ -2643,7 +3028,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &initial_hold,
                 &final_accept,
-                &SshDecision::Accept(same_hold)
+                &SshDecision::Accept(same_hold),
+                false
             ),
             None
         );
@@ -2653,7 +3039,8 @@ pub(crate) mod tests {
             material_policy_change(
                 &initial_hold,
                 &final_accept,
-                &SshDecision::Accept(changed_hold)
+                &SshDecision::Accept(changed_hold),
+                false
             )
             .is_some()
         );
@@ -2748,5 +3135,88 @@ pub(crate) mod tests {
         assert!(final_accept.hold_and_delegate.is_empty());
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// The policy is asked again at once, so a change during the login counts, and when the rule
+    /// that matched expires. An approval that expires into a check keeps its sessions, as in Go.
+    #[tokio::test]
+    async fn a_grant_ends_with_its_rule_unless_it_becomes_a_check() {
+        use tokio::sync::watch;
+        use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
+
+        let rule = |action, expires: Option<i64>| SshRule {
+            rule_expires: expires.and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
+            principals: vec![SshPrincipal {
+                user_login: "user@example.com".to_owned(),
+                ..Default::default()
+            }],
+            ssh_users: [("alice".to_owned(), "ubuntu".to_owned())].into(),
+            action: Some(action),
+            accept_env: vec![],
+        };
+        let accept = || SshAction {
+            accept: true,
+            ..Default::default()
+        };
+        let check = || SshAction {
+            hold_and_delegate: FIRST.to_owned(),
+            ..Default::default()
+        };
+        let policy = |rules| Some(SshPolicy { rules });
+        let id = ts_control::SshConnIdentity {
+            stable_id: "n1".to_owned(),
+            src_ip: "100.64.0.1".parse().unwrap(),
+            user_login: Some("user@example.com".to_owned()),
+        };
+        // Log in under `policy`, as `auth_none` does.
+        let grant = |policy: &Option<SshPolicy>| {
+            let now = crate::ssh::now_unix_secs();
+            let policy = policy.as_ref().unwrap();
+            let (decision, rule_end) = policy.evaluate_with_end_at_unix(&id, "alice", now);
+            let super::SshDecision::Accept(accept) = decision else {
+                panic!("not let in: {decision:?}");
+            };
+            super::Grant {
+                id: id.clone(),
+                ssh_user: "alice".to_owned(),
+                initial: accept.clone(),
+                final_accept: accept,
+                rule_end,
+            }
+        };
+        let limit = Duration::from_secs(4);
+
+        // Revoked between the decision and the watch.
+        let before = grant(&policy(vec![rule(accept(), None)]));
+        for now in [None, policy(vec![]), policy(vec![rule(check(), None)])] {
+            let (_tx, rx) = watch::channel(now);
+            let ended = tokio::time::timeout(limit, super::grant_revoked(&before, rx)).await;
+            ended.expect("judged at once").expect("a reason");
+        }
+
+        let soon = Some(crate::ssh::now_unix_secs() + 1);
+        let alone = policy(vec![rule(accept(), soon)]);
+        let then_check = policy(vec![rule(accept(), soon), rule(check(), None)]);
+        let (expires, stays) = (grant(&alone), grant(&then_check));
+        let (_alone, alone) = watch::channel(alone);
+        let (edit, then_check) = watch::channel(then_check);
+        let stays = super::grant_revoked(&stays, then_check);
+        tokio::pin!(stays);
+        let (expired, still) = tokio::join!(
+            tokio::time::timeout(limit, super::grant_revoked(&expires, alone)),
+            tokio::time::timeout(limit, &mut stays),
+        );
+        expired.expect("the rule expires").expect("a reason");
+        assert!(still.is_err(), "the approval expired into a check");
+
+        // It is still watched, and it ends when nobody can change the policy any more.
+        edit.send(policy(vec![rule(check(), None)])).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stays)
+                .await
+                .is_err()
+        );
+        drop(edit);
+        assert_eq!(stays.await, None);
     }
 }

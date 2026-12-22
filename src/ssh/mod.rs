@@ -59,6 +59,10 @@ const MAX_HELD_CHECKS_PER_PEER: usize = 4;
 /// [`MAX_SSH_CONNECTIONS`] slots for as long as it likes.
 const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long a connection whose access was revoked may take to deliver the notice. Its sessions are
+/// ended before that.
+const REVOKED_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long the last bytes of an ended session may take to reach the client.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -227,8 +231,11 @@ impl crate::Device {
             user_login: Some(owner.login_name.clone()),
         };
 
+        let (decision, rule_end) =
+            policy.evaluate_with_end_at_unix(&id, requested_user, now_unix_secs());
         Ok(Judged {
-            decision: policy.evaluate_at_unix(&id, requested_user, now_unix_secs()),
+            decision,
+            rule_end,
             src_node: Some(peer),
             src_login: owner.login_name,
         })
@@ -238,6 +245,8 @@ impl crate::Device {
 /// What the SSH policy says about a login, and the peer it comes from.
 struct Judged {
     decision: SshDecision,
+    /// The first Unix second at which the rule that decided has expired, if it expires.
+    rule_end: Option<i64>,
     src_node: Option<crate::NodeInfo>,
     /// The login name of the peer's owner.
     src_login: String,
@@ -248,6 +257,7 @@ impl Judged {
     fn unknown() -> Self {
         Self {
             decision: SshDecision::Deny(SshDenyReason::NoRuleMatched),
+            rule_end: None,
             src_node: None,
             src_login: String::new(),
         }
@@ -338,6 +348,9 @@ pub trait TailnetServer {
     ///
     /// The default drops it at once, so the connection has no deadline.
     fn set_login_deadline(&mut self, _deadline: tokio::sync::watch::Sender<Instant>) {}
+
+    /// Notify `close` to close the connection at once, also when the client reads nothing.
+    fn set_close(&mut self, _close: Arc<tokio::sync::Notify>) {}
 }
 
 /// Returns once `deadline` has passed, and never if its sender is dropped first.
@@ -492,20 +505,24 @@ async fn serve_conn<H, T>(
     handler.set_transport(local, held.clone());
     let (login, deadline) = tokio::sync::watch::channel(Instant::now() + LOGIN_GRACE);
     handler.set_login_deadline(login);
+    let close = Arc::new(tokio::sync::Notify::new());
+    handler.set_close(close.clone());
 
     let (stream, input, output) = read_ahead(conn, rx, peer.ip(), held_limiter);
     let session = run_session(config, stream, handler);
     tokio::pin!(session);
-    let ended = {
+    let mut ended = None;
+    {
         let session = async {
             tokio::pin!(output);
             tokio::select! {
-                ended = &mut session => {
+                result = &mut session => {
+                    // Kept outside: the connection can be closed during the flush.
+                    ended = Some(result);
                     // What russh wrote last still has to reach the client.
                     drop(tokio::time::timeout(FLUSH_TIMEOUT, output).await);
-                    ended
                 }
-                () = &mut output => session.as_mut().await,
+                () = &mut output => ended = Some(session.as_mut().await),
             }
         };
         // On EOF, let russh drain any queued bytes.
@@ -514,20 +531,23 @@ async fn serve_conn<H, T>(
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            ended = session => Some(ended),
-            () = input => None,
-            () = login_expired(deadline) => None,
+            () = session => {}
+            () = input => {}
+            () = close.notified() => {}
+            () = login_expired(deadline) => {
+                tracing::info!(
+                    %peer,
+                    "ssh: login grace period expired before authentication; closing"
+                );
+            }
         }
         // Both directions of the connection are dropped here, which closes it.
-    };
+    }
     match ended {
         Some(Ok(())) => {}
         Some(Err(error)) => tracing::error!(?error, "running ssh session"),
-        None => {
-            tracing::info!(%peer, "ssh: login grace period expired before authentication; closing");
-            // Its error only says that the connection is gone.
-            drop(session.await);
-        }
+        // Its error only says that the connection is gone.
+        None => drop(session.await),
     }
 }
 
@@ -726,6 +746,8 @@ mod tests {
         held: Option<tokio::sync::watch::Sender<bool>>,
         with_transport: bool,
         with_deadline: bool,
+        /// Close the connection before it starts.
+        with_close: bool,
     }
 
     impl super::TailnetServer for Lenient {
@@ -746,6 +768,12 @@ mod tests {
             deadline: tokio::sync::watch::Sender<tokio::time::Instant>,
         ) {
             self.deadline = self.with_deadline.then_some(deadline);
+        }
+
+        fn set_close(&mut self, close: std::sync::Arc<tokio::sync::Notify>) {
+            if self.with_close {
+                close.notify_one();
+            }
         }
     }
 
@@ -826,6 +854,7 @@ mod tests {
                 held: None,
                 with_transport,
                 with_deadline,
+                with_close: false,
             };
             let (near, serving) = serve_lenient(handler, 64 * 1024);
             let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
@@ -863,15 +892,21 @@ mod tests {
     async fn a_client_that_does_not_read_is_cut_off() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let handler = Lenient {
+        let handler = |with_close| Lenient {
             login: Login::Accept,
             deadline: None,
             held: None,
             with_transport: false,
             with_deadline: true,
+            with_close,
         };
         let start = tokio::time::Instant::now();
-        let (mut near, serving) = serve_lenient(handler, 64);
+        // At once when the handler says so.
+        let (_near, serving) = serve_lenient(handler(true), 64);
+        serving.await.unwrap();
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+
+        let (mut near, serving) = serve_lenient(handler(false), 64);
         near.write_all(b"SSH-2.0-silent\r\n").await.unwrap();
         serving.await.unwrap();
         assert_eq!(start.elapsed(), super::LOGIN_GRACE);

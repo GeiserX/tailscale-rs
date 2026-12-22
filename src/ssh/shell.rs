@@ -321,8 +321,8 @@ fn format_session_timeout_message(d: Duration) -> String {
     format!("Session timeout of {formatted} elapsed.")
 }
 
-/// How long the termination notice may wait for a client that does not read, Go
-/// `defaultIODrainTimeout` (ssh/tailssh/tailssh.go:86).
+/// How long the last output of an ended session, or its termination notice, may wait for a client
+/// or a recorder that does not read, Go `defaultIODrainTimeout` (ssh/tailssh/tailssh.go:86).
 const TERMINATION_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run the session's output pump until it ends, the recording watcher says terminate, or the
@@ -441,37 +441,66 @@ impl ChildPid {
 /// recording verdict remain active until `child.wait()` completes (Go
 /// `ssh/tailssh/tailssh.go:1464-1472, 1544-1587`). The child is reaped through [`ChildPid::reap`],
 /// so concurrent signal/close paths never signal a recycled PID.
+///
+/// `closed` resolves when the channel is closed. That kills the shell and reaps it without waiting
+/// for `output`, which can stay blocked: a process that left the shell's group can hold the PTY
+/// open, and a recorder can stop reading. The output still pending then gets
+/// [`TERMINATION_NOTICE_TIMEOUT`] to drain (Go `ssh/tailssh/tailssh.go:1606-1620`).
 async fn supervise_session<NoticeFut>(
     child: &mut tokio::process::Child,
     child_pid: &ChildPid,
     output: impl Future<Output = Option<String>>,
     terminate: Option<oneshot::Receiver<String>>,
+    closed: oneshot::Receiver<()>,
     max_duration: Option<Duration>,
     notice: impl FnOnce(String) -> NoticeFut,
 ) -> std::io::Result<std::process::ExitStatus>
 where
     NoticeFut: Future<Output = ()>,
 {
+    let mut output = std::pin::pin!(output);
+    let mut output_ended = false;
     let mut exit_status: Option<std::io::Result<std::process::ExitStatus>> = None;
+    let mut channel_closed = false;
     let ended = {
         let work = async {
-            if let Some(message) = output.await {
-                return Some(message);
+            let message = output.as_mut().await;
+            output_ended = true;
+            if message.is_some() {
+                return message;
             }
             exit_status = Some(child_pid.reap(child).await);
             None
         };
-        run_until_ended(work, terminate, max_duration).await
+        tokio::select! {
+            biased;
+            ended = run_until_ended(work, terminate, max_duration) => ended,
+            // A dropped sender says the same: the channel's handler is gone.
+            _ = closed => {
+                channel_closed = true;
+                None
+            }
+        }
     };
 
     if let Some(message) = ended {
         end_session(child, notice(message)).await;
     }
+    if channel_closed {
+        child_pid.with_live(kill_shell_group);
+    }
 
-    match exit_status {
+    let status = match exit_status {
         Some(status) => status,
         None => child_pid.reap(child).await,
+    };
+    if channel_closed && !output_ended {
+        let drained = tokio::time::timeout(TERMINATION_NOTICE_TIMEOUT, output).await;
+        if drained.is_err() {
+            tracing::debug!("ssh: the output of a closed session did not drain in time");
+        }
     }
+    status
 }
 
 /// Kill the shell and its process group, then tell the client why with `notice`.
@@ -587,6 +616,9 @@ pub struct ShellHandler {
     /// Not a shared `Mutex<Child>`, so `Close`/`Signal` never block on an unbounded
     /// `child.wait().await`.
     child_pid: Arc<ChildPid>,
+    /// Dropped to tell the output pump that the channel is closed, so the end of this handler tells
+    /// it too.
+    open: Option<oneshot::Sender<()>>,
     /// Whether the client's input is still open, and where it left the shell's input line.
     stdin: StdinState,
     /// Keeps the shell's input at end-of-file once the client's input has ended. See
@@ -851,6 +883,7 @@ impl ChannelHandler for ShellHandler {
         // Pump PTY output → SSH channel data, then report the child's exit status. Runs on the
         // shared tokio runtime so it lives independently of `handle_event` calls.
         let pump_child_pid = child_pid.clone();
+        let (open, closed) = oneshot::channel();
         rt.spawn(async move {
             let mut buf = [0u8; 16 * 1024];
             let mut recording = recording;
@@ -886,6 +919,7 @@ impl ChannelHandler for ShellHandler {
                     }
                 },
                 terminate,
+                closed,
                 max_duration,
                 |message| {
                     let session = session.clone();
@@ -942,6 +976,7 @@ impl ChannelHandler for ShellHandler {
             channel_id,
             pty_write: Arc::new(tokio::sync::Mutex::new(pty_write)),
             child_pid,
+            open: Some(open),
             stdin: StdinState::new(),
             eof_repeater: None,
         })
@@ -988,6 +1023,7 @@ impl ChannelHandler for ShellHandler {
             ChannelEvent::Close => {
                 tracing::debug!(channel_id = %self.channel_id, "ssh: closing shell");
                 self.kill_child();
+                self.open = None;
             }
         }
         Ok(())
@@ -1496,6 +1532,7 @@ mod tests {
             .kill_on_drop(true);
         let mut child = cmd.spawn().expect("spawn sh");
         let child_pid = ChildPid::new(child.id().expect("pid"));
+        let (_open, closed) = oneshot::channel();
         let status = tokio::time::timeout(
             Duration::from_millis(500),
             supervise_session(
@@ -1503,6 +1540,7 @@ mod tests {
                 &child_pid,
                 async { None },
                 None,
+                closed,
                 Some(Duration::from_millis(50)),
                 async |_msg| {},
             ),
@@ -1529,6 +1567,7 @@ mod tests {
         let mut child = cmd.spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let killer_pid = child_pid.clone();
+        let (_open, closed) = oneshot::channel();
         let killer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let pid = killer_pid.get();
@@ -1542,6 +1581,7 @@ mod tests {
                 &child_pid,
                 async { None },
                 None,
+                closed,
                 None,
                 async |_msg| {},
             ),
@@ -1553,6 +1593,165 @@ mod tests {
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
         assert_eq!(child_pid.get(), 0);
+    }
+
+    /// A closed channel ends its shell and its recording, whatever blocks the output: a process
+    /// that left the shell's group holds the PTY open, and the recorder has stopped reading.
+    #[tokio::test]
+    async fn a_closed_channel_ends_a_session_whose_output_is_blocked() {
+        use crate::ssh::recording::tests::recorder_that_stalls;
+
+        for dropped in [false, true] {
+            let (pty, pts) = pty_process::open().expect("open pty");
+            // `pty_process` starts it in a session of its own, so the shell's group is not its.
+            let _holder = pty_process::Command::new("/bin/sh")
+                .args(["-c", "while :; do echo line; done"])
+                .kill_on_drop(true)
+                .spawn(pts)
+                .expect("spawn the process that holds the pty");
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exec sleep 1000"])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn the shell");
+            let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+            let (mut recording, mut recorder) = recorder_that_stalls().await;
+            let (open, closed) = oneshot::channel();
+            let (blocked_tx, mut blocked) = tokio::sync::watch::channel(0_usize);
+
+            let pid = child_pid.clone();
+            let session = tokio::spawn(async move {
+                let (mut pty_read, _pty_write) = pty.into_split();
+                let output = async {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = pty_read.read(&mut buf).await {
+                        blocked_tx.send_modify(|reads| *reads += 1);
+                        recording.record_output(&buf[..n]).await.unwrap();
+                    }
+                    None
+                };
+                let status =
+                    supervise_session(&mut child, &pid, output, None, closed, None, async |_| {})
+                        .await;
+                drop(recording);
+                status
+            });
+            tokio::time::timeout(Duration::from_secs(10), blocked.changed())
+                .await
+                .expect("the pty has output")
+                .unwrap();
+            // The output is blocked once it stops moving.
+            let still = Duration::from_millis(300);
+            while tokio::time::timeout(still, blocked.changed()).await.is_ok() {}
+            assert_ne!(child_pid.get(), 0, "the shell runs");
+
+            if dropped {
+                drop(open);
+            } else {
+                open.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while child_pid.get() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the shell is reaped without waiting for its output");
+
+            // Only timers are left from here on.
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let status = tokio::time::timeout(TERMINATION_NOTICE_TIMEOUT * 2, session)
+                .await
+                .expect("the drain is bounded")
+                .unwrap()
+                .expect("wait");
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+            assert!(start.elapsed() <= TERMINATION_NOTICE_TIMEOUT + Duration::from_secs(1));
+            // The recorder never reads, and still loses its connection.
+            tokio::time::timeout(TERMINATION_NOTICE_TIMEOUT * 2, async {
+                while recorder.write_all(b"x").await.is_ok() {}
+            })
+            .await
+            .expect("the recording is released");
+            tokio::time::resume();
+        }
+    }
+
+    /// The end of a channel reaches the output pump, by its event or by the end of its handler.
+    #[tokio::test]
+    async fn a_shell_handler_tells_its_pump_that_the_channel_closed() {
+        use russh::keys::ssh_encoding::Decode as _;
+
+        for event in [true, false] {
+            let (pty, _pts) = pty_process::open().expect("open pty");
+            let (_pty_read, pty_write) = pty.into_split();
+            let (open, mut closed) = oneshot::channel();
+            let mut handler = ShellHandler {
+                channel_id: russh::ChannelId::decode(&mut &[0u8, 0, 0, 1][..]).unwrap(),
+                pty_write: Arc::new(tokio::sync::Mutex::new(pty_write)),
+                child_pid: Arc::new(ChildPid::new(0)),
+                open: Some(open),
+                stdin: StdinState::new(),
+                eof_repeater: None,
+            };
+            assert_eq!(
+                closed.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty),
+                "the channel is open"
+            );
+            if event {
+                handler.handle_event(&ChannelEvent::Close).await.unwrap();
+            } else {
+                drop(handler);
+            }
+            assert_eq!(
+                closed.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed),
+                "by its event: {event}"
+            );
+        }
+    }
+
+    /// The output that is ready when a channel closes still reaches the recording.
+    #[tokio::test]
+    async fn a_closed_channel_drains_the_output_that_is_ready() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exec sleep 1000"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+        let (open, closed) = oneshot::channel::<()>();
+        drop(open);
+        let (pid, mut drained) = (child_pid.clone(), false);
+        let output = async {
+            while pid.get() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drained = true;
+            None
+        };
+        let session = supervise_session(
+            &mut child,
+            &child_pid,
+            output,
+            None,
+            closed,
+            None,
+            async |_| {},
+        );
+        tokio::time::timeout(Duration::from_secs(10), session)
+            .await
+            .expect("the drain ends with the output")
+            .expect("wait");
+        assert!(drained);
     }
 
     /// A signal site that holds the PID must finish before the reaper can `waitpid` the child, so
