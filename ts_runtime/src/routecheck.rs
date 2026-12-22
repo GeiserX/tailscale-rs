@@ -10,7 +10,7 @@
 //! The background refresh runs only while control enables it on the self node with both
 //! `client-side-reachability` and `client-side-reachability-routecheck`, or while
 //! `TS_DEBUG_FORCE_CLIENT_SIDE_REACHABILITY_ROUTECHECK` forces it (Go `IsEnabled`). An explicit
-//! [`probe`](RouteCheck::probe) always runs, as Go's `Refresh` does.
+//! [`route_check_probe`](crate::Runtime::route_check_probe) always runs, as Go's `Refresh` does.
 //!
 //! Not ported: app-connector (`conn25`) grouping, which this engine does not implement, and Go's
 //! ordering of probes by traffic score; probes run in node-id order, at most
@@ -239,14 +239,61 @@ where
     })
 }
 
+/// Each overlapping router's id, routes and online flag.
+pub(crate) type RouterKey = BTreeSet<(NodeId, Vec<ipnet::IpNet>, Option<bool>)>;
+
 /// What a background refresh compares to decide whether the routers changed (Go's
 /// `RouterTracker` reports added, modified and removed routers): each overlapping router's id,
 /// routes and online flag.
-pub(crate) fn router_key(peers: &[Node]) -> BTreeSet<(NodeId, Vec<ipnet::IpNet>, Option<bool>)> {
+pub(crate) fn router_key(peers: &[Node]) -> RouterKey {
     ha_routers(peers)
         .into_iter()
         .map(|n| (n.id, routes(n), n.online))
         .collect()
+}
+
+/// A background refresh's memory between netmap changes: the routers it last probed. Go keeps
+/// `needsBootstrap` in `Client.Start` (`net/routecheck/routecheck.go:265-295`); here an empty
+/// cache plays that role.
+#[derive(Debug, Default)]
+pub(crate) struct Refresher {
+    last_key: Option<RouterKey>,
+}
+
+impl Refresher {
+    /// There is no netmap (logged out, or not yet mapped): drop the report so callers never see
+    /// the last session's, and bootstrap and probe again once a netmap returns (Go
+    /// `c.report.Store(nil); needsBootstrap = true`, `net/routecheck/routecheck.go:273-278`).
+    pub(crate) fn lost_netmap(&mut self, cache: &RouteCheck) {
+        cache.clear();
+        self.last_key = None;
+    }
+
+    /// The refresh is off: probe again when it comes back on.
+    pub(crate) fn disabled(&mut self) {
+        self.last_key = None;
+    }
+
+    /// Seed an empty cache from control's online flags, and answer whether the overlapping
+    /// routers changed since the last probe, so a new one must run.
+    pub(crate) fn needs_probe(
+        &mut self,
+        cache: &RouteCheck,
+        self_node: &Node,
+        peers: &[Node],
+    ) -> bool {
+        if cache.report().is_none()
+            && let Some(seed) = bootstrap(self_node, peers, now())
+        {
+            cache.store(seed);
+        }
+        let key = router_key(peers);
+        if self.last_key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.last_key = Some(key);
+        true
+    }
 }
 
 /// The cached report (Go `Client.report`).
@@ -385,6 +432,41 @@ mod tests {
             probe(&bare, &peers, |_| std::future::ready(true))
                 .await
                 .is_none()
+        );
+    }
+
+    /// Losing the netmap drops the report and restarts the refresh from a bootstrap, so a new
+    /// session with the same routers is probed again (Go `routecheck.go:273-278`).
+    #[test]
+    fn losing_the_netmap_clears_the_report_and_reprobes() {
+        let cache = RouteCheck::default();
+        let mut refresher = Refresher::default();
+        let peers = vec![
+            node(2, "100.64.0.2", &["10.0.0.0/24"], Some(true)),
+            node(3, "100.64.0.3", &["10.0.0.0/24"], Some(false)),
+        ];
+        assert!(refresher.needs_probe(&cache, &self_node(), &peers));
+        assert_eq!(cache.report().unwrap().reachable.len(), 1, "bootstrapped");
+        let probed = RouteCheckReport {
+            done: now() + chrono::TimeDelta::seconds(60),
+            reachable: Vec::new(),
+        };
+        cache.store(probed);
+        assert!(
+            !refresher.needs_probe(&cache, &self_node(), &peers),
+            "unchanged"
+        );
+
+        refresher.lost_netmap(&cache);
+        assert!(cache.report().is_none(), "no stale report after logout");
+        assert!(
+            refresher.needs_probe(&cache, &self_node(), &peers),
+            "probe again"
+        );
+        assert_eq!(
+            cache.report().unwrap().reachable.len(),
+            1,
+            "bootstrapped again, not the old session's empty report"
         );
     }
 

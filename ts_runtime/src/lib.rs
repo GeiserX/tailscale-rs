@@ -2054,31 +2054,29 @@ async fn routecheck_loop(
     mut netmap_rx: watch::Receiver<Vec<status::StatusNode>>,
     force: Option<String>,
 ) {
-    let mut last_key = None;
+    let mut refresher = routecheck::Refresher::default();
     while netmap_rx.changed().await.is_ok() {
         let (Some(control), Some(tracker)) = (control.upgrade(), peer_tracker.upgrade()) else {
             return;
         };
-        let Ok(Some(self_node)) = control.ask(control_runner::SelfNode).await else {
-            continue;
+        let self_node = match control.ask(control_runner::SelfNode).await {
+            Ok(Some(self_node)) => self_node,
+            Ok(None) => {
+                refresher.lost_netmap(&cache);
+                continue;
+            }
+            Err(_) => continue,
         };
         if !routecheck::is_enabled(Some(&self_node), force.as_deref()) {
-            last_key = None;
+            refresher.disabled();
             continue;
         }
         let Ok(peers) = tracker.ask(peer_tracker::AllPeers).await else {
             continue;
         };
-        if cache.report().is_none()
-            && let Some(seed) = routecheck::bootstrap(&self_node, &peers, routecheck::now())
-        {
-            cache.store(seed);
-        }
-        let key = routecheck::router_key(&peers);
-        if last_key.as_ref() == Some(&key) {
+        if !refresher.needs_probe(&cache, &self_node, &peers) {
             continue;
         }
-        last_key = Some(key);
         let report =
             routecheck::probe(&self_node, &peers, |ip| {
                 let (tracker, direct) = (peer_tracker.clone(), direct.clone());
