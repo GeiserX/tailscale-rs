@@ -457,12 +457,12 @@ async fn post_token_exchange_tls(
             .post(url, headers, Bytes::from(body.to_owned()).into())
             .await
             .map_err(ExchangeAttemptError::from_http)?;
-        let status = response.status();
-        let bytes = response
+        // The status alone decides on a retry, also when the error body cannot be read.
+        check_exchange_status(response.status(), Bytes::new())?;
+        response
             .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
             .await
-            .map_err(ExchangeAttemptError::from_http)?;
-        check_exchange_status(status, bytes)
+            .map_err(ExchangeAttemptError::from_http)
     };
 
     run_with_optional_timeout(timeout, send).await

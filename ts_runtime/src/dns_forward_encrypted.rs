@@ -1714,7 +1714,10 @@ mod tests {
             DialTransport::Overlay
         );
         for view in [Some(&view_no_routes), None] {
-            assert_eq!(resolve_encrypted_upstream(view, &http("203.0.113.53")), None);
+            assert_eq!(
+                resolve_encrypted_upstream(view, &http("203.0.113.53")),
+                None
+            );
         }
 
         // 5. A configured exit node that matches no peer keeps public DNS off the host network.
