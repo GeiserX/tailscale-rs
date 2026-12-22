@@ -1559,7 +1559,8 @@ impl Device {
     /// signature to `/machine/tka/sign` — the full Rust analog of Go `LocalBackend.TailnetLockSign`
     /// (`ipn/ipnlocal/tailnet-lock.go:844-890`).
     ///
-    /// Requires Tailnet Lock to be active and this node's network-lock key to be trusted.
+    /// Requires Tailnet Lock to be active and this node's network-lock key to be trusted. A
+    /// `rotation_pubkey` that is not empty must have 32 bytes.
     pub async fn tka_sign_with_rotation(
         &self,
         node_key: &ts_keys::NodePublicKey,
@@ -1599,7 +1600,10 @@ impl Device {
     ///
     /// To re-sign affected nodes before removal (`--re-sign`), call
     /// [`tka_affected_sigs`](Device::tka_affected_sigs) and
-    /// [`tka_sign_with_rotation`](Device::tka_sign_with_rotation) first.
+    /// [`tka_sign_with_rotation`](Device::tka_sign_with_rotation) first, on a node whose own key
+    /// stays trusted. A signature made with a key that is being removed is accepted, but it becomes
+    /// invalid with the removal (Go refuses this in its CLI, v1.106.0
+    /// `cmd/tailscale/cli/tailnet-lock.go:353-364`).
     pub async fn tka_remove_keys(&self, key_ids: Vec<Vec<u8>>) -> Result<(), TkaWriteError> {
         self.tka_modify(Vec::new(), key_ids).await
     }

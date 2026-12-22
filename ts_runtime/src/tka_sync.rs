@@ -987,6 +987,11 @@ pub(crate) async fn tka_sign_with_rotation_run(
     node_key: [u8; 32],
     rotation_pubkey: Vec<u8>,
 ) -> Result<(), TkaWriteError> {
+    if !matches!(rotation_pubkey.len(), 0 | 32) {
+        return Err(TkaWriteError::InvalidInput(
+            "the rotation key must be a 32-byte Ed25519 public key".into(),
+        ));
+    }
     let nl_priv = keys.network_lock_keys.private.signing_key();
     if !authority.key_trusted(&nl_priv.verifying_key().to_bytes()) {
         return Err(TkaWriteError::NotTrusted);
@@ -2473,6 +2478,26 @@ mod first_sync_tests {
         let rotated = ts_tka::resign_nks(&rot_sk, &n2_next, &sigs["20"]).expect("resign");
         auth.node_key_authorized(&n2_next, &rotated)
             .expect("rotated node 20 sig verifies");
+    }
+
+    /// A rotation key of another length would make a signature that verifies now and fails when the
+    /// node rotates its key. It is refused before anything is signed or sent.
+    #[tokio::test]
+    async fn a_rotation_key_of_the_wrong_length_is_refused() {
+        let genesis = signed_genesis(&SigningKey::from_bytes(&[1u8; 32]));
+        let auth = Authority::from_verified_chain(VerifiedAumChain::verify(&[genesis]).unwrap());
+        let config = ts_control::Config::default();
+        let keys = ts_keys::NodeState::generate();
+        for (len, refused) in [(0, false), (31, true), (32, false), (33, true)] {
+            let result =
+                tka_sign_with_rotation_run(&config, &keys, &auth, [7; 32], vec![1; len]).await;
+            // These keys are not trusted, so a good length stops at that check.
+            match result {
+                Err(TkaWriteError::InvalidInput(_)) => assert!(refused, "{len} bytes"),
+                Err(TkaWriteError::NotTrusted) => assert!(!refused, "{len} bytes"),
+                other => panic!("{len} bytes: {other:?}"),
+            }
+        }
     }
 
     /// `build_modify_aums` enforces local key trust and produces valid AddKey/RemoveKey AUMs.
