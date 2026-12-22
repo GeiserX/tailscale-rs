@@ -1,0 +1,1 @@
+- Keep the tailnet routes that decide how a DNS server is reached with the DNS settings, instead of walking all peers for each query.
