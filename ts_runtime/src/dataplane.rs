@@ -1103,6 +1103,19 @@ mod tests {
     use super::*;
     use crate::peer_tracker::PeerDb;
 
+    /// A timer the tunnel scheduled while unattributed data was processed is picked up even when
+    /// the run loop was not yet waiting: the wake is kept for the loop's next wait rather than lost
+    /// until its old deadline, up to the 5 s idle floor (wireguard-go services its timers off the
+    /// receive path, `device/receive.go:559-563`).
+    #[tokio::test(start_paused = true)]
+    async fn unattributed_processing_wakes_a_run_loop_that_was_not_yet_waiting() {
+        let dp = ts_dataplane::async_tokio::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        assert!(dp.process_unattributed(Vec::new()).await.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(1), dp.step())
+            .await
+            .expect("the run loop rereads its deadline at once");
+    }
+
     /// A node with the given tailnet addresses. `ipv4`/`ipv6` are prefix strings so a test can hand
     /// in the unspecified placeholders `TailnetAddress` synthesizes for a family the tailnet does
     /// not assign.

@@ -330,8 +330,10 @@ impl DataPlane {
         ) = core.sync.process_unattributed(packets);
         dispatch(&core, Some(to_peers), Some(to_local), learned_disco_keys).await;
         drop(core);
-        // The tunnel may have scheduled a timer; wake the run loop to pick it up.
-        self.transports_changed.notify_waiters();
+        // The tunnel may have scheduled a timer earlier than the one the run loop sleeps on. Wake it
+        // with a stored permit: the loop reads its deadline before it waits on this notification,
+        // so a `notify_waiters` landing in between would be lost until the old deadline.
+        self.transports_changed.notify_one();
         authenticated
     }
 

@@ -6036,7 +6036,9 @@ mod tests {
 
     /// Go's `lazyEndpoint` (`magicsock.go:4730-4756`): transport data from a source no peer owns
     /// is decrypted anyway, and the peer it authenticates as is reported so the caller can learn
-    /// the source. Bytes that decrypt as nobody report nobody.
+    /// the source. An authenticated keepalive reports its peer too, as wireguard-go calls
+    /// `FromPeer` for any packet that decrypted (`device/receive.go:484-507`). A forged tag on a
+    /// live session, a replayed counter and bytes that decrypt as nobody report nobody.
     #[test]
     fn unattributed_data_reports_the_peer_it_authenticates_as() {
         let (mut a, mut b, b_addr) = mirrored_pair(false);
@@ -6051,9 +6053,30 @@ mod tests {
             .flat_map(|(_, p)| p)
             .collect();
         assert!(!data.is_empty());
+        let copy = |p: &PacketMut| PacketMut::from(p.as_ref().to_vec());
+        let replay: Vec<_> = data.iter().map(copy).collect();
+        let mut forged = copy(&data[0]);
+        let last = forged.as_ref().len() - 1;
+        forged.as_mut()[last] ^= 1;
 
+        let (_, peers) = b.process_unattributed(vec![forged]);
+        assert!(peers.is_empty(), "a forged tag on the live session");
         let (_, peers) = b.process_unattributed(data);
         assert_eq!(peers, vec![PeerId(1)]);
+        let (_, peers) = b.process_unattributed(replay);
+        assert!(peers.is_empty(), "a replayed counter");
+
+        // B received data and sent none, so it owes A a keepalive.
+        let keepalive: Vec<_> = b
+            .process_events_at(Instant::now() + core::time::Duration::from_secs(11))
+            .to_peers
+            .into_values()
+            .flatten()
+            .filter(|p| p.as_ref().len() == 32 && p.as_ref()[0] == 4)
+            .collect();
+        assert!(!keepalive.is_empty(), "B sends a keepalive");
+        let (_, peers) = a.process_unattributed(keepalive);
+        assert_eq!(peers, vec![PeerId(1)], "an authenticated keepalive");
 
         let mut junk = vec![4u8, 0, 0, 0];
         junk.extend([0xAA; 60]);

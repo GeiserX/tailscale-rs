@@ -406,6 +406,16 @@ impl DirectManager {
         self.sock.clone()
     }
 
+    /// Attribute `from` to `peer` after its WireGuard data from there decrypted (see
+    /// [`learn_source`]). Run here so it is serialized with the netmap handler, which reconciles
+    /// magicsock and replaces the peer db in one step.
+    #[message]
+    pub fn learn_source(&self, peer: PeerId, from: SocketAddr) -> bool {
+        self.sock
+            .as_ref()
+            .is_some_and(|sock| learn_source(sock, &self.peer_db, peer, from))
+    }
+
     /// Of the given peers, return those the magicsock currently has a trusted send path for: a
     /// trusted direct address or a trusted confirmed peer-relay path ([`MagicSock::has_send_path`],
     /// the predicate `send_wireguard` acts on). A peer is included only if its disco key is known
@@ -837,14 +847,16 @@ const UNATTRIBUTED_QUEUE: usize = 64;
 /// from a source no peer owns to the dataplane (`decrypt`), and when it authenticates as exactly
 /// one peer, teach magicsock that source for the peer (`learn`). Data that authenticates as nobody
 /// teaches nothing; the dataplane still delivers whatever it decrypted.
-async fn run_unattributed<D, DFut>(
+async fn run_unattributed<D, DFut, L, LFut>(
     mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, ts_packet::PacketMut)>,
     decrypt: D,
-    learn: impl Fn(PeerId, SocketAddr),
+    learn: L,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
     D: Fn(Vec<ts_packet::PacketMut>) -> DFut,
     DFut: Future<Output = Vec<PeerId>>,
+    L: Fn(PeerId, SocketAddr) -> LFut,
+    LFut: Future<Output = ()>,
 {
     while !*shutdown.borrow() {
         let (from, packet) = tokio::select! {
@@ -855,9 +867,37 @@ async fn run_unattributed<D, DFut>(
             },
         };
         if let [peer] = decrypt(vec![packet]).await[..] {
-            learn(peer, from);
+            learn(peer, from).await;
         }
     }
+}
+
+/// Attribute `from` to `peer`, whose WireGuard data from it just decrypted, as the peer db stands
+/// now: the peer's disco key must still be in the db and must resolve back to this peer, so a peer
+/// the netmap removed while its data was decrypted, or a disco key another peer is elected for,
+/// teaches nothing. Go looks the authenticated node key up again under its lock
+/// (`lazyEndpoint.FromPeer`, `wgengine/magicsock/magicsock.go:4736-4755`). The caller runs this
+/// on the [`DirectManager`], so a netmap update is either wholly before or wholly after it.
+fn learn_source(
+    sock: &MagicSock,
+    peer_db: &RwLock<Option<Arc<PeerDb>>>,
+    peer: PeerId,
+    from: SocketAddr,
+) -> bool {
+    let disco = {
+        let db = poisoned_read(peer_db);
+        let Some(db) = db.as_ref() else {
+            return false;
+        };
+        let Some(disco) = db.get(&peer).and_then(|(_, node)| node.disco_key) else {
+            return false;
+        };
+        match db.peer_by_known_disco_key(&disco) {
+            Some((owner, ..)) if owner == peer => disco,
+            _ => return false,
+        }
+    };
+    sock.learn_authenticated_source(disco, from)
 }
 
 fn receive_batching_enabled() -> bool {
@@ -1583,13 +1623,13 @@ impl kameo::Actor for DirectManager {
                 }
             },
             {
-                let sock = sock.clone();
-                let lookup = DiscoPeerLookup(peer_db.clone());
+                let direct = slf.clone();
                 move |peer, from| {
-                    if let Some(disco) =
-                        PeerLookup::<PeerId, DiscoPublicKey>::lookup_key(&lookup, peer)
-                    {
-                        sock.learn_authenticated_source(disco, from);
+                    let direct = direct.clone();
+                    async move {
+                        if let Err(e) = direct.ask(LearnSource { peer, from }).await {
+                            tracing::trace!(error = %e, "learning an authenticated source");
+                        }
                     }
                 }
             },
@@ -2189,7 +2229,10 @@ mod tests {
                     _ => vec![],
                 }
             },
-            move |peer, from| learned_tx.send((peer, from)).unwrap(),
+            move |peer, from| {
+                learned_tx.send((peer, from)).unwrap();
+                async {}
+            },
             shutdown,
         ));
         let addr = |port| SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), port));
@@ -2205,6 +2248,93 @@ mod tests {
         drop(tx);
         task.await.unwrap();
         assert!(learned.try_recv().is_err(), "nothing else was learned");
+    }
+
+    /// A decrypted source is attributed only to the peer its disco key resolves to now: not to a
+    /// peer that shares the key with the peer the db elects for it, and not to a peer the netmap
+    /// removed while its datagram was being decrypted (Go `lazyEndpoint.FromPeer` looks the node
+    /// key up again, `magicsock.go:4736-4755`).
+    #[tokio::test]
+    async fn a_source_is_learned_only_for_the_peer_its_disco_key_resolves_to() {
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let own = DiscoPrivateKey::random().public_key();
+        let shared = DiscoPrivateKey::random().public_key();
+        let node = |id: i64, disco| {
+            let mut node = node_with_keys(
+                disco,
+                NodePrivateKey::random().public_key(),
+                &format!("n{id}"),
+            );
+            node.id = id;
+            node.addresses = vec![format!("100.64.0.{id}/32").parse().unwrap()];
+            node.tailnet_address = TailnetAddress {
+                ipv4: format!("100.64.0.{id}/32").parse().unwrap(),
+                ipv6: format!("fd7a::{id}/128").parse().unwrap(),
+            };
+            node
+        };
+        let mut db = PeerDb::default();
+        let alone = db.upsert(&node(1, own));
+        let b = db.upsert(&node(2, shared));
+        let c = db.upsert(&node(3, shared));
+        let (elected, ..) = db.peer_by_known_disco_key(&shared).unwrap();
+        let other = if elected == b { c } else { b };
+        let peer_db = Arc::new(RwLock::new(Some(Arc::new(db))));
+        sock.set_netmap_endpoints(own, []);
+        sock.set_netmap_endpoints(shared, []);
+        let addr = |port| SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), port));
+
+        assert!(
+            !learn_source(&sock, &peer_db, other, addr(1)),
+            "data from this source would be attributed to the elected peer"
+        );
+        assert!(learn_source(&sock, &peer_db, elected, addr(2)));
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (learned_tx, mut learned) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_unattributed(
+            rx,
+            {
+                let (sock, peer_db) = (sock.clone(), peer_db.clone());
+                move |_packets: Vec<ts_packet::PacketMut>| {
+                    // The netmap drops the peer while its datagram is being decrypted.
+                    let mut db = PeerDb::clone(poisoned_read(&peer_db).as_ref().unwrap());
+                    db.retain(|id, _| id != alone);
+                    *poisoned_write(&peer_db) = Some(Arc::new(db));
+                    sock.retain_peers(&[shared].into_iter().collect());
+                    async move { vec![alone] }
+                }
+            },
+            {
+                let (sock, peer_db) = (sock.clone(), peer_db.clone());
+                move |peer, from| {
+                    learned_tx
+                        .send(learn_source(&sock, &peer_db, peer, from))
+                        .unwrap();
+                    async {}
+                }
+            },
+            shutdown,
+        ));
+        tx.send((addr(3), ts_packet::PacketMut::from(vec![1u8])))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), learned.recv())
+            .await
+            .unwrap();
+        assert_eq!(got, Some(false), "a removed peer is not learned");
+        assert!(!sock.learn_authenticated_source(own, addr(4)));
+        drop(tx);
+        task.await.unwrap();
     }
 
     #[tokio::test]
