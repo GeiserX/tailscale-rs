@@ -50,6 +50,9 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+
 jobs:
   # Self-hosted Linux/X64 build/test/lint lane (runs on the maintainer's own runner, not paid
   # GitHub-hosted minutes). The inherited `build_test`/`arch_independent` matrices target OTHER
@@ -438,7 +441,7 @@ jobs:
         name: Install cargo-workspaces
         run: command -v cargo-workspaces || cargo binstall --no-confirm cargo-workspaces
       - name: Check for unused dependencies (cargo machete)
-        uses: bnjbvr/cargo-machete@main
+        uses: bnjbvr/cargo-machete@679a7de36f4215f0c03343a5fffc7aa54a307fdb # main
         with:
           args: "--with-metadata"
       - name: Dependency audit (cargo deny)
