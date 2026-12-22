@@ -2949,7 +2949,7 @@ impl MagicSock {
             // Another handshake already owns `(from, vni)`: Go leaves both alone and discards the
             // challenge (`relaymanager.go:625-631`), since a ping or pong from there could then
             // belong to either.
-            if relay.bound_elsewhere(from, vni, key) {
+            if relay.bound_elsewhere(from, vni, key, Instant::now()) {
                 tracing::debug!(%from, vni, "dropping relay challenge: source bound to another handshake");
                 return Ok(());
             }
@@ -3017,7 +3017,7 @@ impl MagicSock {
         let (known, ping_back) = {
             let relay = lock(&self.relay_paths);
             (
-                relay.knows(&sender, from, vni),
+                relay.knows(&sender, from, vni, Instant::now()),
                 relay.handshake_bound_to(&sender, from, vni),
             )
         };
@@ -3044,6 +3044,10 @@ impl MagicSock {
         }
 
         m.disco_ping_recv.inc();
+        // A ping the peer sealed, from a node key bound to it, is verified activity on this relay
+        // path: it keeps a receive-only path alive, as the relay server keeps the binding alive
+        // on the disco traffic it forwards (`net/udprelay/server.go:785-798`).
+        lock(&self.relay_paths).renew(&sender, from, vni, Instant::now());
         let pong = disco::seal_pong(&self.our_disco, &sender, tx_id, from)?;
         let wire = disco::geneve_encap_disco(vni, false, &pong);
         // Refused under only-tcp-443 like every other UDP send, and then `disco_pong_sent` — which
@@ -6580,6 +6584,126 @@ mod tests {
         );
     }
 
+    /// Offer `ep` from `fx`'s peer and return the generation of the bind it starts.
+    async fn offer_custom(
+        a: &MagicSock,
+        fx: &RelayFixture,
+        us: &DiscoPrivateKey,
+        sends: &mut RelaySendTapRx,
+        ep: RelayServerEndpoint,
+    ) -> u32 {
+        let mut offer = disco::seal_call_me_maybe_via(&fx.peer, &us.public_key(), &ep).unwrap();
+        a.handle_relayed_disco(&mut offer, derp_src()).await;
+        let (to, wire) = sends.try_recv().expect("a bind message must be sent");
+        assert_eq!(to, fx.addr);
+        let mut bind = expect_relay_frame(&wire, fx.vni, true);
+        match disco::open(&fx.server, &mut bind).unwrap() {
+            Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+            other => panic!("expected a bind message, got {other:?}"),
+        }
+    }
+
+    /// Codex review Major (round 3): a relay path kept only for receiving stays alive while the
+    /// peer's relayed pings through it keep arriving, as the relay server keeps a binding alive on
+    /// the disco traffic it forwards (`net/udprelay/server.go:785-798`). Data lookups do not
+    /// extend it, so after a stretch of pings only the next data datagram still gets through, and
+    /// a path left truly idle goes. Before the fix only a data lookup extended it, so a peer that
+    /// only pinged for longer than the idle lifetime lost its data path.
+    #[tokio::test]
+    async fn a_receive_only_relay_path_lives_on_the_peers_pings() {
+        let us = DiscoPrivateKey::random();
+        let fx_a = RelayFixture::new(0x71);
+        let peer = fx_a.peer.public_key();
+        let (a, mut sends) = relay_client(&us).await;
+        confirm_relay_path(&a, &fx_a, &us, &mut sends).await;
+        measure_relay(&a, &fx_a, 0xA1, Duration::ZERO);
+        while sends.try_recv().is_ok() {}
+
+        let fx_b = other_server(&fx_a, 0x72, 41646);
+        let idle = Duration::from_millis(400);
+        let mut ep = fx_b.endpoint(us.public_key());
+        ep.lamport_id = 9;
+        ep.steady_state_lifetime = idle;
+        let generation = offer_custom(&a, &fx_b, &us, &mut sends, ep).await;
+        finish_handshake(&a, &fx_b, &us, &mut sends, generation).await;
+        assert_eq!(
+            a.relay_path(&peer),
+            Some((fx_a.addr, fx_a.vni)),
+            "we send through A"
+        );
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, Some(peer));
+
+        // Twice the idle lifetime of pings only, through B.
+        for i in 0..8u8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut ping =
+                disco::seal_ping(&fx_b.peer, fx_b.peer_node, &us.public_key(), [i; 12]).unwrap();
+            a.handle_relay_disco(&mut ping, fx_b.addr, fx_b.vni, false)
+                .await;
+        }
+        assert_eq!(
+            relayed_data_from(&a, fx_b.addr, fx_b.vni).await,
+            Some(peer),
+            "the peer's pings kept B alive"
+        );
+
+        // Truly idle: no pings, and data lookups do not count.
+        tokio::time::sleep(idle + Duration::from_millis(100)).await;
+        assert_eq!(relayed_data_from(&a, fx_b.addr, fx_b.vni).await, None);
+    }
+
+    /// Codex review Major (round 3): a bind that timed out no longer owns its relay address and
+    /// VNI. Go frees that slot at the handshake deadline (`relaymanager.go:722-730,1028-1031`), so
+    /// a relay server restarted at the same address with a new key, handing the same VNI to
+    /// another peer, can complete that peer's handshake. Before the deadline the slot stays the
+    /// first bind's, and the first peer's endpoint is not removed either way. Before the fix the
+    /// expired bind kept the slot for good.
+    #[tokio::test]
+    async fn an_expired_bind_frees_its_source_and_vni_for_another_peer() {
+        let us = DiscoPrivateKey::random();
+        let (a, mut sends) = relay_client(&us).await;
+        let fx_x = RelayFixture::new(0x73);
+        let mut ep = fx_x.endpoint(us.public_key());
+        ep.bind_lifetime = Duration::from_millis(200);
+        let generation = offer_custom(&a, &fx_x, &us, &mut sends, ep).await;
+        let mut challenge = fx_x.challenge(us.public_key(), fx_x.vni, generation, 0);
+        a.handle_relay_disco(&mut challenge, fx_x.addr, fx_x.vni, true)
+            .await;
+        assert!(sends.try_recv().is_ok(), "X's challenge is answered");
+        while sends.try_recv().is_ok() {}
+
+        // The relay restarts at the same address with a new key and gives the VNI to peer Y.
+        let fx_y = RelayFixture {
+            server: DiscoPrivateKey::random(),
+            peer: DiscoPrivateKey::random(),
+            peer_node: ts_keys::NodePrivateKey::random().public_key(),
+            addr: fx_x.addr,
+            vni: fx_x.vni,
+        };
+        let generation = offer_endpoint(&a, &fx_y, &us, &mut sends, 1).await;
+        let mut challenge = fx_y.challenge(us.public_key(), fx_y.vni, generation, 1);
+        a.handle_relay_disco(&mut challenge, fx_y.addr, fx_y.vni, true)
+            .await;
+        assert!(
+            sends.try_recv().is_err(),
+            "while X's bind runs, its source and VNI are X's"
+        );
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut challenge = fx_y.challenge(us.public_key(), fx_y.vni, generation, 2);
+        a.handle_relay_disco(&mut challenge, fx_y.addr, fx_y.vni, true)
+            .await;
+        let (to, wire) = sends
+            .try_recv()
+            .expect("after X's deadline, Y's challenge is answered");
+        assert_eq!(to, fx_y.addr);
+        expect_relay_frame(&wire, fx_y.vni, true);
+        assert!(
+            lock(&a.relay_paths).get(&fx_x.peer.public_key()).is_some(),
+            "X's endpoint is not removed"
+        );
+    }
+
     /// End-to-end peer relay: a `CallMeMaybeVia` over DERP, the 3-way bind handshake with the
     /// relay server, a relayed ping/pong with the peer, and then WireGuard data taking the relay
     /// path — asserted on the exact bytes this node puts on the wire at every step.
@@ -7391,7 +7515,7 @@ mod tests {
             "the refresh pong confirms the path it answers, whatever address it arrived from"
         );
         {
-            let mut relay = lock(&a.relay_paths);
+            let relay = lock(&a.relay_paths);
             assert_eq!(
                 relay.peer_for_addr(observed, fx.vni, Instant::now()),
                 Some(peer_pub),
@@ -7475,7 +7599,7 @@ mod tests {
             .await;
         assert_eq!(a.relay_path(&peer_pub), None, "it confirms nothing either");
         {
-            let mut relay = lock(&a.relay_paths);
+            let relay = lock(&a.relay_paths);
             assert_eq!(relay.peer_for_addr(imposter, fx.vni, Instant::now()), None);
             assert_eq!(relay.peer_for_addr(fx.addr, fx.vni, Instant::now()), None);
         }
@@ -7634,7 +7758,7 @@ mod tests {
             a.handle_relay_disco(&mut pong, observed, fx.vni, false)
                 .await;
 
-            let mut relay = lock(&a.relay_paths);
+            let relay = lock(&a.relay_paths);
             assert_eq!(
                 relay.peer_for_addr(observed, fx.vni, Instant::now()),
                 Some(peer),
@@ -8247,7 +8371,7 @@ mod tests {
             Some((fx.addr, fx.vni)),
             "a slower rival must not take over the path"
         );
-        let mut relay = lock(&a.relay_paths);
+        let relay = lock(&a.relay_paths);
         assert_eq!(
             relay.peer_for_addr(incumbent_src, fx.vni, Instant::now()),
             Some(peer),
@@ -8311,7 +8435,7 @@ mod tests {
             "a relayed pong that matched an outstanding ping is solicited"
         );
         assert_eq!(a.relay_path(&peer), Some((rival, fx.vni)));
-        let mut relay = lock(&a.relay_paths);
+        let relay = lock(&a.relay_paths);
         assert_eq!(
             relay.peer_for_addr(rival, fx.vni, Instant::now()),
             Some(peer)

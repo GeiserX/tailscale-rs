@@ -700,23 +700,38 @@ impl RelayPaths {
     /// Whether `peer` has any relay path on `vni`, or `(from, vni)` already attributes to it. A
     /// relayed ping is answered only then: this fork's bound on the pongs an unknown sender can
     /// draw (Go pongs every relayed ping, `relaymanager.go:637-648`).
-    pub(crate) fn knows(&self, peer: &DiscoPublicKey, from: SocketAddr, vni: u32) -> bool {
+    pub(crate) fn knows(
+        &self,
+        peer: &DiscoPublicKey,
+        from: SocketAddr,
+        vni: u32,
+        now: Instant,
+    ) -> bool {
         self.paths_of(peer).any(|p| p.endpoint.vni == vni)
-            || self
-                .by_addr_vni
-                .get(&(from, vni))
-                .is_some_and(|a| a.peer == *peer)
+            || self.peer_for_addr(from, vni, now) == Some(*peer)
     }
 
-    /// Whether a handshake other than `key` is already bound to `(from, vni)`. Go then leaves both
-    /// alone and discards the challenge (`relaymanager.go:625-631`).
-    pub(crate) fn bound_elsewhere(&self, from: SocketAddr, vni: u32, key: PathKey) -> bool {
+    /// Whether a running handshake other than `key` is already bound to `(from, vni)`. Go then
+    /// leaves both alone and discards the challenge (`relaymanager.go:625-631`).
+    ///
+    /// Only a bind inside its deadline owns the slot: Go frees `(source, VNI)` when the handshake
+    /// times out (`relaymanager.go:722-730,1028-1031`), even though the endpoint itself may stay
+    /// around. Without that, a relay server that restarts at the same address and hands the same
+    /// VNI to another peer could never complete that peer's handshake.
+    pub(crate) fn bound_elsewhere(
+        &self,
+        from: SocketAddr,
+        vni: u32,
+        key: PathKey,
+        now: Instant,
+    ) -> bool {
         self.by_peer
             .values()
             .chain(self.candidates.values().flatten())
             .any(|p| {
                 p.key() != key
                     && p.endpoint.vni == vni
+                    && p.bind_running(now)
                     && p.binding() == RelayBinding::Handshake(from)
             })
     }
@@ -826,26 +841,51 @@ impl RelayPaths {
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.
     ///
-    /// A receive-only entry (see [`Attribution::receive_only`]) is dropped once it has gone
-    /// `idle` without data, and each datagram it attributes keeps it for another `idle`. Go needs
-    /// no such entry: it hands an unknown source to WireGuard, which names the peer
+    /// A receive-only entry (see [`Attribution::receive_only`]) counts until it has gone `idle`
+    /// without verified activity from the peer (see [`renew`](Self::renew)). Go needs no such
+    /// entry: it hands an unknown source to WireGuard, which names the peer
     /// (`wgengine/magicsock/magicsock.go:1984-2004`). This receive path drops an unknown source,
     /// so it must remember every relay path the peer may send through.
+    ///
+    /// A lookup never extends an entry: the datagram it attributes has not been through
+    /// WireGuard yet, so anyone able to send from the relay's address could keep it alive.
     pub(crate) fn peer_for_addr(
-        &mut self,
+        &self,
         addr: SocketAddr,
         vni: u32,
         now: Instant,
     ) -> Option<DiscoPublicKey> {
-        let entry = self.by_addr_vni.get_mut(&(addr, vni))?;
+        let entry = self.by_addr_vni.get(&(addr, vni))?;
+        match entry.receive_only {
+            Some(r) if now >= r.until => None,
+            _ => Some(entry.peer),
+        }
+    }
+
+    /// `peer` was just verified active on `(addr, vni)`: a relayed ping it sealed arrived there.
+    /// Keep a receive-only entry on that exact address and VNI for another `idle`, as a relay
+    /// server keeps a binding alive on the disco traffic it forwards
+    /// (`net/udprelay/server.go:785-798`). An entry that already lapsed is dropped instead.
+    pub(crate) fn renew(
+        &mut self,
+        peer: &DiscoPublicKey,
+        addr: SocketAddr,
+        vni: u32,
+        now: Instant,
+    ) {
+        let Some(entry) = self.by_addr_vni.get_mut(&(addr, vni)) else {
+            return;
+        };
+        if entry.peer != *peer {
+            return;
+        }
         if let Some(r) = &mut entry.receive_only {
             if now >= r.until {
                 self.by_addr_vni.remove(&(addr, vni));
-                return None;
+            } else {
+                r.until = now + r.idle;
             }
-            r.until = now + r.idle;
         }
-        Some(entry.peer)
     }
 
     /// Mutable access to a peer's relay path in use.
@@ -952,6 +992,9 @@ impl RelayPaths {
     /// Keep at most [`MAX_RELAY_CANDIDATES`] receive-only relay servers for `peer`, dropping the
     /// ones nearest to expiry first.
     fn cap_receive_only(&mut self, peer: &DiscoPublicKey) {
+        let now = Instant::now();
+        self.by_addr_vni
+            .retain(|_, a| a.peer != *peer || a.receive_only.is_none_or(|r| now < r.until));
         let mut servers: Vec<(Instant, DiscoPublicKey)> = Vec::new();
         for a in self.by_addr_vni.values() {
             if a.peer == *peer
@@ -1729,11 +1772,13 @@ mod tests {
         assert!(paths.is_current(&peer, ka));
     }
 
-    /// A confirmed relay path this node does not send through still attributes inbound data, as
-    /// long as data keeps arriving on it; it goes after its idle lifetime, on a rebind, and with
-    /// the peer, and at most [`MAX_RELAY_CANDIDATES`] relay servers are kept per peer.
+    /// A confirmed relay path this node does not send through still attributes inbound data while
+    /// the peer is verifiably active on it. A lookup alone never extends it; [`RelayPaths::renew`]
+    /// does, for that peer on that exact address and VNI. It goes after its idle lifetime, on a
+    /// rebind, and with the peer, and at most [`MAX_RELAY_CANDIDATES`] relay servers are kept per
+    /// peer.
     #[test]
-    fn receive_only_attribution_lives_while_data_arrives() {
+    fn receive_only_attribution_lives_while_the_peer_is_active() {
         let peer = key(2);
         let mut paths = RelayPaths::default();
         let addr: SocketAddr = "192.0.2.11:41641".parse().unwrap();
@@ -1743,15 +1788,33 @@ mod tests {
         assert_eq!(paths.peer_for_addr(addr, 8, now + idle / 2), Some(peer));
         assert_eq!(
             paths.peer_for_addr(addr, 8, now + idle),
-            Some(peer),
-            "each datagram pushes the idle deadline"
-        );
-        assert_eq!(
-            paths.peer_for_addr(addr, 8, now + idle * 3),
             None,
-            "idle too long"
+            "a lookup does not extend it"
         );
-        assert!(paths.by_addr_vni.is_empty());
+
+        paths.renew(&key(3), addr, 8, now + idle / 2);
+        assert_eq!(
+            paths.peer_for_addr(addr, 8, now + idle),
+            None,
+            "another peer's activity"
+        );
+        paths.renew(&peer, addr, 9, now + idle / 2);
+        assert_eq!(
+            paths.peer_for_addr(addr, 8, now + idle),
+            None,
+            "another VNI"
+        );
+        paths.renew(&peer, addr, 8, now + idle / 2);
+        assert_eq!(
+            paths.peer_for_addr(addr, 8, now + idle),
+            Some(peer),
+            "verified activity extends it"
+        );
+        paths.renew(&peer, addr, 8, now + idle * 3);
+        assert!(
+            paths.by_addr_vni.is_empty(),
+            "renewing a lapsed entry drops it"
+        );
 
         for s in 0..=MAX_RELAY_CANDIDATES as u8 {
             let a = SocketAddr::from(([192, 0, 2, 20 + s], 41641));
