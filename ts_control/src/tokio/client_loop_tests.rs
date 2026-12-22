@@ -4007,3 +4007,69 @@ async fn register_and_both_map_requests_declare_the_hybrid_release() {
         assert_eq!(body["Hostinfo"]["GoVersion"], "go1.27.4", "{name}");
     }
 }
+
+/// A hosted-services change that leaves `ServicesHash` as it was sends no update: Go sends the
+/// Hostinfo only when the hash changes (`ipn/ipnlocal/serve.go:1884-1891`). A register and a
+/// drop that both land before the loop wakes are one such change.
+#[tokio::test(start_paused = true)]
+async fn a_hosted_services_change_with_the_same_hash_sends_no_update() {
+    let setup = Setup::default();
+    let hosted = setup.config.hosted_services.clone();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    drop(client.next_update().await);
+
+    drop(hosted.register("svc:samba", 445).expect("register 445"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        drain(&mut client),
+        Vec::<String>::new(),
+        "an unchanged ServicesHash must not send a map update"
+    );
+
+    // A change that moves the hash still sends it.
+    let _guard = hosted.register("svc:samba", 445).expect("register 445");
+    let (update, _) = client.next_update().await;
+    assert_ne!(
+        update["Hostinfo"]["ServicesHash"].as_str().unwrap_or(""),
+        ""
+    );
+}
+
+/// The hosted services go A, then B, then back to A while an update is in flight, then to B
+/// again. Every update carries the hash the loop recorded for it, the return to A is not lost,
+/// and the final B is sent: the dedup compares with what control was last sent, not with the
+/// last change seen (Go `ipn/ipnlocal/serve.go:1884-1891` compares with `hi.ServicesHash`).
+#[tokio::test(start_paused = true)]
+async fn services_hash_changes_during_an_update_in_flight_all_reach_control() {
+    let setup = Setup::default();
+    let cfg_ref = setup.config.clone();
+    let hosted = setup.config.hosted_services.clone();
+    let mut client = start_with(setup, |_| FakeControl {
+        update_delay: Some(Duration::from_secs(5)),
+        ..FakeControl::with_keep_alives()
+    });
+    let hash = || crate::services_hash(&cfg_ref.advertised_vip_services());
+    let sent = |update: &serde_json::Value| {
+        update["Hostinfo"]["ServicesHash"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (initial, _) = client.next_update().await;
+    assert_eq!(sent(&initial), "");
+
+    let guard = hosted.register("svc:samba", 445).expect("register 445");
+    let hash_b = hash();
+    let (to_b, _) = client.next_update().await;
+    assert_eq!(sent(&to_b), hash_b);
+    // B is in flight for 5 s; the services go back to A meanwhile.
+    drop(guard);
+    let (back_to_a, _) = client.next_update().await;
+    assert_eq!(sent(&back_to_a), "", "the return to A reaches control");
+
+    let _guard = hosted
+        .register("svc:samba", 445)
+        .expect("register 445 again");
+    let (b_again, _) = client.next_update().await;
+    assert_eq!(sent(&b_again), hash_b, "B again reaches control");
+}
