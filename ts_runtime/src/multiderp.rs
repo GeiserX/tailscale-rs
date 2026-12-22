@@ -685,6 +685,14 @@ impl Multiderp {
         )
     }
 
+    /// The short region code (e.g. `"nyc"`, `"lhr"`) for DERP region `id` from the last DERP map,
+    /// as Go's `Conn.derpRegionCodeLocked` reports in `PingResult.DERPRegionCode`
+    /// (`wgengine/magicsock/magicsock.go:1239-1241`).
+    #[message]
+    pub fn region_code(&self, id: RegionId) -> Option<String> {
+        self.regions.get(&id).map(|reg| reg.info.code.clone())
+    }
+
     /// v4 STUN server addresses from the current derp map, for leak-safe single-socket STUN.
     /// Only FixedAddr v4 STUN nodes are returned; UseDns nodes are skipped (resolving them
     /// would be a second egress / DNS-leak path). May be empty (then we fall back to pong-harvest).

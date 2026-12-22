@@ -398,6 +398,111 @@ pub enum RelayedDisco {
     },
 }
 
+/// The UDP answer to an on-demand disco ping ([`MagicSock::ping_udp_now`]): either a direct
+/// endpoint or a confirmed peer relay (`ip:port` + VNI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoUdpPong {
+    /// Answered on a direct UDP path.
+    Direct {
+        /// The peer UDP endpoint that answered.
+        endpoint: SocketAddr,
+        /// Measured round-trip time.
+        latency: Duration,
+    },
+    /// Answered through a confirmed peer relay (Geneve-encapsulated).
+    PeerRelay {
+        /// The relay server UDP endpoint that answered.
+        endpoint: SocketAddr,
+        /// The relay VNI.
+        vni: u32,
+        /// Measured round-trip time.
+        latency: Duration,
+    },
+}
+
+/// One in-flight on-demand disco ping sent over DERP ([`MagicSock::start_derp_ping`]).
+struct PendingDerpPing {
+    token: u64,
+    peer: DiscoPublicKey,
+    region_id: u32,
+    sent_at: Instant,
+    tx: oneshot::Sender<Duration>,
+}
+
+type DerpWaiterMap = Mutex<HashMap<disco::TxId, PendingDerpPing>>;
+type UdpWaiterEntry = (
+    u64,
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedSender<DiscoUdpPong>,
+);
+type UdpWaiterMap = Mutex<HashMap<disco::TxId, UdpWaiterEntry>>;
+
+/// Waiter for an on-demand disco ping sent over DERP ([`MagicSock::start_derp_ping`]).
+///
+/// Holds a [`std::sync::Weak`] reference to the socket's waiter table so dropping [`MagicSock`]
+/// immediately drops all pending senders and wakes every waiter. Dropping this handle removes
+/// only its own registration token, so a later registration under the same key is never evicted.
+pub struct DerpPingWaiter {
+    waiters: std::sync::Weak<DerpWaiterMap>,
+    count: std::sync::Weak<std::sync::atomic::AtomicUsize>,
+    tx_id: disco::TxId,
+    token: u64,
+    rx: oneshot::Receiver<Duration>,
+}
+
+impl DerpPingWaiter {
+    /// Await the matching DERP pong, bounded by `timeout`. Returns `Some(rtt)` if the pong
+    /// arrived, or `None` on timeout or if the socket was dropped.
+    pub async fn wait(mut self, timeout: Duration) -> Option<Duration> {
+        match tokio::time::timeout(timeout, &mut self.rx).await {
+            Ok(Ok(rtt)) => Some(rtt),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for DerpPingWaiter {
+    fn drop(&mut self) {
+        if let Some(waiters) = self.waiters.upgrade() {
+            let mut map = lock(&waiters);
+            let removed = matches!(map.get(&self.tx_id), Some(p) if p.token == self.token)
+                && map.remove(&self.tx_id).is_some();
+            drop(map);
+            if removed && let Some(count) = self.count.upgrade() {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Removes all waiters of one [`MagicSock::ping_udp_now`] call when that call ends.
+struct UdpPingWaiterGuard<'a> {
+    waiters: &'a UdpWaiterMap,
+    count: &'a std::sync::atomic::AtomicUsize,
+    entries: Vec<(disco::TxId, u64)>,
+}
+
+impl Drop for UdpPingWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut map = lock(self.waiters);
+        let mut removed = 0usize;
+        for (tx_id, token) in &self.entries {
+            if matches!(map.get(tx_id), Some((t, _, _)) if t == token)
+                && map.remove(tx_id).is_some()
+            {
+                removed += 1;
+            }
+        }
+        drop(map);
+        if removed > 0 {
+            self.count.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Removes the waiter of one [`MagicSock::ping_now`] when that call ends, however it ends.
 struct PingWaiter<'a> {
     waiters: &'a Mutex<HashMap<disco::TxId, oneshot::Sender<Duration>>>,
@@ -615,6 +720,17 @@ pub struct MagicSock {
     /// waiter dropping its end — a stale entry is harmlessly overwritten/ignored. Locked disjointly
     /// from `paths`/`addr_to_disco`/`reflexive`/`stun_in_flight` — never nested with them.
     ping_waiters: Arc<Mutex<HashMap<disco::TxId, oneshot::Sender<Duration>>>>,
+    /// Multi-path UDP waiters for [`ping_udp_now`](Self::ping_udp_now) (direct candidates +
+    /// trusted peer relay). Guarded by `udp_ping_waiter_count` so normal pongs take no lock.
+    udp_ping_waiters: Arc<UdpWaiterMap>,
+    udp_ping_waiter_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Waiters for on-demand disco pings relayed over DERP ([`start_derp_ping`](Self::start_derp_ping)),
+    /// woken by [`handle_relayed_disco`](Self::handle_relayed_disco) when the matching pong returns
+    /// on the same DERP region. Guarded by `derp_ping_waiter_count` so unsolicited pongs take no
+    /// lock. Locked disjointly from `paths`/`ping_waiters`.
+    derp_ping_waiters: Arc<DerpWaiterMap>,
+    derp_ping_waiter_count: Arc<std::sync::atomic::AtomicUsize>,
+    next_waiter_token: std::sync::atomic::AtomicU64,
     /// Per-peer **peer-relay** paths: a relay `addr:port` + VNI that a `CallMeMaybeVia` advertised
     /// and the bind handshake confirmed. See [`crate::relay`].
     ///
@@ -759,6 +875,11 @@ impl MagicSock {
             silent_disco: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
+            udp_ping_waiters: Default::default(),
+            udp_ping_waiter_count: Default::default(),
+            derp_ping_waiters: Default::default(),
+            derp_ping_waiter_count: Default::default(),
+            next_waiter_token: std::sync::atomic::AtomicU64::new(1),
             relay_paths: Default::default(),
             handshake_generation: std::sync::atomic::AtomicU32::new(0),
             relay_manager: Default::default(),
@@ -2322,6 +2443,191 @@ impl MagicSock {
         lock(&self.ping_waiters).is_empty()
     }
 
+    /// Whether `peer` currently has a trusted confirmed peer-relay path.
+    pub fn has_trusted_peer_relay(&self, peer: &DiscoPublicKey) -> bool {
+        lock(&self.relay_paths)
+            .get(peer)
+            .and_then(|p| p.usable(Instant::now()))
+            .is_some()
+    }
+
+    /// On-demand UDP disco ping matching Go `endpoint.discoPing` (`endpoint.go:1073-1102`):
+    ///
+    /// - If `peer` has a trusted direct path, pings that path only.
+    /// - Otherwise, pings `peer`'s trusted peer relay (if any) AND every known direct candidate,
+    ///   returning whichever answers first.
+    ///
+    /// Returns `Ok(None)` if no UDP path exists or no pong arrives within `timeout`. All waiter
+    /// entries are removed on exit, timeout, or cancellation.
+    pub async fn ping_udp_now(
+        &self,
+        peer: &DiscoPublicKey,
+        timeout: Duration,
+    ) -> Result<Option<DiscoUdpPong>, Error> {
+        let now = Instant::now();
+        let mut direct_targets: Vec<(disco::TxId, SocketAddr)> = Vec::new();
+        let mut relay_target: Option<(disco::TxId, SocketAddr, u32)> = None;
+
+        // 1. Check trusted direct path vs all direct candidates.
+        let trusted_direct = {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(peer) {
+                pp.note_active(now);
+                if let Some(best) = pp.best_addr(now) {
+                    let tx_id = disco::random_tx_id();
+                    pp.note_ping_sent(tx_id, best, now);
+                    direct_targets.push((tx_id, best));
+                    true
+                } else {
+                    for addr in pp.candidate_addrs() {
+                        let tx_id = disco::random_tx_id();
+                        pp.note_ping_sent(tx_id, addr, now);
+                        direct_targets.push((tx_id, addr));
+                    }
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        // 2. When there is no trusted direct path, also ping a trusted confirmed peer relay
+        //    (Go `endpoint.go:1076-1096`).
+        if !trusted_direct {
+            let mut relay = lock(&self.relay_paths);
+            if let Some(path) = relay.get_mut(peer)
+                && let Some((addr, vni)) = path.usable(now)
+            {
+                let tx_id = disco::random_tx_id();
+                if path.note_ping_sent(tx_id, addr, now) {
+                    relay_target = Some((tx_id, addr, vni));
+                }
+            }
+        }
+
+        if direct_targets.is_empty() && relay_target.is_none() {
+            return Ok(None);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut guard = UdpPingWaiterGuard {
+            waiters: &self.udp_ping_waiters,
+            count: &self.udp_ping_waiter_count,
+            entries: Vec::with_capacity(direct_targets.len() + usize::from(relay_target.is_some())),
+        };
+        {
+            let mut map = lock(&self.udp_ping_waiters);
+            for &(tx_id, addr) in &direct_targets {
+                let token = self.next_waiter_token.fetch_add(1, Ordering::Relaxed);
+                if map.insert(tx_id, (token, addr, tx.clone())).is_none() {
+                    self.udp_ping_waiter_count.fetch_add(1, Ordering::Relaxed);
+                }
+                guard.entries.push((tx_id, token));
+            }
+            if let Some((tx_id, addr, _)) = relay_target {
+                let token = self.next_waiter_token.fetch_add(1, Ordering::Relaxed);
+                if map.insert(tx_id, (token, addr, tx.clone())).is_none() {
+                    self.udp_ping_waiter_count.fetch_add(1, Ordering::Relaxed);
+                }
+                guard.entries.push((tx_id, token));
+            }
+        }
+        drop(tx);
+
+        let mut sent_any = false;
+        for (tx_id, addr) in direct_targets {
+            let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
+            match self.send_udp(&wire, addr).await {
+                Ok(true) => {
+                    crate::metrics::metrics().disco_ping_sent.inc();
+                    sent_any = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(%addr, error = %e, "ping_udp_now direct candidate send failed");
+                }
+            }
+        }
+        if let Some((tx_id, addr, vni)) = relay_target {
+            let ping = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
+            let wire = disco::geneve_encap_disco(vni, false, &ping);
+            match self.send_relay_datagram(&wire, addr).await {
+                Ok(true) => {
+                    crate::metrics::metrics().disco_ping_sent.inc();
+                    sent_any = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(%addr, vni, error = %e, "ping_udp_now peer-relay send failed");
+                }
+            }
+        }
+        if !sent_any {
+            return Ok(None);
+        }
+
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(pong)) => Ok(Some(pong)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Seal an on-demand disco ping to `peer` for delivery over DERP region `region_id`, and
+    /// register its waiter before the caller sends it (Go `endpoint.startDiscoPingLocked` for a
+    /// DERP address, `wgengine/magicsock/endpoint.go:1069-1071, 1361-1425`).
+    ///
+    /// The returned [`DerpPingWaiter`] removes the entry on drop, whether answered, timed out, or
+    /// cancelled, and wakes immediately if this [`MagicSock`] is dropped.
+    pub fn start_derp_ping(
+        &self,
+        peer: &DiscoPublicKey,
+        region_id: u32,
+    ) -> Result<(Vec<u8>, DerpPingWaiter), Error> {
+        let now = Instant::now();
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(pp) = paths.get_mut(peer) {
+                pp.note_active(now);
+            }
+        }
+        let tx_id = disco::random_tx_id();
+        let token = self.next_waiter_token.fetch_add(1, Ordering::Relaxed);
+        let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = lock(&self.derp_ping_waiters);
+            if map
+                .insert(
+                    tx_id,
+                    PendingDerpPing {
+                        token,
+                        peer: *peer,
+                        region_id,
+                        sent_at: now,
+                        tx,
+                    },
+                )
+                .is_none()
+            {
+                self.derp_ping_waiter_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let waiter = DerpPingWaiter {
+            waiters: Arc::downgrade(&self.derp_ping_waiters),
+            count: Arc::downgrade(&self.derp_ping_waiter_count),
+            tx_id,
+            token,
+            rx,
+        };
+        Ok((wire, waiter))
+    }
+
+    /// Whether the DERP on-demand-ping waiter registry is empty. Test-observability only.
+    #[doc(hidden)]
+    pub fn derp_ping_waiters_is_empty(&self) -> bool {
+        lock(&self.derp_ping_waiters).is_empty()
+    }
+
     /// The current best confirmed direct address for a peer, or `None` if there is no
     /// trusted direct path (caller must use DERP — never the host network).
     pub fn best_addr(&self, peer: &DiscoPublicKey) -> Option<SocketAddr> {
@@ -2929,6 +3235,44 @@ impl MagicSock {
                     .await;
                 RelayedDisco::Consumed
             }
+            Ok(Inbound::Pong { sender, tx_id, .. }) => {
+                crate::metrics::metrics().disco_pong_recv.inc();
+                // Fast path: skip verifier and lock when no on-demand DERP ping is waiting.
+                if self.derp_ping_waiter_count.load(Ordering::Relaxed) == 0 {
+                    return RelayedDisco::Consumed;
+                }
+                // Match against an in-flight on-demand DERP ping we sent (Go
+                // `endpoint.handlePongConnLocked` when `isDerp`, `endpoint.go:1956-2018`).
+                // Never touches `self.paths` (no path promotion or reflexive harvesting).
+                // Fail closed when no binding verifier is installed (matching `answer_derp_ping`).
+                let bound = match self.binding_verifier.as_ref() {
+                    Some(verify) => verify(&sender, Some(&src.node_key)),
+                    None => {
+                        self.warn_no_verifier_once();
+                        false
+                    }
+                };
+                if bound {
+                    let matched = {
+                        let mut waiters = lock(&self.derp_ping_waiters);
+                        match waiters.get(&tx_id) {
+                            Some(p) if p.peer == sender && p.region_id == src.region_id => {
+                                let removed = waiters.remove(&tx_id);
+                                if removed.is_some() {
+                                    self.derp_ping_waiter_count.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                removed
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(pending) = matched {
+                        let rtt = Instant::now().saturating_duration_since(pending.sent_at);
+                        let _ = pending.tx.send(rtt);
+                    }
+                }
+                RelayedDisco::Consumed
+            }
             Ok(other) => {
                 // A relayed Pong or a bind-handshake message: deliberately dropped (see the method
                 // docs). It was still a valid disco frame, so report it consumed and keep it off
@@ -3424,6 +3768,17 @@ impl MagicSock {
         let Some((to, latency)) = path.note_pong(tx_id, now) else {
             return;
         };
+        // Wake any on-demand `ping_udp_now` waiter waiting on this peer-relay ping.
+        if self.udp_ping_waiter_count.load(Ordering::Relaxed) > 0
+            && let Some((_, _, tx)) = lock(&self.udp_ping_waiters).remove(&tx_id)
+        {
+            self.udp_ping_waiter_count.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send(DiscoUdpPong::PeerRelay {
+                endpoint: to,
+                vni,
+                latency,
+            });
+        }
         // Solicited: we sent this ping and this is its answer. Counted before anything is asked
         // about the endpoint's state, exactly like the direct path counts it — the counter feeds
         // the direct-vs-relay-vs-DERP ratio, so a pong that arrives and matches must appear in it
@@ -4253,10 +4608,19 @@ impl MagicSock {
                 // Wake any on-demand `ping_now` waiter for this tx_id with the fresh RTT. Gated on
                 // `solicited` (a genuine match) and locked disjointly from `paths` above. The send
                 // can fail only if the waiter already timed out and dropped its receiver — harmless.
-                if let Some(rtt) = latency
-                    && let Some(waiter) = lock(&self.ping_waiters).remove(&tx_id)
-                {
-                    let _ = waiter.send(rtt);
+                if let Some(rtt) = latency {
+                    if let Some(waiter) = lock(&self.ping_waiters).remove(&tx_id) {
+                        let _ = waiter.send(rtt);
+                    }
+                    if self.udp_ping_waiter_count.load(Ordering::Relaxed) > 0
+                        && let Some((_, endpoint, tx)) = lock(&self.udp_ping_waiters).remove(&tx_id)
+                    {
+                        self.udp_ping_waiter_count.fetch_sub(1, Ordering::Relaxed);
+                        let _ = tx.send(DiscoUdpPong::Direct {
+                            endpoint,
+                            latency: rtt,
+                        });
+                    }
                 }
                 // The peer echoed the address it saw our ping arrive from: that is our reflexive
                 // (STUN-equivalent) endpoint on this path. Harvesting it advertises it to control
@@ -11416,6 +11780,298 @@ mod tests {
             recv.handle_relayed_disco(&mut ping, src).await,
             RelayedDisco::Consumed
         );
+    }
+
+    /// On-demand disco ping over DERP (`start_derp_ping` + `handle_relayed_disco` Pong) measures
+    /// the round trip, rejects pongs from the wrong peer/region/node_key without consuming the
+    /// waiter, never promotes a direct path, and frees the waiter on answer, timeout, and cancel
+    /// (Go `endpoint.discoPing` / `handlePongConnLocked`, `endpoint.go:1069-1071, 1956-2018`).
+    #[tokio::test]
+    async fn derp_disco_ping_round_trip_rejects_mismatches_and_frees_waiters() {
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = ts_keys::NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = ts_keys::NodePrivateKey::random().public_key();
+        let c_disco = DiscoPrivateKey::random();
+        let c_node = ts_keys::NodePrivateKey::random().public_key();
+
+        let b_pub = b_disco.public_key();
+        let a = Arc::new(
+            MagicSock::bind(localhost(), a_disco.clone(), a_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(move |d, n| *d == b_pub && n == Some(&b_node))),
+        );
+        let b = Arc::new(
+            MagicSock::bind(localhost(), b_disco.clone(), b_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all()),
+        );
+
+        let (mut wire, waiter) = a.start_derp_ping(&b_pub, 7).unwrap();
+        assert!(!a.derp_ping_waiters_is_empty());
+
+        // B answers the DERP ping with a DERP pong.
+        let RelayedDisco::Reply {
+            to,
+            frame: pong_wire,
+        } = b
+            .handle_relayed_disco(
+                &mut wire,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 7,
+                },
+            )
+            .await
+        else {
+            panic!("B must answer A's relayed ping");
+        };
+        assert_eq!(to, a_node);
+
+        // Wrong region does not consume the waiter.
+        let mut wrong_region = pong_wire.clone();
+        assert_eq!(
+            a.handle_relayed_disco(
+                &mut wrong_region,
+                DerpSource {
+                    node_key: b_node,
+                    region_id: 9,
+                },
+            )
+            .await,
+            RelayedDisco::Consumed
+        );
+        assert!(!a.derp_ping_waiters_is_empty());
+
+        // Wrong DERP node_key fails the binding verifier without consuming the waiter.
+        let mut wrong_node = pong_wire.clone();
+        assert_eq!(
+            a.handle_relayed_disco(
+                &mut wrong_node,
+                DerpSource {
+                    node_key: c_node,
+                    region_id: 7,
+                },
+            )
+            .await,
+            RelayedDisco::Consumed
+        );
+        assert!(!a.derp_ping_waiters_is_empty());
+
+        // Matching pong wakes the waiter and frees it, without learning a direct path.
+        let mut matching = pong_wire;
+        assert_eq!(
+            a.handle_relayed_disco(
+                &mut matching,
+                DerpSource {
+                    node_key: b_node,
+                    region_id: 7,
+                },
+            )
+            .await,
+            RelayedDisco::Consumed
+        );
+        assert!(waiter.wait(Duration::from_secs(1)).await.is_some());
+        assert!(a.derp_ping_waiters_is_empty());
+        assert!(a.best_addr(&b_pub).is_none());
+
+        // Timeout frees the waiter.
+        let (_wire2, waiter2) = a.start_derp_ping(&c_disco.public_key(), 3).unwrap();
+        assert!(!a.derp_ping_waiters_is_empty());
+        assert!(waiter2.wait(Duration::from_millis(20)).await.is_none());
+        assert!(a.derp_ping_waiters_is_empty());
+
+        // Drop / cancellation frees the waiter.
+        let (_wire3, waiter3) = a.start_derp_ping(&c_disco.public_key(), 3).unwrap();
+        assert!(!a.derp_ping_waiters_is_empty());
+        drop(waiter3);
+        assert!(a.derp_ping_waiters_is_empty());
+    }
+
+    /// Dropping `MagicSock` must immediately wake pending `DerpPingWaiter`s (with `None`)
+    /// rather than leaving them parked until their timeout because the waiter kept its own sender
+    /// alive via `Arc`.
+    #[tokio::test]
+    async fn derp_ping_waiter_wakes_immediately_when_sock_dropped() {
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = ts_keys::NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let a = MagicSock::bind(localhost(), a_disco, a_node).await.unwrap();
+        let (_wire, waiter) = a.start_derp_ping(&b_disco.public_key(), 1).unwrap();
+        drop(a);
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            waiter.wait(Duration::from_secs(60)),
+        )
+        .await
+        .expect("waiter must wake promptly when MagicSock is dropped");
+        assert!(res.is_none());
+    }
+
+    /// Minor: with no binding verifier installed, an inbound DERP pong must fail closed (never
+    /// wake a waiter).
+    #[tokio::test]
+    async fn derp_pong_without_verifier_fails_closed() {
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = ts_keys::NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+        let a = MagicSock::bind(localhost(), a_disco.clone(), a_node)
+            .await
+            .unwrap();
+        let b = MagicSock::bind(localhost(), b_disco.clone(), b_node)
+            .await
+            .unwrap()
+            .with_binding_verifier(allow_all());
+
+        let (mut wire, waiter) = a.start_derp_ping(&b_disco.public_key(), 7).unwrap();
+        let RelayedDisco::Reply { mut frame, .. } = b
+            .handle_relayed_disco(
+                &mut wire,
+                DerpSource {
+                    node_key: a_node,
+                    region_id: 7,
+                },
+            )
+            .await
+        else {
+            panic!("B must answer A's ping");
+        };
+        assert_eq!(
+            a.handle_relayed_disco(
+                &mut frame,
+                DerpSource {
+                    node_key: b_node,
+                    region_id: 7,
+                },
+            )
+            .await,
+            RelayedDisco::Consumed
+        );
+        assert!(
+            waiter.wait(Duration::from_millis(30)).await.is_none(),
+            "DERP pong without binding verifier must fail closed"
+        );
+    }
+
+    /// `ping_udp_now` pings ALL direct candidates when no path is trusted (so a dead first
+    /// candidate does not hide a live second candidate), and pings a trusted peer relay too
+    /// (Go `endpoint.discoPing`, `endpoint.go:1073-1102`).
+    #[tokio::test]
+    async fn ping_udp_now_pings_all_candidates_and_trusted_peer_relay() {
+        let a_disco = DiscoPrivateKey::random();
+        let a_node = ts_keys::NodePrivateKey::random().public_key();
+        let b_disco = DiscoPrivateKey::random();
+        let b_node = ts_keys::NodePrivateKey::random().public_key();
+
+        let a = Arc::new(
+            MagicSock::bind(localhost(), a_disco.clone(), a_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all()),
+        );
+        let b = Arc::new(
+            MagicSock::bind(localhost(), b_disco.clone(), b_node)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all()),
+        );
+
+        let dead = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        let b_addr = b.local_addr().unwrap();
+        // Put the dead address first, B's live address second.
+        a.add_peer_endpoints_unfiltered(b_disco.public_key(), [dead_addr, b_addr]);
+
+        let a_recv = Arc::clone(&a);
+        let b_recv = Arc::clone(&b);
+        let pump_b = tokio::spawn(async move {
+            drop(b_recv.recv_data().await);
+        });
+        let pump_a = tokio::spawn(async move {
+            drop(a_recv.recv_data().await);
+        });
+
+        let got = a
+            .ping_udp_now(&b_disco.public_key(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, Some(DiscoUdpPong::Direct { endpoint, .. }) if endpoint == b_addr),
+            "second live candidate must answer even when first candidate is dead: got {got:?}"
+        );
+        assert_eq!(a.udp_ping_waiter_count.load(Ordering::Relaxed), 0);
+        pump_b.abort();
+        pump_a.abort();
+
+        // Part 2: trusted peer relay is also probed when no direct path is trusted.
+        let our_disco = DiscoPrivateKey::random();
+        let fx = RelayFixture::new(0x0A_BC_DE);
+        let peer_pub = fx.peer.public_key();
+        let (rc, mut sends) = relay_client(&our_disco).await;
+
+        let mut frame = fx.call_me_maybe_via(our_disco.public_key());
+        assert_eq!(
+            rc.handle_relayed_disco(&mut frame, derp_src()).await,
+            RelayedDisco::Consumed
+        );
+        let (_, wire) = sends.try_recv().expect("bind");
+        let mut bind = expect_relay_frame(&wire, fx.vni, true);
+        let generation = match disco::open(&fx.server, &mut bind).unwrap() {
+            Inbound::BindUdpRelayEndpoint { common, .. } => common.generation,
+            other => panic!("expected bind, got {other:?}"),
+        };
+        let mut challenge = fx.challenge(our_disco.public_key(), fx.vni, generation, 0x33);
+        rc.handle_relay_disco(&mut challenge, fx.addr, fx.vni, true)
+            .await;
+        drop(sends.try_recv().expect("bind answer"));
+        let (_, ping_wire) = sends.try_recv().expect("initial relayed ping");
+        let mut init_ping = expect_relay_frame(&ping_wire, fx.vni, false);
+        let init_tx = match disco::open(&fx.peer, &mut init_ping).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected ping, got {other:?}"),
+        };
+        let mut init_pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), init_tx, fx.addr).unwrap();
+        rc.handle_relay_disco(&mut init_pong, fx.addr, fx.vni, false)
+            .await;
+        assert_eq!(rc.relay_path(&peer_pub), Some((fx.addr, fx.vni)));
+
+        let rc_ping = Arc::clone(&rc);
+        let ping_task = tokio::spawn(async move {
+            rc_ping
+                .ping_udp_now(&peer_pub, Duration::from_secs(2))
+                .await
+        });
+
+        let (to, ping_wire) = tokio::time::timeout(Duration::from_secs(1), sends.recv())
+            .await
+            .expect("relay ping sent")
+            .expect("channel open");
+        assert_eq!(to, fx.addr);
+        let mut rel_ping = expect_relay_frame(&ping_wire, fx.vni, false);
+        let rel_tx = match disco::open(&fx.peer, &mut rel_ping).unwrap() {
+            Inbound::Ping { tx_id, .. } => tx_id,
+            other => panic!("expected relayed ping, got {other:?}"),
+        };
+        let mut rel_pong =
+            disco::seal_pong(&fx.peer, &our_disco.public_key(), rel_tx, fx.addr).unwrap();
+        rc.handle_relay_disco(&mut rel_pong, fx.addr, fx.vni, false)
+            .await;
+
+        let got_relay = ping_task.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                got_relay,
+                Some(DiscoUdpPong::PeerRelay { endpoint, vni, .. })
+                    if endpoint == fx.addr && vni == fx.vni
+            ),
+            "trusted peer relay must answer ping_udp_now: got {got_relay:?}"
+        );
+        assert_eq!(rc.udp_ping_waiter_count.load(Ordering::Relaxed), 0);
     }
 
     // The STUN Binding-Success wire encoders are shared from `crate::stun::test_support` so there

@@ -728,6 +728,7 @@ impl Runtime {
                 peer_tracker: peer_tracker.downgrade(),
                 dataplane: dataplane.downgrade(),
                 direct: direct.downgrade(),
+                multiderp: multiderp.downgrade(),
                 netstack: netstack.clone(),
                 control: pinger_control.clone(),
             }));
@@ -1962,6 +1963,31 @@ impl Runtime {
             .map_err(Into::into)
     }
 
+    /// Ping `dst` using any Tailscale ping type (`Disco`, `Tsmp`, `Icmp`, `PeerApi`), matching Go's
+    /// `LocalBackend.Ping` (`ipn/ipnlocal/local.go:5046-5081`).
+    ///
+    /// Returns `Ok(PingResult)` (with [`PingResult::err`](ts_control::PingResult::err) set for
+    /// target-level answers like local IP, unknown peer, expired key, or PeerAPI HTTP failures),
+    /// or `Err` when the ping times out or fails before a result can be produced.
+    pub async fn ping(
+        &self,
+        dst: core::net::IpAddr,
+        ping_type: ts_control::PingType,
+        timeout: Duration,
+    ) -> Result<ts_control::PingResult, String> {
+        let control = Arc::new(std::sync::OnceLock::new());
+        drop(control.set(self.control.downgrade()));
+        let pinger = control_pinger::ControlPinger {
+            peer_tracker: self.peer_tracker.clone(),
+            dataplane: self.dataplane.downgrade(),
+            direct: self.direct.downgrade(),
+            multiderp: self.multiderp.downgrade(),
+            netstack: self.netstack.clone(),
+            control,
+        };
+        pinger.ping_with_timeout(dst, ping_type, timeout).await
+    }
+
     /// Send a disco ping to the peer holding tailnet IP `dst` **now** and await the pong, returning
     /// the fresh round-trip latency and the endpoint that answered, or `None` if no pong arrives
     /// within `timeout` (or the peer is unknown / has no disco key / no candidate path). This is the
@@ -1975,15 +2001,23 @@ impl Runtime {
         dst: core::net::IpAddr,
         timeout: Duration,
     ) -> Result<Option<(core::net::SocketAddr, Duration)>, Error> {
-        ping_disco(
-            &self.control.downgrade(),
-            &self.peer_tracker,
-            &self.dataplane.downgrade(),
-            &self.direct,
-            dst,
+        // Caller timeout covers the whole call including self/peer/route lookups.
+        match tokio::time::timeout(
             timeout,
+            ping_disco(
+                &self.control.downgrade(),
+                &self.peer_tracker,
+                &self.dataplane.downgrade(),
+                &self.direct,
+                dst,
+                timeout,
+            ),
         )
         .await
+        {
+            Ok(res) => res,
+            Err(_) => Ok(None),
+        }
     }
 
     /// The cached route-reachability report for routers that share a prefix (Go
@@ -2628,7 +2662,15 @@ async fn ping_disco(
         message_ty: None,
     })?;
     let own = match control.upgrade() {
-        Some(c) => c.ask(control_runner::SelfNode).await?,
+        Some(c) => {
+            // Use `WatchSelfNode` (synchronous subscribe, no spawned waiter) so caller timeout
+            // cancels the wait immediately without leaving a background task behind.
+            let mut rx = c.ask(control_runner::WatchSelfNode).await?;
+            rx.wait_for(|n| n.is_some())
+                .await
+                .ok()
+                .and_then(|n| n.clone())
+        }
         None => None,
     };
 
