@@ -262,14 +262,39 @@ impl Location {
     /// The location in a node's Hostinfo as control sent it ([`ts_control::NodeExtra::hostinfo`]),
     /// or `None` when there is no Hostinfo, no `Location` member, or it does not decode. Go reads
     /// `Hostinfo.Location().AsStruct()`, which is `nil` for an absent location.
+    ///
+    /// Decodes into owned strings, as Go does: a name with a JSON escape (`"Montr\u00e9al"`)
+    /// cannot borrow from the input, so the borrowed wire type would reject it. A `null` member
+    /// leaves its zero value, as Go's `encoding/json` does.
     pub fn from_hostinfo(hostinfo: Option<&str>) -> Option<Self> {
         #[derive(serde::Deserialize)]
-        struct OnlyLocation<'a> {
-            #[serde(rename = "Location", borrow, default)]
-            location: Option<ts_control_serde::Location<'a>>,
+        struct OnlyLocation {
+            #[serde(rename = "Location", default)]
+            location: Option<WireLocation>,
         }
-        let parsed: OnlyLocation<'_> = serde_json::from_str(hostinfo?).ok()?;
-        parsed.location.as_ref().map(Self::from)
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct WireLocation {
+            country: Option<String>,
+            country_code: Option<String>,
+            city: Option<String>,
+            city_code: Option<String>,
+            latitude: Option<f64>,
+            longitude: Option<f64>,
+            priority: Option<usize>,
+        }
+        let wire = serde_json::from_str::<OnlyLocation>(hostinfo?)
+            .ok()?
+            .location?;
+        Some(Self {
+            country: wire.country.unwrap_or_default(),
+            country_code: wire.country_code.unwrap_or_default(),
+            city: wire.city.unwrap_or_default(),
+            city_code: wire.city_code.unwrap_or_default(),
+            latitude: wire.latitude,
+            longitude: wire.longitude,
+            priority: wire.priority.unwrap_or_default(),
+        })
     }
 }
 
@@ -1181,6 +1206,33 @@ mod tests {
         // No Location member, or no Hostinfo: `None`, never a fabricated empty location.
         assert_eq!(Location::from_hostinfo(Some(r#"{"Hostname":"h"}"#)), None);
         assert_eq!(Location::from_hostinfo(None), None);
+    }
+
+    /// Go decodes `Hostinfo.Location` into owned strings, so escaped names survive
+    /// (`tailcfg/tailcfg.go:884-909`, `ipn/ipnlocal/local.go:1704`). A borrowed decode drops the
+    /// whole location for `\u00e9` or `\/`.
+    #[test]
+    fn location_keeps_names_with_json_escapes() {
+        let hostinfo = r#"{"Location": {
+            "Country": "Brasil",
+            "City": "S\u00e3o Paulo",
+            "CityCode": "GRU\/1",
+            "Country\u0043ode": "BR",
+            "Latitude": null,
+            "Priority": 5
+        }}"#;
+        assert_eq!(
+            Location::from_hostinfo(Some(hostinfo)),
+            Some(Location {
+                country: "Brasil".into(),
+                country_code: "BR".into(),
+                city: "São Paulo".into(),
+                city_code: "GRU/1".into(),
+                latitude: None,
+                longitude: None,
+                priority: 5,
+            })
+        );
     }
 
     /// The peer-relay string is Go's `epAddr.String` for an address with a VNI.
