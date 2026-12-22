@@ -5,8 +5,6 @@
 //! [`ts_metrics::write_prometheus`], surfaced to embedders through `Device::metrics()`. Naming
 //! follows the Go convention `magicsock_<verb>_<transport>[_detail]`.
 
-use std::sync::OnceLock;
-
 use ts_metrics::Metric;
 
 /// Record only the successfully sent prefix. The per-packet fallback accounts for the suffix.
@@ -120,41 +118,64 @@ pub(crate) struct MagicsockMetrics {
 }
 
 /// Access the global magicsock counter set, registering it on first use.
+#[cfg(not(test))]
 pub(crate) fn metrics() -> &'static MagicsockMetrics {
-    static M: OnceLock<MagicsockMetrics> = OnceLock::new();
-    M.get_or_init(|| MagicsockMetrics {
-        send_udp: Metric::new_counter("magicsock_send_udp"),
-        send_udp_bytes: Metric::new_counter("magicsock_send_udp_bytes"),
-        send_udp_error: Metric::new_counter("magicsock_send_udp_error"),
-        recv_data_udp: Metric::new_counter("magicsock_recv_data_udp"),
-        recv_data_bytes_udp: Metric::new_counter("magicsock_recv_data_bytes_udp"),
-        disco_ping_recv: Metric::new_counter("magicsock_disco_ping_recv"),
-        disco_ping_recv_rejected: Metric::new_counter("magicsock_disco_ping_recv_rejected"),
-        disco_pong_sent: Metric::new_counter("magicsock_disco_pong_sent"),
-        disco_pong_recv: Metric::new_counter("magicsock_disco_pong_recv"),
-        disco_pong_recv_solicited: Metric::new_counter("magicsock_disco_pong_recv_solicited"),
-        disco_call_me_maybe_recv: Metric::new_counter("magicsock_disco_call_me_maybe_recv"),
-        disco_call_me_maybe_recv_rejected: Metric::new_counter(
+    static M: std::sync::OnceLock<MagicsockMetrics> = std::sync::OnceLock::new();
+    M.get_or_init(|| new_metrics(Metric::new_counter))
+}
+
+/// This crate's tests compare counters before and after an operation while other tests run. Each
+/// test has its own thread, so each thread gets its own set, registered under its own names.
+#[cfg(test)]
+pub(crate) fn metrics() -> &'static MagicsockMetrics {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SETS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static M: &'static MagicsockMetrics = {
+            let set = SETS.fetch_add(1, Ordering::Relaxed);
+            Box::leak(Box::new(new_metrics(|name| {
+                Metric::new_counter(Box::leak(format!("{name}_test{set}").into_boxed_str()))
+            })))
+        };
+    }
+    M.with(|m| *m)
+}
+
+fn new_metrics(new_counter: impl Fn(&'static str) -> &'static Metric) -> MagicsockMetrics {
+    MagicsockMetrics {
+        send_udp: new_counter("magicsock_send_udp"),
+        send_udp_bytes: new_counter("magicsock_send_udp_bytes"),
+        send_udp_error: new_counter("magicsock_send_udp_error"),
+        recv_data_udp: new_counter("magicsock_recv_data_udp"),
+        recv_data_bytes_udp: new_counter("magicsock_recv_data_bytes_udp"),
+        disco_ping_recv: new_counter("magicsock_disco_ping_recv"),
+        disco_ping_recv_rejected: new_counter("magicsock_disco_ping_recv_rejected"),
+        disco_pong_sent: new_counter("magicsock_disco_pong_sent"),
+        disco_pong_recv: new_counter("magicsock_disco_pong_recv"),
+        disco_pong_recv_solicited: new_counter("magicsock_disco_pong_recv_solicited"),
+        disco_call_me_maybe_recv: new_counter("magicsock_disco_call_me_maybe_recv"),
+        disco_call_me_maybe_recv_rejected: new_counter(
             "magicsock_disco_call_me_maybe_recv_rejected",
         ),
-        disco_ping_sent: Metric::new_counter("magicsock_disco_ping_sent"),
-        disco_call_me_maybe_sealed: Metric::new_counter("magicsock_disco_call_me_maybe_sealed"),
-        stun_recv: Metric::new_counter("magicsock_stun_recv"),
-        reflexive_learned: Metric::new_counter("magicsock_reflexive_learned"),
-        disco_call_me_maybe_via_recv: Metric::new_counter("magicsock_disco_call_me_maybe_via_recv"),
-        disco_call_me_maybe_via_recv_rejected: Metric::new_counter(
+        disco_ping_sent: new_counter("magicsock_disco_ping_sent"),
+        disco_call_me_maybe_sealed: new_counter("magicsock_disco_call_me_maybe_sealed"),
+        stun_recv: new_counter("magicsock_stun_recv"),
+        reflexive_learned: new_counter("magicsock_reflexive_learned"),
+        disco_call_me_maybe_via_recv: new_counter("magicsock_disco_call_me_maybe_via_recv"),
+        disco_call_me_maybe_via_recv_rejected: new_counter(
             "magicsock_disco_call_me_maybe_via_recv_rejected",
         ),
-        peer_relay_addr_refused: Metric::new_counter("magicsock_peer_relay_addr_refused"),
-        peer_relay_endpoint_all_addrs_refused: Metric::new_counter(
+        peer_relay_addr_refused: new_counter("magicsock_peer_relay_addr_refused"),
+        peer_relay_endpoint_all_addrs_refused: new_counter(
             "magicsock_peer_relay_endpoint_all_addrs_refused",
         ),
-        peer_relay_bound: Metric::new_counter("magicsock_peer_relay_bound"),
-        send_peer_relay: Metric::new_counter("magicsock_send_peer_relay"),
-        send_peer_relay_bytes: Metric::new_counter("magicsock_send_peer_relay_bytes"),
-        recv_data_peer_relay: Metric::new_counter("magicsock_recv_data_peer_relay"),
-        recv_data_peer_relay_bytes: Metric::new_counter("magicsock_recv_data_peer_relay_bytes"),
-    })
+        peer_relay_bound: new_counter("magicsock_peer_relay_bound"),
+        send_peer_relay: new_counter("magicsock_send_peer_relay"),
+        send_peer_relay_bytes: new_counter("magicsock_send_peer_relay_bytes"),
+        recv_data_peer_relay: new_counter("magicsock_recv_data_peer_relay"),
+        recv_data_peer_relay_bytes: new_counter("magicsock_recv_data_peer_relay_bytes"),
+    }
 }
 
 #[cfg(test)]
