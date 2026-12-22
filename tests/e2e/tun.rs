@@ -1,12 +1,15 @@
 //! A device on a real TUN interface of this machine, with its real routes, firewall and DNS
 //! settings. It needs root and systemd-resolved, so CI runs it in a step of its own.
 
-use std::{net::IpAddr, panic::AssertUnwindSafe};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    panic::AssertUnwindSafe,
+};
 
 use futures_util::FutureExt as _;
-use tailscale::{Device, LinuxNetfilter, NetfilterMode};
+use tailscale::{Config, Device, LinuxNetfilter, NetfilterMode};
 use tokio::net::{TcpListener, TcpStream};
-use ts_test_util::{firewall_rules, sh, try_sh};
+use ts_test_util::{firewall_rules, in_new_netns, sh, try_sh};
 
 use crate::{
     nodes::{Net, round_trip, sees_peer},
@@ -14,10 +17,20 @@ use crate::{
 };
 
 const NAME: &str = "tsrs-e2e";
+const SECOND: &str = "tsrs-second";
+/// The addresses of MagicDNS.
+const DNS_V4: &str = "100.100.100.100";
+const DNS_V6: &str = "fd7a:115c:a1e0::53";
 
 /// Everything of the host that a TUN device may change. `resolvectl` fails when an interface goes
 /// away while it lists them, and the failure is then part of the state.
 fn host_state() -> String {
+    let resolver = ["resolvectl dns", "resolvectl domain"];
+    network_state() + &resolver.map(|c| try_sh(c).unwrap_or_else(|e| e)).concat()
+}
+
+/// The same without the system resolver.
+fn network_state() -> String {
     let mut state = String::new();
     for command in [
         "ip -br addr",
@@ -25,10 +38,8 @@ fn host_state() -> String {
         "ip -6 rule",
         "ip -4 route show table all",
         "ip -6 route show table all",
-        "resolvectl dns",
-        "resolvectl domain",
     ] {
-        for line in try_sh(command).unwrap_or_else(|e| e).lines() {
+        for line in sh(command).lines() {
             // A learned route counts down to its end.
             let line = line.split(" expires ").next().unwrap();
             state += &format!("{line}\n");
@@ -47,16 +58,26 @@ async fn prints(command: &str, text: &str) {
     .await;
 }
 
+/// Wait until what `command` prints does not contain `text`.
+async fn prints_no(command: &str, text: &str) {
+    within(command, async {
+        while !try_sh(command).is_ok_and(|out| !out.contains(text)) {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
 /// Wait until the host is as it was `before` the device started.
-async fn is_clean(before: &str) {
+async fn is_clean(state: fn() -> String, before: &str) {
     let limit = core::time::Duration::from_secs(10);
     let end = tokio::time::Instant::now() + limit;
-    while host_state() != before {
+    while state() != before {
         let left = "the device left something behind";
         assert!(
             tokio::time::Instant::now() < end,
             "{left}:\n{}\nbefore:\n{before}",
-            host_state()
+            state()
         );
         tokio::time::sleep(core::time::Duration::from_millis(20)).await;
     }
@@ -70,37 +91,73 @@ async fn use_tun_device(net: &Net, peer: &Device, before: &str) -> Device {
     match checks.await {
         Ok(tun) => tun,
         Err(panic) => {
-            is_clean(before).await;
+            is_clean(host_state, before).await;
             std::panic::resume_unwind(panic)
         }
     }
 }
 
 async fn join_and_check(net: &Net, peer: &Device) -> Device {
+    let tun = net.join_with(tun_config(net)).await;
+    sees_peer(peer, |p| p.display_name.starts_with("tun")).await;
+    let ips: [IpAddr; 2] = [
+        tun.ipv4_addr().await.unwrap().into(),
+        tun.ipv6_addr().await.unwrap().into(),
+    ];
+    let peer_ips: [IpAddr; 2] = [
+        peer.ipv4_addr().await.unwrap().into(),
+        peer.ipv6_addr().await.unwrap().into(),
+    ];
+    for ip in ips {
+        prints(&addresses(), &ip.to_string()).await;
+    }
+    for ip in peer_ips {
+        prints(&format!("ip route get {ip}"), NAME).await;
+    }
+    prints(&format!("resolvectl dns {NAME}"), DNS_V4).await;
+    prints(&format!("resolvectl dns {NAME}"), DNS_V6).await;
+    assert!(host_state().contains("ts-input"));
+
+    // The system resolver sends the queries through the interface, and the engine answers them.
+    let answer = sh("resolvectl query --legend=no peer.example.ts.net");
+    for ip in peer_ips {
+        assert!(answer.contains(&ip.to_string()), "{answer}");
+    }
+
+    // The kernel's own TCP, out of the interface and into it.
+    for (ip, peer_ip) in ips.into_iter().zip(peer_ips) {
+        connect_out(peer, peer_ip).await;
+        connect_in(peer, ip).await;
+    }
+    tun
+}
+
+fn tun_config(net: &Net) -> Config {
     let mut config = net.config("tun").use_tun(Some(NAME.to_owned()), None);
     config.linux_netfilter = LinuxNetfilter {
         mode: NetfilterMode::On,
         ..Default::default()
     };
-    let tun = net.join_with(config).await;
-    sees_peer(peer, |p| p.display_name.starts_with("tun")).await;
-    let ip = IpAddr::from(tun.ipv4_addr().await.unwrap());
-    let peer_ip = IpAddr::from(peer.ipv4_addr().await.unwrap());
-    prints(&format!("ip route get {peer_ip}"), NAME).await;
-    prints(&format!("resolvectl dns {NAME}"), "100.100.100.100").await;
-    assert!(host_state().contains("ts-input"));
+    config
+}
 
-    // The system resolver sends the query through the interface, and the engine answers it.
-    let answer = sh("resolvectl query --legend=no peer.example.ts.net");
-    assert!(answer.contains(&peer_ip.to_string()), "{answer}");
+/// The command that shows the addresses on the interface.
+fn addresses() -> String {
+    format!("ip -br addr show dev {NAME}")
+}
 
-    // The kernel's own TCP, out of the interface and into it.
-    let listener = peer.tcp_listen((peer_ip, 80).into()).await.unwrap();
+/// Connect from this machine to `peer` at `ip`.
+async fn connect_out(peer: &Device, ip: IpAddr) {
+    let listener = peer.tcp_listen((ip, 80).into()).await.unwrap();
     within("a connection out of the interface", async {
-        let (client, server) = tokio::join!(TcpStream::connect((peer_ip, 80)), listener.accept());
+        let (client, server) = tokio::join!(TcpStream::connect((ip, 80)), listener.accept());
         round_trip(&mut client.unwrap(), &mut server.unwrap(), &[7; 64 * 1024]).await;
     })
     .await;
+}
+
+/// Connect from `peer` to this machine at `ip`.
+async fn connect_in(peer: &Device, ip: IpAddr) {
     let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     within("a connection into the interface", async {
@@ -113,21 +170,148 @@ async fn join_and_check(net: &Net, peer: &Device) -> Device {
         .await;
     })
     .await;
-    tun
+}
+
+/// The IPv6 address of the device changes, goes away and comes back.
+async fn change_ipv6(net: &Net, peer: &Device, tun: &Device) {
+    let peer_ip = IpAddr::from(peer.ipv6_addr().await.unwrap());
+    let old = tun.ipv6_addr().await.unwrap();
+    let new = Ipv6Addr::from(u128::from(old) + 0x100);
+    let dns = format!("resolvectl dns {NAME}");
+
+    net.control.set_ipv6("tun", Some(new));
+    prints(&addresses(), &format!("{new}/128")).await;
+    prints_no(&addresses(), &format!("{old}/128")).await;
+    prints(&dns, DNS_V6).await;
+    sees_peer(peer, |p| p.ipv6 == new).await;
+    connect_out(peer, peer_ip).await;
+    connect_in(peer, new.into()).await;
+
+    // The IPv6 name server needs the address.
+    net.control.set_ipv6("tun", None);
+    prints_no(&addresses(), &new.to_string()).await;
+    prints_no(&dns, DNS_V6).await;
+    assert!(sh(&dns).contains(DNS_V4));
+
+    net.control.set_ipv6("tun", Some(old));
+    prints(&addresses(), &format!("{old}/128")).await;
+    prints(&dns, DNS_V6).await;
+    sees_peer(peer, |p| p.ipv6 == old).await;
+    connect_out(peer, peer_ip).await;
+}
+
+/// Join the peer that the TUN device talks to.
+async fn join_peer(net: &Net) -> Device {
+    let mut config = net.config("peer");
+    config.enable_ipv6 = true;
+    net.join_with(config).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_passes_packets_and_leaves_nothing_behind() {
     let net = Net::start().await;
-    let peer = net.join("peer").await;
+    let peer = join_peer(&net).await;
     let before = host_state();
 
     let tun = use_tun_device(&net, &peer, &before).await;
+    let changes = AssertUnwindSafe(change_ipv6(&net, &peer, &tun));
+    let changed = changes.catch_unwind().await;
     assert!(tun.shutdown(None).await);
-    is_clean(&before).await;
+    is_clean(host_state, &before).await;
+    changed.unwrap();
 
     // A device that is only dropped, as when its program fails, cleans up too.
     drop(use_tun_device(&net, &peer, &before).await);
-    is_clean(&before).await;
+    is_clean(host_state, &before).await;
+}
+
+/// An exit node for IPv6, a second node that is refused, and a kernel with IPv6 turned off. In a
+/// network namespace of its own, because an exit node takes the traffic of the whole machine. The
+/// system resolver is not in there, so the devices leave DNS alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
+    if !in_new_netns("tun::root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it") {
+        return;
+    }
+    for command in [
+        "ip link set lo up",
+        "ip link add lan0 type dummy",
+        "ip addr add 192.0.2.2/24 dev lan0",
+        "ip addr add 2001:db8:1::2/64 dev lan0 nodad",
+        "ip link set lan0 up",
+        "ip route add default via 192.0.2.1",
+        "ip route add default via 2001:db8:1::1",
+    ] {
+        sh(command);
+    }
+    let net = Net::start().await;
+    let peer = join_peer(&net).await;
+    net.control.add_peer("exit");
+    net.control.set_routes("exit", &["0.0.0.0/0", "::/0"]);
+    let config = || Config {
+        accept_dns: false,
+        ..tun_config(&net)
+    };
+    let before = network_state();
+
+    let tun = net.join_with(config()).await;
+    let peer_v4 = IpAddr::from(peer.ipv4_addr().await.unwrap());
+    let peer_v6 = IpAddr::from(peer.ipv6_addr().await.unwrap());
+    // One address in each half of the IPv6 space.
+    let outside = ["2001:db8:2::9", "9001::9"].map(|ip| format!("ip route get {ip}"));
+    prints(&format!("ip route get {peer_v6}"), NAME).await;
+    for route in &outside {
+        assert!(sh(route).contains("lan0"));
+    }
+    let exit = net.control.node("exit").ip();
+    tun.set_exit_node(Some(exit.to_string().parse().unwrap()))
+        .await
+        .unwrap();
+    for route in &outside {
+        prints(route, NAME).await;
+    }
+    let table = sh("ip -6 route show table 52");
+    for half in ["::/1 ", "8000::/1 "] {
+        assert!(table.lines().any(|l| l.starts_with(half)), "{table}");
+    }
+    tun.set_exit_node(None).await.unwrap();
+    for route in &outside {
+        prints(route, "lan0").await;
+    }
+
+    // Only one node can own the policy routing of a network namespace. The second one stops
+    // when it cannot set its routes. It leaves the first one alone and leaves nothing behind.
+    let second = Config {
+        requested_hostname: Some("second".to_owned()),
+        ..config().use_tun(Some(SECOND.to_owned()), None)
+    };
+    let second = net.start_with(second).await;
+    within("the second node to stop", async {
+        while second.status().await.is_ok() {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop(second);
+    within("the end of the second interface", async {
+        while network_state().contains(SECOND) {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    connect_out(&peer, peer_v6).await;
+    assert!(tun.shutdown(None).await);
+    is_clean(network_state, &before).await;
+
+    // New interfaces then come without IPv6.
+    sh("sysctl -qw net.ipv6.conf.default.disable_ipv6=1");
+    let tun = net.join_with(config()).await;
+    prints(&format!("ip route get {peer_v4}"), NAME).await;
+    connect_out(&peer, peer_v4).await;
+    assert!(!sh(&addresses()).contains("fd7a:"));
+    assert!(!sh("ip -6 route show table all").contains(NAME));
+    assert!(tun.shutdown(None).await);
+    is_clean(network_state, &before).await;
 }

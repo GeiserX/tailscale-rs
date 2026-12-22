@@ -46,11 +46,16 @@ impl Net {
     }
 
     pub async fn join_with(&self, config: Config) -> Device {
-        let device = Device::new(&config, None).await.unwrap();
+        let device = self.start_with(config).await;
         within("the login", device.wait_until_running(None))
             .await
             .unwrap();
         device
+    }
+
+    /// Start a device without waiting for its login.
+    pub async fn start_with(&self, config: Config) -> Device {
+        Device::new(&config, None).await.unwrap()
     }
 }
 
@@ -157,7 +162,7 @@ async fn two_nodes_talk_over_derp_then_directly() {
 async fn a_refused_login_ends_a_waiting_dial() {
     let net = Net::start().await;
     net.control.refuse_logins("invalid key");
-    let device = Device::new(&net.config("a"), None).await.unwrap();
+    let device = net.start_with(net.config("a")).await;
     let dial = within("the dial", device.tcp_connect(([100, 64, 0, 9], 80).into())).await;
     assert_eq!(dial.err(), Some(Error::NotConnected));
     let login = within("the login", device.wait_until_running(None)).await;
