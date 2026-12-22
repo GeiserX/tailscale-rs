@@ -684,10 +684,16 @@ impl Device {
         network: dial::Network,
         addr: &str,
     ) -> Result<SocketAddr, Error> {
+        let me = self.self_node().await?;
+        let (lookup_family, lookup_ipv6) = dns_lookup_family(
+            network.family,
+            tailscale_ips_from_node(&me, self.enable_ipv6),
+        );
         resolve_dial_addr_with(
             network,
             addr,
             self.enable_ipv6,
+            (lookup_family, lookup_ipv6),
             async |host| self.node_by_name(host).await,
             async |host| {
                 // Go v1.106.0 tsnet/dns.go:44-65,84-94. Respect the live DNS policy
@@ -698,15 +704,10 @@ impl Device {
                 let Some(cfg) = self.dns_config().await?.filter(|cfg| cfg.magic_dns) else {
                     return Ok(None);
                 };
-                let me = self.self_node().await?;
-                let (dns_family, dns_enable_ipv6) = dns_lookup_family(
-                    network.family,
-                    tailscale_ips_from_node(&me, self.enable_ipv6),
-                );
                 dial::lookup_dns(
                     host,
-                    dns_family,
-                    dns_enable_ipv6,
+                    lookup_family,
+                    lookup_ipv6,
                     &cfg,
                     me.tailnet.as_deref(),
                     async |name, qtype| {
@@ -2547,6 +2548,7 @@ async fn resolve_dial_addr_with(
     network: dial::Network,
     addr: &str,
     enable_ipv6: bool,
+    (lookup_family, lookup_ipv6): (dial::Family, bool),
     lookup_node: impl AsyncFnOnce(&str) -> Result<Option<NodeInfo>, Error>,
     lookup_dns: impl AsyncFnOnce(&str) -> Result<Option<IpAddr>, Error>,
 ) -> Result<SocketAddr, Error> {
@@ -2571,7 +2573,7 @@ async fn resolve_dial_addr_with(
         ip.to_canonical()
     } else {
         match lookup_node(host).await? {
-            Some(node) => select_node_ip(&node, network.family, enable_ipv6),
+            Some(node) => select_node_ip(&node, lookup_family, lookup_ipv6),
             None => lookup_dns(host).await?,
         }
         .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
@@ -3220,10 +3222,53 @@ mod tests {
         enable_ipv6: bool,
         lookup_node: impl AsyncFnOnce(&str) -> Result<Option<NodeInfo>, Error>,
     ) -> Result<SocketAddr, Error> {
-        resolve_dial_addr_with(network, addr, enable_ipv6, lookup_node, async |_| {
-            panic!("literals and known peers must not trigger DNS")
-        })
+        resolve_dial_addr_with(
+            network,
+            addr,
+            enable_ipv6,
+            (network.family, enable_ipv6),
+            lookup_node,
+            async |_| panic!("literals and known peers must not trigger DNS"),
+        )
         .await
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_ipv6_only_self_selects_ipv6_for_dual_stack_peer() {
+        let peer = dual_stack_peer();
+        let me = v6_only_peer();
+        let local_ips = tailscale_ips_from_node(&me, true);
+
+        let tcp_any = dial::parse_network("tcp").unwrap();
+        let family = dns_lookup_family(tcp_any.family, local_ips);
+        let remote = resolve_dial_addr_with(
+            tcp_any,
+            "dual:443",
+            true,
+            family,
+            async |_| Ok(Some(peer.clone())),
+            async |_| panic!("known peer must not query DNS"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote, (peer.tailnet_address.ipv6.addr(), 443).into());
+        assert!(select_local_ip(local_ips, remote.is_ipv6()).is_ok());
+
+        // Explicit tcp4 still resolves IPv4 so local source selection rejects the missing IPv4.
+        let tcp4 = dial::parse_network("tcp4").unwrap();
+        let family4 = dns_lookup_family(tcp4.family, local_ips);
+        let remote4 = resolve_dial_addr_with(
+            tcp4,
+            "dual:443",
+            true,
+            family4,
+            async |_| Ok(Some(peer.clone())),
+            async |_| panic!("known peer must not query DNS"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(remote4, (peer.tailnet_address.ipv4.addr(), 443).into());
+        assert!(select_local_ip(local_ips, remote4.is_ipv6()).is_err());
     }
 
     #[tokio::test]
@@ -3233,6 +3278,7 @@ mod tests {
             net,
             "db.example.:5432",
             true,
+            (net.family, true),
             async |_| Ok(None),
             async |host| {
                 assert_eq!(host, "db.example.");
@@ -3250,6 +3296,7 @@ mod tests {
                 net,
                 "db.example.:5432",
                 true,
+                (net.family, true),
                 async |_| Ok(None),
                 async |_| Ok(ip),
             )

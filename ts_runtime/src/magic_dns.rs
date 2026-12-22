@@ -2216,10 +2216,13 @@ impl DnsQueryResult {
                 break;
             };
             if valid_owners.contains(target) {
-                break;
+                return None;
             }
             current = target.clone();
             valid_owners.push(current.clone());
+        }
+        if cnames.iter().any(|(owner, _)| owner == &current) {
+            return None;
         }
 
         addrs
@@ -2827,6 +2830,60 @@ mod tests {
             0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 5, 0, 7, 3, b's', b'q', b'l', 0xc0, 15, 0x00,
         ]);
         assert_eq!(dns_result(bad_cname).first_address("db.test", 1), None);
+
+        // Cyclic CNAME chain (db.test -> sql.test -> db.test) must be rejected even if an A
+        // record is present for one of the names in the cycle.
+        let mut cyclic = build_query(0, &["db", "test"], 1, 1);
+        cyclic[2] = 0x80;
+        cyclic[7] = 3;
+        let sql_pos = cyclic.len() + 12;
+        cyclic.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 5, 0, 6, 3, b's', b'q', b'l', 0xc0, 15,
+        ]);
+        cyclic.extend_from_slice(&[0xc0, sql_pos as u8, 0, 5, 0, 1, 0, 0, 0, 5, 0, 2, 0xc0, 12]);
+        cyclic.extend_from_slice(&[
+            0xc0,
+            sql_pos as u8,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            5,
+            0,
+            4,
+            192,
+            0,
+            2,
+            42,
+        ]);
+        assert_eq!(dns_result(cyclic).first_address("db.test", 1), None);
+
+        // Exhausted CNAME chain (> 16 hops) must be rejected even if intermediate or final names
+        // carry an A record.
+        let mut long_chain = build_query(0, &["c00", "test"], 1, 1);
+        long_chain[2] = 0x80;
+        let hops: u16 = 17;
+        long_chain[6..8].copy_from_slice(&(hops + 1).to_be_bytes());
+        let push_name = |buf: &mut Vec<u8>, label: &str| {
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+            buf.extend_from_slice(&[4, b't', b'e', b's', b't', 0]);
+        };
+        for i in 0..hops {
+            let owner = format!("c{i:02}");
+            let target = format!("c{:02}", i + 1);
+            push_name(&mut long_chain, &owner);
+            let target_len = (1 + target.len() + 6) as u16;
+            long_chain.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 5]);
+            long_chain.extend_from_slice(&target_len.to_be_bytes());
+            push_name(&mut long_chain, &target);
+        }
+        push_name(&mut long_chain, "c16");
+        long_chain.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 192, 0, 2, 42]);
+        assert_eq!(dns_result(long_chain).first_address("c00.test", 1), None);
     }
 
     #[test]
