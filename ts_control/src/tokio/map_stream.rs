@@ -342,13 +342,22 @@ impl NetmapFrameDecoder {
     }
 }
 
+/// One frame of the live poll.
+pub(super) struct MapFrame {
+    /// The decompressed `MapResponse` JSON.
+    pub(super) json: alloc::vec::Vec<u8>,
+    /// This host's clock when the frame arrived, before any `Debug.SleepSeconds` pause. Go
+    /// publishes `ControlTime` before that pause (`direct.go:1323-1326`).
+    pub(super) received_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// The test view of the poll: each frame decoded into a [`StateUpdate`]. It ends at the first
 /// framing or JSON error, as the live poll does.
 #[cfg(test)]
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     use futures_util::StreamExt as _;
     map_stream_inner(reader, None)
-        .map(|frame| frame.ok().and_then(|f| state_update_from_frame(&f)))
+        .map(|frame| frame.ok().and_then(|f| state_update_from_frame(&f.json)))
         .take_while(|update| core::future::ready(update.is_some()))
         .filter_map(core::future::ready)
 }
@@ -362,7 +371,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
 pub(super) fn map_stream_with_watchdog(
     reader: impl AsyncRead + Unpin,
     watchdog: MapPollWatchdog,
-) -> impl Stream<Item = Result<alloc::vec::Vec<u8>, crate::Error>> {
+) -> impl Stream<Item = Result<MapFrame, crate::Error>> {
     map_stream_inner(reader, Some(watchdog))
 }
 
@@ -471,18 +480,20 @@ async fn sleep_as_requested(
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
     watchdog: Option<MapPollWatchdog>,
-) -> impl Stream<Item = Result<alloc::vec::Vec<u8>, crate::Error>> {
+) -> impl Stream<Item = Result<MapFrame, crate::Error>> {
     // One zstd context per map poll: its decoder tables and buffers are reused across frames.
     futures_util::stream::unfold(
         Some((reader, watchdog, zrip::DecompressContext::new())),
         async |state| {
             let (mut reader, watchdog, mut zstd) = state?;
             match next_frame(&mut reader, watchdog.as_ref(), &mut zstd).await {
-                Ok(Some(update)) => {
-                    if let Some((sleep, capped)) = debug_sleep_duration(&update) {
+                Ok(Some(json)) => {
+                    let received_at = super::netmap_cache_writer::now();
+                    if let Some((sleep, capped)) = debug_sleep_duration(&json) {
                         sleep_as_requested(sleep, capped, watchdog.as_ref()).await;
                     }
-                    Some((Ok(update), Some((reader, watchdog, zstd))))
+                    let frame = MapFrame { json, received_at };
+                    Some((Ok(frame), Some((reader, watchdog, zstd))))
                 }
                 Ok(None) => None,
                 Err(e) => Some((Err(e), None)),
@@ -1982,7 +1993,7 @@ mod tests {
         // Poll the stream alongside the watchdog deadline the way `Client`'s run loop does:
         // if `stream` fails to rearm the watchdog before 120s, the deadline branch fires first.
         let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
-        let frame_bytes = core::future::poll_fn(|cx| {
+        let frame = core::future::poll_fn(|cx| {
             let current = watchdog.deadline();
             if deadline.deadline() != current {
                 deadline.as_mut().reset(current);
@@ -1998,7 +2009,7 @@ mod tests {
         .expect("frame must succeed");
 
         assert_eq!(start.elapsed(), core::time::Duration::from_secs(5 * 60));
-        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        let update = state_update_from_frame(&frame.json).expect("decodable MapResponse");
         assert_eq!(update.seq, 2);
     }
 
@@ -2075,7 +2086,7 @@ mod tests {
         let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
 
         let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
-        let frame_bytes = core::future::poll_fn(|cx| {
+        let frame = core::future::poll_fn(|cx| {
             let polled = stream.as_mut().poll_next(cx);
             let current = watchdog.deadline();
             if deadline.deadline() != current {
@@ -2092,7 +2103,7 @@ mod tests {
         .expect("frame must succeed");
 
         assert_eq!(start.elapsed(), core::time::Duration::from_secs(90));
-        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        let update = state_update_from_frame(&frame.json).expect("decodable MapResponse");
         assert_eq!(update.seq, 5);
     }
 
