@@ -43,6 +43,9 @@ features = [
     "socket-udp",
     "socket-icmp",
     "socket-raw",
+    # Answer pings to the interface's own addresses, as gVisor does in Go's netstack mode
+    # (wgengine/netstack/netstack.go).
+    "auto-icmp-echo-reply",
     # IPv6-on-overlay (gated, default off) assigns up to 3 interface addresses (v4 /32 + v6 /128,
     # plus headroom). smoltcp defaults to iface-max-addr-count-2, which would silently overflow
     # (direct_set_ips returns false → netstack gets no addresses) the moment the IPv6 gate is on.

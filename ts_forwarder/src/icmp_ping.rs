@@ -9,8 +9,8 @@
 //! Anti-leak: only [`FlowClass::Subnet`] destinations are ever pinged, and only when the forwarder's
 //! dialer sends subnet flows from this host ([`crate::RealDialer::relays_subnet_ping`]); a proxy
 //! dialer never pings. Exit-node (`0.0.0.0/0`) and unadvertised destinations are consumed and
-//! silently dropped without invoking the host ping binary, and Tailscale CGNAT (`100.64.0.0/10`)
-//! destinations are not intercepted (Go `netstack.go:1595`). Go also relays exit-node pings
+//! silently dropped without invoking the host ping binary, and Tailscale addresses
+//! ([`is_tailscale_v4`]) are not intercepted (Go `netstack.go:1595`). Go also relays exit-node pings
 //! (`netstack.go:1372`); this port refuses them as it refuses direct exit dials.
 
 use std::{
@@ -32,7 +32,7 @@ use ts_netstack_smoltcp::netcore::smoltcp::{
     wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr},
 };
 
-use crate::{FlowClass, RouteTable};
+use crate::{FlowClass, RouteTable, dialer::is_tailscale_v4};
 
 /// Maximum concurrent system ping commands (Go `wgengine/netstack/netstack.go:1417`).
 pub(crate) const MAX_CONCURRENT_PINGS: usize = 20;
@@ -56,13 +56,6 @@ pub(crate) type PingFn =
 pub(crate) struct ParsedEcho {
     pub(crate) dst: Ipv4Addr,
     pub(crate) pong: Vec<u8>,
-}
-
-/// Returns true for Tailscale CGNAT addresses (`100.64.0.0/10`), matching Go `tsaddr.IsTailscaleIP`
-/// (`wgengine/netstack/netstack.go:1595`).
-pub(crate) fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    a == 100 && (b & 0xc0) == 64
 }
 
 /// Parse an IPv4 ICMP Echo Request and build the corresponding Echo Reply (Go
@@ -232,7 +225,7 @@ pub(crate) struct PingRelay {
     ping: Option<PingFn>,
 }
 
-/// Returns `true` if `packet` is a fragmented IPv4 ICMP packet targeting a non-CGNAT address
+/// Returns `true` if `packet` is a fragmented IPv4 ICMP packet targeting a non-Tailscale address
 /// that could be (or continue) an ICMP Echo Request.
 ///
 /// Consuming these prevents smoltcp's `any_ip` reassembler from reconstructing a fragmented echo
@@ -242,13 +235,13 @@ pub(crate) struct PingRelay {
 /// ICMP header as an echo request (`net/packet/packet.go:180-193, 518-521`), and `injectInbound`
 /// then relays it as a real ping and answers with a pong built from that fragment's payload alone
 /// (`wgengine/netstack/netstack.go:1503-1516`); later fragments go to gVisor. We do not relay a
-/// fragment: the reply would carry a truncated payload, and later non-CGNAT ICMP fragments carry
+/// fragment: the reply would carry a truncated payload, and later ICMP fragments carry
 /// no ICMP header, so they cannot be told apart statelessly. A fragmented ping to a subnet host
 /// therefore gets no answer here.
 ///
-/// Preserves pass-through for Tailscale CGNAT (`100.64.0.0/10`) destinations and for initial
+/// Preserves pass-through for Tailscale destinations and for initial
 /// fragments that visibly carry a non-echo ICMP type/code.
-fn is_fragmented_non_cgnat_echo(packet: &[u8]) -> bool {
+fn is_fragmented_foreign_echo(packet: &[u8]) -> bool {
     let Ok(ip) = Ipv4Packet::new_checked(packet) else {
         return false;
     };
@@ -258,7 +251,7 @@ fn is_fragmented_non_cgnat_echo(packet: &[u8]) -> bool {
     if ip.frag_offset() == 0 && !ip.more_frags() {
         return false;
     }
-    if is_tailscale_ipv4(ip.dst_addr()) {
+    if is_tailscale_v4(ip.dst_addr()) {
         return false;
     }
     if ip.frag_offset() == 0 {
@@ -296,16 +289,16 @@ impl PingRelay {
 
     /// Inspect an inbound IPv4 packet. Returns `true` if the packet was consumed by the ping
     /// relay (relayed, rate-limited, or dropped because it targeted an unadvertised or exit-node
-    /// destination); returns `false` for non-echo packets and Tailscale CGNAT destinations.
+    /// destination); returns `false` for non-echo packets and Tailscale destinations.
     pub(crate) fn consume(&self, packet: &[u8]) -> bool {
-        if is_fragmented_non_cgnat_echo(packet) {
+        if is_fragmented_foreign_echo(packet) {
             return true;
         }
         let Some(parsed) = parse_echo_request(packet) else {
             return false;
         };
         // Go wgengine/netstack/netstack.go:1595: do not handle pings to Tailscale IPs here.
-        if is_tailscale_ipv4(parsed.dst) {
+        if is_tailscale_v4(parsed.dst) {
             return false;
         }
         // Anti-leak: only relay advertised subnet routes, never exit-node (0.0.0.0/0) or
@@ -528,6 +521,24 @@ mod tests {
         assert!(!relay.consume(&req));
     }
 
+    /// A subnet can lie in the CGNAT range that ChromeOS uses for its VMs.
+    #[tokio::test]
+    async fn chromeos_vm_echo_is_relayed() {
+        let TestRelay {
+            _tasks,
+            relay,
+            mut replies,
+        } = test_relay(
+            RouteTable::new(["100.115.92.0/23".parse().unwrap()]),
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|dst, _| Box::pin(async move { dst == Ipv4Addr::new(100, 115, 93, 7) })),
+        );
+        let req = echo_request([100, 64, 0, 1], [100, 115, 93, 7], 1, 1, b"vm");
+        assert!(relay.consume(&req));
+        let pong = timeout(Duration::from_secs(2), replies.recv()).await;
+        assert!(pong.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn concurrent_ping_cap_drops_excess_requests() {
         let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
@@ -732,14 +743,14 @@ mod tests {
         );
         assert!(
             relay.consume(&frag1),
-            "first fragment of non-CGNAT echo must be consumed"
+            "first fragment of a subnet echo must be consumed"
         );
         assert!(
             relay.consume(&frag2),
-            "later fragment of non-CGNAT echo must be consumed"
+            "later fragment of a subnet echo must be consumed"
         );
 
-        // CGNAT fragmented echoes must still pass through.
+        // Fragmented echoes to a Tailscale address must still pass through.
         let cgnat_full = echo_request([100, 64, 0, 1], [100, 64, 0, 2], 7, 1, &[0xab; 80]);
         let cgnat_icmp = &cgnat_full[20..];
         let cgnat_f1 = fragmented_ipv4(
