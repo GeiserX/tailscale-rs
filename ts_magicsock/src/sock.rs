@@ -31,8 +31,8 @@ use crate::{
     relay_manager::{PeerPathState, RelayManager, RelayServer},
 };
 
-/// Maximum UDP datagram we will read. Tailscale uses 1280-byte WireGuard MTU; round up for
-/// disco and headers.
+/// Maximum UDP datagram we will read while peer path MTU discovery is off. Tailscale uses 1280-byte
+/// WireGuard MTU; round up for disco and headers.
 const RECV_BUF: usize = crate::receive_batch::BUFFER_LEN;
 
 /// A WireGuard datagram received from a peer over a confirmed direct path, tagged with the
@@ -230,6 +230,9 @@ fn should_rebind_on_read_error(err: &std::io::Error) -> Option<&'static str> {
     let _ = err;
     None
 }
+
+/// A disco ping to send: to whom, where, its transaction, and the wire MTU to pad it to, if any.
+type DuePing = (DiscoPublicKey, SocketAddr, disco::TxId, Option<u16>);
 
 /// The currently bound UDP socket paired with its monotonic generation number.
 #[derive(Clone)]
@@ -719,6 +722,10 @@ pub struct MagicSock {
     /// Control asked this node to probe UDP path lifetime: the socket-wide copy, handled like
     /// `silent_disco` ([`set_probe_udp_lifetime`](Self::set_probe_udp_lifetime)).
     probe_udp_lifetime: AtomicBool,
+    /// Whether peer path MTU discovery is on ([`set_peer_mtu`](Self::set_peer_mtu)).
+    peer_mtu: AtomicBool,
+    /// `TS_DEBUG_ENABLE_PMTUD`, read once at bind. It overrides control.
+    peer_mtu_env: Option<bool>,
     /// Whether control has told this node that its network tolerates nothing but TCP on port 443
     /// (the `only-tcp-443` node attribute on the **self** node, Go magicsock's `Conn.onlyTCP443`).
     ///
@@ -807,6 +814,10 @@ pub struct MagicSock {
     /// release build.
     #[cfg(test)]
     unreachable: Mutex<std::collections::HashSet<SocketAddr>>,
+    /// Test-only: the largest IPv4 packet [`send_udp`](Self::send_udp) sends. It fails with
+    /// `EMSGSIZE` for a larger one, as a socket that may not fragment does.
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+    link_mtu: Mutex<Option<usize>>,
     /// Test-only: injected write error returned by [`send_udp`](Self::send_udp) before touching
     /// the OS socket, so offline tests can exercise error-driven rebind classification and
     /// throttling deterministically.
@@ -873,7 +884,8 @@ impl MagicSock {
                 ready: VecDeque::new(),
                 pending_error: None,
                 ordinary_buffer: vec![0; RECV_BUF],
-                receiver: crate::receive_batch::enabled().then(crate::receive_batch::Receiver::new),
+                receiver: crate::receive_batch::enabled()
+                    .then(|| crate::receive_batch::Receiver::new(RECV_BUF)),
             }),
             our_disco,
             our_node_key: RwLock::new(our_node_key),
@@ -897,6 +909,8 @@ impl MagicSock {
             symmetric_nat: AtomicBool::new(false),
             silent_disco: AtomicBool::new(false),
             probe_udp_lifetime: AtomicBool::new(false),
+            peer_mtu: AtomicBool::new(false),
+            peer_mtu_env: crate::peer_mtu::from_env(),
             only_tcp_443: AtomicBool::new(false),
             ping_waiters: Default::default(),
             udp_ping_waiters: Default::default(),
@@ -917,6 +931,8 @@ impl MagicSock {
             relay_send_tap: Mutex::new(None),
             #[cfg(test)]
             unreachable: Mutex::default(),
+            #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+            link_mtu: Mutex::default(),
             #[cfg(any(test, feature = "test-util"))]
             injected_write_error: Mutex::new(None),
         })
@@ -1038,6 +1054,10 @@ impl MagicSock {
         #[cfg(test)]
         if lock(&self.unreachable).contains(&addr) {
             return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
+        }
+        #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+        if lock(&self.link_mtu).is_some_and(|mtu| buf.len() + 28 > mtu) {
+            return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into());
         }
         #[cfg(any(test, feature = "test-util"))]
         if let Some(kind) = *lock(&self.injected_write_error) {
@@ -1215,6 +1235,12 @@ impl MagicSock {
         }));
         // Connected sockets were bound to the old socket's address; start over.
         lock(&self.connected).clear();
+        // The new socket starts without the don't-fragment bit (Go `Rebind` calls `UpdatePMTUD`,
+        // `wgengine/magicsock/magicsock.go:4066`). After publishing it, so that a concurrent
+        // `set_peer_mtu` and this cannot both miss it.
+        if self.peer_mtu_enabled() {
+            self.apply_peer_mtu();
+        }
 
         // The local NAT mapping changed: drop stale reflexive addresses and every confirmed best
         // path (keep candidates — see `PeerPaths::invalidate_best`). Locked disjointly, never nested.
@@ -1222,11 +1248,20 @@ impl MagicSock {
         // The port mapping targeted the old socket's port. The port mapper re-installs it when the
         // network and port are unchanged.
         *lock(&self.portmapped) = None;
-        {
-            let mut paths = lock(&self.paths);
-            for peer in paths.values_mut() {
-                peer.invalidate_best();
-            }
+        self.reset_endpoint_states();
+        // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
+        // the new one, so drop them rather than leave them pinned until TTL.
+        lock(&self.stun_in_flight).clear();
+
+        tracing::info!("magicsock rebound underlay socket (link change)");
+        Ok(())
+    }
+
+    /// Drop every confirmed path, direct and relayed, and keep the candidates (Go
+    /// `resetEndpointStates`).
+    fn reset_endpoint_states(&self) {
+        for peer in lock(&self.paths).values_mut() {
+            peer.invalidate_best();
         }
         // The peer-relay leg too: the relay server bound the old socket's source. Go's
         // `resetEndpointStates` clears `bestAddr` whether it is direct or a relay address
@@ -1234,12 +1269,6 @@ impl MagicSock {
         // back to DERP until a relayed pong comes back over the new socket. A pong to a relayed
         // ping sent before the rebind still counts, as Go keeps `sentPing` (`endpoint.go:1903-1912`).
         lock(&self.relay_paths).invalidate_trust();
-        // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
-        // the new one, so drop them rather than leave them pinned until TTL.
-        lock(&self.stun_in_flight).clear();
-
-        tracing::info!("magicsock rebound underlay socket (link change)");
-        Ok(())
     }
 
     /// Wait until `old`, just taken out of the channel by [`rebind`](Self::rebind), is the last
@@ -1761,6 +1790,63 @@ impl MagicSock {
     /// ([`set_probe_udp_lifetime`](Self::set_probe_udp_lifetime)).
     pub fn probe_udp_lifetime(&self) -> bool {
         self.probe_udp_lifetime.load(Ordering::Relaxed)
+    }
+
+    /// Whether peer path MTU discovery is on ([`set_peer_mtu`](Self::set_peer_mtu)).
+    pub fn peer_mtu_enabled(&self) -> bool {
+        self.peer_mtu.load(Ordering::SeqCst)
+    }
+
+    /// Record whether control has asked for peer path MTU discovery, the `peer-mtu-enable` node
+    /// attribute on the **self** node, and apply it (Go `Conn.UpdatePMTUD`,
+    /// `wgengine/magicsock/peermtu.go:88-139`). Live, off by default, and overridden either way by
+    /// `TS_DEBUG_ENABLE_PMTUD`. Linux and macOS only, as in Go.
+    ///
+    /// While on, the underlay socket sets the don't-fragment bit and discovery pings go out in
+    /// several sizes. A change drops every confirmed path, so that the paths are probed again.
+    pub fn set_peer_mtu(&self, control: bool) {
+        let on = crate::peer_mtu::SUPPORTED && self.peer_mtu_env.unwrap_or(control);
+        if self.peer_mtu.swap(on, Ordering::SeqCst) == on {
+            return;
+        }
+        // If it could not be turned on nothing changed, and control repeats the attribute on every
+        // netmap, so the paths are left alone (Go resets them here too).
+        if self.apply_peer_mtu() == on {
+            tracing::info!(on, "magicsock: peer path MTU discovery changed");
+            // Wake a parked receive, whose buffer has the old size (`fill_receive`).
+            self.sock.send_modify(|_| {});
+            self.reset_endpoint_states();
+        }
+    }
+
+    /// Make the sockets' don't-fragment bit follow `peer_mtu`, and turn `peer_mtu` off if the
+    /// system refuses the bit. Returns whether it is on.
+    fn apply_peer_mtu(&self) -> bool {
+        let on = self.peer_mtu_enabled();
+        let set = |on| match &*self.sock.borrow() {
+            Some(bound) => crate::peer_mtu::set_dont_fragment(
+                bound.udp.as_ref().into(),
+                bound.udp.local_addr()?.is_ipv6(),
+                on,
+            ),
+            // Between two sockets: `rebind` applies it to the next one.
+            None => Ok(()),
+        };
+        let mut now_on = on;
+        if let Err(error) = set(on) {
+            tracing::warn!(%error, on, "magicsock: peer path MTU discovery failed; it is off");
+            // Best effort: it is what just failed.
+            set(false).ok();
+            self.peer_mtu.store(false, Ordering::SeqCst);
+            now_on = false;
+        }
+        lock(&self.connected).set_peer_mtu(now_on);
+        now_on
+    }
+
+    /// The largest datagram to accept now.
+    fn recv_len(&self) -> usize {
+        crate::receive_batch::buffer_len(self.peer_mtu_enabled())
     }
 
     /// Data moved between us and `peer` over UDP. One atomic read unless lifetime probing is on.
@@ -2294,7 +2380,8 @@ impl MagicSock {
     ) -> Result<(usize, Vec<DiscoPublicKey>), Error> {
         let mut discovering = Vec::new();
         // Snapshot the work to do without holding the lock across awaits.
-        let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)> = Vec::new();
+        let mut to_ping: Vec<DuePing> = Vec::new();
+        let probe_mtu = self.peer_mtu_enabled();
         {
             let mut paths = lock(&self.paths);
             for (peer, pp) in paths.iter_mut() {
@@ -2307,10 +2394,13 @@ impl MagicSock {
                 if discovery {
                     discovering.push(*peer);
                 }
+                // The trusted best is only being heartbeated, which probes no MTU.
+                let heartbeat = pp.best_addr(now);
                 for addr in due {
-                    let tx_id = disco::random_tx_id();
-                    pp.note_ping_sent(tx_id, addr, now);
-                    to_ping.push((*peer, addr, tx_id));
+                    let probe_mtu = probe_mtu && Some(addr) != heartbeat;
+                    for (tx_id, mtu) in pp.start_discovery_ping(addr, now, probe_mtu) {
+                        to_ping.push((*peer, addr, tx_id, mtu));
+                    }
                 }
             }
         }
@@ -2355,7 +2445,8 @@ impl MagicSock {
         peer: &DiscoPublicKey,
         now: Instant,
     ) -> Result<usize, Error> {
-        let to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)> = {
+        let probe_mtu = self.peer_mtu_enabled();
+        let to_ping: Vec<DuePing> = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(0);
@@ -2365,10 +2456,10 @@ impl MagicSock {
             }
             pp.candidates_to_ping(now)
                 .into_iter()
-                .map(|addr| {
-                    let tx_id = disco::random_tx_id();
-                    pp.note_ping_sent(tx_id, addr, now);
-                    (*peer, addr, tx_id)
+                .flat_map(|addr| {
+                    pp.start_discovery_ping(addr, now, probe_mtu)
+                        .into_iter()
+                        .map(move |(tx_id, mtu)| (*peer, addr, tx_id, mtu))
                 })
                 .collect()
         };
@@ -2396,17 +2487,18 @@ impl MagicSock {
     pub async fn send_pings_to_peer_now(&self, peer: &DiscoPublicKey) -> Result<usize, Error> {
         let now = Instant::now();
 
-        let to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)> = {
+        let probe_mtu = self.peer_mtu_enabled();
+        let to_ping: Vec<DuePing> = {
             let mut paths = lock(&self.paths);
             let Some(pp) = paths.get_mut(peer) else {
                 return Ok(0);
             };
             pp.force_ping_sweep(now)
                 .into_iter()
-                .map(|addr| {
-                    let tx_id = disco::random_tx_id();
-                    pp.note_ping_sent(tx_id, addr, now);
-                    (*peer, addr, tx_id)
+                .flat_map(|addr| {
+                    pp.start_discovery_ping(addr, now, probe_mtu)
+                        .into_iter()
+                        .map(move |(tx_id, mtu)| (*peer, addr, tx_id, mtu))
                 })
                 .collect()
         };
@@ -2414,9 +2506,8 @@ impl MagicSock {
         Ok(self.emit_disco_pings(to_ping).await?.0)
     }
 
-    /// Seal and send one disco ping per `(peer, addr, tx_id)` entry from the bound underlay socket,
-    /// returning the count sent and the peers they went to. Shared by the periodic
-    /// [`send_pings`](Self::send_pings) and the
+    /// Seal and send one disco ping per entry from the bound underlay socket, returning the count
+    /// sent and the peers they went to. Shared by the periodic [`send_pings`](Self::send_pings) and the
     /// event-driven [`send_pings_to_peer_now`](Self::send_pings_to_peer_now): both snapshot the work
     /// to do under the `paths` lock (stamping each via [`PeerPaths::note_ping_sent`]), then release
     /// the lock and emit here so no lock is held across the socket `await`.
@@ -2428,27 +2519,40 @@ impl MagicSock {
     /// count and the last error, so a dead socket is visible without a line per ping.
     async fn emit_disco_pings(
         &self,
-        to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)>,
+        to_ping: Vec<DuePing>,
     ) -> Result<(usize, HashSet<DiscoPublicKey>), Error> {
         let mut sent = 0;
         let mut pinged = HashSet::new();
         let mut failed = 0;
         let mut last_error = None;
         let m = crate::metrics::metrics();
-        for (peer, addr, tx_id) in to_ping {
-            let wire = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
-            // A refusal by the TCP-443-only gate is not a send: it must not move `disco_ping_sent`
-            // and must not be reported to the caller as one. The ping stays stamped in the path's
-            // in-flight set, which is upstream's ordering too (`startDiscoPingLocked` records the
-            // attempt before `sendDiscoMessage` decides); with no pong it simply expires.
-            match self.send_udp(&wire, addr).await {
+        for (peer, addr, tx_id, mtu) in to_ping {
+            let len = mtu.map_or(0, |mtu| crate::peer_mtu::ping_len(mtu, addr));
+            let wire =
+                disco::seal_padded_ping(&self.our_disco, self.node_key(), &peer, tx_id, len)?;
+            let outcome = self.send_udp(&wire, addr).await;
+            // A ping that never left must not time out later as if the path had dropped it: Go
+            // records it before it is sent, and forgets it if it is not (`sendDiscoPing`,
+            // `wgengine/magicsock/endpoint.go:1323-1325`).
+            if !matches!(outcome, Ok(true)) {
+                self.forget_ping(&peer, &tx_id);
+            }
+            match outcome {
                 Ok(true) => {
                     tracing::trace!(%peer, %addr, ?tx_id, "magicsock: disco ping sent");
                     m.disco_ping_sent.inc();
+                    if let Some(mtu) = mtu {
+                        m.peer_mtu_probes_sent.inc();
+                        m.peer_mtu_probe_bytes_sent.add(mtu.into());
+                    }
                     sent += 1;
                     pinged.insert(peer);
                 }
+                // A refusal by the TCP-443-only gate is not a send: it must not move
+                // `disco_ping_sent` and must not be reported to the caller as one.
                 Ok(false) => {}
+                // An MTU probe too large for this host's own link is an answer, not a failure.
+                Err(Error::Io(e)) if mtu.is_some() && crate::peer_mtu::is_too_big(&e) => {}
                 Err(e) => {
                     // The candidate's `last_ping` was already stamped by the caller; aborting here
                     // would starve the rest of the sweep again on every subsequent round.
@@ -2471,6 +2575,13 @@ impl MagicSock {
         }
 
         Ok((sent, pinged))
+    }
+
+    /// Forget a disco ping to `peer` that could not be sent.
+    fn forget_ping(&self, peer: &DiscoPublicKey, tx_id: &crate::disco::TxId) {
+        if let Some(pp) = lock(&self.paths).get_mut(peer) {
+            pp.forget_ping(tx_id);
+        }
     }
 
     /// Send a disco ping to `peer` **now** and await the matching pong, returning the fresh
@@ -2524,7 +2635,11 @@ impl MagicSock {
         };
 
         let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
-        if !self.send_udp(&wire, addr).await? {
+        let outcome = self.send_udp(&wire, addr).await;
+        if !matches!(outcome, Ok(true)) {
+            self.forget_ping(peer, &tx_id);
+        }
+        if !outcome? {
             // TCP-443-only mode: the ping never left, so no pong can ever arrive. Report "no
             // answer" now rather than parking the caller for the full timeout — the outcome
             // (`None`) is the one it would have reached anyway.
@@ -2659,6 +2774,7 @@ impl MagicSock {
 
         // A send waits while no socket is bound, so the deadline covers the sends too.
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut unsent: Vec<disco::TxId> = direct_targets.iter().map(|&(id, _)| id).collect();
         let send = async {
             let mut sent_any = false;
             for (tx_id, addr) in direct_targets {
@@ -2667,6 +2783,7 @@ impl MagicSock {
                     Ok(true) => {
                         crate::metrics::metrics().disco_ping_sent.inc();
                         sent_any = true;
+                        unsent.retain(|id| *id != tx_id);
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -2690,7 +2807,11 @@ impl MagicSock {
             }
             Ok::<bool, Error>(sent_any)
         };
-        if let Ok(sent_any) = tokio::time::timeout_at(deadline, send).await
+        let sent = tokio::time::timeout_at(deadline, send).await;
+        for tx_id in &unsent {
+            self.forget_ping(peer, tx_id);
+        }
+        if let Ok(sent_any) = sent
             && !sent_any?
         {
             return Ok(None);
@@ -2813,6 +2934,13 @@ impl MagicSock {
                 {
                     path.note_bad_endpoint(addr);
                 }
+                if self.peer_mtu_enabled()
+                    && let Error::Io(io) = &e
+                    && crate::peer_mtu::is_too_big(io)
+                    && let Some(path) = lock(&self.paths).get_mut(peer)
+                {
+                    path.note_too_big(addr, crate::peer_mtu::wire_len(data.len(), addr));
+                }
                 m.send_udp_error.inc();
                 Err(e)
             }
@@ -2840,7 +2968,7 @@ impl MagicSock {
         };
         let pkts = pkts.iter().map(|p| PacketMut::from(p.as_ref())).collect();
         if tx.try_send((*peer, pkts)).is_err() {
-            tracing::debug!(%peer, "DERP hand-off queue full, dropping a lapsed batch");
+            tracing::debug!(%peer, "DERP hand-off queue full, dropping a batch");
         }
     }
 
@@ -2988,7 +3116,9 @@ impl MagicSock {
     /// out in as few `sendmsg_x` calls as possible. A packet the batch path couldn't send falls back
     /// to the per-packet path. Errors are as for `send_wireguard`: with [`Error::NoPath`] the rest
     /// of the batch goes to the peer's last address if it has one, else is dropped
-    /// (fail-closed), and the caller asks the route layer to move the peer to DERP.
+    /// (fail-closed), and the caller asks the route layer to move the peer to DERP. A packet too large
+    /// for the path goes over DERP alone ([`subscribe_derp_handoff`](Self::subscribe_derp_handoff)),
+    /// and the rest of the batch stays on the path.
     pub async fn send_wireguard_batch<P: AsRef<[u8]>>(
         &self,
         peer: &DiscoPublicKey,
@@ -3040,6 +3170,13 @@ impl MagicSock {
                     }
                     return Err(Error::NoPath);
                 }
+                // Larger than the path carries unfragmented, which peer path MTU discovery asked
+                // for. The path stays, and smaller packets still use it, but this one can only
+                // arrive over DERP. Go drops it.
+                Err(Error::Io(e)) if self.peer_mtu_enabled() && crate::peer_mtu::is_too_big(&e) => {
+                    tracing::trace!(%peer, len = p.as_ref().len(), "too large for the path, using DERP");
+                    self.hand_to_derp(peer, &rest[i..=i]);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -3083,8 +3220,8 @@ impl MagicSock {
     }
 
     /// Wait for the next kernel batch (or connected-socket batch) and queue it in `pending`.
-    /// Returns with nothing queued when a [`rebind`](Self::rebind) takes the socket away while
-    /// this is parked on it: the clone is dropped on the way out (so the socket can close and its
+    /// Returns with nothing queued when [`set_peer_mtu`](Self::set_peer_mtu) changes the buffer size,
+    /// or when a [`rebind`](Self::rebind) takes the socket away, while this is parked on it: the clone is dropped on the way out (so the socket can close and its
     /// port be bound again), the caller loops, and the next call waits for the new socket to be
     /// published and then on it. The socket is read through the same receiver the select watches,
     /// so a rebind that lands between the read and the select is a wake-up, never missed.
@@ -3097,7 +3234,10 @@ impl MagicSock {
             udp: sock,
             generation,
         } = Self::bound_socket(&mut rebound).await;
+        // Read after the subscription: a later change of the size wakes the select below.
+        let recv_len = self.recv_len();
         if let Some(receiver) = &mut state.receiver {
+            receiver.resize(recv_len);
             let (batch, shared) = tokio::select! {
                 r = receiver.recv(&sock, None) => match r {
                     Ok(batch) => (crate::receive_batch::Received::Batch(batch), true),
@@ -3117,6 +3257,7 @@ impl MagicSock {
             state.pending.extend(batch);
         } else {
             let buf = &mut state.ordinary_buffer;
+            crate::receive_batch::resize(buf, recv_len);
             let (batch, shared) = tokio::select! {
                 r = sock.recv_from(buf) => match r {
                     Ok((n, from)) => (crate::receive_batch::Received::One((PacketMut::from(&buf[..n]), from)), true),
@@ -3165,7 +3306,7 @@ impl MagicSock {
         &self,
         (mut buf, from): crate::receive_batch::Datagram,
     ) -> Result<Option<ReceivedData>, Error> {
-        buf.truncate(RECV_BUF);
+        buf.truncate(self.recv_len());
         let datagram = &mut buf[..];
         // Active-STUN demux: a Binding Success Response to a request we sent on this same
         // socket. Checked before the disco demux because STUN and disco share this one socket;
@@ -5862,7 +6003,7 @@ mod tests {
                 .map(|addr| {
                     let tx = disco::random_tx_id();
                     pp.note_ping_sent(tx, addr, now);
-                    (laptop_pub, addr, tx)
+                    (laptop_pub, addr, tx, None)
                 })
                 .collect()
         };
@@ -13759,6 +13900,328 @@ mod tests {
                 .unwrap();
             sock.recv_data().await.unwrap().unwrap();
             assert!(last_udp().is_some(), "received data");
+        }
+    }
+
+    /// With peer path MTU discovery on, every discovery ping goes out once per size, the pongs
+    /// record the largest, and heartbeats stay small. Turning it on or off resets the paths, and a
+    /// rebind carries the don't-fragment bit over to the new socket.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn peer_mtu_discovery_probes_every_size_and_records_the_largest() {
+        async fn lens(sink: &tokio::net::UdpSocket, n: usize) -> Vec<(usize, Vec<u8>)> {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 10_000];
+            for _ in 0..n {
+                let (len, _) =
+                    tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
+                        .await
+                        .expect("a ping arrives")
+                        .unwrap();
+                got.push((len, buf[..len].to_vec()));
+            }
+            assert!(
+                sink.try_recv_from(&mut buf).is_err(),
+                "and no more than {n}"
+            );
+            got
+        }
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        let (us, peer) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), us.clone(), node_key)
+            .await
+            .unwrap();
+        let peer_pub = peer.public_key();
+        sock.add_peer_endpoints_unfiltered(peer_pub, [addr]);
+
+        assert_eq!(sock.send_pings_to_peer_now(&peer_pub).await.unwrap(), 1);
+        let small = lens(&sink, 1).await[0].0;
+        sock.confirm_direct_path_for_test(peer_pub, addr);
+        sock.set_peer_mtu(false);
+        assert!(sock.best_addr(&peer_pub).is_some(), "no change, no reset");
+
+        sock.set_peer_mtu(true);
+        assert!(sock.peer_mtu_enabled());
+        assert_eq!(
+            sock.best_addr(&peer_pub),
+            None,
+            "the paths are probed again"
+        );
+        assert_eq!(sock.send_pings_to_peer_now(&peer_pub).await.unwrap(), 6);
+        let pings = lens(&sink, 6).await;
+        let sizes: Vec<_> = pings.iter().map(|(len, _)| len + 28).collect();
+        assert_eq!(sizes, [1280, 1360, 1400, 1500, 8000, 9000]);
+
+        // All but the jumbo sizes come back.
+        let best_mtu = || lock(&sock.paths)[&peer_pub].best_mtu();
+        for (_, mut ping) in pings.into_iter().take(4) {
+            let Inbound::Ping { tx_id, .. } = disco::open(&peer, &mut ping).unwrap() else {
+                panic!("a padded ping is still a ping");
+            };
+            let mut pong = disco::seal_pong(&peer, &us.public_key(), tx_id, addr).unwrap();
+            let pong = disco::open(&us, &mut pong).unwrap();
+            sock.handle_disco(pong, addr).await.unwrap();
+        }
+        assert_eq!(sock.best_addr(&peer_pub), Some(addr));
+        assert_eq!(best_mtu(), 1500);
+
+        // Only the heartbeat is due now, and it is not padded.
+        let now = Instant::now();
+        sock.note_peer_activity(&peer_pub, now);
+        let refresh = now + Duration::from_secs(4);
+        assert_eq!(sock.send_pings_at(refresh).await.unwrap(), 1);
+        assert_eq!(lens(&sink, 1).await[0].0, small);
+
+        // The new socket refuses to fragment as well.
+        sock.rebind().await.unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let udp = sock.sock().await;
+            let refused = udp.send_to(&vec![0u8; 20_000], addr).await.unwrap_err();
+            assert!(crate::peer_mtu::is_too_big(&refused));
+        }
+        assert_eq!(sock.send_pings_to_peer_now(&peer_pub).await.unwrap(), 6);
+        lens(&sink, 6).await;
+
+        sock.set_peer_mtu(false);
+        assert_eq!(sock.send_pings_to_peer_now(&peer_pub).await.unwrap(), 1);
+        lens(&sink, 1).await;
+    }
+
+    /// Two engines with peer path MTU discovery on answer each other's largest probes, on every
+    /// receive path: the shared socket read one datagram or one kernel batch at a time, and a
+    /// socket connected to the peer. Both turn it on while a receive already waits. With it off the
+    /// buffers are the small ones.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn two_engines_confirm_the_largest_probed_mtu() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Path {
+            Ordinary,
+            Batched,
+            Connected,
+        }
+        async fn engine(disco: &DiscoPrivateKey, path: Path) -> Arc<MagicSock> {
+            let settings = crate::connected::Settings {
+                connected_sockets: path == Path::Connected,
+                ..Default::default()
+            };
+            let node_key = ts_keys::NodePrivateKey::random().public_key();
+            let sock = MagicSock::bind_with(localhost(), disco.clone(), node_key, settings)
+                .await
+                .unwrap()
+                .with_binding_verifier(allow_all());
+            sock.connected_rx.lock().await.receiver =
+                (path == Path::Batched).then(|| crate::receive_batch::Receiver::new(RECV_BUF));
+            Arc::new(sock)
+        }
+        for path in [Path::Ordinary, Path::Batched, Path::Connected] {
+            if path == Path::Connected && !cfg!(target_vendor = "apple") {
+                continue;
+            }
+            let (a_disco, b_disco) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+            let (a, b) = (engine(&a_disco, path).await, engine(&b_disco, path).await);
+            let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            let b_pub = b_disco.public_key();
+            let mut receives = tokio::task::JoinSet::new();
+            for sock in [&a, &b] {
+                let sock = sock.clone();
+                receives.spawn(async move { while sock.recv_data().await.is_ok() {} });
+            }
+            // Until both receives are parked on their socket.
+            while a.connected_rx.try_lock().is_ok() || b.connected_rx.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+
+            a.set_peer_mtu(true);
+            b.set_peer_mtu(true);
+            a.add_peer_endpoints_unfiltered(b_pub, [b_addr]);
+            if path == Path::Connected {
+                let shared = b.sock().await;
+                let enough = crate::connected::CONNECT_AFTER_BYTES as usize;
+                let mut connected = lock(&b.connected);
+                connected.note_sent(a_addr, enough, &shared);
+                assert!(connected.socket_for(a_addr).is_some());
+            }
+            assert_eq!(a.send_pings_to_peer_now(&b_pub).await.unwrap(), 6);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while lock(&a.paths)[&b_pub].best_mtu() != 9000 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{path:?}: the largest answered probe is {}",
+                    lock(&a.paths)[&b_pub].best_mtu()
+                )
+            });
+
+            b.set_peer_mtu(false);
+            assert_eq!(b.recv_len(), RECV_BUF);
+            receives.shutdown().await;
+            for sock in [&a, &b] {
+                let state = sock.connected_rx.lock().await;
+                assert_eq!(
+                    state.receiver.as_ref().map(|r| r.uses_kernel_batches()),
+                    (path == Path::Batched).then_some(true)
+                );
+            }
+        }
+    }
+
+    /// A data packet larger than the path carries unfragmented goes over DERP. The path stays
+    /// trusted, takes the rest of the batch, and is known to carry less from then on.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_packet_too_large_for_the_path_goes_over_derp() {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
+            .await
+            .unwrap();
+        let peer = DiscoPrivateKey::random().public_key();
+        let sink = UdpSocket::bind(localhost()).await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        let mut derp = sock.subscribe_derp_handoff(4);
+        sock.set_peer_mtu(true);
+        sock.confirm_direct_path_for_test(peer, addr);
+        *lock(&sock.link_mtu) = Some(1300);
+
+        let (small, large, last) = (vec![1; 100], vec![2; 1300], vec![3; 1272]);
+        sock.send_wireguard_batch(&peer, &[&small, &large, &last])
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        for sent in [&small, &last] {
+            let n = tokio::time::timeout(Duration::from_secs(2), sink.recv(&mut buf))
+                .await
+                .expect("what fits goes direct")
+                .unwrap();
+            assert_eq!(&buf[..n], &sent[..]);
+        }
+        let (to, pkts) = derp.try_recv().expect("the large packet goes over DERP");
+        assert_eq!((to, pkts.len()), (peer, 1));
+        assert_eq!(pkts[0].as_ref(), &large[..]);
+        assert!(derp.try_recv().is_err(), "and nothing else does");
+        assert_eq!(sock.best_addr(&peer), Some(addr));
+        assert_eq!(lock(&sock.paths)[&peer].best_mtu(), 1327);
+
+        // The same over a peer relay, whose header adds 8 bytes.
+        let relayed = DiscoPrivateKey::random().public_key();
+        sock.confirm_relay_path_for_test(relayed, addr, 7);
+        sock.send_wireguard_batch(&relayed, &[&last, &small])
+            .await
+            .unwrap();
+        let (to, pkts) = derp.try_recv().expect("too large for the relay");
+        assert_eq!((to, pkts[0].as_ref()), (relayed, &last[..]));
+        let n = tokio::time::timeout(Duration::from_secs(2), sink.recv(&mut buf))
+            .await
+            .expect("the relay gets the small one")
+            .unwrap();
+        assert_eq!(n, small.len() + 8);
+        assert!(sock.has_send_path(&relayed));
+    }
+
+    /// With peer path MTU discovery off, a refused packet is the error it always was: nothing goes
+    /// over DERP and nothing is learned about the path, direct or peer relay.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn without_mtu_discovery_a_refused_packet_is_an_error() {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
+            .await
+            .unwrap();
+        let sink = UdpSocket::bind(localhost()).await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        let mut derp = sock.subscribe_derp_handoff(4);
+        let direct = DiscoPrivateKey::random().public_key();
+        let relayed = DiscoPrivateKey::random().public_key();
+        // On and off again changes nothing either.
+        for switched in [false, true] {
+            sock.set_peer_mtu(switched);
+            sock.set_peer_mtu(false);
+            sock.confirm_direct_path_for_test(direct, addr);
+            sock.confirm_relay_path_for_test(relayed, addr, 7);
+            *lock(&sock.link_mtu) = Some(1300);
+            let best_mtu = |peer| lock(&sock.paths).get(peer).map(|path| path.best_mtu());
+            for peer in [&direct, &relayed] {
+                let before = best_mtu(peer);
+                let sent = sock.send_wireguard_batch(peer, &[&[2; 1300]]).await;
+                let Err(Error::Io(refused)) = sent else {
+                    panic!("switched = {switched}: {sent:?}");
+                };
+                assert!(crate::peer_mtu::is_too_big(&refused));
+                assert_eq!(best_mtu(peer), before, "switched = {switched}");
+                assert!(derp.try_recv().is_err(), "switched = {switched}");
+            }
+            *lock(&sock.link_mtu) = None;
+        }
+    }
+
+    /// The don't-fragment option of the underlay socket follows the feature, for every address
+    /// family the socket sends to, and a new socket gets it as well.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_dont_fragment_option_follows_mtu_discovery() {
+        use crate::peer_mtu::tests::{OFF, ON, dont_fragment};
+        for bind in ["127.0.0.1:0", "[::1]:0", "[::]:0"] {
+            let bind: SocketAddr = bind.parse().unwrap();
+            let node_key = ts_keys::NodePrivateKey::random().public_key();
+            let sock = MagicSock::bind(bind, DiscoPrivateKey::random(), node_key)
+                .await
+                .unwrap()
+                .with_enable_ipv6(bind.is_ipv6());
+            assert_eq!(sock.local_addr().unwrap().is_ipv6(), bind.is_ipv6());
+            let option = async || dont_fragment(&*sock.sock().await, bind.is_ipv6());
+            let initial = option().await;
+            assert!(initial.iter().all(|value| *value != ON), "{bind}");
+
+            sock.set_peer_mtu(true);
+            assert!(sock.peer_mtu_enabled(), "{bind}");
+            assert!(option().await.iter().all(|value| *value == ON), "{bind}");
+            sock.rebind().await.unwrap();
+            assert!(
+                option().await.iter().all(|value| *value == ON),
+                "{bind}: rebind"
+            );
+            sock.set_peer_mtu(false);
+            assert!(option().await.iter().all(|value| *value == OFF), "{bind}");
+            sock.rebind().await.unwrap();
+            assert_eq!(option().await, initial, "{bind}: a new socket, as before");
+        }
+    }
+
+    /// A ping that never left is forgotten, whatever stopped it: `only-tcp-443`, or a send error.
+    /// Its silence says nothing about the path.
+    #[tokio::test]
+    async fn unsent_pings_are_forgotten() {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
+            .await
+            .unwrap();
+        let peer = DiscoPrivateKey::random().public_key();
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        sock.add_peer_endpoints_unfiltered(peer, [addr]);
+        let in_flight = || lock(&sock.paths)[&peer].in_flight_len();
+        for probe_mtu in [false, true] {
+            sock.set_peer_mtu(probe_mtu);
+            for tcp_only in [true, false] {
+                sock.set_only_tcp_443(tcp_only);
+                if !tcp_only {
+                    lock(&sock.unreachable).insert(addr);
+                }
+                let what = format!("probe_mtu = {probe_mtu}, tcp_only = {tcp_only}");
+                assert_eq!(sock.send_pings_to_peer_now(&peer).await.unwrap(), 0);
+                assert_eq!(in_flight(), 0, "{what}");
+                let answer = sock.ping_now(&peer, Duration::from_secs(1)).await;
+                assert!(!matches!(answer, Ok(Some(_))));
+                assert_eq!(in_flight(), 0, "{what}: ping_now");
+                let answer = sock.ping_udp_now(&peer, Duration::from_secs(1)).await;
+                assert!(matches!(answer, Ok(None)));
+                assert_eq!(in_flight(), 0, "{what}: ping_udp_now");
+            }
         }
     }
 

@@ -7,7 +7,26 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 pub(crate) const MAX_BATCH: usize = 16;
+/// The largest datagram accepted while no path MTU probe is expected.
 pub(crate) const BUFFER_LEN: usize = 1600;
+
+/// The largest datagram to accept, and the size of a receive buffer: while peer path MTU discovery
+/// is on, every size a peer probes ([`WIRE_MTUS`](crate::peer_mtu::WIRE_MTUS)).
+pub(crate) const fn buffer_len(peer_mtu: bool) -> usize {
+    if peer_mtu {
+        let sizes = crate::peer_mtu::WIRE_MTUS;
+        sizes[sizes.len() - 1] as usize
+    } else {
+        BUFFER_LEN
+    }
+}
+
+/// Make `buffer` `len` bytes long, giving back the memory of a larger one.
+pub(crate) fn resize(buffer: &mut Vec<u8>, len: usize) {
+    if buffer.len() != len {
+        *buffer = vec![0; len];
+    }
+}
 pub(crate) type Datagram = (ts_packet::PacketMut, SocketAddr);
 
 /// Single-packet handoffs keep the default path allocation-free at the envelope level.
@@ -91,12 +110,25 @@ pub(crate) struct Receiver {
     kernel: bool,
 }
 impl Receiver {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(buffer_len: usize) -> Self {
         Self {
-            buffers: core::array::from_fn(|_| vec![0; BUFFER_LEN]),
+            buffers: core::array::from_fn(|_| vec![0; buffer_len]),
             #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             kernel: true,
         }
+    }
+
+    /// Accept datagrams of up to `buffer_len` bytes from now on.
+    pub(crate) fn resize(&mut self, buffer_len: usize) {
+        for buffer in &mut self.buffers {
+            resize(buffer, buffer_len);
+        }
+    }
+
+    /// Whether the kernel's batch call worked so far.
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+    pub(crate) fn uses_kernel_batches(&self) -> bool {
+        self.kernel
     }
 
     pub(crate) async fn recv(
@@ -342,7 +374,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let mut receiver = Receiver::new();
+        let mut receiver = Receiver::new(BUFFER_LEN);
         let mut got = Vec::new();
         while got.len() < 33 {
             let batch =
@@ -368,6 +400,64 @@ mod tests {
         }
     }
 
+    /// Probes of every size between small packets, all in one kernel batch, arrive whole. After the
+    /// buffers shrink again only the large ones are cut, and the packets behind them are intact.
+    #[tokio::test]
+    async fn a_mixed_batch_with_the_largest_probes_arrives_whole() {
+        async fn batch(
+            receiver: &mut Receiver,
+            rx: &UdpSocket,
+            tx: &UdpSocket,
+            sizes: &[usize],
+        ) -> Vec<usize> {
+            for (i, size) in sizes.iter().enumerate() {
+                let packet = vec![i as u8; *size];
+                tx.send_to(&packet, rx.local_addr().unwrap()).await.unwrap();
+            }
+            let mut lens = Vec::new();
+            let mut largest = 0;
+            while lens.len() < sizes.len() {
+                let wait = std::time::Duration::from_secs(2);
+                let got = tokio::time::timeout(wait, receiver.recv(rx, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                largest = largest.max(got.len());
+                for (data, from) in got {
+                    assert_eq!(from, tx.local_addr().unwrap());
+                    assert!(data.iter().all(|byte| *byte == lens.len() as u8));
+                    lens.push(data.len());
+                }
+            }
+            assert!(largest > 1, "one call must return several packets");
+            lens
+        }
+
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let rx = UdpSocket::bind(local).await.unwrap();
+            let tx = UdpSocket::bind(local).await.unwrap();
+            for socket in [&rx, &tx] {
+                let socket = socket2::SockRef::from(socket);
+                socket.set_recv_buffer_size(1 << 20).unwrap();
+                socket.set_send_buffer_size(1 << 20).unwrap();
+            }
+            let to = rx.local_addr().unwrap();
+            let sizes: Vec<_> = crate::peer_mtu::WIRE_MTUS
+                .iter()
+                .flat_map(|mtu| [crate::peer_mtu::ping_len(*mtu, to), 1])
+                .collect();
+            let mut receiver = Receiver::new(BUFFER_LEN);
+            receiver.resize(buffer_len(true));
+            assert_eq!(batch(&mut receiver, &rx, &tx, &sizes).await, sizes);
+
+            receiver.resize(buffer_len(false));
+            assert!(receiver.buffers.iter().all(|b| b.capacity() == BUFFER_LEN));
+            let cut: Vec<_> = sizes.iter().map(|size| (*size).min(BUFFER_LEN)).collect();
+            assert_eq!(batch(&mut receiver, &rx, &tx, &sizes).await, cut);
+            assert!(receiver.uses_kernel_batches());
+        }
+    }
+
     #[tokio::test]
     async fn unavailable_syscall_falls_back_without_losing_datagrams() {
         for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
@@ -379,7 +469,7 @@ mod tests {
             tx.send_to(b"second", rx.local_addr().unwrap())
                 .await
                 .unwrap();
-            let mut receiver = Receiver::new();
+            let mut receiver = Receiver::new(BUFFER_LEN);
             let got = rx
                 .async_io(Interest::READABLE, || {
                     receiver.try_recv_with(&rx, None, |_, _, _| {
@@ -417,7 +507,7 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         rx.connect(tx.local_addr().unwrap()).await.unwrap();
-        let mut receiver = Receiver::new();
+        let mut receiver = Receiver::new(BUFFER_LEN);
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(10),
@@ -452,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn would_block_does_not_disable_batching() {
         let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut receiver = Receiver::new();
+        let mut receiver = Receiver::new(BUFFER_LEN);
         let error = receiver
             .try_recv_with(&rx, None, |_, _, _| Err(io::ErrorKind::WouldBlock.into()))
             .unwrap_err();

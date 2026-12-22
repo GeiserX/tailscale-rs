@@ -73,7 +73,19 @@ pub fn seal_ping(
     receiver: &DiscoPublicKey,
     tx_id: TxId,
 ) -> Result<Vec<u8>, DiscoError> {
-    let mut buf = vec![0u8; Packet::size_for_message(Ping::size_with_padding(0))];
+    seal_padded_ping(our_disco, our_node_key, receiver, tx_id, 0)
+}
+
+/// [`seal_ping`], padded with zeros to `len` bytes to probe the path MTU. A smaller `len` adds no
+/// padding.
+pub(crate) fn seal_padded_ping(
+    our_disco: &DiscoPrivateKey,
+    our_node_key: NodePublicKey,
+    receiver: &DiscoPublicKey,
+    tx_id: TxId,
+    len: usize,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; len.max(Packet::size_for_message(Ping::size_with_padding(0)))];
 
     let pkt = Packet::init_from_bytes::<Ping>(&mut buf, |ping| {
         ping.tx_id = tx_id;

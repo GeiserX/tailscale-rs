@@ -117,6 +117,16 @@ pub(crate) struct MagicsockMetrics {
     pub recv_data_peer_relay_bytes: &'static Metric,
     /// UDP path lifetime probing.
     pub udp_lifetime: UdpLifetimeMetrics,
+    /// Padded pings sent to probe the path MTU (`magicsock_disco_sent_peer_mtu_probes`).
+    pub peer_mtu_probes_sent: &'static Metric,
+    /// The bytes of those, IP and UDP headers included
+    /// (`magicsock_disco_sent_peer_mtu_probe_bytes`).
+    pub peer_mtu_probe_bytes_sent: &'static Metric,
+    /// The largest path MTU a peer has confirmed (`magicsock_max_peer_mtu_probed`).
+    pub max_peer_mtu_probed: &'static Metric,
+    /// Pongs to those pings, per size in [`WIRE_MTUS`](crate::peer_mtu::WIRE_MTUS)
+    /// (`magicsock_recv_disco_peer_mtu_probes_by_mtu_<mtu>`).
+    pub peer_mtu_probes_answered: [&'static Metric; 6],
 }
 
 /// The counters of [`crate::udp_lifetime`], Go's `metricUDPLifetime*`
@@ -169,7 +179,7 @@ impl UdpLifetimeMetrics {
 #[cfg(not(test))]
 pub(crate) fn metrics() -> &'static MagicsockMetrics {
     static M: std::sync::OnceLock<MagicsockMetrics> = std::sync::OnceLock::new();
-    M.get_or_init(|| new_metrics(Metric::new_counter))
+    M.get_or_init(|| new_metrics(Metric::new_counter, Metric::new_gauge))
 }
 
 /// This crate's tests compare counters before and after an operation while other tests run. Each
@@ -182,15 +192,22 @@ pub(crate) fn metrics() -> &'static MagicsockMetrics {
     thread_local! {
         static M: &'static MagicsockMetrics = {
             let set = SETS.fetch_add(1, Ordering::Relaxed);
-            Box::leak(Box::new(new_metrics(|name| {
-                Metric::new_counter(Box::leak(format!("{name}_test{set}").into_boxed_str()))
-            })))
+            let name = |name: &'static str| -> &'static str {
+                &*Box::leak(format!("{name}_test{set}").into_boxed_str())
+            };
+            Box::leak(Box::new(new_metrics(
+                |n: &'static str| Metric::new_counter(name(n)),
+                |n: &'static str| Metric::new_gauge(name(n)),
+            )))
         };
     }
     M.with(|m| *m)
 }
 
-fn new_metrics(new_counter: impl Fn(&'static str) -> &'static Metric) -> MagicsockMetrics {
+fn new_metrics(
+    new_counter: impl Fn(&'static str) -> &'static Metric,
+    new_gauge: impl Fn(&'static str) -> &'static Metric,
+) -> MagicsockMetrics {
     MagicsockMetrics {
         send_udp: new_counter("magicsock_send_udp"),
         send_udp_bytes: new_counter("magicsock_send_udp_bytes"),
@@ -224,6 +241,17 @@ fn new_metrics(new_counter: impl Fn(&'static str) -> &'static Metric) -> Magicso
         recv_data_peer_relay: new_counter("magicsock_recv_data_peer_relay"),
         recv_data_peer_relay_bytes: new_counter("magicsock_recv_data_peer_relay_bytes"),
         udp_lifetime: UdpLifetimeMetrics::new(&new_counter),
+        peer_mtu_probes_sent: new_counter("magicsock_disco_sent_peer_mtu_probes"),
+        peer_mtu_probe_bytes_sent: new_counter("magicsock_disco_sent_peer_mtu_probe_bytes"),
+        max_peer_mtu_probed: new_gauge("magicsock_max_peer_mtu_probed"),
+        peer_mtu_probes_answered: [
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_1280"),
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_1360"),
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_1400"),
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_1500"),
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_8000"),
+            new_counter("magicsock_recv_disco_peer_mtu_probes_by_mtu_9000"),
+        ],
     }
 }
 
