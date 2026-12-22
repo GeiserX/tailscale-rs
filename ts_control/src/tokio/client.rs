@@ -105,6 +105,9 @@ pub(super) struct CarriedNodeState {
     /// single source of truth read into every register and map request (Go
     /// `ipn/ipnlocal/serve.go:1893-1913`).
     ingress_enabled_pushed: bool,
+    /// Whether this node advertises `Hostinfo.PeerRelay` (`None` until a live update overrides
+    /// `config.relay_server_port.is_some()`).
+    peer_relay: Option<bool>,
 }
 
 impl CarriedNodeState {
@@ -160,6 +163,20 @@ impl CarriedNodeState {
         changed
     }
 
+    /// Record whether `Hostinfo.PeerRelay` is advertised. Returns whether it changed.
+    fn set_peer_relay(&mut self, enabled: bool) -> bool {
+        let changed = self.peer_relay != Some(enabled);
+        self.peer_relay = Some(enabled);
+        changed
+    }
+
+    /// Whether this node advertises `Hostinfo.PeerRelay`: the last live update when set, else
+    /// `config.relay_server_port.is_some()` (Go `ipn/ipnlocal/local.go:7102-7103`).
+    pub(super) fn current_peer_relay(&self, config: &crate::Config) -> bool {
+        self.peer_relay
+            .unwrap_or(config.relay_server_port.is_some())
+    }
+
     /// Set the node's current routes, hostname, and Funnel ingress state on a [`MapRequestBuilder`]:
     /// the runtime ones when set, else the start-up ones from `config`. Then [`apply`](Self::apply)
     /// the rest. Every map request is built through here, so none of them reverts a runtime change
@@ -176,7 +193,8 @@ impl CarriedNodeState {
         let ingress_enabled = self.current_ingress_enabled(config);
         builder = builder
             .wire_ingress(config.wire_ingress && !ingress_enabled)
-            .ingress_enabled(ingress_enabled);
+            .ingress_enabled(ingress_enabled)
+            .peer_relay(self.current_peer_relay(config));
         self.apply(builder)
     }
 
@@ -532,6 +550,16 @@ impl AsyncControlClient {
         self.handle.set_ingress_enabled(enabled);
     }
 
+    /// Update `Hostinfo.PeerRelay` and push a non-streaming Hostinfo update to control if changed.
+    pub async fn set_peer_relay(&mut self, enabled: bool) {
+        self.handle.set_peer_relay(enabled);
+    }
+
+    /// Return the current `Hostinfo.PeerRelay` flag carried by this control client.
+    pub fn peer_relay(&self) -> bool {
+        self.handle.peer_relay()
+    }
+
     /// Construct the URL that should be used to fetch the netmap.
     pub fn map_url(&self) -> Url {
         self.base_url
@@ -814,6 +842,18 @@ impl ControlHandle {
     pub fn ingress_enabled(&self) -> bool {
         self.ingress_active
             .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set whether this node advertises `Hostinfo.PeerRelay` (Go `ipn/ipnlocal/local.go:7102-7103`),
+    /// pushing a non-streaming Hostinfo update to control when the value changes.
+    pub fn set_peer_relay(&self, enabled: bool) {
+        self.carried
+            .send_if_modified(|carried| carried.set_peer_relay(enabled));
+    }
+
+    /// Return whether this node currently advertises `Hostinfo.PeerRelay`.
+    pub fn peer_relay(&self) -> bool {
+        self.carried.borrow().peer_relay.unwrap_or(false)
     }
 }
 
@@ -1477,8 +1517,10 @@ impl ClientLoop {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let ingress_active = p.config.ingress_active.clone();
         let initial_ingress = ingress_active.load(core::sync::atomic::Ordering::Relaxed);
+        let initial_peer_relay = p.config.relay_server_port.is_some();
         let (carried_tx, carried) = watch::channel(CarriedNodeState {
             ingress_enabled_pushed: initial_ingress,
+            peer_relay: Some(initial_peer_relay),
             ..CarriedNodeState::default()
         });
         let (connected, connected_rx) = watch::channel(MapPollState::default());
@@ -2635,6 +2677,7 @@ fn with_hostinfo<'a>(
         .services_hash(services_hash)
         .wire_ingress(config.wire_ingress && !ingress_enabled)
         .ingress_enabled(ingress_enabled)
+        .peer_relay(config.relay_server_port.is_some())
         // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
         // connector (`b.appConnector != nil`). This engine has no app connector (classic or
         // conn25), so map requests never advertise `true` and always send explicit `false`

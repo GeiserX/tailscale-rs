@@ -48,7 +48,12 @@ use crate::{
 };
 
 mod relay_client;
+mod relay_server;
 pub use relay_client::StartRelayClient;
+pub use relay_server::{
+    PeerRelayServerStatus, RelayClientInfo, RelayServerSession, RelayServerStatus,
+    SetRelayServerPort, SetRelayServerStaticEndpoints,
+};
 
 /// A peer sent us a disco frame sealed under one of its two known disco keys, and it was **not**
 /// the key we are currently sending to.
@@ -367,6 +372,8 @@ pub struct DirectManager {
     network_monitor: bool,
     /// The latest self node, for the peer-relay allocation client (see [`relay_client`]).
     relay_self: tokio::sync::watch::Sender<Option<Arc<ts_control::Node>>>,
+    /// Lifecycle controller for this node's UDP peer-relay server (see [`relay_server`]).
+    relay_server: Arc<Mutex<relay_server::RelayServerController>>,
     /// The runtime's shutdown signal, for tasks started after `on_start`.
     shutdown: tokio::sync::watch::Receiver<bool>,
     #[allow(dead_code)]
@@ -1746,6 +1753,11 @@ impl kameo::Actor for DirectManager {
                     #[cfg(feature = "network-monitor")]
                     network_monitor: env.network_monitor,
                     relay_self: tokio::sync::watch::Sender::new(None),
+                    relay_server: Arc::new(Mutex::new(relay_server::RelayServerController::new(
+                        env.relay_server_port,
+                        env.relay_server_static_endpoints.clone(),
+                        env.enable_ipv6,
+                    ))),
                     shutdown: env.shutdown.clone(),
                     tasks,
                 });
@@ -1926,6 +1938,14 @@ impl kameo::Actor for DirectManager {
         #[cfg(not(feature = "portmapper"))]
         drop(port_map_tx);
 
+        let mut relay_server = relay_server::RelayServerController::new(
+            env.relay_server_port,
+            env.relay_server_static_endpoints.clone(),
+            env.enable_ipv6,
+        );
+        relay_server.reconcile().await;
+        let relay_server = Arc::new(Mutex::new(relay_server));
+
         Ok(Self {
             sock: Some(sock),
             transport_id: Some(transport_id),
@@ -1940,6 +1960,7 @@ impl kameo::Actor for DirectManager {
             #[cfg(feature = "network-monitor")]
             network_monitor: env.network_monitor,
             relay_self: tokio::sync::watch::Sender::new(None),
+            relay_server,
             shutdown: env.shutdown.clone(),
             tasks,
         })
@@ -2160,6 +2181,22 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         );
         if let Some(node) = msg.node.as_ref() {
             self.relay_self.send_replace(Some(Arc::new(node.clone())));
+            let disabled = node.has_node_attr(relay_server::NODE_ATTR_DISABLE_RELAY_SERVER);
+            self.relay_server
+                .lock()
+                .await
+                .set_disable_relay_server(disabled)
+                .await;
+        }
+        // Refresh STUN servers on every DERP map update (even when the update carries no self
+        // node, mirroring Go `feature/relayserver/relayserver.go:114-121`).
+        if (msg.derp.is_some() || msg.node.is_some())
+            && let Ok((stun_servers,)) = self.multiderp.ask(multiderp::StunServersV4).await
+        {
+            self.relay_server
+                .lock()
+                .await
+                .set_stun_servers(stun_servers);
         }
         // `only-tcp-443` stops the port mapper's LAN sends too, synchronously and deletes
         // included. Go passes `onlyTCP443` as the portmapper's disable-all knob, which blocks

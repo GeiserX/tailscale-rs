@@ -243,6 +243,13 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Advertise whether this node is willing to relay traffic for other peers as a peer relay
+    /// server (`HostInfo.PeerRelay`, Go `ipn/ipnlocal/local.go:7102-7103`).
+    pub fn peer_relay(mut self, value: bool) -> Self {
+        self.host_info_mut().peer_relay = value;
+        self
+    }
+
     /// Advertise whether this node is acting as an **app connector** (`HostInfo.AppConnector`),
     /// mirroring Go's `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
     /// Go calls `.Set(advertise)` **unconditionally**, so a default Go/tsnet node always sends the key:

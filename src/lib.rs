@@ -245,9 +245,10 @@ pub use ts_runtime::{
     FileTarget, FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location,
     NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
     PeerState, PeerTraffic, PeerWireGuardState, PortMapFacets, PortMapProbeResult, PortMapStatus,
-    ProbeBindConfig, RegionLatency, RegistrationError, Severity, Status, StatusNode,
-    TaildropTargetStatus, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
-    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
+    ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo, RelayServerSession,
+    RelayServerStatus, Severity, Status, StatusNode, TaildropTargetStatus, TailnetStatus,
+    TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError,
+    WhoIs, WhoIsProto,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -2092,6 +2093,37 @@ impl Device {
     pub async fn set_hostname(&self, hostname: String) -> Result<(), Error> {
         self.runtime
             .set_hostname(hostname)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Set or clear the peer-relay server's UDP port at runtime (Go
+    /// `tailscale set --relay-server-port`). Starts, restarts, or stops the local UDP relay server
+    /// and pushes `Hostinfo.PeerRelay` to control.
+    pub async fn set_relay_server_port(&self, port: Option<u16>) -> Result<(), Error> {
+        self.runtime
+            .set_relay_server_port(port)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Update the static `ip:port` candidate endpoints advertised by the peer-relay server at
+    /// runtime (Go `tailscale set --relay-server-static-endpoints`).
+    pub async fn set_relay_server_static_endpoints(
+        &self,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<(), Error> {
+        self.runtime
+            .set_relay_server_static_endpoints(endpoints)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Return the current peer-relay server status and active sessions, backing the daemon's
+    /// `debug peer-relay-sessions` endpoint (Go `feature/relayserver/relayserver.go:44-63`).
+    pub async fn peer_relay_server_status(&self) -> Result<RelayServerStatus, Error> {
+        self.runtime
+            .peer_relay_server_status()
             .await
             .map_err(Into::into)
     }

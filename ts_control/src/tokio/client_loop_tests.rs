@@ -4223,6 +4223,66 @@ async fn set_ingress_enabled_pushes_hostinfo_updates_and_dedups() {
     assert_eq!(off["Hostinfo"]["WireIngress"].as_bool(), Some(true));
 }
 
+/// `ControlHandle::set_peer_relay` pushes a non-streaming Hostinfo update with `PeerRelay: true`
+/// when enabled, omits it when disabled, and deduplicates unchanged calls (Go
+/// `ipn/ipnlocal/local.go:7102-7103`).
+#[tokio::test(start_paused = true)]
+async fn set_peer_relay_pushes_hostinfo_updates_and_dedups() {
+    let setup = Setup::default();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+
+    let (initial, _) = client.next_update().await;
+    assert_eq!(initial["Hostinfo"]["PeerRelay"].as_bool(), None);
+
+    // Unchanged false sends no map update.
+    client.handle.set_peer_relay(false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+
+    // Turning on pushes PeerRelay=true.
+    client.handle.set_peer_relay(true);
+    let (on, _) = client.next_update().await;
+    assert_eq!(on["Hostinfo"]["PeerRelay"].as_bool(), Some(true));
+
+    // Unchanged true sends no map update.
+    client.handle.set_peer_relay(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+
+    // Turning off omits PeerRelay again.
+    client.handle.set_peer_relay(false);
+    let (off, _) = client.next_update().await;
+    assert_eq!(off["Hostinfo"]["PeerRelay"].as_bool(), None);
+}
+
+/// Configuring `Config::relay_server_port = Some(_)` advertises `Hostinfo.PeerRelay: true` on
+/// both registration (`register_hostinfo`) and the initial map request (`with_hostinfo`).
+#[tokio::test(start_paused = true)]
+async fn relay_server_port_config_advertises_peer_relay_on_register_and_initial_map() {
+    let cfg = crate::Config {
+        relay_server_port: Some(40000),
+        ..Default::default()
+    };
+    let carried = crate::tokio::client::CarriedNodeState::default();
+    let host = crate::hostinfo::HostInfoData::detect();
+    let reg_hi = crate::tokio::register::register_hostinfo(&cfg, &carried, "test", &host, "");
+    assert!(reg_hi.peer_relay);
+
+    let cfg_off = crate::Config {
+        relay_server_port: None,
+        ..Default::default()
+    };
+    let reg_hi_off =
+        crate::tokio::register::register_hostinfo(&cfg_off, &carried, "test", &host, "");
+    assert!(!reg_hi_off.peer_relay);
+
+    let mut setup = Setup::default();
+    setup.config.relay_server_port = Some(40000);
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    let (initial, _) = client.next_update().await;
+    assert_eq!(initial["Hostinfo"]["PeerRelay"].as_bool(), Some(true));
+}
+
 /// The Funnel listener stores the shared flag first and then calls `set_ingress_enabled`, so the
 /// flag already has the new value. The change still reaches control, both ways.
 #[tokio::test(start_paused = true)]

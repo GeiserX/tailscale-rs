@@ -4028,6 +4028,37 @@ impl Message<SetHostname> for ControlRunner {
     }
 }
 
+/// Update this node's `Hostinfo.PeerRelay` at control — the wire half of
+/// [`Runtime::set_relay_server_port`](crate::Runtime::set_relay_server_port).
+#[derive(Debug)]
+pub struct SetPeerRelay(pub bool);
+
+impl Message<SetPeerRelay> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetPeerRelay, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(peer_relay = msg.0, "updating peer_relay at control");
+        self.client.set_peer_relay(msg.0).await;
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct PeerRelayForTest;
+
+#[cfg(test)]
+impl Message<PeerRelayForTest> for ControlRunner {
+    type Reply = bool;
+
+    async fn handle(
+        &mut self,
+        _msg: PeerRelayForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.client.peer_relay()
+    }
+}
+
 /// Run a web-client auth RPC until it completes or `cancel` closes (caller dropped or outer
 /// deadline fired), cancelling the in-flight future so abandoned polls do not leak.
 async fn run_cancellable_web_client<F, S>(
@@ -8344,6 +8375,60 @@ mod status_handoff_tests {
         runner.wait_for_startup().await;
         assert!(runner.is_alive(), "the runner starts");
         (runner, state_rx)
+    }
+
+    #[tokio::test]
+    async fn set_relay_server_port_updates_direct_and_control_peer_relay() {
+        let stack = Stack::start().await;
+        let (runner, _state) = runner(&stack).await;
+
+        assert!(
+            !runner.ask(PeerRelayForTest).await.unwrap(),
+            "PeerRelay starts false when relay_server_port is None"
+        );
+        assert_eq!(
+            stack
+                .direct
+                .ask(crate::direct::PeerRelayServerStatus)
+                .await
+                .unwrap()
+                .udp_port,
+            None
+        );
+
+        crate::apply_relay_server_port(&stack.direct, &runner, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(
+            stack
+                .direct
+                .ask(crate::direct::PeerRelayServerStatus)
+                .await
+                .unwrap()
+                .udp_port,
+            Some(0)
+        );
+        assert!(
+            runner.ask(PeerRelayForTest).await.unwrap(),
+            "Hostinfo.PeerRelay must become true when relay_server_port is set"
+        );
+
+        crate::apply_relay_server_port(&stack.direct, &runner, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            stack
+                .direct
+                .ask(crate::direct::PeerRelayServerStatus)
+                .await
+                .unwrap()
+                .udp_port,
+            None
+        );
+        assert!(
+            !runner.ask(PeerRelayForTest).await.unwrap(),
+            "Hostinfo.PeerRelay must become false when relay_server_port is cleared"
+        );
     }
 
     #[tokio::test]

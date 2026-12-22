@@ -186,9 +186,8 @@ pub struct HostInfo<'a> {
     /// via c2n (control-to-node).
     pub services_hash: &'a str,
     /// Whether this node is willing to relay traffic for other peers as a **peer relay**
-    /// (`Hostinfo.PeerRelay` in Go; the node runs a UDP relay server other peers can allocate
-    /// endpoints on). This fork is a relay *client* only and never sets this true for itself, but
-    /// parses it off peers so it can recognize which peers offer a relay.
+    /// (`Hostinfo.PeerRelay` in Go, `ipn/ipnlocal/local.go:7102-7103`; set when a relay server
+    /// port is configured).
     pub peer_relay: bool,
 
     /// The Tailscale node's selected exit node. Empty when unselected. Wire key `ExitNodeID` (Go's

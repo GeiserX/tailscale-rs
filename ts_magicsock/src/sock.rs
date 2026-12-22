@@ -384,6 +384,24 @@ pub struct DerpSource {
     pub region_id: u32,
 }
 
+/// Async callback invoked when a peer sends an `AllocateUDPRelayEndpointRequest` over DERP
+/// (`MagicSock::handle_relayed_disco`). Returns `Some(endpoint)` to send an
+/// `AllocateUDPRelayEndpointResponse` back over DERP, or `None` to drop the request.
+///
+/// The runtime installs this callback to enforce `tailscale.com/cap/relay` and
+/// `disable-relay-server`, retry starting a failed relay server bind if needed, and allocate on
+/// its [`crate::UdpRelayServer`].
+pub type RelayAllocHandler = Arc<
+    dyn Fn(
+            NodePublicKey,
+            DiscoPublicKey,
+            [DiscoPublicKey; 2],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<RelayServerEndpoint>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 /// The outcome of [`MagicSock::handle_relayed_disco`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayedDisco {
@@ -757,6 +775,8 @@ pub struct MagicSock {
     /// it neither allocates nor accepts a peer's `CallMeMaybeVia`. See
     /// [`set_relay_client_enabled`](Self::set_relay_client_enabled).
     relay_client_enabled: AtomicBool,
+    /// Optional handler for inbound `AllocateUDPRelayEndpointRequest` frames arriving over DERP.
+    relay_alloc_handler: Mutex<Option<RelayAllocHandler>>,
     /// Test-only: accept a **loopback** relay `addr:port`, which
     /// [`is_pingable_candidate`](Self::is_pingable_candidate) would reject.
     ///
@@ -886,6 +906,7 @@ impl MagicSock {
             relay_outbox: Default::default(),
             relay_outbox_ready: tokio::sync::Notify::new(),
             relay_client_enabled: AtomicBool::new(true),
+            relay_alloc_handler: Mutex::new(None),
             #[cfg(test)]
             allow_loopback_relay: AtomicBool::new(false),
             #[cfg(test)]
@@ -3273,6 +3294,46 @@ impl MagicSock {
                 }
                 RelayedDisco::Consumed
             }
+            Ok(Inbound::AllocateUdpRelayEndpointsRequest {
+                sender,
+                client_disco,
+                generation,
+            }) => {
+                // Go `wgengine/magicsock/magicsock.go:2559-2619`:
+                // 1. Sender must be a known peer whose netmap disco key binds to `derpNodeSrc`.
+                // 2. Sender's disco key must be one of the two requested `client_disco` keys.
+                // 3. The runtime's handler checks `tailscale.com/cap/relay` and allocates on the
+                //    local `UdpRelayServer`.
+                if !self.call_me_maybe_sender_allowed(&sender, derp_node_src) {
+                    return RelayedDisco::Consumed;
+                }
+                if sender != client_disco[0] && sender != client_disco[1] {
+                    tracing::debug!(
+                        %sender,
+                        node = %derp_node_src,
+                        "dropping AllocateUDPRelayEndpointRequest: client_disco does not contain sender"
+                    );
+                    return RelayedDisco::Consumed;
+                }
+                let handler = lock(&self.relay_alloc_handler).clone();
+                let Some(handler) = handler else {
+                    return RelayedDisco::Consumed;
+                };
+                let Some(endpoint) = handler(*derp_node_src, sender, client_disco).await else {
+                    return RelayedDisco::Consumed;
+                };
+                match disco::seal_allocate_response(&self.our_disco, &sender, generation, &endpoint)
+                {
+                    Ok(frame) => RelayedDisco::Reply {
+                        to: src.node_key,
+                        frame,
+                    },
+                    Err(e) => {
+                        tracing::debug!(error = %e, "failed to seal AllocateUDPRelayEndpointResponse");
+                        RelayedDisco::Consumed
+                    }
+                }
+            }
             Ok(other) => {
                 // A relayed Pong or a bind-handshake message: deliberately dropped (see the method
                 // docs). It was still a valid disco frame, so report it consumed and keep it off
@@ -3290,6 +3351,12 @@ impl MagicSock {
                 RelayedDisco::Consumed
             }
         }
+    }
+
+    /// Install or clear the handler that answers inbound `AllocateUDPRelayEndpointRequest` frames
+    /// arriving over DERP (Go `Conn.allocRelayEndpointPub` -> `relayserver.extension.onAllocReq`).
+    pub fn set_relay_alloc_handler(&self, handler: Option<RelayAllocHandler>) {
+        *lock(&self.relay_alloc_handler) = handler;
     }
 
     /// Answer a disco ping that arrived over DERP (upstream `Conn.handlePingLocked`,
@@ -14284,5 +14351,86 @@ mod tests {
         assert_eq!(req2.generation, 2);
         assert_eq!(req2.reason, "broken-pipe");
         assert!(req2.seq > req.seq);
+    }
+
+    /// `handle_relayed_disco` must reject `AllocateUDPRelayEndpointRequest` when the sealing disco
+    /// key does not bind to `derpNodeSrc`, and invoke the handler when it does
+    /// (Go `wgengine/magicsock/magicsock.go:2559-2572`).
+    #[tokio::test]
+    async fn allocate_request_requires_disco_to_node_key_binding() {
+        let server_disco = DiscoPrivateKey::random();
+        let server_node = ts_keys::NodePrivateKey::random().public_key();
+        let peer_disco = DiscoPrivateKey::random();
+        let peer_disco_pub = peer_disco.public_key();
+        let peer_node = ts_keys::NodePrivateKey::random().public_key();
+        let other_node = ts_keys::NodePrivateKey::random().public_key();
+        let remote_disco = DiscoPrivateKey::random().public_key();
+
+        let sock = MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            server_disco.clone(),
+            server_node,
+        )
+        .await
+        .unwrap()
+        .with_binding_verifier(Arc::new(move |dk, nk| {
+            *dk == peer_disco_pub && nk == Some(&peer_node)
+        }));
+
+        let ep = RelayServerEndpoint {
+            server_disco: server_disco.public_key(),
+            client_disco: [peer_disco_pub, remote_disco],
+            lamport_id: 1,
+            vni: 7,
+            bind_lifetime: Duration::from_secs(30),
+            steady_state_lifetime: Duration::from_secs(300),
+            addr_ports: vec!["198.51.100.1:40000".parse().unwrap()],
+        };
+        let ep_clone = ep.clone();
+        sock.set_relay_alloc_handler(Some(Arc::new(move |_nk, _dk, _pair| {
+            let ep = ep_clone.clone();
+            Box::pin(async move { Some(ep) })
+        })));
+
+        // Wrong DERP source node key -> dropped before handler runs.
+        let mut wrong_node_req = disco::seal_allocate_request(
+            &peer_disco,
+            &server_disco.public_key(),
+            [peer_disco_pub, remote_disco],
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            sock.handle_relayed_disco(&mut wrong_node_req, derp_src_of(other_node))
+                .await,
+            RelayedDisco::Consumed
+        );
+
+        // Matching DERP source node key -> handler runs and Reply is returned.
+        let mut ok_req = disco::seal_allocate_request(
+            &peer_disco,
+            &server_disco.public_key(),
+            [peer_disco_pub, remote_disco],
+            2,
+        )
+        .unwrap();
+        let RelayedDisco::Reply { to, mut frame } = sock
+            .handle_relayed_disco(&mut ok_req, derp_src_of(peer_node))
+            .await
+        else {
+            panic!("expected AllocateUDPRelayEndpointResponse reply");
+        };
+        assert_eq!(to, peer_node);
+        match disco::open(&peer_disco, &mut frame).unwrap() {
+            Inbound::AllocateUdpRelayEndpointsResponse {
+                generation,
+                endpoint,
+                ..
+            } => {
+                assert_eq!(generation, 2);
+                assert_eq!(endpoint.vni, 7);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
     }
 }

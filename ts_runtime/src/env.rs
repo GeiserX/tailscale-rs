@@ -416,6 +416,13 @@ pub struct Env {
     /// [`ForwarderConfig::port_mapper`]. Read once by the direct manager at startup.
     pub port_mapper: Option<PortMapperSettings>,
 
+    /// Initial UDP port for the peer-relay server (`Config::relay_server_port`).
+    pub relay_server_port: Option<u16>,
+
+    /// Initial static candidate endpoints for the peer-relay server
+    /// (`Config::relay_server_static_endpoints`).
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+
     /// The WireGuard persistent-keepalive interval applied to every peer, or `None` to disable.
     ///
     /// See [`ForwarderConfig::persistent_keepalive_interval`]. Read by the dataplane actor when it
@@ -677,6 +684,8 @@ impl Env {
             wireguard_listen_port,
             network_monitor,
             port_mapper,
+            relay_server_port: None,
+            relay_server_static_endpoints: Vec::new(),
             persistent_keepalive_interval,
             ingress_active,
             funnel_ingress: Arc::new(std::sync::Mutex::new(None)),
