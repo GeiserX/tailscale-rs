@@ -1058,6 +1058,7 @@ mod tests {
             peerapi_urls: Vec::new(),
             sharee_node: false,
             exit_node: false,
+            taildrop_target: crate::status::TaildropTargetStatus::Unknown,
         }
     }
 

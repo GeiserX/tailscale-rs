@@ -24,12 +24,11 @@
 //! ## Anti-leak
 //!
 //! ALL traffic rides the overlay netstack `channel` (`channel.tcp_connect`), so it travels the
-//! encrypted WireGuard tunnel to the peer — **never a host socket**. IPv4-only: the local bind and
-//! the destination are tailnet IPv4 addresses. This is the same discipline the DoH client
-//! (`peerapi_doh`) follows, mirrored here.
+//! encrypted WireGuard tunnel to the peer — **never a host socket**. Both tailnet IPv4 and IPv6
+//! peerAPI destinations are supported when the caller binds the matching local tailnet IP.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -603,7 +602,7 @@ where
 }
 
 /// Send the contents of `reader` (`content_length` bytes) to peer `dst` as a Taildrop
-/// `PUT /v0/put/<name>` over the overlay netstack `channel`, binding locally to `self_ipv4`.
+/// `PUT /v0/put/<name>` over the overlay netstack `channel`, binding locally to `self_ip`.
 ///
 /// The name is validated up front ([`crate::taildrop::validate_base_name`]) — the receiver would
 /// reject an unsafe name anyway, so we fail fast — then percent-escaped into the request path.
@@ -615,7 +614,7 @@ where
 /// never a host socket.
 pub async fn send_file<R>(
     channel: &Channel,
-    self_ipv4: Ipv4Addr,
+    self_ip: IpAddr,
     dst: SocketAddr,
     name: &str,
     content_length: u64,
@@ -628,7 +627,7 @@ where
     crate::taildrop::validate_base_name(name).ok_or(TaildropSendError::InvalidName)?;
 
     let escaped = path_escape(name);
-    let local = SocketAddr::new(self_ipv4.into(), 0);
+    let local = SocketAddr::new(self_ip, 0);
     tracing::debug!(%dst, name, content_length, "taildrop send: probing resume checksums");
 
     // Step 1: best-effort GET /v0/put/<name> to resume an existing partial file.
