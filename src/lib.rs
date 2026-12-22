@@ -1293,8 +1293,9 @@ impl Device {
     ///
     /// Each [`FileTarget`] pairs a peer's node record with the `http://ip:port` base of its peerAPI;
     /// pass `target.node` straight to [`Device::send_file`]. A peer qualifies when it advertises a
-    /// reachable IPv4 peerAPI **and** is either owned by the same user as this node **or** explicitly
-    /// granted the file-sharing-target capability — mirroring upstream's send-path filter. The list is
+    /// reachable IPv4 peerAPI **and** is either owned by the same user as this node **or** granted
+    /// the `https://tailscale.com/cap/file-sharing-target` peer capability by the packet filter, from
+    /// any of its addresses — mirroring upstream's send-path filter. The list is
     /// gated on this node holding the file-sharing capability (control grants it when the admin
     /// enables Taildrop); absent that, the result is empty (fail-closed, not an error). Sorted by the
     /// peer's MagicDNS name. Targets are listed regardless of online state (matching upstream — an

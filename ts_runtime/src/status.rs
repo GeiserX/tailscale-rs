@@ -434,6 +434,32 @@ pub(crate) fn peer_caps_for_src(
     caps
 }
 
+/// Go `peercap.FileSharingTarget` (`tailcfg/peercap/peercap.go:28-30`): the peer capability that
+/// makes a peer owned by another user a Taildrop target.
+pub(crate) const PEER_CAPABILITY_FILE_SHARING_TARGET: &str =
+    "https://tailscale.com/cap/file-sharing-target";
+
+/// Whether the packet filter grants `peer` the capability `cap` toward this node from any of its
+/// addresses: Go `nodeBackend.PeerHasCap` (`ipn/ipnlocal/node_backend.go:531-548`), which asks
+/// `peerCapsLocked` for every address of the peer, not only the first as WhoIs does.
+pub(crate) fn peer_has_cap(
+    grants: &[ts_packetfilter_state::CapGrant],
+    peer: &Node,
+    self_node: &Node,
+    cap: &str,
+) -> bool {
+    let projected = peer.addresses.is_empty().then_some([
+        IpAddr::V4(peer.tailnet_address.ipv4.addr()),
+        IpAddr::V6(peer.tailnet_address.ipv6.addr()),
+    ]);
+    peer.addresses
+        .iter()
+        .map(ipnet::IpNet::addr)
+        .chain(projected.into_iter().flatten())
+        .filter(|ip| !ip.is_unspecified())
+        .any(|src| peer_caps_for_src(grants, src, peer, self_node).contains_key(cap))
+}
+
 /// The flow-scoped capability map of a WhoIs answer for `node`: what `node` may do to this node
 /// (`self_node`), Go `nodeBackend.peerCapsLocked` (`ipn/ipnlocal/node_backend.go:455-479`) as
 /// LocalAPI whois calls it (`ipn/localapi/localapi.go:601-620`, no `dst_ip` or `svc_name`).
@@ -531,16 +557,21 @@ pub struct FileTarget {
 /// node-level file-sharing gate is applied by the caller before this runs).
 ///
 /// A peer is a target when it advertises a reachable peerAPI (Go `PeerAPIBase(p) != ""`) **and** is
-/// either owned by `self_user_id` **or** carries the file-sharing-target capability — Go's two-way
-/// OR. Sorted by MagicDNS name (Go sorts by `Node.Name`), falling back to the bare hostname.
-pub(crate) fn build_file_targets(peers: Vec<Node>, self_user_id: UserId) -> Vec<FileTarget> {
+/// either owned by `self_user_id` **or** `is_target` says the packet filter grants it the
+/// file-sharing-target peer capability — Go's two-way OR (`feature/taildrop/ext.go:361-373`).
+/// Sorted by MagicDNS name (Go sorts by `Node.Name`), falling back to the bare hostname.
+pub(crate) fn build_file_targets(
+    peers: Vec<Node>,
+    self_user_id: UserId,
+    is_target: impl Fn(&Node) -> bool,
+) -> Vec<FileTarget> {
     let mut targets: Vec<FileTarget> = peers
         .into_iter()
         .filter_map(|peer| {
             // Must advertise a reachable peerAPI (Go `PeerAPIBase(p) != ""`).
             let addr = peer.peerapi_addr()?;
             // Same owner OR explicitly an ACL file-sharing target (Go's two-way OR).
-            let eligible = peer.user_id == self_user_id || peer.is_file_sharing_target();
+            let eligible = peer.user_id == self_user_id || is_target(&peer);
             if !eligible {
                 return None;
             }
@@ -1149,7 +1180,7 @@ mod tests {
     #[test]
     fn file_targets_includes_same_owner_peer_with_peerapi() {
         let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 42);
-        let targets = build_file_targets(vec![peer], 42);
+        let targets = build_file_targets(vec![peer], 42, |_| false);
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].peerapi_url, "http://100.64.0.5:8089");
@@ -1158,11 +1189,10 @@ mod tests {
 
     #[test]
     fn file_targets_includes_cross_owner_peer_with_target_cap() {
-        // Different owner, but carries the file-sharing-target cap → still a target (Go's OR).
-        let mut peer = peer_with_peerapi("p1", "host", "100.64.0.5", 99);
-        peer.cap_map
-            .insert("tailscale.com/cap/file-sharing-target".to_string(), vec![]);
-        let targets = build_file_targets(vec![peer], 42);
+        // Different owner, but the filter grants the file-sharing-target cap → still a target
+        // (Go's OR).
+        let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 99);
+        let targets = build_file_targets(vec![peer], 42, |p| p.hostname == "host");
 
         assert_eq!(
             targets.len(),
@@ -1175,7 +1205,7 @@ mod tests {
     fn file_targets_excludes_cross_owner_peer_without_cap() {
         // Different owner and no target cap → excluded.
         let peer = peer_with_peerapi("p1", "host", "100.64.0.5", 99);
-        let targets = build_file_targets(vec![peer], 42);
+        let targets = build_file_targets(vec![peer], 42, |_| false);
 
         assert!(
             targets.is_empty(),
@@ -1188,7 +1218,7 @@ mod tests {
         // Same owner, but advertises no peerAPI (no port) → excluded (Go `PeerAPIBase(p) == ""`).
         let mut peer = peer_with_peerapi("p1", "host", "100.64.0.5", 42);
         peer.peerapi_port = None;
-        let targets = build_file_targets(vec![peer], 42);
+        let targets = build_file_targets(vec![peer], 42, |_| false);
 
         assert!(
             targets.is_empty(),
@@ -1201,7 +1231,7 @@ mod tests {
         // Insert out of order; expect sorted by fqdn ("alpha.ts.net" < "zeta.ts.net").
         let zeta = peer_with_peerapi("p2", "zeta", "100.64.0.6", 42);
         let alpha = peer_with_peerapi("p1", "alpha", "100.64.0.5", 42);
-        let targets = build_file_targets(vec![zeta, alpha], 42);
+        let targets = build_file_targets(vec![zeta, alpha], 42, |_| false);
 
         let names: Vec<_> = targets.iter().map(|t| t.node.hostname.clone()).collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
@@ -1402,6 +1432,25 @@ mod whois_cap_map_tests {
             grant(&[PEER_V4], &[], &[SELF_V4], ""),
         ];
         assert_eq!(whois_cap_map(&grants, &peer, &me), grants[2].caps);
+    }
+
+    /// Go `nodeBackend.PeerHasCap` (`ipn/ipnlocal/node_backend.go:531-548`) checks every address
+    /// of the peer, so a capability granted only to its second address counts, unlike in WhoIs.
+    /// A node attribute of the same name grants nothing: Go reads the packet filter.
+    #[test]
+    fn peer_has_cap_checks_every_address_of_the_peer() {
+        use super::{PEER_CAPABILITY_FILE_SHARING_TARGET as TARGET, peer_has_cap};
+        let me = node_at(&[SELF_V4, SELF_V6]);
+        let mut peer = node_at(&[PEER_V4, PEER_V6]);
+        let grants = [grant(&[PEER_V6], &[], &[SELF_V6], TARGET)];
+        assert!(whois_cap_map(&grants, &peer, &me).is_empty());
+        assert!(peer_has_cap(&grants, &peer, &me, TARGET));
+        assert!(!peer_has_cap(&grants, &peer, &me, "other"));
+        let reverse = [grant(&[SELF_V6], &[], &[PEER_V6], TARGET)];
+        assert!(!peer_has_cap(&reverse, &peer, &me, TARGET));
+        peer.cap_map
+            .insert("tailscale.com/cap/file-sharing-target".into(), vec![]);
+        assert!(!peer_has_cap(&[], &peer, &me, TARGET));
     }
 
     #[test]

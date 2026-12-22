@@ -1075,7 +1075,8 @@ impl Runtime {
     ///
     /// Mirrors the upstream send-path filter (`feature/taildrop` `Extension::FileTargets`): a peer
     /// qualifies when it advertises a reachable peerAPI **and** is either owned by the same user as
-    /// this node **or** explicitly granted the file-sharing-target capability. The whole list is
+    /// this node **or** granted the `https://tailscale.com/cap/file-sharing-target` peer capability
+    /// by the packet filter, from any of its addresses (Go `nodeBackend.PeerHasCap`). The whole list is
     /// gated on this node holding the file-sharing capability (control sets it when the admin enables
     /// Taildrop) — absent that, an empty list (fail-closed, not an error, matching how the receive
     /// store returns empty when disabled). Results are sorted by the peer's MagicDNS name.
@@ -1110,8 +1111,20 @@ impl Runtime {
             .ask(peer_tracker::AllPeers)
             .await?;
 
-        // Eligibility + ordering live in `build_file_targets` (pure, unit-tested in `status`).
-        Ok(status::build_file_targets(peers, self_user_id))
+        // Eligibility + ordering live in `build_file_targets` (pure, unit-tested in `status`). The
+        // target capability comes from the packet filter's grants, which count for nothing while
+        // shields are up or the filter was rejected, as for WhoIs.
+        let grants = self.cap_grants_rx.borrow().clone();
+        let grants_apply = !self.env.block_incoming && !*self.invalid_filter_rx.borrow();
+        Ok(status::build_file_targets(peers, self_user_id, |peer| {
+            grants_apply
+                && status::peer_has_cap(
+                    &grants,
+                    peer,
+                    &self_node,
+                    status::PEER_CAPABILITY_FILE_SHARING_TARGET,
+                )
+        }))
     }
 
     /// The stable id of the exit node traffic is currently egressing through, or `None` if none is
