@@ -1349,10 +1349,7 @@ mod tests {
     /// Connecting to a dead proxy address surfaces an error — no direct fallback.
     #[tokio::test]
     async fn proxy_dialer_fails_closed_when_proxy_unreachable() {
-        // Reserve a port then drop the listener so the connect is refused.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = listener.local_addr().unwrap();
-        drop(listener);
+        let (_held, proxy) = ts_test_util::refusing_port().await;
         let dialer = ProxyExitDialer::new(ProxyConfig {
             addr: proxy,
             scheme: ProxyScheme::HttpConnect,
@@ -1586,9 +1583,7 @@ mod tests {
     /// UDP then fails closed because it is never tunnelled.
     #[tokio::test]
     async fn proxy_dialer_hands_internet_own_address_and_subnet_flows_to_the_proxy() {
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = dead.local_addr().unwrap();
-        drop(dead);
+        let (_held, proxy) = ts_test_util::refusing_port().await;
         let dialer = proxy_dialer_on_public_lan(proxy);
         for (class, dst) in [
             (FlowClass::ExitNode, "8.8.8.8:443"),

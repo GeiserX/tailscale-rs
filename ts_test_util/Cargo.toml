@@ -12,6 +12,7 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

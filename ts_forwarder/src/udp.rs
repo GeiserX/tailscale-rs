@@ -267,4 +267,52 @@ mod tests {
         assert_eq!(udp_idle(443), Duration::from_secs(120));
         assert_eq!(udp_idle(3478), Duration::from_secs(120));
     }
+
+    /// UDP analogue of `forwarder_splices_subnet_route_to_real_socket`: a peer's datagram to a
+    /// subnet-route destination reaches a real OS socket, and the reply comes back with the
+    /// destination as its source.
+    ///
+    /// One datagram is enough, because it is sent after the relay reports its port bound. Sent
+    /// earlier it would reach a stack with no socket and be lost.
+    #[tokio::test]
+    async fn udp_forwarder_splices_subnet_route_to_real_socket() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
+        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        tokio::spawn(run_udp_port(
+            fwd_ch,
+            echo_addr.port(),
+            routes,
+            Arc::new(crate::DirectDialer),
+            None,
+            Some(ready),
+            None,
+        ));
+        bound.await.unwrap();
+
+        let peer = peer_ch
+            .udp_bind(SocketAddr::new(peer_ip.into(), 20000))
+            .await
+            .unwrap();
+        peer.send_to(echo_addr, b"ping").await.unwrap();
+        let round_trip = async {
+            let mut buf = [0u8; 64];
+            let (n, relay) = echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            echo.send_to(b"pong", relay).await.unwrap();
+            let (from, n) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"pong");
+            assert_eq!(
+                from, echo_addr,
+                "the source is the address the peer sent to"
+            );
+        };
+        // Only so that a relay that forwards nothing fails instead of hanging.
+        tokio::time::timeout(Duration::from_secs(60), round_trip)
+            .await
+            .expect("the datagram was never relayed");
+    }
 }

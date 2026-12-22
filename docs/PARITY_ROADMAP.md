@@ -296,10 +296,10 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-re0d2b5d` | P2 | bug | open | Honour disable-relay-client instead of opening relay paths control switched off |
 | `tsr-x4yg` | P2 | bug | done | magicsock portmapper (EPIC): NAT-PMP, PCP and UPnP-IGD (`ts_portmapper`, `ts_runtime::portmap`) |
 | `tsr-0h2` | P3 | feature | open | Daemon ask: SSH check-mode (HoldAndDelegate) round-trip |
-| `tsr-1rs` | P3 | task | open | harden flaky udp_forwarder_splices test (real-UDP round-trip on loaded CI) |
+| `tsr-1rs` | P3 | task | done | harden flaky udp_forwarder_splices test: a unit test in `ts_forwarder/src/udp.rs` that waits for the forwarder to be ready and sends one datagram |
 | `tsr-3l78` | P3 | bug | open | magic-dns: DoH/DoT/HttpWireguard upstream resolvers parsed-then-dropped, encrypted-upstream split-DNS silently ignored |
 | `tsr-4obf` | P3 | bug | open | packetfilter: IPv6 fragment-extension-header handling (decode6 parity; moot while IPv4-only) |
-| `tsr-51o6` | P3 | bug | open | ts_magicsock counters_call_me_maybe_accept_vs_reject flakes under full-workspace parallel test |
+| `tsr-51o6` | P3 | bug | done | ts_magicsock counters_call_me_maybe_accept_vs_reject flaked under full-workspace parallel test; each test now has its own counters |
 | `tsr-84mh` | P3 | bug | done | control: ServicesHash byte-equal to Go vipServiceHash (trailing newline, nil Ports as `null`, sorted and deduplicated names; Go-computed known answers in `ts_control/src/config.rs`) |
 | `tsr-a9x4` | P3 | bug | open | magicsock/disco: peer relays (CallMeMaybeVia + Geneve data path) absent, double-hard-NAT pairs stay on DERP (EPIC) |
 | `tsr-ajyc` | P3 | bug | open | hostinfo: fill best-effort Distro/DistroVersion/DistroCodeName + Cloud + Container/Env to fully match Go hostinfo.New |

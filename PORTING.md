@@ -3003,8 +3003,6 @@ checkable.
    the wider flags surface pre-existing, feature-gated findings that CI has never seen. The pair
    that answers "is this green" is the `rust` workflow's `hosted test` job plus
    `cargo run -p checks`.
-   `ts_forwarder/tests/forwarding.rs::udp_forwarder_splices_subnet_route_to_real_socket` is a
-   real-UDP timing test that flakes under load — re-run it, do not "fix" it.
 5. **Interop first, and fail-closed stays fail-closed.** This engine is always the dialing client
    against real Tailscale, `wireguard-go` and kernel peers: never ship a change that assumes the
    peer implements a fork-specific behaviour. The invariants in
