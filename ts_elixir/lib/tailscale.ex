@@ -204,8 +204,10 @@ defmodule Tailscale do
   @doc """
   Obtain a TLS certificate for a node's MagicDNS `name` (like `tsnet`'s `GetCertificate`).
 
-  Fail-closed: this fork has no client-side ACME engine, so this currently always returns
-  `{:error, reason}`. It never self-signs and never returns a placeholder certificate.
+  The certificate comes from Let's Encrypt, with the DNS record control publishes for the node, and
+  is cached for `listen_tls/2` and `listen_funnel/3`. The tailnet must have HTTPS enabled. Returns
+  `{:ok, :ok}`, not the certificate itself, and `{:error, reason}` when none can be obtained. It
+  never self-signs.
   """
   defdelegate get_certificate(dev, name), to: Tailscale.Native
 
@@ -217,8 +219,39 @@ defmodule Tailscale do
   The serve config is a `{name, port, target}` tuple where `target` is `:accept` or
   `{:proxy, "host:port"}`.
 
-  Fail-closed: delegates to `get_certificate/2`, so it currently always returns `{:error, reason}`
-  rather than ever serving a self-signed cert or downgrading to plaintext.
+  This only obtains the certificate, as `get_certificate/2` does, and does not listen yet. A failure
+  is `{:error, reason}`, never a self-signed certificate or plaintext.
   """
   defdelegate listen_tls(dev, config), to: Tailscale.Native
+
+  @spec listen_funnel(
+          t(),
+          {String.t(), :inet.port_number(), :accept | {:proxy, String.t()}},
+          boolean()
+        ) :: {:ok, Tailscale.Funnel.Listener.t()} | {:error, any()}
+  @doc """
+  Listen for connections from the public internet through Tailscale Funnel (like `tsnet`'s
+  `ListenFunnel`).
+
+  The serve config is the `{name, port, target}` tuple of `listen_tls/2`. Tailnet peers can connect
+  too unless `funnel_only` is `true`. Accept the connections with
+  `Tailscale.Funnel.Listener.accept/1`. Listeners on different ports serve side by side. A second
+  one on a port is refused until the first is closed.
+
+  `name` must be this node's own name. Its certificate is obtained as in `get_certificate/2`, so the
+  first call can take a while. The listener keeps the device running.
+  """
+  def listen_funnel(dev, config, funnel_only \\ false),
+    do: Tailscale.Native.listen_funnel(dev, config, funnel_only)
+
+  @spec listen_service(t(), String.t(), {:tcp | :http, :inet.port_number()}) ::
+          {:ok, Tailscale.Tcp.Listener.t()} | {:error, any()}
+  @doc """
+  Host a Tailscale Service (`svc:<label>`) on its virtual IP (like `tsnet`'s `ListenService`).
+
+  `mode` is `{:tcp, port}` or `{:http, port}`. This device must be tagged. The service is advertised
+  until the listener is garbage-collected, so keep it for as long as the program should serve. The
+  listener keeps the device running.
+  """
+  defdelegate listen_service(dev, name, mode), to: Tailscale.Native
 end

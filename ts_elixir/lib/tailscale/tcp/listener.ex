@@ -1,6 +1,8 @@
 defmodule Tailscale.Tcp.Listener do
   @moduledoc """
   Tailscale TCP listening socket functionality.
+
+  A listener keeps its device running.
   """
 
   @typedoc """

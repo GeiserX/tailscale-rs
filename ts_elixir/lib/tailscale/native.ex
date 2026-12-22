@@ -34,6 +34,16 @@ defmodule Tailscale.Native do
   @opaque tcp_stream :: reference()
 
   @typedoc """
+  A handle to a Funnel listener.
+  """
+  @opaque funnel_listener :: reference()
+
+  @typedoc """
+  A handle to a connection a Funnel listener accepted.
+  """
+  @opaque funnel_stream :: reference()
+
+  @typedoc """
   A handle to a running SOCKS5 loopback proxy. Dropping it (via `loopback_stop/1` or GC) stops the
   proxy listener.
   """
@@ -238,13 +248,13 @@ defmodule Tailscale.Native do
   def ping(_dev, _addr, _timeout_ms), do: err()
 
   @doc """
-  Obtain a TLS certificate for a node's MagicDNS `name` (fail-closed until ACME lands).
+  Obtain a TLS certificate for a node's MagicDNS `name`.
   """
   @spec get_certificate(device(), String.t()) :: {:ok, :ok} | {:error, any()}
   def get_certificate(_dev, _name), do: err()
 
   @doc """
-  Build a TLS acceptor terminating TLS for a serve config (fail-closed until ACME lands).
+  Obtain the TLS certificate for a serve config.
 
   The config is a `{name, port, target}` tuple where `target` is `:accept` or `{:proxy, "host:port"}`.
   """
@@ -253,18 +263,59 @@ defmodule Tailscale.Native do
   def listen_tls(_dev, _config), do: err()
 
   @doc """
-  Expose a tailnet TLS service to the public internet via Tailscale Funnel (fail-closed until
-  public-ingress relays + ACME land).
+  Expose a tailnet TLS service to the public internet via Tailscale Funnel.
 
   The config is the same `{name, port, target}` tuple as `listen_tls/2`. `funnel_only` rejects
-  tailnet-internal connections when `true`.
+  tailnet-internal connections when `true`. The listener stops when it is closed or collected.
   """
   @spec listen_funnel(
           device(),
           {String.t(), :inet.port_number(), :accept | {:proxy, String.t()}},
           boolean()
-        ) :: {:ok, :ok} | {:error, any()}
+        ) :: {:ok, funnel_listener()} | {:error, any()}
   def listen_funnel(_dev, _config, _funnel_only), do: err()
+
+  @doc """
+  Accept a connection from a Funnel listener, blocking until there is one.
+  """
+  @spec funnel_accept(funnel_listener()) :: {:ok, funnel_stream()} | {:error, any()}
+  def funnel_accept(_listener), do: err()
+
+  @doc """
+  Stop a Funnel listener. A waiting `funnel_accept/1` returns an error.
+  """
+  @spec funnel_close_listener(funnel_listener()) :: :ok
+  def funnel_close_listener(_listener), do: err()
+
+  @doc """
+  Send bytes over a Funnel stream, returning how many were sent.
+  """
+  @spec funnel_send(funnel_stream(), binary()) :: {:ok, non_neg_integer()} | {:error, any()}
+  def funnel_send(_stream, _msg), do: err()
+
+  @doc """
+  Receive bytes from a Funnel stream. An empty binary means that the client finished sending.
+  """
+  @spec funnel_recv(funnel_stream()) :: {:ok, binary()} | {:error, any()}
+  def funnel_recv(_stream), do: err()
+
+  @doc """
+  Finish sending on a Funnel stream.
+  """
+  @spec funnel_close(funnel_stream()) :: :ok | {:error, any()}
+  def funnel_close(_stream), do: err()
+
+  @doc """
+  The `host:port` the client of a Funnel stream connected to.
+  """
+  @spec funnel_target(funnel_stream()) :: String.t()
+  def funnel_target(_stream), do: err()
+
+  @doc """
+  The `ip:port` of the client of a Funnel stream.
+  """
+  @spec funnel_src(funnel_stream()) :: String.t()
+  def funnel_src(_stream), do: err()
 
   @doc """
   Host a Tailscale VIP service (`svc:<label>`) on its control-assigned VIP.
@@ -273,7 +324,7 @@ defmodule Tailscale.Native do
   control-assigned VIP returns `{:error, reason}` before any listener is bound.
   """
   @spec listen_service(device(), String.t(), {:tcp | :http, :inet.port_number()}) ::
-          {:ok, :ok} | {:error, any()}
+          {:ok, tcp_listener()} | {:error, any()}
   def listen_service(_dev, _name, _mode), do: err()
 
   @doc """

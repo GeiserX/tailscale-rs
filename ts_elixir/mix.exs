@@ -61,6 +61,10 @@ defmodule TsElixir.MixProject do
       # Exclude from ExDoc for now.
       filter_modules: ~r/Elixir\..*/,
       groups_for_modules: [
+        Funnel: [
+          Tailscale.Funnel.Listener,
+          Tailscale.Funnel.Stream
+        ],
         Tcp: [
           Tailscale.Tcp,
           Tailscale.Tcp.Listener,

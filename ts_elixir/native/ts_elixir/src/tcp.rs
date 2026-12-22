@@ -6,6 +6,20 @@ use crate::{Bytes, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_e
 
 pub(crate) struct TcpListener {
     inner: Arc<tailscale::netstack::TcpListener>,
+    /// Keeps the device running while the program holds only the listener.
+    _device: ResourceArc<crate::Device>,
+}
+
+impl TcpListener {
+    pub(crate) fn new(
+        inner: tailscale::netstack::TcpListener,
+        device: ResourceArc<crate::Device>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            _device: device,
+        }
+    }
 }
 
 pub(crate) struct TcpStream {
@@ -25,16 +39,13 @@ fn tcp_listen(
     addr: rustler::Term,
     port: u16,
 ) -> impl Encoder {
-    let dev = dev.inner.clone();
     let ip = IpOrSelf::new(addr);
 
     let sock = TOKIO_RUNTIME.block_on(async move {
-        let addr = ip.ok_or("invalid ip addr")?.resolve(&dev).await?;
-        let sock = dev.tcp_listen((addr, port).into()).await?;
+        let addr = ip.ok_or("invalid ip addr")?.resolve(&dev.inner).await?;
+        let sock = dev.inner.tcp_listen((addr, port).into()).await?;
 
-        ok_arc(TcpListener {
-            inner: Arc::new(sock),
-        })
+        ok_arc(TcpListener::new(sock, dev))
     });
 
     erl_result(env, sock)
