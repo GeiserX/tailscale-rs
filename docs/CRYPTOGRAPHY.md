@@ -471,7 +471,16 @@ seam; (3) architect PSK provisioning to accept a future Rosenpass-style daemon *
 change; (4) defer ML-DSA-TKA — track, don't build. Pragmatic, not over-engineered.
 
 **Hybrid Noise is implemented** (§2.1.1). The runtime selects X25519 + ML-KEM-768 for eligible
-peers. This covers the WireGuard handshake only. Control and DERP are separate protocols.
+peers. DERP is a separate protocol and still classical.
+
+**Control prefers post-quantum TLS.** The ts2021 Noise handshake is X25519 only, so as Go does
+(`control/controlhttp`, commit e0edbdac6) every ts2021 connection the client dials to an `https` control
+URL first tries TLS 1.3 offering `X25519MLKEM768` (`ts_tls_util/src/pq.rs`) and P-384. The server picks, and
+P-384 is classical. Go also offers P-521 and two more hybrid groups.
+It falls back to the default groups if that fails or takes over 500 ms, so an attacker who can
+block the first connection can still force a classical one. `TS_DISABLE_NOISE_PQ_HTTPS=1` turns
+the first attempt off. An `http` control URL and ACE have no such protection.
+
 The KEM is RustCrypto `ml-kem` (pure Rust, `no_std`, **not independently audited**; 0.3.3
 removed secret-dependent CBD lookups and 0.3.4 hardened reduction and zeroization), kept behind a
 small module (`ts_tunnel/src/kem.rs`) so that a verified backend such as `libcrux-ml-kem` can be
