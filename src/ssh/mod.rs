@@ -35,6 +35,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tokio::time::Instant;
+
 /// The port of Tailscale SSH (Go `ipn/ipnlocal/netstack.go:47`).
 const TAILSCALE_SSH_PORT: u16 = 22;
 
@@ -51,6 +53,14 @@ const MAX_HELD_CHECKS: usize = 16;
 
 /// Upper bound on concurrent `holdAndDelegate` checks from a single peer IP.
 const MAX_HELD_CHECKS_PER_PEER: usize = 4;
+
+/// How long a connection may take to authenticate (Go `loginGraceTime`'s default,
+/// `ssh/tailssh/listen.go:225-234`). Without it, a peer that never logs in keeps one of the
+/// [`MAX_SSH_CONNECTIONS`] slots for as long as it likes.
+const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long the last bytes of an ended session may take to reach the client.
+const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Bounds concurrent `holdAndDelegate` checks globally and per peer IP so held checks cannot
 /// exhaust [`MAX_SSH_CONNECTIONS`].
@@ -123,6 +133,8 @@ mod ratatui;
 pub mod recording;
 mod shell;
 
+#[cfg(all(test, feature = "tsnet"))]
+pub(crate) use channel_server::tests::accepting_ends_the_login_deadline;
 pub use channel_server::{
     ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshActionFetcher, SshActionHold,
     SshActionResponse,
@@ -280,15 +292,38 @@ pub trait TailnetServer {
     /// Construct a new handler.
     fn new_client(dev: Arc<crate::Device>, addr: SocketAddr) -> Self;
 
-    /// Retain the sender to enable bounded read-ahead. Set it to true only
-    /// while holding authentication for control. Its receiver closes on
-    /// EOF, a read error, or a read-ahead overflow during that hold.
+    /// Set the sender to true only while holding authentication for control. Its receiver closes
+    /// on EOF, a read error, or a read-ahead overflow during that hold.
     fn set_transport(&mut self, _local: SocketAddr, _held: tokio::sync::watch::Sender<bool>) {}
+
+    /// Retain the sender to have the connection closed when it does not authenticate within 120
+    /// seconds, as Go does (`ssh/tailssh/listen.go:225-234`). It holds the deadline: send another
+    /// one to move it, and drop the sender once the client has authenticated.
+    ///
+    /// The default drops it at once, so the connection has no deadline.
+    fn set_login_deadline(&mut self, _deadline: tokio::sync::watch::Sender<Instant>) {}
+}
+
+/// Returns once `deadline` has passed, and never if its sender is dropped first.
+async fn login_expired(mut deadline: tokio::sync::watch::Receiver<Instant>) {
+    loop {
+        let at = *deadline.borrow_and_update();
+        tokio::select! {
+            biased;
+            changed = deadline.changed() => {
+                if changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            () = tokio::time::sleep_until(at) => return,
+        }
+    }
 }
 
 // russh awaits auth callbacks inside its read loop. Keep reading a bounded
 // amount independently so EOF (including a queued disconnect packet) can
-// cancel a pending check. Writes still go straight to the original stream.
+// cancel a pending check. The first future returned is the input pump, the
+// second the output pump. They alone own `conn`: dropping both closes it.
 // While held, also enforce the global and per-peer held-check slot caps so a
 // peer matching a check rule cannot exhaust `MAX_SSH_CONNECTIONS`.
 fn read_ahead<T>(
@@ -299,15 +334,17 @@ fn read_ahead<T>(
 ) -> (
     impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     impl Future<Output = ()>,
+    impl Future<Output = ()>,
 )
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    let (input, output) = tokio::io::split(conn);
+    let (input, mut output) = tokio::io::split(conn);
     let mut input = BufReader::new(input);
     let (reader, mut writer) = tokio::io::duplex(16 * 1024);
+    let (near_output, mut far_output) = tokio::io::duplex(16 * 1024);
     let pump = async move {
         let mut hold_permit: Option<HeldCheckPermit> = None;
         if *held.borrow_and_update() {
@@ -369,7 +406,13 @@ where
         drop(hold_permit);
         drop(held);
     };
-    (tokio::io::join(reader, output), pump)
+    let output = async move {
+        let copied = tokio::io::copy(&mut far_output, &mut output).await;
+        if let Err(error) = copied.and(output.shutdown().await) {
+            tracing::debug!(%error, "ssh: writing to the client stopped");
+        }
+    };
+    (tokio::io::join(reader, near_output), pump, output)
 }
 
 async fn run_session<H, T>(config: Arc<russh::server::Config>, conn: T, handler: H)
@@ -385,6 +428,52 @@ where
             }
         }
         Err(error) => tracing::error!(?error, "establishing session"),
+    }
+}
+
+/// Serve one accepted connection until it ends, or until its login deadline passes.
+///
+/// This future owns `conn`, so its end, its cancellation included, closes the connection. russh
+/// runs a session in a task of its own, which gets only the near ends of [`read_ahead`]'s pipes.
+async fn serve_conn<H, T>(
+    config: Arc<russh::server::Config>,
+    conn: T,
+    peer: SocketAddr,
+    local: SocketAddr,
+    mut handler: H,
+    held_limiter: Arc<HeldCheckLimiter>,
+) where
+    H: TailnetServer + Handler + Send + 'static,
+    H::Error: Debug,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // This sender lives as long as the connection, so a handler may drop its own.
+    let (held, rx) = tokio::sync::watch::channel(false);
+    handler.set_transport(local, held.clone());
+    let (login, deadline) = tokio::sync::watch::channel(Instant::now() + LOGIN_GRACE);
+    handler.set_login_deadline(login);
+
+    let (stream, input, output) = read_ahead(conn, rx, peer.ip(), held_limiter);
+    let session = async {
+        let session = run_session(config, stream, handler);
+        tokio::pin!(session, output);
+        tokio::select! {
+            // What russh wrote last still has to reach the client.
+            () = &mut session => drop(tokio::time::timeout(FLUSH_TIMEOUT, output).await),
+            () = &mut output => session.await,
+        }
+    };
+    // On EOF, let russh drain any queued bytes.
+    let input = async {
+        input.await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = session => {}
+        () = input => {}
+        () = login_expired(deadline) => {
+            tracing::info!(%peer, "ssh: login grace period expired before authentication; closing");
+        }
     }
 }
 
@@ -454,9 +543,8 @@ impl crate::Device {
             let conn = listener.accept().await?;
             let remote = conn.remote_addr();
 
-            let mut handler = H::new_client(self.clone(), remote);
-            let (held, rx) = tokio::sync::watch::channel(false);
-            handler.set_transport(conn.local_addr(), held);
+            let local = conn.local_addr();
+            let handler = H::new_client(self.clone(), remote);
             let config = config.clone();
             let held_limiter = held_limiter.clone();
 
@@ -464,18 +552,7 @@ impl crate::Device {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
-                if rx.has_changed().is_err() {
-                    run_session(config, conn, handler).await;
-                    return;
-                }
-                let (stream, pump) = read_ahead(conn, rx, remote.ip(), held_limiter);
-                let session = run_session(config, stream, handler);
-                tokio::pin!(session);
-                // No detached pump. On EOF, let russh drain any queued bytes.
-                tokio::select! {
-                    () = pump => session.await,
-                    () = &mut session => {}
-                }
+                serve_conn(config, conn, remote, local, handler, held_limiter).await;
             });
         }
     }
@@ -533,7 +610,7 @@ mod tests {
         let (mut peer, conn) = tokio::io::duplex(data.len());
         let (held, rx) = tokio::sync::watch::channel(true);
         let peer_ip: std::net::IpAddr = "100.64.0.1".parse().unwrap();
-        let (mut stream, pump) =
+        let (mut stream, pump, _output) =
             super::read_ahead(conn, rx, peer_ip, super::HeldCheckLimiter::default_limits());
         held.send(false).unwrap();
         peer.write_all(&data).await.unwrap();
@@ -548,6 +625,205 @@ mod tests {
         let ((), n) = tokio::join!(pump, stream.read_to_end(&mut received));
         assert_eq!(n.unwrap(), data.len());
         assert_eq!(received, data);
+    }
+
+    /// The login deadline can be moved, and ends with its sender.
+    #[tokio::test(start_paused = true)]
+    async fn the_login_deadline_moves_and_ends_with_its_sender() {
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        let start = Instant::now();
+        let (login, deadline) = tokio::sync::watch::channel(start + super::LOGIN_GRACE);
+        let expired = super::login_expired(deadline.clone());
+        tokio::pin!(expired);
+        let early = super::LOGIN_GRACE - Duration::from_secs(1);
+        assert!(tokio::time::timeout(early, &mut expired).await.is_err());
+        let moved = Instant::now() + Duration::from_secs(35 * 60);
+        login.send_replace(moved);
+        expired.await;
+        assert_eq!(Instant::now(), moved);
+
+        login.send_replace(Instant::now() + super::LOGIN_GRACE);
+        let expired = super::login_expired(deadline);
+        drop(login);
+        let long = Duration::from_secs(24 * 60 * 60);
+        assert!(tokio::time::timeout(long, expired).await.is_err());
+    }
+
+    /// What a [`Lenient`] server does with a login.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Login {
+        /// Accepts it.
+        Accept,
+        /// Holds it until the client is gone, as a check rule does.
+        Hold,
+        /// Never returns, whatever happens to the client.
+        Hang,
+    }
+
+    /// Accepts every client that logs in, or keeps it waiting.
+    struct Lenient {
+        login: Login,
+        deadline: Option<tokio::sync::watch::Sender<tokio::time::Instant>>,
+        held: Option<tokio::sync::watch::Sender<bool>>,
+        with_transport: bool,
+        with_deadline: bool,
+    }
+
+    impl super::TailnetServer for Lenient {
+        fn new_client(_: std::sync::Arc<crate::Device>, _: std::net::SocketAddr) -> Self {
+            unreachable!("the tests build it")
+        }
+
+        fn set_transport(
+            &mut self,
+            _: std::net::SocketAddr,
+            held: tokio::sync::watch::Sender<bool>,
+        ) {
+            self.held = self.with_transport.then_some(held);
+        }
+
+        fn set_login_deadline(
+            &mut self,
+            deadline: tokio::sync::watch::Sender<tokio::time::Instant>,
+        ) {
+            self.deadline = self.with_deadline.then_some(deadline);
+        }
+    }
+
+    impl russh::server::Handler for Lenient {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            match self.login {
+                Login::Accept => {}
+                Login::Hold => {
+                    let held = self.held.as_ref().expect("a hold needs the transport");
+                    held.send_replace(true);
+                    held.closed().await;
+                    return Err(russh::Error::Disconnect);
+                }
+                Login::Hang => std::future::pending().await,
+            }
+            self.deadline = None;
+            Ok(russh::server::Auth::Accept)
+        }
+    }
+
+    struct AnyHost;
+
+    impl russh::client::Handler for AnyHost {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// Serve one client over a pipe that holds `pipe` bytes, and return the client's end.
+    fn serve_lenient(
+        handler: Lenient,
+        pipe: usize,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let ed25519 = russh::keys::Algorithm::Ed25519;
+        let config = std::sync::Arc::new(russh::server::Config {
+            keys: vec![russh::keys::PrivateKey::random(&mut rand::rng(), ed25519).unwrap()],
+            inactivity_timeout: None,
+            ..Default::default()
+        });
+        let (near, far) = tokio::io::duplex(pipe);
+        let addr = "100.64.0.1:22".parse().unwrap();
+        let limiter = super::HeldCheckLimiter::default_limits();
+        let serving = super::serve_conn(config, far, addr, addr, handler, limiter);
+        (near, tokio::spawn(serving))
+    }
+
+    /// The server closes the connection of a client that has not logged in when its deadline
+    /// passes, whatever the handler is doing. One that has logged in stays, and so does one whose
+    /// handler does not take the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_log_in_is_cut_off() {
+        use std::time::Duration;
+
+        const HOUR: Duration = Duration::from_secs(60 * 60);
+        for (with_transport, with_deadline, login, cut_off) in [
+            (true, true, None, true),
+            (false, true, None, true),
+            (true, true, Some(Login::Hold), true),
+            (true, true, Some(Login::Hang), true),
+            (false, true, Some(Login::Hang), true),
+            (true, true, Some(Login::Accept), false),
+            (false, true, Some(Login::Accept), false),
+            (true, false, None, false),
+            (false, false, None, false),
+        ] {
+            let case = format!("transport {with_transport}, deadline {with_deadline}, {login:?}");
+            let start = tokio::time::Instant::now();
+            let handler = Lenient {
+                login: login.unwrap_or(Login::Accept),
+                deadline: None,
+                held: None,
+                with_transport,
+                with_deadline,
+            };
+            let (near, serving) = serve_lenient(handler, 64 * 1024);
+            let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
+                .await
+                .expect("the key exchange works");
+            if login.is_some() {
+                let answer = tokio::time::timeout(HOUR, client.authenticate_none("root")).await;
+                let answer = answer.unwrap_or_else(|_| panic!("no answer in an hour: {case}"));
+                assert_eq!(answer.is_ok_and(|a| a.success()), !cut_off, "{case}");
+            }
+            let closed = tokio::time::timeout(HOUR, async {
+                while !client.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(closed, cut_off, "{case}");
+            assert_eq!(serving.is_finished(), cut_off, "{case}");
+            if cut_off {
+                assert_eq!(
+                    start.elapsed().as_secs(),
+                    super::LOGIN_GRACE.as_secs(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The deadline also closes a connection on which russh waits to write, because the client
+    /// reads nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_is_cut_off() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let handler = Lenient {
+            login: Login::Accept,
+            deadline: None,
+            held: None,
+            with_transport: false,
+            with_deadline: true,
+        };
+        let start = tokio::time::Instant::now();
+        let (mut near, serving) = serve_lenient(handler, 64);
+        near.write_all(b"SSH-2.0-silent\r\n").await.unwrap();
+        serving.await.unwrap();
+        assert_eq!(start.elapsed(), super::LOGIN_GRACE);
+        // The server's end is gone: what it had written, then the end.
+        let mut rest = Vec::new();
+        let read = near.read_to_end(&mut rest);
+        let read = tokio::time::timeout(super::LOGIN_GRACE, read).await;
+        read.expect("the connection is closed").unwrap();
+        assert_eq!(rest.len(), 64);
+        assert!(near.write_all(b"x").await.is_err());
     }
 
     #[test]
@@ -591,7 +867,7 @@ mod tests {
         // First connection enters a hold and acquires the single per-peer slot.
         let (_peer1, conn1) = tokio::io::duplex(1024);
         let (held1, rx1) = tokio::sync::watch::channel(false);
-        let (_stream1, pump1) = super::read_ahead(conn1, rx1, peer_ip, limiter.clone());
+        let (_stream1, pump1, _output1) = super::read_ahead(conn1, rx1, peer_ip, limiter.clone());
         let pump1_task = tokio::spawn(pump1);
         held1.send(true).unwrap();
         tokio::task::yield_now().await;
@@ -601,7 +877,7 @@ mod tests {
         // `held2` immediately so `resolve_hold` aborts without holding a connection slot.
         let (_peer2, conn2) = tokio::io::duplex(1024);
         let (held2, rx2) = tokio::sync::watch::channel(false);
-        let (_stream2, pump2) = super::read_ahead(conn2, rx2, peer_ip, limiter.clone());
+        let (_stream2, pump2, _output2) = super::read_ahead(conn2, rx2, peer_ip, limiter.clone());
         let pump2_task = tokio::spawn(pump2);
         held2.send(true).unwrap();
         pump2_task.await.unwrap();
