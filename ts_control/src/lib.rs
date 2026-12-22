@@ -84,6 +84,7 @@ pub use expiry::{
     FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,
     flag_expired_peers_epoch,
 };
+pub use hostinfo::{HostInfoData, PACKAGE_TSNET};
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, Id as NodeId, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES, NODE_ATTR_LOG_UPLOAD_AUTH,
@@ -111,11 +112,11 @@ pub use ssh_policy::{
 };
 pub use tka::TkaStatus;
 pub use ts_control_serde::{
-    Endpoint, EndpointType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest, TkaBootstrapResponse,
-    TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest, TkaInitBeginResponse,
-    TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo, TkaSubmitSignatureRequest,
-    TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
-    TkaSyncSendResponse, UserId,
+    Endpoint, EndpointType, EnvType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest,
+    TkaBootstrapResponse, TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest,
+    TkaInitBeginResponse, TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo,
+    TkaSubmitSignatureRequest, TkaSubmitSignatureResponse, TkaSyncOfferRequest,
+    TkaSyncOfferResponse, TkaSyncSendRequest, TkaSyncSendResponse, UserId,
 };
 #[cfg(feature = "async_tokio")]
 pub use view::{DisplayNames, NetmapView};
