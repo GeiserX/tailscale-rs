@@ -39,6 +39,7 @@ mod error;
 mod local_addrs;
 mod metrics;
 mod path;
+mod peer_mtu;
 mod receive_batch;
 mod reflexive;
 mod relay;

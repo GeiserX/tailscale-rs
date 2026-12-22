@@ -2250,6 +2250,7 @@ fn apply_self_node_knobs(
     if let Some(sock) = sock {
         sock.set_only_tcp_443(self_node.only_tcp_443());
         sock.set_probe_udp_lifetime(self_node.probe_udp_lifetime());
+        sock.set_peer_mtu(self_node.peer_mtu_enable());
         // Live, like Go: `relayClientEnabled` is recomputed on every netmap and gates incoming
         // `CallMeMaybeVia` offers as well as allocation (`magicsock.go:2473-2479`, `3164-3166`).
         sock.set_relay_client_enabled(relay_client::relay_client_enabled(self_node));
@@ -3943,6 +3944,35 @@ mod tests {
         self_node.cap_map.remove("probe-udp-lifetime");
         apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
         assert!(!sock.probe_udp_lifetime());
+    }
+
+    /// `peer-mtu-enable` turns peer path MTU discovery on and off live.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn peer_mtu_enable_rides_the_self_node_to_the_underlay_socket() {
+        let sock = MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let force = AtomicBool::new(false);
+        let mut self_node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(!sock.peer_mtu_enabled(), "off by default");
+        self_node
+            .cap_map
+            .insert("peer-mtu-enable".to_string(), Vec::new());
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(sock.peer_mtu_enabled());
+        self_node.cap_map.remove("peer-mtu-enable");
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(!sock.peer_mtu_enabled());
     }
 
     /// `disable-relay-client` turns the socket's peer-relay client off live and back on, with no

@@ -125,6 +125,8 @@ enum Entry {
 /// The connected sockets of one [`MagicSock`](crate::MagicSock).
 pub(crate) struct ConnectedSockets {
     settings: Settings,
+    /// Peer path MTU discovery is on, so every socket must set the don't-fragment bit.
+    peer_mtu: bool,
     entries: HashMap<SocketAddr, Entry>,
     ready: usize,
     to_demux: mpsc::Sender<Received>,
@@ -136,6 +138,7 @@ impl ConnectedSockets {
         (
             Self {
                 settings,
+                peer_mtu: false,
                 entries: HashMap::new(),
                 ready: 0,
                 to_demux: tx,
@@ -146,6 +149,13 @@ impl ConnectedSockets {
 
     pub(crate) fn enabled(&self) -> bool {
         self.settings.connected_sockets
+    }
+
+    /// Peer path MTU discovery was turned on or off: start over, so that the sockets opened from now
+    /// on have the matching don't-fragment bit.
+    pub(crate) fn set_peer_mtu(&mut self, on: bool) {
+        self.peer_mtu = on;
+        self.clear();
     }
 
     /// Whether sends on connected sockets may be batched (`sendmsg_x`).
@@ -186,14 +196,22 @@ impl ConnectedSockets {
         if *sent < CONNECT_AFTER_BYTES || !self.make_room() {
             return;
         }
+        let dont_fragment = self.peer_mtu || (self.settings.dont_fragment && addr.is_ipv4());
         let opened = shared
             .local_addr()
-            .and_then(|local| open(local, addr, self.settings.dont_fragment).map(|s| (s, local)));
+            .and_then(|local| open(local, addr, dont_fragment).map(|s| (s, local)));
         match opened {
             Ok((sock, local)) => {
                 let sock = Arc::new(sock);
                 let received = Arc::new(AtomicBool::new(false));
-                let pump = spawn_pump(sock.clone(), addr, self.to_demux.clone(), received.clone());
+                let pump = spawn_pump(
+                    sock.clone(),
+                    addr,
+                    self.to_demux.clone(),
+                    received.clone(),
+                    // `set_peer_mtu` closes this socket when it changes.
+                    crate::receive_batch::buffer_len(self.peer_mtu),
+                );
                 let now = Instant::now();
                 self.entries.insert(
                     addr,
@@ -352,8 +370,8 @@ impl Drop for ConnectedSockets {
 fn open(local: SocketAddr, remote: SocketAddr, dont_fragment: bool) -> std::io::Result<UdpSocket> {
     let s = reuse_port_socket(local)?;
     s.connect(&remote.into())?;
-    if dont_fragment && remote.is_ipv4() {
-        set_dont_fragment(&s)?;
+    if dont_fragment {
+        crate::peer_mtu::set_dont_fragment((&s).into(), local.is_ipv6(), true)?;
     }
     let sock = UdpSocket::from_std(s.into())?;
     crate::sock::tune_socket_buffers(&sock);
@@ -396,35 +414,6 @@ pub(crate) fn reuse_port_socket(addr: SocketAddr) -> std::io::Result<socket2::So
     }
 }
 
-#[cfg(target_vendor = "apple")]
-fn set_dont_fragment(s: &socket2::Socket) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // netinet/in.h on Darwin; not exported by the libc crate.
-    const IP_DONTFRAG: libc::c_int = 28;
-    let one: libc::c_int = 1;
-    // SAFETY: `s` is an open socket for the duration of the call; the option value points at a
-    // live `c_int` and its exact size is passed.
-    let r = unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::IPPROTO_IP,
-            IP_DONTFRAG,
-            (&raw const one).cast(),
-            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn set_dont_fragment(_: &socket2::Socket) -> std::io::Result<()> {
-    Ok(())
-}
-
 /// Receive on a connected socket and forward each datagram to the shared demux. Errors such as
 /// `ECONNREFUSED` (an ICMP port-unreachable reported on a connected socket) are per-datagram,
 /// not fatal, so the pump keeps going; it ends when the demux side goes away or it is aborted.
@@ -433,10 +422,11 @@ fn spawn_pump(
     remote: SocketAddr,
     to_demux: mpsc::Sender<Received>,
     heard: Arc<AtomicBool>,
+    buffer_len: usize,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let batching = crate::receive_batch::enabled();
-        let mut receiver = batching.then(crate::receive_batch::Receiver::new);
+        let mut receiver = batching.then(|| crate::receive_batch::Receiver::new(buffer_len));
         let mut buf = if batching {
             Vec::new()
         } else {
@@ -454,7 +444,7 @@ fn spawn_pump(
             } else {
                 sock.recv(&mut buf).await.map(|n| {
                     crate::receive_batch::Received::One((
-                        ts_packet::PacketMut::from(&buf[..n.min(crate::receive_batch::BUFFER_LEN)]),
+                        ts_packet::PacketMut::from(&buf[..n.min(buffer_len)]),
                         remote,
                     ))
                 })

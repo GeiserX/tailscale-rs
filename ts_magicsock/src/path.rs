@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{disco::TxId, udp_lifetime::UdpLifetime};
+use crate::{disco::TxId, metrics::metrics, peer_mtu, udp_lifetime::UdpLifetime};
 
 /// How long a confirmed best path is trusted before it must be re-validated by a new pong.
 ///
@@ -259,6 +259,8 @@ struct InFlight {
     /// Sent before the last rebind. Its pong still confirms the path, but the reflexive address it
     /// reports was observed for the old socket and must not be learned again.
     predates_rebind: bool,
+    /// The wire MTU this ping probes, if it was padded to one.
+    mtu: Option<u16>,
 }
 
 /// Tracks all candidate paths to a single peer and which one is currently best.
@@ -267,6 +269,8 @@ pub struct PeerPaths {
     candidates: HashMap<SocketAddr, Candidate>,
     in_flight: HashMap<TxId, InFlight>,
     best: Option<SocketAddr>,
+    /// The largest packet the best path is known to carry. Meaningless without a `best`.
+    best_mtu: u16,
     trust_until: Option<Instant>,
     /// When `best` stopped being trusted, if a disco key change ended or erased its trust.
     trusted_before_rekey: Option<Instant>,
@@ -613,6 +617,14 @@ impl PeerPaths {
         }
     }
 
+    /// A packet of `wire_len` bytes was too large to leave for `addr`, so the path carries less.
+    pub(crate) fn note_too_big(&mut self, addr: SocketAddr, wire_len: usize) {
+        if self.best == Some(addr) {
+            let limit = u16::try_from(wire_len.saturating_sub(1)).unwrap_or(u16::MAX);
+            self.best_mtu = self.best_mtu.min(limit);
+        }
+    }
+
     /// Invalidate the *disco path* for this peer after its active disco key changed, **keeping the
     /// best address** — Go magicsock `endpoint.changedActiveDiscoLocked`
     /// (`wgengine/magicsock/endpoint.go`), which every disco-key transition funnels through:
@@ -874,6 +886,46 @@ impl PeerPaths {
     ///
     /// Prune timed-out probes to bound the map even when the peer never replies.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
+        self.note_sized_ping_sent(tx_id, to, sent, None);
+    }
+
+    /// Record a discovery ping to `to`: one ping, or with `probe_mtu` one for each size in
+    /// [`WIRE_MTUS`](peer_mtu::WIRE_MTUS), each with its own transaction (Go
+    /// `startDiscoPingLocked`, `wgengine/magicsock/endpoint.go:1384-1417`). Returns the pings to
+    /// send, each with the wire MTU to pad it to.
+    pub(crate) fn start_discovery_ping(
+        &mut self,
+        to: SocketAddr,
+        now: Instant,
+        probe_mtu: bool,
+    ) -> Vec<(TxId, Option<u16>)> {
+        let mtus = if probe_mtu {
+            peer_mtu::WIRE_MTUS.map(Some).to_vec()
+        } else {
+            vec![None]
+        };
+        mtus.into_iter()
+            .map(|mtu| {
+                let tx_id = crate::disco::random_tx_id();
+                self.note_sized_ping_sent(tx_id, to, now, mtu);
+                (tx_id, mtu)
+            })
+            .collect()
+    }
+
+    /// The ping `tx_id` could not be sent, so its silence says nothing about the path (Go
+    /// `forgetDiscoPing`).
+    pub(crate) fn forget_ping(&mut self, tx_id: &TxId) {
+        self.in_flight.remove(tx_id);
+    }
+
+    fn note_sized_ping_sent(
+        &mut self,
+        tx_id: TxId,
+        to: SocketAddr,
+        sent: Instant,
+        mtu: Option<u16>,
+    ) {
         self.expire_pings(sent);
         self.note_udp(sent);
         self.in_flight.insert(
@@ -882,6 +934,7 @@ impl PeerPaths {
                 to,
                 sent,
                 predates_rebind: false,
+                mtu,
             },
         );
         // Stamp the candidate's last-ping time so the per-candidate `DISCO_PING_INTERVAL` discovery
@@ -911,7 +964,7 @@ impl PeerPaths {
         // the deliberate non-use is documented at the boundary rather than silently dropped.
         let _ = from;
         self.expire_pings(now);
-        let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
+        let InFlight { to, sent, mtu, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
         // Go's timer removes the transaction even if we never send another ping
         // (wgengine/magicsock/endpoint.go:1411-1415, 1249-1264, 1293, 1962-1968).
@@ -925,7 +978,15 @@ impl PeerPaths {
         self.note_udp(now);
         self.end_lifetime_ping(tx_id, true, now);
 
-        self.recompute_best(now, to);
+        if let Some(i) = peer_mtu::WIRE_MTUS.iter().position(|m| Some(*m) == mtu) {
+            let (m, mtu) = (metrics(), i64::from(peer_mtu::WIRE_MTUS[i]));
+            m.peer_mtu_probes_answered[i].inc();
+            if m.max_peer_mtu_probed.value() < mtu {
+                m.max_peer_mtu_probed.set(mtu);
+            }
+        }
+
+        self.recompute_best(now, to, mtu);
         Some(latency)
     }
 
@@ -1056,9 +1117,15 @@ impl PeerPaths {
         self.last_udp.take()
     }
 
+    /// The best path's MTU. Test-only.
+    #[cfg(test)]
+    pub(crate) fn best_mtu(&self) -> u16 {
+        self.best_mtu
+    }
+
     /// Number of in-flight (awaiting-pong) probes. Test-only: pins the `in_flight` prune invariant.
     #[cfg(test)]
-    fn in_flight_len(&self) -> usize {
+    pub(crate) fn in_flight_len(&self) -> usize {
         self.in_flight.len()
     }
 
@@ -1079,11 +1146,12 @@ impl PeerPaths {
 
     /// Compare only the address that just ponged with the current best, as Go's
     /// `handlePongConnLocked` does. Historical RTTs do not prove a path is still alive.
-    fn recompute_best(&mut self, now: Instant, confirmed: SocketAddr) {
+    /// For the same address, a pong that proves a larger MTU is better (Go `betterAddr`).
+    fn recompute_best(&mut self, now: Instant, confirmed: SocketAddr, mtu: Option<u16>) {
         let Some(latency) = self.candidates.get(&confirmed).and_then(|c| c.latency) else {
             return;
         };
-        let previous = self.best;
+        let previous = self.best.map(|best| (best, self.best_mtu));
         let best_untrusted = self.best_addr(now).is_none();
         let better = self
             .best
@@ -1093,9 +1161,18 @@ impl PeerPaths {
                     .and_then(|c| c.latency)
                     .map(|rtt| (addr, rtt))
             })
-            .is_none_or(|current| better_addr((confirmed, latency), current));
+            .is_none_or(|current| better_addr((confirmed, latency), current))
+            || (self.best == Some(confirmed) && mtu > Some(self.best_mtu));
         if best_untrusted || better {
+            // An unpadded ping proves no size, so it does not undo what `note_too_big` learned.
+            let known = if self.best == Some(confirmed) {
+                self.best_mtu
+            } else {
+                u16::MAX
+            };
+            let mtu = mtu.unwrap_or(peer_mtu::SAFE_WIRE_MTU.min(known));
             self.set_best(Some(confirmed));
+            self.best_mtu = mtu;
         }
         // A rival's pong cannot refresh the held best. Once that trust expires, the first
         // matching pong wins even if the dead best had a much faster RTT.
@@ -1105,10 +1182,11 @@ impl PeerPaths {
         // Per-pong detail at trace, like every other per-message line in this crate; the one event
         // an operator wants at debug is the best path changing (Go logs only that: "node %v now
         // using %v" in `handlePongConnLocked`).
-        if self.best != previous {
+        if self.best.map(|best| (best, self.best_mtu)) != previous {
             tracing::debug!(
                 ?previous,
                 best = ?self.best,
+                mtu = self.best_mtu,
                 ?latency,
                 best_untrusted,
                 "magicsock: best path changed"
@@ -2714,6 +2792,39 @@ mod tests {
             None,
             "data from a non-best candidate must not extend the best path's trust"
         );
+    }
+
+    #[test]
+    fn a_refused_packet_lowers_the_known_mtu_until_a_probe_proves_more() {
+        let (addr, other) = (
+            "203.0.113.9:41641".parse().unwrap(),
+            "198.51.100.7:41641".parse().unwrap(),
+        );
+        let now = Instant::now();
+        let mut p = PeerPaths::default();
+        p.add_learned_candidates([addr]);
+        let pong = |p: &mut PeerPaths, mtu: Option<u16>, at: Instant| {
+            let pings = p.start_discovery_ping(addr, at, true);
+            let tx_id = match mtu {
+                Some(_) => pings.iter().find(|(_, m)| *m == mtu).unwrap().0,
+                None => p.start_discovery_ping(addr, at, false)[0].0,
+            };
+            p.note_pong(tx_id, addr, at + Duration::from_millis(5));
+        };
+        pong(&mut p, Some(1500), now);
+        assert_eq!(p.best_mtu(), 1500);
+        p.note_too_big(other, 1300);
+        assert_eq!(p.best_mtu(), 1500, "another address says nothing");
+        p.note_too_big(addr, 1300);
+        assert_eq!(p.best_mtu(), 1299);
+        assert_eq!(p.best_addr(now), Some(addr), "the path stays trusted");
+        pong(&mut p, None, now);
+        assert_eq!(p.best_mtu(), 1299, "an unpadded ping proves no size");
+        let later = now + TRUST_DURATION * 2;
+        pong(&mut p, None, later);
+        assert_eq!(p.best_mtu(), 1299, "nor after the trust lapsed");
+        pong(&mut p, Some(1400), later);
+        assert_eq!(p.best_mtu(), 1400);
     }
 
     /// Ported verbatim, including the part that looks like an oversight and is not: Go compares
