@@ -172,6 +172,17 @@ impl CarriedNodeState {
         self.hostname.as_deref().or(config.hostname.as_deref())
     }
 
+    /// The carried NetInfo, exactly as [`apply`](Self::apply) sets it on a map request; `None`
+    /// before any facet is known. A register request carries it too (Go `doLogin` sends
+    /// `hostInfoLocked()`, which sets `hi.NetInfo = c.netinfo.Clone()`,
+    /// `control/controlclient/direct.go:577-580,651`).
+    pub(super) fn net_info(&self) -> Option<ts_control_serde::NetInfo<'_>> {
+        self.apply(MapRequestBuilder::empty())
+            .build()
+            .host_info
+            .and_then(|host_info| host_info.net_info)
+    }
+
     /// Apply the carried NetInfo and endpoints to a [`MapRequestBuilder`], setting only the `Some`
     /// facets. An all-`None` carried state with no endpoints is a no-op (leaves
     /// `host_info.net_info == None`, wire-identical to sending no NetInfo). Called on EVERY map
@@ -1214,6 +1225,9 @@ struct Machines {
     pinging: Vec<Url>,
     carried: WatchStream<CarriedNodeState>,
     hosted_services: WatchStream<u64>,
+    /// The `ServicesHash` of the hosted services last seen (Go `hi.ServicesHash`). A change to the
+    /// registry sends an update only when it moves this hash.
+    services_hash: String,
     logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
     /// The status stream is at its bound: the map attempt (register and frame reads) and the
     /// reconnect wait are not polled.
@@ -1405,6 +1419,7 @@ impl ClientLoop {
             .join("machine/map")
             .expect("the control URL takes a path");
         let hosted_services = WatchStream::from_changes(p.config.hosted_services.subscribe());
+        let services_hash = crate::services_hash(&p.config.advertised_vip_services());
         let client_loop = Self {
             shared: Arc::new(Shared {
                 config: p.config,
@@ -1431,6 +1446,7 @@ impl ClientLoop {
                 pinging: Vec::new(),
                 carried: WatchStream::from_changes(carried.clone()),
                 hosted_services,
+                services_hash,
                 logout: None,
                 paused: false,
                 next: 0,
@@ -1712,7 +1728,16 @@ impl ClientLoop {
             Work::Lite(result) => self.on_lite_done(result),
             Work::LiteRetry => self.m.lite.pending = true,
             Work::Ping(url) => self.m.pinging.retain(|u| *u != url),
-            Work::Carried | Work::HostedServices => self.m.lite.pending = true,
+            Work::Carried => self.m.lite.pending = true,
+            Work::HostedServices => {
+                // Go sends the Hostinfo only when `ServicesHash` changes
+                // (`maybeUpdateHostinfoServicesHashLocked`, `ipn/ipnlocal/serve.go:1884-1891`).
+                let hash = crate::services_hash(&self.shared.config.advertised_vip_services());
+                if hash != self.m.services_hash {
+                    self.m.services_hash = hash;
+                    self.m.lite.pending = true;
+                }
+            }
             Work::LoggedOut(result) => {
                 for done in self.logout_done.drain(..) {
                     drop(done.send(result.clone()));
@@ -3480,6 +3505,72 @@ mod tests {
             "{json}"
         );
         assert_eq!(json["Hostinfo"]["Hostname"], "renamed", "{json}");
+    }
+
+    /// The register request carries the node's NetInfo, as every map request does (Go `doLogin`
+    /// sends `hostInfoLocked()`, which sets `hi.NetInfo`, `control/controlclient/direct.go:577-580,
+    /// 651`). Before anything is known it carries none. Read from the request body a fake control
+    /// server received.
+    #[tokio::test]
+    async fn register_on_the_wire_carries_net_info() {
+        let config = crate::Config::default();
+        let node_keys = ts_keys::NodeState::generate();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let register = async |carried: &CarriedNodeState| {
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            crate::tokio::register(
+                &config,
+                carried,
+                &control_url,
+                None,
+                None,
+                &node_keys,
+                &[],
+                &h2_client,
+            )
+            .await
+            .expect("the fake control accepts the registration");
+            let (path, json, _) = received.try_recv().expect("a register request");
+            assert_eq!(path, "/machine/register");
+            json
+        };
+
+        let mut carried = CarriedNodeState::default();
+        let json = register(&carried).await;
+        assert!(json["Hostinfo"].get("NetInfo").is_none(), "{json}");
+
+        record(
+            &mut carried,
+            Command::SetDerpHomeRegion {
+                id: region(7),
+                latencies: BTreeMap::from([("7-v4".to_owned(), 0.012)]),
+            },
+        )
+        .await;
+        record(
+            &mut carried,
+            Command::SetEndpoints {
+                endpoints: Vec::new(),
+                stun: crate::StunFacts {
+                    working_udp: true,
+                    mapping_varies: false,
+                },
+                port_map: None,
+            },
+        )
+        .await;
+        let json = register(&carried).await;
+        let net_info = &json["Hostinfo"]["NetInfo"];
+        assert_eq!(net_info["PreferredDERP"], 7, "{json}");
+        assert_eq!(net_info["WorkingUDP"], true, "{json}");
+        assert_eq!(net_info["MappingVariesByDestIP"], false, "{json}");
+        assert_eq!(net_info["DERPLatency"]["7-v4"], 0.012, "{json}");
+        // The same NetInfo a map request built from `carried` sends.
+        let map_request = carried.apply(MapRequestBuilder::new(&node_keys)).build();
+        assert_eq!(
+            *net_info,
+            serde_json::to_value(map_request.host_info.unwrap().net_info).unwrap()
+        );
     }
 }
 

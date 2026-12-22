@@ -3991,3 +3991,30 @@ async fn hosted_service_register_and_drop_send_lite_updates_with_services_hash()
         "dropping the last guard must clear ServicesHash"
     );
 }
+
+/// A hosted-services change that leaves `ServicesHash` as it was sends no update: Go sends the
+/// Hostinfo only when the hash changes (`ipn/ipnlocal/serve.go:1884-1891`). A register and a
+/// drop that both land before the loop wakes are one such change.
+#[tokio::test(start_paused = true)]
+async fn a_hosted_services_change_with_the_same_hash_sends_no_update() {
+    let setup = Setup::default();
+    let hosted = setup.config.hosted_services.clone();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    drop(client.next_update().await);
+
+    drop(hosted.register("svc:samba", 445).expect("register 445"));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        drain(&mut client),
+        Vec::<String>::new(),
+        "an unchanged ServicesHash must not send a map update"
+    );
+
+    // A change that moves the hash still sends it.
+    let _guard = hosted.register("svc:samba", 445).expect("register 445");
+    let (update, _) = client.next_update().await;
+    assert_ne!(
+        update["Hostinfo"]["ServicesHash"].as_str().unwrap_or(""),
+        ""
+    );
+}
