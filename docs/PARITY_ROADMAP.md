@@ -222,8 +222,7 @@ Still open from earlier docs and beads: the refusals the Go-shape Serve config s
 Services, listed at `ts_control/src/serve/ipn.rs:386-394`), the loopback HTTP-proxy half and SOCKS5 UDP
 ASSOCIATE and BIND (`tsr-ask7`), the facade's missing `Logf`, `UserLogf`, `GetRootPath`, `Sys()` and
 `LogtailWriter`, plus `RunWebClient` carried but never sent (`tsr-reh3`, `ts_control/src/config.rs:539`),
-the missing certificate cache (`tsr-pyc9`, `src/lib.rs:1815-1817`), `FunnelTLSConfig` ignored
-(`src/tsnet.rs:318-325`), the Funnel public relay leg (`tsr-am9.11`, external), `WhoIsForIP` and
+the missing certificate cache (`tsr-pyc9`, `src/lib.rs:1815-1817`), the Funnel public relay leg (`tsr-am9.11`, external), `WhoIsForIP` and
 `WhoIsForService`, SSH login-shell only and check mode (`tsr-v5gw`, `tsr-0h2`), 4via6 MagicDNS and app
 connectors (`tsr-o7m8`), exit-node DoH answering MagicDNS (`tsr-i2w`), encrypted upstream resolvers
 (`tsr-3l78`), PeerAPI resume, headers and capability scope (`tsr-cvh`, `tsr-dlzn`), the

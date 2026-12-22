@@ -31,7 +31,7 @@ use crate::{
 pub type LoginProgress = watch::Receiver<Option<AuthKind>>;
 
 /// A login could not be started. No existing login was replaced.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoginError {
     /// The initial registration is still in progress.

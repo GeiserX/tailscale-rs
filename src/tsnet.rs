@@ -105,7 +105,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
 use ts_keys::PersistState;
 
@@ -321,6 +321,20 @@ pub enum Error {
     #[error("logout error: {0}")]
     Logout(#[from] crate::LogoutError),
 
+    /// An environment variable holds a value that is not a Go boolean (`strconv.ParseBool`), where
+    /// Go's `envknob` ends the process.
+    #[error("invalid boolean environment variable {name}={value:?}")]
+    InvalidEnv {
+        /// The variable's name.
+        name: &'static str,
+        /// The value found.
+        value: String,
+    },
+
+    /// The login that `TSNET_FORCE_LOGIN` asks for could not be started.
+    #[error("forced login error: {0}")]
+    ForceLogin(crate::LoginError),
+
     /// The loopback proxy / in-process LocalAPI HTTP server hit an I/O error (binding its
     /// `127.0.0.1` listener, or a [`LocalClient`] request to it).
     #[error("loopback I/O error: {0}")]
@@ -342,13 +356,13 @@ pub struct FunnelOptions {
     /// Reject tailnet-internal connections, serving *only* public Funnel ingress (Go `FunnelOnly()`).
     pub funnel_only: bool,
 
-    /// Bring-your-own TLS termination (Go `FunnelTLSConfig(*tls.Config)`). `None` (the default) lets
-    /// the engine terminate with the node's own `*.ts.net` certificate.
+    /// Bring-your-own TLS termination (Go `FunnelTLSConfig(*tls.Config)`), for example to require
+    /// client certificates. `None` (the default) terminates with the node's own `*.ts.net`
+    /// certificate.
     ///
-    /// **Engine gap (tracked).** The current engine [`Device::listen_funnel`](crate::Device::listen_funnel)
-    /// always builds its own acceptor from the node cert and does not yet thread a caller-supplied
-    /// one; a non-`None` value here is surfaced (a `warn!`) and otherwise ignored until the engine
-    /// accepts an override. See `docs/TSNET_FACADE_DESIGN.md` §"Funnel".
+    /// The acceptor must bring its own certificate; the node's is then neither requested nor used.
+    /// Unless [`funnel_only`](Self::funnel_only) is set, it also terminates the connections that
+    /// arrive over the tailnet.
     pub tls: Option<crate::TlsAcceptor>,
 }
 
@@ -361,21 +375,30 @@ impl FunnelOptions {
         }
     }
 
-    /// Go `FunnelTLSConfig(conf)` — supply the TLS acceptor to terminate Funnel ingress with.
+    /// Go `FunnelTLSConfig(conf)` — supply the TLS acceptor to terminate connections with. See
+    /// [`tls`](Self::tls).
     pub fn with_tls(mut self, acceptor: crate::TlsAcceptor) -> Self {
         self.tls = Some(acceptor);
         self
     }
+
+    /// Listen on `dev`, whose self node is `me`, with these options.
+    async fn listen(
+        mut self,
+        dev: &Device,
+        me: &crate::NodeInfo,
+        cfg: &crate::ServeConfig,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        let tls = self.tls.take();
+        dev.listen_funnel_on(me, cfg, self.into(), tls).await
+    }
 }
 
+/// Keeps `funnel_only` only: the engine options have no TLS field. [`Server::listen_funnel`] passes
+/// [`FunnelOptions::tls`] separately, to
+/// [`Device::listen_funnel_with_tls`](crate::Device::listen_funnel_with_tls).
 impl From<FunnelOptions> for ts_control::FunnelOptions {
     fn from(o: FunnelOptions) -> Self {
-        if o.tls.is_some() {
-            tracing::warn!(
-                "tsnet::FunnelOptions::tls (FunnelTLSConfig) is set but the engine terminates Funnel \
-                 with the node's own certificate; the supplied acceptor is ignored (see design doc)"
-            );
-        }
         ts_control::FunnelOptions {
             funnel_only: o.funnel_only,
         }
@@ -675,6 +698,133 @@ pub struct Server {
     /// The task that commits each node key control accepts to `dir` or `store`, spawned with the
     /// device. [`Server::close`] drains it.
     key_writer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+
+    /// The login `TSNET_FORCE_LOGIN` asked for, until [`Server::up`] has reported its result.
+    forced_login: std::sync::Mutex<Option<ForcedLogin>>,
+}
+
+/// The variable that asks for a new login on a stored identity (Go `tsnet/tsnet.go:1046`).
+const FORCE_LOGIN_VAR: &str = "TSNET_FORCE_LOGIN";
+
+/// How far the login `TSNET_FORCE_LOGIN` asked for has come.
+#[derive(Clone)]
+enum ForcedLoginState {
+    /// Waiting for start-up, for control or for an admin.
+    Pending,
+    /// Waiting for a person to visit this URL.
+    Url(url::Url),
+    /// Logged in, or start-up already was the login.
+    Done,
+    /// It could not be started.
+    NotStarted(crate::LoginError),
+    /// Control rejected it, with its reason. The node keeps the key it had.
+    Rejected(String),
+}
+
+/// The task driving a forced login, and what it reports.
+struct ForcedLogin {
+    task: tokio::task::JoinHandle<()>,
+    state: watch::Receiver<ForcedLoginState>,
+}
+
+impl ForcedLogin {
+    fn spawn(device: &Arc<Device>) -> Self {
+        let (tx, state) = watch::channel(ForcedLoginState::Pending);
+        // Weak, so the task never keeps a closing device alive.
+        let weak = Arc::downgrade(device);
+        let start = async move || match weak.upgrade() {
+            Some(device) => device.start_login_interactive().await,
+            None => Err(crate::LoginError::Closed),
+        };
+        let task = tokio::spawn(force_login(device.watch_state(), start, tx));
+        Self { task, state }
+    }
+}
+
+/// Log in again once the device is up on a stored identity (Go `tsnet/tsnet.go:1045-1049`, which
+/// calls `StartLoginInteractive` whatever the state when `TSNET_FORCE_LOGIN` is set).
+///
+/// Go starts its backend without registering, so that call is the only login. Here the device
+/// registers as it starts. When control answers that with a login of its own (a URL, an approval, a
+/// rejection, an automatic re-login), that is the login asked for, and a second one would only
+/// replace its prompt or spend an auth key twice.
+async fn force_login(
+    mut device: watch::Receiver<crate::DeviceState>,
+    start: impl AsyncFn() -> Result<crate::LoginProgress, crate::LoginError>,
+    out: watch::Sender<ForcedLoginState>,
+) {
+    use crate::{DeviceState, LoginError, LoginEvent};
+
+    loop {
+        match &*device.borrow_and_update() {
+            DeviceState::Connecting => {}
+            DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => break,
+            _ => {
+                out.send_replace(ForcedLoginState::Done);
+                return;
+            }
+        }
+        if device.changed().await.is_err() {
+            return;
+        }
+    }
+    let mut progress = loop {
+        match start().await {
+            Ok(progress) => break progress,
+            // The runner is a moment behind the state it published, or its queue is full.
+            Err(LoginError::Starting | LoginError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "TSNET_FORCE_LOGIN: could not start the login");
+                out.send_replace(ForcedLoginState::NotStarted(error));
+                return;
+            }
+        }
+    };
+    loop {
+        let event = progress.borrow_and_update().clone();
+        let (state, last) = match event {
+            Some(LoginEvent::Url(url)) => {
+                // Not the URL itself: whoever visits it decides who owns the node, and this log can
+                // be uploaded. `Server::up` returns it, as Go sends it to the user's own log only.
+                tracing::info!("TSNET_FORCE_LOGIN: the login waits for a person");
+                (ForcedLoginState::Url(url), false)
+            }
+            Some(LoginEvent::Succeeded) => {
+                // The state still tells of the old key until the first netmap for the new one.
+                let old_key =
+                    |s: &DeviceState| matches!(s, DeviceState::Expired | DeviceState::NodeRemoved);
+                if device.wait_for(|state| !old_key(state)).await.is_err() {
+                    return;
+                }
+                (ForcedLoginState::Done, true)
+            }
+            Some(LoginEvent::Rejected(reason)) => (ForcedLoginState::Rejected(reason), true),
+            _ => (ForcedLoginState::Pending, false),
+        };
+        out.send_replace(state);
+        if last {
+            return;
+        }
+        if progress.changed().await.is_err() {
+            // Another login or a logout replaced this one; it has its own watch.
+            out.send_replace(ForcedLoginState::Done);
+            return;
+        }
+    }
+}
+
+/// Go `strconv.ParseBool`, which `envknob` reads its variables with. Unset or empty is `false`.
+fn env_bool(name: &'static str, get_env: impl Fn(&str) -> Option<String>) -> Result<bool, Error> {
+    let Some(value) = get_env(name) else {
+        return Ok(false);
+    };
+    match value.as_str() {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "" | "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(Error::InvalidEnv { name, value }),
+    }
 }
 
 // Go v1.106.0 tsnet/tsnet.go:241-250 requires distinct state directories. Its
@@ -742,6 +892,15 @@ enum KeyDest {
 }
 
 impl KeyDest {
+    /// Whether an identity from an earlier run is stored here.
+    fn holds_identity(&self) -> Result<bool, Error> {
+        match self {
+            KeyDest::File(path, _) => path.try_exists(),
+            KeyDest::Store(store, _) => store.read_state(STATE_KEY).map(|v| v.is_some()),
+        }
+        .map_err(Error::Store)
+    }
+
     /// Write `state` in the format the boot path reads from this destination.
     async fn write(&self, state: PersistState) -> Result<(), Error> {
         match self {
@@ -1063,6 +1222,7 @@ impl Server {
 
     /// Build + start the wrapped device from the current fields.
     async fn build_and_start(&self) -> Result<Arc<Device>, Error> {
+        let force_login = env_bool(FORCE_LOGIN_VAR, crate::config::non_empty_env)?;
         // Report a bad control URL before the default state directory is created.
         let default_root = self.dir.is_none() && self.store.is_none() && !self.ephemeral;
         if default_root
@@ -1078,12 +1238,14 @@ impl Server {
         if let Some(root) = root.as_deref().filter(|_| self.dir.is_none()) {
             crate::state_file::mk_state_dir(root).map_err(Error::Store)?;
         }
+        let dest = self.key_dest_in(root.as_deref())?;
+        // A new identity has no login to repeat: registering it is the login.
+        let force_login = match &dest {
+            Some(dest) if force_login => dest.holds_identity()?,
+            _ => false,
+        };
         let (mut config, dest) = self
-            .build_config_at_with_env(
-                self.key_dest_in(root.as_deref())?,
-                root.as_deref(),
-                crate::config::non_empty_env,
-            )
+            .build_config_at_with_env(dest, root.as_deref(), crate::config::non_empty_env)
             .await?;
 
         // Install this facade's LocalAPI as the target of control's c2n `/remoteapi/localapi/*`
@@ -1099,6 +1261,10 @@ impl Server {
         let device = Arc::new(Device::new(&config, self.device_auth_key()).await?);
         c2n_local_api.attach(&device);
         if let Some(dest) = dest {
+            if force_login {
+                *self.forced_login.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(ForcedLogin::spawn(&device));
+            }
             let writer = dest.spawn_writer(device.watch_key_state());
             *self.key_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         }
@@ -1135,10 +1301,52 @@ impl Server {
 
     /// Connect and wait until the node is `Running`, returning its status (Go `Up`). `timeout`
     /// `None` waits forever.
+    ///
+    /// # Forcing a login
+    ///
+    /// With the environment variable `TSNET_FORCE_LOGIN` set to a true value (`1`, `true`), a server
+    /// that starts on a stored identity logs in again with a new node key, using the auth key if
+    /// there is one (Go `tsnet/tsnet.go:1045-1049`). This then waits for that login too: a URL to
+    /// visit is [`RegistrationError::NeedsLogin`], and a rejection is reported once, as
+    /// [`RegistrationError::AuthRejected`], while the node stays up on the key it had. An identity
+    /// that only [`Server::configure`] supplies is not logged in again. Any value Go's
+    /// `strconv.ParseBool` refuses is [`Error::InvalidEnv`].
     pub async fn up(&self, timeout: Option<Duration>) -> Result<Status, Error> {
         let dev = self.started().await?;
-        dev.wait_until_running(timeout).await?;
+        let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+        match deadline {
+            None => self.forced_login_result().await?,
+            Some(at) => tokio::time::timeout_at(at, self.forced_login_result())
+                .await
+                .map_err(|_| RegistrationError::Timeout)??,
+        }
+        let left = deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+        dev.wait_until_running(left).await?;
         Ok(dev.status().await?)
+    }
+
+    /// Wait for the login `TSNET_FORCE_LOGIN` asked for, if any, to finish or to need a person.
+    async fn forced_login_result(&self) -> Result<(), Error> {
+        let forced = || self.forced_login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut state) = forced().as_ref().map(|f| f.state.clone()) else {
+            return Ok(());
+        };
+        // The task drops its sender only after a final state, or because the device stopped, which
+        // `wait_until_running` then reports.
+        let state = state
+            .wait_for(|s| !matches!(s, ForcedLoginState::Pending))
+            .await
+            .map_or(ForcedLoginState::Done, |s| s.clone());
+        let result = match state {
+            ForcedLoginState::Url(url) => return Err(RegistrationError::NeedsLogin(url).into()),
+            ForcedLoginState::Pending | ForcedLoginState::Done => Ok(()),
+            ForcedLoginState::NotStarted(error) => Err(Error::ForceLogin(error)),
+            ForcedLoginState::Rejected(reason) => {
+                Err(RegistrationError::AuthRejected(reason).into())
+            }
+        };
+        *forced() = None;
+        result
     }
 
     /// The wrapped [`Device`] (Go `LocalClient`-and-more), starting it if needed. The escape hatch to
@@ -1247,7 +1455,9 @@ impl Server {
     ///
     /// A thin wrapper over [`Device::listen_funnel`](crate::Device::listen_funnel): it lazily starts
     /// the node, converts [`FunnelOptions`] into the engine's [`ts_control::FunnelOptions`] serve
-    /// config, and hands `cfg` (the MagicDNS name + tailnet port) straight through. On success it
+    /// config, and hands `cfg` (the MagicDNS name + tailnet port) straight through. With
+    /// [`FunnelOptions::tls`] set it calls
+    /// [`Device::listen_funnel_with_tls`](crate::Device::listen_funnel_with_tls). On success it
     /// yields the engine's [`FunnelAcceptedReceiver`](ts_runtime::funnel::FunnelAcceptedReceiver).
     ///
     /// Errors are a [`ListenFunnelError`], which keeps a **lifecycle/start** failure
@@ -1263,7 +1473,8 @@ impl Server {
         // real cause — it is NOT flattened to `FunnelError::NotAllowed` (an access denial).
         let dev = self.started().await?;
         // `?` maps the engine's typed `FunnelError` to `ListenFunnelError::Funnel`, unchanged.
-        Ok(dev.listen_funnel(cfg, opts.into()).await?)
+        let me = dev.funnel_node().await?;
+        Ok(opts.listen(dev, &me, cfg).await?)
     }
 
     /// Host a Tailscale VIP service (Go `ListenService`), returning a Go-shaped [`ServiceListener`]
@@ -1527,6 +1738,12 @@ impl Server {
         // Abort the SOCKS5 + LocalAPI accept loops (and drop their `Weak` device refs) before
         // reclaiming the device by value.
         drop(self.loopback_rt);
+        // Likewise the forced login, which may be holding the device for a call into it.
+        let forced = self.forced_login.into_inner();
+        if let Some(forced) = forced.unwrap_or_else(|e| e.into_inner()) {
+            forced.task.abort();
+            forced.task.await.ok();
+        }
         let device = self.device.into_inner();
         let shutdown = async move {
             match device {
@@ -2469,6 +2686,191 @@ mod tests {
         );
     }
 
+    // --- TSNET_FORCE_LOGIN ---
+
+    use crate::{DeviceState, LoginError, LoginEvent};
+
+    type Progress = watch::Sender<Option<LoginEvent>>;
+
+    /// Run [`force_login`] from `state`. `answers` are the errors `start` gives before it succeeds.
+    /// Returns the device state, the submitted logins and what the task reports.
+    fn forced(
+        state: DeviceState,
+        answers: Vec<LoginError>,
+    ) -> (
+        watch::Sender<DeviceState>,
+        tokio::sync::mpsc::UnboundedReceiver<Progress>,
+        ForcedLogin,
+    ) {
+        let (device, rx) = watch::channel(state);
+        let (submitted, logins) = tokio::sync::mpsc::unbounded_channel();
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let start = async move || match answers.lock().unwrap().next() {
+            Some(error) => Err(error),
+            None => {
+                let (tx, rx) = watch::channel(None);
+                submitted.send(tx).unwrap();
+                Ok(rx)
+            }
+        };
+        let (tx, state) = watch::channel(ForcedLoginState::Pending);
+        let task = tokio::spawn(force_login(rx, start, tx));
+        (device, logins, ForcedLogin { task, state })
+    }
+
+    fn login_url() -> url::Url {
+        "https://login.example.com/a/1".parse().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_login_waits_for_start_up_then_reports_its_url_and_success() {
+        let (device, mut logins, login) = forced(DeviceState::Connecting, vec![]);
+        let mut srv = Server::new();
+        srv.forced_login = std::sync::Mutex::new(Some(login));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), logins.recv())
+                .await
+                .is_err(),
+            "no login before the device has registered"
+        );
+        device.send_replace(DeviceState::Running);
+        let login = logins.recv().await.expect("a login once the device is up");
+        login.send_replace(Some(LoginEvent::Url(login_url())));
+        // A person has to act, on every call until they have.
+        for _ in 0..2 {
+            assert!(matches!(
+                srv.forced_login_result().await,
+                Err(Error::Registration(RegistrationError::NeedsLogin(u))) if u == login_url()
+            ));
+        }
+        login.send_replace(Some(LoginEvent::Succeeded));
+        drop(login);
+        assert!(logins.recv().await.is_none(), "one login only");
+        assert!(srv.forced_login_result().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_login_is_not_repeated_when_start_up_is_the_login() {
+        for state in [
+            DeviceState::NeedsLogin(login_url()),
+            DeviceState::NeedsMachineAuth,
+            DeviceState::Reauthenticating,
+            DeviceState::Failed(RegistrationError::AuthRejected("bad key".into())),
+        ] {
+            let (device, mut logins, login) = forced(state, vec![]);
+            login.task.await.unwrap();
+            device.send_replace(DeviceState::Running);
+            assert!(logins.recv().await.is_none());
+            assert!(matches!(*login.state.borrow(), ForcedLoginState::Done));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_login_logs_in_a_node_whose_key_control_no_longer_takes() {
+        for state in [DeviceState::Expired, DeviceState::NodeRemoved] {
+            let (_device, mut logins, _login) =
+                forced(state, vec![LoginError::Starting, LoginError::Busy]);
+            assert!(logins.recv().await.is_some());
+        }
+    }
+
+    /// The login of a node with an expired key succeeds before the netmap for its new key arrives.
+    /// Until then the device still reports the old key, which `Server::up` must not return.
+    #[tokio::test(start_paused = true)]
+    async fn a_forced_login_is_done_once_the_old_key_is_forgotten() {
+        for state in [DeviceState::Expired, DeviceState::NodeRemoved] {
+            let (device, mut logins, login) = forced(state, vec![]);
+            let mut srv = Server::new();
+            srv.forced_login = std::sync::Mutex::new(Some(login));
+            let login = logins.recv().await.unwrap();
+            login.send_replace(Some(LoginEvent::Succeeded));
+            let early =
+                tokio::time::timeout(Duration::from_secs(60), srv.forced_login_result()).await;
+            assert!(early.is_err(), "done with the old key: {early:?}");
+            device.send_replace(DeviceState::Running);
+            srv.forced_login_result().await.unwrap();
+        }
+    }
+
+    /// The URL lets its visitor claim the node, so it never reaches the diagnostic log.
+    #[test]
+    fn a_forced_login_does_not_log_its_url() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // One thread, so the task logs to this subscriber.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_device, mut logins, mut login) = forced(DeviceState::Running, vec![]);
+            let submitted = logins.recv().await.unwrap();
+            submitted.send_replace(Some(LoginEvent::Url(login_url())));
+            login
+                .state
+                .wait_for(|s| matches!(s, ForcedLoginState::Url(_)))
+                .await
+                .unwrap();
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("waits for a person"), "{log}");
+        assert!(!log.contains("login.example.com"), "{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_forced_login_is_reported_once() {
+        let (_device, mut logins, login) = forced(DeviceState::Running, vec![]);
+        let mut srv = Server::new();
+        srv.forced_login = std::sync::Mutex::new(Some(login));
+        let login = logins.recv().await.unwrap();
+        login.send_replace(Some(LoginEvent::Rejected("spent key".into())));
+        assert!(matches!(
+            srv.forced_login_result().await,
+            Err(Error::Registration(RegistrationError::AuthRejected(r))) if r == "spent key"
+        ));
+        assert!(srv.forced_login_result().await.is_ok());
+
+        let (_device, _logins, login) =
+            forced(DeviceState::Running, vec![LoginError::TailnetLocked]);
+        srv.forced_login = std::sync::Mutex::new(Some(login));
+        assert!(matches!(
+            srv.forced_login_result().await,
+            Err(Error::ForceLogin(LoginError::TailnetLocked))
+        ));
+        assert!(srv.forced_login_result().await.is_ok());
+    }
+
+    #[test]
+    fn env_bool_reads_go_booleans() {
+        let read = |value: Option<&str>| env_bool("X", |_| value.map(str::to_owned));
+        for yes in ["1", "t", "T", "TRUE", "true", "True"] {
+            assert!(read(Some(yes)).unwrap(), "{yes}");
+        }
+        for no in ["", "0", "f", "F", "FALSE", "false", "False"] {
+            assert!(!read(Some(no)).unwrap(), "{no}");
+        }
+        assert!(!read(None).unwrap());
+        assert!(matches!(
+            read(Some("yes")),
+            Err(Error::InvalidEnv { name: "X", value }) if value == "yes"
+        ));
+    }
+
     #[test]
     fn funnel_options_map_to_engine() {
         let engine: ts_control::FunnelOptions = FunnelOptions::funnel_only().into();
@@ -2494,7 +2896,7 @@ mod tests {
 
     /// A `ServeConfig` whose contents are irrelevant here: the lazy start fails before it is ever
     /// read. Valid-shaped so the call type-checks (`Accept` = hand the stream back, like `ListenTLS`).
-    fn dummy_serve_config() -> crate::ServeConfig {
+    pub(super) fn dummy_serve_config() -> crate::ServeConfig {
         crate::ServeConfig {
             name: "node.example.ts.net".into(),
             port: 443,
@@ -4285,6 +4687,8 @@ mod key_commit_tests {
                 ])
                 .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
                 .env("TS_DISABLE_PORTMAPPER", "1")
+                // Control never answers, so a forced login waits: it must not disturb the others.
+                .env(FORCE_LOGIN_VAR, "1")
                 .env(SCENARIO_DIR, dir.join("scenarios"))
                 .stdout(file("stdout"))
                 .stderr(file("stderr"))
@@ -4548,6 +4952,125 @@ mod key_commit_tests {
             assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 
+        /// `TSNET_FORCE_LOGIN` is set in this child. An identity created by this start is logging in
+        /// already, so only one found in the store or directory is logged in again.
+        async fn only_a_stored_identity_is_forced_to_log_in(dir: &std::path::Path) {
+            let forced = |srv: &Server| srv.forced_login.lock().unwrap().is_some();
+            let store = Arc::new(RecordingStore::default());
+            for restored in [false, true] {
+                let srv = offline(&store, &dir.join("force-store"));
+                srv.start().await.expect("the device starts offline");
+                assert_eq!(forced(&srv), restored, "store");
+                if restored {
+                    let up = srv.up(Some(Duration::from_millis(100))).await;
+                    assert!(
+                        matches!(up, Err(Error::Registration(RegistrationError::Timeout))),
+                        "{:?}",
+                        up.err()
+                    );
+                }
+                assert!(srv.close(Some(Duration::from_secs(10))).await);
+            }
+            for restored in [false, true] {
+                let mut srv = offline(&store, &dir.join("force-dir"));
+                srv.store = None;
+                srv.start().await.expect("the device starts offline");
+                assert_eq!(forced(&srv), restored, "dir");
+                assert!(srv.close(Some(Duration::from_secs(10))).await);
+            }
+        }
+
+        /// A caller's acceptor is used in place of the node's certificate, which this node cannot
+        /// get: control never answers. The access gate still comes first.
+        async fn listen_funnel_uses_the_callers_acceptor(dir: &std::path::Path) {
+            use ts_netstack_smoltcp::CreateSocket;
+
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let dev = srv.device().await.expect("the device starts offline");
+            let mut me = crate::tests::dual_stack_peer();
+            for cap in [
+                "https",
+                "funnel",
+                "https://tailscale.com/cap/funnel-ports?ports=443,8443",
+            ] {
+                me.cap_map.insert(cap.into(), Vec::new());
+            }
+            let listen = async |port| {
+                let cfg = crate::ServeConfig {
+                    port,
+                    ..super::super::tests::dummy_serve_config()
+                };
+                let opts = FunnelOptions::funnel_only().with_tls(test_acceptor());
+                tokio::time::timeout(Duration::from_secs(10), opts.listen(dev, &me, &cfg))
+                    .await
+                    .expect("no certificate is requested")
+            };
+            let mut listener = listen(443).await.expect("listening");
+
+            // A public client arrives through the relay, as a stream on the overlay.
+            let relay = std::net::Ipv4Addr::new(100, 64, 0, 3);
+            let node = std::net::Ipv4Addr::new(100, 64, 0, 1);
+            let (node_stack, relay_stack, _stacks) = wired_stacks(node, relay).await;
+            let ingress = node_stack.tcp_listen((node, 1).into()).await.unwrap();
+            let (overlay, client) = tokio::join!(
+                ingress.accept(),
+                relay_stack.tcp_connect((relay, 40000).into(), (node, 1).into())
+            );
+            let sink = dev.runtime.funnel_ingress_slot().lock().unwrap().clone();
+            let arrived = ts_runtime::funnel::IngressConn {
+                target: "funnel.invalid:443".into(),
+                src: "203.0.113.9:5555".into(),
+                stream: overlay.unwrap(),
+            };
+            let sink = sink.expect("the listener takes ingress");
+            assert!(sink.try_send(arrived).is_ok());
+            // The handshake fails unless the client is shown exactly the caller's certificate.
+            let handshake = ts_tls_util::connect_pinned(
+                ts_tls_util::ServerName::try_from("funnel.invalid").unwrap(),
+                TEST_CERT_SHA256,
+                client.unwrap(),
+            );
+            let (tls, accepted) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(handshake, listener.recv())
+            })
+            .await
+            .expect("the handshake ends");
+            tls.expect("the caller's certificate");
+            assert_eq!(accepted.expect("a connection").src, "203.0.113.9:5555");
+
+            assert!(matches!(
+                listen(22).await,
+                Err(ts_control::FunnelError::PortNotAllowed(22))
+            ));
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
+        /// SHA-256 of the DER form of the certificate in [`test_acceptor`].
+        const TEST_CERT_SHA256: [u8; 32] = [
+            0x5f, 0xab, 0xe2, 0x94, 0xc3, 0xd8, 0x6b, 0xcc, 0x01, 0x76, 0x9a, 0x55, 0xc9, 0xe0,
+            0x81, 0xec, 0x10, 0x6e, 0x26, 0x99, 0xde, 0x23, 0x86, 0xfd, 0x6c, 0xc6, 0x52, 0x02,
+            0xc6, 0x88, 0xe1, 0x11,
+        ];
+
+        // Test-only, self-signed funnel.invalid certificate and PKCS#8 Ed25519 key with an
+        // all-zero seed.
+        fn test_acceptor() -> crate::TlsAcceptor {
+            let cert = b"-----BEGIN CERTIFICATE-----
+MIIBDzCBwqADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDDA5mdW5uZWwuaW52YWxp
+ZDAeFw0yNjEyMTIxMjI2MDBaFw0zNjEyMDkxMjI2MDBaMBkxFzAVBgNVBAMMDmZ1
+bm5lbC5pbnZhbGlkMCowBQYDK2VwAyEAO2onvM62pC1io6jQKm8Nc2UyFXcd4kOm
+OsBIoYtZ2imjLzAtMB0GA1UdDgQWBBSMMMl+f9VGDOO5YttM11h57s2KvTAMBgNV
+HRMBAf8EAjAAMAUGAytlcANBAMp6zCpJFN8H5xfmIToOD4R+LqwbbF4ghqYMCLSS
+KDxrmyqjS2QfUAu03dnCd3DyjyEaupwVhbaKgnSU+oIjNAk=
+-----END CERTIFICATE-----";
+            let key = b"-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+-----END PRIVATE KEY-----";
+            ts_control::tls_acceptor(ts_control::certified_key_from_pem(cert, key).unwrap())
+                .unwrap()
+        }
+
         /// Change the working directory only in this isolated child. A relative FileStore
         /// must commit a rotation to the file it read at boot, even after a directory change.
         async fn relative_file_store_keeps_its_boot_path(dir: &std::path::Path) {
@@ -4608,6 +5131,8 @@ mod key_commit_tests {
                     close_ends_the_writer_of_a_started_device(&dir).await;
                     close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
                     whois_names_the_caller_of_a_forwarded_port(&dir).await;
+                    only_a_stored_identity_is_forced_to_log_in(&dir).await;
+                    listen_funnel_uses_the_callers_acceptor(&dir).await;
                 });
             println!("{CHILD_DONE}");
         }

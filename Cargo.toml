@@ -351,6 +351,7 @@ ts_keys.workspace = true
 # `examples/exit_node --portmap-probe`: the one-shot NAT-PMP/PCP check.
 ts_portmapper.workspace = true
 ts_test_util.workspace = true
+ts_tls_util.workspace = true
 
 # The in-process fake tsrecorder the SSH session-recording tests run against: `hyper`'s h2c server
 # half (the client half is already a dependency under the `ssh` feature) plus hyper-util's tokio

@@ -2562,21 +2562,56 @@ impl Device {
         cfg: &ts_control::ServeConfig,
         opts: ts_control::FunnelOptions,
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
-        // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
-        let me = self
-            .self_node()
-            .await
-            .map_err(|_| ts_control::FunnelError::NotAllowed)?;
-        cfg.validate()?;
-        ts_control::funnel_access(&me, cfg.port)?;
+        let me = self.funnel_node().await?;
+        self.listen_funnel_on(&me, cfg, opts, None).await
+    }
 
-        // Gate 2 (fail-closed): obtain the node's `*.ts.net` cert via the ACME-aware path and build
-        // a dynamically-renewing TLS acceptor. A cert failure surfaces as FunnelError::Cert — never
-        // a plaintext listener.
-        let acceptor = self
-            .listen_tls(cfg)
+    /// [`listen_funnel`](Self::listen_funnel) with a TLS acceptor of your own (Go `ListenFunnel` with
+    /// `FunnelTLSConfig`, `tsnet/tsnet.go:1550-1568`), for example one that requires client
+    /// certificates.
+    ///
+    /// `acceptor` must bring its own certificate: the node's `*.ts.net` one is neither requested nor
+    /// used. Unless `opts.funnel_only` is set, it also terminates the connections that arrive over
+    /// the tailnet. The access gate and everything else are the same.
+    pub async fn listen_funnel_with_tls(
+        &self,
+        cfg: &ts_control::ServeConfig,
+        opts: ts_control::FunnelOptions,
+        acceptor: TlsAcceptor,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        let me = self.funnel_node().await?;
+        self.listen_funnel_on(&me, cfg, opts, Some(acceptor)).await
+    }
+
+    /// The self node Funnel access is checked against. Without one, access is denied.
+    pub(crate) async fn funnel_node(&self) -> Result<NodeInfo, ts_control::FunnelError> {
+        self.self_node()
             .await
-            .map_err(ts_control::FunnelError::Cert)?;
+            .map_err(|_| ts_control::FunnelError::NotAllowed)
+    }
+
+    /// Listen as `me`, with the node's own certificate unless there is an `acceptor`.
+    pub(crate) async fn listen_funnel_on(
+        &self,
+        me: &NodeInfo,
+        cfg: &ts_control::ServeConfig,
+        opts: ts_control::FunnelOptions,
+        acceptor: Option<TlsAcceptor>,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
+        cfg.validate()?;
+        ts_control::funnel_access(me, cfg.port)?;
+
+        // Gate 2 (fail-closed): unless the caller brought an acceptor, obtain the node's `*.ts.net`
+        // cert via the ACME-aware path and build a dynamically-renewing one. A cert failure surfaces
+        // as FunnelError::Cert — never a plaintext listener.
+        let acceptor = match acceptor {
+            Some(acceptor) => acceptor,
+            None => self
+                .listen_tls(cfg)
+                .await
+                .map_err(ts_control::FunnelError::Cert)?,
+        };
 
         // Without `funnel_only` the listener also serves the tailnet (Go `listenOnBoth`,
         // `tsnet/tsnet.go:1605-1615`), bound on the wildcard as `listen` does for a bare
