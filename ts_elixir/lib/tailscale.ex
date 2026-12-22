@@ -68,6 +68,11 @@ defmodule Tailscale do
   - `forward_all_ports`: forward all TCP/UDP ports on every advertised route.
   - `forward_exit_egress`: whether exit-node flows actually egress via this host's real IP
     (anti-leak opt-in, separate from `advertise_exit_node`).
+
+  ## Client version
+
+  - `auto_update_check`: whether to look for a newer client version. `status/1` then has the one
+    control offers in `client_version`. Nothing is installed. Off when omitted.
   """
   @type options :: [
           auth_key: String.t(),
@@ -83,7 +88,8 @@ defmodule Tailscale do
           forward_tcp_ports: [:inet.port_number()],
           forward_udp_ports: [:inet.port_number()],
           forward_all_ports: boolean(),
-          forward_exit_egress: boolean()
+          forward_exit_egress: boolean(),
+          auto_update_check: boolean()
         ]
 
   @spec connect(String.t(), options()) :: {:ok, t()} | {:error, any()}
@@ -169,6 +175,44 @@ defmodule Tailscale do
   """
   defdelegate status(dev), to: Tailscale.Native
 
+  @spec engine_status(t()) :: {:ok, Tailscale.EngineStatus.t()} | {:error, any()}
+  @doc """
+  Snapshot the WireGuard engine's traffic and handshake counters (Go `ipn.EngineStatus`).
+  """
+  defdelegate engine_status(dev), to: Tailscale.Native
+
+  @spec client_version(t()) :: {:ok, Tailscale.ClientVersion.t() | nil} | {:error, any()}
+  @doc """
+  Return the latest Tailscale client version offered by control, or `{:ok, nil}` if none has
+  arrived yet. Non-blocking. It does not depend on `auto_update_check`.
+  """
+  defdelegate client_version(dev), to: Tailscale.Native
+
+  @spec watch_client_version(t()) :: {:ok, Tailscale.ClientVersionWatcher.t()} | {:error, any()}
+  @doc """
+  Subscribe to updates of the Tailscale client version offered by control.
+
+  The subscription keeps `dev` running until closed or garbage-collected. See
+  `m:Tailscale.ClientVersionWatcher`.
+  """
+  defdelegate watch_client_version(dev), to: Tailscale.ClientVersionWatcher, as: :watch
+
+  @spec watch_ipn_bus(t(), non_neg_integer() | [Tailscale.IpnBus.opt()], integer()) ::
+          {:ok, Tailscale.IpnBus.t()} | :timeout | {:error, any()}
+  @doc """
+  Subscribe to IPN bus notifications (state, login URL, peers, and WireGuard peer states).
+
+  `opts` may be a list of option atoms (including `:peer_wireguard_state`) or an integer bitmask
+  with Go's `NotifyWatchOpt` values. The subscription keeps `dev` running until closed or
+  garbage-collected. `m:Tailscale.IpnBus` describes the notifications.
+
+  This also works while the device registers for the first time: a device that nobody has logged in yet
+  reports its login URL here. Returns `:timeout` when the device does not answer within `timeout_ms`
+  milliseconds. A negative `timeout_ms`, the default, waits without limit.
+  """
+  def watch_ipn_bus(dev, opts \\ 0, timeout_ms \\ -1),
+    do: Tailscale.IpnBus.watch(dev, opts, timeout_ms)
+
   @spec whois(t(), {Tailscale.ip_addr(), :inet.port_number()}) ::
           {:ok, Tailscale.WhoIs.t() | nil} | {:error, any()}
   @doc """
@@ -181,7 +225,8 @@ defmodule Tailscale do
 
   @spec netmap(t()) :: {:ok, [Tailscale.StatusNode.t()]} | {:error, any()}
   @doc """
-  Snapshot the current netmap: the current set of peer `t:Tailscale.StatusNode.t/0`s.
+  Snapshot the current netmap: the current set of peer `t:Tailscale.StatusNode.t/0`s. Their traffic
+  counters are `nil`: `status/1` has them.
   """
   defdelegate netmap(dev), to: Tailscale.Native
 
@@ -195,10 +240,28 @@ defmodule Tailscale do
 
   @spec ping(t(), Tailscale.ip_addr(), non_neg_integer()) :: {:ok, float()} | {:error, any()}
   @doc """
-  Ping a tailnet peer over the overlay (like `tailscale ping`), returning the round-trip time in
-  milliseconds.
+  Ping a tailnet peer over the overlay with an ICMPv4 or ICMPv6 echo (like `tailscale ping`),
+  returning the round-trip time in milliseconds.
   """
   defdelegate ping(dev, addr, timeout_ms), to: Tailscale.Native
+
+  @spec ping_typed(
+          t(),
+          Tailscale.ip_addr(),
+          :disco | :tsmp | :icmp | :peerapi | String.t(),
+          non_neg_integer()
+        ) :: {:ok, Tailscale.PingResult.t()} | {:error, any()}
+  @doc """
+  Ping `addr` using any Tailscale ping type (`:disco`, `:tsmp`, `:icmp`, or `:peerapi`), returning
+  Go's `t:Tailscale.PingResult.t/0`.
+
+  Look at its `err` first: a ping that could not be done says why there, for example when no peer has
+  the address. `{:error, reason}` means that no answer came or that an argument is wrong.
+
+  `addr` may be a direct tailnet peer IP or (for `:disco`, `:tsmp`, and `:icmp`) an address behind
+  a subnet router or active exit node.
+  """
+  defdelegate ping_typed(dev, addr, ping_type, timeout_ms), to: Tailscale.Native
 
   @spec get_certificate(t(), String.t()) :: {:ok, :ok} | {:error, any()}
   @doc """

@@ -21,6 +21,8 @@ mod atoms {
         forward_udp_ports,
         forward_all_ports,
         forward_exit_egress,
+
+        auto_update_check,
     }
 }
 
@@ -125,6 +127,10 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
 
     if let Some(value) = erl_config.get(&atoms::forward_exit_egress()) {
         config.forward_exit_egress = value.decode()?;
+    }
+
+    if let Some(value) = erl_config.get(&atoms::auto_update_check()) {
+        config.auto_update_check = value.decode()?;
     }
 
     Ok(ConnectConfig {

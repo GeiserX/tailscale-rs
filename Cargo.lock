@@ -2128,6 +2128,7 @@ version = "0.68.0"
 dependencies = [
  "geiserx_tailscale",
  "geiserx_ts_control",
+ "geiserx_ts_control_serde",
  "geiserx_ts_netstack_smoltcp",
  "geiserx_ts_runtime",
  "rustler",

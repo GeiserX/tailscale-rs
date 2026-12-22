@@ -50,17 +50,26 @@ defmodule Tailscale.Native do
   @opaque loopback_handle :: reference()
 
   @typedoc """
+  A handle to an IPN bus subscription. Keeps its device running until closed or GC'd.
+  """
+  @opaque ipn_bus_watcher :: reference()
+
+  @typedoc """
+  A handle to a client-version subscription. Keeps its device running until closed or GC'd.
+  """
+  @opaque client_version_watcher :: reference()
+
+  @typedoc """
   A native wait that sends a message to the process that started it. It ends when it is GC'd.
   """
   @opaque wait :: reference()
 
-  defp err, do: :erlang.nif_error(:nif_not_loaded)
-
-  @doc """
-  End a wait. No message comes after this. Idempotent.
+  @typedoc """
+  An IPN bus subscription that waits for the device to answer. It ends when it is GC'd.
   """
-  @spec wait_cancel(wait()) :: :ok
-  def wait_cancel(_wait), do: err()
+  @opaque ipn_bus_opening :: reference()
+
+  defp err, do: :erlang.nif_error(:nif_not_loaded)
 
   @doc """
   Open a new tailnet connection.
@@ -242,6 +251,90 @@ defmodule Tailscale.Native do
   def status(_dev), do: err()
 
   @doc """
+  Snapshot the WireGuard engine's traffic and handshake counters (Go `ipn.EngineStatus`).
+  """
+  @spec engine_status(device()) :: {:ok, Tailscale.EngineStatus.t()} | {:error, any()}
+  def engine_status(_dev), do: err()
+
+  @doc """
+  Return the latest Tailscale client version offered by control, or `{:ok, nil}` if none has
+  arrived yet. Non-blocking.
+  """
+  @spec client_version(device()) :: {:ok, Tailscale.ClientVersion.t() | nil} | {:error, any()}
+  def client_version(_dev), do: err()
+
+  @doc """
+  Subscribe to client-version updates from control. Keeps `dev` running until closed or GC'd.
+  """
+  @spec watch_client_version(device()) :: {:ok, client_version_watcher()} | {:error, any()}
+  def watch_client_version(_dev), do: err()
+
+  @doc """
+  Return the latest client version observed by `watcher`, or `{:ok, nil}`. Non-blocking.
+  """
+  @spec client_version_current(client_version_watcher()) ::
+          {:ok, Tailscale.ClientVersion.t() | nil}
+  def client_version_current(_watcher), do: err()
+
+  @doc """
+  Take the next client version, or `:wait` when there is none yet. Non-blocking.
+  """
+  @spec client_version_take(client_version_watcher()) ::
+          {:ok, Tailscale.ClientVersion.t()} | :wait | :closed | {:error, any()}
+  def client_version_take(_watcher), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `client_version_take/1` should be called again.
+  """
+  @spec client_version_wait(client_version_watcher(), reference()) :: wait()
+  def client_version_wait(_watcher, _ref), do: err()
+
+  @doc """
+  Close a client-version watcher. Idempotent.
+  """
+  @spec client_version_close(client_version_watcher()) :: :ok
+  def client_version_close(_watcher), do: err()
+
+  @doc """
+  Subscribe to IPN bus notifications using Go's `NotifyWatchOpt` bitmask, and send `{ref, :ready}` to
+  the caller when that is done. Non-blocking.
+  """
+  @spec watch_ipn_bus_start(device(), non_neg_integer(), reference()) :: ipn_bus_opening()
+  def watch_ipn_bus_start(_dev, _mask, _ref), do: err()
+
+  @doc """
+  Take the subscription of `watch_ipn_bus_start/3`, or give up on it with `:timeout` when it is not
+  done. No message comes after this. The subscription keeps its device running until closed or GC'd.
+  """
+  @spec watch_ipn_bus_finish(ipn_bus_opening()) ::
+          {:ok, ipn_bus_watcher()} | :timeout | {:error, any()}
+  def watch_ipn_bus_finish(_opening), do: err()
+
+  @doc """
+  Take the next IPN bus notification, or `:wait` when there is none yet. Non-blocking.
+  """
+  @spec ipn_bus_take(ipn_bus_watcher()) :: {:ok, map()} | :wait | :closed | {:error, any()}
+  def ipn_bus_take(_watcher), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `ipn_bus_take/1` should be called again.
+  """
+  @spec ipn_bus_wait(ipn_bus_watcher(), reference()) :: wait()
+  def ipn_bus_wait(_watcher, _ref), do: err()
+
+  @doc """
+  End a wait. No message comes after this. Idempotent.
+  """
+  @spec wait_cancel(wait()) :: :ok
+  def wait_cancel(_wait), do: err()
+
+  @doc """
+  Close an IPN bus watcher. Idempotent.
+  """
+  @spec ipn_bus_close(ipn_bus_watcher()) :: :ok
+  def ipn_bus_close(_watcher), do: err()
+
+  @doc """
   Map a tailnet source `{ip, port}` to the node that owns its IP (like `tsnet`'s `WhoIs`).
   Only the IP is used; the port is ignored.
   """
@@ -277,6 +370,18 @@ defmodule Tailscale.Native do
   @spec ping(device(), Tailscale.ip_addr(), non_neg_integer()) ::
           {:ok, float()} | {:error, any()}
   def ping(_dev, _addr, _timeout_ms), do: err()
+
+  @doc """
+  Ping `addr` using any Tailscale ping type (`:disco`, `:tsmp`, `:icmp`, or `:peerapi`), returning
+  Go's `t:Tailscale.PingResult.t/0`.
+  """
+  @spec ping_typed(
+          device(),
+          Tailscale.ip_addr(),
+          :disco | :tsmp | :icmp | :peerapi | String.t(),
+          non_neg_integer()
+        ) :: {:ok, Tailscale.PingResult.t()} | {:error, any()}
+  def ping_typed(_dev, _addr, _ping_type, _timeout_ms), do: err()
 
   @doc """
   Obtain a TLS certificate for a node's MagicDNS `name`.
