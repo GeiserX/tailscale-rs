@@ -50,6 +50,7 @@ mod rate_limit;
 mod serve;
 mod service;
 mod ssh_policy;
+mod ssh_servers;
 mod tka;
 #[cfg(feature = "async_tokio")]
 mod tokio;
@@ -118,6 +119,7 @@ pub use ssh_policy::{
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
     SshRecorderFailureAction, SshRule,
 };
+pub use ssh_servers::{SshServerGuard, SshServers};
 pub use tka::TkaStatus;
 #[cfg(feature = "acme")]
 pub use tokio::TlsCertInfo;

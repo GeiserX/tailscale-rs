@@ -203,6 +203,7 @@ pub(super) fn register_hostinfo<'a>(
     client_name: &'a str,
     host: &'a crate::hostinfo::HostInfoData,
     services_hash: &'a str,
+    ssh_host_keys: &'a [String],
 ) -> HostInfo<'a> {
     let ingress_enabled = carried.current_ingress_enabled(config);
     HostInfo {
@@ -256,6 +257,9 @@ pub(super) fn register_hostinfo<'a>(
         remote_config: config.advertises_remote_config(),
         // Advertise-side VIP services hash (empty when no services are advertised).
         services_hash,
+        // The host keys of the SSH servers now running (Go `ipn/ipnlocal/local.go:7087-7100`).
+        ssh_host_keys: (!ssh_host_keys.is_empty())
+            .then(|| ssh_host_keys.iter().map(String::as_str).collect()),
         // The node's current NetInfo, as every map request carries it (Go `hostInfoLocked`,
         // `control/controlclient/direct.go:577-580`, sent by `doLogin` at `:651`). Control keeps
         // the home DERP region and NAT facts from the first contact, and a re-register on a
@@ -343,6 +347,7 @@ async fn register_with<T>(
     // hash -> field omitted (unchanged registration).
     let advertised_vip_services = config.advertised_vip_services();
     let services_hash = crate::services_hash(&advertised_vip_services);
+    let ssh_host_keys = config.ssh_servers.host_keys();
 
     // Host-environment facts (OS / version / arch / machine / a Tailscale-shaped IPNVersion), so the
     // advertised Hostinfo matches a genuine Tailscale/tsnet node rather than an empty shell. Bound
@@ -405,7 +410,14 @@ async fn register_with<T>(
         version: CapabilityVersion::CURRENT,
         node_key: node_public_key,
         old_node_key: node_keystate.old_node_key,
-        hostinfo: register_hostinfo(config, carried, &client_name, &host, &services_hash),
+        hostinfo: register_hostinfo(
+            config,
+            carried,
+            &client_name,
+            &host,
+            &services_hash,
+            &ssh_host_keys,
+        ),
         nl_key: Some(network_lock_public_key),
         auth: effective_auth_key.map(RegisterAuth::from),
         // When set, control long-polls this registration until the AuthURL is visited, instead of
@@ -1344,7 +1356,7 @@ mod tests {
         host.env = ts_control_serde::EnvType::FlyDotIo;
         host.cloud = "hetzner".into();
 
-        let hi = register_hostinfo(&config, &carried, "tsnet", &host, "");
+        let hi = register_hostinfo(&config, &carried, "tsnet", &host, "", &[]);
         let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(v["Distro"], "debian");
         assert_eq!(v["DistroVersion"], "12.8");

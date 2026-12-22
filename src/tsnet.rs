@@ -4863,6 +4863,55 @@ mod key_commit_tests {
             }
         }
 
+        /// The public host keys of the SSH server on port 22 are advertised for exactly as long as
+        /// it runs. A server on another port works, and is not advertised.
+        #[cfg(feature = "ssh")]
+        async fn a_running_ssh_server_advertises_its_host_keys(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let dev = srv.started().await.expect("the device starts offline");
+            let servers = dev.runtime.ssh_servers();
+            let config = || {
+                let ed25519 = russh::keys::Algorithm::Ed25519;
+                let key = russh::keys::PrivateKey::random(&mut rand::rng(), ed25519).unwrap();
+                russh::server::Config {
+                    keys: vec![key],
+                    ..Default::default()
+                }
+            };
+            let any = std::net::Ipv4Addr::UNSPECIFIED;
+            let other = dev.tcp_listen((any, 2222).into()).await.unwrap();
+            type Shell = crate::ssh::ChannelServer<crate::ssh::ShellHandler>;
+            let mut other = Box::pin(dev.clone().serve_ssh_on::<Shell>(config(), other));
+            // One poll takes it to its accept loop.
+            let polled = tokio::time::timeout(Duration::ZERO, &mut other).await;
+            assert!(polled.is_err(), "it serves");
+            assert!(!servers.is_running(), "port 2222 is not Tailscale SSH");
+
+            let config = config();
+            let expected = crate::ssh::host_key_public_strings(&config);
+            let server = tokio::spawn(dev.clone().listen_ssh(config, (any, 22).into()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !servers.is_running() {
+                    assert!(!server.is_finished(), "the server listens");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the server starts");
+            assert_eq!(servers.host_keys(), expected);
+
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert!(!servers.is_running());
+            let polled = tokio::time::timeout(Duration::ZERO, &mut other).await;
+            assert!(polled.is_err(), "the other server still serves");
+            drop(other);
+
+            crate::ssh::accepting_ends_the_login_deadline(dev.clone()).await;
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
         /// A caller's acceptor is used in place of the node's certificate, which this node cannot
         /// get: control never answers. The access gate still comes first.
         async fn listen_funnel_uses_the_callers_acceptor(dir: &std::path::Path) {
@@ -5016,6 +5065,8 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     whois_names_the_caller_of_a_forwarded_port(&dir).await;
                     only_a_stored_identity_is_forced_to_log_in(&dir).await;
                     listen_funnel_uses_the_callers_acceptor(&dir).await;
+                    #[cfg(feature = "ssh")]
+                    a_running_ssh_server_advertises_its_host_keys(&dir).await;
                 });
             println!("{CHILD_DONE}");
         }

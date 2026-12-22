@@ -1,1 +1,1 @@
-* **control,ssh:** Add `MapRequestBuilder::ssh_host_keys` (`HostInfo.sshHostKeys`) and `tailscale::ssh::host_key_public_strings` to extract trimmed OpenSSH public key strings from `russh::server::Config` in Go's `getHostKeyPublicStrings` format.
+* **control,ssh:** Add `MapRequestBuilder::ssh_host_keys` (`HostInfo.sshHostKeys`) and `tailscale::ssh::host_key_public_strings` to extract trimmed OpenSSH public key strings from `russh::server::Config` in Go's `getHostKeyPublicStrings` format, without the key comments.

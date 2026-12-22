@@ -35,6 +35,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// The port of Tailscale SSH (Go `ipn/ipnlocal/netstack.go:47`).
+const TAILSCALE_SSH_PORT: u16 = 22;
+
 /// Upper bound on concurrent SSH connections served by [`Device::serve_ssh`]. The accept loop
 /// back-pressures past this cap (defense-in-depth beside the per-connection channel cap).
 const MAX_SSH_CONNECTIONS: usize = 64;
@@ -128,20 +131,25 @@ pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
 pub use shell::ShellHandler;
 
 /// Format the SSH server's configured host keys as trimmed OpenSSH public-key strings for
-/// `HostInfo.sshHostKeys`, mirroring Go `getHostKeyPublicStrings`
+/// `HostInfo.sshHostKeys`, without their comments, mirroring Go `getHostKeyPublicStrings`
 /// (`ssh/tailssh/hostkeys.go:43-53`, `ipn/ipnlocal/local.go:7087-7100`).
 pub fn host_key_public_strings(config: &russh::server::Config) -> Vec<String> {
     config
         .keys
         .iter()
-        .filter_map(|key| match key.public_key().to_openssh() {
-            Ok(encoded) => {
-                let trimmed = encoded.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            Err(error) => {
-                tracing::warn!(%error, "ssh: skipping host key that failed OpenSSH encoding");
-                None
+        .filter_map(|key| {
+            // The comment is a local label, often a person or a machine. Go marshals only the key.
+            let mut key = key.public_key().clone();
+            key.set_comment("");
+            match key.to_openssh() {
+                Ok(encoded) => {
+                    let trimmed = encoded.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ssh: skipping host key that failed OpenSSH encoding");
+                    None
+                }
             }
         })
         .collect()
@@ -386,6 +394,11 @@ impl crate::Device {
     /// This is a minimal helper that just wires up the relevant pieces. All the
     /// authentication and actual SSH server logic must be implemented by the caller in
     /// the `TailnetServer` (`H`) and configured by `config`.
+    ///
+    /// While a server on port 22 runs, the public host keys of `config` are in this node's Hostinfo,
+    /// so a peer's `tailscale ssh` can check them (Go `ipn/ipnlocal/local.go:7087-7100`). Dropping
+    /// the future stops the server and withdraws them. A server on another port is not advertised:
+    /// peers take the advertised keys as those of the node's port 22.
     pub async fn serve_ssh<H>(
         self: Arc<Self>,
         config: russh::server::Config,
@@ -395,10 +408,31 @@ impl crate::Device {
         H: TailnetServer + Handler + Send + 'static,
         H::Error: Debug,
     {
-        let config = Arc::new(config);
         let listener = self.tcp_listen(listen_addr).await?;
+        self.serve_ssh_on::<H>(config, listener).await
+    }
 
-        tracing::info!(%listen_addr, "ssh server listening");
+    /// [`serve_ssh`](Self::serve_ssh) on a listener that is bound already.
+    pub(crate) async fn serve_ssh_on<H>(
+        self: Arc<Self>,
+        config: russh::server::Config,
+        listener: crate::netstack::TcpListener,
+    ) -> Result<(), crate::Error>
+    where
+        H: TailnetServer + Handler + Send + 'static,
+        H::Error: Debug,
+    {
+        let config = Arc::new(config);
+        // Control tells the peers these host keys for as long as this future runs. A peer files
+        // them under the node's name without a port (Go `cmd/tailscale/cli/ssh.go:178-193`), so
+        // only the server on Tailscale SSH's own port counts.
+        let _advertised = (listener.local_addr().port() == TAILSCALE_SSH_PORT).then(|| {
+            self.runtime
+                .ssh_servers()
+                .register(host_key_public_strings(&config))
+        });
+
+        tracing::info!(listen_addr = %listener.local_addr(), "ssh server listening");
 
         // Bound concurrent connections (back-pressure: acquire a permit *before* accepting so the
         // loop stops pulling connections off the listener once at the cap). Per-connection sessions
@@ -649,6 +683,14 @@ mod tests {
             !keys[0].ends_with('\n'),
             "key must be trimmed: {:?}",
             keys[0]
+        );
+
+        let mut labelled = config;
+        labelled.keys[0].set_comment("alice on her laptop");
+        assert_eq!(
+            super::host_key_public_strings(&labelled),
+            keys,
+            "the comment stays private"
         );
     }
 }

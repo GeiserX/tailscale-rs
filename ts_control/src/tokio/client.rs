@@ -1334,6 +1334,10 @@ struct Machines {
     /// the registry queues an update only when the live hash differs from it, and each update
     /// sends the snapshot it records here, so the two cannot disagree.
     services_hash: String,
+    ssh_servers: WatchStream<u64>,
+    /// The SSH host keys the last Hostinfo update carried (Go `hi.SSH_HostKeys`), used like
+    /// `services_hash`.
+    ssh_host_keys: Vec<String>,
     logout: Option<BoxFuture<'static, Result<(), crate::tokio::LogoutError>>>,
     /// The status stream is at its bound: the map attempt (register and frame reads) and the
     /// reconnect wait are not polled.
@@ -1351,10 +1355,11 @@ enum Work {
     Ping(Url),
     Carried,
     HostedServices,
+    SshServers,
     LoggedOut(Result<(), crate::tokio::LogoutError>),
 }
 
-const WORK_SOURCES: usize = 7;
+const WORK_SOURCES: usize = 8;
 
 impl Machines {
     fn poll_source(&mut self, i: usize, cx: &mut Context<'_>) -> Poll<Work> {
@@ -1421,6 +1426,10 @@ impl Machines {
             }
             6 => match self.hosted_services.poll_next_unpin(cx) {
                 Poll::Ready(Some(_)) => Poll::Ready(Work::HostedServices),
+                _ => Poll::Pending,
+            },
+            7 => match self.ssh_servers.poll_next_unpin(cx) {
+                Poll::Ready(Some(_)) => Poll::Ready(Work::SshServers),
                 _ => Poll::Pending,
             },
             _ => Poll::Pending,
@@ -1536,6 +1545,8 @@ impl ClientLoop {
             .expect("the control URL takes a path");
         let hosted_services = WatchStream::from_changes(p.config.hosted_services.subscribe());
         let services_hash = crate::services_hash(&p.config.advertised_vip_services());
+        let ssh_servers = WatchStream::from_changes(p.config.ssh_servers.subscribe());
+        let ssh_host_keys = p.config.ssh_servers.host_keys();
         let client_loop = Self {
             shared: Arc::new(Shared {
                 config: p.config,
@@ -1564,6 +1575,8 @@ impl ClientLoop {
                 carried: WatchStream::from_changes(carried.clone()),
                 hosted_services,
                 services_hash,
+                ssh_servers,
+                ssh_host_keys,
                 logout: None,
                 paused: false,
                 next: 0,
@@ -1854,6 +1867,11 @@ impl ClientLoop {
                 // (`maybeUpdateHostinfoServicesHashLocked`, `ipn/ipnlocal/serve.go:1884-1891`).
                 let hash = crate::services_hash(&self.shared.config.advertised_vip_services());
                 if hash != self.m.services_hash {
+                    self.m.lite.pending = true;
+                }
+            }
+            Work::SshServers => {
+                if self.shared.config.ssh_servers.host_keys() != self.m.ssh_host_keys {
                     self.m.lite.pending = true;
                 }
             }
@@ -2392,14 +2410,17 @@ impl ClientLoop {
         let (shared, keys) = (self.shared.clone(), self.keys.clone());
         let carried = self.carried.borrow().clone();
         let watchdog = attempt.watchdog.clone();
-        // One snapshot of the hosted services for both the dedup and the request: the registry
-        // can change on another thread before the request is built.
+        // One snapshot of the hosted services and SSH host keys for both the dedup and the
+        // request: the registries can change on another thread before the request is built.
         let services_hash = crate::services_hash(&shared.config.advertised_vip_services());
         self.m.services_hash.clone_from(&services_hash);
+        let ssh_host_keys = shared.config.ssh_servers.host_keys();
+        self.m.ssh_host_keys.clone_from(&ssh_host_keys);
         lite.inflight = Some(Box::pin(async move {
             watchdog.startup_request_started();
             let mut request = MapRequests::new(&keys, &shared.config);
             request.services_hash = services_hash;
+            request.ssh_host_keys = ssh_host_keys;
             let result = tokio::time::timeout(
                 SIDE_REQUEST_TIMEOUT,
                 send_update(request.update(&carried), &shared.map_url, &conn),
@@ -2603,6 +2624,8 @@ struct MapRequests<'a> {
     /// Advertise-side VIP services: the validated hosted-service set hashed into
     /// `HostInfo.ServicesHash`. Empty config -> empty hash -> wire field omitted.
     services_hash: String,
+    /// The host keys of the SSH servers now running (Go `hi.SSH_HostKeys`).
+    ssh_host_keys: Vec<String>,
 }
 
 impl<'a> MapRequests<'a> {
@@ -2613,6 +2636,7 @@ impl<'a> MapRequests<'a> {
             client_name: config.format_client_name(),
             host: crate::hostinfo::HostInfoData::detect(),
             services_hash: crate::services_hash(&config.advertised_vip_services()),
+            ssh_host_keys: config.ssh_servers.host_keys(),
         }
     }
 
@@ -2653,6 +2677,7 @@ impl<'a> MapRequests<'a> {
             &self.host,
             &self.services_hash,
         )
+        .ssh_host_keys(self.ssh_host_keys.iter().map(String::as_str))
     }
 }
 
@@ -3161,6 +3186,7 @@ mod tests {
                     &requests.client_name,
                     &requests.host,
                     &requests.services_hash,
+                    &requests.ssh_host_keys,
                 ),
             ),
             map(
@@ -3490,8 +3516,14 @@ mod tests {
         let client_name = config.format_client_name();
         let host = crate::hostinfo::HostInfoData::detect();
 
-        let reg_hi =
-            crate::tokio::register::register_hostinfo(&config, &carried, &client_name, &host, "");
+        let reg_hi = crate::tokio::register::register_hostinfo(
+            &config,
+            &carried,
+            &client_name,
+            &host,
+            "",
+            &[],
+        );
         assert_eq!(reg_hi.app_connector, Some(false));
 
         let map_req = with_hostinfo(
