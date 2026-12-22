@@ -2293,8 +2293,7 @@ impl Device {
     /// `CanPort80`, which captive-portal detection probes (`net/captivedetection/endpoints.go`).
     ///
     /// `Ok(None)` before the first netmap and after a logout, where Go encodes `null`. A netmap
-    /// replayed from the cache at startup does not count: the answer stays `None` until control
-    /// sends a live one.
+    /// replayed from the cache at startup counts, as in Go (`ipn/ipnlocal/local.go:3413-3428`).
     pub async fn derp_map(&self) -> Result<Option<std::sync::Arc<FoldedDerpMap>>, Error> {
         self.runtime.derp_map().await.map_err(Into::into)
     }

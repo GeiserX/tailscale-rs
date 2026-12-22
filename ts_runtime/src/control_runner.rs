@@ -740,6 +740,7 @@ impl kameo::Actor for ControlRunner {
             // and nothing else takes them down until the runner has exited.
             tracing::info!("logged out while starting; expiring the node key and stopping");
             publish_block(&params.env, backend.epoch()).await;
+            params.env.derp_map.send_replace(None);
             let expired = ts_control::logout(&params.config, &params.env.keys).await;
             return Err(ControlRunnerError::LoggedOut(expired));
         };
@@ -1314,15 +1315,6 @@ mod msg_impl {
         #[message]
         pub fn current_tka_status(&self) -> Option<TkaStatus> {
             self.tka.borrow().clone()
-        }
-
-        /// The DERP map of the netmap the runtime last published (Go `LocalBackend.DERPMap`,
-        /// `ipn/ipnlocal/local.go:8256-8258`): `None` before the first live netmap (a replay of the
-        /// cached one does not set it) and after a logout.
-        /// A pure read; answers at once.
-        #[message]
-        pub fn current_derp_map(&self) -> Option<Arc<ts_control::FoldedDerpMap>> {
-            self.map_hold.derp_map.clone()
         }
 
         /// Read up to `limit` entries of the Tailnet-Lock update-chain log, **head-first** (newest →
@@ -2486,6 +2478,7 @@ async fn replay_netmap_cache(
     // The same vouched frame, as the map the peer tracker installs (Go's cached `setNetMapLocked`):
     // the tracker learns the self node and profiles even when a key mismatch withheld the peers.
     let self_node = update.node.clone().map(Arc::new);
+    let derp_map = cache.load_derp_map().await;
     let mismatched = legacy.cached_key_mismatch;
     let install = Install {
         epoch: Epoch::initial(),
@@ -2507,6 +2500,7 @@ async fn replay_netmap_cache(
                     .map(|profile| (profile.id, Arc::new(profile.clone())))
                     .collect(),
             ),
+            derp_map: derp_map.clone(),
             ..ts_control::FoldedMap::default()
         }),
         cache_ack: None,
@@ -2526,6 +2520,7 @@ async fn replay_netmap_cache(
     if !publish_map(env, Arc::new(update), install, blocked).await {
         return Replayed::default();
     }
+    env.derp_map.send_replace(derp_map);
 
     let home = cache.load_home_derp().await;
     if let Some(home) = home {
@@ -2539,16 +2534,19 @@ async fn replay_netmap_cache(
     }
 }
 
-/// The bus side of a logout: publish [`Reset`] for the new `epoch`, and only then run `finish`, the
-/// stop of the old epoch's authority task, which may wait on a chain write. The tracker withdraws
-/// the old session's peers at the `Reset`, so they are not left installed for as long as the task
-/// takes to end.
+/// The bus side of a logout: clear the DERP map and publish [`Reset`] for the new `epoch`, and only
+/// then run `finish`, the stop of the old epoch's authority task, which may wait on a chain write.
+/// The tracker withdraws the old session's peers at the `Reset`, so neither they nor the map
+/// ([`crate::Runtime::derp_map`]) stay for as long as the task takes to end. Go resets the netmap
+/// with the profile (`ipn/ipnlocal/local.go:8859-8866`); disabling Tailnet Lock locally keeps it
+/// (`ipn/ipnlocal/tailnet-lock.go:813-834`), so the stop itself does not clear it.
 async fn end_epoch(
     env: &crate::Env,
     epoch: Epoch,
     blocked: bool,
     finish: impl Future<Output = ()>,
 ) {
+    env.derp_map.send_replace(None);
     if let Err(e) = env.publish(Reset { epoch, blocked }).await {
         tracing::error!(error = %e, "publishing the end of the control epoch");
     }
@@ -2721,8 +2719,6 @@ pub(crate) async fn take_task_result(
 pub(crate) struct MapHold {
     env: crate::Env,
     held: Vec<HeldMap>,
-    /// Scores become effective only when both halves of their map reach the bus.
-    derp_map: Option<Arc<ts_control::FoldedDerpMap>>,
     /// How many maps the held entries stand for, for the log.
     held_maps: usize,
     /// The backend's [`blocked`](Backend::blocked) when the runner last handed the hold a map or a
@@ -2758,7 +2754,6 @@ impl MapHold {
             env,
             held: Vec::new(),
             held_maps: 0,
-            derp_map: None,
             blocked: false,
         }
     }
@@ -2856,7 +2851,6 @@ impl MapHold {
         }
         self.held.clear();
         self.held_maps = 0;
-        self.derp_map = None;
     }
 
     /// Hold `map` after the held ones, merged into the last of them when it can be: both halves
@@ -2953,11 +2947,13 @@ impl MapHold {
             map.home_params.as_ref()?.region_score.as_ref()
         }
         let refresh = update.derp.is_none()
-            && self.derp_map.as_deref().and_then(scores) != next.as_deref().and_then(scores);
+            && self.env.derp_map.borrow().as_deref().and_then(scores)
+                != next.as_deref().and_then(scores);
         if !publish_map(&self.env, update, install, self.blocked).await {
             return false;
         }
-        self.derp_map = next;
+        // Scores become effective only when both halves of their map reach the bus.
+        self.env.derp_map.send_replace(next);
         if let Some(engine) = engine {
             engine.apply(self_key).await;
         }
@@ -3775,13 +3771,14 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         let silent_for = current
             .and_then(|id| self.params.env.derp_activity.last_heard(id))
             .map(|heard| now.saturating_duration_since(heard));
+        let derp_map = self.params.env.derp_map.borrow().clone();
         let selected = publish_home_report(
             &self.netcheck,
             current,
             silent_for,
             &measurements,
             &best_recent,
-            self.map_hold.derp_map.as_deref(),
+            derp_map.as_deref(),
         );
         let Some(selected_id) = selected.filter(|_| !measurements.is_empty()) else {
             tracing::debug!("derp latency measurements empty");
@@ -5366,8 +5363,9 @@ mod netmap_cache_cold_start_tests {
                      "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null, "silent-disco": null}},
             "Peers": [{"ID": 2, "StableID": "peer-2", "Addresses": ["100.64.0.2/32"],
                        "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
-            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
-                                          "Nodes": []}}}
+            "DERPMap": {"HomeParams": {"RegionScore": {"3": 0.5}},
+                        "Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Latitude": 40.4, "Nodes": []}}}
         }"#
         .replace("SELF_KEY", &self_key.to_string());
         writer
@@ -5444,7 +5442,13 @@ mod netmap_cache_cold_start_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cold_start_installs_the_cached_netmap_and_home_region() {
-        let start = cold_start("match", test_env(), None).await;
+        let env = test_env();
+        let start = cold_start("match", env.clone(), None).await;
+        // Go's `DERPMap` answers from the cached netmap, with every field and the region scores.
+        let map = env.derp_map.borrow().clone().expect("the cached DERP map");
+        assert_eq!(map.go_regions.as_ref().unwrap()[&region(3)].latitude, 40.4);
+        let scores = map.home_params.as_ref().unwrap().region_score.as_ref();
+        assert_eq!(scores.unwrap()[&region(3)], 0.5);
         assert_eq!(start.restored, Some(region(3)));
         assert_eq!(
             start.relay_home,
@@ -6753,9 +6757,9 @@ mod first_sync_hold_tests {
         harness.hold.hold(later);
         harness.seen().await;
         assert_eq!(harness.seen.lock().unwrap().remeasurements, 0);
-        assert_ne!(harness.hold.derp_map, expected);
+        assert_ne!(*harness.env.derp_map.borrow(), expected);
         harness.hold.release(None).await;
-        assert_eq!(harness.hold.derp_map, expected);
+        assert_eq!(*harness.env.derp_map.borrow(), expected);
         harness.seen().await;
         assert_eq!(harness.seen.lock().unwrap().remeasurements, 1);
         assert!(harness.hold.send(frame(Continuing, Some(0.5)), None).await);
@@ -8229,6 +8233,7 @@ mod first_sync_hold_tests {
         );
         assert!(super::publish_map(&rt.env, update, install, false).await);
         assert_eq!(rt.installed(2).await, ["a", "b"]);
+        rt.env.derp_map.send_replace(Some(Arc::default()));
 
         let (open, gate) = oneshot::channel::<()>();
         let (entered_tx, entered) = oneshot::channel::<()>();
@@ -8250,9 +8255,31 @@ mod first_sync_hold_tests {
             Vec::<String>::new(),
             "the peers are gone while the stop is still pending"
         );
+        assert!(
+            rt.env.derp_map.borrow().is_none(),
+            "so is the DERP map the device answers with"
+        );
         assert!(!logout.is_finished(), "the logout waits for the stop");
         open.send(()).unwrap();
         logout.await.expect("the logout ends");
+    }
+
+    /// Disabling Tailnet Lock on this node stops the authority task as a logout does, but the node
+    /// stays logged in: its DERP map stays.
+    #[tokio::test]
+    async fn a_local_disable_of_tailnet_lock_keeps_the_derp_map() {
+        let mut rt = Harness::start().await;
+        let store = TkaChainStore::memory();
+        store.commit(&lock(1).0).await.expect("commit");
+        let mut owner = TkaAuthority::open(store).await;
+        rt.env.derp_map.send_replace(Some(Arc::default()));
+
+        // The steps of `ControlRunner::tka_force_local_disable`.
+        rt.hold.finish(&mut owner, None, &rt.cell).await;
+        let change = owner.force_local_disable().await.expect("the lock is on");
+        super::publish_authority_change(None, &rt.cell, change).await;
+
+        assert!(rt.env.derp_map.borrow().is_some());
     }
 
     /// Held maps of one epoch merge, both halves together: the update and the `Install` the
