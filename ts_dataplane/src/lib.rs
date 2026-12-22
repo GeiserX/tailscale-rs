@@ -1559,8 +1559,8 @@ pub struct DataPlane {
     /// copied here, so it gets through even when that path cannot carry the larger hybrid messages
     /// (Go `Conn.SendTo` with `forceMirror`, tailscale `ee54083f3`). Empty: nothing is copied.
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
-    /// Peers whose direct path is no longer trusted but still has a last address, each with the
-    /// transport that sends to that address.
+    /// Peers whose direct or peer-relay path is no longer trusted but still has a last address,
+    /// each with the transport that sends to that address.
     ///
     /// Every packet routed to such a peer over another transport (DERP) is also copied here. This
     /// is Go's untrusted send: `endpoint.addrForSendLocked` returns the stale `bestAddr` together
@@ -1946,7 +1946,7 @@ impl DataPlane {
 
     /// Route encrypted packets to their underlay transports, copy each retried handshake to its
     /// peer's DERP transport when the peer is routed elsewhere, and copy every packet of a peer in
-    /// [`udp_mirror_routes`](Self::udp_mirror_routes) to its last direct address.
+    /// [`udp_mirror_routes`](Self::udp_mirror_routes) to its last direct or peer-relay address.
     ///
     /// Go `Conn.SendTo` mirrors a batch when [`ts_tunnel::is_retry`] holds for any of its packets
     /// (wireguard-go `device.PacketIsRetry`); this copies the retry-marked packets themselves, since a
