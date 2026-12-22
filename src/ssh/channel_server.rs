@@ -14,6 +14,7 @@ use russh::{
 use tokio::{
     sync::{mpsc, mpsc::UnboundedSender},
     task::JoinSet,
+    time::Instant,
 };
 
 use ts_control::SshAction;
@@ -148,6 +149,8 @@ pub struct ChannelServer<H> {
     delegate: Option<Arc<dyn SshActionFetcher>>,
     local: Option<SocketAddr>,
     held: Option<tokio::sync::watch::Sender<bool>>,
+    /// The login deadline. Dropped when the client has authenticated, which ends it.
+    login: Option<tokio::sync::watch::Sender<Instant>>,
     pending: Option<PendingCheck>,
     _handler: PhantomSend<H>,
 }
@@ -294,6 +297,10 @@ impl SshActionHold for DeviceHold<'_> {
 /// One delegate fetch, retries included, may take this long (Go `delegateFetchTimeout`,
 /// ssh/tailssh/tailssh.go:972-973). Each hold in a chain gets its own budget, as in Go.
 const DELEGATE_FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The login deadline from the start of a delegate fetch (Go `holdDelegateGrace`,
+/// ssh/tailssh/tailssh.go:975-977). It also covers the client's next answer.
+const HOLD_LOGIN_GRACE: Duration =
+    DELEGATE_FETCH_TIMEOUT.saturating_add(Duration::from_secs(5 * 60));
 /// Go `backoff.NewBackoff("fetch-ssh-action", logf, 10*time.Second)`: n² × 10 ms, capped at 10 s,
 /// jittered 0.5-1.5× (util/backoff/backoff.go).
 const DELEGATE_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
@@ -489,7 +496,8 @@ impl InitialRecording {
 }
 
 /// Fetch until there is a terminal action or new instructions to show.
-/// Each hop gets its own deadline, as in Go ssh/tailssh/tailssh.go:510-553.
+/// Each hop gets its own fetch timeout and moves the `login` deadline, as in Go
+/// ssh/tailssh/tailssh.go:510-553.
 ///
 /// The terminal action is returned as control sent it (Go `conn.finalAction`,
 /// `ssh/tailssh/tailssh.go:520`); `ChannelServer::finish_auth` applies the initial rule's
@@ -498,11 +506,15 @@ async fn resolve_hold(
     mut held: SshAccept,
     vars: &DelegateUrlVars,
     fetcher: &dyn SshActionFetcher,
+    login: Option<&tokio::sync::watch::Sender<Instant>>,
     client_gone: impl Future<Output = ()>,
 ) -> Result<SshAccept, String> {
     tokio::pin!(client_gone);
     let mut hold = fetcher.open_hold();
     loop {
+        if let Some(login) = login {
+            login.send_replace(Instant::now() + HOLD_LOGIN_GRACE);
+        }
         let url = expand_delegate_url(&held.hold_and_delegate, vars);
         let target =
             delegate_target(&url).map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
@@ -1000,6 +1012,7 @@ impl<H> TailnetServer for ChannelServer<H> {
             conn_id: crate::ssh::new_conn_id(crate::ssh::now_unix_secs()),
             local: None,
             held: None,
+            login: None,
             pending: None,
             _handler: PhantomSend(PhantomData),
         }
@@ -1008,6 +1021,10 @@ impl<H> TailnetServer for ChannelServer<H> {
     fn set_transport(&mut self, local: SocketAddr, held: tokio::sync::watch::Sender<bool>) {
         self.local = Some(local);
         self.held = Some(held);
+    }
+
+    fn set_login_deadline(&mut self, deadline: tokio::sync::watch::Sender<Instant>) {
+        self.login = Some(deadline);
     }
 }
 
@@ -1064,7 +1081,8 @@ impl<H: ChannelHandler> ChannelServer<H> {
             ssh_user: ctx.ssh_user.clone(),
             local_user: ctx.accept.local_user.clone(),
         };
-        resolve_hold(ctx.accept.clone(), &vars, fetcher, held.closed()).await
+        let login = self.login.as_ref();
+        resolve_hold(ctx.accept.clone(), &vars, fetcher, login, held.closed()).await
     }
 
     /// Re-evaluate the current SSH policy against the latched grant (Go `recheckPolicy`,
@@ -1147,6 +1165,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         self.initial_action = Some(initial_action);
         self.final_action = Some(final_action);
         self.accepted = Some(ctx);
+        self.login = None;
         Ok(Auth::Accept)
     }
 }
@@ -1415,8 +1434,10 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{collections::VecDeque, future::Future, net::IpAddr, pin::Pin, sync::Mutex};
+pub(crate) mod tests {
+    use std::{
+        collections::VecDeque, future::Future, net::IpAddr, pin::Pin, sync::Mutex, time::Duration,
+    };
 
     use super::{
         DEFAULT_UNSUPPORTED_REFUSAL, DELEGATE_FETCH_TIMEOUT, DelegateUrlVars, InitialRecording,
@@ -1444,7 +1465,7 @@ mod tests {
         fetcher: &dyn SshActionFetcher,
         client_gone: impl Future<Output = ()>,
     ) -> Result<SshAccept, String> {
-        let mut next = super::resolve_hold(held, vars, fetcher, client_gone).await?;
+        let mut next = super::resolve_hold(held, vars, fetcher, None, client_gone).await?;
         if next.hold_and_delegate.is_empty() {
             initial.apply_to(&mut next);
         }
@@ -1506,6 +1527,50 @@ mod tests {
         }
     }
 
+    /// The login deadline ends when the client is accepted, not before. `dev` is a started device.
+    #[cfg(feature = "tsnet")]
+    pub(crate) async fn accepting_ends_the_login_deadline(dev: std::sync::Arc<crate::Device>) {
+        use super::{Auth, ChannelContext, ChannelServer};
+        use crate::ssh::{ShellHandler, TailnetServer as _};
+
+        let remote = "100.64.0.2:1234".parse().unwrap();
+        let mut server = ChannelServer::<ShellHandler>::new_client(dev, remote);
+        let start = tokio::time::Instant::now();
+        let (login, deadline) = tokio::sync::watch::channel(start);
+        server.set_login_deadline(login);
+        let (transport, held_rx) = tokio::sync::watch::channel(false);
+        server.set_transport("100.64.0.1:22".parse().unwrap(), transport);
+        let accept = accept(&[], "", "");
+        let ctx = ChannelContext {
+            accept: accept.clone(),
+            ssh_user: "alice".to_owned(),
+            remote,
+            src_node: None,
+            conn_id: String::new(),
+        };
+        // A check first waits for this node, which has no netmap. That wait does not move the
+        // deadline, and ends with the connection.
+        let check = ChannelContext {
+            accept: held(FIRST),
+            src_node: Some(crate::tests::dual_stack_peer()),
+            ..ctx.clone()
+        };
+        {
+            let waiting = server.finish_auth(check, held(FIRST), false);
+            tokio::pin!(waiting);
+            let polled = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
+            assert!(polled.is_err(), "it waits");
+            drop(held_rx);
+            assert!(waiting.await.is_err());
+        }
+        assert_eq!(*deadline.borrow(), start);
+        assert!(deadline.has_changed().is_ok(), "the deadline still counts");
+
+        let auth = server.finish_auth(ctx, accept, false).await.unwrap();
+        assert!(matches!(auth, Auth::Accept));
+        assert!(deadline.has_changed().is_err(), "the sender is gone");
+    }
+
     /// A check rule's held accept, as policy evaluation produces it.
     fn held(url: &str) -> SshAccept {
         SshAccept {
@@ -1531,7 +1596,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (mut peer, conn) = tokio::io::duplex(1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (mut stream, pump) = crate::ssh::read_ahead(
+        let (mut stream, pump, _output) = crate::ssh::read_ahead(
             conn,
             rx,
             vars().src_node_ip,
@@ -1562,7 +1627,7 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
         let (mut peer, conn) = tokio::io::duplex(64 * 1024);
         let (held_tx, rx) = tokio::sync::watch::channel(true);
-        let (_stream, pump) = crate::ssh::read_ahead(
+        let (_stream, pump, _output) = crate::ssh::read_ahead(
             conn,
             rx,
             vars().src_node_ip,
@@ -1751,6 +1816,32 @@ mod tests {
             .await
             .expect("approved after retries");
         assert_eq!(control.targets().len(), 5);
+    }
+
+    /// Each fetch gives the login 35 more minutes, which also cover the client's answer to the
+    /// next instructions.
+    #[tokio::test(start_paused = true)]
+    async fn each_check_fetch_moves_the_login_deadline() {
+        let long = Duration::from_secs(35 * 60);
+        let control = FakeControl::new(vec![
+            ok(r#"{"holdAndDelegate":"https://unused/machine/ssh/action/2","message":"again"}"#),
+            ok(r#"{"accept":true}"#),
+        ]);
+        let start = tokio::time::Instant::now();
+        let (login, deadline) = tokio::sync::watch::channel(start + crate::ssh::LOGIN_GRACE);
+        let vars = vars();
+        let mut accept = held(FIRST);
+        for (round, held_again) in [(0, true), (1, false)] {
+            assert_eq!(control.targets().len(), round);
+            let gone = std::future::pending();
+            accept = super::resolve_hold(accept, &vars, &control, Some(&login), gone)
+                .await
+                .unwrap();
+            assert_eq!(!accept.hold_and_delegate.is_empty(), held_again);
+            assert_eq!(*deadline.borrow(), tokio::time::Instant::now() + long);
+            // The client takes three minutes to answer.
+            tokio::time::advance(Duration::from_secs(3 * 60)).await;
+        }
     }
 
     /// The client leaving while held ends the hold at once (Go cancels the fetch through the
@@ -2143,6 +2234,7 @@ mod tests {
             initial_hold.clone(),
             &vars(),
             &control,
+            None,
             std::future::pending(),
         )
         .await
