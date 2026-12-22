@@ -277,6 +277,10 @@ impl SynGate {
                 &packet[..ip.total_len()],
             ),
             IpProtocol::Udp => false,
+            IpProtocol::Icmpv6 => {
+                self.icmp.offer_ipv6(packet);
+                true
+            }
             _ => {
                 if let Some(reply) = reject_ipv6(packet) {
                     (self.reject)(reply);

@@ -1,21 +1,24 @@
-//! Subnet-route IPv4 ICMP Echo relay (Go `wgengine/netstack/netstack.go:1417-1602`,
+//! Subnet-route ICMP Echo relay (Go `wgengine/netstack/netstack.go:1417-1602`,
 //! `netstack_userping.go:26-73`).
 //!
-//! When a peer pings an IPv4 address behind an advertised subnet route, the forwarder intercepts
-//! the ICMP Echo Request before smoltcp's `any_ip` stack can synthesize a fake local reply, runs a
+//! When a peer pings an address behind an advertised subnet route, the forwarder intercepts
+//! the ICMP or ICMPv6 Echo Request before smoltcp's `any_ip` stack can synthesize a fake local reply, runs a
 //! bounded system ping to the target, and injects the pre-built ICMP Echo Reply back to the peer
 //! only if the real host responds.
 //!
 //! Anti-leak: only [`FlowClass::Subnet`] destinations are ever pinged, and only when the forwarder's
 //! dialer sends subnet flows from this host ([`crate::RealDialer::relays_subnet_ping`]); a proxy
-//! dialer never pings. Exit-node (`0.0.0.0/0`) and unadvertised destinations are consumed and
+//! dialer never pings. Exit-node (`0.0.0.0/0`, `::/0`) and unadvertised destinations are consumed and
 //! silently dropped without invoking the host ping binary, and Tailscale addresses
 //! ([`is_tailscale_v4`]) are not intercepted (Go `netstack.go:1595`). Go also relays exit-node pings
 //! (`netstack.go:1372`); this port refuses them as it refuses direct exit dials.
+//!
+//! IPv6 follows the same rules. A ping to a 4via6 address goes to the IPv4 address that it stands
+//! for (`netstack.go:1535-1583`), and the answer is an ICMPv6 one from the 4via6 address.
 
 use std::{
     future::Future,
-    net::Ipv4Addr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     process::Stdio,
     sync::{Arc, Mutex, Weak},
@@ -29,10 +32,16 @@ use tokio::{
 };
 use ts_netstack_smoltcp::netcore::smoltcp::{
     phy::ChecksumCapabilities,
-    wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr},
+    wire::{
+        Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpProtocol, Ipv4Packet, Ipv4Repr,
+        Ipv6Packet, Ipv6Repr,
+    },
 };
 
-use crate::{FlowClass, RouteTable, dialer::is_tailscale_v4};
+use crate::{
+    FlowClass, RouteTable,
+    dialer::{dial_target, is_tailscale_v4},
+};
 
 /// Maximum concurrent system ping commands (Go `wgengine/netstack/netstack.go:1417`).
 pub(crate) const MAX_CONCURRENT_PINGS: usize = 20;
@@ -50,11 +59,11 @@ const FAST_FAIL_LOG_THRESHOLD: Duration = Duration::from_millis(500);
 
 pub(crate) type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 pub(crate) type PingFn =
-    Arc<dyn Fn(Ipv4Addr, Duration) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+    Arc<dyn Fn(IpAddr, Duration) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-/// Validated IPv4 ICMP Echo Request and its pre-built Echo Reply packet.
+/// Validated ICMP or ICMPv6 Echo Request and its pre-built Echo Reply packet.
 pub(crate) struct ParsedEcho {
-    pub(crate) dst: Ipv4Addr,
+    pub(crate) dst: IpAddr,
     pub(crate) pong: Vec<u8>,
 }
 
@@ -115,7 +124,56 @@ pub(crate) fn parse_echo_request(packet: &[u8]) -> Option<ParsedEcho> {
     let mut out_icmp = Icmpv4Packet::new_unchecked(out_ip.payload_mut());
     reply_icmp.emit(&mut out_icmp, &ChecksumCapabilities::default());
 
-    Some(ParsedEcho { dst, pong })
+    Some(ParsedEcho {
+        dst: dst.into(),
+        pong,
+    })
+}
+
+/// [`parse_echo_request`] for ICMPv6. Its checksum covers the addresses, and the IP header has
+/// none.
+fn parse_echo_request_v6(packet: &[u8]) -> Option<ParsedEcho> {
+    let ip = Ipv6Packet::new_checked(packet).ok()?;
+    let (src, dst) = (ip.src_addr(), ip.dst_addr());
+    if ip.next_header() != IpProtocol::Icmpv6
+        || src.is_unspecified()
+        || src.is_multicast()
+        || dst.is_unspecified()
+        || dst.is_multicast()
+    {
+        return None;
+    }
+    let caps = ChecksumCapabilities::default();
+    let icmp = Icmpv6Packet::new_checked(ip.payload()).ok()?;
+    let Icmpv6Repr::EchoRequest {
+        ident,
+        seq_no,
+        data,
+    } = Icmpv6Repr::parse(&src, &dst, &icmp, &caps).ok()?
+    else {
+        return None;
+    };
+    let reply_icmp = Icmpv6Repr::EchoReply {
+        ident,
+        seq_no,
+        data,
+    };
+    let reply_ip = Ipv6Repr {
+        src_addr: dst,
+        dst_addr: src,
+        next_header: IpProtocol::Icmpv6,
+        payload_len: reply_icmp.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut pong = vec![0u8; reply_ip.buffer_len() + reply_icmp.buffer_len()];
+    let mut out_ip = Ipv6Packet::new_unchecked(&mut pong);
+    reply_ip.emit(&mut out_ip);
+    let mut out_icmp = Icmpv6Packet::new_unchecked(out_ip.payload_mut());
+    reply_icmp.emit(&dst, &src, &mut out_icmp, &caps);
+    Some(ParsedEcho {
+        dst: dst.into(),
+        pong,
+    })
 }
 
 /// One system ping invocation.
@@ -131,21 +189,28 @@ struct PingCommand {
 /// The `ping` command Go runs on `os` (Go `wgengine/netstack/netstack_userping.go:29-71`; the
 /// flags are Go's, fixed for its 3 s budget). Go pings from an unprivileged ICMP socket on Apple
 /// platforms (`netstack_userping_apple.go`); there this runs the system `ping`, which needs no
-/// privilege on macOS.
-fn ping_command(os: &str, dst: Ipv4Addr) -> PingCommand {
+/// privilege on macOS. The BSDs, Android and Apple have a `ping6` for IPv6. Apple's has no option for
+/// a timeout, so [`PING_KILL_GRACE`] ends it.
+fn ping_command(os: &str, dst: IpAddr) -> PingCommand {
+    let v6 = dst.is_ipv6();
     let (program, args): (&'static str, &[&str]) = match os {
         "windows" => ("ping", &["-n", "1", "-w", "3000"]),
         // Go: "2000 ms is actually 1 second + 2,000 milliseconds extra for 3 seconds total".
-        "freebsd" => ("ping", &["-c", "1", "-W", "2000"]),
-        "openbsd" => ("ping", &["-c", "1", "-w", "3"]),
+        "freebsd" => (
+            if v6 { "ping6" } else { "ping" },
+            &["-c", "1", "-W", "2000"],
+        ),
+        "openbsd" => (if v6 { "ping6" } else { "ping" }, &["-c", "1", "-w", "3"]),
+        "android" if v6 => ("/system/bin/ping6", &["-c", "1", "-w", "3"]),
         "android" => ("/system/bin/ping", &["-c", "1", "-w", "3"]),
+        "macos" | "ios" if v6 => ("ping6", &["-c", "1"]),
         // macOS `-W` is in milliseconds.
         "macos" | "ios" => ("ping", &["-c", "1", "-W", "3000"]),
         _ => ("ping", &["-c", "1", "-W", "3"]),
     };
     let mut args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    // The only peer-controlled argument: a parsed IPv4 address, digits and dots only, last, and
-    // never a shell word.
+    // The only peer-controlled argument: a parsed IP address, last, and never an option or a
+    // shell word.
     args.push(dst.to_string());
     PingCommand {
         program,
@@ -157,12 +222,16 @@ fn ping_command(os: &str, dst: Ipv4Addr) -> PingCommand {
 /// Whether Windows `ping` output shows a reply from `ip` (Go
 /// `wgengine/netstack/netstack.go:2489-2513`): a line with ` <ip>: ` followed by three `=` signs,
 /// the second of which may be `<` for a sub-millisecond time. Works for any output language.
-fn windows_ping_output_is_success(ip: Ipv4Addr, out: &[u8]) -> bool {
+///
+/// For IPv6 the line has the time only (`Reply from 2001:db8::1: time=7ms`), so one sign is enough.
+/// Go wants three there too, and so gives no answer to an IPv6 ping on Windows.
+fn windows_ping_output_is_success(ip: IpAddr, out: &[u8]) -> bool {
+    let (time_sign, signs) = if ip.is_ipv6() { (0, 1) } else { (1, 3) };
     let sub = format!(" {ip}: ");
     let sub = sub.as_bytes();
     let eq_signs = |rest: &[u8]| {
         rest.iter().fold(0usize, |n, &b| {
-            if b == b'=' || (b == b'<' && n == 1) {
+            if b == b'=' || (b == b'<' && n == time_sign) {
                 n + 1
             } else {
                 n
@@ -172,7 +241,7 @@ fn windows_ping_output_is_success(ip: Ipv4Addr, out: &[u8]) -> bool {
     out.split(|&b| b == b'\n').any(|line| {
         line.windows(sub.len())
             .position(|w| w == sub)
-            .is_some_and(|i| eq_signs(&line[i + sub.len()..]) == 3)
+            .is_some_and(|i| eq_signs(&line[i + sub.len()..]) == signs)
     })
 }
 
@@ -215,7 +284,7 @@ pub(crate) fn system_ping_fn() -> PingFn {
     })
 }
 
-/// Relays IPv4 ICMP Echo Requests for advertised subnet routes via bounded system pings.
+/// Relays ICMP and ICMPv6 Echo Requests for advertised subnet routes via bounded system pings.
 pub(crate) struct PingRelay {
     routes: watch::Receiver<RouteTable>,
     tasks: Weak<Mutex<JoinSet<()>>>,
@@ -298,29 +367,46 @@ impl PingRelay {
             return false;
         };
         // Go wgengine/netstack/netstack.go:1595: do not handle pings to Tailscale IPs here.
-        if is_tailscale_v4(parsed.dst) {
+        if matches!(parsed.dst, IpAddr::V4(dst) if is_tailscale_v4(dst)) {
             return false;
         }
-        // Anti-leak: only relay advertised subnet routes, never exit-node (0.0.0.0/0) or
-        // unadvertised destinations. Still consume the packet so smoltcp's `any_ip` stack does
-        // not synthesize a fake echo reply.
-        if self.routes.borrow().classify(parsed.dst.into()) != Some(FlowClass::Subnet) {
-            return true;
+        // Consumed even when it is not relayed, so smoltcp's `any_ip` stack does not synthesize a
+        // fake echo reply.
+        self.relay(parsed);
+        true
+    }
+
+    /// Relay an ICMPv6 Echo Request. The caller consumes every ICMPv6 packet, whatever it is.
+    pub(crate) fn offer_ipv6(&self, packet: &[u8]) {
+        if let Some(parsed) = parse_echo_request_v6(packet) {
+            self.relay(parsed);
         }
+    }
+
+    fn relay(&self, parsed: ParsedEcho) {
+        // Anti-leak: only relay advertised subnet routes, never exit-node or unadvertised
+        // destinations.
+        if self.routes.borrow().classify(parsed.dst) != Some(FlowClass::Subnet) {
+            return;
+        }
+        // What must not be dialed must not be pinged: the answer would show that the host exists.
+        let Ok(target) = dial_target(SocketAddr::new(parsed.dst, 0)) else {
+            return;
+        };
         let Some(ping) = &self.ping else {
-            return true;
+            return;
         };
         let Ok(permit) = self.sem.clone().try_acquire_owned() else {
-            return true;
+            return;
         };
         let Some(tasks) = self.tasks.upgrade() else {
-            return true;
+            return;
         };
         let mut set = tasks.lock().unwrap_or_else(|e| e.into_inner());
         while set.try_join_next().is_some() {}
         let ping = ping.clone();
         let reply = self.reply.clone();
-        let dst = parsed.dst;
+        let dst = target.ip();
         let pong = parsed.pong;
         set.spawn(async move {
             let _permit = permit;
@@ -328,13 +414,15 @@ impl PingRelay {
                 (reply)(pong);
             }
         });
-        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use tokio::sync::{mpsc, oneshot};
 
@@ -627,7 +715,7 @@ mod tests {
     /// Go `wgengine/netstack/netstack_userping.go:29-71`.
     #[test]
     fn ping_command_matches_go_per_platform() {
-        let dst = Ipv4Addr::new(192, 0, 2, 7);
+        let dst = Ipv4Addr::new(192, 0, 2, 7).into();
         let cmd = |os| {
             let c = ping_command(os, dst);
             (c.program, c.args.join(" "), c.check_output)
@@ -654,12 +742,128 @@ mod tests {
             cmd("macos"),
             ("ping", "-c 1 -W 3000 192.0.2.7".into(), false)
         );
+
+        let dst = "2001:db8::7".parse().unwrap();
+        for (os, line) in [
+            ("windows", "ping -n 1 -w 3000 2001:db8::7"),
+            ("freebsd", "ping6 -c 1 -W 2000 2001:db8::7"),
+            ("openbsd", "ping6 -c 1 -w 3 2001:db8::7"),
+            ("android", "/system/bin/ping6 -c 1 -w 3 2001:db8::7"),
+            ("linux", "ping -c 1 -W 3 2001:db8::7"),
+            ("macos", "ping6 -c 1 2001:db8::7"),
+        ] {
+            let c = ping_command(os, dst);
+            assert_eq!(format!("{} {}", c.program, c.args.join(" ")), line);
+        }
+    }
+
+    fn echo_request_v6(dst: Ipv6Addr) -> Vec<u8> {
+        let mut buf = Vec::new();
+        etherparse::PacketBuilder::ipv6(PEER6.octets(), dst.octets(), 64)
+            .icmpv6_echo_request(0xabcd, 9)
+            .write(&mut buf, b"hello")
+            .unwrap();
+        buf
+    }
+
+    const PEER6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+
+    /// The answer comes from the address that the peer pinged. For a 4via6 address the host pings
+    /// the IPv4 address inside it.
+    #[tokio::test]
+    async fn ipv6_subnet_echo_is_relayed() {
+        for (dst, pinged) in [
+            ("2001:db8::42", "2001:db8::42"),
+            ("fd7a:115c:a1e0:b1a:0:7:c000:22a", "192.0.2.42"),
+        ] {
+            let pinged: IpAddr = pinged.parse().unwrap();
+            let mut t = test_relay(
+                RouteTable::new([
+                    "2001:db8::/64".parse().unwrap(),
+                    "fd7a:115c:a1e0:b1a:0:7:c000:200/120".parse().unwrap(),
+                ]),
+                MAX_CONCURRENT_PINGS,
+                Arc::new(move |dst, _| Box::pin(async move { dst == pinged })),
+            );
+            let dst: Ipv6Addr = dst.parse().unwrap();
+            t.relay.offer_ipv6(&echo_request_v6(dst));
+            let pong = timeout(Duration::from_secs(2), t.replies.recv())
+                .await
+                .expect("no answer to the ping")
+                .unwrap();
+            let ip = Ipv6Packet::new_checked(&pong[..]).unwrap();
+            assert_eq!((ip.src_addr(), ip.dst_addr()), (dst, PEER6));
+            assert_eq!(ip.hop_limit(), 64);
+            let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+            assert_eq!(
+                Icmpv6Repr::parse(&dst, &PEER6, &icmp, &ChecksumCapabilities::default()).unwrap(),
+                Icmpv6Repr::EchoReply {
+                    ident: 0xabcd,
+                    seq_no: 9,
+                    data: b"hello",
+                }
+            );
+        }
+    }
+
+    /// The host pings nothing for an exit flow, for an address without a route, or for an address
+    /// that must not be dialed. A broken checksum is no request.
+    #[tokio::test]
+    async fn other_ipv6_echoes_are_not_relayed() {
+        let mut t = test_relay(
+            RouteTable::new([
+                "::/0".parse().unwrap(),
+                "fd00::/8".parse().unwrap(),
+                "2001:db8::/64".parse().unwrap(),
+            ]),
+            MAX_CONCURRENT_PINGS,
+            Arc::new(|dst, _| Box::pin(async move { panic!("pinged {dst}") })),
+        );
+        for dst in [
+            "2606:4700::1111",
+            "fd7a:115c:a1e0::2",
+            "fd7a:115c:a1e0:b1a:0:7:7f00:1",
+            "fd7a:115c:a1e0:b1a:0:7:a9fe:a9fe",
+        ] {
+            t.relay.offer_ipv6(&echo_request_v6(dst.parse().unwrap()));
+        }
+        let mut broken = echo_request_v6("2001:db8::42".parse().unwrap());
+        *broken.last_mut().unwrap() ^= 0xff;
+        t.relay.offer_ipv6(&broken);
+        assert!(t._tasks.lock().unwrap().is_empty(), "a ping was started");
+        assert!(t.replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn windows_ipv6_ping_output_needs_a_reply_from_the_target() {
+        let ip = "2001:db8::1".parse().unwrap();
+        let line =
+            |reply: &str| format!("Pinging 2001:db8::1 with 32 bytes of data:\r\n{reply}\r\n");
+        for (reply, ok) in [
+            ("Reply from 2001:db8::1: time=7ms ", true),
+            ("Reply from 2001:db8::1: time<1ms ", true),
+            (
+                "Reply from 2001:db8::ff: Destination host unreachable. ",
+                false,
+            ),
+            (
+                "Reply from 2001:db8::1: Destination port unreachable. ",
+                false,
+            ),
+            ("Request timed out. ", false),
+        ] {
+            assert_eq!(
+                windows_ping_output_is_success(ip, line(reply).as_bytes()),
+                ok,
+                "{reply}"
+            );
+        }
     }
 
     /// Go `wgengine/netstack/netstack_userping_test.go`.
     #[test]
     fn windows_ping_output_needs_a_reply_from_the_target() {
-        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        let ip = Ipv4Addr::new(10, 0, 0, 1).into();
         let success = "Pinging 10.0.0.1 with 32 bytes of data:\r\n\
             Reply from 10.0.0.1: bytes=32 time=7ms TTL=64\r\n\r\n\
             Ping statistics for 10.0.0.1:\r\n\
@@ -678,7 +882,7 @@ mod tests {
             Ping statistics for 10.0.0.6:\n\
             \tPackets: Sent = 1, Received = 1, Lost = 0 (0% loss),\n";
         assert!(!windows_ping_output_is_success(
-            Ipv4Addr::new(10, 0, 0, 6),
+            Ipv4Addr::new(10, 0, 0, 6).into(),
             unreachable.as_bytes()
         ));
     }
