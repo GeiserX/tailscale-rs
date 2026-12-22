@@ -971,10 +971,14 @@ const UNATTRIBUTED_QUEUE: usize = 64;
 /// from a source no peer owns to the dataplane (`decrypt`), and when it authenticates as exactly
 /// one peer, teach magicsock that source for the peer (`learn`). Data that authenticates as nobody
 /// teaches nothing; the dataplane still delivers whatever it decrypted.
+///
+/// This data skips [`UnderlayToDataplane`](crate::dataplane::UnderlayToDataplane), which notes the
+/// traffic of attributed peers, so its payloads are noted in `activity` here.
 async fn run_unattributed<D, DFut, L, LFut>(
     mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, ts_packet::PacketMut)>,
     decrypt: D,
     learn: L,
+    activity: crate::dataplane::PeerActivity,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
     D: Fn(Vec<ts_packet::PacketMut>) -> DFut,
@@ -990,8 +994,12 @@ async fn run_unattributed<D, DFut, L, LFut>(
                 None => break,
             },
         };
+        let has_payload = crate::dataplane::is_wireguard_data(packet.as_ref());
         if let [peer] = decrypt(vec![packet]).await[..] {
             learn(peer, from).await;
+            if has_payload {
+                activity.note_data(peer);
+            }
         }
     }
 }
@@ -1817,6 +1825,7 @@ impl kameo::Actor for DirectManager {
                     }
                 }
             },
+            env.peer_activity.clone(),
             env.shutdown.clone(),
         ));
         tasks.spawn(run_pinger(sock.clone(), env.shutdown.clone()));
@@ -2437,6 +2446,7 @@ mod tests {
                 learned_tx.send((peer, from)).unwrap();
                 async {}
             },
+            Default::default(),
             shutdown,
         ));
         let addr = |port| SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), port));
@@ -2452,6 +2462,34 @@ mod tests {
         drop(tx);
         task.await.unwrap();
         assert!(learned.try_recv().is_err(), "nothing else was learned");
+    }
+
+    /// A payload from an unknown source marks the peer it authenticates as active, so discovery
+    /// restarts for an idle peer that roamed. A keepalive from one does not.
+    #[tokio::test]
+    async fn an_unattributed_payload_counts_as_peer_activity_and_a_keepalive_does_not() {
+        for (len, want) in [(33usize, true), (32, false)] {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+            let activity = crate::dataplane::PeerActivity::default();
+            let task = tokio::spawn(run_unattributed(
+                rx,
+                async |_: Vec<ts_packet::PacketMut>| vec![PeerId(7)],
+                async |_, _| {},
+                activity.clone(),
+                shutdown,
+            ));
+            let mut packet = vec![0u8; len];
+            packet[0] = 4;
+            let from = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 1));
+            tx.send((from, ts_packet::PacketMut::from(packet)))
+                .await
+                .unwrap();
+            drop(tx);
+            task.await.unwrap();
+            let noted = tokio::time::timeout(Duration::from_millis(100), activity.next()).await;
+            assert_eq!(noted.ok(), want.then(|| vec![PeerId(7)]), "{len} bytes");
+        }
     }
 
     /// A decrypted source is attributed only to the peer its disco key resolves to now: not to a
@@ -2527,6 +2565,7 @@ mod tests {
                     async {}
                 }
             },
+            Default::default(),
             shutdown,
         ));
         tx.send((addr(3), ts_packet::PacketMut::from(vec![1u8])))

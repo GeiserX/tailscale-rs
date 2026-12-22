@@ -227,9 +227,13 @@ impl PeerActivity {
     /// Record WireGuard traffic with `peer`. Ignored unless `packets` holds transport data with a
     /// payload: keepalives and handshakes are not traffic.
     pub fn note(&self, peer: PeerId, packets: &[PacketMut]) {
-        if !packets.iter().any(|p| is_wireguard_data(p.as_ref())) {
-            return;
+        if packets.iter().any(|p| is_wireguard_data(p.as_ref())) {
+            self.note_data(peer);
         }
+    }
+
+    /// Record WireGuard data with `peer` that the caller already knows carried a payload.
+    pub(crate) fn note_data(&self, peer: PeerId) {
         let now = tokio::time::Instant::now();
         {
             let mut state = self.lock();
@@ -281,7 +285,7 @@ impl PeerActivity {
 /// Whether `packet` is WireGuard transport data with a payload: a transport-data message (type 4)
 /// longer than a keepalive, which is its 16-byte header plus the 16-byte AEAD tag around an empty
 /// payload (WireGuard §5.4.6 and §6.5). Handshake messages (types 1-3) are not data.
-fn is_wireguard_data(packet: &[u8]) -> bool {
+pub(crate) fn is_wireguard_data(packet: &[u8]) -> bool {
     packet.len() > 32 && packet[0] == 4
 }
 

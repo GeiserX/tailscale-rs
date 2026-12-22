@@ -7,7 +7,10 @@
 //! (`wgengine/magicsock/magicsock.go:3041-3123`, `wgengine/magicsock/endpoint.go:941-943`).
 
 use core::time::Duration;
-use std::sync::{Arc, RwLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
 
 use kameo::message::{Context, Message};
 use tokio::sync::watch;
@@ -112,20 +115,31 @@ pub(super) fn relay_servers<'a>(
         .collect()
 }
 
-/// The peers to run relay path discovery for: relay capable (Go `endpoint.relayCapable`), with a
-/// disco key, and active, since Go only discovers from the heartbeat and the send path of an
-/// endpoint carrying traffic.
+/// The peers relay path discovery may run for: relay capable (Go `endpoint.relayCapable`) and with
+/// a disco key. Rows that share a disco key count once, as the row the db elects for that key, so
+/// a row that expired locally cannot put its broken node key in place of the live one.
+fn discovery_candidates(db: &PeerDb) -> Vec<(NodePublicKey, DiscoPublicKey)> {
+    let keys: HashSet<DiscoPublicKey> = db.peers().values().filter_map(|n| n.disco_key).collect();
+    keys.into_iter()
+        .filter_map(|disco| {
+            let (_, node, _) = db.peer_by_known_disco_key(&disco)?;
+            node.cap
+                .is_relay_capable()
+                .then_some((node.node_key, disco))
+        })
+        .collect()
+}
+
+/// The [`discovery_candidates`] that are active, since Go only discovers from the heartbeat and the
+/// send path of an endpoint carrying traffic.
 fn discovery_targets(
     sock: &MagicSock,
     db: &PeerDb,
     now: std::time::Instant,
 ) -> Vec<(NodePublicKey, DiscoPublicKey)> {
-    db.peers()
-        .values()
-        .filter(|n| n.cap.is_relay_capable())
-        .filter_map(|n| Some((n.node_key, n.disco_key?)))
-        .filter(|(_, disco)| sock.is_peer_active(disco, now))
-        .collect()
+    let mut targets = discovery_candidates(db);
+    targets.retain(|(_, disco)| sock.is_peer_active(disco, now));
+    targets
 }
 
 /// Run the allocation client until shutdown: keep the relay server set current, start discovery
@@ -226,6 +240,30 @@ mod tests {
             src_node_caps: Vec::new(),
             dst_pfxs: vec![dst.parse().unwrap()],
             caps: BTreeMap::from([(cap.to_string(), Vec::new())]),
+        }
+    }
+
+    /// Two rows share a disco key and one of them expired locally, which breaks its node key. The
+    /// key is offered for discovery once, under the live row's node key, in either row order.
+    #[test]
+    fn a_shared_disco_key_is_discovered_under_the_live_rows_node_key() {
+        let live = node("100.64.0.1/32", 121, &[]);
+        let mut expiring = live.clone();
+        expiring.id = 2;
+        expiring.stable_id = ts_control::StableNodeId("n2".to_string());
+        let want = vec![(live.node_key, live.disco_key.unwrap())];
+        for rows in [[&live, &expiring], [&expiring, &live]] {
+            let mut db = PeerDb::default();
+            for row in rows {
+                db.upsert(row);
+            }
+            let (id, _) = db.get(&expiring.id).unwrap();
+            db.update_view(id, |view| {
+                view.expired = true;
+                view.node_key = ts_keys::node_public_with_bad_old_prefix(view.node_key);
+            });
+            assert_eq!(db.peers().len(), 2);
+            assert_eq!(discovery_candidates(&db), want);
         }
     }
 
