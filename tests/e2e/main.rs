@@ -9,12 +9,13 @@
 //!
 //! The tests wait for events. [`within`] only stops a broken test from hanging.
 
-// Later tests use the rest of the fakes.
-#[allow(dead_code)]
+// Only the SSH tests hold a login.
+#[cfg_attr(not(feature = "ssh"), allow(dead_code))]
 mod control;
-#[allow(dead_code)]
 mod derp;
 mod nodes;
+#[cfg(feature = "ssh")]
+mod ssh;
 
 use core::{future::Future, time::Duration};
 
