@@ -734,6 +734,24 @@ impl PortMappingEntry {
             .is_some_and(|d| d.trim() == TS_PORT_MAPPING_DESC);
         proto_ok && remote_ok && client_ok && self.internal_port == internal_port.get() && desc_ok
     }
+
+    /// Whether this row could be ours: [`Self::is_ours`], with each field the router left out
+    /// taken as a match. A row with a field that proves another owner is never ours, whatever else
+    /// it lacks.
+    fn may_be_ours(&self, internal_client: Ipv4Addr, internal_port: NonZeroU16) -> bool {
+        let filled = Self {
+            internal_client: self
+                .internal_client
+                .clone()
+                .or_else(|| Some(internal_client.to_string())),
+            description: self
+                .description
+                .clone()
+                .or_else(|| Some(TS_PORT_MAPPING_DESC.to_owned())),
+            ..self.clone()
+        };
+        filled.is_ours(internal_client, internal_port)
+    }
 }
 
 /// Parse a `GetSpecificPortMappingEntryResponse` or `GetGenericPortMappingEntryResponse`.
@@ -1465,7 +1483,8 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
 /// Outcome of verifying and deleting an unconfirmed UPnP mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerifyOutcome {
-    /// One or more matching rules of ours were found and deleted.
+    /// One or more matching rules of ours were found and deleted, and on V2 the whole table was
+    /// read.
     Deleted,
     /// The router reported no matching rule of ours exists (714 on V1, or clean end-of-table 713
     /// on V2 with no malformed rows). Callers require a second `Absent` after
@@ -1480,7 +1499,9 @@ pub(crate) enum VerifyOutcome {
 /// targets still held on `service`). For `WANIPConnection:2` (`AddAnyPortMapping`), performs a
 /// bounded `GetGenericPortMappingEntry` scan (at most [`MAX_GENERIC_ENTRIES`] entries within
 /// `deadline`), skipping malformed rows and collecting every exact match of ours not in
-/// `skip_ports` before deleting them.
+/// `skip_ports` before deleting them. A row that could not be read, or a table longer than the
+/// bound, may hide another rule of ours: what was found is deleted, but the result is then an
+/// error, so the caller keeps the target and scans again.
 pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
@@ -1558,15 +1579,14 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         .await
         {
             Ok(xml) => match parse_port_mapping_entry(&xml) {
-                Ok(entry) => {
-                    if entry.is_ours(self_ip, internal_port)
-                        && let Some(ext_port) = entry.external_port
-                        && !skip_ports.contains(&ext_port)
-                        && !to_delete.contains(&ext_port)
-                    {
-                        to_delete.push(ext_port);
+                Ok(entry) => match entry.external_port {
+                    Some(ext_port) if entry.is_ours(self_ip, internal_port) => {
+                        if !skip_ports.contains(&ext_port) && !to_delete.contains(&ext_port) {
+                            to_delete.push(ext_port);
+                        }
                     }
-                }
+                    _ => saw_malformed |= entry.may_be_ours(self_ip, internal_port),
+                },
                 Err(_) => {
                     saw_malformed = true;
                 }
@@ -1582,18 +1602,20 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         }
     }
 
-    if !to_delete.is_empty() {
-        for ext_port in to_delete {
-            delete_mapping(t, service, ext_port, deadline).await?;
-        }
-        return Ok(VerifyOutcome::Deleted);
+    let outcome = if to_delete.is_empty() {
+        VerifyOutcome::Absent
+    } else {
+        VerifyOutcome::Deleted
+    };
+    for ext_port in to_delete {
+        delete_mapping(t, service, ext_port, deadline).await?;
     }
     if saw_malformed || !reached_end {
         return Err(UpnpError::BadHttp(
             "UPnP mapping table scan was inconclusive".to_owned(),
         ));
     }
-    Ok(VerifyOutcome::Absent)
+    Ok(outcome)
 }
 
 /// Compare two `ServiceEndpoint`s for deterministic ordering (unused externally, keeps lints clean).

@@ -387,6 +387,20 @@ struct RegionQueues {
     ever_connected: bool,
 }
 
+impl RegionQueues {
+    /// Drop the packets and disco frames queued now, and return how many of each there were. No
+    /// more than that: a busy producer cannot hold the drain.
+    fn discard_queued(&mut self) -> (usize, usize) {
+        let packets = self.up.discard_queued();
+        let backlog = self.disco.len();
+        let mut frames = 0;
+        while frames < backlog && self.disco.try_recv().is_ok() {
+            frames += 1;
+        }
+        (packets, frames)
+    }
+}
+
 /// One region's task: runs `connect` (one connection's lifetime, [`run_derp_once`]) with the
 /// region's current servers, reconnecting with backoff, until shutdown or until the dataplane goes.
 ///
@@ -415,13 +429,7 @@ async fn region_worker(
         if current.region.is_some() && current.withdrawals != connected_after {
             // Withdrawn since the last connection, and restored, perhaps in the same change: the
             // traffic queued meanwhile was routed to a withdrawn region.
-            // What is queued now, no more: the drain cannot be held by a busy producer.
-            let packets = queues.up.discard_queued();
-            let backlog = queues.disco.len();
-            let mut frames = 0;
-            while frames < backlog && queues.disco.try_recv().is_ok() {
-                frames += 1;
-            }
+            let (packets, frames) = queues.discard_queued();
             tracing::debug!(
                 region_id = %id,
                 packets,
@@ -554,6 +562,15 @@ async fn region_worker(
                     if exit {
                         break;
                     }
+                    // The select above looks at the link first, so what was queued just before the
+                    // link came back is still here.
+                    let (packets, frames) = queues.discard_queued();
+                    tracing::trace!(
+                        region_id = %id,
+                        packets,
+                        frames,
+                        "dropped what was queued while network was down"
+                    );
                     continue;
                 }
                 // A failed DERP dial or a broken DERP connection may mean our network conditions
@@ -5699,7 +5716,12 @@ mod tests {
                 tokio::task::yield_now().await;
             }
 
-            // Bring link back up -> attempt 2 runs.
+            // More traffic, and the link comes back before the worker runs again: still offline
+            // traffic, so attempt 2 must not send it.
+            route
+                .send((PeerId(1), vec![PacketMut::from(&[1u8; 4][..])]))
+                .unwrap();
+            disco_tx.try_send((offline_disco, vec![1, 2, 3])).unwrap();
             net_tx.send_replace(true);
             assert_eq!(attempt_rx.recv().await, Some(2));
 

@@ -370,7 +370,7 @@ pub(crate) struct OwnedRules {
 
 // Prefix length and interface name are validation metadata, not fields on a router's UDP
 // mapping key. A rename/prefix update must not split a live operation's reservation.
-fn same_wire_gateway(a: &Gateway, b: &Gateway) -> bool {
+pub(crate) fn same_wire_gateway(a: &Gateway, b: &Gateway) -> bool {
     a.gw == b.gw && a.self_ip == b.self_ip && a.if_index == b.if_index
 }
 
@@ -491,7 +491,8 @@ impl OwnedRules {
 
     /// Settle only after the transport future ended or was dropped, so its evidence cannot
     /// change concurrently. Local absence affects this attempt only; retain prior ownership.
-    pub(crate) fn discard_unsent(&mut self, id: RuleId) {
+    /// A fresh entry that took over parked permanent targets hands them back to the parked list.
+    pub(crate) fn discard_unsent(&mut self, id: RuleId, now: Instant) {
         let Some(i) = self.find(id) else {
             return;
         };
@@ -506,7 +507,7 @@ impl OwnedRules {
             if let Ownership::Map(_, grant) = &mut self.entries[i].ownership {
                 *grant = MapGrant::Settled;
             }
-        } else {
+        } else if !self.park_recovered(id, now) {
             #[cfg(test)]
             self.record_retirement(id, crate::ownership_model::Retirement::ProvenUnsent);
             self.entries.remove(i);
@@ -518,7 +519,7 @@ impl OwnedRules {
     /// renewals retain their held mapping and no unsent attempt extends ownership. If a permanent
     /// UPnP rule was fenced while its MAP was in flight, park it immediately outside `MAX_OWNED`.
     pub(crate) fn finish_map(&mut self, id: RuleId, now: Instant) {
-        self.discard_unsent(id);
+        self.discard_unsent(id, now);
         if let Some(i) = self.find(id) {
             let e = &mut self.entries[i];
             if e.mapping() {
@@ -816,6 +817,19 @@ impl OwnedRules {
         }
     }
 
+    /// Park `id`, whose own mapping never came to exist, if it holds permanent targets it took over
+    /// in [`Self::add_pending`]: the router still has those. Returns whether it did.
+    pub(crate) fn park_recovered(&mut self, id: RuleId, now: Instant) -> bool {
+        let Some(i) = self.find(id).filter(|&i| self.entries[i].is_permanent()) else {
+            return false;
+        };
+        let mut entry = self.entries.remove(i);
+        entry.ownership = Ownership::Idle(RuleState::Orphaned);
+        entry.fence();
+        self.park_permanent(entry, now);
+        true
+    }
+
     fn park_permanent(&mut self, mut entry: OwnedRule, now: Instant) {
         entry.demote_current_upnp();
         entry.retry_at = Some(now + DELETE_RETRY_INTERVAL);
@@ -824,8 +838,12 @@ impl OwnedRules {
             entry.clone(),
             crate::ownership_model::Retirement::ParkedPermanent,
         );
-        if self.parked_permanent.len() >= MAX_PARKED_PERMANENT {
-            let dropped = self.parked_permanent.remove(0);
+        // Never drop a rule whose delete is running: its result has to find the entry. The list may
+        // pass its limit until those deletes end.
+        while self.parked_permanent.len() >= MAX_PARKED_PERMANENT
+            && let Some(oldest) = self.parked_permanent.iter().position(|e| !e.reserved())
+        {
+            let dropped = self.parked_permanent.remove(oldest);
             tracing::warn!(
                 internal = dropped.rule.internal().get(),
                 gateway = %dropped.gateway.gw,
@@ -1313,6 +1331,67 @@ mod tests {
         assert!(l.add_pending(pmp(5), NetGen(2), gw(), now).is_none());
         assert!(l.get(a).is_some());
         assert!(l.add_pending(pmp(6), NetGen(2), gw(), now).is_none());
+    }
+
+    fn upnp(port: u16) -> Rule {
+        Rule::Upnp {
+            internal: NonZeroU16::new(port).unwrap(),
+        }
+    }
+
+    /// Park a permanent rule for `port`.
+    fn park(l: &mut OwnedRules, port: u16, now: Instant) -> RuleId {
+        let id = l.add_pending(upnp(port), NetGen(1), gw(), now).unwrap();
+        let service = crate::upnp::ServiceEndpoint {
+            kind: crate::upnp::ServiceKind::WanIp2,
+            port: 1900,
+            control_path: "/ctl".to_owned(),
+        };
+        l.record_upnp_unconfirmed(id, service, NonZeroU16::new(port).unwrap(), true);
+        l.orphan(id);
+        l.defer_delete(id, now);
+        assert!(l.get(id).is_none() && l.get_any(id).is_some(), "parked");
+        id
+    }
+
+    /// A new create takes over the parked targets of its port. When it is never sent, or the router
+    /// refuses it, the router still has the old rule, so its targets are parked again.
+    #[test]
+    fn targets_taken_over_by_a_create_that_came_to_nothing_are_parked_again() {
+        let now = Instant::now();
+        for sent in [false, true] {
+            let mut l = OwnedRules::default();
+            park(&mut l, 1, now);
+            let id = l.add_pending(upnp(1), NetGen(1), gw(), now).unwrap();
+            assert!(l.parked_entries().is_empty(), "taken over");
+            if sent {
+                assert!(l.park_recovered(id, now));
+            } else {
+                l.claim_map(id, now, false).unwrap();
+                l.discard_unsent(id, now);
+            }
+            assert!(l.is_empty(), "no admission slot is held");
+            assert_eq!(l.parked_entries().len(), 1);
+            assert_eq!(l.parked_entries()[0].upnp_targets.len(), 1);
+            let later = now + DELETE_RETRY_INTERVAL;
+            assert_eq!(l.claim_orphans(later, Some(&gw())).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_full_parked_list_keeps_the_rules_whose_delete_is_running() {
+        let now = Instant::now();
+        let mut l = OwnedRules::default();
+        let first = park(&mut l, 1, now);
+        let later = now + DELETE_RETRY_INTERVAL;
+        assert_eq!(l.claim_orphans(later, Some(&gw())).len(), 1);
+        for port in 2..=MAX_PARKED_PERMANENT as u16 + 1 {
+            park(&mut l, port, later);
+        }
+        assert_eq!(l.parked_entries().len(), MAX_PARKED_PERMANENT);
+        assert!(l.get_any(first).is_some(), "its delete still runs");
+        l.finish_delete(first, true, later);
+        assert!(l.get_any(first).is_none());
     }
 
     #[test]

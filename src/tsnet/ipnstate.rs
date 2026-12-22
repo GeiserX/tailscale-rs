@@ -344,8 +344,11 @@ pub(super) fn status_json(s: &Status) -> Vec<u8> {
         cert_domains: nil_if_empty(s.cert_domains.clone()),
         extra_records: None,
         peer: (!s.peers.is_empty()).then(|| {
-            s.peers
-                .iter()
+            // Two nodes with one key, while control replaces one with the other: the newer one stays.
+            let mut peers: Vec<_> = s.peers.iter().collect();
+            peers.sort_by_key(|n| n.node_id);
+            peers
+                .into_iter()
                 .map(|n| (n.node_key.to_string(), GoPeer::new(n)))
                 .collect()
         }),
@@ -395,6 +398,28 @@ mod tests {
             .state_update(format!(r#"{{"Node": {node}}}"#).as_bytes())
             .expect("a decodable frame");
         StatusNode::from_node(&update.node.expect("a node"))
+    }
+
+    /// Two peers with one node key are one entry, the newer node's, in whatever order they come.
+    #[test]
+    fn a_node_key_that_two_peers_share_names_the_newer_one() {
+        let peer = |id: u32| {
+            entry(&format!(
+                r#"{{"ID": {id}, "StableID": "n{id}", "Name": "n{id}.example.ts.net.", "User": 10,
+                "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+                "Addresses": ["100.64.0.{id}/32"], "AllowedIPs": ["100.64.0.{id}/32"]}}"#
+            ))
+        };
+        for ids in [[2, 3], [3, 2]] {
+            let status = Status {
+                peers: ids.map(peer).to_vec(),
+                ..Status::default()
+            };
+            let json = our_json(&status);
+            let peers = json["Peer"].as_object().unwrap();
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers.values().next().unwrap()["ID"], "n3");
+        }
     }
 
     /// Every field this node can fill, on a node, two peers (one bare) and two users, against Go's

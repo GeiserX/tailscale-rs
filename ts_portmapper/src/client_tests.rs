@@ -497,6 +497,36 @@ async fn no_map_starts_while_a_parked_rule_is_deleted() {
     assert!(started.is_ok(), "the delete is over");
 }
 
+/// A network-down while a parked rule's delete is being validated stops that delete.
+#[tokio::test]
+async fn a_parked_delete_validated_after_a_network_down_is_not_sent() {
+    let r = rig().await;
+    r.map().await.expect("mapped");
+    let now = r.clock.now();
+    let mut st = r.client.state();
+    let id = st.mapping.as_ref().unwrap().rule_id;
+    let service = crate::upnp::ServiceEndpoint {
+        kind: crate::upnp::ServiceKind::WanIp2,
+        port: 1900,
+        control_path: "/ctl".to_owned(),
+    };
+    st.owned_record_upnp_unconfirmed(id, service, NonZeroU16::new(PORT).unwrap(), true);
+    st.network_down("test", now);
+    drop(st);
+    assert_eq!(r.client.check_network().await, NetCheck::Changed);
+    r.settle().await;
+    r.advance(crate::owned::DELETE_RETRY_INTERVAL);
+
+    let now = r.clock.now();
+    let mut st = r.client.state();
+    let cap = st.net.as_ref().unwrap().cap.clone();
+    let claimed = st.cleanup_started(false, r.client.policy(), now);
+    assert_eq!(claimed.len(), 1, "the parked rule is being deleted");
+    assert!(st.delete_validated(claimed[0].id, false, cap.clone()));
+    st.network_down("test", now);
+    assert!(!st.delete_validated(claimed[0].id, false, cap));
+}
+
 #[tokio::test]
 async fn delayed_map_renews_from_receipt() {
     let r = rig().await;

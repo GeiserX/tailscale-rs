@@ -447,7 +447,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 .as_ref()
                 .is_some_and(|h| h.rule_id == ctx.rule_id);
 
-        self.data.owned.discard_unsent(ctx.rule_id);
+        self.data.owned.discard_unsent(ctx.rule_id, now);
         if !renewal {
             match &e {
                 MapError::PmpAddr { map: Some(r), .. } => self
@@ -455,6 +455,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                     .owned
                     .orphan_committed(ctx.rule_id, lease_deadline(granted_at, r.lifetime)),
                 e if ctx.existed || may_exist(e) => self.data.owned.orphan(ctx.rule_id),
+                _ if self.data.owned.park_recovered(ctx.rule_id, now) => {}
                 _ => {
                     #[cfg(test)]
                     self.data.owned.record_retirement(
@@ -1173,10 +1174,18 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         if !closing && self.data.phase != Phase::Running {
             return false;
         }
-        let allowed = match self.data.owned.get(id) {
-            Some(r) => r.releasable() && r.deleting(),
-            None => self.data.owned.get_any(id).is_some_and(|r| r.deleting()),
-        };
+        let allowed =
+            match self.data.owned.get(id) {
+                Some(r) => r.releasable() && r.deleting(),
+                // Parked rules are fenced already, so a network-down that came while this one was being
+                // validated shows only in the network itself.
+                None => self.data.owned.get_any(id).is_some_and(|r| {
+                    r.deleting()
+                        && self.data.net.as_ref().is_some_and(|n| {
+                            crate::owned::same_wire_gateway(&n.gateway, &r.gateway)
+                        })
+                }),
+            };
         if !allowed {
             return false;
         }
