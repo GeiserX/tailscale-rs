@@ -336,10 +336,32 @@ impl DnsView {
     /// [`DnsConfig::resolvers`] resolve recursively; if neither is configured we stay fail-closed
     /// ([`Upstreams::None`] => NXDOMAIN).
     fn route_for(&self, name: &str) -> Upstreams<'_> {
-        let mut best: Option<(&str, &Vec<DnsResolver>)> = None;
+        // Go v1.106.0 ipn/ipnlocal/node_backend.go:1468-1486, 1685: when an exit node proxies DNS,
+        // filter split-DNS routes BEFORE longest-suffix selection. Negative routes (empty lists)
+        // are always kept; non-empty routes keep only `use_with_exit_node` resolvers and are
+        // dropped when none remain so the query falls through to a shorter route or the exit node.
+        let exit_active = self.exit_doh.is_some();
+        let mut best: Option<(&str, Vec<DnsResolver>)> = None;
         for (suffix, upstreams) in &self.cfg.routes {
-            if suffix_matches(name, suffix) && best.is_none_or(|(b, _)| suffix.len() > b.len()) {
-                best = Some((suffix.as_str(), upstreams));
+            if !suffix_matches(name, suffix) {
+                continue;
+            }
+            if best.as_ref().is_some_and(|(b, _)| suffix.len() <= b.len()) {
+                continue;
+            }
+            if upstreams.is_empty() {
+                best = Some((suffix.as_str(), Vec::new()));
+            } else if exit_active {
+                let kept: Vec<DnsResolver> = upstreams
+                    .iter()
+                    .filter(|r| r.use_with_exit_node)
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    best = Some((suffix.as_str(), kept));
+                }
+            } else {
+                best = Some((suffix.as_str(), upstreams.clone()));
             }
         }
 
@@ -408,7 +430,7 @@ pub(crate) enum TcpRetry {
 /// The upstreams a non-overlay query should be forwarded to (or why it should not be forwarded).
 enum Upstreams<'a> {
     /// A split-DNS route matched: forward to these route-specific upstreams (never DoH-delegated).
-    Route(&'a [DnsResolver]),
+    Route(Vec<DnsResolver>),
     /// No route matched: forward to these recursive (fallback/global) resolvers. Eligible for
     /// exit-node DoH delegation in the client serve loop.
     Recursive(&'a [DnsResolver]),
@@ -431,11 +453,11 @@ pub(crate) enum Decision {
     /// (an off-tailnet name we failed to forward is a soft failure, not a cacheable non-existence —
     /// Go forwarder.go:1297-1307).
     Forward {
-        /// UDP upstreams to try, in order (also used as fallback after `encrypted`).
+        /// UDP upstreams to try, in order (also used as fallback in `scheduled`).
         upstreams: Vec<SocketAddr>,
-        /// Encrypted (DoH / HTTP-over-WireGuard) upstreams to try ahead of `upstreams`, in Go
-        /// `resolversWithDelays` order.
-        encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+        /// Per-resolver race schedule (Go `resolversWithDelays`), carrying both encrypted
+        /// (DoH / HTTP-over-WireGuard) and UDP targets with their start delays.
+        scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
         /// The original query bytes to forward verbatim.
         query: Vec<u8>,
         /// Fallback SERVFAIL response if every upstream fails or times out.
@@ -783,9 +805,9 @@ fn forward_or_nxdomain(
         return Decision::Reply(nxdomain_for_query(buf, id, q));
     }
 
-    let (resolvers, recursive) = match route {
-        Upstreams::Route(resolvers) => (resolvers, false),
-        Upstreams::Recursive(resolvers) => (resolvers, true),
+    let (resolvers, recursive): (std::borrow::Cow<'_, [DnsResolver]>, bool) = match route {
+        Upstreams::Route(resolvers) => (std::borrow::Cow::Owned(resolvers), false),
+        Upstreams::Recursive(resolvers) => (std::borrow::Cow::Borrowed(resolvers), true),
         // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
         // Go's `localDomains` *is* this route set, so the route's own suffix names the zone.
         Upstreams::Block => return Decision::Reply(nxdomain(canon)),
@@ -794,18 +816,19 @@ fn forward_or_nxdomain(
         Upstreams::None => return Decision::Reply(servfail),
     };
 
-    let (encrypted, upstreams) = crate::dns_forward_encrypted::plan_encrypted_upstreams(resolvers);
+    let (scheduled, upstreams) =
+        crate::dns_forward_encrypted::plan_scheduled_upstreams(Some(view), &resolvers);
     // A recursive forward with an active exit-node DoH proxy needs no local upstream:
     // `recursive_plan` delegates it to the exit node.
-    if upstreams.is_empty() && encrypted.is_empty() && !(recursive && view.exit_doh.is_some()) {
-        // We had a route but every resolver was filtered out (IPv6-only, unsupported tls://, or
+    if scheduled.is_empty() && !(recursive && view.exit_doh.is_some()) {
+        // We had a route but every resolver was filtered out (unsupported tls://, or
         // unbootstrapped https://): we cannot forward this off-tailnet name, so soft-fail rather
         // than assert non-existence.
         Decision::Reply(servfail)
     } else {
         Decision::Forward {
             upstreams,
-            encrypted,
+            scheduled,
             query: buf.to_vec(),
             // All upstreams failing at runtime is also an inability to forward, not a non-existence
             // (Go forwarder.go:1297-1307): hand the forwarder a SERVFAIL fallback, not NXDOMAIN.
@@ -1011,30 +1034,30 @@ pub(crate) fn recursive_plan(view: &DnsView, default_upstreams: Vec<SocketAddr>)
     }
 }
 
-/// Like [`forward_plan`], also carrying encrypted (DoH / HTTP-over-WireGuard) upstreams and
-/// honoring `use_with_exit_node` on encrypted resolvers when an exit node is active.
+/// Like [`forward_plan`], also carrying the scheduled (DoH / HTTP-over-WireGuard / UDP) upstreams
+/// and honoring `use_with_exit_node` on encrypted resolvers when an exit node is active.
 pub(crate) fn forward_plan_with_encrypted(
     view: &DnsView,
     upstreams: Vec<SocketAddr>,
-    encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+    scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
     recursive: bool,
 ) -> (
     RecursivePlan,
-    Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+    Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
 ) {
     if !recursive {
-        return (RecursivePlan::Udp(upstreams), encrypted);
+        return (RecursivePlan::Udp(upstreams), scheduled);
     }
     let Some(doh) = view.exit_doh else {
-        return (RecursivePlan::Udp(upstreams), encrypted);
+        return (RecursivePlan::Udp(upstreams), scheduled);
     };
     let kept_resolvers: Vec<DnsResolver> = view.cfg.resolvers_with_exit_node().cloned().collect();
-    let (kept_enc, kept_udp) =
-        crate::dns_forward_encrypted::plan_encrypted_upstreams(&kept_resolvers);
-    if kept_enc.is_empty() && kept_udp.is_empty() {
+    let (kept_sched, kept_udp) =
+        crate::dns_forward_encrypted::plan_scheduled_upstreams(Some(view), &kept_resolvers);
+    if kept_sched.is_empty() {
         (RecursivePlan::Doh(doh), Vec::new())
     } else {
-        (RecursivePlan::Udp(kept_udp), kept_enc)
+        (RecursivePlan::Udp(kept_udp), kept_sched)
     }
 }
 
@@ -1112,6 +1135,13 @@ pub(crate) fn forward_plan(
 /// instead by the two-byte length prefix it arrived under (64 KiB), the same bound
 /// `dns_over_tcp`'s framing and [`crate::peerapi_doh`]'s `MAX_CLIENT_RESPONSE` already impose on the
 /// way back out.
+/// Cap a DoH response for a UDP client to [`MAX_UPSTREAM_RESPONSE`] (4095 bytes) with `TC` set
+/// so the netstack's 4096-byte UDP send buffer never drops it as `big_packet`, while leaving a
+/// TCP client's retry response intact.
+pub(crate) fn cap_doh_response(query: &[u8], resp: Vec<u8>, client: ClientTransport) -> Vec<u8> {
+    cap_response(query, resp, client, UpstreamTransport::Tcp)
+}
+
 fn cap_response(
     query: &[u8],
     mut resp: Vec<u8>,
@@ -2036,7 +2066,7 @@ async fn serve(
             }
             Some(Decision::Forward {
                 upstreams,
-                encrypted,
+                scheduled,
                 query,
                 servfail,
                 recursive,
@@ -2044,8 +2074,8 @@ async fn serve(
                 // A recursive forward is eligible for exit-node DoH delegation; a split-DNS route
                 // always stays on its configured upstreams. Decide the plan against the current
                 // view so a query routed while an exit node is active egresses from that exit node.
-                let (plan, encrypted) =
-                    forward_plan_with_encrypted(&view, upstreams, encrypted, recursive);
+                let (plan, scheduled) =
+                    forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
                 // Fail closed at the in-flight cap: drop the query (the stub resolver retries or
                 // times out) rather than spawn an unbounded task that pins an overlay socket for up
                 // to UPSTREAM_TIMEOUT. The permit is moved into the task as a named `_permit` binding
@@ -2068,17 +2098,16 @@ async fn serve(
                     let _permit = permit;
                     let resp = match plan {
                         RecursivePlan::Udp(upstreams) => {
-                            let (resp, _) =
-                                crate::dns_forward_encrypted::forward_encrypted_or_udp(
-                                    &channel,
-                                    &encrypted,
-                                    &upstreams,
-                                    &query,
-                                    servfail,
-                                    ClientTransport::Udp,
-                                    retry,
-                                )
-                                .await;
+                            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
+                                &channel,
+                                &scheduled,
+                                &upstreams,
+                                &query,
+                                servfail,
+                                ClientTransport::Udp,
+                                retry,
+                            )
+                            .await;
                             resp
                         }
                         RecursivePlan::Doh(doh_addr) => {
@@ -2396,18 +2425,18 @@ impl Message<Query> for MagicDnsActor {
             ),
             Some(Decision::Forward {
                 upstreams,
-                encrypted,
+                scheduled,
                 query,
                 servfail,
                 recursive,
             }) => {
-                let (plan, encrypted) =
-                    forward_plan_with_encrypted(&view, upstreams, encrypted, recursive);
+                let (plan, scheduled) =
+                    forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
                 match plan {
                     RecursivePlan::Udp(upstreams) => {
-                        crate::dns_forward_encrypted::forward_encrypted_or_udp(
+                        crate::dns_forward_encrypted::forward_scheduled(
                             &self.channel,
-                            &encrypted,
+                            &scheduled,
                             &upstreams,
                             &query,
                             servfail,
@@ -2732,12 +2761,17 @@ mod tests {
         match decide(&view, &query) {
             Some(Decision::Forward {
                 upstreams,
-                encrypted,
+                scheduled,
                 ..
             }) => {
                 assert!(upstreams.is_empty());
-                assert_eq!(encrypted.len(), 1);
-                assert_eq!(encrypted[0].url, "https://dns.google/dns-query");
+                assert_eq!(scheduled.len(), 1);
+                match &scheduled[0].target {
+                    crate::dns_forward_encrypted::UpstreamTarget::Encrypted(e) => {
+                        assert_eq!(e.url, "https://dns.google/dns-query");
+                    }
+                    other => panic!("expected Encrypted target, got {other:?}"),
+                }
             }
             _ => panic!("expected Forward for known DoH resolver"),
         }
@@ -2774,10 +2808,69 @@ mod tests {
             use_with_exit_node: true,
         }];
         view.exit_doh = Some("100.64.0.99:41234".parse().unwrap());
-        let (plan, enc) = forward_plan_with_encrypted(&view, Vec::new(), Vec::new(), true);
+        let (plan, sched) = forward_plan_with_encrypted(&view, Vec::new(), Vec::new(), true);
         assert_eq!(plan, RecursivePlan::Udp(Vec::new()));
-        assert_eq!(enc.len(), 1);
-        assert_eq!(enc[0].url, "https://dns.nextdns.io/c3a884");
+        assert_eq!(sched.len(), 1);
+        match &sched[0].target {
+            crate::dns_forward_encrypted::UpstreamTarget::Encrypted(e) => {
+                assert_eq!(e.url, "https://dns.nextdns.io/c3a884");
+            }
+            other => panic!("expected Encrypted target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_node_filters_split_dns_routes_before_selection_and_keeps_negative_routes() {
+        let mut routes = std::collections::BTreeMap::new();
+        // Shorter route has a UseWithExitNode resolver.
+        routes.insert("corp.example".into(), vec![udp_exit("10.0.0.53:53")]);
+        // Longer route lacks UseWithExitNode -> must be dropped BEFORE longest-suffix selection.
+        routes.insert("sub.corp.example".into(), vec![udp("10.0.1.53:53")]);
+        // Standalone route lacking UseWithExitNode -> must fall through to exit-node DoH.
+        routes.insert("other.example".into(), vec![udp("10.0.2.53:53")]);
+        // Negative route -> must remain Block (NXDOMAIN) even with exit node active.
+        routes.insert("blocked.example".into(), vec![]);
+
+        let mut view = view_with_routes(routes, vec![], vec![]);
+        let exit_doh: SocketAddr = "100.64.0.9:8080".parse().unwrap();
+        view.exit_doh = Some(exit_doh);
+
+        // 1. foo.sub.corp.example drops sub.corp.example and falls back to corp.example.
+        let q1 = build_query(1, &["foo", "sub", "corp", "example"], 1, 1);
+        match decide(&view, &q1) {
+            Some(Decision::Forward {
+                upstreams,
+                recursive,
+                ..
+            }) => {
+                assert!(!recursive);
+                assert_eq!(upstreams, vec!["10.0.0.53:53".parse().unwrap()]);
+            }
+            _ => panic!("expected split-DNS fallback to shorter UseWithExitNode route"),
+        }
+
+        // 2. foo.other.example drops other.example and delegates to exit-node DoH.
+        let q2 = build_query(2, &["foo", "other", "example"], 1, 1);
+        match decide(&view, &q2) {
+            Some(Decision::Forward {
+                upstreams,
+                scheduled,
+                recursive,
+                ..
+            }) => {
+                assert!(recursive);
+                let (plan, _) = forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
+                assert_eq!(plan, RecursivePlan::Doh(exit_doh));
+            }
+            _ => panic!("expected non-UseWithExitNode split route to delegate to exit node"),
+        }
+
+        // 3. foo.blocked.example stays NXDOMAIN (negative route kept).
+        let q3 = build_query(3, &["foo", "blocked", "example"], 1, 1);
+        match decide(&view, &q3) {
+            Some(Decision::Reply(resp)) => assert_eq!(response_rcode(&resp), Some(3)),
+            _ => panic!("negative route must stay NXDOMAIN with active exit node"),
+        }
     }
 
     /// `build_query` plus an EDNS(0) OPT record in the additional section advertising `udp_size` as

@@ -1,5 +1,6 @@
 //! Encrypted DNS upstream forwarding (DoH, plus DoT classification), ported from Go v1.106.0
-//! `net/dns/publicdns/publicdns.go` and `net/dns/resolver/forwarder.go`.
+//! `net/dns/publicdns/publicdns.go`, `net/dns/resolver/forwarder.go`, `net/dns/resolver/tsdns.go`,
+//! and `net/tsdial/tsdial.go`.
 //!
 //! - **Known public DoH providers** ([`doh_endpoint_from_ip`], [`doh_ips_of_base`]): maps
 //!   well-known public DNS IPs (Cloudflare, Google, Quad9, Mullvad, Wikimedia, Control D, CIRA,
@@ -13,18 +14,29 @@
 //!     `forwarder.go:720-730`).
 //!   - `tls://` (DoT) is parsed off the wire in `ts_control` but not dialed yet, matching Go
 //!     `forwarder.go:752-755` (`"tls:// resolvers not supported yet"`).
-//! - **Fallback and timeouts** ([`forward_encrypted_or_udp`]): upgraded DoH endpoints get a
-//!   [`DOH_HEAD_START`] (500 ms, Go `forwarder.go:98`) head start before plaintext UDP fallback
-//!   joins the race. Each DoH attempt rides the overlay netstack (`channel.tcp_connect` from
-//!   `0.0.0.0:0` + `ts_tls_util::connect` for `https://`, never a host socket), bounded by
-//!   [`DOH_QUERY_TIMEOUT`] (5 s).
+//! - **Per-route dialing** ([`DialTransport`], Go `forwarder.go:611, 1084-1089`,
+//!   `tsdial.go:645-674`): targets covered by a tailnet route (or when an exit node is active)
+//!   dial through the overlay netstack (`channel.tcp_connect`); public/unrouted targets dial
+//!   through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
+//! - **Scheduling, delays, and deadlines** ([`plan_scheduled_upstreams`],
+//!   [`forward_scheduled`], Go `forwarder.go:403-453, 1438-1464`, `tsdns.go:426-446`):
+//!   - Each planned resolver races independently under a [`DNS_QUERY_TIMEOUT`] (10 s) total
+//!     deadline.
+//!   - Only an upgraded public provider's UDP fallback is delayed: [`DOH_HEAD_START`] (500 ms) for
+//!     the first IP of each family, plus [`WELL_KNOWN_HOST_BACKUP_DELAY`] (200 ms -> 700 ms) for
+//!     subsequent IPs of the same provider and family.
+//!   - Non-upgraded UDP resolvers and explicit DoH/HTTP resolvers start immediately (`0 ms`).
+//!   - Multiple dial addresses for one DoH upstream race with Go's happy-eyeballs
+//!     [`USER_DIAL_FALLBACK_DELAY`] (300 ms, `tsdial.go:679`).
 
 use std::{
+    collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use netstack::{CreateSocket, netcore::Channel};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -35,19 +47,30 @@ use ts_tls_util::ServerName;
 use url::{Host, Url};
 
 use crate::magic_dns::{
-    ClientTransport, TcpRetry, check_response_size_and_set_tc, forward_query, is_soft_error,
+    ClientTransport, DnsView, TcpRetry, cap_doh_response, forward_query, is_soft_error,
     response_matches_query, response_rcode,
 };
 
 /// RFC 8484 media type for DNS wire-format messages (`forwarder.go:639`).
 const DOH_MEDIA_TYPE: &str = "application/dns-message";
 
-/// Head start given to DoH before plaintext UDP fallback joins the race (Go v1.106.0
-/// `net/dns/resolver/forwarder.go:98`: `dohHeadStart = 500 * time.Millisecond`).
+/// Total per-query deadline across all racing resolvers (Go v1.106.0
+/// `net/dns/resolver/tsdns.go:426`: `dnsQueryTimeout = 10 * time.Second`).
+pub(crate) const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Head start given to an upgraded DoH provider before its plaintext UDP fallback starts
+/// (Go v1.106.0 `net/dns/resolver/forwarder.go:98`: `dohHeadStart = 500 * time.Millisecond`).
 pub(crate) const DOH_HEAD_START: Duration = Duration::from_millis(500);
 
-/// Per-attempt timeout for a DoH query (matches Go `tcpQueryTimeout = 5s` and `UPSTREAM_TIMEOUT`,
-/// `forwarder.go:112`).
+/// Additional delay for a second/backup UDP IP of the same well-known provider and address family
+/// (Go v1.106.0 `net/dns/resolver/forwarder.go:103`: `wellKnownHostBackupDelay = 200ms`).
+pub(crate) const WELL_KNOWN_HOST_BACKUP_DELAY: Duration = Duration::from_millis(200);
+
+/// Happy-eyeballs stagger between successive dial addresses of one DoH upstream
+/// (Go v1.106.0 `net/tsdial/tsdial.go:679`: `userDialFallbackDelay = 300 * time.Millisecond`).
+pub(crate) const USER_DIAL_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+
+/// Per-attempt timeout for a single DoH dial + HTTP exchange.
 pub(crate) const DOH_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum DNS wire message size (RFC 1035 / RFC 8484). Caps response buffering to bound memory.
@@ -358,10 +381,31 @@ pub(crate) fn ip_is_doh_only_server(ip: IpAddr) -> bool {
 /// Wire transport scheme of a dialable URL-based DNS upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EncryptedScheme {
-    /// RFC 8484 DNS-over-HTTPS (`https://...`), dialed over TLS on the overlay netstack.
+    /// RFC 8484 DNS-over-HTTPS (`https://...`), dialed over TLS.
     Https,
     /// WireGuard-overlay DNS-over-HTTP (`http://...`, e.g. peerAPI DoH).
     Http,
+}
+
+/// Which network stack carries a DoH TCP connection, matching Go v1.106.0
+/// `net/tsdial/tsdial.go:645-674` (`dialOneUser`) and `forwarder.go:611, 1084-1089`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialTransport {
+    /// Target is covered by a tailnet route (peer IP, subnet route, or active exit node):
+    /// dial through the overlay netstack (`channel.tcp_connect`).
+    Overlay,
+    /// Target is not covered by any tailnet route (e.g. public DoH like `1.1.1.1` / `8.8.8.8` /
+    /// IPv6 public or bootstrap resolver): dial through the host TCP stack (`SystemDial`).
+    Host,
+}
+
+/// A resolved socket address paired with the transport that reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DialTarget {
+    /// Remote socket address (IPv4 or IPv6).
+    pub(crate) addr: SocketAddr,
+    /// Whether to dial over the overlay netstack or the host TCP stack.
+    pub(crate) transport: DialTransport,
 }
 
 /// A validated, dialable DoH (or HTTP-over-WireGuard) upstream target.
@@ -377,11 +421,78 @@ pub(crate) struct EncryptedUpstream {
     pub(crate) tls_host: String,
     /// Request target (`path` + optional `?query`).
     pub(crate) path_and_query: String,
-    /// Resolved IPv4 socket addresses to dial over the overlay netstack.
-    pub(crate) dial_addrs: Vec<SocketAddr>,
+    /// Resolved IPv4 and IPv6 dial targets with per-route transport selection.
+    pub(crate) dial_addrs: Vec<DialTarget>,
+}
+
+/// One upstream in the per-query race schedule (Go `resolverAndDelay`, `forwarder.go:394-455`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduledUpstream {
+    /// The resolver to query.
+    pub(crate) target: UpstreamTarget,
+    /// Delay before starting this resolver's attempt (`0` for DoH/HTTP and non-upgraded UDP;
+    /// `500ms` or `700ms` for an upgraded provider's UDP fallback).
+    pub(crate) start_delay: Duration,
+}
+
+/// Target of a [`ScheduledUpstream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpstreamTarget {
+    /// DNS-over-HTTPS or HTTP-over-WireGuard upstream.
+    Encrypted(EncryptedUpstream),
+    /// Plaintext UDP (+ TCP race) upstream over the overlay netstack.
+    Udp(SocketAddr),
+}
+
+/// Whether `ip` is covered by a tailnet route in `view` (peer tailnet IP, non-default advertised
+/// subnet route, or an active exit node). Mirrors Go `tsdial.go:658-664` (`routes.Lookup`).
+pub(crate) fn is_tailnet_routed(view: &DnsView, ip: IpAddr) -> bool {
+    if view.exit_doh.is_some() {
+        return true;
+    }
+    if let Some(self_node) = &view.self_node {
+        let v4 = self_node.tailnet_address.ipv4.addr();
+        let v6 = self_node.tailnet_address.ipv6.addr();
+        if (!v4.is_unspecified() && ip == IpAddr::V4(v4))
+            || (view.enable_ipv6 && !v6.is_unspecified() && ip == IpAddr::V6(v6))
+        {
+            return true;
+        }
+    }
+    if let Some(peers) = &view.peers {
+        for (_, peer) in peers.get_route(ipnet::IpNet::from(ip)) {
+            // Exclude default routes (0.0.0.0/0, ::/0) advertised by inactive exit-node peers:
+            // an unselected exit node does not route traffic over the overlay.
+            if peer
+                .accepted_routes
+                .iter()
+                .any(|net| net.prefix_len() > 0 && net.contains(&ip))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
+    let Some(view) = view else {
+        return Some(DialTransport::Host);
+    };
+    if is_tailnet_routed(view, ip) {
+        // Overlay netstack only carries IPv6 when `enable_ipv6` is enabled.
+        if ip.is_ipv6() && !view.enable_ipv6 {
+            None
+        } else {
+            Some(DialTransport::Overlay)
+        }
+    } else {
+        Some(DialTransport::Host)
+    }
 }
 
 fn build_encrypted_upstream(
+    view: Option<&DnsView>,
     url: &str,
     scheme: EncryptedScheme,
     bootstrap: &[IpAddr],
@@ -444,23 +555,33 @@ fn build_encrypted_upstream(
         },
     };
 
-    // Anti-leak / IPv4-only overlay posture (matches magic_dns.rs): only dial IPv4 addresses.
-    let dial_addrs: Vec<SocketAddr> = candidate_ips
+    let dial_addrs: Vec<DialTarget> = candidate_ips
         .into_iter()
-        .filter_map(|ip| match ip {
-            IpAddr::V4(v4) => Some(SocketAddr::new(IpAddr::V4(v4), port)),
-            IpAddr::V6(_) => None,
+        .filter_map(|ip| {
+            let transport = select_dial_transport(view, ip)?;
+            Some(DialTarget {
+                addr: SocketAddr::new(ip, port),
+                transport,
+            })
         })
         .collect();
     if dial_addrs.is_empty() {
         return None;
     }
 
+    // `ServerName` for IP literals expects the unbracketed IP string (Url::host_str wraps IPv6 in
+    // brackets).
+    let tls_host = match parsed.host()? {
+        Host::Ipv4(v4) => v4.to_string(),
+        Host::Ipv6(v6) => v6.to_string(),
+        Host::Domain(d) => d.to_owned(),
+    };
+
     Some(EncryptedUpstream {
         url: url.to_owned(),
         scheme,
         host_header,
-        tls_host: host_str,
+        tls_host,
         path_and_query,
         dial_addrs,
     })
@@ -469,13 +590,18 @@ fn build_encrypted_upstream(
 /// Classify a single [`DnsResolver`] into a dialable [`EncryptedUpstream`], or `None` if it is
 /// plaintext UDP, unsupported (`tls://`, Go `forwarder.go:752-755`), or an `https://` URL with no
 /// known provider IPs, no bootstrap resolution, and a non-IP host (Go `forwarder.go:748-751`).
-pub(crate) fn resolve_encrypted_upstream(r: &DnsResolver) -> Option<EncryptedUpstream> {
+pub(crate) fn resolve_encrypted_upstream(
+    view: Option<&DnsView>,
+    r: &DnsResolver,
+) -> Option<EncryptedUpstream> {
     match &r.transport {
         ResolverTransport::Doh {
             url,
             bootstrap_resolution,
-        } => build_encrypted_upstream(url, EncryptedScheme::Https, bootstrap_resolution),
-        ResolverTransport::Http(url) => build_encrypted_upstream(url, EncryptedScheme::Http, &[]),
+        } => build_encrypted_upstream(view, url, EncryptedScheme::Https, bootstrap_resolution),
+        ResolverTransport::Http(url) => {
+            build_encrypted_upstream(view, url, EncryptedScheme::Http, &[])
+        }
         ResolverTransport::Dot { url, .. } => {
             tracing::debug!(%url, "tls:// DNS resolvers are not supported yet");
             None
@@ -484,302 +610,355 @@ pub(crate) fn resolve_encrypted_upstream(r: &DnsResolver) -> Option<EncryptedUps
     }
 }
 
-/// Split a resolver list into its encrypted (DoH / HTTP-over-WG) upstreams and plaintext IPv4 UDP
-/// fallback addresses, matching Go v1.106.0 `net/dns/resolver/forwarder.go:394-455`
-/// (`resolversWithDelays`).
+/// Plan the independent race schedule for `resolvers`, matching Go v1.106.0
+/// `net/dns/resolver/forwarder.go:394-455` (`resolversWithDelays`).
 ///
-/// Well-known public DNS port-53 IPs are upgraded to their DoH endpoint first (deduplicated by DoH
-/// base URL), keeping non-DoH-only IPv4 addresses in the UDP fallback list. Explicit `https://`
-/// and `http://` resolvers are kept as encrypted upstreams when dialable; `tls://` resolvers are
-/// rejected as unsupported.
-pub(crate) fn plan_encrypted_upstreams(
+/// Returns `(scheduled, fallback_udp)` where `fallback_udp` is the IPv4 UDP subset preserved for
+/// `Decision::Forward::upstreams` callers.
+/// - Pass 1 upgrades every known public DNS IP (regardless of explicit port, matching Go
+///   `forwarder.go:405-410`) to its DoH endpoint at `start_delay = 0`, deduplicated by base URL.
+/// - Pass 2 adds explicit dialable `https://` / `http://` resolvers at `start_delay = 0`,
+///   non-upgraded IPv4 UDP resolvers at `start_delay = 0`, and upgraded non-DoH-only IPv4 UDP
+///   resolvers at `500 ms` (`+200 ms = 700 ms` for each backup IP of the same provider and family).
+pub(crate) fn plan_scheduled_upstreams(
+    view: Option<&DnsView>,
     resolvers: &[DnsResolver],
-) -> (Vec<EncryptedUpstream>, Vec<SocketAddr>) {
-    let mut encrypted: Vec<EncryptedUpstream> = Vec::new();
-    let mut fallback_udp: Vec<SocketAddr> = Vec::new();
+) -> (Vec<ScheduledUpstream>, Vec<SocketAddr>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DohUpgrade {
+        Added,
+        AddedSkipUdp,
+    }
 
-    // Pass 1: upgrade known public DNS port-53 IPs to DoH first, deduplicated by base URL.
+    let mut scheduled: Vec<ScheduledUpstream> = Vec::new();
+    let mut fallback_udp: Vec<SocketAddr> = Vec::new();
+    let mut did_doh: HashMap<String, DohUpgrade> = HashMap::new();
+
+    // Pass 1: upgrade known public DNS IPs to DoH first, starting immediately (forwarder.go:403-420).
     for r in resolvers {
         let ResolverTransport::Udp(addr) = r.transport else {
             continue;
         };
-        if addr.port() != 53 {
-            continue;
-        }
-        let Some((doh_base, _doh_only)) = doh_endpoint_from_ip(addr.ip()) else {
+        let Some((doh_base, doh_only)) = doh_endpoint_from_ip(addr.ip()) else {
             continue;
         };
-        if encrypted.iter().any(|u| u.url == doh_base) {
+        if did_doh.contains_key(&doh_base) {
             continue;
         }
-        if let Some(up) = build_encrypted_upstream(&doh_base, EncryptedScheme::Https, &[]) {
-            encrypted.push(up);
+        let state = if doh_only {
+            DohUpgrade::AddedSkipUdp
+        } else {
+            DohUpgrade::Added
+        };
+        did_doh.insert(doh_base.clone(), state);
+        if let Some(up) = build_encrypted_upstream(view, &doh_base, EncryptedScheme::Https, &[]) {
+            scheduled.push(ScheduledUpstream {
+                target: UpstreamTarget::Encrypted(up),
+                start_delay: Duration::ZERO,
+            });
         }
     }
 
-    // Pass 2: explicit encrypted resolvers and UDP fallbacks.
+    // Pass 2: explicit encrypted resolvers and UDP resolvers with Go's exact delays
+    // (forwarder.go:427-453).
+    let mut done_per_host_fam: HashMap<(String, bool), usize> = HashMap::new();
     for r in resolvers {
         match &r.transport {
             ResolverTransport::Udp(addr) => {
-                if addr.port() == 53
-                    && let Some((_, doh_only)) = doh_endpoint_from_ip(addr.ip())
-                    && doh_only
-                {
-                    continue;
+                let mut start_delay = Duration::ZERO;
+                if let Some((host, _)) = doh_endpoint_from_ip(addr.ip()) {
+                    if did_doh.get(&host) == Some(&DohUpgrade::AddedSkipUdp) {
+                        continue;
+                    }
+                    start_delay = DOH_HEAD_START;
+                    let count = done_per_host_fam.entry((host, addr.is_ipv6())).or_insert(0);
+                    if *count > 0 {
+                        start_delay += WELL_KNOWN_HOST_BACKUP_DELAY;
+                    }
+                    *count += 1;
                 }
                 if addr.is_ipv4() {
                     fallback_udp.push(*addr);
+                    scheduled.push(ScheduledUpstream {
+                        target: UpstreamTarget::Udp(*addr),
+                        start_delay,
+                    });
                 }
             }
             ResolverTransport::Doh { .. }
             | ResolverTransport::Http(_)
             | ResolverTransport::Dot { .. } => {
-                if let Some(up) = resolve_encrypted_upstream(r)
-                    && !encrypted.iter().any(|existing| existing.url == up.url)
-                {
-                    encrypted.push(up);
+                if let Some(up) = resolve_encrypted_upstream(view, r) {
+                    let already = scheduled.iter().any(
+                        |s| matches!(&s.target, UpstreamTarget::Encrypted(e) if e.url == up.url),
+                    );
+                    if !already {
+                        scheduled.push(ScheduledUpstream {
+                            target: UpstreamTarget::Encrypted(up),
+                            start_delay: Duration::ZERO,
+                        });
+                    }
                 }
             }
         }
     }
 
-    (encrypted, fallback_udp)
+    (scheduled, fallback_udp)
 }
 
-/// Forward a DNS query to encrypted upstreams (if any) and/or plaintext UDP upstreams, matching Go
-/// v1.106.0 `forwarder.go:98, 394-455, 643-755`.
+/// Forward a DNS query across `scheduled` upstreams racing independently under
+/// [`DNS_QUERY_TIMEOUT`] (10 s, Go `tsdns.go:426`, `forwarder.go:1438-1495`).
 ///
-/// Returns `(response_bytes, consulted_addrs)`.
-/// - When `encrypted` is empty, delegates straight to `magic_dns::forward_query`.
-/// - When `fallback_udp` is empty, walks `encrypted` in order.
-/// - When both are present, gives `encrypted` a [`DOH_HEAD_START`] (500 ms) head start before
-///   racing `fallback_udp` alongside it.
-pub(crate) async fn forward_encrypted_or_udp(
+/// Fast-paths straight to `magic_dns::forward_query` when no encrypted upstreams are scheduled.
+pub(crate) async fn forward_scheduled(
     channel: &Channel,
-    encrypted: &[EncryptedUpstream],
+    scheduled: &[ScheduledUpstream],
     fallback_udp: &[SocketAddr],
     query: &[u8],
     servfail: Vec<u8>,
     client: ClientTransport,
     retry: TcpRetry,
 ) -> (Vec<u8>, Vec<SocketAddr>) {
-    if encrypted.is_empty() {
+    let has_encrypted = scheduled
+        .iter()
+        .any(|s| matches!(s.target, UpstreamTarget::Encrypted(_)));
+    if !has_encrypted {
         let resp = forward_query(channel, fallback_udp, query, servfail, client, retry).await;
         return (resp, fallback_udp.to_vec());
     }
 
-    let enc_fut = async {
-        forward_encrypted_walk(encrypted, query, client, |up| {
-            ask_encrypted_upstream(channel, up, query)
-        })
-        .await
-    };
-
-    if fallback_udp.is_empty() {
-        return match enc_fut.await {
-            EncryptedWalkOutcome::Answer(resp, addr) => (resp, vec![addr]),
-            EncryptedWalkOutcome::AllRefused(resp, addrs) => (resp, addrs),
-            EncryptedWalkOutcome::Failed(addrs) => (servfail, addrs),
-        };
-    }
-
-    let udp_servfail = servfail.clone();
-    race_encrypted_and_udp(
-        DOH_HEAD_START,
-        enc_fut,
-        async move || {
-            let resp =
-                forward_query(channel, fallback_udp, query, udp_servfail, client, retry).await;
-            (resp, fallback_udp.to_vec())
-        },
+    race_scheduled_upstreams(
+        DNS_QUERY_TIMEOUT,
+        scheduled,
+        query,
         servfail,
+        client,
+        async |target| match target {
+            UpstreamTarget::Encrypted(up) => {
+                match ask_encrypted_upstream(channel, up, query).await {
+                    Ok((resp, addr)) => {
+                        let resp = cap_doh_response(query, resp, client);
+                        Ok((resp, addr))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            UpstreamTarget::Udp(addr) => {
+                let udp_slice = [*addr];
+                let resp =
+                    forward_query(channel, &udp_slice, query, Vec::new(), client, retry).await;
+                if resp.is_empty() {
+                    Err(EncryptedAttemptError::Other)
+                } else if is_soft_error(&resp) {
+                    if response_rcode(&resp) == Some(RCODE_REFUSED) {
+                        Err(EncryptedAttemptError::Refused(resp))
+                    } else {
+                        Err(EncryptedAttemptError::ServerFailure)
+                    }
+                } else {
+                    Ok((resp, *addr))
+                }
+            }
+        },
     )
     .await
 }
 
 #[derive(Debug)]
 enum EncryptedAttemptError {
-    /// HTTP 5xx or DNS SERVFAIL (soft error; try next upstream / UDP fallback).
+    /// HTTP 5xx or DNS SERVFAIL (soft error; another resolver may answer).
     ServerFailure,
-    /// DNS REFUSED (soft error; relayed if every upstream refused).
+    /// DNS REFUSED (soft error; relayed only if every resolver refused).
     Refused(Vec<u8>),
     /// Transport, TLS, timeout, HTTP non-200/non-5xx, Content-Type, or wire mismatch.
     Other,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum EncryptedWalkOutcome {
-    Answer(Vec<u8>, SocketAddr),
-    AllRefused(Vec<u8>, Vec<SocketAddr>),
-    Failed(Vec<SocketAddr>),
-}
-
-async fn forward_encrypted_walk<'a, F, Fut>(
-    upstreams: &'a [EncryptedUpstream],
+/// Race every scheduled resolver independently under `query_timeout` (Go `forwarder.go:1438-1495`).
+///
+/// Each entry sleeps its own `start_delay` before calling `ask`. The first non-soft-error answer
+/// wins and cancels all remaining in-flight attempts by dropping the `FuturesUnordered`.
+/// A `REFUSED` response is relayed only if every resolver refused; otherwise `servfail` is returned.
+async fn race_scheduled_upstreams<'a, F, Fut>(
+    query_timeout: Duration,
+    scheduled: &'a [ScheduledUpstream],
     query: &[u8],
+    servfail: Vec<u8>,
     client: ClientTransport,
     mut ask: F,
-) -> EncryptedWalkOutcome
+) -> (Vec<u8>, Vec<SocketAddr>)
 where
-    F: FnMut(&'a EncryptedUpstream) -> Fut,
+    F: FnMut(&'a UpstreamTarget) -> Fut,
     Fut: Future<Output = Result<(Vec<u8>, SocketAddr), EncryptedAttemptError>>,
 {
-    let mut consulted = Vec::new();
-    let mut first_refused: Option<Vec<u8>> = None;
-    let mut all_refused = !upstreams.is_empty();
+    let consulted: Vec<SocketAddr> = scheduled
+        .iter()
+        .filter_map(|s| match &s.target {
+            UpstreamTarget::Encrypted(up) => up.dial_addrs.first().map(|d| d.addr),
+            UpstreamTarget::Udp(addr) => Some(*addr),
+        })
+        .collect();
 
-    for up in upstreams {
-        if let Some(&first_addr) = up.dial_addrs.first() {
-            consulted.push(first_addr);
-        }
-        match ask(up).await {
-            Ok((resp, addr)) => {
-                let resp = check_response_size_and_set_tc(query, resp, client);
-                return EncryptedWalkOutcome::Answer(resp, addr);
+    if scheduled.is_empty() {
+        return (servfail, consulted);
+    }
+
+    let mut futs = FuturesUnordered::new();
+    for entry in scheduled {
+        let delay = entry.start_delay;
+        let fut = ask(&entry.target);
+        futs.push(async move {
+            if !delay.is_zero() {
+                sleep(delay).await;
             }
+            fut.await
+        });
+    }
+
+    let mut first_refused: Option<Vec<u8>> = None;
+    let mut all_refused = true;
+
+    let outcome = timeout(query_timeout, async {
+        while let Some(res) = futs.next().await {
+            match res {
+                Ok((resp, addr)) => return Some((resp, vec![addr])),
+                Err(EncryptedAttemptError::Refused(resp)) => {
+                    first_refused.get_or_insert(resp);
+                }
+                Err(EncryptedAttemptError::ServerFailure | EncryptedAttemptError::Other) => {
+                    all_refused = false;
+                }
+            }
+        }
+        None
+    })
+    .await;
+
+    match outcome {
+        Ok(Some(win)) => win,
+        Ok(None) if all_refused => match first_refused {
+            Some(refused) => (cap_doh_response(query, refused, client), consulted),
+            None => (servfail, consulted),
+        },
+        Ok(None) | Err(_) => (servfail, consulted),
+    }
+}
+
+/// Race all dial addresses of one DoH upstream with Go's happy-eyeballs 300 ms stagger
+/// (`tsdial.go:679`), returning the first valid non-soft-error answer.
+async fn ask_encrypted_upstream(
+    channel: &Channel,
+    up: &EncryptedUpstream,
+    query: &[u8],
+) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
+    let mut futs = FuturesUnordered::new();
+    for (idx, &target) in up.dial_addrs.iter().enumerate() {
+        let delay = USER_DIAL_FALLBACK_DELAY.saturating_mul(idx as u32);
+        futs.push(async move {
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+            match timeout(DOH_QUERY_TIMEOUT, doh_round_trip(channel, up, target, query)).await {
+                Ok(Ok(body)) => {
+                    if !response_matches_query(query, &body) {
+                        tracing::debug!(url = %up.url, addr = %target.addr, "doh response failed question/txid check");
+                        return Err(EncryptedAttemptError::Other);
+                    }
+                    if is_soft_error(&body) {
+                        if response_rcode(&body) == Some(RCODE_REFUSED) {
+                            return Err(EncryptedAttemptError::Refused(body));
+                        }
+                        return Err(EncryptedAttemptError::ServerFailure);
+                    }
+                    Ok((body, target.addr))
+                }
+                Ok(Err(e)) => {
+                    tracing::debug!(url = %up.url, addr = %target.addr, ?e, "doh upstream attempt failed");
+                    Err(e)
+                }
+                Err(_) => {
+                    tracing::debug!(url = %up.url, addr = %target.addr, "doh upstream attempt timed out");
+                    Err(EncryptedAttemptError::Other)
+                }
+            }
+        });
+    }
+
+    let mut first_refused: Option<Vec<u8>> = None;
+    let mut saw_server_failure = false;
+    let mut all_refused = !up.dial_addrs.is_empty();
+
+    while let Some(res) = futs.next().await {
+        match res {
+            Ok(win) => return Ok(win),
             Err(EncryptedAttemptError::Refused(resp)) => {
                 first_refused.get_or_insert(resp);
             }
-            Err(EncryptedAttemptError::ServerFailure | EncryptedAttemptError::Other) => {
+            Err(EncryptedAttemptError::ServerFailure) => {
+                all_refused = false;
+                saw_server_failure = true;
+            }
+            Err(EncryptedAttemptError::Other) => {
                 all_refused = false;
             }
         }
     }
 
     if all_refused && let Some(refused) = first_refused {
-        let refused = check_response_size_and_set_tc(query, refused, client);
-        EncryptedWalkOutcome::AllRefused(refused, consulted)
+        Err(EncryptedAttemptError::Refused(refused))
+    } else if saw_server_failure {
+        Err(EncryptedAttemptError::ServerFailure)
     } else {
-        EncryptedWalkOutcome::Failed(consulted)
+        Err(EncryptedAttemptError::Other)
     }
-}
-
-/// Race the encrypted DoH walk against a delayed UDP fallback (Go `dohHeadStart`).
-/// If DoH returns a usable answer before `head_start`, UDP is never started. If DoH fails early or
-/// `head_start` elapses, UDP starts and races against the remaining DoH attempt.
-async fn race_encrypted_and_udp<EncFut, UdpFn, UdpFut>(
-    head_start: Duration,
-    enc_fut: EncFut,
-    start_udp: UdpFn,
-    servfail: Vec<u8>,
-) -> (Vec<u8>, Vec<SocketAddr>)
-where
-    EncFut: Future<Output = EncryptedWalkOutcome>,
-    UdpFn: FnOnce() -> UdpFut,
-    UdpFut: Future<Output = (Vec<u8>, Vec<SocketAddr>)>,
-{
-    tokio::pin!(enc_fut);
-    let timer = sleep(head_start);
-    tokio::pin!(timer);
-
-    // Phase 1: DoH head start.
-    tokio::select! {
-        outcome = &mut enc_fut => {
-            return match outcome {
-                EncryptedWalkOutcome::Answer(resp, addr) => (resp, vec![addr]),
-                EncryptedWalkOutcome::AllRefused(_, _) | EncryptedWalkOutcome::Failed(_) => {
-                    // DoH failed before head start elapsed: fall back to UDP immediately.
-                    start_udp().await
-                }
-            };
-        }
-        () = &mut timer => {}
-    }
-
-    // Phase 2: head start elapsed without a DoH answer; start UDP and race both.
-    let udp_fut = start_udp();
-    tokio::pin!(udp_fut);
-
-    let mut enc_done = false;
-    let mut udp_done = false;
-    let mut last_udp: Option<(Vec<u8>, Vec<SocketAddr>)> = None;
-
-    loop {
-        tokio::select! {
-            outcome = &mut enc_fut, if !enc_done => {
-                enc_done = true;
-                if let EncryptedWalkOutcome::Answer(resp, addr) = outcome {
-                    return (resp, vec![addr]);
-                }
-                if udp_done {
-                    return last_udp.unwrap_or_else(|| (servfail, Vec::new()));
-                }
-            }
-            (resp, addrs) = &mut udp_fut, if !udp_done => {
-                udp_done = true;
-                if !is_soft_error(&resp) {
-                    return (resp, addrs);
-                }
-                last_udp = Some((resp, addrs));
-                if enc_done {
-                    return last_udp.unwrap_or_else(|| (servfail, Vec::new()));
-                }
-            }
-        }
-    }
-}
-
-async fn ask_encrypted_upstream(
-    channel: &Channel,
-    up: &EncryptedUpstream,
-    query: &[u8],
-) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
-    let mut last_err = EncryptedAttemptError::Other;
-    for &addr in &up.dial_addrs {
-        match timeout(DOH_QUERY_TIMEOUT, doh_round_trip(channel, up, addr, query)).await {
-            Ok(Ok(body)) => {
-                if !response_matches_query(query, &body) {
-                    tracing::debug!(url = %up.url, %addr, "doh response failed question/txid check");
-                    last_err = EncryptedAttemptError::Other;
-                    continue;
-                }
-                if is_soft_error(&body) {
-                    if response_rcode(&body) == Some(RCODE_REFUSED) {
-                        last_err = EncryptedAttemptError::Refused(body);
-                    } else {
-                        last_err = EncryptedAttemptError::ServerFailure;
-                    }
-                    continue;
-                }
-                return Ok((body, addr));
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(url = %up.url, %addr, ?e, "doh upstream attempt failed");
-                last_err = e;
-            }
-            Err(_) => {
-                tracing::debug!(url = %up.url, %addr, "doh upstream attempt timed out");
-                last_err = EncryptedAttemptError::Other;
-            }
-        }
-    }
-    Err(last_err)
 }
 
 async fn doh_round_trip(
     channel: &Channel,
     up: &EncryptedUpstream,
-    addr: SocketAddr,
+    target: DialTarget,
     query: &[u8],
 ) -> Result<Vec<u8>, EncryptedAttemptError> {
-    let local = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
-    let tcp = channel
-        .tcp_connect(local, addr)
-        .await
-        .map_err(|_| EncryptedAttemptError::Other)?;
+    match target.transport {
+        DialTransport::Overlay => {
+            let local = match target.addr {
+                SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+                SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+            };
+            let tcp = channel
+                .tcp_connect(local, target.addr)
+                .await
+                .map_err(|_| EncryptedAttemptError::Other)?;
+            doh_over_stream(tcp, up, query).await
+        }
+        DialTransport::Host => {
+            let tcp = tokio::net::TcpStream::connect(target.addr)
+                .await
+                .map_err(|_| EncryptedAttemptError::Other)?;
+            doh_over_stream(tcp, up, query).await
+        }
+    }
+}
 
+async fn doh_over_stream<Io>(
+    mut stream: Io,
+    up: &EncryptedUpstream,
+    query: &[u8],
+) -> Result<Vec<u8>, EncryptedAttemptError>
+where
+    Io: AsyncRead + AsyncWrite + Unpin,
+{
     match up.scheme {
         EncryptedScheme::Https => {
             let server_name = ServerName::try_from(up.tls_host.as_str())
                 .map_err(|_| EncryptedAttemptError::Other)?;
-            let mut tls = ts_tls_util::connect(server_name, tcp)
+            let mut tls = ts_tls_util::connect(server_name, stream)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
             exchange_http_doh(&mut tls, &up.host_header, &up.path_and_query, query).await
         }
         EncryptedScheme::Http => {
-            let mut tcp = tcp;
-            exchange_http_doh(&mut tcp, &up.host_header, &up.path_and_query, query).await
+            exchange_http_doh(&mut stream, &up.host_header, &up.path_and_query, query).await
         }
     }
 }
@@ -866,28 +1045,25 @@ where
             rest.truncate(len);
             Ok(rest)
         }
-        BodyFraming::Chunked => {
-            // Read until EOF (we sent `Connection: close`) or chunked decoding completes.
-            loop {
-                match decode_chunked(&rest) {
-                    ChunkDecode::Complete(body) => return Ok(body),
-                    ChunkDecode::Invalid => return Err(EncryptedAttemptError::Other),
-                    ChunkDecode::Incomplete => {
-                        if rest.len() > MAX_DOH_RESPONSE + 4096 {
-                            return Err(EncryptedAttemptError::Other);
-                        }
-                        let n = io
-                            .read(&mut tmp)
-                            .await
-                            .map_err(|_| EncryptedAttemptError::Other)?;
-                        if n == 0 {
-                            return Err(EncryptedAttemptError::Other);
-                        }
-                        rest.extend_from_slice(&tmp[..n]);
+        BodyFraming::Chunked => loop {
+            match decode_chunked(&rest) {
+                ChunkDecode::Complete(body) => return Ok(body),
+                ChunkDecode::Invalid => return Err(EncryptedAttemptError::Other),
+                ChunkDecode::Incomplete => {
+                    if rest.len() > MAX_DOH_RESPONSE + 4096 {
+                        return Err(EncryptedAttemptError::Other);
                     }
+                    let n = io
+                        .read(&mut tmp)
+                        .await
+                        .map_err(|_| EncryptedAttemptError::Other)?;
+                    if n == 0 {
+                        return Err(EncryptedAttemptError::Other);
+                    }
+                    rest.extend_from_slice(&tmp[..n]);
                 }
             }
-        }
+        },
         BodyFraming::UntilEof => {
             loop {
                 if rest.len() > MAX_DOH_RESPONSE {
@@ -995,7 +1171,6 @@ fn decode_chunked(data: &[u8]) -> ChunkDecode {
         };
         pos += crlf + 2;
         if chunk_len == 0 {
-            // Expect final CRLF (or trailers ending in CRLF).
             if data.get(pos..pos + 2) == Some(b"\r\n") {
                 return ChunkDecode::Complete(out);
             }
@@ -1025,6 +1200,8 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use tokio::time::Instant;
+
     use super::*;
 
     fn udp_resolver(addr: &str) -> DnsResolver {
@@ -1046,7 +1223,6 @@ mod tests {
 
     #[test]
     fn known_publicdns_table_matches_go_providers() {
-        // Cloudflare, Google, Quad9, Mullvad, Wikimedia, Control D free, CIRA
         for (ip, expected_url) in [
             ("1.1.1.1", "https://cloudflare-dns.com/dns-query"),
             ("1.1.1.2", "https://security.cloudflare-dns.com/dns-query"),
@@ -1095,7 +1271,6 @@ mod tests {
 
     #[test]
     fn nextdns_and_controld_dynamic_mappings_match_go() {
-        // NextDNS IPv6 -> DoH URL (doh_only = true)
         let v6: IpAddr = "2a07:a8c0::c3:a884".parse().unwrap();
         assert_eq!(
             doh_endpoint_from_ip(v6),
@@ -1103,7 +1278,6 @@ mod tests {
         );
         assert!(ip_is_doh_only_server(v6));
 
-        // NextDNS URL -> IPv4 + IPv6 dial targets, ignoring extra path/query segments
         let ips = doh_ips_of_base("https://dns.nextdns.io/c3a884/my-host?foo=1");
         assert_eq!(ips.len(), 4);
         assert_eq!(ips[0], IpAddr::V4(NEXTDNS_V4_ONE));
@@ -1111,10 +1285,8 @@ mod tests {
         assert_eq!(ips[2], v6);
         assert_eq!(ips[3], "2a07:a8c1::c3:a884".parse::<IpAddr>().unwrap());
 
-        // Invalid NextDNS hex is rejected
         assert!(doh_ips_of_base("https://dns.nextdns.io/not-hex").is_empty());
 
-        // Control D premium URL -> static anycast IPs
         let cd_ips = doh_ips_of_base("https://dns.controld.com/myprofile");
         assert_eq!(cd_ips.len(), 4);
         assert_eq!(cd_ips[0], IpAddr::V4(CONTROLD_V4_ONE));
@@ -1122,101 +1294,90 @@ mod tests {
     }
 
     #[test]
-    fn url_classification_matches_go_forwarder_rules() {
-        // Known provider URL needs no bootstrap.
-        let google =
-            resolve_encrypted_upstream(&doh_resolver("https://dns.google/dns-query", Vec::new()))
-                .expect("known provider must be dialable");
+    fn url_classification_keeps_ipv6_targets_and_selects_host_vs_overlay() {
+        // Known provider keeps both IPv4 and IPv6 dial targets, using Host when no tailnet route
+        // covers them.
+        let google = resolve_encrypted_upstream(
+            None,
+            &doh_resolver("https://dns.google/dns-query", Vec::new()),
+        )
+        .expect("known provider must be dialable");
         assert_eq!(google.scheme, EncryptedScheme::Https);
         assert_eq!(google.tls_host, "dns.google");
         assert_eq!(google.path_and_query, "/dns-query");
+        assert_eq!(google.dial_addrs.len(), 4);
+        assert!(
+            google
+                .dial_addrs
+                .iter()
+                .all(|d| d.transport == DialTransport::Host)
+        );
+        assert!(google.dial_addrs.iter().any(|d| d.addr.is_ipv6()));
+
+        // IPv6-only bootstrap resolution must be retained (not dropped).
+        let v6_only = resolve_encrypted_upstream(
+            None,
+            &doh_resolver(
+                "https://dns.v6.example/dns-query",
+                vec!["2001:db8::53".parse().unwrap()],
+            ),
+        )
+        .expect("IPv6-only bootstrap must be dialable");
         assert_eq!(
-            google.dial_addrs,
-            vec![
-                "8.8.8.8:443".parse().unwrap(),
-                "8.8.4.4:443".parse().unwrap()
-            ]
+            v6_only.dial_addrs,
+            vec![DialTarget {
+                addr: "[2001:db8::53]:443".parse().unwrap(),
+                transport: DialTransport::Host,
+            }]
         );
 
-        // Arbitrary HTTPS provider with bootstrap IPs is dialable.
-        let corp = resolve_encrypted_upstream(&doh_resolver(
-            "https://dns.corp.example:8443/dns-query?tenant=a",
-            vec!["192.0.2.53".parse().unwrap()],
-        ))
-        .expect("bootstrapped HTTPS must be dialable");
-        assert_eq!(corp.host_header, "dns.corp.example:8443");
-        assert_eq!(corp.tls_host, "dns.corp.example");
-        assert_eq!(corp.path_and_query, "/dns-query?tenant=a");
-        assert_eq!(corp.dial_addrs, vec!["192.0.2.53:8443".parse().unwrap()]);
-
-        // Arbitrary HTTPS provider with IP literal host is dialable without bootstrap.
-        let ip_doh = resolve_encrypted_upstream(&doh_resolver(
-            "https://198.51.100.10/dns-query",
-            Vec::new(),
-        ))
-        .expect("IP-literal HTTPS must be dialable");
-        assert_eq!(
-            ip_doh.dial_addrs,
-            vec!["198.51.100.10:443".parse().unwrap()]
-        );
+        // IPv6 literal HTTPS URL is dialable without bootstrap; tls_host is unbracketed.
+        let v6_lit = resolve_encrypted_upstream(
+            None,
+            &doh_resolver("https://[2001:db8::53]:8443/dns-query", Vec::new()),
+        )
+        .expect("IPv6-literal HTTPS must be dialable");
+        assert_eq!(v6_lit.tls_host, "2001:db8::53");
+        assert_eq!(v6_lit.host_header, "[2001:db8::53]:8443");
 
         // Arbitrary HTTPS provider with hostname and NO bootstrap is rejected (would recurse).
         assert_eq!(
-            resolve_encrypted_upstream(&doh_resolver(
-                "https://unknown.example/dns-query",
-                Vec::new()
-            )),
-            None
-        );
-
-        // HTTP-over-WireGuard with IP literal is dialable; hostname is rejected.
-        let peer_http = resolve_encrypted_upstream(&DnsResolver {
-            transport: ResolverTransport::Http("http://100.64.0.2:41234/dns-query".into()),
-            use_with_exit_node: false,
-        })
-        .expect("IP-literal http:// must be dialable");
-        assert_eq!(peer_http.scheme, EncryptedScheme::Http);
-        assert_eq!(
-            peer_http.dial_addrs,
-            vec!["100.64.0.2:41234".parse().unwrap()]
-        );
-        assert_eq!(
-            resolve_encrypted_upstream(&DnsResolver {
-                transport: ResolverTransport::Http("http://peer.example/dns-query".into()),
-                use_with_exit_node: false,
-            }),
+            resolve_encrypted_upstream(
+                None,
+                &doh_resolver("https://unknown.example/dns-query", Vec::new()),
+            ),
             None
         );
 
         // tls:// (DoT) is not supported yet (Go forwarder.go:752-755).
         assert_eq!(
-            resolve_encrypted_upstream(&DnsResolver {
-                transport: ResolverTransport::Dot {
-                    url: "tls://dns.quad9.net:853".into(),
-                    bootstrap_resolution: vec!["9.9.9.9".parse().unwrap()],
+            resolve_encrypted_upstream(
+                None,
+                &DnsResolver {
+                    transport: ResolverTransport::Dot {
+                        url: "tls://dns.quad9.net:853".into(),
+                        bootstrap_resolution: vec!["9.9.9.9".parse().unwrap()],
+                    },
+                    use_with_exit_node: false,
                 },
-                use_with_exit_node: false,
-            }),
+            ),
             None
         );
     }
 
     #[test]
-    fn plan_encrypted_upstreams_upgrades_and_deduplicates_public_resolvers() {
+    fn plan_scheduled_upstreams_matches_go_delays_and_explicit_port_upgrades() {
         let resolvers = vec![
             udp_resolver("8.8.8.8:53"),
             udp_resolver("8.8.4.4:53"),
             udp_resolver("10.0.0.53:53"),
-            // Non-53 port is not upgraded to DoH.
+            // Go forwarder.go:405-410 upgrades known public IPs even with explicit non-53 ports.
             udp_resolver("1.1.1.1:5353"),
-            // NextDNS IPv6 is DoH-only: upgraded to DoH (with IPv4 anycast dial addrs), no UDP.
+            // NextDNS IPv6 is DoH-only: upgraded to DoH, no UDP entry.
             udp_resolver("[2a07:a8c0::c3:a884]:53"),
         ];
 
-        let (encrypted, fallback_udp) = plan_encrypted_upstreams(&resolvers);
-        assert_eq!(encrypted.len(), 2);
-        assert_eq!(encrypted[0].url, "https://dns.google/dns-query");
-        assert_eq!(encrypted[1].url, "https://dns.nextdns.io/c3a884");
+        let (scheduled, fallback_udp) = plan_scheduled_upstreams(None, &resolvers);
         assert_eq!(
             fallback_udp,
             vec![
@@ -1226,6 +1387,217 @@ mod tests {
                 "1.1.1.1:5353".parse().unwrap(),
             ]
         );
+
+        // Upgraded DoH entries come first at 0 ms (deduplicated).
+        let enc_urls: Vec<(&str, Duration)> = scheduled
+            .iter()
+            .filter_map(|s| match &s.target {
+                UpstreamTarget::Encrypted(e) => Some((e.url.as_str(), s.start_delay)),
+                UpstreamTarget::Udp(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            enc_urls,
+            vec![
+                ("https://dns.google/dns-query", Duration::ZERO),
+                ("https://cloudflare-dns.com/dns-query", Duration::ZERO),
+                ("https://dns.nextdns.io/c3a884", Duration::ZERO),
+            ]
+        );
+
+        // UDP delays: 8.8.8.8 -> 500ms, 8.8.4.4 (same provider+v4) -> 700ms,
+        // 10.0.0.53 (non-upgraded) -> 0ms, 1.1.1.1:5353 (upgraded) -> 500ms.
+        let udp_delays: Vec<(SocketAddr, Duration)> = scheduled
+            .iter()
+            .filter_map(|s| match &s.target {
+                UpstreamTarget::Udp(a) => Some((*a, s.start_delay)),
+                UpstreamTarget::Encrypted(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            udp_delays,
+            vec![
+                ("8.8.8.8:53".parse().unwrap(), Duration::from_millis(500)),
+                ("8.8.4.4:53".parse().unwrap(), Duration::from_millis(700)),
+                ("10.0.0.53:53".parse().unwrap(), Duration::ZERO),
+                ("1.1.1.1:5353".parse().unwrap(), Duration::from_millis(500)),
+            ]
+        );
+    }
+
+    #[test]
+    fn doh_response_over_4096_is_capped_for_udp_and_intact_for_tcp_retry() {
+        let query = ts_dns_wire::encode_query(
+            0x4242,
+            &ts_dns_wire::Name(vec!["big".into(), "example".into()]),
+            &ts_dns_wire::QType::A,
+            1,
+        );
+        let mut big = vec![0u8; 5120];
+        big[0..2].copy_from_slice(&0x4242u16.to_be_bytes());
+        big[2] = 0x81;
+        big[3] = 0x80;
+
+        // UDP client: truncated to 4095 bytes (fits inside netstack's 4096-byte UDP buffer)
+        // with TC bit set so the client retries over TCP.
+        let udp = cap_doh_response(&query, big.clone(), ClientTransport::Udp);
+        assert_eq!(udp.len(), 4095);
+        assert_ne!(udp[2] & 0x02, 0, "UDP response > 4095 must set TC");
+
+        // TCP retry: full 5 KiB answer returned intact without TC.
+        let tcp = cap_doh_response(&query, big, ClientTransport::Tcp);
+        assert_eq!(tcp.len(), 5120);
+        assert_eq!(tcp[2] & 0x02, 0, "TCP retry must not truncate or set TC");
+    }
+
+    #[tokio::test]
+    async fn host_dialer_reaches_loopback_http_doh_without_overlay_route() {
+        // Bind a real loopback TCP listener acting as a DoH server; no overlay Channel is dialed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let query = ts_dns_wire::encode_query(
+            0x1337,
+            &ts_dns_wire::Name(vec!["example".into(), "com".into()]),
+            &ts_dns_wire::QType::A,
+            1,
+        );
+        let mut reply = query.clone();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+
+        let reply_srv = reply.clone();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                reply_srv.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&reply_srv).await.unwrap();
+        });
+
+        let up = resolve_encrypted_upstream(
+            None,
+            &DnsResolver {
+                transport: ResolverTransport::Http(format!("http://{addr}/dns-query")),
+                use_with_exit_node: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(up.dial_addrs[0].transport, DialTransport::Host);
+
+        let tcp = tokio::net::TcpStream::connect(up.dial_addrs[0].addr)
+            .await
+            .unwrap();
+        let got = doh_over_stream(tcp, &up, &query).await.unwrap();
+        srv.await.unwrap();
+        assert_eq!(got, reply);
+    }
+
+    #[tokio::test]
+    async fn independent_race_does_not_delay_unrelated_udp_and_respects_query_deadline() {
+        let query = vec![0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        let ok_udp = vec![0, 0, 0x80, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        let servfail = vec![0, 0, 0x80, 0x02, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let resolvers = vec![udp_resolver("8.8.8.8:53"), udp_resolver("10.0.0.53:53")];
+        let (scheduled, _) = plan_scheduled_upstreams(None, &resolvers);
+
+        // Unrelated UDP (10.0.0.53) has start_delay = 0 and wins immediately even while DoH stalls.
+        let started = Instant::now();
+        let (resp, addrs) = race_scheduled_upstreams(
+            Duration::from_secs(5),
+            &scheduled,
+            &query,
+            servfail.clone(),
+            ClientTransport::Udp,
+            |target| {
+                let ok_udp = ok_udp.clone();
+                async move {
+                    match target {
+                        UpstreamTarget::Encrypted(_) => {
+                            sleep(Duration::from_secs(5)).await;
+                            Err(EncryptedAttemptError::Other)
+                        }
+                        UpstreamTarget::Udp(addr) if *addr == "10.0.0.53:53".parse().unwrap() => {
+                            Ok((ok_udp, *addr))
+                        }
+                        UpstreamTarget::Udp(_) => {
+                            sleep(Duration::from_secs(5)).await;
+                            Err(EncryptedAttemptError::Other)
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(resp, ok_udp);
+        assert_eq!(addrs, vec!["10.0.0.53:53".parse().unwrap()]);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "non-upgraded UDP must not wait for DoH head start"
+        );
+
+        // Early DoH failure does NOT bypass the upgraded UDP's start_delay (Go forwarder.go:1441).
+        let upgraded_only = vec![
+            ScheduledUpstream {
+                target: scheduled[0].target.clone(),
+                start_delay: Duration::ZERO,
+            },
+            ScheduledUpstream {
+                target: UpstreamTarget::Udp("8.8.8.8:53".parse().unwrap()),
+                start_delay: Duration::from_millis(80),
+            },
+        ];
+        let started = Instant::now();
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let (resp, _) = race_scheduled_upstreams(
+            Duration::from_secs(2),
+            &upgraded_only,
+            &query,
+            servfail.clone(),
+            ClientTransport::Udp,
+            |target| {
+                let ok_udp = ok_udp.clone();
+                let udp_hits = udp_hits.clone();
+                async move {
+                    match target {
+                        UpstreamTarget::Encrypted(_) => Err(EncryptedAttemptError::Other),
+                        UpstreamTarget::Udp(addr) => {
+                            udp_hits.fetch_add(1, Ordering::SeqCst);
+                            Ok((ok_udp, *addr))
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(resp, ok_udp);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "upgraded UDP must keep its scheduled start_delay even on early DoH failure"
+        );
+
+        // Total query deadline bounds stalled resolvers.
+        let started = Instant::now();
+        let (resp, _) = race_scheduled_upstreams(
+            Duration::from_millis(40),
+            &upgraded_only,
+            &query,
+            servfail.clone(),
+            ClientTransport::Udp,
+            async |_| {
+                sleep(Duration::from_secs(5)).await;
+                Err(EncryptedAttemptError::Other)
+            },
+        )
+        .await;
+        assert_eq!(resp, servfail);
+        assert!(started.elapsed() < Duration::from_millis(300));
     }
 
     #[test]
@@ -1266,7 +1638,6 @@ mod tests {
         let query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let body = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
 
-        // Content-Length response
         let (mut client, mut server) = tokio::io::duplex(4096);
         let body_clone = body.clone();
         let srv = tokio::spawn(async move {
@@ -1288,7 +1659,6 @@ mod tests {
         srv.await.unwrap();
         assert_eq!(got, body);
 
-        // Chunked response
         let (mut client, mut server) = tokio::io::duplex(4096);
         let body_clone = body.clone();
         let srv = tokio::spawn(async move {
@@ -1306,57 +1676,5 @@ mod tests {
             .unwrap();
         srv.await.unwrap();
         assert_eq!(got, body);
-    }
-
-    #[tokio::test]
-    async fn head_start_skips_udp_when_doh_answers_and_falls_back_on_failure_or_timeout() {
-        let ok_resp = vec![0, 0, 0x80, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
-        let udp_resp = vec![0, 0, 0x80, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
-        let servfail = vec![0, 0, 0x80, 0x02, 0, 0, 0, 0, 0, 0, 0, 0];
-        let doh_addr: SocketAddr = "8.8.8.8:443".parse().unwrap();
-        let udp_addr: SocketAddr = "8.8.8.8:53".parse().unwrap();
-
-        // 1. DoH succeeds immediately -> UDP fallback is never started.
-        let udp_calls = Arc::new(AtomicUsize::new(0));
-        let udp_calls_c = udp_calls.clone();
-        let udp_resp_1 = udp_resp.clone();
-        let (resp, addrs) = race_encrypted_and_udp(
-            Duration::from_millis(200),
-            async { EncryptedWalkOutcome::Answer(ok_resp.clone(), doh_addr) },
-            async move || {
-                udp_calls_c.fetch_add(1, Ordering::SeqCst);
-                (udp_resp_1, vec![udp_addr])
-            },
-            servfail.clone(),
-        )
-        .await;
-        assert_eq!(resp, ok_resp);
-        assert_eq!(addrs, vec![doh_addr]);
-        assert_eq!(udp_calls.load(Ordering::SeqCst), 0);
-
-        // 2. DoH fails immediately -> UDP fallback runs right away.
-        let (resp, addrs) = race_encrypted_and_udp(
-            Duration::from_secs(10),
-            async { EncryptedWalkOutcome::Failed(vec![doh_addr]) },
-            async || (udp_resp.clone(), vec![udp_addr]),
-            servfail.clone(),
-        )
-        .await;
-        assert_eq!(resp, udp_resp);
-        assert_eq!(addrs, vec![udp_addr]);
-
-        // 3. DoH stalls past head_start -> UDP fallback starts and wins.
-        let (resp, addrs) = race_encrypted_and_udp(
-            Duration::from_millis(15),
-            async {
-                sleep(Duration::from_secs(5)).await;
-                EncryptedWalkOutcome::Failed(vec![doh_addr])
-            },
-            async || (udp_resp.clone(), vec![udp_addr]),
-            servfail,
-        )
-        .await;
-        assert_eq!(resp, udp_resp);
-        assert_eq!(addrs, vec![udp_addr]);
     }
 }

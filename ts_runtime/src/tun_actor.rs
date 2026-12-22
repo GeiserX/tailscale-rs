@@ -765,14 +765,13 @@ fn has_default_resolvers(
             || recursive.iter().any(|r| match r.udp_addr() {
                 Some(SocketAddr::V4(addr)) => routed(*addr.ip()),
                 Some(SocketAddr::V6(_)) => false,
-                None => {
-                    crate::dns_forward_encrypted::resolve_encrypted_upstream(r).is_some_and(|up| {
-                        up.dial_addrs.iter().any(|addr| match addr {
+                None => crate::dns_forward_encrypted::resolve_encrypted_upstream(None, r)
+                    .is_some_and(|up| {
+                        up.dial_addrs.iter().any(|target| match target.addr {
                             SocketAddr::V4(v4) => routed(*v4.ip()),
                             SocketAddr::V6(_) => false,
                         })
-                    })
-                }
+                    }),
             }))
 }
 
@@ -1561,8 +1560,8 @@ enum Intercept {
         /// `.filter(SocketAddr::is_ipv4)`; this path never constructs an upstream address, so the
         /// IPv4-only egress invariant is inherited.
         plan: RecursivePlan,
-        /// Encrypted (DoH / HTTP-over-WireGuard) upstreams to try ahead of `plan`'s UDP list.
-        encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+        /// Per-resolver race schedule (DoH / HTTP-over-WireGuard / UDP with Go start delays).
+        scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
         /// The original query bytes to forward verbatim.
         query: Vec<u8>,
         /// SERVFAIL response written back if every upstream fails — an off-tailnet name the
@@ -1640,17 +1639,17 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
         // round-trip is NOT awaited here — it is handed back for the pump to SPAWN (anti-HOL).
         Some(Decision::Forward {
             upstreams,
-            encrypted,
+            scheduled,
             query,
             servfail,
             recursive,
         }) => {
-            let (plan, encrypted) = crate::magic_dns::forward_plan_with_encrypted(
-                view, upstreams, encrypted, recursive,
+            let (plan, scheduled) = crate::magic_dns::forward_plan_with_encrypted(
+                view, upstreams, scheduled, recursive,
             );
             Intercept::Forward {
                 plan,
-                encrypted,
+                scheduled,
                 query,
                 servfail,
                 retry: view.upstream_tcp_retry(),
@@ -1802,7 +1801,7 @@ async fn up_pump(
                         // servfail fallback) back into the TUN when it completes.
                         Intercept::Forward {
                             plan,
-                            encrypted,
+                            scheduled,
                             query,
                             servfail,
                             retry,
@@ -1822,7 +1821,7 @@ async fn up_pump(
                                 dev_up.clone(),
                                 dns_channel.clone(),
                                 plan,
-                                encrypted,
+                                scheduled,
                                 query,
                                 servfail,
                                 retry,
@@ -1846,7 +1845,7 @@ async fn run_forward(
     device: Arc<AsyncTunTransport>,
     channel: Channel,
     plan: RecursivePlan,
-    encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+    scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
     query: Vec<u8>,
     servfail: Vec<u8>,
     retry: TcpRetry,
@@ -1854,9 +1853,9 @@ async fn run_forward(
 ) {
     let response = match plan {
         RecursivePlan::Udp(ups) => {
-            let (resp, _) = crate::dns_forward_encrypted::forward_encrypted_or_udp(
+            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
                 &channel,
-                &encrypted,
+                &scheduled,
                 &ups,
                 &query,
                 servfail,

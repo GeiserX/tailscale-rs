@@ -81,20 +81,20 @@ fn overlay_resolver(
             )),
             Decision::Forward {
                 upstreams,
-                encrypted,
+                scheduled,
                 query,
                 servfail,
                 recursive,
             } => {
                 let channel = channel.clone();
                 Answer::Pending(Box::pin(async move {
-                    let (plan, encrypted) =
-                        forward_plan_with_encrypted(&view, upstreams, encrypted, recursive);
+                    let (plan, scheduled) =
+                        forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
                     match plan {
                         RecursivePlan::Udp(upstreams) => {
-                            let (resp, _) = crate::dns_forward_encrypted::forward_encrypted_or_udp(
+                            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
                                 &channel,
-                                &encrypted,
+                                &scheduled,
                                 &upstreams,
                                 &query,
                                 servfail,
