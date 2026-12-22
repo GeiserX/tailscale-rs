@@ -465,8 +465,21 @@ impl<T: PxpTransport + 'static> Client<T> {
     }
 
     /// Enable or disable UPnP-IGD probing and mapping at runtime.
+    ///
+    /// Disabling UPnP aborts any in-flight UPnP mapping attempt, withdraws any active UPnP
+    /// mapping, and schedules cleanup for orphaned UPnP rules without disturbing NAT-PMP or PCP.
     pub fn set_upnp_enabled(&self, enabled: bool) {
-        self.state().set_upnp_enabled(enabled);
+        let cleanup = {
+            let mut st = self.state();
+            let (publish, cleanup) = st.set_upnp_enabled(enabled);
+            if publish {
+                self.publish(&mut st);
+            }
+            cleanup
+        };
+        if cleanup {
+            self.spawn_cleanup();
+        }
     }
 
     fn now(&self) -> Instant {
@@ -1153,9 +1166,8 @@ impl<T: PxpTransport + 'static> Client<T> {
                                             self.state().owned_remove_upnp_target(e.id, target);
                                         }
                                         Ok(crate::upnp::VerifyOutcome::Absent) => {
-                                            let retired = self
-                                                .state()
-                                                .owned_note_upnp_unconfirmed_absent(
+                                            let retired =
+                                                self.state().owned_note_upnp_unconfirmed_absent(
                                                     e.id,
                                                     target,
                                                     self.now(),
@@ -1406,6 +1418,7 @@ enum Discovery<T> {
 
 struct AttemptCtx<T> {
     generation: u64,
+    upnp_generation: u64,
     cap: Arc<T>,
     net_gen: NetGen,
     rule: Rule,
