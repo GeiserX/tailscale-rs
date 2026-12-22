@@ -27,7 +27,7 @@ use crate::{
         map_stream::{
             MapStreamError, StateUpdate, for_trace, map_stream_with_watchdog, send_map_request,
         },
-        map_watchdog::{MapPollWatchdog, PollPhase},
+        map_watchdog::{MapPollState, MapPollWatchdog, PollPhase, set_connected},
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
         ping::{PingDedupe, handle_ping},
@@ -556,7 +556,7 @@ impl AsyncControlClient {
 pub struct ControlHandle {
     cmd: mpsc::Sender<ControlCommand>,
     carried: watch::Sender<CarriedNodeState>,
-    connected: watch::Receiver<bool>,
+    connected: watch::Receiver<MapPollState>,
     pauses: Arc<PauseState>,
     link: watch::Sender<LinkLevel>,
     ingress_active: Arc<core::sync::atomic::AtomicBool>,
@@ -740,12 +740,13 @@ impl ControlHandle {
 
     /// Whether the current map poll has received a response and has not disconnected.
     pub fn is_connected(&self) -> bool {
-        self.connected.has_changed().is_ok() && *self.connected.borrow()
+        self.connected.has_changed().is_ok() && self.connected.borrow().connected
     }
 
     /// A receiver for the state [`is_connected`](Self::is_connected) reads, to follow each change
-    /// as it happens. Like `is_connected`, treat a closed channel as disconnected.
-    pub fn subscribe_connected(&self) -> watch::Receiver<bool> {
+    /// as it happens, with the time the last live map poll ended. Like `is_connected`, treat a
+    /// closed channel as disconnected.
+    pub fn subscribe_connected(&self) -> watch::Receiver<MapPollState> {
         self.connected.clone()
     }
 
@@ -1445,7 +1446,7 @@ pub(super) struct ClientLoop {
     control_time: watch::Sender<Option<ControlTimeSample>>,
     consent_urls: mpsc::Sender<(Epoch, Url)>,
     last_consent_url: Option<Url>,
-    connected: watch::Sender<bool>,
+    connected: watch::Sender<MapPollState>,
     /// Everyone waiting for the logout request in flight.
     logout_done: Vec<oneshot::Sender<Result<(), crate::tokio::LogoutError>>>,
 }
@@ -1461,8 +1462,9 @@ enum Wake {
 impl Drop for ClientLoop {
     /// The producer is gone, however the loop ended (its receiver closed, its handles dropped, its
     /// task cancelled): a retained handle must not report a pause that no longer exists (review 88
-    /// R2-M2).
+    /// R2-M2), and a live map poll ends here if [`finish`](Self::finish) did not run.
     fn drop(&mut self) {
+        set_connected(&self.connected, false);
         self.pauses
             .paused
             .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -1478,7 +1480,7 @@ impl ClientLoop {
             ingress_enabled_pushed: initial_ingress,
             ..CarriedNodeState::default()
         });
-        let (connected, connected_rx) = watch::channel(false);
+        let (connected, connected_rx) = watch::channel(MapPollState::default());
         let (link_tx, link) = watch::channel(LinkLevel::default());
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
         let (control_time, control_time_rx) = watch::channel(None);
@@ -2036,7 +2038,7 @@ impl ClientLoop {
     /// the client was in the map poll.
     fn end_attempt(&mut self) -> Option<(Attempt, bool)> {
         let attempt = self.m.map.attempt.take()?;
-        self.connected.send_replace(false);
+        set_connected(&self.connected, false);
         self.m.lite.inflight = None;
         Some((attempt, core::mem::take(&mut self.m.map.in_map_poll)))
     }
@@ -3707,14 +3709,14 @@ mod watchdog_reconnect_tests {
     #[tokio::test(start_paused = true)]
     async fn watchdog_reconnects_stalled_reader_or_side_rpc_and_recovers_health() {
         for stall_in_side_rpc in [false, true] {
-            let (connected_tx, connected_rx) = watch::channel(false);
+            let (connected_tx, connected_rx) = watch::channel(MapPollState::default());
             let mut backoff = ControlBackoff::default();
             let started = Instant::now();
             let dropped = Arc::new(AtomicBool::new(false));
             let mut attempts = 0;
             for attempt in 0..2 {
                 assert!(
-                    !*connected_rx.borrow(),
+                    !connected_rx.borrow().connected,
                     "disconnected until a response arrives"
                 );
                 attempts += 1;
@@ -3735,7 +3737,10 @@ mod watchdog_reconnect_tests {
                     let response = stream.next().await.unwrap();
                     watchdog.response_received();
                     received_frame = !response.keep_alive;
-                    assert!(*connected_rx.borrow(), "response clears the warning");
+                    assert!(
+                        connected_rx.borrow().connected,
+                        "response clears the warning"
+                    );
                     if attempt == 0 {
                         if stall_in_side_rpc {
                             // A pending endpoint update / C2N reply suspends the body's read timer.
@@ -3748,7 +3753,7 @@ mod watchdog_reconnect_tests {
                     Ok(())
                 };
                 let outcome = watchdog.run(poll).await;
-                assert!(!*connected_rx.borrow());
+                assert!(!connected_rx.borrow().connected);
                 assert!(
                     dropped.load(Ordering::SeqCst),
                     "poll resources must be cancelled"

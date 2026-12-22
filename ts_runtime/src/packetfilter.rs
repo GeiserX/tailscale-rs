@@ -114,13 +114,13 @@ fn non_empty_caps(cap_map: &ts_control::NodeCapMap) -> Arc<[String]> {
 pub const INVALID_PACKET_FILTER_WARNING: &str = "The coordination server sent an invalid packet \
      filter permitting traffic to unlocked nodes; rejecting all packets for safety";
 
-/// Whether the invalid-packet-filter health warning is currently raised (Go
+/// The rejection of the current packet filter, if it is rejected, with the time it began (Go
 /// `health.SetUnhealthy(invalidPacketFilterWarnable)` / `SetHealthy`). A `watch` for the same reason
 /// [`CapGrants`] rides one: `Runtime::status` reads the current value on demand.
-pub(crate) type InvalidPacketFilterRx = watch::Receiver<bool>;
+pub(crate) type InvalidPacketFilterRx = crate::failure::FailureRx;
 
 /// The writing half of [`InvalidPacketFilterRx`], held by [`PacketfilterUpdater`].
-pub(crate) type InvalidPacketFilterTx = watch::Sender<bool>;
+pub(crate) type InvalidPacketFilterTx = crate::failure::FailureTx;
 
 /// The health warnings [`Status::health`](crate::Status::health) reports, given whether the
 /// invalid-packet-filter warning is raised. Go's `ipnstate.Status.Health` is the text of every
@@ -326,7 +326,10 @@ impl PacketfilterUpdater {
         self.unlocked_nodes_permitted = permitted;
         // Go raises `invalidPacketFilterWarnable` on the same transition and clears it once the
         // filter is acceptable again, so the rejection reaches `Status` and not only the log.
-        self.invalid_filter_tx.send_replace(permitted);
+        crate::failure::publish_failure(
+            &self.invalid_filter_tx,
+            permitted.then(|| INVALID_PACKET_FILTER_WARNING.to_owned()),
+        );
         true
     }
 
@@ -644,7 +647,7 @@ mod unlocked_node_tests {
             crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
         let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
         let (filter_tx, filter_rx) = watch::channel(None);
-        let (health_tx, health_rx) = watch::channel(false);
+        let (health_tx, health_rx) = watch::channel(None);
         let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
         (updater, filter_rx, health_rx)
     }
@@ -670,7 +673,7 @@ mod unlocked_node_tests {
             let env = crate::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
             let (cap_tx, _cap_rx) = watch::channel(Default::default());
             let (filter_tx, mut filter_rx) = watch::channel(None);
-            let (health_tx, _health_rx) = watch::channel(false);
+            let (health_tx, _health_rx) = watch::channel(None);
             let updater = PacketfilterUpdater::spawn_with_mailbox(
                 (env.clone(), cap_tx, filter_tx, health_tx),
                 kameo::mailbox::bounded(1),
@@ -732,7 +735,7 @@ mod unlocked_node_tests {
         )
         .await;
         assert!(
-            health_warnings(*health_rx.borrow()).is_empty(),
+            health_warnings(health_rx.borrow().is_some()).is_empty(),
             "an accepted filter raises no warning"
         );
 
@@ -749,7 +752,7 @@ mod unlocked_node_tests {
         )
         .await;
         assert_eq!(
-            health_warnings(*health_rx.borrow()),
+            health_warnings(health_rx.borrow().is_some()),
             vec![INVALID_PACKET_FILTER_WARNING.to_string()],
             "rejecting the filter must raise Go's invalid-packet-filter warning"
         );
@@ -767,7 +770,7 @@ mod unlocked_node_tests {
         )
         .await;
         assert!(
-            health_warnings(*health_rx.borrow()).is_empty(),
+            health_warnings(health_rx.borrow().is_some()).is_empty(),
             "the warning clears once the filter is acceptable again"
         );
     }
@@ -921,7 +924,7 @@ mod unlocked_node_tests {
         // Dropping every inbound packet must not be visible only in the logs: Go raises
         // `invalidPacketFilterWarnable`, which reaches `ipnstate.Status.Health`.
         assert_eq!(
-            health_warnings(*health_rx.borrow()),
+            health_warnings(health_rx.borrow().is_some()),
             vec![INVALID_PACKET_FILTER_WARNING.to_string()],
             "a rejected filter must raise the invalid-packet-filter health warning"
         );
@@ -949,7 +952,7 @@ mod unlocked_node_tests {
         assert!(admits(&filter_rx, "100.64.0.9"));
         assert!(admits(&filter_rx, "100.64.0.10"));
         assert!(
-            health_warnings(*health_rx.borrow()).is_empty(),
+            health_warnings(health_rx.borrow().is_some()).is_empty(),
             "an accepted filter raises no health warning"
         );
     }
@@ -974,7 +977,7 @@ mod unlocked_node_tests {
             admits(&filter_rx, "100.64.0.9"),
             "a filter with no unlocked peer in the netmap is installed"
         );
-        assert!(!*health_rx.borrow());
+        assert!(health_rx.borrow().is_none());
 
         // Peers only: control marks the same peer unsigned, and sends no new ACL.
         deliver(
@@ -994,7 +997,7 @@ mod unlocked_node_tests {
             "an unlocked peer appearing under an existing ACL must invalidate that ACL"
         );
         assert!(
-            *health_rx.borrow(),
+            health_rx.borrow().is_some(),
             "invalidating an installed filter from a peers-only netmap raises the warning too"
         );
     }
@@ -1015,7 +1018,7 @@ mod unlocked_node_tests {
         )
         .await;
         assert!(!admits(&filter_rx, "100.64.0.9"));
-        assert!(*health_rx.borrow());
+        assert!(health_rx.borrow().is_some());
 
         deliver(
             &updater,
@@ -1034,7 +1037,7 @@ mod unlocked_node_tests {
             "the compiled filter is set aside while an unlocked peer is present, not dropped"
         );
         assert!(
-            !*health_rx.borrow(),
+            health_rx.borrow().is_none(),
             "the warning clears once the filter is acceptable again (Go `SetHealthy`)"
         );
     }
@@ -1071,7 +1074,7 @@ mod unlocked_node_tests {
         let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
         let (cap_grants_tx, cap_grants_rx) = watch::channel(Default::default());
         let (filter_tx, filter_rx) = watch::channel(None);
-        let (health_tx, _health_rx) = watch::channel(false);
+        let (health_tx, _health_rx) = watch::channel(None);
         let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
         (updater, filter_rx, cap_grants_rx)
     }
@@ -1204,7 +1207,7 @@ mod node_cap_tests {
             crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, forwarder_cfg());
         let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
         let (filter_tx, filter_rx) = watch::channel(None);
-        let (health_tx, health_rx) = watch::channel(false);
+        let (health_tx, health_rx) = watch::channel(None);
         let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
         (updater, filter_rx, health_rx)
     }
@@ -1266,7 +1269,7 @@ mod node_cap_tests {
         let env = crate::env::Env::new(ts_keys::NodeState::generate(), shutdown_rx, cfg);
         let (cap_grants_tx, _cap_grants_rx) = watch::channel(Default::default());
         let (filter_tx, filter_rx) = watch::channel(None);
-        let (health_tx, _health_rx) = watch::channel(false);
+        let (health_tx, _health_rx) = watch::channel(None);
         let updater = PacketfilterUpdater::spawn((env, cap_grants_tx, filter_tx, health_tx));
 
         let any = ts_packetfilter::Rule {
@@ -1467,7 +1470,7 @@ mod node_cap_tests {
         assert!(!admits_tcp(&filter_rx, "100.64.0.4"), "peer without cap");
         assert!(!admits_tcp(&filter_rx, "100.64.0.99"), "unknown source IP");
         assert!(
-            health_warnings(*health_rx.borrow()).is_empty(),
+            health_warnings(health_rx.borrow().is_some()).is_empty(),
             "cap-only rule with unsigned peer does not invalidate the whole filter"
         );
     }
@@ -1666,7 +1669,7 @@ mod node_cap_tests {
         ));
         deliver(&updater, &mut filter_rx, upd).await;
 
-        assert!(*health_rx.borrow());
+        assert!(health_rx.borrow().is_some());
         assert!(!admits_tcp(&filter_rx, "100.64.0.2"));
         assert!(!admits_tcp(&filter_rx, "100.64.0.9"));
     }
@@ -1882,7 +1885,7 @@ mod node_cap_tests {
         let mut upd = base_update();
         upd.packetfilter = Some((Some(vec![prefix_rule]), Default::default()));
         deliver(&updater, &mut filter_rx, upd).await;
-        assert!(!*health_rx.borrow());
+        assert!(health_rx.borrow().is_none());
         assert!(admits_tcp(&filter_rx, "100.64.0.9"));
 
         let mut readd = base_update();
@@ -1891,7 +1894,10 @@ mod node_cap_tests {
             remove: vec![9],
         });
         deliver(&updater, &mut filter_rx, readd).await;
-        assert!(*health_rx.borrow(), "the re-added unlocked peer is tracked");
+        assert!(
+            health_rx.borrow().is_some(),
+            "the re-added unlocked peer is tracked"
+        );
         assert!(!admits_tcp(&filter_rx, "100.64.0.9"));
     }
 

@@ -1974,7 +1974,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn debug_sleep_seconds_caps_at_five_minutes_and_keeps_watchdog_alive() {
         let buf = frame(&[r#"{"Seq":2,"Debug":{"SleepSeconds":900}}"#]);
-        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(Default::default());
         let watchdog = MapPollWatchdog::new(connected_tx);
         let start = tokio::time::Instant::now();
         let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
@@ -2067,7 +2067,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn debug_sleep_rearms_watchdog_before_first_chunk() {
         let buf = frame(&[r#"{"Seq":5,"Debug":{"SleepSeconds":90}}"#]);
-        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(Default::default());
         let watchdog = MapPollWatchdog::new(connected_tx);
         // The last response was 100s ago when this frame arrives.
         tokio::time::advance(core::time::Duration::from_secs(100)).await;

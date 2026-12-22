@@ -75,17 +75,41 @@ struct TimeoutDiagnostics {
     startup_request_secs: u64,
 }
 
+/// Whether the client is in a live map poll: one that has received a response and has not ended.
+///
+/// The end time travels with it because a watch cell holds only the latest value: a reader that
+/// misses a reconnect must still see that the poll ended again (Go sets both together, v1.106.0
+/// `health/health.go:722-735`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapPollState {
+    /// Whether the client is in a live map poll now.
+    pub connected: bool,
+    /// When the last live map poll ended, `None` until one has.
+    pub ended: Option<std::time::Instant>,
+}
+
+/// Record on `cell` whether the client is in a live map poll. Only the end of a live poll moves
+/// its end time: a failed attempt to reconnect does not.
+pub(super) fn set_connected(cell: &watch::Sender<MapPollState>, connected: bool) {
+    cell.send_modify(|state| {
+        if state.connected && !connected {
+            state.ended = Some(Instant::now().into_std());
+        }
+        state.connected = connected;
+    });
+}
+
 /// Owned by one poll attempt (clones share it); the run loop arms a timer at its
 /// [`deadline`](Self::deadline) while the attempt is not paused.
 /// HTTP/2 PING ACKs prove transport liveness, not map-poll progress.
 #[derive(Clone)]
 pub(super) struct MapPollWatchdog {
     state: watch::Sender<PollState>,
-    connected: watch::Sender<bool>,
+    connected: watch::Sender<MapPollState>,
 }
 
 impl MapPollWatchdog {
-    pub(super) fn new(connected: watch::Sender<bool>) -> Self {
+    pub(super) fn new(connected: watch::Sender<MapPollState>) -> Self {
         let now = Instant::now();
         Self {
             state: watch::channel(PollState {
@@ -181,7 +205,7 @@ impl MapPollWatchdog {
             state.last_response = Instant::now();
         });
         self.set_phase(PollPhase::ProcessingResponse);
-        self.connected.send_replace(true);
+        set_connected(&self.connected, true);
     }
 
     fn timeout_diagnostics(&self) -> TimeoutDiagnostics {
@@ -253,7 +277,7 @@ impl MapPollWatchdog {
         };
         // Includes EOF, read errors, setup failures and intentional reauthentication.
         // Reconnecting/registering alone cannot clear the warning: a response must arrive.
-        self.connected.send_replace(false);
+        set_connected(&self.connected, false);
         outcome
     }
 }
@@ -274,7 +298,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_setup_is_bounded_before_a_reader_exists() {
-        let (connected, status) = watch::channel(false);
+        let (connected, status) = watch::channel(MapPollState::default());
         let watchdog = MapPollWatchdog::new(connected);
         let started = Instant::now();
         let result = watchdog.run(core::future::pending()).await;
@@ -283,12 +307,12 @@ mod tests {
             Err(Error::NetworkError(Operation::MapRequest))
         ));
         assert_eq!(started.elapsed(), MAP_RESPONSE_TIMEOUT);
-        assert!(!*status.borrow());
+        assert!(!status.borrow().connected);
     }
 
     #[tokio::test(start_paused = true)]
     async fn keepalives_reset_watchdog_but_silence_disconnects() {
-        let (connected, status) = watch::channel(false);
+        let (connected, status) = watch::channel(MapPollState::default());
         let watchdog = MapPollWatchdog::new(connected);
         let (reader, mut writer) = tokio::io::duplex(1024);
         let bytes = frame(br#"{"KeepAlive":true}"#);
@@ -304,7 +328,7 @@ mod tests {
                 watchdog.frame_received();
                 watchdog.response_received();
                 received += 1;
-                assert!(*status.borrow());
+                assert!(status.borrow().connected);
             }
             // No FIN/RST, and no body read is being polled: model a stuck side RPC.
             // The old body-only watchdog cannot fire here, even if h2 PINGs succeed.
@@ -313,27 +337,48 @@ mod tests {
         assert!(watchdog.run(poll).await.is_err());
         assert_eq!(received, 4);
         assert_eq!(started.elapsed(), core::time::Duration::from_secs(360));
-        assert!(!*status.borrow());
+        assert!(!status.borrow().connected);
+    }
+
+    /// Go `health/health.go:722-735`: only the end of a live poll counts.
+    #[tokio::test(start_paused = true)]
+    async fn each_live_poll_records_its_own_end() {
+        let (connected, status) = watch::channel(MapPollState::default());
+        let attempt = async |live: bool| {
+            tokio::time::sleep(core::time::Duration::from_secs(30)).await;
+            let watchdog = MapPollWatchdog::new(connected.clone());
+            if live {
+                watchdog.response_received();
+            }
+            let _outcome = watchdog.run(async { Ok(()) }).await;
+            assert!(!status.borrow().connected);
+            status.borrow().ended
+        };
+        assert_eq!(attempt(false).await, None, "no live poll yet");
+        let first = attempt(true).await;
+        assert_eq!(first, Some(Instant::now().into_std()));
+        assert_eq!(attempt(false).await, first, "a failed reconnect");
+        assert_eq!(attempt(true).await, Some(Instant::now().into_std()));
     }
 
     #[tokio::test(start_paused = true)]
     async fn eof_and_errors_disconnect_immediately() {
         for outcome in [Ok(()), Err(Error::NetworkError(Operation::MapRequest))] {
-            let (connected, status) = watch::channel(false);
+            let (connected, status) = watch::channel(MapPollState::default());
             let watchdog = MapPollWatchdog::new(connected);
             watchdog.frame_received();
             watchdog.response_received();
-            assert!(*status.borrow());
+            assert!(status.borrow().connected);
             let started = Instant::now();
             let _outcome = watchdog.run(async { outcome }).await;
             assert_eq!(started.elapsed(), core::time::Duration::ZERO);
-            assert!(!*status.borrow());
+            assert!(!status.borrow().connected);
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn timeout_reports_map_headers_phase_and_ages() {
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let poll = async {
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
             watchdog.set_phase(PollPhase::Register);
@@ -353,7 +398,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timeout_reports_real_partial_prefix_without_extending_deadline() {
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let (reader, mut writer) = tokio::io::duplex(64);
         let poll = async {
             let mut stream = core::pin::pin!(map_stream_with_watchdog(reader, watchdog.clone()));
@@ -386,7 +431,7 @@ mod tests {
     async fn timeout_distinguishes_partial_body_from_silence() {
         for bytes in [Vec::new(), vec![64, 0, 0, 0, 1, 2, 3]] {
             let partial_body = !bytes.is_empty();
-            let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+            let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
             let (reader, mut writer) = tokio::io::duplex(64);
             writer.write_all(&bytes).await.unwrap();
             let poll = async {
@@ -413,7 +458,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timeout_preserves_concurrent_startup_request_and_reader_age() {
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let poll = async {
             watchdog.set_phase(PollPhase::ReadingFrame);
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
@@ -441,7 +486,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn timeout_resumes_response_processing_after_concurrent_startup_finishes() {
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let poll = async {
             watchdog.startup_request_started();
             tokio::time::sleep(core::time::Duration::from_secs(10)).await;
@@ -465,7 +510,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn decoded_keepalive_and_netmap_are_counted_once_before_processing() {
-        let watchdog = MapPollWatchdog::new(watch::channel(false).0);
+        let watchdog = MapPollWatchdog::new(watch::channel(MapPollState::default()).0);
         let mut bytes = frame(br#"{"KeepAlive":true}"#);
         bytes.extend_from_slice(&frame(br#"{"Seq":1}"#));
         let mut stream = core::pin::pin!(map_stream_with_watchdog(&bytes[..], watchdog.clone()));
