@@ -333,7 +333,7 @@ async fn bind_underlay_addr(
 pub struct DirectManager {
     sock: Option<Arc<MagicSock>>,
     transport_id: Option<UnderlayTransportId>,
-    /// The send-only transport that carries the UDP copy of an untrusted direct path
+    /// The send-only transport that carries the UDP copy of an untrusted path
     /// ([`run_untrusted_copies`]). `None` exactly when `transport_id` is.
     untrusted_transport_id: Option<UnderlayTransportId>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
@@ -426,21 +426,21 @@ impl DirectManager {
             .is_some_and(|sock| learn_source(sock, &self.peer_db, peer, from))
     }
 
-    /// The id of the send-only transport that carries the UDP copy of a peer whose direct path is
-    /// untrusted ([`ts_dataplane::DataPlane::udp_mirror_routes`]). `None` exactly when
+    /// The id of the send-only transport that carries the UDP copy of a peer whose direct or
+    /// peer-relay path is untrusted ([`ts_dataplane::DataPlane::udp_mirror_routes`]). `None` exactly when
     /// [`direct_transport_id`](Self::direct_transport_id) is.
     #[message]
     pub fn untrusted_transport_id(&self) -> Option<UnderlayTransportId> {
         self.untrusted_transport_id
     }
 
-    /// Of the given peers, those with no trusted send path but a last confirmed direct address
-    /// ([`MagicSock::untrusted_direct_addr`]): Go sends to that address and over DERP
+    /// Of the given peers, those with no trusted send path but a last confirmed address, direct or
+    /// peer relay ([`MagicSock::untrusted_addr`]): Go sends to that address and over DERP
     /// (`endpoint.go:635-652`). Disjoint from [`peers_with_send_path`](Self::peers_with_send_path)
     /// at any one instant; a caller asking both in turn can see a peer move between them.
     #[message]
-    pub fn peers_with_untrusted_direct_addr(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
-        self.peers_where(ids, MagicSock::untrusted_direct_addr)
+    pub fn peers_with_untrusted_addr(&self, ids: Vec<PeerId>) -> HashSet<PeerId> {
+        self.peers_where(ids, MagicSock::untrusted_addr)
             .into_keys()
             .collect()
     }
@@ -896,7 +896,7 @@ async fn run_direct(
     }
 }
 
-/// Send the UDP copies of packets to peers whose direct path is untrusted
+/// Send the UDP copies of packets to peers whose last path is untrusted
 /// ([`MagicSock::send_wireguard_untrusted`]). The same packets go over DERP, so a copy that finds no
 /// address is dropped without asking for a route change, and nothing is ever received here:
 /// `_to_dataplane` is held only so the dataplane keeps the transport registered.
@@ -2214,14 +2214,12 @@ fn apply_self_node_knobs(
 ///
 /// This is what keeps a rotation cheap. `PeerPaths::invalidate_disco_path` drops the trust window,
 /// so `MagicSock::best_addr` reports no direct path and, absent a confirmed peer-relay path, the
-/// route updater moves the peer to DERP until a fresh pong lands. Upstream covers that gap
-/// differently — `addrForSendLocked` (`wgengine/magicsock/endpoint.go`) returns the
-/// retained-but-untrusted `bestAddr` *and* the DERP address, so a packet goes over both while the
-/// path is re-confirmed — which this tree cannot do: the dataplane routes each peer through exactly
-/// one underlay transport (`route_updater::overlay_send_path`). What it can do is make the
-/// re-confirmation prompt. Without this, nothing re-probes a rotated peer until the next
-/// `PING_INTERVAL` tick, so the detour is up to a ping interval *plus* the round trip; with it, the
-/// pong is in flight before the netmap handler returns.
+/// route updater moves the peer to DERP until a fresh pong lands. Meanwhile each packet also goes to
+/// the retained, untrusted address ([`MagicSock::untrusted_addr`]), as Go's `addrForSendLocked` does
+/// (`wgengine/magicsock/endpoint.go:635-652`). That copy may be lost, so the re-confirmation should
+/// still be prompt. Without this, nothing re-probes a rotated peer until the next `PING_INTERVAL`
+/// tick, so the detour is up to a ping interval *plus* the round trip; with it, the pong is in
+/// flight before the netmap handler returns.
 ///
 /// It is the same event-driven trigger a `CallMeMaybe` gets, for the same reason: an event has just
 /// told us this peer's path must be re-established now. For a peer whose state was carried over,
@@ -4433,10 +4431,8 @@ mod tests {
     /// A rotated peer is re-probed the moment its path is invalidated, not on the next pinger tick.
     ///
     /// `PeerPaths::invalidate_disco_path` keeps the best address but drops its trust, so the peer
-    /// relays over DERP until a fresh pong lands. Upstream covers that window by dual-sending to the
-    /// retained address and DERP (`addrForSendLocked`); this tree routes a peer through one underlay
-    /// transport at a time and cannot, so the window has to be short instead — which it only is if
-    /// the pings go out on the rotation rather than up to a `PING_INTERVAL` later.
+    /// relays over DERP, with a copy to the retained address, until a fresh pong lands. That window
+    /// is short only if the pings go out on the rotation rather than up to a `PING_INTERVAL` later.
     ///
     /// The assertion is the count of datagrams that actually left the socket, one per candidate the
     /// rotation carried onto the new key. The candidates are control-advertised (the netmap seam

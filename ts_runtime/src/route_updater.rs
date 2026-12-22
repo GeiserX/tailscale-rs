@@ -54,7 +54,7 @@ pub struct RouteUpdater {
     /// TOCTOU) on every recompute. `None` only if the direct manager was unreachable at startup —
     /// in which case we never route over magicsock (fail-closed to DERP).
     direct_tid: Option<UnderlayTransportId>,
-    /// The send-only magicsock transport for the UDP copy of an untrusted direct path
+    /// The send-only magicsock transport for the UDP copy of an untrusted path
     /// ([`direct::DirectManager::untrusted_transport_id`]), fetched once at startup like
     /// `direct_tid`. `None`: no copies, DERP only.
     untrusted_tid: Option<UnderlayTransportId>,
@@ -212,7 +212,7 @@ pub struct PeerRoutesInner {
     /// Each peer's DERP transport, also for peers `underlay_routes` sends direct: retried
     /// handshakes are copied there ([`ts_dataplane::DataPlane::derp_routes`]).
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
-    /// Peers with an untrusted direct path that kept its address, each with the transport that
+    /// Peers with an untrusted direct or peer-relay path that kept its address, each with the transport that
     /// sends the UDP copy of their packets ([`ts_dataplane::DataPlane::udp_mirror_routes`]).
     pub udp_mirror_routes: HashMap<PeerId, UnderlayTransportId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
@@ -244,7 +244,7 @@ struct UnderlayTables {
     routes: HashMap<PeerId, UnderlayTransportId>,
     /// Each peer's DERP transport, whatever `routes` says.
     derp: HashMap<PeerId, UnderlayTransportId>,
-    /// Peers whose direct path is untrusted but kept its address, each with the transport that
+    /// Peers whose direct or peer-relay path is untrusted but kept its address, each with the transport that
     /// sends the UDP copy of their packets. Their `routes` entry is DERP when they have one.
     udp_mirror: HashMap<PeerId, UnderlayTransportId>,
 }
@@ -269,7 +269,7 @@ impl UnderlayTables {
     }
 
     /// Add Go's untrusted send for the peers in `untrusted`: a peer with no trusted path whose last
-    /// direct address is still known gets each packet over DERP **and** to that address
+    /// address, direct or peer relay, is still known gets each packet over DERP **and** to that address
     /// (`endpoint.addrForSendLocked`, `endpoint.go:635-652`; `endpoint.send`, `:1150-1200`).
     ///
     /// The DERP route stays the route, so the packet that must arrive takes the path that does
@@ -501,10 +501,10 @@ impl RouteUpdater {
                 HashSet::new()
             }
         };
-        // Peers whose direct path lapsed but kept its address: Go still sends to it, next to DERP.
+        // Peers whose last path lapsed but kept its address: Go still sends to it, next to DERP.
         let untrusted = match self
             .direct
-            .ask(direct::PeersWithUntrustedDirectAddr { ids: peer_ids })
+            .ask(direct::PeersWithUntrustedAddr { ids: peer_ids })
             .await
         {
             Ok(untrusted) => untrusted,
@@ -1317,7 +1317,7 @@ mod tests {
         sock.lapse_direct_trust_for_test(&peer);
         let untrusted = h
             .direct
-            .ask(direct::PeersWithUntrustedDirectAddr { ids: ids.clone() })
+            .ask(direct::PeersWithUntrustedAddr { ids: ids.clone() })
             .await
             .unwrap();
         assert_eq!(untrusted, HashSet::from([ids[0]]));
@@ -1329,6 +1329,33 @@ mod tests {
 
         sock.lapse_direct_trust_for_test(&peer);
         sock.rebind().await.unwrap();
+        h.settle(None, |r| !r.contains_key(&ids[0])).await;
+    }
+
+    /// The same for a peer whose last path was a peer relay: Go's untrusted `bestAddr` can be a
+    /// relay address (`endpoint.go:635-652`). Forgetting the path withdraws the route.
+    #[tokio::test]
+    async fn a_lapsed_relay_peer_is_sent_to_its_last_address() {
+        let mut h = Harness::start().await;
+        let untrusted_tid = h
+            .direct
+            .ask(direct::UntrustedTransportId)
+            .await
+            .unwrap()
+            .expect("the loopback underlay socket binds");
+        let peer = disco();
+        let (state, ids) = snapshot(&[peer]);
+        let sock = h.sock().await;
+        sock.confirm_relay_path_for_test(peer, RELAY, 1);
+        let tid = h.tid;
+        h.settle(Some(state), |r| r.get(&ids[0]) == Some(&tid))
+            .await;
+
+        sock.lapse_relay_trust_for_test(&peer);
+        h.settle(None, |r| r.get(&ids[0]) == Some(&untrusted_tid))
+            .await;
+
+        sock.forget_relay_path(&peer);
         h.settle(None, |r| !r.contains_key(&ids[0])).await;
     }
 

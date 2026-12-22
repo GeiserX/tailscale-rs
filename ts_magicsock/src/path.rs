@@ -560,15 +560,12 @@ impl PeerPaths {
     /// the upstream call: "keep bestAddr so that we can still send data while we find a new path".
     /// The addresses are still where the peer is believed to live — control advertised them, or the
     /// peer itself did over an authenticated `CallMeMaybe` — and a disco-key rotation is no evidence
-    /// against them. Note the fork-local limit: [`best_addr`](Self::best_addr) gates on trust, so
-    /// this node does not keep *sending* to the retained best the way Go's `addrForSendLocked`
-    /// dual-sends to an untrusted `bestAddr`; here the retained address is what the immediate
-    /// re-probe targets, and traffic rides DERP for the one round trip it takes to re-confirm.
-    /// (One round trip, not one pinger tick: the caller that invalidates,
-    /// `MagicSock::changed_active_disco`, reports that it did so and `ts_runtime::direct` re-probes
-    /// the peer straight away. Dual-sending is not open to this tree at all — the dataplane routes
-    /// each peer through exactly one underlay transport — so a prompt re-confirmation is the whole
-    /// of what the retention can buy on the data path.)
+    /// against them. [`best_addr`](Self::best_addr) gates on trust, so it no longer returns the
+    /// retained best, but [`untrusted_best_addr`](Self::untrusted_best_addr) does: until the path is
+    /// re-confirmed each packet goes over DERP and to that address, as Go's `addrForSendLocked` does
+    /// (`endpoint.go:635-652`). That takes one round trip, not one pinger tick: the caller that
+    /// invalidates, `MagicSock::changed_active_disco`, reports that it did so and
+    /// `ts_runtime::direct` re-probes the peer straight away.
     ///
     /// Keeping `best` is not bookkeeping, either: [`note_recv_activity`](Self::note_recv_activity)
     /// compares inbound data against the *stored* best, so under control's `silent-disco` attribute
@@ -868,6 +865,12 @@ impl PeerPaths {
             Some(_) => None,
             None => self.best,
         }
+    }
+
+    /// When the best address stops, or stopped, being trusted. `None` if it never was or its trust
+    /// was dropped.
+    pub(crate) fn trust_until(&self) -> Option<Instant> {
+        self.trust_until
     }
 
     /// Drop the pings whose [`PING_TIMEOUT`] has passed by `now`, as Go's per-ping timer does
