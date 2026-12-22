@@ -3916,6 +3916,23 @@ impl Message<PeerRelayForTest> for ControlRunner {
     }
 }
 
+/// Reads the routes in this node's outgoing `Hostinfo`.
+#[cfg(test)]
+pub(crate) struct RoutableIpsForTest;
+
+#[cfg(test)]
+impl Message<RoutableIpsForTest> for ControlRunner {
+    type Reply = Option<Vec<ipnet::IpNet>>;
+
+    async fn handle(
+        &mut self,
+        _msg: RoutableIpsForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.client.routable_ips_for_test()
+    }
+}
+
 /// Run a web-client auth RPC until it completes or `cancel` closes (caller dropped or outer
 /// deadline fired), cancelling the in-flight future so abandoned polls do not leak.
 async fn run_cancellable_web_client<F, S>(
@@ -7957,7 +7974,7 @@ mod forward_control_time_tests {
 }
 
 #[cfg(test)]
-mod status_handoff_tests {
+pub(crate) mod status_handoff_tests {
     //! The runner's own wiring of the node-key handoff, on the real actor with no control behind
     //! it: the `Status` handler, the socket handle the runner takes as it starts, and the keys its
     //! RPCs read. The handoff's rules are tested in `key_handoff` and `first_sync_hold_tests`.
@@ -7971,7 +7988,7 @@ mod status_handoff_tests {
     use crate::key_handoff::tests::{Stack, map_status, persist};
 
     /// A runner over `stack`'s actors and bus, past registration.
-    async fn runner(
+    pub(crate) async fn runner(
         stack: &Stack,
     ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
         let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);

@@ -116,9 +116,17 @@ pub(super) fn answer(request: &Request<String>, config: &crate::Config) -> Optio
         return Some((route.handler)(request, config.cert_cache.as_deref()));
     }
 
-    // State-backed debug routes (Go `ipn/ipnlocal/c2n.go:59,61,63-64`, all registered without a
-    // method). Only served when a runtime has installed `Config::c2n_state`; otherwise they fall
-    // through to `400 unknown c2n path`, matching a Go `ts_omit_debug` build.
+    // App Connector c2n route: always registered and answers 200 {"Domains":null} when no
+    // connector is running (Go v1.106.0 `feature/appconnectors/appconnectors.go:20-37`).
+    if path == "/appconnector/routes" {
+        if method != Method::GET {
+            return None;
+        }
+        tracing::trace!(c2n_request_path = path, "handling c2n appconnector routes");
+        return Some(appconnector_routes(config.c2n_state.as_deref()));
+    }
+
+    // State-backed debug routes.
     let state = config.c2n_state.as_deref()?;
     let response = match path {
         "/debug/prefs" => debug::debug_prefs(state),
@@ -131,10 +139,41 @@ pub(super) fn answer(request: &Request<String>, config: &crate::Config) -> Optio
     Some(response)
 }
 
+/// `GET /appconnector/routes`: Go `handleC2NAppConnectorDomainRoutesGet`
+/// (`feature/appconnectors/appconnectors.go:20-43`, `tailcfg/c2ntypes.go:80-84`).
+///
+/// A domain with no learned addresses marshals as `null` (matching Go's `map[string][]netip.Addr`
+/// where a nil slice marshals to `null`), and when no connector is active `"Domains"` is `null`.
+fn appconnector_routes(state: Option<&dyn crate::C2nState>) -> String {
+    #[derive(serde::Serialize)]
+    struct Response {
+        #[serde(rename = "Domains")]
+        domains: Option<
+            alloc::collections::BTreeMap<
+                alloc::string::String,
+                Option<alloc::vec::Vec<core::net::IpAddr>>,
+            >,
+        >,
+    }
+    let domains = state
+        .and_then(crate::C2nState::app_connector_domain_routes)
+        .map(|map| {
+            map.into_iter()
+                .map(|(k, v)| (k, (!v.is_empty()).then_some(v)))
+                .collect()
+        });
+    let body = serde_json::to_string(&Response { domains })
+        .unwrap_or_else(|_| String::from("{\"Domains\":null}"));
+    format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}\n"
+    )
+}
+
 /// Go takes a snapshot of the registered paths in `ipn/ipnlocal/c2n.go:127-131`.
 /// `cert.go:81` registers the TLS route later, so it never enters the 405 set.
 pub(super) fn in_bad_method_set(path: &str) -> bool {
-    path != TLS_CERT_STATUS && ROUTES.iter().any(|route| route.path == path)
+    path == "/appconnector/routes"
+        || (path != TLS_CERT_STATUS && ROUTES.iter().any(|route| route.path == path))
 }
 
 /// `/debug/metrics` (any method): Go `handleC2NDebugMetrics` (`ipn/ipnlocal/c2n.go:265-272`).
@@ -1115,5 +1154,83 @@ mod tests {
         assert_eq!(json["candidate"]["Domain"], "cand.ts.net");
         assert_eq!(json["candidate"]["CollectServices"], true);
         assert!(json["candidate"]["Peers"].is_null());
+    }
+
+    #[tokio::test]
+    async fn c2n_appconnector_routes_returns_domains_or_null_and_405_on_post() {
+        struct AppCState(Option<alloc::collections::BTreeMap<String, Vec<core::net::IpAddr>>>);
+        impl crate::C2nState for AppCState {
+            fn prefs_json(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn netmap_json(&self) -> Option<serde_json::Value> {
+                None
+            }
+            fn health_json(&self) -> Option<serde_json::Value> {
+                None
+            }
+            fn set_component_debug_logging(&self, _: &str, _: i64) -> Result<(), String> {
+                Ok(())
+            }
+            fn app_connector_domain_routes(
+                &self,
+            ) -> Option<alloc::collections::BTreeMap<String, Vec<core::net::IpAddr>>> {
+                self.0.clone()
+            }
+        }
+
+        // No c2n_state at all -> 200 {"Domains":null} (Go appconnectors.go:31-37).
+        let get_req = ts_http_util::http1::parse_request(
+            b"GET /appconnector/routes HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        let resp = super::super::build_c2n_response(&get_req, &crate::Config::default()).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(json["Domains"].is_null());
+
+        // Inactive app connector -> {"Domains":null}.
+        let cfg_none = crate::Config {
+            c2n_state: Some(std::sync::Arc::new(AppCState(None))),
+            ..Default::default()
+        };
+        let resp = super::super::build_c2n_response(&get_req, &cfg_none).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(json["Domains"].is_null());
+
+        // Active app connector -> {"Domains":{"empty.example":null,"example.com":["192.0.2.10"]}}.
+        let mut domains = alloc::collections::BTreeMap::new();
+        domains.insert("empty.example".to_owned(), Vec::new());
+        domains.insert(
+            "example.com".to_owned(),
+            vec!["192.0.2.10".parse::<core::net::IpAddr>().unwrap()],
+        );
+        let cfg_active = crate::Config {
+            c2n_state: Some(std::sync::Arc::new(AppCState(Some(domains)))),
+            ..Default::default()
+        };
+        let resp = super::super::build_c2n_response(&get_req, &cfg_active).await;
+        let (status, json) = parse_http_json(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(
+            json["Domains"]["empty.example"].is_null(),
+            "domain with no learned addresses must serialize as null (Go map[string][]netip.Addr)"
+        );
+        assert_eq!(
+            json["Domains"]["example.com"],
+            serde_json::json!(["192.0.2.10"])
+        );
+
+        // Non-GET -> 405 Method Not Allowed.
+        let post_req = ts_http_util::http1::parse_request(
+            b"POST /appconnector/routes HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        let resp = super::super::build_c2n_response(&post_req, &cfg_active).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{resp}"
+        );
     }
 }

@@ -1371,29 +1371,32 @@ mod tests {
         #[cfg(not(feature = "acme"))]
         let tls = go_json("{\"Missing\":true}");
         let census: &[(&str, &str)] = &[
-            ("GET /echo", echo),                            // ipn/ipnlocal/c2n.go:45
-            ("POST /logtail/flush", &flush),                // c2n.go:48
-            ("POST /sockstats", &stats),                    // c2n.go:51
-            ("GET /debug/pprof/heap", &heap),               // c2n.go:55
-            ("GET /debug/pprof/allocs", &heap),             // c2n.go:56
-            ("GET /debug/goroutines", unknown),             // c2n.go:58
-            ("GET /debug/prefs", unknown),                  // c2n.go:59
-            ("GET /debug/component-logging", unknown),      // c2n.go:61
-            ("GET /debug/logheap", &heap),                  // c2n.go:62
-            ("GET /debug/netmap", unknown),                 // c2n.go:63
-            ("GET /debug/health", unknown),                 // c2n.go:64
-            ("POST /netfilter-kind", unknown),              // c2n.go:67
-            ("GET /tls-cert-status", &tls),                 // ipn/ipnlocal/cert.go:81
-            ("GET /vip-services", vip),                     // ipn/ipnlocal/serve.go:71
-            ("GET /ssh/usernames", unknown),                // ssh/tailssh/tailssh.go:142
-            ("GET /posture/identity", unknown),             // feature/posture/posture.go:31
-            ("GET /conn25/state", unknown),                 // feature/conn25/conn25.go:93
-            ("GET /appconnector/routes", unknown), // feature/appconnectors/appconnectors.go:20
-            ("GET /debug/rejects", unknown),       // feature/connreject/connreject.go:41
-            ("GET /debug/tka/log", unknown),       // feature/tailnetlock/tailnetlock.go:24
-            ("POST /wol", unknown),                // feature/wakeonlan/wakeonlan.go:31
-            ("GET /update", unknown),              // feature/clientupdate/clientupdate.go:45
-            ("POST /update", unknown),             // feature/clientupdate/clientupdate.go:46
+            ("GET /echo", echo),                       // ipn/ipnlocal/c2n.go:45
+            ("POST /logtail/flush", &flush),           // c2n.go:48
+            ("POST /sockstats", &stats),               // c2n.go:51
+            ("GET /debug/pprof/heap", &heap),          // c2n.go:55
+            ("GET /debug/pprof/allocs", &heap),        // c2n.go:56
+            ("GET /debug/goroutines", unknown),        // c2n.go:58
+            ("GET /debug/prefs", unknown),             // c2n.go:59
+            ("GET /debug/component-logging", unknown), // c2n.go:61
+            ("GET /debug/logheap", &heap),             // c2n.go:62
+            ("GET /debug/netmap", unknown),            // c2n.go:63
+            ("GET /debug/health", unknown),            // c2n.go:64
+            ("POST /netfilter-kind", unknown),         // c2n.go:67
+            ("GET /tls-cert-status", &tls),            // ipn/ipnlocal/cert.go:81
+            ("GET /vip-services", vip),                // ipn/ipnlocal/serve.go:71
+            ("GET /ssh/usernames", unknown),           // ssh/tailssh/tailssh.go:142
+            ("GET /posture/identity", unknown),        // feature/posture/posture.go:31
+            ("GET /conn25/state", unknown),            // feature/conn25/conn25.go:93
+            (
+                "GET /appconnector/routes",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"Domains\":null}\n",
+            ), // feature/appconnectors/appconnectors.go:20-37
+            ("GET /debug/rejects", unknown),           // feature/connreject/connreject.go:41
+            ("GET /debug/tka/log", unknown),           // feature/tailnetlock/tailnetlock.go:24
+            ("POST /wol", unknown),                    // feature/wakeonlan/wakeonlan.go:31
+            ("GET /update", unknown),                  // feature/clientupdate/clientupdate.go:45
+            ("POST /update", unknown),                 // feature/clientupdate/clientupdate.go:46
             ("GET /remoteapi/localapi/v0/status", unknown), // feature/remoteconfig, no LocalAPI here
         ];
         for (line, expected) in census {

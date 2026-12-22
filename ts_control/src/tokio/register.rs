@@ -275,12 +275,9 @@ pub(super) fn register_hostinfo<'a>(
         wire_ingress: config.wire_ingress && !ingress_enabled,
         ingress_enabled,
         peer_relay: carried.current_peer_relay(config),
-        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
-        // connector (`b.appConnector != nil`). This engine has no app connector (classic or
-        // conn25), so register never advertises `true` and always sends explicit `false` (Go's
-        // `.Set(false)` is a non-empty `opt.Bool` that marshals to `AppConnector:false`, not
-        // omitted). `Config::validate` rejects `advertise_app_connector = true` before connecting.
-        app_connector: Some(false),
+        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` unconditionally
+        // (explicit `true`/`false`, never omitted).
+        app_connector: Some(config.advertise_app_connector),
         // Auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `hi.AllowsUpdate`): the node
         // accepts admin-console remote update triggers. This fork runs no updater; advertise only.
         allows_update: config.auto_update_apply == Some(true),

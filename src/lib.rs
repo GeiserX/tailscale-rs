@@ -3368,7 +3368,7 @@ mod tests {
     /// re-runs itself in a child process that has the opt-in set. The parent test process keeps
     /// its own environment untouched, since other tests run in parallel with it.
     #[test]
-    fn device_new_rejects_advertise_app_connector_before_control() {
+    fn device_new_rejects_an_app_connector_without_a_peerapi_port_before_control() {
         const CHILD: &str = "TS_RS_TEST_APP_CONNECTOR_CHILD";
         if std::env::var_os(CHILD).is_some() {
             tokio::runtime::Builder::new_current_thread()
@@ -3381,7 +3381,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "tests::device_new_rejects_advertise_app_connector_before_control",
+                "tests::device_new_rejects_an_app_connector_without_a_peerapi_port_before_control",
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -3440,6 +3440,26 @@ mod tests {
             0,
             "control was never dialled"
         );
+    }
+
+    #[test]
+    fn app_connector_config_passes_validation_into_control_config() {
+        let missing_peerapi = Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            missing_peerapi.validate(),
+            Err(ts_control::ConfigError::AppConnectorUnsupported)
+        );
+        let config = Config {
+            advertise_app_connector: true,
+            peerapi_port: Some(41234),
+            ..Default::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
+        let control: ts_control::Config = (&config).into();
+        assert!(control.advertise_app_connector);
     }
 
     /// A minimal peer record with a usable IPv4 peerAPI — the shape [`Device::peer_by_name`] and

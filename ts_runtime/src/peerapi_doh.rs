@@ -100,7 +100,8 @@ use ts_packetfilter::FilterExt;
 
 use crate::{
     dns_forward_encrypted::{
-        Attempt, DialTarget, DialTransport, LivePlan, QuestionPlan, Server, plan_scheduled_upstreams,
+        Attempt, DialTarget, DialTransport, LivePlan, QuestionPlan, ScheduledUpstream, Server,
+        UpstreamTarget, plan_scheduled_upstreams,
     },
     magic_dns::{
         ClientTransport, Decision, DnsView, RecursivePlan, cap_doh_response, decide,
@@ -340,7 +341,8 @@ pub(crate) async fn handle_conn(
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     forward_exit_egress: bool,
-    host_resolver_rx: &watch::Receiver<Option<SocketAddr>>,
+    host_resolver: &PeerDnsResolver,
+    app_connector: Option<&crate::app_connector::AppConnector>,
 ) -> std::io::Result<()> {
     let request = match read_request(&mut stream, seed, header_end).await? {
         Some(r) => r,
@@ -360,6 +362,7 @@ pub(crate) async fn handle_conn(
         DohRequest::Query(bytes) => bytes,
     };
 
+    let learns = app_connector.map(|connector| (connector, connector.generation()));
     let view = view_rx.borrow().clone();
     // Both `borrow()` guards are dropped at the end of their own `let` — a `watch::Ref` is not
     // `Send`, and this task is spawned.
@@ -376,16 +379,86 @@ pub(crate) async fn handle_conn(
         return write_status(&mut stream, "403 Forbidden").await;
     }
 
-    // Sample the exit-node host resolver per request (after headers/body arrive and right before
-    // resolving), dropping the watch borrow before any upstream I/O so `set_exit_node_dns(None)`
-    // takes effect for requests sent on already-accepted connections.
-    let host_resolver = *host_resolver_rx.borrow();
+    // Sample the host resolver per request (after headers/body arrive and right before resolving),
+    // so that a change takes effect for requests sent on already-accepted connections.
+    let host_resolver = host_resolver.current();
+    // An App Connector also answers recursive DNS for authorized peers (Go
+    // `ipn/ipnlocal/peerapi.go:827`, `OfferingExitNode() || OfferingAppConnector()`).
+    let allow_recursive = forward_exit_egress || app_connector.is_some();
     let asked = query.clone();
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
-        server_plan(now, &asked, forward_exit_egress, host_resolver)
+        server_plan(now, &asked, allow_recursive, host_resolver)
     });
-    let response = resolve(&plan, &query, channel, forward_exit_egress, host_resolver).await;
+    let response = resolve(&plan, &query, channel, allow_recursive, host_resolver).await;
+    // Go `ipn/ipnlocal/peerapi.go:914-920`: the peer gets the answer also when we cannot read it.
+    if let Some((connector, asked)) = learns
+        && let Err(e) = connector.observe_dns_response(asked, &response)
+    {
+        tracing::debug!(error = %e, "app connector could not read a DNS answer");
+    }
     write_dns_response(&mut stream, &response).await
+}
+
+/// Where Go's `stubResolverForOS` reads the resolver of the host.
+pub(crate) const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The host resolver for peerAPI DoH, read again for each query.
+#[derive(Clone)]
+pub(crate) struct PeerDnsResolver {
+    /// The live [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
+    explicit: watch::Receiver<Option<SocketAddr>>,
+    /// The `resolv.conf` to use while `explicit` is unset.
+    system: Option<Arc<std::path::Path>>,
+}
+
+impl From<watch::Receiver<Option<SocketAddr>>> for PeerDnsResolver {
+    fn from(explicit: watch::Receiver<Option<SocketAddr>>) -> Self {
+        Self {
+            explicit,
+            system: None,
+        }
+    }
+}
+
+impl PeerDnsResolver {
+    pub(crate) fn with_system(
+        explicit: watch::Receiver<Option<SocketAddr>>,
+        resolv_conf: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            explicit,
+            system: Some(resolv_conf.into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn system_file(&self) -> Option<&std::path::Path> {
+        self.system.as_deref()
+    }
+
+    /// The resolver to use now. `None` leaves the query to the tailnet's resolvers.
+    pub(crate) fn current(&self) -> Option<SocketAddr> {
+        let explicit = *self.explicit.borrow();
+        explicit.or_else(|| {
+            let contents = std::fs::read_to_string(self.system.as_deref()?).ok()?;
+            parse_resolv_conf_nameserver(&contents)
+        })
+    }
+}
+
+/// The first nameserver in the contents of a `resolv.conf`, as Go picks it (v1.106.0
+/// `net/dns/resolver/tsdns.go:533-553`, `723-755`). `None` when that is the MagicDNS address: the
+/// query would come back to this node, so the tailnet's resolvers take it.
+fn parse_resolv_conf_nameserver(contents: &str) -> Option<SocketAddr> {
+    let ip = contents.lines().find_map(|line| {
+        let line = line.split(['#', ';']).next()?;
+        let mut words = line.split_whitespace();
+        (words.next() == Some("nameserver")).then_some(())?;
+        words.next()?.parse::<std::net::IpAddr>().ok()
+    })?;
+    let magic_dns = ["100.100.100.100", "fd7a:115c:a1e0::53"];
+    let is_magic_dns = magic_dns.iter().any(|m| m.parse() == Ok(ip));
+    (!is_magic_dns).then(|| SocketAddr::new(ip, 53))
 }
 
 /// Go `packet.TCPSyn`: the SYN bit of a TCP flags byte. `CheckTCP` builds its probe packet with
@@ -512,7 +585,15 @@ async fn resolve(
             servfail,
         } if host_resolver.is_some() => {
             for upstream in upstreams {
-                if let Some(resp) = host_forward(upstream, &query).await {
+                let attempt = Attempt {
+                    server: Server::HostResolver,
+                    to: DialTarget {
+                        addr: upstream,
+                        transport: DialTransport::Host,
+                    },
+                };
+                let ask = host_forward(upstream, &query);
+                if let Some(resp) = plan.run(attempt, ask).await.flatten() {
                     return resp;
                 }
             }
@@ -604,7 +685,7 @@ enum ServerDecision {
     Reply(Vec<u8>),
     Forward {
         upstreams: Vec<SocketAddr>,
-        scheduled: Vec<crate::dns_forward_encrypted::ScheduledUpstream>,
+        scheduled: Vec<ScheduledUpstream>,
         query: Vec<u8>,
         /// Fallback response if every upstream fails — a SERVFAIL, carried over from the shared
         /// [`Decision::Forward`]: an off-tailnet name the exit-node DoH server couldn't forward is a
@@ -613,7 +694,8 @@ enum ServerDecision {
     },
 }
 
-/// What this node does now with a peer's question that it sends to the tailnet's resolvers.
+/// What this node does now with a peer's question: the resolvers it asks. A withdrawn tunnel has
+/// none. The exit node that this node uses itself does not count for its host's resolver.
 fn server_plan(
     view: &DnsView,
     query: &[u8],
@@ -622,13 +704,21 @@ fn server_plan(
 ) -> QuestionPlan {
     let scheduled = match server_decide(view, query, forward_exit_egress, host_resolver) {
         ServerDecision::Forward { scheduled, .. }
-            if !view.withdrawn && view.exit_node_is_current() =>
+            if !view.withdrawn && (host_resolver.is_some() || view.exit_node_is_current()) =>
         {
             scheduled
         }
         _ => Vec::new(),
     };
     (RecursivePlan::Udp(Vec::new()), scheduled)
+}
+
+/// `resolver` of this host, as the plan of a question names it.
+fn on_host(resolver: SocketAddr) -> ScheduledUpstream {
+    ScheduledUpstream {
+        target: UpstreamTarget::Udp(resolver),
+        start_delay: Duration::ZERO,
+    }
 }
 
 /// RCODE 2. [`decide`] answers it only for an off-tailnet name it has no upstream for.
@@ -698,7 +788,7 @@ fn server_decide(
         {
             ServerDecision::Forward {
                 upstreams: host_resolver.into_iter().collect(),
-                scheduled: Vec::new(),
+                scheduled: host_resolver.map(on_host).into_iter().collect(),
                 query: query.to_vec(),
                 servfail: resp,
             }
@@ -723,7 +813,7 @@ fn server_decide(
             // dialled from a host socket it would reach whatever holds `10.0.0.53` on the exit
             // host's LAN.
             let (upstreams, scheduled) = match host_resolver {
-                Some(resolver) => (vec![resolver], Vec::new()),
+                Some(resolver) => (vec![resolver], vec![on_host(resolver)]),
                 // This node's own names go to the DNS proxy of its exit node, so there is no
                 // upstream. This server resolves by itself: it takes the tailnet's resolvers.
                 None if recursive && scheduled.is_empty() => {
@@ -1253,15 +1343,14 @@ mod tests {
 
         let (netstack, _pipe) = netstack::piped(netstack::netcore::Config::default());
         let view = Arc::new(view_with_dead_tailnet_resolver());
-        let plan = LivePlan::new(
-            view.clone(),
-            tokio::sync::watch::channel(view).1,
-            query.to_vec(),
-        );
+        let asked = query.to_vec();
+        let plan = LivePlan::replanned_by(view.clone(), watch::channel(view).1, move |now| {
+            server_plan(now, &asked, true, Some(host))
+        });
         resolve(&plan, query, &netstack.command_channel(), true, Some(host)).await
     }
 
-    /// What this node would no longer send to a tailnet resolver for a peer, it does not.
+    /// What this node would no longer send to a resolver for a peer, it does not.
     #[test]
     fn a_peers_question_is_planned_again_by_the_rules_of_the_server() {
         let query = query_for(0x50, &["example", "com"]);
@@ -1270,11 +1359,19 @@ mod tests {
             |view: &DnsView, egress, host| server_plan(view, &query, egress, host).1.len();
         let mut view = view_with_dead_tailnet_resolver();
         assert_eq!(planned(&view, true, None), 1);
-        assert_eq!(planned(&view, true, host), 0, "the resolver of this host");
-        assert_eq!(planned(&view, false, None), 0, "no egress for peers");
-        view.withdrawn = true;
-        assert_eq!(planned(&view, true, None), 0, "withdrawn");
-        view.withdrawn = false;
+        assert_eq!(planned(&view, true, host), 1, "the resolver of this host");
+        for host in [None, host] {
+            assert_eq!(planned(&view, false, host), 0, "no egress for peers");
+            view.withdrawn = true;
+            assert_eq!(planned(&view, true, host), 0, "withdrawn");
+            view.withdrawn = false;
+        }
+        // The user has just selected an exit node for this node's own traffic.
+        let selected = ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("x".into()));
+        view.live_exit_node = Some(watch::channel(Some(selected)).1);
+        assert_eq!(planned(&view, true, None), 0, "the view is not there yet");
+        assert_eq!(planned(&view, true, host), 1, "the resolver of this host");
+        view.live_exit_node = None;
         view.cfg.resolvers.clear();
         assert_eq!(planned(&view, true, None), 0, "no resolver");
     }
@@ -1973,6 +2070,297 @@ mod tests {
                     return;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn resolv_conf_gives_its_first_nameserver_unless_it_is_magic_dns() {
+        for (conf, expected) in [
+            (
+                "# comment\nsearch example\nnameserver 192.0.2.8 # inline\nnameserver 192.0.2.1\n",
+                Some("192.0.2.8:53"),
+            ),
+            (
+                "nameserver fe80::1%en0\nnameserver 2001:db8::1",
+                Some("[2001:db8::1]:53"),
+            ),
+            ("nameserver 100.100.100.100\nnameserver 192.0.2.1\n", None),
+            ("nameserver fd7a:115c:a1e0::53\n", None),
+            ("", None),
+        ] {
+            let expected = expected.map(|a| a.parse().unwrap());
+            assert_eq!(parse_resolv_conf_nameserver(conf), expected, "{conf:?}");
+        }
+    }
+
+    #[test]
+    fn the_system_resolver_is_read_for_each_query_and_gives_way_to_the_explicit_one() {
+        let path = std::env::temp_dir().join(format!("ts-resolv-test-{}", std::process::id()));
+        let (explicit, explicit_rx) = watch::channel(None);
+        let resolver = PeerDnsResolver::with_system(explicit_rx, path.clone());
+        let addr = |a: &str| Some(a.parse::<SocketAddr>().unwrap());
+
+        assert_eq!(resolver.current(), None, "no file");
+        std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
+        assert_eq!(resolver.current(), addr("192.0.2.1:53"));
+        std::fs::write(&path, "nameserver 192.0.2.2\n").unwrap();
+        assert_eq!(resolver.current(), addr("192.0.2.2:53"));
+        explicit.send_replace(addr("192.0.2.3:53"));
+        assert_eq!(resolver.current(), addr("192.0.2.3:53"));
+        explicit.send_replace(None);
+        assert_eq!(resolver.current(), addr("192.0.2.2:53"));
+        drop(std::fs::remove_file(&path));
+    }
+
+    /// A peer's questions to this server over a netstack pair: `100.64.0.1` is a peer that the packet
+    /// filter lets out to the internet, any other source is unknown. The tailnet has no resolvers.
+    struct PeerDns {
+        listener: netstack::netsock::TcpListener,
+        server: Channel,
+        client: Channel,
+        view_tx: watch::Sender<Arc<DnsView>>,
+        filter: LiveFilterRx,
+        _filter_tx: watch::Sender<Option<crate::packetfilter::PacketFilterState>>,
+        _netstacks: tokio::task::JoinSet<()>,
+    }
+
+    const DOH_ADDR: &str = "100.64.0.2:41234";
+    const DOH_PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+
+    impl PeerDns {
+        async fn start() -> Self {
+            use netstack::{HasChannel, netcore::NetstackControl};
+
+            let (mut server_ns, mut client_ns) = netstack::piped_pair(Default::default());
+            let (server, client) = (server_ns.command_channel(), client_ns.command_channel());
+            let mut netstacks = tokio::task::JoinSet::new();
+            netstacks.spawn(async move { server_ns.run_tokio().await });
+            netstacks.spawn(async move { client_ns.run_tokio().await });
+            let addr: SocketAddr = DOH_ADDR.parse().unwrap();
+            server.set_ips([addr.ip()]).await.unwrap();
+            let unknown = Ipv4Addr::new(100, 64, 0, 99);
+            client
+                .set_ips([DOH_PEER.into(), unknown.into()])
+                .await
+                .unwrap();
+            let internet = filter_of(vec![tcp_rule("100.64.0.1/32", "0.0.0.0/0", 0..=65535)]);
+            let (filter_tx, filter) =
+                watch::channel(Some(crate::packetfilter::PacketFilterState(internet)));
+            Self {
+                listener: server.tcp_listen(addr).await.unwrap(),
+                server,
+                client,
+                view_tx: watch::channel(Arc::new(view_with_peer())).0,
+                filter,
+                _filter_tx: filter_tx,
+                _netstacks: netstacks,
+            }
+        }
+
+        /// The HTTP response to `src` for the A record of `app.example.com`. `forward_exit_egress`
+        /// is off, and `resolver` is the resolver of this host.
+        async fn ask(
+            &self,
+            src: Ipv4Addr,
+            resolver: SocketAddr,
+            connector: Option<&crate::app_connector::AppConnector>,
+        ) -> Vec<u8> {
+            let query = query_for(0x77, &["app", "example", "com"]);
+            let ask = async {
+                let mut stream = self
+                    .client
+                    .tcp_connect((src, 0).into(), DOH_ADDR.parse().unwrap())
+                    .await
+                    .unwrap();
+                let head = format!(
+                    "POST /dns-query HTTP/1.1\r\nHost: {DOH_ADDR}\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                    query.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&query).await.unwrap();
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).await.unwrap();
+                response
+            };
+            let serve = async {
+                let mut stream = self.listener.accept().await.unwrap();
+                let mut seed = Vec::new();
+                let header_end = loop {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the request has a header");
+                    seed.extend_from_slice(&buf[..n]);
+                    if let Some(end) = find_header_end(&seed) {
+                        break end;
+                    }
+                };
+                let resolver = watch::channel(Some(resolver)).1.into();
+                let view_rx = self.view_tx.subscribe();
+                handle_conn(
+                    stream,
+                    seed,
+                    header_end,
+                    &self.server,
+                    &view_rx,
+                    &self.filter,
+                    false,
+                    &resolver,
+                    connector,
+                )
+                .await
+                .unwrap();
+            };
+            let (response, ()) =
+                timeout(Duration::from_secs(10), async { tokio::join!(ask, serve) })
+                    .await
+                    .expect("the server answers");
+            response
+        }
+    }
+
+    fn doh_rcode(response: &[u8]) -> u8 {
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(response)
+        );
+        response[find_header_end(response).unwrap() + 3] & 0x0F
+    }
+
+    /// The answer of this host's resolver to `query`: `192.0.2.77`.
+    fn answer_77(query: &[u8]) -> Vec<u8> {
+        let q = decode_query(query).unwrap();
+        encode_response_with_query_flags(
+            u16::from_be_bytes([query[2], query[3]]),
+            q.id,
+            &q.question,
+            Rcode::NoError,
+            &[ts_dns_wire::RData::A([192, 0, 2, 77])],
+            None,
+        )
+    }
+
+    /// A resolver on loopback that calls `before` with each question, then gives [`answer_77`].
+    async fn host_resolver(
+        before: impl Fn() + Send + 'static,
+    ) -> (SocketAddr, tokio::task::JoinSet<()>) {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                before();
+                drop(udp.send_to(&answer_77(&buf[..n]), from).await);
+            }
+        });
+        (addr, task)
+    }
+
+    /// With `forward_exit_egress` off, an App Connector resolves a peer's name with this host's
+    /// resolver and learns the address. An unknown source gets 403 and teaches nothing. Without a
+    /// connector the name is refused.
+    #[tokio::test]
+    async fn an_app_connector_resolves_for_an_authorized_peer_and_learns() {
+        let dns = PeerDns::start().await;
+        let (resolver, _task) = host_resolver(|| {}).await;
+        let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
+
+        let unknown = Ipv4Addr::new(100, 64, 0, 99);
+        let response = dns.ask(unknown, resolver, Some(&connector)).await;
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        assert!(connector.routes(&[]).is_empty());
+
+        let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
+        assert_eq!(doh_rcode(&response), 0);
+        let learned = vec!["192.0.2.77/32".parse::<ipnet::IpNet>().unwrap()];
+        assert_eq!(connector.routes(&[]), learned);
+
+        let response = dns.ask(DOH_PEER, resolver, None).await;
+        assert_eq!(doh_rcode(&response), 5, "REFUSED");
+    }
+
+    /// The resolver of this host gets nothing more once the tunnel is withdrawn: neither the retry
+    /// over TCP nor a new question. The peer gets SERVFAIL and nothing is learned.
+    #[tokio::test]
+    async fn a_withdrawn_view_ends_a_peers_query_to_the_host_resolver() {
+        let dns = PeerDns::start().await;
+        let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
+        for withdraw in [false, true] {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let resolver = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(resolver).await.unwrap();
+            let (retried_tx, mut retried) = tokio::sync::mpsc::unbounded_channel();
+            let mut tasks = tokio::task::JoinSet::new();
+            let view_tx = dns.view_tx.clone();
+            tasks.spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                    if withdraw {
+                        view_tx.send_modify(|view| Arc::make_mut(view).withdrawn = true);
+                    }
+                    let mut truncated = answer_77(&buf[..n]);
+                    truncated[2] |= 0x02;
+                    drop(udp.send_to(&truncated, from).await);
+                }
+            });
+            tasks.spawn(async move {
+                while let Ok((mut stream, _)) = tcp.accept().await {
+                    let len = stream.read_u16().await.unwrap();
+                    let mut query = vec![0; len.into()];
+                    stream.read_exact(&mut query).await.unwrap();
+                    retried_tx.send(()).ok();
+                    let answer = answer_77(&query);
+                    stream.write_u16(answer.len() as u16).await.unwrap();
+                    stream.write_all(&answer).await.unwrap();
+                }
+            });
+
+            let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
+            assert_eq!(retried.try_recv().is_ok(), !withdraw, "withdraw {withdraw}");
+            assert_eq!(doh_rcode(&response), if withdraw { 2 } else { 0 });
+            assert_eq!(connector.routes(&[]).is_empty(), withdraw);
+            connector.forget_learned();
+        }
+
+        // The view is still withdrawn. The resolver would answer, so SERVFAIL alone shows it too.
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        let (resolver, _task) = host_resolver(move || asked_tx.send(()).unwrap()).await;
+        let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
+        assert!(asked.try_recv().is_err(), "asked while withdrawn");
+        assert_eq!(doh_rcode(&response), 2, "SERVFAIL");
+    }
+
+    /// An answer counts only for the session and the configuration that its question started with,
+    /// also when the later ones name the same domain.
+    #[tokio::test]
+    async fn an_answer_from_before_a_logout_or_a_new_configuration_is_not_learned() {
+        use crate::app_connector::tests::{configure, connector};
+
+        type Change = fn(&crate::app_connector::AppConnector);
+        let cases: [(&str, bool, Change); 4] = [
+            ("the same map again", true, |ac| {
+                configure(ac, &["app.example.com"], &[]);
+            }),
+            ("logout and login", false, |ac| {
+                ac.reset();
+                configure(ac, &["app.example.com"], &[]);
+            }),
+            ("a new configuration", false, |ac| {
+                configure(ac, &["app.example.com", "other.example"], &[]);
+            }),
+            ("an edit of the user's routes", false, |ac| {
+                ac.forget_learned();
+            }),
+        ];
+        let dns = PeerDns::start().await;
+        for (case, learns, change) in cases {
+            let connector = Arc::new(connector(&["app.example.com"], &[]));
+            let changed = connector.clone();
+            let (resolver, _task) = host_resolver(move || change(&changed)).await;
+            let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
+            assert_eq!(doh_rcode(&response), 0, "{case}: the peer has its answer");
+            assert_eq!(!connector.routes(&[]).is_empty(), learns, "{case}");
         }
     }
 }

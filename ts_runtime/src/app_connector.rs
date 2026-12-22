@@ -1,0 +1,1200 @@
+//! Subnet-mode App Connector, after Go v1.106.0 `appc/appconnector.go`, `appc/observe.go`,
+//! `types/appctype/appconnector.go` and `ipn/ipnlocal/local.go` (`reconfigAppConnectorLocked`,
+//! `readvertiseAppConnectorRoutes`, `AdvertiseRoute`).
+//!
+//! Control configures the connector through the `"tailscale.com/app-connectors"` node capability:
+//! routes to advertise, and exact or wildcard (`*.suffix`) domains. The connector reads the DNS
+//! answers that this node gives to its peers over peerAPI `/dns-query`, and remembers the addresses
+//! of those domains.
+//!
+//! [`AppConnector::routes`] derives the routes to advertise from that state. The runtime keeps them
+//! apart from the user's own `AdvertiseRoutes` and advertises the union. Go writes both into one
+//! preference and patches it with additions and removals, so it cannot tell them apart later.
+//!
+//! The learned addresses live in memory only. Control can ask a node to save them
+//! (`store-appc-routes`, Go `ipn/ipnlocal/local.go:9118-9160`); this one does not, so after a restart
+//! the next lookups of the peers bring them back.
+//!
+//! This engine advertises IPv4 only, so IPv6 routes and `AAAA` answers are skipped.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+/// Node capability name carrying App Connector configuration in `Node.CapMap`
+/// (Go v1.106.0 `ipn/ipnlocal/local.go:6302`).
+pub(crate) const APP_CONNECTORS_CAP: &str = "tailscale.com/app-connectors";
+
+/// Maximum DNS wire message size accepted by [`AppConnector::observe_dns_response`] (RFC 1035).
+const MAX_DNS_MESSAGE_BYTES: usize = u16::MAX as usize;
+/// Maximum number of answer RRs inspected per DNS message.
+const MAX_ANSWER_RRS: usize = 512;
+/// Maximum DNS compression pointer hops allowed while decoding a single name.
+const MAX_POINTER_HOPS: usize = 16;
+/// Maximum decoded wire name length (RFC 1035 §2.3.4).
+const MAX_DNS_NAME_LEN: usize = 255;
+/// How long no DNS answer may have named an entry before a full connector may drop it. A peer can
+/// hold a connection open for hours without asking for the name again.
+const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Shortest time between two log lines about addresses that were not learned.
+const REFUSED_LOG_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+/// One entry in `"tailscale.com/app-connectors"` node capability JSON
+/// (Go v1.106.0 `types/appctype/appconnector.go:63-81`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AppConnectorAttr {
+    /// Human-readable name of this collection of domains.
+    #[serde(default)]
+    pub name: String,
+    /// Domains serviced by the connector (`example.com` or `*.example.com`).
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Predetermined routes to advertise directly.
+    #[serde(default)]
+    pub routes: Vec<IpNet>,
+    /// `"*"` or `"tag:<name>"` selectors identifying which connectors serve this entry.
+    #[serde(default)]
+    pub connectors: Vec<String>,
+    /// Mode of operation (`""` or `"subnet"` -> subnet mode; `"magicip"` -> conn25, skipped here).
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Errors returned when parsing a DNS wire response in [`AppConnector::observe_dns_response`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ObserveError {
+    /// Packet is shorter than the 12-byte DNS header or exceeds 65,535 bytes.
+    #[error("invalid DNS message length")]
+    InvalidLength,
+    /// Packet header, question, or answer section is truncated or malformed.
+    #[error("malformed DNS wire message")]
+    Malformed,
+}
+
+/// Whether `ipp` is permitted as an auto-advertised App Connector route.
+///
+/// Ported verbatim from Go v1.106.0 `ipn/ipnlocal/local.go:9164-9190` (`allowedAutoRoute`):
+/// - Rejects prefixes with host bits set (`ipp != ipp.trunc()`, `local.go:9038-9041`).
+/// - Rejects `::1`, `::`, `0.0.0.0` as `ipp.addr()`.
+/// - Rejects prefixes overlapping `127.0.0.0/8`, `224.0.0.0/4`, or `ff00::/8`.
+pub(crate) fn allowed_auto_route(ipp: IpNet) -> bool {
+    if ipp != ipp.trunc() {
+        return false;
+    }
+    let addr = ipp.addr();
+    if addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        || addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        || addr == IpAddr::V6(Ipv6Addr::LOCALHOST)
+    {
+        return false;
+    }
+    let disallowed_v4: [ipnet::Ipv4Net; 2] = [
+        ipnet::Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).expect("valid"),
+        ipnet::Ipv4Net::new(Ipv4Addr::new(224, 0, 0, 0), 4).expect("valid"),
+    ];
+    let disallowed_v6 =
+        ipnet::Ipv6Net::new(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8).expect("valid");
+    match ipp {
+        IpNet::V4(v4) => !disallowed_v4.iter().any(|d| prefixes_overlap_v4(*d, v4)),
+        IpNet::V6(v6) => !prefixes_overlap_v6(disallowed_v6, v6),
+    }
+}
+
+fn prefixes_overlap_v4(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+fn prefixes_overlap_v6(a: ipnet::Ipv6Net, b: ipnet::Ipv6Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
+/// Extract the subnet-mode App Connector `(domains, routes)` targeting `self_node` from its
+/// `cap_map` and `tags`, matching Go v1.106.0 `ipn/ipnlocal/local.go:6331-6362`
+/// (`reconfigAppConnectorLocked`).
+pub(crate) fn extract_config_from_self_node(
+    self_node: &ts_control::Node,
+) -> Result<(Vec<String>, Vec<IpNet>), serde_json::Error> {
+    let Some(raw_entries) = self_node.cap_map.get(APP_CONNECTORS_CAP) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    let mut domains = Vec::new();
+    let mut routes = Vec::new();
+
+    for raw in raw_entries {
+        let attr: AppConnectorAttr = serde_json::from_str(raw)?;
+        // Go local.go:6350: skip non-subnet modes (e.g. conn25 "magicip").
+        if !attr.mode.is_empty() && attr.mode != "subnet" {
+            continue;
+        }
+        let matches_self = attr.connectors.iter().any(|c| c == "*")
+            || self_node
+                .tags
+                .iter()
+                .any(|tag| attr.connectors.iter().any(|c| c == tag));
+        if matches_self {
+            domains.extend(attr.domains);
+            routes.extend(attr.routes);
+        }
+    }
+
+    domains.sort();
+    domains.dedup();
+    routes.sort_by_key(|p| (p.addr(), p.prefix_len()));
+    routes.dedup();
+    Ok((domains, routes))
+}
+
+/// Bounds on what peers can make the connector remember. Go has none.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    domains: usize,
+    addrs: usize,
+    addrs_per_domain: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            domains: 4096,
+            addrs: 16_384,
+            addrs_per_domain: 1024,
+        }
+    }
+}
+
+struct Domain {
+    last_answer: Instant,
+    /// Learned addresses, with the last answer that held each. Only a domain that control names
+    /// itself can be empty.
+    addrs: BTreeMap<IpAddr, Instant>,
+}
+
+/// What control configured. Names are lowercase and have no trailing dot.
+#[derive(Default, PartialEq, Eq)]
+struct Configuration {
+    domains: BTreeSet<String>,
+    /// Suffixes without the leading `*.`.
+    wildcards: Vec<String>,
+    routes: Vec<IpNet>,
+}
+
+impl Configuration {
+    fn new(domains: Vec<String>, mut routes: Vec<IpNet>) -> Self {
+        routes.retain(|r| matches!(r, IpNet::V4(_)));
+        let mut config = Self {
+            routes,
+            ..Self::default()
+        };
+        for raw in domains {
+            let name = raw.strip_suffix('.').unwrap_or(&raw).to_ascii_lowercase();
+            match name.strip_prefix("*.") {
+                Some("") => {}
+                Some(suffix) => config.wildcards.push(suffix.to_owned()),
+                None if name.is_empty() => {}
+                None => {
+                    config.domains.insert(name);
+                }
+            }
+        }
+        config
+    }
+
+    fn wildcard_covers(&self, name: &str) -> bool {
+        self.wildcards.iter().any(|w| is_subdomain(name, w))
+    }
+}
+
+/// Names the state that a question started with ([`AppConnector::generation`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Generation(u64);
+
+#[derive(Default)]
+struct State {
+    /// Counts the new configurations and the edits of the user's routes.
+    generation: Generation,
+    config: Configuration,
+    /// By name, as in [`Configuration`].
+    domains: BTreeMap<String, Domain>,
+    /// Number of addresses in `domains`.
+    total_addrs: usize,
+    /// While the table is full, no domain or address is idle before these times.
+    next_idle_domain: Option<Instant>,
+    next_idle_addr: Option<Instant>,
+    /// Addresses not learned since the last log line, and the time of that line.
+    refused: u64,
+    refused_logged: Option<Instant>,
+}
+
+impl State {
+    /// Replace control's configuration. Domains that no longer match lose their addresses.
+    fn configure(&mut self, config: Configuration, now: Instant) {
+        if self.config == config {
+            return;
+        }
+        self.config = config;
+        self.next_generation();
+        let config = &self.config;
+        self.domains.retain(|name, domain| {
+            config.domains.contains(name)
+                || (config.wildcard_covers(name) && !domain.addrs.is_empty())
+        });
+        for name in &config.domains {
+            self.domains.entry(name.clone()).or_insert_with(|| Domain {
+                last_answer: now,
+                addrs: BTreeMap::new(),
+            });
+        }
+        self.total_addrs = self.domains.values().map(|d| d.addrs.len()).sum();
+        self.next_idle_domain = None;
+    }
+
+    fn next_generation(&mut self) {
+        self.generation.0 += 1;
+    }
+
+    /// Follow `cname_chain` from `start` to the first name that a configured domain covers
+    /// (Go v1.106.0 `appc/appconnector.go:445-471`, `findRoutedDomainLocked`).
+    fn routed_domain(&self, start: &str, cname_chain: &HashMap<String, String>) -> Option<String> {
+        let mut name = start;
+        let mut seen = HashSet::new();
+        while seen.insert(name) {
+            if self.domains.contains_key(name) || self.config.wildcard_covers(name) {
+                return Some(name.to_owned());
+            }
+            name = cname_chain.get(name)?;
+        }
+        None
+    }
+
+    /// Remember that an answer gave `addr` for `name`. Returns whether the addresses changed.
+    ///
+    /// At a limit, only an idle entry makes room. With none, the new address is not learned: to
+    /// drop an entry in use would cut the peers that use it, and let one peer do that to others.
+    fn learn(&mut self, name: &str, addr: IpAddr, now: Instant, limits: Limits) -> bool {
+        let known = self.domains.get_mut(name).map(|d| &mut d.addrs);
+        let known_addrs = known.as_ref().map(|addrs| addrs.len());
+        if let Some(last_answer) = known.and_then(|addrs| addrs.get_mut(&addr)) {
+            *last_answer = now;
+            return false;
+        }
+        // One entry always makes enough room: a dropped domain also frees at least one address, and
+        // an address of a full domain counts for the total too.
+        let room = if known_addrs.is_none() && self.domains.len() >= limits.domains {
+            self.evict_domain(now)
+        } else if known_addrs.is_some_and(|known| known >= limits.addrs_per_domain) {
+            self.evict_addr_of(name, now)
+        } else {
+            self.total_addrs < limits.addrs || self.evict_addr(now)
+        };
+        if !room {
+            self.refuse(now);
+            return false;
+        }
+        let domain = self
+            .domains
+            .entry(name.to_owned())
+            .or_insert_with(|| Domain {
+                last_answer: now,
+                addrs: BTreeMap::new(),
+            });
+        domain.addrs.insert(addr, now);
+        self.total_addrs += 1;
+        true
+    }
+
+    /// Drop the oldest address of `name` if it is idle, and with its last address a domain that
+    /// control does not name itself.
+    fn evict_addr_of(&mut self, name: &str, now: Instant) -> bool {
+        let Some(domain) = self.domains.get_mut(name) else {
+            return false;
+        };
+        let oldest = domain.addrs.iter().map(|(addr, at)| (*at, *addr)).min();
+        let Some((_, addr)) = oldest.filter(|(at, _)| now >= *at + IDLE) else {
+            return false;
+        };
+        domain.addrs.remove(&addr);
+        self.total_addrs -= 1;
+        if domain.addrs.is_empty() && !self.config.domains.contains(name) {
+            self.domains.remove(name);
+        }
+        true
+    }
+
+    fn evict_addr(&mut self, now: Instant) -> bool {
+        if self.next_idle_addr.is_some_and(|at| now < at) {
+            return false;
+        }
+        let oldest = self
+            .domains
+            .iter()
+            .flat_map(|(name, d)| d.addrs.values().map(move |at| (*at, name)))
+            .min();
+        let Some((at, name)) = oldest.map(|(at, name)| (at, name.clone())) else {
+            return false;
+        };
+        self.next_idle_addr = Some(at + IDLE);
+        self.evict_addr_of(&name, now)
+    }
+
+    fn evict_domain(&mut self, now: Instant) -> bool {
+        if self.next_idle_domain.is_some_and(|at| now < at) {
+            return false;
+        }
+        let oldest = self
+            .domains
+            .iter()
+            .filter(|(name, _)| !self.config.domains.contains(*name))
+            .map(|(name, d)| (d.last_answer, name))
+            .min();
+        let Some((at, name)) = oldest.map(|(at, name)| (at, name.clone())) else {
+            return false;
+        };
+        self.next_idle_domain = Some(at + IDLE);
+        if now < at + IDLE {
+            return false;
+        }
+        if let Some(domain) = self.domains.remove(&name) {
+            self.total_addrs -= domain.addrs.len();
+        }
+        true
+    }
+
+    fn refuse(&mut self, now: Instant) {
+        metric_addrs_not_learned().add(1);
+        self.refused += 1;
+        if self
+            .refused_logged
+            .is_none_or(|at| now >= at + REFUSED_LOG_PERIOD)
+        {
+            tracing::warn!(
+                addresses = self.refused,
+                "app connector is full of addresses in use; peers cannot reach new ones through it"
+            );
+            self.refused = 0;
+            self.refused_logged = Some(now);
+        }
+    }
+}
+
+fn metric_addrs_not_learned() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| ts_metrics::Metric::new_counter("appc_addresses_not_learned"))
+}
+
+/// Subnet-mode App Connector (Go v1.106.0 `appc/appconnector.go`).
+#[derive(Default)]
+pub struct AppConnector {
+    state: Mutex<State>,
+    limits: Limits,
+    /// Signalled when [`AppConnector::routes`] may have changed.
+    changed: Notify,
+}
+
+impl AppConnector {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The routes to advertise beside the user's own `user_routes`: control's routes, and each
+    /// learned address. A route that another one covers is left out; a default route covers
+    /// nothing (Go v1.106.0 `ipn/ipnlocal/local.go:9030-9085`).
+    pub(crate) fn routes(&self, user_routes: &[IpNet]) -> Vec<IpNet> {
+        let s = self.state();
+        let mut ranges = user_routes.to_vec();
+        ranges.retain(|r| r.prefix_len() != 0);
+        let mut routes = Vec::new();
+        for route in &s.config.routes {
+            if allowed_auto_route(*route) && !ranges.iter().any(|r| r.contains(route)) {
+                ranges.push(*route);
+                routes.push(*route);
+            }
+        }
+        // Sorted and disjoint, for a binary search per address.
+        let ranges = IpNet::aggregate(&ranges);
+        let covered = |addr: &IpAddr| {
+            let after = ranges.partition_point(|r| r.network() <= *addr);
+            after > 0 && ranges[after - 1].contains(addr)
+        };
+        let learned: BTreeSet<IpAddr> = s
+            .domains
+            .values()
+            .flat_map(|d| d.addrs.keys().copied())
+            .collect();
+        routes.extend(
+            learned
+                .into_iter()
+                .filter(|addr| !covered(addr))
+                .map(IpNet::from),
+        );
+        routes
+    }
+
+    /// Wait until [`AppConnector::routes`] may have changed.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    /// Learned addresses per domain, for c2n `GET /appconnector/routes`
+    /// (Go `appc.AppConnector.DomainRoutes`).
+    pub(crate) fn domain_routes(&self) -> BTreeMap<String, Vec<IpAddr>> {
+        self.state()
+            .domains
+            .iter()
+            .map(|(name, d)| (name.clone(), d.addrs.keys().copied().collect()))
+            .collect()
+    }
+
+    /// Take the configuration from a self node (Go v1.106.0 `ipn/ipnlocal/local.go:6298-6362`).
+    ///
+    /// Go advertises every known address again after each netmap (`local.go:6365-6395`), so this
+    /// always signals a change.
+    pub(crate) fn reconfig_from_self_node(&self, self_node: &ts_control::Node) {
+        match extract_config_from_self_node(self_node) {
+            Ok((domains, routes)) => self
+                .state()
+                .configure(Configuration::new(domains, routes), Instant::now()),
+            Err(e) => tracing::warn!(error = %e, "invalid app connector capability"),
+        }
+        self.changed.notify_one();
+    }
+
+    /// The state that a question starts with, for
+    /// [`observe_dns_response`](Self::observe_dns_response). Read it before anything else that the
+    /// question depends on.
+    pub(crate) fn generation(&self) -> Generation {
+        self.state().generation
+    }
+
+    /// Learn from a DNS answer given to an authorized peer
+    /// (Go v1.106.0 `ipn/ipnlocal/peerapi.go:914-920`, `appc/observe.go:19-132`).
+    ///
+    /// `asked` is the [`generation`](Self::generation) that the question started with. After a
+    /// logout, a new configuration or an edit of the user's routes, the answer teaches nothing.
+    pub(crate) fn observe_dns_response(
+        &self,
+        asked: Generation,
+        res: &[u8],
+    ) -> Result<(), ObserveError> {
+        self.observe_at(asked, res, Instant::now())
+    }
+
+    fn observe_at(&self, asked: Generation, res: &[u8], now: Instant) -> Result<(), ObserveError> {
+        let (cname_chain, address_records) = parse_dns_answers(res)?;
+        let mut changed = false;
+        {
+            let mut s = self.state();
+            if s.generation != asked {
+                return Ok(());
+            }
+            for (owner, addrs) in address_records {
+                let Some(name) = s.routed_domain(&owner, &cname_chain) else {
+                    continue;
+                };
+                if let Some(domain) = s.domains.get_mut(&name) {
+                    domain.last_answer = now;
+                }
+                for addr in addrs.into_iter().filter(|a| learnable(*a)) {
+                    changed |= s.learn(&name, addr, now, self.limits);
+                }
+            }
+        }
+        if changed {
+            self.changed.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Forget the learned addresses and keep control's configuration. Go does this when the user
+    /// edits `AdvertiseRoutes` (`ipn/ipnlocal/local.go:5521-5534`): it clears the connector, and
+    /// the netmap then configures it again. The caller applies the new routes.
+    pub(crate) fn forget_learned(&self) {
+        let mut s = self.state();
+        let State {
+            config, domains, ..
+        } = &mut *s;
+        domains.retain(|name, _| config.domains.contains(name));
+        for domain in domains.values_mut() {
+            domain.addrs.clear();
+        }
+        s.total_addrs = 0;
+        s.next_generation();
+    }
+
+    /// Forget everything, for a logout. Nothing is learned until the next configuration, which has
+    /// its own [`Generation`].
+    pub(crate) fn reset(&self) {
+        {
+            let mut s = self.state();
+            *s = State {
+                generation: s.generation,
+                ..State::default()
+            };
+        }
+        self.changed.notify_one();
+    }
+}
+
+/// Whether the connector may learn `addr` from a DNS answer.
+fn learnable(addr: IpAddr) -> bool {
+    addr.is_ipv4() && allowed_auto_route(IpNet::from(addr))
+}
+
+/// Whether `name` is under `suffix`, and not `suffix` itself: Go `dnsname.HasSuffix`
+/// (v1.106.0 `util/dnsname/dnsname.go:207-212`).
+fn is_subdomain(name: &str, suffix: &str) -> bool {
+    !suffix.is_empty()
+        && name
+            .strip_suffix(suffix)
+            .is_some_and(|base| base.ends_with('.'))
+}
+
+type ParsedDnsAnswers = (HashMap<String, String>, BTreeMap<String, Vec<IpAddr>>);
+
+/// Parse the answer section of a DNS wire message into `(cname_chain, address_records)`
+/// (Go v1.106.0 `appc/observe.go:19-105`).
+///
+/// `cname_chain` maps `cname_target -> owner_name` so chains flatten back to the queried name.
+fn parse_dns_answers(buf: &[u8]) -> Result<ParsedDnsAnswers, ObserveError> {
+    if buf.len() < 12 || buf.len() > MAX_DNS_MESSAGE_BYTES {
+        return Err(ObserveError::InvalidLength);
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = read_dns_name(buf, off)?;
+        off = next.checked_add(4).ok_or(ObserveError::Malformed)?;
+        if off > buf.len() {
+            return Err(ObserveError::Malformed);
+        }
+    }
+
+    let mut cname_chain: HashMap<String, String> = HashMap::new();
+    let mut address_records: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+
+    let answer_limit = ancount.min(MAX_ANSWER_RRS);
+    for _ in 0..answer_limit {
+        let (owner, next) = read_dns_name(buf, off)?;
+        let header_end = next.checked_add(10).ok_or(ObserveError::Malformed)?;
+        if header_end > buf.len() {
+            return Err(ObserveError::Malformed);
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = header_end;
+        let rdata_end = rdata_start
+            .checked_add(rdlen)
+            .ok_or(ObserveError::Malformed)?;
+        if rdata_end > buf.len() {
+            return Err(ObserveError::Malformed);
+        }
+        off = rdata_end;
+
+        // CLASS_IN = 1
+        if rclass != 1 || owner.is_empty() {
+            continue;
+        }
+        match rtype {
+            // CNAME = 5
+            5 => {
+                let (target, _) = read_dns_name(buf, rdata_start)?;
+                if !target.is_empty() {
+                    cname_chain.insert(target, owner);
+                }
+            }
+            // A = 1
+            1 if rdlen == 4 => {
+                let ip = Ipv4Addr::new(
+                    buf[rdata_start],
+                    buf[rdata_start + 1],
+                    buf[rdata_start + 2],
+                    buf[rdata_start + 3],
+                );
+                address_records
+                    .entry(owner)
+                    .or_default()
+                    .push(IpAddr::V4(ip));
+            }
+            // AAAA = 28
+            28 if rdlen == 16 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&buf[rdata_start..rdata_end]);
+                address_records
+                    .entry(owner)
+                    .or_default()
+                    .push(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+            _ => {}
+        }
+    }
+
+    Ok((cname_chain, address_records))
+}
+
+/// Decode a DNS wire name (with RFC 1035 compression pointers) starting at `start`, returning
+/// `(canonical_lowercase_no_trailing_dot, offset_after_uncompressed_tail)`.
+fn read_dns_name(buf: &[u8], start: usize) -> Result<(String, usize), ObserveError> {
+    let mut off = start;
+    let mut next_after = None;
+    let mut hops = 0usize;
+    let mut labels: Vec<String> = Vec::new();
+    let mut total_len = 0usize;
+
+    loop {
+        if off >= buf.len() {
+            return Err(ObserveError::Malformed);
+        }
+        let len = buf[off];
+        if len == 0 {
+            let end = next_after.unwrap_or(off + 1);
+            return Ok((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if off + 1 >= buf.len() {
+                return Err(ObserveError::Malformed);
+            }
+            hops += 1;
+            if hops > MAX_POINTER_HOPS {
+                return Err(ObserveError::Malformed);
+            }
+            if next_after.is_none() {
+                next_after = Some(off + 2);
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (buf[off + 1] as usize);
+            if ptr >= buf.len() {
+                return Err(ObserveError::Malformed);
+            }
+            off = ptr;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return Err(ObserveError::Malformed);
+        }
+        let llen = len as usize;
+        let label_start = off + 1;
+        let label_end = label_start + llen;
+        if label_end > buf.len() {
+            return Err(ObserveError::Malformed);
+        }
+        total_len += llen + 1;
+        if total_len > MAX_DNS_NAME_LEN {
+            return Err(ObserveError::Malformed);
+        }
+        let label = std::str::from_utf8(&buf[label_start..label_end])
+            .map_err(|_| ObserveError::Malformed)?
+            .to_ascii_lowercase();
+        labels.push(label);
+        off = label_end;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn encode_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            if label.is_empty() {
+                continue;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    enum TestRr<'a> {
+        A(&'a str, Ipv4Addr),
+        Aaaa(&'a str, Ipv6Addr),
+        Cname(&'a str, &'a str),
+    }
+
+    fn build_dns_response(qname: &str, answers: &[TestRr<'_>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x1234u16.to_be_bytes()); // ID
+        buf.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        buf.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+
+        buf.extend_from_slice(&encode_name(qname));
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+
+        for rr in answers {
+            match *rr {
+                TestRr::A(owner, ip) => {
+                    buf.extend_from_slice(&encode_name(owner));
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&60u32.to_be_bytes());
+                    buf.extend_from_slice(&4u16.to_be_bytes());
+                    buf.extend_from_slice(&ip.octets());
+                }
+                TestRr::Aaaa(owner, ip) => {
+                    buf.extend_from_slice(&encode_name(owner));
+                    buf.extend_from_slice(&28u16.to_be_bytes());
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&60u32.to_be_bytes());
+                    buf.extend_from_slice(&16u16.to_be_bytes());
+                    buf.extend_from_slice(&ip.octets());
+                }
+                TestRr::Cname(owner, target) => {
+                    let rdata = encode_name(target);
+                    buf.extend_from_slice(&encode_name(owner));
+                    buf.extend_from_slice(&5u16.to_be_bytes());
+                    buf.extend_from_slice(&1u16.to_be_bytes());
+                    buf.extend_from_slice(&60u32.to_be_bytes());
+                    buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    buf.extend_from_slice(&rdata);
+                }
+            }
+        }
+        buf
+    }
+
+    fn self_node_with_cap(cap_json: &str) -> ts_control::Node {
+        let mut node = ts_control::Node {
+            id: 1,
+            stable_id: ts_control::StableNodeId("n1".into()),
+            hostname: "conn".into(),
+            user_id: 1,
+            tailnet: None,
+            tags: vec!["tag:prod".into()],
+            addresses: vec![],
+            tailnet_address: ts_control::TailnetAddress {
+                ipv4: "100.64.0.1/32".parse().unwrap(),
+                ipv6: "fd7a:115c:a1e0::1/128".parse().unwrap(),
+            },
+            node_key: [1u8; 32].into(),
+            node_key_expiry: None,
+            expired: false,
+            online: None,
+            last_seen: None,
+            key_signature: vec![],
+            machine_key: None,
+            disco_key: None,
+            accepted_routes: vec![],
+            underlay_addresses: vec![],
+            derp_region: None,
+            cap: Default::default(),
+            cap_map: Default::default(),
+            peerapi_port: None,
+            peerapi_dns_proxy: false,
+            is_wireguard_only: false,
+            exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
+            peer_relay: false,
+            ssh_host_keys: vec![],
+            service_vips: Default::default(),
+            unsigned_peer_api_only: false,
+            extra: Default::default(),
+        };
+        if !cap_json.is_empty() {
+            node.cap_map
+                .insert(APP_CONNECTORS_CAP.into(), vec![cap_json.to_owned()]);
+        }
+        node
+    }
+
+    /// Limits that no test reaches by accident.
+    const WIDE: Limits = Limits {
+        domains: 100,
+        addrs: 100,
+        addrs_per_domain: 100,
+    };
+
+    fn net(s: &str) -> IpNet {
+        s.parse().unwrap()
+    }
+
+    fn cap(domains: &[&str], routes: &[&str]) -> String {
+        serde_json::json!({"domains": domains, "routes": routes, "connectors": ["*"]}).to_string()
+    }
+
+    pub(crate) fn configure(ac: &AppConnector, domains: &[&str], routes: &[&str]) {
+        ac.reconfig_from_self_node(&self_node_with_cap(&cap(domains, routes)));
+    }
+
+    impl AppConnector {
+        /// Learn from an answer whose question started now.
+        pub(crate) fn learn(&self, res: &[u8]) {
+            self.observe_dns_response(self.generation(), res).unwrap();
+        }
+    }
+
+    pub(crate) fn connector(domains: &[&str], routes: &[&str]) -> AppConnector {
+        limited(WIDE, domains, routes)
+    }
+
+    fn limited(limits: Limits, domains: &[&str], routes: &[&str]) -> AppConnector {
+        let ac = AppConnector {
+            limits,
+            ..Default::default()
+        };
+        configure(&ac, domains, routes);
+        ac
+    }
+
+    /// An answer that gives `name` the addresses `192.0.2.<last>`.
+    pub(crate) fn answer(name: &str, last: &[u8]) -> Vec<u8> {
+        let rrs: Vec<_> = last
+            .iter()
+            .map(|l| TestRr::A(name, Ipv4Addr::new(192, 0, 2, *l)))
+            .collect();
+        build_dns_response(name, &rrs)
+    }
+
+    fn learned(last: &[u8]) -> Vec<IpNet> {
+        last.iter()
+            .map(|l| net(&format!("192.0.2.{l}/32")))
+            .collect()
+    }
+
+    #[test]
+    fn learns_exact_wildcard_and_cname_answers_and_skips_ipv6() {
+        let ac = connector(&["example.com", "*.corp.example"], &["2001:db8::/32"]);
+        let answers = [
+            build_dns_response(
+                "example.com",
+                &[
+                    TestRr::A("Example.COM.", Ipv4Addr::new(192, 0, 2, 1)),
+                    TestRr::Aaaa("example.com", "2001:db9::10".parse().unwrap()),
+                ],
+            ),
+            build_dns_response(
+                "example.com",
+                &[
+                    TestRr::Cname("example.com", "cdn.edge.net"),
+                    TestRr::Cname("cdn.edge.net", "origin.edge.net"),
+                    TestRr::A("origin.edge.net", Ipv4Addr::new(192, 0, 2, 2)),
+                ],
+            ),
+            build_dns_response(
+                "api.corp.example",
+                &[
+                    TestRr::A("api.corp.example", Ipv4Addr::new(192, 0, 2, 3)),
+                    TestRr::A("notcorp.example", Ipv4Addr::new(192, 0, 2, 99)),
+                ],
+            ),
+        ];
+        for a in &answers {
+            ac.learn(a);
+        }
+        assert_eq!(ac.routes(&[]), learned(&[1, 2, 3]));
+        let addr = |l| IpAddr::V4(Ipv4Addr::new(192, 0, 2, l));
+        assert_eq!(
+            ac.domain_routes(),
+            BTreeMap::from([
+                ("api.corp.example".to_owned(), vec![addr(3)]),
+                ("example.com".to_owned(), vec![addr(1), addr(2)]),
+            ])
+        );
+    }
+
+    /// `*.apps.example` covers the names under `apps.example` and not that name itself
+    /// (Go v1.106.0 `util/dnsname/dnsname.go:207-212`).
+    #[test]
+    fn a_wildcard_does_not_cover_its_base_name() {
+        let base = answer("apps.example", &[1]);
+        let through_cname = build_dns_response(
+            "apps.example",
+            &[
+                TestRr::Cname("apps.example", "edge.net"),
+                TestRr::A("edge.net", Ipv4Addr::new(192, 0, 2, 2)),
+            ],
+        );
+        let ac = connector(&["*.apps.example"], &[]);
+        ac.learn(&base);
+        ac.learn(&through_cname);
+        ac.learn(&answer("notapps.example", &[3]));
+        assert!(ac.routes(&[]).is_empty());
+
+        // An exact entry for the base name covers it, and a map without that entry drops it.
+        configure(&ac, &["apps.example", "*.apps.example"], &[]);
+        ac.learn(&base);
+        ac.learn(&answer("a.apps.example", &[4]));
+        assert_eq!(ac.routes(&[]), learned(&[1, 4]));
+        configure(&ac, &["*.apps.example"], &[]);
+        assert_eq!(ac.routes(&[]), learned(&[4]));
+    }
+
+    /// A new name can need a domain slot and an address slot. Dropping one idle name frees both.
+    #[test]
+    fn a_new_name_at_two_limits_drops_one_idle_entry() {
+        let limits = Limits {
+            domains: 2,
+            addrs: 2,
+            ..WIDE
+        };
+        let ac = limited(limits, &["exact.example", "*.wc.example"], &[]);
+        let start = Instant::now();
+        let ask = |name: &str, last: u8, at| {
+            ac.observe_at(ac.generation(), &answer(name, &[last]), start + at)
+                .unwrap();
+        };
+        ask("exact.example", 1, Duration::ZERO);
+        ask("a.wc.example", 2, Duration::from_secs(1));
+        ask("b.wc.example", 3, 2 * IDLE);
+        assert_eq!(ac.routes(&[]), learned(&[1, 3]));
+    }
+
+    #[test]
+    fn a_cname_cycle_ends_the_search() {
+        let ac = connector(&["example.com"], &[]);
+        let cycle = build_dns_response(
+            "a.loop",
+            &[
+                TestRr::Cname("a.loop", "b.loop"),
+                TestRr::Cname("b.loop", "a.loop"),
+                TestRr::A("a.loop", Ipv4Addr::new(192, 0, 2, 55)),
+            ],
+        );
+        ac.learn(&cycle);
+        assert!(ac.routes(&[]).is_empty());
+    }
+
+    /// Go v1.106.0 `ipn/ipnlocal/local.go:9164-9190`.
+    #[test]
+    fn disallowed_routes_are_neither_learned_nor_advertised() {
+        for bad in [
+            "0.0.0.0/32",
+            "0.0.0.0/0",
+            "::/128",
+            "::/0",
+            "::1/128",
+            "127.0.0.1/32",
+            "127.0.0.0/8",
+            "224.0.0.1/32",
+            "239.255.255.250/32",
+            "ff02::1/128",
+            "192.0.2.5/24", // host bits set
+        ] {
+            assert!(!allowed_auto_route(net(bad)), "{bad}");
+        }
+        for good in ["192.0.2.5/32", "192.0.2.0/24", "2001:db8::1/128"] {
+            assert!(allowed_auto_route(net(good)), "{good}");
+        }
+
+        let ac = connector(&["*.evil.example"], &["127.0.0.0/8", "0.0.0.0/0"]);
+        let evil = build_dns_response(
+            "a.evil.example",
+            &[
+                TestRr::A("a.evil.example", Ipv4Addr::new(127, 0, 0, 1)),
+                TestRr::A("a.evil.example", Ipv4Addr::new(224, 0, 0, 1)),
+            ],
+        );
+        ac.learn(&evil);
+        assert!(ac.routes(&[]).is_empty());
+        assert!(ac.domain_routes().is_empty(), "no entry without an address");
+    }
+
+    #[test]
+    fn covered_routes_are_left_out_and_a_default_route_covers_nothing() {
+        let ac = connector(
+            &["app.example"],
+            &["10.1.0.0/16", "10.1.2.0/24", "198.51.100.0/24"],
+        );
+        ac.learn(&answer("app.example", &[1, 200]));
+        let user = [
+            net("0.0.0.0/0"),
+            net("192.0.2.0/25"),
+            net("198.51.100.0/24"),
+        ];
+        assert_eq!(
+            ac.routes(&user),
+            vec![net("10.1.0.0/16"), net("192.0.2.200/32")]
+        );
+    }
+
+    /// The connector never owns a route of the user, so a logout cannot take it away.
+    #[test]
+    fn a_route_of_the_user_is_not_a_connector_route() {
+        let ac = connector(&[], &["10.0.0.0/24"]);
+        assert_eq!(ac.routes(&[]), vec![net("10.0.0.0/24")]);
+        assert!(ac.routes(&[net("10.0.0.0/24")]).is_empty());
+    }
+
+    /// Go v1.106.0 `ipn/ipnlocal/local.go:6365-6395`.
+    #[test]
+    fn a_learned_address_returns_when_control_drops_the_route_over_it() {
+        let ac = connector(&["app.example"], &[]);
+        ac.learn(&answer("app.example", &[5]));
+        configure(&ac, &["app.example"], &["192.0.2.0/24"]);
+        assert_eq!(ac.routes(&[]), vec![net("192.0.2.0/24")]);
+        configure(&ac, &["app.example"], &[]);
+        assert_eq!(ac.routes(&[]), learned(&[5]));
+    }
+
+    #[test]
+    fn a_removed_domain_loses_its_addresses() {
+        let ac = connector(&["app.example", "*.wc.example"], &[]);
+        for (name, last) in [("app.example", 1), ("a.wc.example", 2)] {
+            ac.learn(&answer(name, &[last]));
+        }
+        configure(&ac, &["*.wc.example"], &[]);
+        assert_eq!(ac.routes(&[]), learned(&[2]));
+        ac.reconfig_from_self_node(&self_node_with_cap(""));
+        assert!(ac.routes(&[]).is_empty());
+        assert_eq!(ac.state().total_addrs, 0);
+    }
+
+    #[test]
+    fn an_edit_of_the_users_routes_forgets_addresses_and_keeps_the_configuration() {
+        let ac = connector(&["app.example", "*.wc.example"], &["198.51.100.0/24"]);
+        for name in ["app.example", "a.wc.example"] {
+            ac.learn(&answer(name, &[1]));
+        }
+        ac.forget_learned();
+        assert_eq!(ac.routes(&[]), vec![net("198.51.100.0/24")]);
+        for name in ["app.example", "a.wc.example"] {
+            ac.learn(&answer(name, &[2]));
+        }
+        assert_eq!(ac.domain_routes().len(), 2);
+        assert_eq!(ac.state().total_addrs, 2);
+    }
+
+    /// One peer asks for many fresh names. A wildcard zone answers each with one shared address.
+    #[test]
+    fn one_peer_cannot_push_out_the_route_of_another() {
+        let ac = AppConnector::default();
+        configure(&ac, &["*.apps.example"], &[]);
+        ac.learn(&answer("crm.apps.example", &[5]));
+        for i in 0..Limits::default().domains {
+            ac.learn(&answer(&format!("r{i}.apps.example"), &[9]));
+        }
+        assert_eq!(ac.routes(&[]), learned(&[5, 9]));
+        assert_eq!(ac.domain_routes().len(), Limits::default().domains);
+        assert_eq!(ac.state().refused, 0, "the first refusal is logged");
+        assert!(ac.state().refused_logged.is_some());
+    }
+
+    /// Each limit refuses a new address while its entries are in use, and later replaces the one
+    /// idle for the longest time.
+    #[test]
+    fn a_full_connector_replaces_only_idle_entries() {
+        let names = ["a.wc.example", "b.wc.example", "c.wc.example"];
+        // The limits, and the name that brings the third address.
+        for (limits, third) in [
+            (Limits { domains: 3, ..WIDE }, names[2]),
+            (Limits { addrs: 2, ..WIDE }, names[2]),
+            (Limits { addrs: 2, ..WIDE }, names[0]),
+        ] {
+            let ac = limited(limits, &["exact.example", "*.wc.example"], &[]);
+            let start = Instant::now();
+            let ask = |name: &str, last: u8, at: Duration| {
+                ac.observe_at(ac.generation(), &answer(name, &[last]), start + at)
+                    .unwrap();
+            };
+            let second = Duration::from_secs(1);
+            ask(names[0], 1, Duration::ZERO);
+            ask(names[1], 2, second);
+            // Asked again, so the second entry is now the oldest.
+            ask(names[0], 1, 2 * second);
+
+            ask(third, 3, second + IDLE - second / 2);
+            assert_eq!(ac.routes(&[]), learned(&[1, 2]), "{limits:?} in use");
+            ask(third, 3, second + IDLE);
+            assert_eq!(ac.routes(&[]), learned(&[1, 3]), "{limits:?} idle");
+            assert!(ac.domain_routes().contains_key("exact.example"));
+        }
+    }
+
+    #[test]
+    fn a_full_domain_keeps_the_addresses_in_use() {
+        let limits = Limits {
+            addrs_per_domain: 3,
+            ..WIDE
+        };
+        let ac = limited(limits, &["s3.example"], &[]);
+        let start = Instant::now();
+        let ask = |last: &[u8], at| {
+            ac.observe_at(ac.generation(), &answer("s3.example", last), start + at)
+        };
+        ask(&[50, 60, 70, 80], Duration::ZERO).unwrap();
+        ask(&[10], Duration::from_secs(1)).unwrap();
+        assert_eq!(ac.routes(&[]), learned(&[50, 60, 70]));
+        // One address stays in use; one new address replaces one of the other two.
+        ask(&[50], IDLE / 2).unwrap();
+        ask(&[10], IDLE).unwrap();
+        assert_eq!(ac.routes(&[]), learned(&[10, 50, 70]));
+    }
+
+    #[test]
+    fn refused_addresses_are_logged_once_per_period() {
+        let ac = limited(Limits { addrs: 1, ..WIDE }, &["app.example"], &[]);
+        let start = Instant::now();
+        let ask = |last: &[u8], at| {
+            // Also keeps the first address in use.
+            ac.observe_at(ac.generation(), &answer("app.example", last), start + at)
+                .unwrap();
+            ac.state().refused
+        };
+        assert_eq!(ask(&[1, 2], Duration::ZERO), 0);
+        assert_eq!(ask(&[1, 3, 4], Duration::from_secs(1)), 2);
+        assert_eq!(ask(&[1, 5], REFUSED_LOG_PERIOD), 0);
+        assert_eq!(ac.routes(&[]), learned(&[1]));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_address_and_a_self_node_signal_a_change() {
+        use futures::FutureExt as _;
+        let ac = connector(&["app.example"], &[]);
+        assert!(ac.changed().now_or_never().is_some());
+        ac.learn(&answer("app.example", &[5]));
+        assert!(ac.changed().now_or_never().is_some());
+        ac.learn(&answer("app.example", &[5]));
+        assert!(ac.changed().now_or_never().is_none());
+        configure(&ac, &["app.example"], &[]);
+        assert!(ac.changed().now_or_never().is_some());
+    }
+
+    #[test]
+    fn malformed_and_pointer_loop_dns_packets_are_rejected() {
+        let ac = connector(&["example.com"], &[]);
+        assert_eq!(
+            ac.observe_dns_response(ac.generation(), &[0u8; 5]),
+            Err(ObserveError::InvalidLength)
+        );
+        // Compression pointer loop at question offset 12 pointing back to 12.
+        let mut loop_pkt = vec![0u8; 16];
+        loop_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+        loop_pkt[12] = 0xC0;
+        loop_pkt[13] = 12;
+        assert_eq!(
+            ac.observe_dns_response(ac.generation(), &loop_pkt),
+            Err(ObserveError::Malformed)
+        );
+    }
+
+    #[test]
+    fn extract_config_filters_by_mode_and_tags() {
+        let mut node = self_node_with_cap("");
+        node.cap_map.insert(
+            APP_CONNECTORS_CAP.into(),
+            vec![
+                r#"{"name":"all","domains":["a.example"],"routes":["192.0.2.0/24"],"connectors":["*"]}"#.into(),
+                r#"{"name":"prod","domains":["*.prod.example"],"connectors":["tag:prod"],"mode":"subnet"}"#.into(),
+                r#"{"name":"other","domains":["other.example"],"connectors":["tag:dev"]}"#.into(),
+                r#"{"name":"conn25","domains":["magic.example"],"connectors":["*"],"mode":"magicip"}"#.into(),
+            ],
+        );
+
+        let (domains, routes) = extract_config_from_self_node(&node).unwrap();
+        assert_eq!(domains, vec!["*.prod.example", "a.example"]);
+        assert_eq!(routes, vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+    }
+}

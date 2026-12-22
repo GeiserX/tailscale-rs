@@ -348,21 +348,34 @@ pub struct Config {
     /// requires control to assign it a VIP and the node to be tagged.
     pub advertise_services: Vec<String>,
 
-    /// Whether to advertise this node as an **app connector** (`tailscale set --advertise-connector`,
-    /// Go `Prefs.AppConnector.Advertise`). Defaults to `false`.
+    /// Whether to advertise this node as a subnet-mode **app connector**
+    /// (`tailscale set --advertise-connector`, Go `Prefs.AppConnector.Advertise`). Defaults to
+    /// `false`.
     ///
-    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] and
+    /// Requires [`ts_control::TransportMode::Netstack`] with [`peerapi_port`](Self::peerapi_port)
+    /// set, because the connector learns from the DNS queries that peers send to the PeerAPI. It
+    /// advertises IPv4 only; IPv6 routes and answers are skipped. Setting this to `true` in
+    /// [`ts_control::TransportMode::Tun`] or with `peerapi_port: None` is rejected by [`Config::validate`] and
     /// [`Device::new`](crate::Device::new) with
-    /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`
-    /// before any request is sent to control. Go distinguishes live connector state from requested
-    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
-    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
-    /// engine does not implement the app-connector data path (classic or conn25), so register and
-    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`.
     ///
-    /// Clients built on this engine also cannot reach conn25 (`"mode": "magicip"`) apps: Go
-    /// selects `magicip` apps separately in `feature/conn25/conn25.go:787-809`, and Go `tsnet`
-    /// omits `feature/conn25` too.
+    /// Only subnet-mode (`"mode": ""` or `"subnet"`) app connectors are supported; conn25
+    /// (`"mode": "magicip"`) apps are skipped (Go `tsnet` omits `feature/conn25` too).
+    ///
+    /// The connector resolves the names that peers ask for with [`exit_node_dns`](Self::exit_node_dns),
+    /// else with the first nameserver in this host's `/etc/resolv.conf`, else with the tailnet's
+    /// resolvers. Windows has no `resolv.conf`, so set `exit_node_dns` there. Behind an exit proxy
+    /// only the tailnet's resolvers are used.
+    ///
+    /// **Ports.** This setting opens no port. Peers reach an app only on the ports in
+    /// [`forward_tcp_ports`](Self::forward_tcp_ports) and
+    /// [`forward_udp_ports`](Self::forward_udp_ports), or on every port with
+    /// [`forward_all_ports`](Self::forward_all_ports). All three are off by default, and the node
+    /// then advertises routes that carry nothing. For web apps, set `forward_tcp_ports` to 80 and
+    /// 443 and, for HTTP/3, `forward_udp_ports` to 443.
+    ///
+    /// Learned addresses live in memory only, also when control sets `store-appc-routes`. After a
+    /// restart, each comes back with the next lookup by a peer.
     pub advertise_app_connector: bool,
 
     /// Whether this node opts in to admin-console-triggered auto-updates
@@ -649,9 +662,9 @@ impl Config {
 
     /// Validate this configuration before connecting to control.
     ///
-    /// Delegates to [`ts_control::Config::validate`], rejecting unsupported settings such as
-    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` before any request is
-    /// sent to control.
+    /// Delegates to [`ts_control::Config::validate`], rejecting unsupported combinations (such as
+    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` in TUN mode or without
+    /// [`peerapi_port`](Self::peerapi_port)) before any request is sent to control.
     pub fn validate(&self) -> Result<(), ts_control::ConfigError> {
         ts_control::Config::from(self).validate()
     }
@@ -1066,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_advertise_app_connector() {
+    fn validate_app_connector_requires_netstack_and_peerapi_port() {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,
@@ -1074,14 +1087,22 @@ mod tests {
         };
         assert_eq!(explicit_false.validate(), Ok(()));
 
-        let enabled = Config {
+        let missing_peerapi = Config {
             advertise_app_connector: true,
+            peerapi_port: None,
             ..Default::default()
         };
         assert_eq!(
-            enabled.validate(),
+            missing_peerapi.validate(),
             Err(ts_control::ConfigError::AppConnectorUnsupported)
         );
+
+        let enabled = Config {
+            advertise_app_connector: true,
+            peerapi_port: Some(41234),
+            ..Default::default()
+        };
+        assert_eq!(enabled.validate(), Ok(()));
     }
 
     #[test]

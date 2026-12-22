@@ -673,6 +673,7 @@ fn spawn_actor(rig: &Rig, channel: Channel) -> ActorRef<MagicDnsActor> {
         channel,
         watch::channel(None).1,
         watch::channel(Default::default()).1,
+        None,
     ))
 }
 
