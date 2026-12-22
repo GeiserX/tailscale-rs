@@ -380,19 +380,38 @@ fn set_router_health(router_health_tx: &FailureTx, error: Option<&ts_host_net::H
 /// runtime-assigned tailnet `/32` prefix. Mirrors [`env::exit_proxy_to_forwarder`](crate::env)
 /// (conversion at the `ts_runtime` boundary).
 ///
-/// Defaults: name `"tailscale0"`, MTU `1280` (Tailscale's overlay MTU). `mtu` is `Option<u16>`;
+/// Defaults: the platform's name ([`default_tun_name`]), MTU `1280` (Tailscale's overlay MTU). `mtu` is `Option<u16>`;
 /// `0` is invalid so `and_then(NonZeroU16::new)` rejects a stray `0` and falls back to `1280`.
 pub(crate) fn tun_config_from_control(
     cfg: &ts_control::TunConfig,
     prefix: ipnet::Ipv4Net,
 ) -> TunDeviceConfig {
     TunDeviceConfig {
-        name: cfg.name.clone().unwrap_or_else(|| "tailscale0".to_owned()),
+        name: cfg
+            .name
+            .clone()
+            .unwrap_or_else(|| default_tun_name(std::env::consts::OS).to_owned()),
         mtu: cfg
             .mtu
             .and_then(NonZeroU16::new)
             .unwrap_or(NonZeroU16::new(1280).unwrap()),
         prefix: ipnet::IpNet::V4(prefix),
+    }
+}
+
+/// The TUN interface name for `os` ([`std::env::consts::OS`]) when the config names none (Go
+/// v1.106.0 `cmd/tailscaled/tailscaled.go:72-105`, `defaultTunName`).
+///
+/// `"utun"` asks macOS for the next free `utunN` ([`ts_transport_tun::Config::name`]). Go also
+/// answers `"userspace-networking"` on some systems (Crostini, and Synology as a fallback). That
+/// value selects the netstack instead of a TUN, which here is the caller's
+/// [`ts_control::TransportMode`], so it has no counterpart in this function.
+fn default_tun_name(os: &str) -> &'static str {
+    match os {
+        "macos" => "utun",
+        "windows" => "Tailscale",
+        "openbsd" => "tun",
+        _ => "tailscale0",
     }
 }
 
@@ -3050,7 +3069,7 @@ mod tests {
 
     use super::{
         CGNAT_THRESHOLD, ExitNodeHostRoutes, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6,
-        MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes,
+        MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes, default_tun_name,
         host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for, plan_intercept,
         rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
         tun_config_from_control,
@@ -5844,7 +5863,21 @@ mod tests {
         }
     }
 
-    /// Defaults must apply when control supplies no knobs: name `tailscale0`, MTU `1280`, and the
+    // Go v1.106.0 cmd/tailscaled/tailscaled.go:72-105.
+    #[test]
+    fn default_tun_name_follows_the_platform() {
+        for (os, name) in [
+            ("macos", "utun"),
+            ("windows", "Tailscale"),
+            ("openbsd", "tun"),
+            ("linux", "tailscale0"),
+            ("freebsd", "tailscale0"),
+        ] {
+            assert_eq!(default_tun_name(os), name, "{os}");
+        }
+    }
+
+    /// Defaults must apply when control supplies no knobs: the platform's name, MTU `1280`, and the
     /// device prefix must be exactly the runtime-assigned `/32` passed in.
     #[test]
     fn defaults_and_prefix() {
@@ -5854,7 +5887,7 @@ mod tests {
         };
         let dev = tun_config_from_control(&cfg, prefix());
 
-        assert_eq!(dev.name, "tailscale0");
+        assert_eq!(dev.name, default_tun_name(std::env::consts::OS));
         assert_eq!(dev.mtu.get(), 1280);
         assert_eq!(dev.prefix, ipnet::IpNet::V4(prefix()));
     }

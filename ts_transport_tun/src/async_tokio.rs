@@ -28,10 +28,11 @@ impl AsyncTunTransport {
     pub fn new(config: &crate::Config) -> Result<Self, Error> {
         let mtu = config.mtu.get();
 
-        let builder = DeviceBuilder::new()
-            // Single-queue, no GRO/GSO offload: correct for the overlay data path; multi-queue is a throughput optimization we have not needed.
-            .mtu(mtu)
-            .name(&config.name);
+        // Single-queue, no GRO/GSO offload: correct for the overlay data path; multi-queue is a throughput optimization we have not needed.
+        let mut builder = DeviceBuilder::new().mtu(mtu);
+        if let Some(name) = requested_name(&config.name, cfg!(target_os = "macos")) {
+            builder = builder.name(name);
+        }
 
         let configured = match config.prefix {
             ipnet::IpNet::V4(v4net) => builder.ipv4(v4net.addr(), v4net.prefix_len(), None),
@@ -63,6 +64,12 @@ impl AsyncTunTransport {
         let ready = self.device.readable().await;
         recv_batch(ready, self.mtu, |buf| self.device.try_recv(buf))
     }
+}
+
+/// The interface name to ask the OS for, or `None` to let it choose. On macOS a bare `utun` means
+/// the next free number (wireguard-go `tun/tun_darwin.go`, `CreateTUN`); `tun-rs` refuses it.
+fn requested_name(name: &str, macos: bool) -> Option<&str> {
+    (!(macos && name == "utun")).then_some(name)
 }
 
 // The pump collects the whole batch before handling any packet. Hand it a finite
@@ -132,6 +139,14 @@ impl ts_transport::OverlayTransport for AsyncTunTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_utun_lets_macos_choose_the_number() {
+        assert_eq!(requested_name("utun", true), None);
+        assert_eq!(requested_name("utun7", true), Some("utun7"));
+        assert_eq!(requested_name("tailscale0", true), Some("tailscale0"));
+        assert_eq!(requested_name("utun", false), Some("utun"));
+    }
 
     #[test]
     fn busy_device_hands_off_packets_before_it_drains() {
