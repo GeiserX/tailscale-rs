@@ -200,6 +200,12 @@ pub use ts_control::{
 #[cfg(feature = "acme")]
 #[doc(inline)]
 pub use ts_control::TlsCertInfo;
+/// Client audit log wire types, RPC error, and timeout (Go `tailcfg.AuditLogRequest`).
+#[doc(inline)]
+pub use ts_control::{
+    AUDIT_LOG_TIMEOUT, AUDIT_NODE_DISCONNECT, AuditLogError, AuditLogInternalErrorKind,
+    AuditLogRequest, ClientAuditAction,
+};
 /// The DERP map returned by [`Device::derp_map`] (Go `tailcfg.DERPMap`), with the types of its
 /// fields.
 #[doc(inline)]
@@ -212,6 +218,15 @@ pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
 pub use ts_control::{PingResult, PingType};
 pub use ts_netstack_smoltcp::PingError;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+/// Persistent per-profile client audit log queue and disconnect policy (Go `ipn/auditlog/`).
+#[doc(inline)]
+pub use ts_runtime::audit_log::{
+    AuditLogEntry, AuditLogStore, AuditLogTransport, AuditLogger, AuditLoggerError,
+    AuditLoggerOpts, AuditStorageError, AuditTransaction, DEFAULT_AUDIT_LOG_FILENAME,
+    DEFAULT_BACKOFF_MAX, DEFAULT_BACKOFF_MIN, DEFAULT_BACKOFF_MULTIPLIER, DEFAULT_RETRY_LIMIT,
+    DisconnectPolicy, DisconnectPolicyError, FileAuditLogStore, MemoryAuditLogStore,
+    check_disconnect_policy,
+};
 #[doc(inline)]
 pub use ts_runtime::fallback_tcp::{
     FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle,
@@ -1720,6 +1735,23 @@ impl Device {
     /// Requires the control plane to support capability version ≥ 30.
     pub async fn fetch_id_token(&self, audience: &str) -> Result<String, ts_control::IdTokenError> {
         self.runtime.fetch_id_token(audience.to_string()).await
+    }
+
+    /// Submit a client audit log record over Noise (`POST /machine/audit-log`, Go
+    /// `controlclient.Direct.sendAuditLog`, `control/controlclient/direct.go:1930-1962`).
+    ///
+    /// Daemons that want durable per-profile queuing and exponential-backoff retries can wrap this
+    /// in an [`AuditLogger`] backed by [`FileAuditLogStore`], and gate disconnects with
+    /// [`check_disconnect_policy`].
+    pub async fn send_audit_log(
+        &self,
+        action: ClientAuditAction,
+        details: impl Into<String>,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), AuditLogError> {
+        self.runtime
+            .send_audit_log(action, details.into(), timestamp)
+            .await
     }
 
     /// Ask control to create a new web-client browser-session auth URL for `src` managing this

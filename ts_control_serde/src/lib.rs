@@ -6,6 +6,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod audit_log;
 mod client_version;
 mod debug;
 mod derp_map;
@@ -34,6 +35,7 @@ mod user;
 pub mod util;
 mod web_client;
 
+pub use audit_log::{AUDIT_NODE_DISCONNECT, AuditLogRequest, ClientAuditAction};
 pub use client_version::ClientVersion;
 pub use debug::Debug;
 pub use derp_map::{

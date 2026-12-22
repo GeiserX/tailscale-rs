@@ -1879,6 +1879,37 @@ mod msg_impl {
             deleg
         }
 
+        /// Submit a client audit log record over Noise (`POST /machine/audit-log`, Go
+        /// `controlclient.Direct.sendAuditLog`, `control/controlclient/direct.go:1930-1962`).
+        /// Cancels the in-flight RPC if `cancel` closes (caller dropped or outer timeout fired).
+        #[message(ctx)]
+        pub fn send_audit_log(
+            &self,
+            ctx: &mut Context<Self, DelegatedReply<Result<(), ts_control::AuditLogError>>>,
+            action: ts_control::ClientAuditAction,
+            details: String,
+            timestamp: Option<chrono::DateTime<chrono::Utc>>,
+            cancel: tokio::sync::oneshot::Receiver<()>,
+        ) -> DelegatedReply<Result<(), ts_control::AuditLogError>> {
+            let (deleg, replier) = ctx.reply_sender();
+
+            if let Some(replier) = replier {
+                let config = self.params.config.clone();
+                let keys = self.handoff.keys().clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel => {}
+                        res = ts_control::send_audit_log(&config, &keys, action, details, timestamp) => {
+                            replier.send(res);
+                        }
+                    }
+                });
+            }
+
+            deleg
+        }
+
         /// Start a web-client browser-session auth request on control for `src` managing this node
         /// (`POST /machine/webclient/init/{src}/to/{dst}`, Go `ipn/ipnlocal/web_client.go:155-207`).
         /// Cancels the in-flight RPC if `cancel` closes (caller dropped or outer deadline fired).

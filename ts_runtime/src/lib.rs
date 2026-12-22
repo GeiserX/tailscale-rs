@@ -17,6 +17,7 @@ use crate::{
     forwarder_actor::ForwarderActor, multiderp::Multiderp, netstack_actor::NetstackActor,
 };
 
+pub mod audit_log;
 mod backend;
 /// Pcap stream framer for debug packet capture (`CapturePcap`).
 pub mod capture;
@@ -1512,6 +1513,30 @@ impl Runtime {
         .await
         .map_err(|_| ts_control::WebClientError::NetworkError)?
         .map_err(flatten_web_client_send_err)
+    }
+
+    /// Submit a client audit log record over Noise (`POST /machine/audit-log`, Go
+    /// `controlclient.Direct.sendAuditLog`, `control/controlclient/direct.go:1930-1962`).
+    /// Dropping the returned future cancels the in-flight RPC task.
+    pub async fn send_audit_log(
+        &self,
+        action: ts_control::ClientAuditAction,
+        details: String,
+        timestamp: Option<std::time::SystemTime>,
+    ) -> Result<(), ts_control::AuditLogError> {
+        let (_cancel_tx, cancel) = tokio::sync::oneshot::channel();
+        self.control
+            .ask(control_runner::SendAuditLog {
+                action,
+                details,
+                timestamp: timestamp.map(chrono::DateTime::<chrono::Utc>::from),
+                cancel,
+            })
+            .await
+            .map_err(|err| match err {
+                kameo::error::SendError::HandlerError(e) => e,
+                _ => ts_control::AuditLogError::NoNoiseClient,
+            })
     }
 
     /// Wait on control for an existing web-client browser-session auth request `id` to complete
