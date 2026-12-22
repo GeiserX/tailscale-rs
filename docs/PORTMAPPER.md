@@ -2,8 +2,8 @@
 
 The node asks its LAN gateway for an inbound UDP mapping to its underlay port, as Go Tailscale's
 `net/portmapper` does. It then advertises the mapping as endpoint type 3 (`PortMapped`), so a peer
-behind a hard NAT can reach it directly instead of over DERP. NAT-PMP (RFC 6886) and PCP
-(RFC 6887) are implemented. UPnP-IGD is not (bead `tsr-x4yg`, phase 2).
+behind a hard NAT can reach it directly instead of over DERP. NAT-PMP (RFC 6886), PCP
+(RFC 6887), and UPnP-IGD are implemented.
 
 - Crate: [`ts_portmapper`](../ts_portmapper/src/lib.rs). It holds the lifecycle client, the
   codecs, the gateway lookup and `GatewayCap`, the only code that sends packets. (The gateway

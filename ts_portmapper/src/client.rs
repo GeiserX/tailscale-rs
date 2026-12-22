@@ -543,8 +543,9 @@ impl<T: PxpTransport + 'static> Client<T> {
     pub fn set_local_port(&self, port: u16) -> Result<(), Error> {
         let new = NonZeroU16::new(port);
         let changed = {
+            let now = self.now();
             let mut st = self.state();
-            let changed = st.port_changed(new);
+            let changed = st.port_changed(new, now);
             if changed {
                 self.publish(&mut st);
             }
@@ -563,8 +564,9 @@ impl<T: PxpTransport + 'static> Client<T> {
     pub fn note_rebind(&self, port: Option<u16>) {
         let Some(port) = port else {
             {
+                let now = self.now();
                 let mut st = self.state();
-                st.rebind_failed();
+                st.rebind_failed(now);
                 self.publish(&mut st);
             }
             self.spawn_cleanup();
@@ -589,10 +591,11 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// The network went down: invalidate without releasing anything (a delete could reach the
     /// wrong router).
     pub fn note_network_down(&self) {
+        let now = self.now();
         let mut st = self.state();
         // A closed/closing client may still have deferred release duty in an operation
         // finalizer. Network-down must fence those capabilities too.
-        st.network_down("network down");
+        st.network_down("network down", now);
         self.publish(&mut st);
     }
 
@@ -654,7 +657,7 @@ impl<T: PxpTransport + 'static> Client<T> {
                     tracing::warn!(gateway = %gw, error = %e, "portmapper: gateway rejected");
                 }
                 if st.net.is_some() {
-                    st.network_down("gateway rejected");
+                    st.network_down("gateway rejected", self.now());
                     self.publish(&mut st);
                 }
                 return NetCheck::Down;
@@ -666,14 +669,14 @@ impl<T: PxpTransport + 'static> Client<T> {
                     tracing::warn!(error = %e, "portmapper: gateway lookup failed");
                 }
                 if st.net.is_some() {
-                    st.network_down("no usable default route");
+                    st.network_down("no usable default route", self.now());
                     self.publish(&mut st);
                 }
                 return NetCheck::Down;
             }
             None => return NetCheck::Inactive,
         };
-        let same = st.network_validated(gw, net_gen, cap, release_cap);
+        let same = st.network_validated(gw, net_gen, cap, release_cap, self.now());
         self.publish(&mut st);
         drop(st);
         if !same {
@@ -717,8 +720,9 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// (then deleted first) or until the router's grant ends.
     pub fn disable(&self, why: DisableReason) {
         self.inner.policy.set_lan_sends_allowed(false);
+        let now = self.now();
         let mut st = self.state();
-        if !st.policy_disabled(why) {
+        if !st.policy_disabled(why, now) {
             return;
         }
         self.publish(&mut st);
@@ -767,7 +771,10 @@ impl<T: PxpTransport + 'static> Client<T> {
             cleanup_due: (st.phase == Phase::Running
                 && st.disabled.is_none()
                 && self.inner.policy.lan_sends_allowed())
-            .then(|| st.owned.next_cleanup(self.now()))
+            .then(|| {
+                let gw = st.net.as_ref().map(|n| &n.gateway);
+                st.owned.next_cleanup(self.now(), gw)
+            })
             .flatten(),
         }
     }
@@ -954,10 +961,11 @@ impl<T: PxpTransport + 'static> Client<T> {
         };
         let mut st = self.state();
         let now = self.now();
+        let wall = self.inner.cfg.clock.wall();
         let granted_at = granted_at.unwrap_or(now);
         match res {
             Ok(m) => {
-                let (publish, cleanup) = st.map_success(&ctx, m, granted_at, now);
+                let (publish, cleanup) = st.map_success(&ctx, m, granted_at, now, wall);
                 if publish {
                     self.publish(&mut st);
                 }
@@ -988,6 +996,9 @@ impl<T: PxpTransport + 'static> Client<T> {
 
     async fn cleanup_inner(&self, closing: bool) -> usize {
         let now = self.now();
+        // Bound one cleanup pass to SOAP_TIMEOUT (3 s) so multi-target UPnP rules never block
+        // the driver loop for 8 x 3 s; remaining targets carry over to the next pass.
+        let pass_deadline = Instant::now() + crate::upnp::SOAP_TIMEOUT;
         let claimed = {
             let mut st = self.state();
             st.cleanup_started(closing, &self.inner.policy, now)
@@ -1001,11 +1012,22 @@ impl<T: PxpTransport + 'static> Client<T> {
         // (close aborting it, or its budget running out) hands the entry back for another try.
         for e in claimed {
             let cap = if closing {
-                self.state()
-                    .release_caps
+                let st = self.state();
+                st.release_caps
                     .get(&e.id)
                     .filter(|cap| cap.is_valid())
                     .cloned()
+                    .or_else(|| {
+                        st.net
+                            .as_ref()
+                            .filter(|n| {
+                                n.gateway.gw == e.gateway.gw
+                                    && n.gateway.self_ip == e.gateway.self_ip
+                                    && n.gateway.if_index == e.gateway.if_index
+                                    && n.release_cap.is_valid()
+                            })
+                            .map(|n| n.release_cap.clone())
+                    })
             } else {
                 let caps = self.inner.cfg.caps.clone();
                 let gateway = e.gateway.clone();
@@ -1030,18 +1052,74 @@ impl<T: PxpTransport + 'static> Client<T> {
             if closing && cap.bind_mode() == crate::BindMode::SourceIp {
                 // Source-only sends require a fresh OS route check. Leave these rules to expiry
                 // on a timed/no-runtime release rather than initiating discovery during shutdown.
-                self.state().delete_fenced(e.id);
+                self.state().delete_fenced(e.id, self.now());
                 continue;
             }
             let r = match &e.rule {
-                Rule::Upnp { .. } => match &e.upnp_target {
-                    Some((service, ext_port)) => {
-                        oneshot::delete_upnp(&*cap, service, *ext_port).await
+                Rule::Upnp { internal } => {
+                    let targets = e.ordered_upnp_targets(self.now());
+                    if targets.is_empty() {
+                        if e.upnp_targets.is_empty() {
+                            Err(MapError::NoServices {
+                                malformed: Some("UPnP rule has no known external port".to_owned()),
+                            })
+                        } else {
+                            // Every recorded target was finite and has already expired.
+                            Ok(())
+                        }
+                    } else {
+                        let mut first_err: Option<MapError> = None;
+                        for target in &targets {
+                            if Instant::now() >= pass_deadline {
+                                first_err.get_or_insert_with(|| {
+                                    MapError::Cap(CapError::io(
+                                        "recv",
+                                        &std::io::Error::from(std::io::ErrorKind::TimedOut),
+                                    ))
+                                });
+                                break;
+                            }
+                            let res = match target.kind {
+                                crate::owned::UpnpTargetKind::Current { .. } => {
+                                    oneshot::delete_upnp(
+                                        &*cap,
+                                        &target.service,
+                                        target.external_port,
+                                        pass_deadline,
+                                    )
+                                    .await
+                                }
+                                crate::owned::UpnpTargetKind::ConfirmedFinite { .. }
+                                | crate::owned::UpnpTargetKind::ConfirmedPermanent
+                                | crate::owned::UpnpTargetKind::Unconfirmed { .. } => {
+                                    oneshot::verify_and_delete_upnp_specific(
+                                        &*cap,
+                                        &target.service,
+                                        target.external_port,
+                                        *internal,
+                                        pass_deadline,
+                                    )
+                                    .await
+                                }
+                            };
+                            match res {
+                                Ok(()) => {
+                                    self.state().owned_remove_upnp_target(e.id, target);
+                                }
+                                Err(err) => {
+                                    self.state().owned_defer_upnp_target(e.id, target);
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        match first_err {
+                            None => Ok(()),
+                            Some(err) => Err(err),
+                        }
                     }
-                    None => Err(MapError::NoServices {
-                        malformed: Some("UPnP rule has no known external port".to_owned()),
-                    }),
-                },
+                }
                 _ => oneshot::delete(&*cap, &e.rule).await,
             };
             let ok = r.is_ok();
@@ -1085,8 +1163,13 @@ impl<T: PxpTransport + 'static> Client<T> {
     pub async fn close(&self, budget: Duration) {
         let deadline = tokio::time::Instant::now() + budget;
         {
+            let now = self.now();
+            let wall = self.inner.cfg.clock.wall();
             let mut st = self.state();
-            if !st.close_started() {
+            if let Some(slept) = st.clock_observed(now, wall) {
+                st.clock_aged(now, slept);
+            }
+            if !st.close_started(now) {
                 return;
             }
             self.inner.stop_cleanup.send_replace(true);
@@ -1131,8 +1214,9 @@ impl<T: PxpTransport + 'static> Client<T> {
     /// policy forbids LAN sends, or for a network that does not validate.
     pub fn release_blocking_best_effort(&self) {
         {
+            let now = self.now();
             let mut st = self.state();
-            if !st.drop_requested() {
+            if !st.drop_requested(now) {
                 return;
             }
             self.inner.stop_cleanup.send_replace(true);
@@ -1191,7 +1275,9 @@ impl<T: PxpTransport + 'static> Client<T> {
                 self.release_blocking_best_effort();
                 return;
             }
-            FinalizerEvent::Map { id, rule_id } => self.state().map_finished(*id, *rule_id),
+            FinalizerEvent::Map { id, rule_id } => {
+                self.state().map_finished(*id, *rule_id, self.now())
+            }
             FinalizerEvent::Delete(ids) => self.state().cleanup_cancelled(ids),
             FinalizerEvent::FinalRelease(ids) => self.state().final_release_finished(ids),
         }
@@ -1208,6 +1294,13 @@ impl<T: PxpTransport + 'static> Client<T> {
     #[cfg(test)]
     pub(crate) fn owned_snapshot(&self) -> Vec<OwnedRule> {
         self.state().owned.entries().to_vec()
+    }
+
+    /// Drop only the cached `net` handle in tests so the next `tick()` rebuilds its capability
+    /// without fencing owned rules.
+    #[cfg(test)]
+    pub(crate) fn drop_cached_net(&self) {
+        self.state().net = None;
     }
 
     /// Cleanup diagnostics for other crates' fake-router tests.
@@ -1277,6 +1370,15 @@ impl<T: PxpTransport + 'static> Drop for SettlementGuard<T> {
 }
 
 fn log_left(e: &OwnedRule, why: LeftReason) {
+    if e.is_permanent() {
+        tracing::info!(
+            proto = %e.rule.proto(),
+            internal = e.rule.internal().get(),
+            reason = ?why,
+            "portmapper: permanent router rule left"
+        );
+        return;
+    }
     let secs = e
         .router_expiry()
         .saturating_duration_since(Instant::now())

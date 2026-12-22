@@ -454,7 +454,7 @@ async fn delayed_map(r: &Rig, delay: Duration) -> Instant {
         router_clock.advance(delay.as_secs());
     }));
     r.client.run_attempt(ctx).await;
-    r.client.state().map_finished(id, rule_id);
+    r.client.state().map_finished(id, rule_id, r.clock.now());
     assert_eq!(r.clock.now(), received + delay);
     assert_owned_invariant(&r.client);
     drop(frozen);
@@ -3808,7 +3808,9 @@ fn assert_owned_invariant(client: &Client<TestCap>) {
                 RuleState::Orphaned => {
                     if st.phase == Phase::Running && e.releasable() && st.disabled.is_none() {
                         assert!(
-                            st.owned.next_cleanup(client.now()).is_some(),
+                            st.owned
+                                .next_cleanup(client.now(), st.net.as_ref().map(|n| &n.gateway))
+                                .is_some(),
                             "orphan has no cleanup schedule"
                         );
                     }

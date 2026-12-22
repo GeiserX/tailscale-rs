@@ -184,13 +184,13 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             },
         }
     }
-    fn invalidate(&mut self, why: &str, evidence: Invalidation) {
+    fn invalidate(&mut self, why: &str, evidence: Invalidation, now: Instant) {
         self.cancel_map_handle();
         let had = self.data.mapping.take();
         self.data.owned.orphan_all();
         let gone = match evidence {
             Invalidation::Orphan => Vec::new(),
-            Invalidation::Fence => self.data.owned.forget_orphans(),
+            Invalidation::Fence => self.data.owned.forget_orphans(now),
             Invalidation::Reset(p, gateway, keep) => self.data.owned.drop_proto(p, &gateway, keep),
         };
         for e in &gone {
@@ -206,8 +206,8 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
 
-    pub(super) fn network_down(&mut self, why: &str) {
-        self.invalidate(why, Invalidation::Fence);
+    pub(super) fn network_down(&mut self, why: &str, now: Instant) {
+        self.invalidate(why, Invalidation::Fence, now);
         if let Some(net) = self.data.net.take() {
             net.cap.invalidate();
         }
@@ -244,13 +244,14 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         if renewing {
             return;
         }
-        // The router may hold it longer than we trusted it (PCP may grant more than asked): then
-        // it is deleted like any leftover; otherwise it is simply gone.
+        // The router may hold it longer than we trusted it (PCP may grant more than asked, or
+        // UPnP may have fallen back to a permanent lease): then it is deleted like any leftover;
+        // otherwise it is simply gone.
         if self
             .data
             .owned
             .get(h.rule_id)
-            .is_some_and(|e| e.mapping() || e.router_expiry() > now)
+            .is_some_and(|e| e.mapping() || e.is_permanent() || e.router_expiry() > now)
         {
             self.data.owned.orphan(h.rule_id);
         } else {
@@ -305,6 +306,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         self.invalidate(
             "router restarted",
             Invalidation::Reset(proto, gateway.clone(), inflight),
+            started,
         );
         if let Some(id) = inflight {
             // The in-flight request may receive an unobserved grant longer than requested.
@@ -327,10 +329,14 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         m: oneshot::Mapping,
         granted_at: Instant,
         now: Instant,
+        wall: SystemTime,
     ) -> (bool, bool) {
         let mut need_cleanup = false;
         let mut publish = false;
         let stale = self.attempt_stale(ctx);
+        if self.data.last_clock.is_none() {
+            self.data.last_clock = Some((now, wall));
+        }
 
         // Only reset ordering depends on commit time. Waiting for the second NAT-PMP
         // reply or this lock must not extend the grant.
@@ -341,9 +347,14 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         if let Some(u) = &m.upnp
             && let Some(ext_port) = NonZeroU16::new(u.external.port())
         {
-            self.data
-                .owned
-                .set_upnp_target(ctx.rule_id, (u.service.clone(), ext_port));
+            let expires_at = (!u.permanent).then_some(lease.router_expiry);
+            self.data.owned.record_upnp_current(
+                ctx.rule_id,
+                u.service.clone(),
+                ext_port,
+                expires_at,
+                now,
+            );
         }
         if stale {
             self.data
@@ -511,8 +522,8 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             i.abort = Some(abort);
         }
     }
-    pub(super) fn map_finished(&mut self, id: u64, rule_id: RuleId) {
-        self.data.owned.finish_map(rule_id);
+    pub(super) fn map_finished(&mut self, id: u64, rule_id: RuleId, now: Instant) {
+        self.data.owned.finish_map(rule_id, now);
         if self.data.inflight.as_ref().is_some_and(|i| i.id == id) {
             self.data.inflight = None;
         }
@@ -528,13 +539,13 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
     }
     pub(super) fn delete_validation_failed(&mut self, id: RuleId, closing: bool, now: Instant) {
         if closing {
-            self.data.owned.abandon(id);
+            self.data.owned.abandon(id, now);
         } else {
             self.data.owned.defer_delete(id, now);
         }
     }
-    pub(super) fn delete_fenced(&mut self, id: RuleId) {
-        self.data.owned.abandon(id);
+    pub(super) fn delete_fenced(&mut self, id: RuleId, now: Instant) {
+        self.data.owned.abandon(id, now);
     }
     pub(super) fn final_release_started(
         &mut self,
@@ -546,9 +557,9 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
         self.data.owned.claim_final_releases(now)
     }
-    pub(super) fn rebind_failed(&mut self) {
+    pub(super) fn rebind_failed(&mut self, now: Instant) {
         self.data.local_port = None;
-        self.invalidate("rebind failed", Invalidation::Orphan);
+        self.invalidate("rebind failed", Invalidation::Orphan, now);
     }
     pub(super) fn map_started(
         &mut self,
@@ -621,7 +632,12 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             return Err(Error::NoServices);
         };
         // An orphan still owns the same UDP wire identity. Adopt its protocol and nonce;
-        // never create an alias while any MAP or delete (including OS validation) owns it.
+        // never create an alias while any MAP or delete (including OS validation) owns it. A
+        // parked rule's delete counts too: it could find the new mapping and take it for the old one.
+        if self.data.owned.parked_delete_running(local_port, &gateway) {
+            self.data.retry_wanted = true;
+            return Err(Error::Busy);
+        }
         if let Some(e) = self.data.owned.for_identity(local_port, &gateway) {
             if e.mapping() || e.deleting() {
                 self.data.retry_wanted = true;
@@ -676,7 +692,14 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 }
             },
         };
-        let ids: HashSet<_> = self.data.owned.entries().iter().map(|e| e.id).collect();
+        let ids: HashSet<_> = self
+            .data
+            .owned
+            .entries()
+            .iter()
+            .chain(self.data.owned.parked_entries().iter())
+            .map(|e| e.id)
+            .collect();
         self.data.release_caps.retain(|id, _| ids.contains(id));
         if let Some(net) = &self.data.net {
             self.data
@@ -716,6 +739,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         net_gen: NetGen,
         cap: Arc<T>,
         release_cap: Arc<T>,
+        now: Instant,
     ) -> bool {
         let same = self
             .data
@@ -726,7 +750,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             old.cap.invalidate();
         }
         if !same {
-            self.invalidate("network changed", Invalidation::Orphan);
+            self.invalidate("network changed", Invalidation::Orphan, now);
             self.data.probe = ProbeCache::default();
             if self.data.disabled.is_none() {
                 self.data.facets = ProbeFacets::default();
@@ -743,6 +767,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
             .owned
             .entries()
             .iter()
+            .chain(self.data.owned.parked_entries().iter())
             .filter(|e| e.gateway.same_network(&gw))
             .map(|e| e.id)
             .collect();
@@ -779,10 +804,11 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         {
             self.lease_expired(now);
         }
+        self.data.owned.age_all_upnp_targets(slept, now);
         changed
     }
 
-    pub(super) fn port_changed(&mut self, new: Option<NonZeroU16>) -> bool {
+    pub(super) fn port_changed(&mut self, new: Option<NonZeroU16>, now: Instant) -> bool {
         if self.data.local_port == new {
             false
         } else {
@@ -791,7 +817,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 || self.data.inflight.is_some();
             self.data.local_port = new;
             if had {
-                self.invalidate("local port changed", Invalidation::Orphan);
+                self.invalidate("local port changed", Invalidation::Orphan, now);
             }
             had
         }
@@ -807,12 +833,12 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
 
-    pub(super) fn policy_disabled(&mut self, why: DisableReason) -> bool {
+    pub(super) fn policy_disabled(&mut self, why: DisableReason, now: Instant) -> bool {
         if self.data.disabled == Some(why) {
             return false;
         }
         self.data.disabled = Some(why);
-        self.invalidate("disabled", Invalidation::Orphan);
+        self.invalidate("disabled", Invalidation::Orphan, now);
         self.data.facets.pmp = Some(false);
         self.data.facets.pcp = Some(false);
         self.data.facets.upnp = Some(false);
@@ -859,15 +885,32 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         {
             return Vec::new();
         }
+        let current_gw = self.data.net.as_ref().map(|n| n.gateway.clone());
         if closing {
-            self.data.owned.claim_for_close(now)
+            self.data.owned.claim_for_close(now, current_gw.as_ref())
         } else {
-            self.data.owned.claim_orphans(now)
+            self.data.owned.claim_orphans(now, current_gw.as_ref())
         }
     }
 
     pub(super) fn delete_acknowledged(&mut self, id: RuleId, now: Instant) {
         self.data.owned.finish_delete(id, true, now);
+    }
+
+    pub(super) fn owned_remove_upnp_target(
+        &mut self,
+        id: RuleId,
+        target: &crate::owned::UpnpTarget,
+    ) {
+        self.data.owned.remove_upnp_target(id, target);
+    }
+
+    pub(super) fn owned_defer_upnp_target(
+        &mut self,
+        id: RuleId,
+        target: &crate::owned::UpnpTarget,
+    ) {
+        self.data.owned.defer_upnp_target(id, target);
     }
 
     pub(super) fn delete_unacknowledged(&mut self, id: RuleId, now: Instant) {
@@ -877,12 +920,12 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
 
-    pub(super) fn close_started(&mut self) -> bool {
+    pub(super) fn close_started(&mut self, now: Instant) -> bool {
         if self.data.phase != Phase::Running {
             return false;
         }
         self.data.phase = Phase::Closing;
-        self.invalidate("closing", Invalidation::Orphan);
+        self.invalidate("closing", Invalidation::Orphan, now);
         if let Some(net) = &self.data.net {
             net.cap.invalidate();
         }
@@ -905,12 +948,12 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
 
-    pub(super) fn drop_requested(&mut self) -> bool {
+    pub(super) fn drop_requested(&mut self, now: Instant) -> bool {
         if self.data.phase == Phase::Closed {
             return false;
         }
         self.data.phase = Phase::Closed;
-        self.invalidate("closing", Invalidation::Orphan);
+        self.invalidate("closing", Invalidation::Orphan, now);
         if let Some(net) = &self.data.net {
             net.cap.invalidate();
         }
@@ -1015,14 +1058,17 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         }
     }
     pub(super) fn delete_validated(&mut self, id: RuleId, closing: bool, cap: Arc<T>) -> bool {
-        // A fresh lookup cannot revive a fenced entry or a closed operation.
-        if (!closing && self.data.phase != Phase::Running)
-            || !self
-                .data
-                .owned
-                .get(id)
-                .is_some_and(|r| r.releasable() && r.deleting())
-        {
+        // A fresh lookup cannot revive a fenced entry in `entries` or a closed operation.
+        // Parked permanent rules are claimed only for the present validated gateway and carry
+        // their own retry schedule.
+        if !closing && self.data.phase != Phase::Running {
+            return false;
+        }
+        let allowed = match self.data.owned.get(id) {
+            Some(r) => r.releasable() && r.deleting(),
+            None => self.data.owned.get_any(id).is_some_and(|r| r.deleting()),
+        };
+        if !allowed {
             return false;
         }
         self.data.release_caps.insert(id, cap);
