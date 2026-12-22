@@ -11,7 +11,7 @@ use kameo::{
 };
 use tokio::sync::watch;
 use ts_control::{
-    AsyncControlClient, AuthKind, ControlTimeSample, Endpoint, EndpointType, Epoch,
+    AsyncControlClient, AuthKind, ClientVersion, ControlTimeSample, Endpoint, EndpointType, Epoch,
     Error as ControlError, IdTokenError, LoginFlags, LoginGen, LogoutError, MapChange, Node,
     SessionOpen, SetDnsError, Sideband, SshPolicy, StateUpdate, Status, StatusReceiver, TkaStatus,
     TkaSyncError, tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature,
@@ -217,6 +217,10 @@ pub struct Params {
     /// Sender for the latest control time the peer tracker judges expiry against (Go
     /// `onControlTime`). The runner forwards the client's samples of the current epoch.
     pub(crate) control_time: watch::Sender<Option<ControlTimeSample>>,
+
+    /// Sender for the last client version control sent (Go `b.lastClientVersion`). It outlives the
+    /// client: a logout does not clear it, as in Go.
+    pub(crate) client_version: watch::Sender<Option<ClientVersion>>,
 
     /// Sender for the runner's current epoch (Go's `b.cc`). The runner's [`Backend`] is the sole
     /// writer: a logout moves it before anything else, and the peer tracker judges its installed map
@@ -784,6 +788,7 @@ impl kameo::Actor for ControlRunner {
                 epoch_rx,
                 params.control_time.clone(),
                 pop_browser_url.clone(),
+                params.client_version.clone(),
             ),
         ];
 
@@ -3181,18 +3186,20 @@ fn spawn_status_pump(
 }
 
 /// Forward the client's out-of-band values of the current epoch: control time to the peer
-/// tracker's cell, consent URLs to the sticky `pop_browser_url` cell.
+/// tracker's cell, consent URLs to the sticky `pop_browser_url` cell. The client version goes to its
+/// cell whatever the epoch: it is about this program, not about the login.
 fn spawn_sideband_reader(
     mut sideband: Sideband,
     epoch: watch::Receiver<Epoch>,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     pop_browser_url: watch::Sender<Option<url::Url>>,
+    client_version: watch::Sender<Option<ClientVersion>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // Each half runs to its own end, so a closed clock cell cannot cut short the URLs already
+        // Each part runs to its own end, so a closed clock cell cannot cut short the URLs already
         // queued, nor the other way round.
-        let (mut clock_open, mut urls_open) = (true, true);
-        while clock_open || urls_open {
+        let (mut clock_open, mut urls_open, mut version_open) = (true, true, true);
+        while clock_open || urls_open || version_open {
             tokio::select! {
                 changed = sideband.control_time.changed(), if clock_open => {
                     if changed.is_err() {
@@ -3213,6 +3220,14 @@ fn spawn_sideband_reader(
                         sticky_update_pop_browser_url(&pop_browser_url, Some(&url));
                     }
                     drop(current);
+                }
+                changed = sideband.client_version.changed(), if version_open => {
+                    if changed.is_err() {
+                        version_open = false;
+                        continue;
+                    }
+                    let version = sideband.client_version.borrow_and_update().clone();
+                    client_version.send_replace(version);
                 }
             }
         }
@@ -8172,6 +8187,38 @@ mod first_sync_hold_tests {
 }
 
 #[cfg(test)]
+mod sideband_reader_tests {
+    use super::*;
+
+    /// The client version crosses to the runtime's cell in any epoch, and the end of a client does
+    /// not clear it (Go never clears `lastClientVersion`, `ipn/ipnlocal/local.go:4738-4749`).
+    #[tokio::test]
+    async fn the_client_version_reaches_its_cell_and_outlives_the_client() {
+        let clock = watch::Sender::new(None);
+        let (urls, consent_urls) = tokio::sync::mpsc::channel(1);
+        let version = watch::Sender::new(None);
+        let cell = watch::Sender::new(None);
+        let reader = spawn_sideband_reader(
+            Sideband {
+                control_time: clock.subscribe(),
+                consent_urls,
+                client_version: version.subscribe(),
+            },
+            watch::channel(Epoch::initial().next()).1,
+            watch::Sender::new(None),
+            watch::Sender::new(None),
+            cell.clone(),
+        );
+        let mut offered = ClientVersion::default();
+        offered.latest_version = "1.110.0".into();
+        version.send_replace(Some(offered.clone()));
+        drop((clock, urls, version));
+        reader.await.unwrap();
+        assert_eq!(*cell.borrow(), Some(offered));
+    }
+}
+
+#[cfg(test)]
 mod forward_control_time_tests {
     use super::*;
 
@@ -8251,6 +8298,7 @@ mod status_handoff_tests {
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
                 epoch: watch::Sender::new(Epoch::initial()),
                 tka_store: TkaChainStore::memory(),
                 direct: stack.direct.clone(),
@@ -8332,6 +8380,7 @@ mod status_handoff_tests {
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
                 epoch: watch::Sender::new(Epoch::initial()),
                 tka_store: TkaChainStore::memory(),
                 direct: stack.direct.clone(),
@@ -8403,6 +8452,7 @@ mod status_handoff_tests {
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
                 epoch: watch::Sender::new(Epoch::initial()),
                 tka_store: TkaChainStore::memory(),
                 direct: stack.direct.clone(),

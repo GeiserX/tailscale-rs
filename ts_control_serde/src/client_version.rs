@@ -1,7 +1,6 @@
 use alloc::borrow::Cow;
 
 use serde::Deserialize;
-use url::Url;
 
 /// Information about the latest Tailscale version that's available for this node's platform and
 /// packaging type, including whether this node is already running it.
@@ -14,10 +13,13 @@ pub struct ClientVersion<'a> {
     /// and package type.
     pub running_latest: bool,
     /// If populated, contains the latest semantic version available for download for this
-    /// Tailscale node's platform and package type. This will be `None` only if
+    /// Tailscale node's platform and package type. This will be empty only if
     /// [`ClientVersion::running_latest`] is `true`.
+    ///
+    /// Owned when the JSON string has an escape, which a plain `&str` refuses, and with it the whole
+    /// map response.
     #[serde(borrow)]
-    pub latest_version: &'a str,
+    pub latest_version: Cow<'a, str>,
     /// Indicates this Tailscale node is missing an important security update. The update may be in
     /// [`ClientVersion::latest_version`] or any earlier version.
     ///
@@ -31,12 +33,14 @@ pub struct ClientVersion<'a> {
     ///
     /// This field should always be `false` if [`ClientVersion::running_latest`] is `true`.
     pub notify: bool,
-    /// A [`Url`] to open in the platform's web browser when the user clicks on the notification.
-    /// Only populated when [`ClientVersion::notify`] is `true`.
+    /// A URL to open in the platform's web browser when the user clicks on the notification.
+    /// Only populated when [`ClientVersion::notify`] is `true`. Go keeps it as the string control
+    /// sent (`tailcfg/tailcfg.go:2349`), so a value that is not a URL does not fail the map
+    /// response.
     ///
     /// Wire key `NotifyURL` (Go's `URL` acronym), not the `PascalCase` default `NotifyUrl`.
-    #[serde(rename = "NotifyURL")]
-    pub notify_url: Option<Url>,
+    #[serde(rename = "NotifyURL", borrow)]
+    pub notify_url: Option<Cow<'a, str>>,
     /// The text to show in the notification. Only populated when [`ClientVersion::notify`] is
     /// `true`.
     #[serde(borrow)]
@@ -68,6 +72,18 @@ mod tests {
             Some("Update now:\n\"security & stability\" fixes\\n")
         );
         assert!(cv.notify);
+    }
+
+    /// Go's `LatestVersion` and `NotifyURL` are plain strings (`tailcfg/tailcfg.go:2324-2355`): an
+    /// escape in one, or text that is no URL, is kept as it is and never fails the decode.
+    #[test]
+    fn version_and_url_are_any_string() {
+        let cv: ClientVersion = serde_json::from_str(
+            r#"{"LatestVersion": "1.110.0\u002b1", "NotifyURL": "not a url\u0026"}"#,
+        )
+        .expect("any string decodes");
+        assert_eq!(cv.latest_version, "1.110.0+1");
+        assert_eq!(cv.notify_url.as_deref(), Some("not a url&"));
     }
 
     /// The no-escape fast path still decodes (and borrows zero-copy, though that is not observable

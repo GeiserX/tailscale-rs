@@ -361,11 +361,10 @@ pub struct Config {
     /// Whether a background updater should *check* for available updates (Go `Prefs.AutoUpdate.Check`).
     /// Defaults to `false`.
     ///
-    /// **Carried pref only — the engine never acts on it and it is never sent to control.** In Go this
-    /// gates a purely local background update-check loop in the daemon; it is not part of `Hostinfo`
-    /// and never crosses the control wire. This fork has no updater (engine, not daemon), so the value
-    /// is stored and threaded through to [`ts_control::Config`] solely so a downstream daemon can carry
-    /// the pref. Storing it (rather than dropping it) is the faithful mirror of tsnet's pref state.
+    /// When `true`, [`Status::client_version`](crate::Status::client_version) has the version control
+    /// offers, and [`Device::health`](crate::Device::health) warns when it is newer than this one,
+    /// as in Go (`ipn/ipnlocal/local.go:1566-1568`, `health/health.go:1271-1289`). It is never sent
+    /// to control, and nothing here installs an update. Go's default is `true`.
     pub auto_update_check: bool,
 
     /// The OS username permitted to operate this node over a local management API

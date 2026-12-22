@@ -31,6 +31,7 @@ pub mod acme;
 mod cert;
 #[cfg(feature = "async_tokio")]
 mod cert_cache;
+mod client_version;
 mod config;
 #[cfg(feature = "async_tokio")]
 mod control_dialer;
@@ -73,6 +74,7 @@ pub use cert_cache::{
     CertRenewalHandle, CertValidity, DomainCertResolver, INITIAL_RETRY_BACKOFF, MAX_RETRY_BACKOFF,
     SystemClock, parse_cert_validity, retry_backoff_delay,
 };
+pub use client_version::ClientVersion;
 #[doc(inline)]
 pub use config::{
     C2nState, Config, ConfigError, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE,
@@ -89,7 +91,7 @@ pub use expiry::{
     FLAG_EXPIRED_PEERS_EPOCH_UNIX, FlaggedPeer, MIN_CLOCK_DELTA_SECS, PEER_KEY_EXPIRED,
     flag_expired_peers_epoch,
 };
-pub use hostinfo::{HostInfoData, PACKAGE_TSNET};
+pub use hostinfo::{HostInfoData, PACKAGE_TSNET, TAILSCALE_VERSION};
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, HostFacts, Id as NodeId, Location, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES,

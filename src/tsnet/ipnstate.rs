@@ -2,7 +2,7 @@
 //! `/status`, so a Go client can read it.
 //!
 //! The structs here have Go's field names, order and `omitempty` rules. What this node does not
-//! know is left at Go's zero value: the version update, extra DNS records, byte counts, handshake
+//! know is left at Go's zero value: extra DNS records, byte counts, handshake
 //! and last-write times, endpoint candidates, Taildrop eligibility, profile pictures and the
 //! magicsock and engine flags. Capabilities have their names and never their values.
 
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
-use crate::{Location, Status, StatusNode};
+use crate::{ClientVersion, Location, Status, StatusNode};
 
 /// Go adds this first entry to `Self.Capabilities` (`ipn/ipnlocal/local.go:1630`).
 const DEPRECATED_CAPS: &str = "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508";
@@ -68,7 +68,7 @@ struct GoStatus<'a> {
     extra_records: Option<()>,
     peer: Option<BTreeMap<String, GoPeer<'a>>>,
     user: Option<BTreeMap<i64, GoUser<'a>>>,
-    client_version: Option<()>,
+    client_version: Option<&'a ClientVersion>,
 }
 
 #[derive(Serialize)]
@@ -366,7 +366,7 @@ pub(super) fn status_json(s: &Status) -> Vec<u8> {
                 })
                 .collect()
         }),
-        client_version: None,
+        client_version: s.client_version.as_ref(),
     };
     serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())
 }
@@ -494,6 +494,11 @@ mod tests {
                 user(11, "bob@example.com", None, &[]),
             ]
             .into(),
+            client_version: serde_json::from_str(
+                r#"{"LatestVersion": "1.110.0", "UrgentSecurityUpdate": true, "Notify": true,
+                    "NotifyURL": "https://example.com/a?b&c", "NotifyText": "Update"}"#,
+            )
+            .unwrap(),
         };
         assert_eq!(our_json(&status), go_json("full"));
     }

@@ -160,6 +160,9 @@ pub use ts_runtime::control_runner::{LoginError, LoginProgress};
 // Re-exported so an embedder authorising an inbound connection on `WhoIs::user_profile` can name
 // the profile type — and match on its `groups` — through the `tailscale` facade alone, without
 // taking a direct dependency on `ts_control`.
+/// The version control offers, from [`Device::watch_client_version`] (Go `tailcfg.ClientVersion`).
+#[doc(inline)]
+pub use ts_control::ClientVersion;
 /// A user's id in the tailnet (Go `tailcfg.UserID`), the key of [`Device::user_profile`].
 pub use ts_control::UserId;
 #[doc(inline)]
@@ -2133,6 +2136,24 @@ impl Device {
     /// device lives on, the receivers see the channel close: call this again from a live runtime.
     pub fn watch_health(&self) -> tokio::sync::watch::Receiver<HealthState> {
         self.runtime.watch_health()
+    }
+
+    /// Watch the Tailscale version control offers this node (Go `Notify.ClientVersion`,
+    /// `ipn/ipnlocal/local.go:4738-4749`; LocalAPI `update/check`).
+    ///
+    /// The receiver holds the last version control sent, so `borrow()` answers "what is it now":
+    /// `None` until control sends the first, and never `None` again, since a map without one, a
+    /// reconnect or a logout keeps the last. It changes every time control sends a version, also
+    /// when it is the same one again.
+    ///
+    /// It holds the latest version only and is not a queue: when two versions arrive before the
+    /// caller looks, the caller sees one change and the second version.
+    ///
+    /// Go tells a bus watcher about a version only while `Prefs.AutoUpdate.Check` is on. This
+    /// receiver does not look at [`Config::auto_update_check`]; [`Status::client_version`] and the
+    /// `update-available` warnings of [`health`](Self::health) do.
+    pub fn watch_client_version(&self) -> tokio::sync::watch::Receiver<Option<ClientVersion>> {
+        self.runtime.watch_client_version()
     }
 
     /// The profile of user `id` from the current netmap: login name, display name and groups

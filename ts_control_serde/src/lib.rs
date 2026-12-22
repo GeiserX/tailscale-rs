@@ -34,6 +34,7 @@ mod user;
 pub mod util;
 mod web_client;
 
+pub use client_version::ClientVersion;
 pub use debug::Debug;
 pub use derp_map::{
     DerpMap, DerpServer, IpUsage as DerpIpUsage, Region as DerpRegion, RegionId as DerpRegionId,

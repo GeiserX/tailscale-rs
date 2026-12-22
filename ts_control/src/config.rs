@@ -603,12 +603,9 @@ pub struct Config {
     #[serde(default)]
     pub auto_update_apply: Option<bool>,
 
-    /// Whether this node's (hypothetical) background updater should *check* for available updates
-    /// (Go `Prefs.AutoUpdate.Check`). **Carried pref only — not read inside `ts_control` and never
-    /// sent to control.** In Go this gates a purely local background update-check loop in the daemon;
-    /// it is not part of `Hostinfo` and never crosses the control wire, so storing it is the faithful
-    /// mirror of tsnet state. This fork has no updater (engine, not daemon), so the pref is carried
-    /// for a downstream daemon to consult and has no effect inside the engine. Defaults to `false`.
+    /// Whether to tell the user about the version control offers (Go `Prefs.AutoUpdate.Check`). Not
+    /// read inside `ts_control` and never sent to control: the runtime reads it for its status and
+    /// its health warnings. Defaults to `false`; Go's default is `true`.
     #[serde(default)]
     pub auto_update_check: bool,
 

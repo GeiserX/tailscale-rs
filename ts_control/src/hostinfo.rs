@@ -17,7 +17,7 @@
 
 /// Protocol compatibility target for [`ts_capabilityversion::CapabilityVersion::CURRENT`].
 /// Go v1.106.0 declares capability 152 in `tailcfg/tailcfg.go`.
-const TAILSCALE_VERSION: &str = "1.106.0";
+pub const TAILSCALE_VERSION: &str = "1.106.0";
 
 /// Compatibility metadata paired with `TAILSCALE_VERSION` in Hostinfo.
 /// Taken from that release's `go.toolchain.version`.
