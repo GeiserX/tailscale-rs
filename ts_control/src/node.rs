@@ -68,6 +68,13 @@ pub fn is_tailscale_ip(addr: IpAddr) -> bool {
     }
 }
 
+/// Whether `addr` stands for an IPv4 address behind a subnet router: the 4via6 range
+/// (`fd7a:115c:a1e0:b1a::/64`, Go `tsaddr.TailscaleViaRange`). It is a part of the range that
+/// [`is_tailscale_ip`] covers, but no node has an address in it.
+pub fn is_4via6(addr: IpAddr) -> bool {
+    matches!(addr, IpAddr::V6(v6) if v6.segments()[..4] == [0xfd7a, 0x115c, 0xa1e0, 0x0b1a])
+}
+
 /// The unique id of a node.
 pub type Id = i64;
 

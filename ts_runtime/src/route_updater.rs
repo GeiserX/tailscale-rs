@@ -567,6 +567,10 @@ impl Message<RecomputeRoutes> for RouteUpdater {
 /// (`forwarder_transport`), which splices them to real OS sockets. Splitting on `is_subnet_route`
 /// (the same Go-mirroring predicate `nmcfg.go` uses) rather than matching the advertised prefix set
 /// by equality keeps the split independent of how control echoes prefixes back to us.
+///
+/// A 4via6 address is in the range of the tailnet but is never a node's own. A `/128` route to one
+/// goes to the forwarder too, as Go gives the whole 4via6 range to its netstack
+/// (`wgengine/netstack/netstack.go:1366`).
 fn split_inbound_routes(
     node: &ts_control::Node,
     app_transport: OverlayTransportId,
@@ -575,7 +579,9 @@ fn split_inbound_routes(
     let mut out = ts_bart::Table::default();
 
     for &accepted_route in &node.accepted_routes {
-        let transport = if node.is_subnet_route(&accepted_route) {
+        let transport = if node.is_subnet_route(&accepted_route)
+            || ts_control::is_4via6(accepted_route.addr())
+        {
             forwarder_transport
         } else {
             app_transport
@@ -793,6 +799,26 @@ mod tests {
         // Exit-node default route -> forwarder netstack. (DirectDialer structurally refuses the
         // egress, so this is leak-free until an exit-capable dialer is explicitly wired.)
         assert_eq!(routed_transport(&table, "8.8.8.8"), Some(fwd));
+    }
+
+    #[test]
+    fn inbound_split_sends_ipv6_subnets_to_forwarder() {
+        let (app, fwd) = (OverlayTransportId(0), OverlayTransportId(1));
+        let mut node = split_router_node();
+        let own = "fd7a:115c:a1e0::7";
+        // One host behind the 4via6 site 7: a single address in the range of the tailnet.
+        let via = "fd7a:115c:a1e0:b1a:0:7:a01:203";
+        for route in [
+            &format!("{own}/128"),
+            &format!("{via}/128"),
+            "2001:db8::/64",
+        ] {
+            node.accepted_routes.push(route.parse().unwrap());
+        }
+        let table = split_inbound_routes(&node, app, fwd);
+        assert_eq!(routed_transport(&table, own), Some(app));
+        assert_eq!(routed_transport(&table, via), Some(fwd));
+        assert_eq!(routed_transport(&table, "2001:db8::9"), Some(fwd));
     }
 
     /// A row whose node key changes is a new peer: its routes and source-filter entries move to
