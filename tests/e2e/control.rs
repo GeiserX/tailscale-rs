@@ -85,6 +85,7 @@ struct State {
     /// By machine key: a node keeps its identity when its node key changes.
     nodes: BTreeMap<String, Node>,
     with_endpoints: bool,
+    derp_map: Value,
     ssh_policy: Value,
     /// Why control refuses every login, if it does.
     refusal: String,
@@ -98,7 +99,6 @@ struct Inner {
     /// The `host:port` it listens on.
     authority: String,
     key: MachinePrivateKey,
-    derp_map: Value,
     state: Mutex<State>,
     /// Bumped on every change; every open poll then sends a new map response.
     changed: watch::Sender<u64>,
@@ -135,8 +135,10 @@ impl Control {
         let inner = Arc::new(Inner {
             authority,
             key: MachinePrivateKey::random(),
-            derp_map,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                derp_map,
+                ..State::default()
+            }),
             changed: watch::Sender::new(0),
             ssh_holds,
         });
@@ -155,6 +157,11 @@ impl Control {
             held: held.into(),
             _accept: accept,
         }
+    }
+
+    /// Give every node this DERP map.
+    pub fn set_derp_map(&self, map: Value) {
+        self.inner.change(|s| s.derp_map = map);
     }
 
     /// Give every node this SSH policy.
@@ -422,7 +429,7 @@ impl Inner {
             .collect();
         json!({
             "Node": s.nodes[machine].to_json(true),
-            "DERPMap": self.derp_map,
+            "DERPMap": s.derp_map,
             "Domain": "example.com",
             // MagicDNS for the names of the nodes.
             "DNSConfig": { "Proxied": true, "Domains": ["example.ts.net"] },

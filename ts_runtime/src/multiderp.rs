@@ -1775,6 +1775,11 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
             return;
         };
 
+        let changed = derp_map.len() != self.regions.len()
+            || derp_map
+                .iter()
+                .any(|(id, r)| self.regions.get(id) != Some(r));
+
         // A region the new map does not have is withdrawn (an empty map withdraws every one):
         // nothing is routed or relayed through it any more.
         let mut routes_changed = false;
@@ -1817,6 +1822,9 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
         if routes_changed && let Err(e) = self.env.publish(DerpRoutesChanged).await {
             tracing::error!(error = %e, "publishing a DERP region withdrawal");
         }
+        if changed && let Err(e) = self.env.publish(DerpMapChanged).await {
+            tracing::error!(error = %e, "publishing a DERP map change");
+        }
     }
 }
 
@@ -1825,6 +1833,12 @@ impl Message<Arc<ts_control::StateUpdate>> for Multiderp {
 /// every peer's route again.
 #[derive(Debug, Clone, Copy)]
 pub struct DerpRoutesChanged;
+
+/// The DERP map is not the one before, and [`Multiderp`] has taken it over. The new map can name
+/// other STUN servers, so [`DirectManager`](crate::direct::DirectManager) asks them at once (Go
+/// v1.106.0 `c.ReSTUN("derp-map-update")`, wgengine/magicsock/derp.go:850-883).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerpMapChanged;
 
 /// A DERP dial or connection failed; our network conditions may have changed, so
 /// [`DirectManager`](crate::direct::DirectManager) triggers an immediate STUN sweep (Go v1.106.0
