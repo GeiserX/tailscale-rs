@@ -4685,6 +4685,18 @@ mod key_commit_tests {
                     .expect("the tracker processed the replay")
                     .expect("the tracker is alive");
                 assert_eq!(peers.borrow().len(), usize::from(committed));
+                // The map does not depend on the key. The runner sets it after the tracker's update.
+                let map = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(map) = dev.derp_map().await.unwrap() {
+                            return map;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the cached DERP map answers while control is silent");
+                assert_eq!(map.go_regions.as_ref().unwrap().len(), 1);
                 if committed {
                     let route = std::net::IpAddr::from([100, 64, 0, 2]);
                     assert!(!dev.peers_with_route(route).await.unwrap().is_empty());

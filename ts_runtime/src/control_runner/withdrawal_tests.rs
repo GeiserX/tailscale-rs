@@ -1532,6 +1532,10 @@ mod replay {
         entered_rx.await.unwrap();
         rig.settle().await;
         assert!(!rig.last().withdrawn, "the cache's peers are installed");
+        assert!(
+            rig.env.derp_map.borrow().is_some(),
+            "the cached DERP map is there while registration waits"
+        );
 
         logout_tx.send_replace(true);
         let mut withdrawn = false;
@@ -1545,6 +1549,7 @@ mod replay {
         }
         assert!(withdrawn, "the peers are withdrawn");
         assert!(rig.down("p", 2).await);
+        assert_eq!(*rig.env.derp_map.borrow(), None, "a logout forgets the map");
         assert!(
             rig.runner.wait_for_startup().now_or_never().is_none(),
             "the expiry is still pending"

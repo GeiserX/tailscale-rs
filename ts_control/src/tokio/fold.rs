@@ -597,7 +597,7 @@ impl MapSessionFold {
 /// Go's DERP-map fold (`map.go:389-445`): `nil` regions keep the previous regions and their
 /// `OmitDefaultRegions`; `nil` home parameters keep the previous ones, and a `nil` region score
 /// inside new home parameters keeps the previous scores. A null region is dropped by the decode.
-fn fold_derp_map(
+pub(super) fn fold_derp_map(
     last: Option<&FoldedDerpMap>,
     dm: &ts_control_serde::DerpMap<'_>,
 ) -> FoldedDerpMap {

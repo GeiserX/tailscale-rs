@@ -408,6 +408,24 @@ impl NetmapCache {
         }
         core::num::NonZeroU32::new(home).map(ts_derp::RegionId)
     }
+
+    /// The cached netmap's DERP map with every field control sent, the region scores included (Go
+    /// `NetworkMap.DERPMap` as `netmapcache` loads it). `None` when nothing is cached or the cached
+    /// netmap has no DERP map.
+    pub async fn load_derp_map(&self) -> Option<alloc::sync::Arc<super::FoldedDerpMap>> {
+        #[derive(serde::Deserialize)]
+        struct Cached<'a> {
+            #[serde(borrow, default, rename = "DERPMap")]
+            derp_map: Option<ts_control_serde::DerpMap<'a>>,
+        }
+
+        let frame = self.load().await?;
+        let cached: Cached<'_> = serde_json::from_slice(&frame).ok()?;
+        Some(alloc::sync::Arc::new(super::fold::fold_derp_map(
+            None,
+            &cached.derp_map?,
+        )))
+    }
 }
 
 /// A JSON object as its members in document order, duplicates included, each value as its raw

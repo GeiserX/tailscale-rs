@@ -2625,9 +2625,10 @@ impl Runtime {
     /// The DERP map of the current netmap (Go `LocalBackend.DERPMap`,
     /// `ipn/ipnlocal/local.go:8256-8258`, served by LocalAPI `derpmap`,
     /// `ipn/localapi/localapi.go:1117-1126`), with every field control sent. `Ok(None)` before the
-    /// first netmap and after a logout.
+    /// first netmap and after a logout. A netmap replayed from the cache counts, so a node that
+    /// starts with no answer from control has its map at once.
     pub async fn derp_map(&self) -> Result<Option<Arc<ts_control::FoldedDerpMap>>, Error> {
-        Ok(self.control.ask(control_runner::CurrentDerpMap).await?)
+        Ok(self.env.derp_map.borrow().clone())
     }
 
     /// What the certificate cache holds for `domain` (Go `LocalBackend.CertStatus`, served by

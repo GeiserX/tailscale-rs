@@ -452,6 +452,11 @@ pub struct Env {
     /// the home region choice read it.
     pub derp_activity: crate::derp_latency::DerpActivity,
 
+    /// The DERP map of the current netmap, cached or live: `None` before the first one and after a
+    /// logout. The control runner writes it once the map is published. It is a cell, not a question
+    /// to the runner, because the runner answers nothing until its registration ends.
+    pub derp_map: Arc<watch::Sender<Option<Arc<ts_control::FoldedDerpMap>>>>,
+
     /// How long the application datapath has been idle — the fork's `tstun.Wrapper.IdleDuration`,
     /// which Go's `wgengine` hands magicsock as `Conn.idleFunc`.
     ///
@@ -694,6 +699,7 @@ impl Env {
             ingress_active,
             funnel_ingress: Default::default(),
             derp_activity: Default::default(),
+            derp_map: Arc::new(watch::Sender::new(None)),
             // The idleness clock starts at construction with no send recorded, so a runtime that
             // never carries a packet reads as idle from `Runtime::spawn` onwards — the same reading
             // Go gets from its zero-valued `lastActivityAtomic`.
