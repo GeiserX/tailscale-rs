@@ -3780,6 +3780,19 @@ impl Message<LinkState> for ControlRunner {
     }
 }
 
+/// Take `0` as the self node, as a netmap would.
+#[cfg(test)]
+pub(crate) struct SetSelfNode(pub(crate) Node);
+
+#[cfg(test)]
+impl Message<SetSelfNode> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetSelfNode, _: &mut Context<Self, Self::Reply>) {
+        self.self_node.send_replace(Some(msg.0));
+    }
+}
+
 /// Whether the control client is paused for a lost network.
 #[cfg(test)]
 pub(crate) struct LinkPaused;

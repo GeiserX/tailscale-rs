@@ -95,6 +95,7 @@ mod tka_sync;
 #[cfg(feature = "tun")]
 mod tun_actor;
 
+pub use control_pinger::PingError;
 pub use device_state::{DeviceState, RegistrationError};
 pub use direct::{RelayClientInfo, RelayServerSession, RelayServerStatus};
 pub(crate) use env::Env;
@@ -2182,16 +2183,57 @@ impl Runtime {
     ///
     /// Returns `Ok(PingResult)` (with [`PingResult::err`](ts_control::PingResult::err) set for
     /// target-level answers like local IP, unknown peer, expired key, or PeerAPI HTTP failures),
-    /// or `Err` when the ping times out or fails before a result can be produced.
+    /// or a [`PingError`] when the ping fails before a result can be produced. `timeout` bounds the
+    /// whole call.
     pub async fn ping(
         &self,
         dst: core::net::IpAddr,
         ping_type: ts_control::PingType,
         timeout: Duration,
-    ) -> Result<ts_control::PingResult, String> {
-        self.pinger()
-            .ping_with_timeout(dst, ping_type, timeout)
-            .await
+    ) -> Result<ts_control::PingResult, PingError> {
+        let mut shutdown = self.env.shutdown.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => Err(PingError::Cancelled),
+            res = self.ping_until(dst, ping_type, tokio::time::Instant::now() + timeout) => res,
+        }
+    }
+
+    async fn ping_until(
+        &self,
+        dst: core::net::IpAddr,
+        ping_type: ts_control::PingType,
+        deadline: tokio::time::Instant,
+    ) -> Result<ts_control::PingResult, PingError> {
+        // Tells a node without a netmap from a control runner that is too busy to answer.
+        let no_map = std::sync::atomic::AtomicBool::new(false);
+        let up = async {
+            let mut self_node = self.control.ask(control_runner::WatchSelfNode).await.ok()?;
+            no_map.store(true, std::sync::atomic::Ordering::Relaxed);
+            self_node.wait_for(Option::is_some).await.ok()?;
+            Some(self_node)
+        };
+        let mut self_node = match tokio::time::timeout_at(deadline, up).await {
+            Ok(Some(self_node)) => self_node,
+            Ok(None) => return Err(PingError::Cancelled),
+            Err(_) if no_map.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(PingError::NotRunning);
+            }
+            Err(_) => return Err(PingError::Timeout),
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // The cell closes when the control runner stops, and the rest of the node with it.
+        let stopped = async { while self_node.changed().await.is_ok() {} };
+        let pinger = self.pinger();
+        tokio::select! {
+            biased;
+            () = stopped => Err(PingError::Cancelled),
+            // An actor that stops under the ping gives a reason of its own.
+            res = pinger.ping_with_timeout(dst, ping_type, left) => match res {
+                Err(_) if *self.shutdown.borrow() => Err(PingError::Cancelled),
+                res => res,
+            },
+        }
     }
 
     /// A pinger over this runtime's actors.
@@ -2210,6 +2252,20 @@ impl Runtime {
             #[cfg(test)]
             test_self_node: None,
         }
+    }
+
+    /// [`ping`](Self::ping) `dst` with an ICMP echo and return the round-trip time. Every answer
+    /// that is not a reply is an error with its reason.
+    pub async fn ping_icmp(
+        &self,
+        dst: core::net::IpAddr,
+        timeout: Duration,
+    ) -> Result<Duration, PingError> {
+        if dst.is_ipv6() && !self.env.enable_ipv6 {
+            return Err(PingError::Ipv6Unsupported);
+        }
+        let res = self.ping(dst, ts_control::PingType::Icmp, timeout).await?;
+        control_pinger::echo_latency(dst, res)
     }
 
     /// Send a disco ping to the peer holding tailnet IP `dst` **now** and await the pong, returning
@@ -5094,6 +5150,72 @@ mod tests {
         assert_eq!((node, later), (None, None));
         let logged_out = Err(RegistrationError::LoggedOut);
         assert_eq!((running, again), (logged_out.clone(), logged_out));
+    }
+
+    /// A ping on a node without a netmap says that the node is not running, and one on a node that
+    /// stops says so, instead of a timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ping_names_a_node_that_is_not_up() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("ping");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let dst = "192.0.2.1".parse().unwrap();
+        let registering = runtime.ping_icmp(dst, Duration::from_millis(100)).await;
+        let typed = runtime
+            .ping(
+                dst,
+                ts_control::PingType::PeerApi,
+                Duration::from_millis(100),
+            )
+            .await;
+        // A node that is up, and stops during the ping. The control runner is busy until then, so
+        // nothing else can end the ping first.
+        let node = peer_tracker::tka_tests::peer_node("own", [7; 32], Vec::new());
+        let up = runtime.control.ask(control_runner::SetSelfNode(node));
+        up.await.unwrap();
+        let (free, busy) = tokio::sync::oneshot::channel();
+        runtime.control.tell(Busy(busy)).await.unwrap();
+        let (stopped, ()) = tokio::join!(biased; runtime.ping_icmp(dst, Duration::from_secs(5)), async {
+            runtime.stop();
+        });
+        drop(free);
+        let after = runtime.ping_icmp(dst, Duration::from_secs(5)).await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(registering, Err(PingError::NotRunning));
+        assert_eq!(typed, Err(PingError::NotRunning));
+        assert_eq!(stopped, Err(PingError::Cancelled));
+        assert_eq!(after, Err(PingError::Cancelled));
+    }
+
+    /// The timeout of a ping bounds the whole call, also while the control runner is too busy to
+    /// answer the first question, and a stop ends the wait. A busy runner is no missing netmap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ping_ends_on_time_while_the_control_runner_is_busy() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("ping-busy");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let (free, busy) = tokio::sync::oneshot::channel();
+        runtime.control.tell(Busy(busy)).await.unwrap();
+        let dst = "192.0.2.1".parse().unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            let late = runtime.ping_icmp(dst, Duration::from_millis(20)).await;
+            let mut stopped = Box::pin(runtime.ping_icmp(dst, Duration::from_secs(3600)));
+            assert!(futures::poll!(&mut stopped).is_pending());
+            runtime.stop();
+            (late, stopped.await)
+        })
+        .await;
+        drop(free);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+        let ended = ended.expect("neither ping waits for the runner");
+        assert_eq!(ended, (Err(PingError::Timeout), Err(PingError::Cancelled)));
     }
 
     /// Go's `Auto` stores what a program sets and its `LocalBackend` answers from what it knows,
