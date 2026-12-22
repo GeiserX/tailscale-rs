@@ -1667,6 +1667,7 @@ impl kameo::Actor for DirectManager {
         // A broken DERP connection may mean our network conditions changed (Go v1.106.0
         // `c.ReSTUN("derp-recv-error")`, wgengine/magicsock/derp.go:586-588).
         env.subscribe::<multiderp::DerpRecvError>(&slf).await?;
+        env.subscribe::<multiderp::DerpMapChanged>(&slf).await?;
 
         let peer_db: Arc<RwLock<Option<Arc<PeerDb>>>> = Default::default();
         // Off until control says otherwise: the attribute is a debugging escape hatch, and its
@@ -2002,6 +2003,16 @@ impl Message<multiderp::DerpRecvError> for DirectManager {
         );
         if let Err(e) = self.re_stun().await {
             tracing::trace!(error = %e, "ReSTUN after derp receive error");
+        }
+    }
+}
+
+impl Message<multiderp::DerpMapChanged> for DirectManager {
+    type Reply = ();
+
+    async fn handle(&mut self, _: multiderp::DerpMapChanged, _ctx: &mut Context<Self, ()>) {
+        if let Err(e) = self.re_stun().await {
+            tracing::debug!(error = %e, "re-STUN on a new DERP map");
         }
     }
 }

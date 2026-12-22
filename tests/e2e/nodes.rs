@@ -1,7 +1,7 @@
 //! Two devices on one tailnet: they log in, talk over DERP, find a direct path, rotate a key and
 //! survive the loss of control.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use tailscale::{
     Config, Device, Error, LoginEvent, LoginFlags, RegistrationError, netstack::TcpStream,
@@ -215,20 +215,45 @@ async fn nodes_come_back_after_control_drops_them() {
     round_trip(&mut client, &mut server, b"after control came back").await;
 }
 
+const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+
+/// Wait until the node `a` tells control the public address that the STUN server reports. It has to
+/// do so before the first periodic STUN request, which is 20 s after the start at the earliest.
+async fn tells_public_address(net: &Net, start: tokio::time::Instant) {
+    let told = |c: &Control| c.node("a").reachable_at(PUBLIC_IP);
+    tokio::time::timeout_at(
+        start + core::time::Duration::from_secs(15),
+        net.control.wait_for(told),
+    )
+    .await
+    .expect("the public address before the first periodic request");
+}
+
 /// A node asks the STUN servers for its public address as soon as it has a peer. Without that, its
-/// peers behind other NATs wait for the first periodic request, which is 20 s away at the earliest.
+/// peers behind other NATs wait for the first periodic request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_learns_its_public_address_at_its_first_peer() {
     let net = Net::start().await;
-    let public_ip = [203, 0, 113, 7].into();
-    net.derp.put_behind_nat(public_ip);
+    net.derp.put_behind_nat(PUBLIC_IP);
+    let start = tokio::time::Instant::now();
+    let _node = net.join("a").await;
     net.control.add_peer("peer");
-    let started = async {
-        let _node = net.join("a").await;
-        let told = |c: &Control| c.node("a").reachable_at(public_ip);
-        net.control.wait_for(told).await;
-    };
-    tokio::time::timeout(core::time::Duration::from_secs(15), started)
-        .await
-        .expect("the public address before the first periodic request");
+    tells_public_address(&net, start).await;
+}
+
+/// A new DERP map can name other STUN servers. A node asks them at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_derp_map_brings_the_public_address() {
+    let net = Net::start().await;
+    net.derp.put_behind_nat(PUBLIC_IP);
+    let mut without_stun = net.derp.map.clone();
+    without_stun["Regions"]["1"]["Nodes"][0]["STUNPort"] = (-1).into();
+    net.control.set_derp_map(without_stun);
+    let start = tokio::time::Instant::now();
+    let node = net.join("a").await;
+    net.control.add_peer("peer");
+    sees_peer(&node, |p| p.display_name.starts_with("peer")).await;
+
+    net.control.set_derp_map(net.derp.map.clone());
+    tells_public_address(&net, start).await;
 }
