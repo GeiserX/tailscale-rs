@@ -236,6 +236,10 @@ pub struct Params {
     /// status-consumer backpressure, and node removal.
     pub(crate) health: crate::health::HealthTracker,
 
+    /// Set by [`Runtime::logout`](crate::Runtime::logout) while registration is still retrying:
+    /// start-up stops, as Go `Logout` cancels its auth routine (`control/controlclient/auto.go:856-880`).
+    pub(crate) startup_logout: watch::Receiver<bool>,
+
     /// Test only: a client that stands for a finished registration, so a test runs this actor
     /// with no control behind it. Start-up then skips registration and uses this client, once the
     /// optional hold says so (`false` fails the start-up).
@@ -263,6 +267,10 @@ pub enum ControlRunnerError {
     /// The runtime shut down while the control session was starting.
     #[error("runtime shut down while starting the control session")]
     Shutdown,
+
+    /// The node logged out while the control session was starting.
+    #[error("logged out while starting the control session")]
+    LoggedOut,
 }
 
 /// Wait out a rate limit while the control session starts, capped at five minutes
@@ -328,12 +336,16 @@ impl AuthBackoff {
 ///   control is down, comes up when control can be reached again. A waiter still sees the reason
 ///   at once, and a hard auth-key rejection is still reported as permanent.
 ///
+/// `login_url` is a login URL control already offered (the session bring-up can get one): it is
+/// published and followed up first.
+///
 /// It returns when control authorized the node, with [`ControlRunnerError::Shutdown`] when the
 /// runtime shuts down during a rate-limit wait, or with the error when this node's own
 /// configuration is invalid. The caller's shutdown select ends the other
 /// waits.
 async fn register_until_authorized<F, Fut>(
     mut attempt: F,
+    mut login_url: Option<url::Url>,
     backend: &mut Backend,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<(), ControlRunnerError>
@@ -342,28 +354,29 @@ where
     Fut: Future<Output = Result<(), ControlError>>,
 {
     let mut backoff = AuthBackoff::default();
-    // The interactive AuthURL, captured on the first unauthorized reply and reused as the
-    // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
-    // minting a fresh, racing URL each retry) until the user visits it.
-    let mut login_url: Option<url::Url> = None;
+    if let Some(url) = &login_url {
+        backend.on_startup(StartupEvent::Url(url.clone()));
+    }
     loop {
         match attempt(login_url.clone()).await {
             Ok(()) => return Ok(()),
-            Err(ControlError::MachineNotAuthorized(u)) => {
-                // Capture the FIRST url and keep showing/following-up on it, so the link the
-                // user opened stays valid instead of being superseded by the next poll.
-                let url = login_url.get_or_insert(u).clone();
+            Err(ControlError::MachineNotAuthorized(url)) => {
+                // Follow up the URL control sent last, as Go `authRoutine` does
+                // (`control/controlclient/auto.go:385-406`): a new URL replaces the old one and
+                // resets the backoff; the same URL again backs off, so a control that keeps
+                // answering with it is not polled in a busy loop.
                 tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
-                // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
-                // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
-                // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
-                // the user already has — reopening it repeatedly. `send_if_modified` dedups the
-                // no-op, as the mid-session re-auth path does.
+                let repeated = login_url.as_ref() == Some(&url);
+                login_url = Some(url.clone());
+                // Published only when it changes the cell, so a repeated URL does not re-emit
+                // `browse_to_url` for a link the user already has.
                 backend.on_startup(StartupEvent::Url(url));
-                backoff = AuthBackoff::default();
-                // With followup set, check_auth long-polls until the URL is visited; this short
-                // sleep only applies if control times the poll out, and we re-followup the SAME url.
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if repeated {
+                    let delay = backoff.next_delay(&mut rand::rng());
+                    tokio::time::sleep(delay).await;
+                } else {
+                    backoff = AuthBackoff::default();
+                }
             }
             Err(ControlError::NeedsMachineAuth) => {
                 // The node is registered with a valid key but awaiting ADMIN APPROVAL on an
@@ -425,6 +438,79 @@ where
                 backend.on_startup(StartupEvent::Failed(reason));
                 let delay = backoff.next_delay(&mut rand::rng());
                 tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+/// Bring the control session up after registration, retrying as Go `authRoutine` does.
+///
+/// `start_registered` issues its own `machine/register` POST (a second one after `check_auth`'s),
+/// so it can hit a 429, an approval wait or a login URL too. A rate limit waits out the delay
+/// control asked for. A login URL goes back through [`register_until_authorized`], which follows
+/// it up (`authRoutine` follows every URL, `control/controlclient/auto.go:359-407`). Any other
+/// control error backs off and retries.
+async fn bring_up_session<T, B, BFut, F, Fut>(
+    mut bring_up: B,
+    check_auth: &mut F,
+    backend: &mut Backend,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<T, ControlRunnerError>
+where
+    B: FnMut() -> BFut,
+    BFut: Future<Output = Result<T, ControlRunnerError>>,
+    F: FnMut(Option<url::Url>) -> Fut,
+    Fut: Future<Output = Result<(), ControlError>>,
+{
+    let mut backoff = AuthBackoff::default();
+    loop {
+        match bring_up().await {
+            Ok(started) => return Ok(started),
+            Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
+                wait_out_startup_rate_limit("session bring-up", &rle, shutdown).await?;
+            }
+            Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
+                // `connect` issues its OWN `machine/register` POST (a second one after
+                // `check_auth`'s), so it too can come back "awaiting admin approval, no URL". In
+                // the normal flow the `check_auth` loop above already gated this (it only breaks
+                // once registration returns `Ok`, and approval is monotonic), so this arm is the
+                // defensive twin for a node de-authorized in the race window between the two POSTs:
+                // treat it as TRANSIENT exactly like the `check_auth` arm — publish the (no-URL)
+                // `NeedsMachineAuth` state, poll the same 5s, and retry the bring-up — rather than
+                // collapsing into the terminal `Failed` arm below (which would permanently stop
+                // the runner on a recoverable await-approval). Mirrors Go's `NeedsMachineAuth`.
+                tracing::info!(
+                    "machine awaiting admin approval during session bring-up; polling until \
+                     approved"
+                );
+                backend.on_startup(StartupEvent::Approval);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(ControlRunnerError::Control(ControlError::MachineNotAuthorized(url))) => {
+                // The bring-up's own registration asked for a login: follow the URL
+                // through the interactive registration, then bring the session up
+                // again (`authRoutine` follows every URL, `auto.go:359-407`).
+                tracing::info!("control asked for a login during session bring-up");
+                register_until_authorized(&mut *check_auth, Some(url), backend, shutdown).await?;
+                backoff = AuthBackoff::default();
+            }
+            Err(ControlRunnerError::Control(e)) => {
+                // The control session did not come up. Publish why, then back off and
+                // try again, as Go `authRoutine` does for every error
+                // (`control/controlclient/auto.go:366-374`): the node comes up once
+                // control or the network is back.
+                tracing::warn!(error = %e, "bringing up the control session failed; retrying");
+                backend.on_startup(StartupEvent::Failed(crate::RegistrationError::from(&e)));
+                let delay = backoff.next_delay(&mut rand::rng());
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => {
+                // Not a control error: this runtime's own actors are gone.
+                tracing::error!(error = %e, "bringing up the control session failed");
+                backend.on_startup(StartupEvent::Failed(
+                    crate::RegistrationError::NetworkUnreachable,
+                ));
+                return Err(e);
             }
         }
     }
@@ -525,15 +611,17 @@ impl kameo::Actor for ControlRunner {
                         LoginGen::next(),
                     ));
                 }
+                let mut check_auth = |login_url: Option<url::Url>| {
+                    let (config, keys) = (&params.config, &params.env.keys);
+                    let auth_key = params.auth_key.as_deref();
+                    async move {
+                        AsyncControlClient::check_auth(config, keys, auth_key, login_url.as_ref())
+                            .await
+                    }
+                };
                 register_until_authorized(
-                    |login_url| {
-                        let (config, keys) = (&params.config, &params.env.keys);
-                        let auth_key = params.auth_key.as_deref();
-                        async move {
-                            AsyncControlClient::check_auth(config, keys, auth_key, login_url.as_ref())
-                                .await
-                        }
-                    },
+                    &mut check_auth,
+                    None,
                     &mut backend,
                     &params.env.shutdown,
                 )
@@ -550,73 +638,28 @@ impl kameo::Actor for ControlRunner {
                 let epoch = Epoch::initial();
                 let login_gen = LoginGen::next();
 
-                // `start_registered` issues its own `machine/register` POST (a second one after
-                // `check_auth`'s), so it too can hit a 429. Wrap it in the same honor-`Retry-After` retry as
-                // the `check_auth` loop above: a rate limit is transient and must not stop the runtime.
-                // Any other control error backs off and retries, as Go `authRoutine` does.
-                let mut backoff = AuthBackoff::default();
-                let (client, statuses, sideband) = loop {
-                    let bring_up = async {
-                        let started = AsyncControlClient::start_registered(
-                            &params.config,
-                            &params.env.keys,
-                            params.auth_key.as_deref(),
-                            epoch,
-                            login_gen,
-                        )
-                        .await?;
-
-                        subscribe_inputs(&params.env, &slf).await?;
-                        Ok::<_, ControlRunnerError>(started)
-                    };
-
-                    match bring_up.await {
-                        Ok(started) => break started,
-                        Err(ControlRunnerError::Control(ControlError::RateLimited(rle))) => {
-                            wait_out_startup_rate_limit(
-                                "session bring-up",
-                                &rle,
-                                &params.env.shutdown,
+                let (client, statuses, sideband) = bring_up_session(
+                    || {
+                        let (params, slf) = (&params, &slf);
+                        async move {
+                            let started = AsyncControlClient::start_registered(
+                                &params.config,
+                                &params.env.keys,
+                                params.auth_key.as_deref(),
+                                epoch,
+                                login_gen,
                             )
                             .await?;
+
+                            subscribe_inputs(&params.env, slf).await?;
+                            Ok::<_, ControlRunnerError>(started)
                         }
-                        Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
-                            // `connect` issues its OWN `machine/register` POST (a second one after
-                            // `check_auth`'s), so it too can come back "awaiting admin approval, no URL". In
-                            // the normal flow the `check_auth` loop above already gated this (it only breaks
-                            // once registration returns `Ok`, and approval is monotonic), so this arm is the
-                            // defensive twin for a node de-authorized in the race window between the two POSTs:
-                            // treat it as TRANSIENT exactly like the `check_auth` arm — publish the (no-URL)
-                            // `NeedsMachineAuth` state, poll the same 5s, and retry the bring-up — rather than
-                            // collapsing into the terminal `Failed` arm below (which would permanently stop
-                            // the runner on a recoverable await-approval). Mirrors Go's `NeedsMachineAuth`.
-                            tracing::info!(
-                                "machine awaiting admin approval during session bring-up; polling until \
-                                 approved"
-                            );
-                            backend.on_startup(StartupEvent::Approval);
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                        Err(ControlRunnerError::Control(e)) => {
-                            // The control session did not come up. Publish why, then back off and
-                            // try again, as Go `authRoutine` does for every error
-                            // (`control/controlclient/auto.go:366-374`): the node comes up once
-                            // control or the network is back.
-                            tracing::warn!(error = %e, "bringing up the control session failed; retrying");
-                            backend.on_startup(StartupEvent::Failed(crate::RegistrationError::from(&e)));
-                            let delay = backoff.next_delay(&mut rand::rng());
-                            tokio::time::sleep(delay).await;
-                        }
-                        Err(e) => {
-                            // Not a control error: this runtime's own actors are gone.
-                            tracing::error!(error = %e, "bringing up the control session failed");
-                            backend.on_startup(StartupEvent::Failed(
-                                crate::RegistrationError::NetworkUnreachable,
-                            ));
-                            return Err(e);
-                        }
-                    }
-                };
+                    },
+                    &mut check_auth,
+                    &mut backend,
+                    &params.env.shutdown,
+                )
+                .await?;
                 Ok::<_, ControlRunnerError>((client, statuses, sideband, epoch, login_gen))
             };
             // A replayed self that expires while registration waits withdraws the cached peers then,
@@ -659,11 +702,16 @@ impl kameo::Actor for ControlRunner {
             ))
         };
         let mut shutdown = params.env.shutdown.clone();
+        let mut logout = params.startup_logout.clone();
         let (authority, replayed, client, statuses, sideband, epoch, login_gen) = tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => {
                 tracing::info!("runtime shut down while starting; control runner stopping");
                 return Err(ControlRunnerError::Shutdown);
+            }
+            Ok(_) = logout.wait_for(|requested| *requested) => {
+                tracing::info!("logged out while starting; control runner stopping");
+                return Err(ControlRunnerError::LoggedOut);
             }
             started = startup => started?,
         };
@@ -3604,7 +3652,7 @@ mod registration_retry_tests {
     use tokio::{sync::watch, time::Instant};
     use ts_control::{Epoch, Error as ControlError, Operation};
 
-    use super::{AuthBackoff, ControlRunnerError, register_until_authorized};
+    use super::{AuthBackoff, ControlRunnerError, bring_up_session, register_until_authorized};
     use crate::{DeviceState, RegistrationError, backend::Backend};
 
     /// Go `authRoutine` retries every registration error with its backoff
@@ -3635,6 +3683,7 @@ mod registration_retry_tests {
                 let next = script.pop_front().expect("no attempt after success");
                 async move { next }
             },
+            None,
             &mut backend,
             &shutdown,
         )
@@ -3677,6 +3726,7 @@ mod registration_retry_tests {
                 let bad = bad.clone();
                 async move { Err(ControlError::InvalidUrl(bad)) }
             },
+            None,
             &mut backend,
             &shutdown,
         )
@@ -3687,6 +3737,90 @@ mod registration_retry_tests {
         ));
         assert_eq!(calls, 1);
         assert!(matches!(*rx.borrow(), DeviceState::Failed(_)));
+    }
+
+    /// Go `authRoutine` follows up the URL control sent last (`control/controlclient/auto.go:385-406`):
+    /// a new URL replaces the old one at once, and the same URL again backs off.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_login_url_is_followed_and_a_repeated_one_backs_off() {
+        let (state, rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut backend = Backend::new(state, epoch, crate::health::HealthTracker::new());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let a: url::Url = "https://login.example/a".parse().unwrap();
+        let b: url::Url = "https://login.example/b".parse().unwrap();
+        let mut script = VecDeque::from([
+            Err(ControlError::MachineNotAuthorized(a.clone())),
+            Err(ControlError::MachineNotAuthorized(b.clone())),
+            Err(ControlError::MachineNotAuthorized(b.clone())),
+            Ok(()),
+        ]);
+        let mut followed = Vec::new();
+        let start = Instant::now();
+        let outcome = register_until_authorized(
+            |url| {
+                followed.push((url, start.elapsed()));
+                let next = script.pop_front().expect("no attempt after success");
+                async move { next }
+            },
+            None,
+            &mut backend,
+            &shutdown,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(*rx.borrow(), DeviceState::NeedsLogin(b.clone()));
+        let urls: Vec<_> = followed.iter().map(|(url, _)| url.clone()).collect();
+        assert_eq!(urls, [None, Some(a), Some(b.clone()), Some(b)]);
+        let at: Vec<_> = followed.iter().map(|(_, at)| *at).collect();
+        assert_eq!(
+            at[..3],
+            [Duration::ZERO; 3],
+            "a new URL is followed at once"
+        );
+        assert!(
+            at[3] >= Duration::from_millis(5),
+            "a repeated URL backs off"
+        );
+    }
+
+    /// A login URL from the session bring-up's own registration is published and followed up
+    /// through the interactive registration, then the bring-up runs again.
+    #[tokio::test(start_paused = true)]
+    async fn a_login_url_during_bring_up_is_followed() {
+        let (state, rx) = watch::channel(DeviceState::Connecting);
+        let (epoch, _) = watch::channel(Epoch::initial());
+        let mut backend = Backend::new(state, epoch, crate::health::HealthTracker::new());
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let url: url::Url = "https://login.example/bring-up".parse().unwrap();
+        let mut bring_ups = VecDeque::from([
+            Err(ControlRunnerError::Control(
+                ControlError::MachineNotAuthorized(url.clone()),
+            )),
+            Ok(7),
+        ]);
+        let mut followed = Vec::new();
+        let mut check_auth = |login_url: Option<url::Url>| {
+            followed.push((login_url, rx.borrow().clone()));
+            async { Ok(()) }
+        };
+        let started = bring_up_session(
+            || {
+                let next = bring_ups.pop_front().expect("no bring-up after success");
+                async move { next }
+            },
+            &mut check_auth,
+            &mut backend,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(started.ok(), Some(7));
+        assert!(bring_ups.is_empty());
+        assert_eq!(
+            followed,
+            [(Some(url.clone()), DeviceState::NeedsLogin(url))],
+            "the URL is published, then followed up"
+        );
     }
 
     /// The backoff follows Go `util/backoff`: n²·10ms after the nth failure, capped at 30 seconds,
@@ -7544,6 +7678,7 @@ mod status_handoff_tests {
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
                 health: crate::health::HealthTracker::new(),
+                startup_logout: watch::channel(false).1,
                 registered: Some((registered.0, registered.1, registered.2, None)),
             },
             kameo::mailbox::unbounded(),
@@ -7624,6 +7759,7 @@ mod status_handoff_tests {
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
                 health: health.clone(),
+                startup_logout: watch::channel(false).1,
                 registered: Some((
                     registered.0,
                     registered.1,
