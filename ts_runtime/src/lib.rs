@@ -531,6 +531,7 @@ impl Runtime {
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        env.tailnet_ipv6 |= matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
         env.relay_server_port = config.relay_server_port;
         env.relay_server_static_endpoints = config.relay_server_static_endpoints.clone();
         pref_cells
@@ -859,7 +860,7 @@ impl Runtime {
             multiderp: multiderp.downgrade(),
             netstack: netstack.clone(),
             control: pinger_control.clone(),
-            enable_ipv6: env.enable_ipv6,
+            enable_ipv6: env.tailnet_ipv6,
             tun_iface: env.tun_iface.subscribe(),
             #[cfg(test)]
             test_self_node: None,
@@ -1366,7 +1367,7 @@ impl Runtime {
             peer.taildrop_target = status::taildrop_target_status(
                 backend_state,
                 self_node_domain.as_ref(),
-                self.env.enable_ipv6,
+                self.env.tailnet_ipv6,
                 peer,
                 || {
                     grants_apply
@@ -1576,7 +1577,7 @@ impl Runtime {
         let grants_apply = !self.env.block_incoming && self.invalid_filter_rx.borrow().is_none();
         let self_has_v4 = status::node_ips(&self_node).any(|ip| ip.is_ipv4());
         let self_has_v6 =
-            self.env.enable_ipv6 && status::node_ips(&self_node).any(|ip| ip.is_ipv6());
+            self.env.tailnet_ipv6 && status::node_ips(&self_node).any(|ip| ip.is_ipv6());
         Ok(status::build_file_targets(
             peers,
             self_user_id,
@@ -2172,9 +2173,10 @@ impl Runtime {
             .map_err(Into::into)
     }
 
-    /// Whether IPv6 is enabled on this runtime (`Config::enable_ipv6`).
-    pub fn enable_ipv6(&self) -> bool {
-        self.env.enable_ipv6
+    /// Whether this node uses its tailnet IPv6 address: always in TUN mode, and with
+    /// `Config::enable_ipv6` in netstack mode.
+    pub fn tailnet_ipv6(&self) -> bool {
+        self.env.tailnet_ipv6
     }
 
     /// Ping `dst` using any Tailscale ping type (`Disco`, `Tsmp`, `Icmp`, `PeerApi`), matching Go's
@@ -2246,7 +2248,7 @@ impl Runtime {
             multiderp: self.multiderp.downgrade(),
             netstack: self.netstack.clone(),
             control,
-            enable_ipv6: self.env.enable_ipv6,
+            enable_ipv6: self.env.tailnet_ipv6,
             tun_iface: self.env.tun_iface.subscribe(),
             #[cfg(test)]
             test_self_node: None,
@@ -2260,7 +2262,7 @@ impl Runtime {
         dst: core::net::IpAddr,
         timeout: Duration,
     ) -> Result<Duration, PingError> {
-        if dst.is_ipv6() && !self.env.enable_ipv6 {
+        if dst.is_ipv6() && !self.env.tailnet_ipv6 {
             return Err(PingError::Ipv6Unsupported);
         }
         let res = self.ping(dst, ts_control::PingType::Icmp, timeout).await?;
@@ -5939,6 +5941,40 @@ mod tests {
             .graceful_shutdown(Some(Duration::from_secs(3)))
             .await;
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// In TUN mode the node uses its tailnet IPv6 address without `enable_ipv6`, which keeps its
+    /// meaning for the underlay. In netstack mode the flag decides.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn tun_mode_uses_tailnet_ipv6_without_the_underlay_flag() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        for (transport_mode, tailnet_ipv6) in
+            [(tun, true), (ts_control::TransportMode::Netstack, false)]
+        {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode,
+                ..Default::default()
+            };
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            assert_eq!(runtime.tailnet_ipv6(), tailnet_ipv6);
+            assert!(!runtime.env.enable_ipv6, "the underlay stays IPv4");
+            assert_eq!(runtime.pinger().enable_ipv6, tailnet_ipv6);
+            // Before the first netmap a ping can only be refused or end without a result.
+            let ping = runtime.ping_icmp("2001:db8::1".parse().unwrap(), Duration::from_millis(50));
+            let refused = ping.await == Err(PingError::Ipv6Unsupported);
+            assert_eq!(refused, !tailnet_ipv6, "an IPv6 ping");
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(3)))
+                .await;
+        }
     }
 
     /// Builds without the `tun` feature must keep reporting `TunUnavailable` first, even when

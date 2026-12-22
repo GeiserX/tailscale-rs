@@ -289,8 +289,8 @@ pub struct Device {
     /// no userspace application netstack; the channel-driven socket APIs ([`Device::udp_bind`],
     /// [`Device::tcp_listen`], [`Device::tcp_connect`], [`Device::ping`]) are unsupported there.
     channel: Option<Channel>,
-    /// Whether IPv6 is enabled on the tailnet overlay (the `Config::enable_ipv6` gate, default
-    /// `false`). Captured at construction; used by [`Device::listen_service`] to decide whether an
+    /// Whether the node uses its tailnet IPv6 address (`Config::enable_ipv6`, and always in TUN
+    /// mode). Captured at construction; used by [`Device::listen_service`] to decide whether an
     /// IPv6 VIP-service address is bindable (the netstack only accepts IPv6 overlay addresses when
     /// this is set).
     enable_ipv6: bool,
@@ -504,11 +504,11 @@ impl Device {
         .await?;
 
         Ok(Self {
+            enable_ipv6: rt.tailnet_ipv6(),
             runtime: rt,
             #[cfg(feature = "ssh")]
             control_server_url: config.control_server_url.clone(),
             channel,
-            enable_ipv6: config.enable_ipv6,
             serve: std::sync::Mutex::new(None),
             funnel: Default::default(),
         })
@@ -594,11 +594,12 @@ impl Device {
     /// This node's tailnet IPv4 and (when provisioned) IPv6 addresses as a pair — the Rust analog of
     /// Go `tsnet.Server.TailscaleIPs() (ip4, ip6 netip.Addr)`.
     ///
-    /// Reads the self node's assigned addresses (the same source Go splits by family). The tailnet
-    /// is IPv4-only unless [`Config::enable_ipv6`](crate::config::Config) is set, so the IPv6 half is
-    /// `None` when no v6 address is assigned — the Rust shape for Go returning the zero `netip.Addr`
-    /// in that case (Go's IPv6-absent sentinel). Errors until the first netmap is received (no self
-    /// node yet), matching Go returning invalid addresses before the node has joined.
+    /// Reads the self node's assigned addresses (the same source Go splits by family). In netstack
+    /// mode the IPv6 half is `None` unless [`Config::enable_ipv6`](crate::config::Config) is set. It
+    /// is also `None` when no v6 address is assigned — the Rust shape for Go returning the zero
+    /// `netip.Addr` in that case (Go's IPv6-absent sentinel). Errors until the first netmap is
+    /// received (no self node yet), matching Go returning invalid addresses before the node has
+    /// joined.
     pub async fn tailscale_ips(&self) -> Result<(Ipv4Addr, Option<Ipv6Addr>), Error> {
         let me = self.self_node().await?;
         Ok(tailscale_ips_from_node(&me, self.enable_ipv6))
