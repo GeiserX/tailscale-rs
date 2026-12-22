@@ -305,22 +305,11 @@ addresses before overlay routing, including probes to ports other than DNS
 The overlay router also refuses to send either address to a peer
 (`service_addresses_never_route_to_a_peer`).
 
-Row 133 sits at the centre of **two** rows rather than three since the previous revision, when the
-third closed. A reader who finds one wants both, so they are named here once:
-
-- 133 itself — which *addresses of this node's resolver* the host OS is pointed at (register both
-  service IPs by default; honour `force-register-magicdns-ipv4-only` to drop back to IPv4).
-- the `magicdns-aaaa` row in §B — which *addresses of peers* that resolver hands out.
-
-The third, the *host route set* row — which *peer prefixes* the host FIB carries, and Go's
-`one-cgnat` knob over it — was ported in #438 and is closed. It did not leave the group cleanly: the
-audit of that port (§B) found the tri-state inverted and upstream's platform gate missing, so two
-**new** rows stand where the old one did. Both are still host-OS-facing, which is what put the group
-together in the first place.
-
-All of these are host-OS-facing rather than wire-facing, and all are decided in this tree by local
-`Config` rather than by what control asked for. Grouping them is not a claim that they are one job.
-Row 147, by contrast, is control-facing and belongs to none of this group.
+Row 133, the `magicdns-aaaa` row in §B and the *host route set* row (#438) belong together: which
+addresses of this node's resolver the host OS gets, which addresses of peers that resolver hands out,
+and which peer prefixes the host routes. All three are ported. The audit of the last one (§B) found
+the tri-state of Go's `one-cgnat` inverted and upstream's platform gate missing, so two rows stand
+where it did.
 
 
 ### B. Behaviour upstream changed in the window that is not capver-gated
@@ -1209,41 +1198,16 @@ revision does not re-derive them.
   proceeds *without* a signature (Go's `ResignNKS` error path does not abort the register); and
   `regen` together with `NodeKeyExpired` is an error, not a third attempt.
 
-- **MagicDNS `AAAA` answers are gated on a local flag, not on the `magicdns-aaaa` node capability**
-  (`ipn/ipnlocal/node_backend.go`: `magicDNSAddrs`, `magicDNSHostAddrs`, and the
-  `nm.AllCaps.Contains(nodecap.MagicDNSPeerAAAA)` test in `dnsConfigForNetmap`;
-  `tailcfg/nodecap/nodecap.go`: `MagicDNSPeerAAAA`; capability version 116) — **needs port**, and it
-  is the one row of the eight that diverges in *both* directions: this node can answer `AAAA` where Go
-  would not, and refuse it where Go would answer.
-  Upstream decides a peer's MagicDNS addresses in one function, `magicDNSAddrs`, from the peer's
-  addresses plus two flags. The default rule is deliberately conservative and is commented as such:
-  if the peer has an IPv4 address at all, its IPv6 addresses are dropped from the answer, "as we
-  don't guarantee that the peer node actually can speak IPv6 correctly". Two things lift it.
-  `selfV6Only` — *this* node has v6 addresses and no v4 — returns only the peer's v6, because there
-  is nothing else this node could reach. And `wantAAAA`, set when the **self node** holds the
-  `magicdns-aaaa` capability, keeps the peer's v6 alongside its v4. Capability version 116
-  (2025-05-05, "Client serves MagicDNS `AAAA` if `NodeAttrMagicDNSPeerAAAA` set on self node") is the
-  declaration that the client will do this, and it sits well below the 152 this node declares, so
-  control may set the attribute and expect `AAAA` to start being served.
-  Here the whole decision is one embedder-set boolean. `ts_runtime::magic_dns` answers an `AAAA`
-  question for a tailnet name from `DnsView::enable_ipv6`, which is `ts_control::Config::enable_ipv6`
-  carried through `ts_runtime::env`: with it off (the default) a known peer's `AAAA` returns `NoError`
-  with an empty answer, and with it on the peer's overlay v6 address is returned. Control's
-  capability map is not consulted; the string `magicdns-aaaa` appears nowhere in the tree. The two
-  divergences fall straight out. With `enable_ipv6` on and the attribute *unset*, this node hands out
-  a peer's `AAAA` beside its `A` — which is what Go does only when control asked for it, and Go's
-  comment says why it otherwise does not. With `enable_ipv6` off and the attribute *set*, control has
-  asked for `AAAA` and gets `NODATA`.
-  The port is to make the answer the conjunction Go makes it: keep the local gate, because it is this
-  fork's own anti-leak decision and is load-bearing (with IPv6 off the node opens no IPv6 socket, so
-  an `AAAA` it hands out is an address it cannot then reach), and add the capability as the second
-  condition, with Go's default suppression — drop a peer's v6 when that peer also has a v4 — applying
-  when the capability is absent. The self-v6-only case can be assessed and recorded rather than
-  implemented: a node with only v6 addresses is not a configuration this fork produces today. Assert
-  the negatives: a peer with only a v6 address is answered under the *current* rules already and must
-  not regress; an `AAAA` for a tailnet name that resolves to nothing is still `NXDOMAIN` and is never
-  forwarded upstream (the existing anti-leak test); and the capability is read from the **self** node,
-  not from the peer being resolved.
+- **MagicDNS `AAAA` answers and the `magicdns-aaaa` node capability**
+  (`ipn/ipnlocal/node_backend.go`: `magicDNSAddrs`, `magicDNSHostAddrs`;
+  `tailcfg/nodecap/nodecap.go`: `MagicDNSPeerAAAA`; capability version 116) — **ported**, *changed
+  from "needs port"*. `DnsView::node_addrs` (`ts_runtime/src/magic_dns.rs`) drops the IPv6 address of
+  a node that also has an IPv4 address, unless the **self node** holds the capability
+  (`aaaa_for_a_peer_follows_the_magicdns_aaaa_attribute`). Go's `selfV6Only` case is left out,
+  because a node here always has an IPv4 address. One local gate stays: in netstack mode without
+  `Config::enable_ipv6` there is no IPv6 address to dial from, so the answer is `NODATA`. In TUN mode
+  the host has one, and no flag is needed. Still open: Go answers a `PTR` query for a tailnet IPv6
+  address (`magicDNSPTR`), and here every `ip6.arpa` name is `NXDOMAIN`.
 
 - **The DERP home region is chosen without control's per-region scores**
   (`net/netcheck/netcheck.go`: `addReportHistoryAndSetPreferredDERP`; `tailcfg/derpmap.go`:
