@@ -458,6 +458,10 @@ pub struct Env {
     /// peers with traffic, as Go magicsock does.
     pub peer_activity: crate::dataplane::PeerActivity,
 
+    /// The WireGuard session state of each peer, held by one worker. The dataplane actor reports to
+    /// it; the IPN bus has it send the states to the watchers that ask.
+    pub(crate) peer_states: crate::peer_state::PeerStates,
+
     /// Raised by the direct underlay when a send to a peer it carries finds no trusted path: the
     /// peer's direct or peer-relay trust lapsed since the last route rebuild. The route updater
     /// rebuilds at once instead of at its next periodic tick, so the peer moves back to DERP
@@ -682,6 +686,7 @@ impl Env {
             datapath_activity: crate::dataplane::DatapathActivity::new(),
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
+            peer_states: crate::peer_state::PeerStates::spawn(),
             send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),

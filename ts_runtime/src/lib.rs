@@ -65,6 +65,7 @@ mod multiderp;
 mod netmon;
 mod netstack_actor;
 mod packetfilter;
+mod peer_state;
 pub mod peer_tracker;
 mod peerapi;
 mod peerapi_doh;
@@ -100,6 +101,7 @@ pub use health::{
 pub use ipn_bus::{
     IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
 };
+pub use peer_state::PeerState;
 pub use proxymap::WhoIsProto;
 pub use status::{
     BackendState, EngineStatus, FileTarget, Location, NetcheckReport, PeerTraffic, RegionLatency,
@@ -112,6 +114,7 @@ pub use ts_netcheck::{
     BindParseError, PortMapProbeResult, ProbeBindConfig, Report as FullNetcheckReport,
     ReportConfig as NetcheckReportConfig, ReportError as NetcheckReportError,
 };
+pub use ts_tunnel::PeerWireGuardState;
 
 use crate::peer_tracker::PeerTracker;
 
@@ -2553,7 +2556,8 @@ impl Runtime {
     /// `browse_to_url`) and netmap changes (the peer set, or this node alone) into one feed. `mask`
     /// ([`NotifyWatchOpt`]) selects which current-state fields are front-loaded as an initial
     /// snapshot on subscribe (`INITIAL_STATE` / `INITIAL_NETMAP`), exactly like Go's
-    /// `NotifyInitialState` / `NotifyInitialNetMap`.
+    /// `NotifyInitialState` / `NotifyInitialNetMap`. `PEER_WIREGUARD_STATE` adds the WireGuard
+    /// session state of peers, as Go's `NotifyPeerWireGuardState` does.
     ///
     /// This composes the same `watch` cells as [`watch_state`](Self::watch_state),
     /// [`watch_netmap`](Self::watch_netmap), and `pop_browser_url` — one source of truth, so the
@@ -2589,6 +2593,7 @@ impl Runtime {
             browser_rx,
             self_rx,
             self.shutdown.subscribe(),
+            &self.env.peer_states,
         ))
     }
 

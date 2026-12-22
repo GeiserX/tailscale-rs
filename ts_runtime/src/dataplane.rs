@@ -18,6 +18,7 @@ use crate::{
     Error,
     env::Env,
     packetfilter::PacketFilterState,
+    peer_state::PeerStates,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, PeerRoutesInner, SelfRouteUpdate},
     src_filter::SourceFilterState,
@@ -429,6 +430,9 @@ pub struct DataplaneActor {
     /// The shared per-peer traffic record (the same handle as `Env::peer_activity`), stamped into
     /// every underlay channel this actor hands out. Read by the direct manager.
     peer_activity: PeerActivity,
+    /// The WireGuard session state of each peer (the same handle as `Env::peer_states`), fed by the
+    /// tunnel's hook.
+    peer_states: PeerStates,
 }
 
 impl Drop for DataplaneActor {
@@ -630,6 +634,17 @@ impl kameo::Actor for DataplaneActor {
         // than refreshed from the netmap.
         dataplane.inner().await.peerapi_port = env.peerapi_port;
 
+        // Before the first peer, so no transition is missed (Go sets it early in `NewLocalBackend`,
+        // `ipn/ipnlocal/local.go:660`).
+        let peer_states = env.peer_states.clone();
+        let states = peer_states.clone();
+        let hook = move |peer: ts_tunnel::PeerId, state| states.note(PeerId(peer.0), state);
+        dataplane
+            .inner()
+            .await
+            .wireguard
+            .set_session_state_hook(hook);
+
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
@@ -666,6 +681,7 @@ impl kameo::Actor for DataplaneActor {
             clock_offset: env.clock_offset.clone(),
             datapath_activity,
             peer_activity,
+            peer_states,
             // Our disco key is generated once per run and never rotates (unlike the node key), so
             // it is snapshotted here rather than re-read per advertisement. Go reads it per call
             // (`Conn.DiscoPublicKey()`) because its disco key *can* be regenerated on rebind.
@@ -850,6 +866,8 @@ impl DataplaneActor {
         } else {
             contested_rows(&msg.peers)
         };
+        // Before the tunnel has the peers: a handshake can start as soon as it does.
+        self.peer_states.name(&msg);
         let mut dp = self.dataplane.inner().await;
         dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
         let offset = self.clock_offset.clone();
@@ -1180,6 +1198,19 @@ pub(crate) mod test_support {
                 underlay: dp.ur_out.table.contains_key(&probe.peer),
                 derp: dp.derp_routes.contains_key(&probe.peer),
             }
+        }
+    }
+
+    /// Send a packet to a peer through the tunnel; what it produces is dropped.
+    pub(crate) struct TunnelSend(pub(crate) PeerId);
+
+    impl Message<TunnelSend> for DataplaneActor {
+        type Reply = ();
+
+        async fn handle(&mut self, to: TunnelSend, _ctx: &mut Context<Self, Self::Reply>) {
+            let mut dp = self.dataplane.inner().await;
+            let packets = vec![PacketMut::new(20)];
+            drop(dp.wireguard.send([(ts_tunnel::PeerId(to.0.0), packets)]));
         }
     }
 

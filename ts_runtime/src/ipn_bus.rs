@@ -72,7 +72,11 @@ use std::{
 use tokio::sync::{Notify as TokioNotify, watch};
 use ts_control::StableNodeId;
 
-use crate::{device_state::DeviceState, status::StatusNode};
+use crate::{
+    device_state::DeviceState,
+    peer_state::{PeerState, PeerStates},
+    status::StatusNode,
+};
 
 /// Per-watcher notification buffer depth (Go `ipn/ipnlocal/local.go:3972`).
 pub const NOTIFY_BUFFER: usize = 128;
@@ -112,6 +116,11 @@ impl NotifyWatchOpt {
     /// via [`Notify::peers_changed`] and [`Notify::peers_removed`]. Go `NotifyPeerPatches`
     /// (`1 << 15`, `ipn/backend.go:165-178`).
     pub const PEER_PATCHES: Self = Self(1 << 15);
+
+    /// Deliver the WireGuard session state of peers in [`Notify::peer_state`]: every state that is
+    /// not [`PeerWireGuardState::None`](crate::PeerWireGuardState::None) in the first notification,
+    /// then each change. Go `NotifyPeerWireGuardState` (`1 << 18`, `ipn/backend.go:207-212`).
+    pub const PEER_WIREGUARD_STATE: Self = Self(1 << 18);
 
     /// Suspend the watcher instead of closing it when its notification queue fills. Overflow
     /// discards the backlog and delivers one [`Notify`] with [`Notify::suspended`] set; further
@@ -219,6 +228,11 @@ pub struct Notify {
     /// watchers with only [`NotifyWatchOpt::PEER_CHANGES`] receive promoted full nodes in
     /// [`Self::peers_changed`] instead.
     pub peer_changed_patch: Option<Vec<PeerPatch>>,
+    /// WireGuard session states by stable node id (Go `Notify.PeerState`, `ipn/backend.go:466-468`),
+    /// only with [`NotifyWatchOpt::PEER_WIREGUARD_STATE`]. The first notification and a resume
+    /// replay have every state that is not `None`; a later one has the change of one peer, `None`
+    /// included. No change is merged into another, so a watcher sees them all, in order.
+    pub peer_state: Option<HashMap<StableNodeId, PeerState>>,
 }
 
 impl Notify {
@@ -234,6 +248,7 @@ impl Notify {
             && self.peers_changed.is_none()
             && self.peers_removed.is_none()
             && self.peer_changed_patch.is_none()
+            && self.peer_state.is_none()
     }
 }
 
@@ -267,6 +282,13 @@ struct QueueState {
     receiver_dropped: bool,
 }
 
+impl QueueState {
+    /// Whether nothing more may be queued.
+    fn is_over(&self) -> bool {
+        self.closed || self.lagged || self.receiver_dropped
+    }
+}
+
 #[derive(Debug, Default)]
 struct BusQueue {
     state: Mutex<QueueState>,
@@ -284,13 +306,13 @@ pub struct IpnBusResumeHandle {
 
 impl IpnBusResumeHandle {
     /// Request that the associated watcher clear any suspended state, discard queued backlog,
-    /// replay its initial snapshot, and resume live delivery. Returns `false` if the watcher
-    /// has already closed. Until the replay is queued, [`IpnBusWatcher::recv`] waits rather than
-    /// return a frame from the discarded backlog.
+    /// replay its initial snapshot, and resume live delivery. Returns `false` if the watch is over:
+    /// closed, or ended because the watcher fell behind. Until the replay is queued,
+    /// [`IpnBusWatcher::recv`] waits rather than return a frame from the discarded backlog.
     pub fn resume(&self) -> bool {
         {
             let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closed || state.receiver_dropped {
+            if state.is_over() {
                 return false;
             }
             state.resume_pending = true;
@@ -308,6 +330,19 @@ pub struct IpnBusWatcher {
 }
 
 impl IpnBusWatcher {
+    /// How many notifications wait to be read, and whether the watcher is suspended.
+    #[cfg(test)]
+    pub(crate) fn backlog(&self) -> (usize, bool) {
+        let state = self.queue.state.lock().unwrap();
+        (state.buf.len(), state.suspended)
+    }
+
+    /// Hold the queue as a slow reader or writer of it does.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.queue.state.lock().unwrap()
+    }
+
     /// Return a clonable handle that can resume this watcher from another task.
     pub fn resume_handle(&self) -> IpnBusResumeHandle {
         IpnBusResumeHandle {
@@ -376,18 +411,22 @@ impl Drop for IpnBusWatcher {
     }
 }
 
-struct BusSender {
+/// A watcher's queue and what to do when it is full. The bus task has one in its [`BusSender`], and
+/// the worker of [`PeerStates`] a clone when the watcher asked for session states.
+#[derive(Clone)]
+pub(crate) struct BusSink {
     queue: Arc<BusQueue>,
     suspend_when_behind: bool,
 }
 
+/// The bus task's end of a watcher's queue. Dropping it closes the watch.
+struct BusSender {
+    sink: BusSink,
+}
+
 impl Drop for BusSender {
     fn drop(&mut self) {
-        {
-            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-        }
-        self.queue.data_ready.notify_one();
+        self.sink.close();
     }
 }
 
@@ -399,24 +438,29 @@ fn bus_channel() -> (BusSender, IpnBusWatcher) {
 fn bus_channel_for(mask: NotifyWatchOpt) -> (BusSender, IpnBusWatcher) {
     let queue = Arc::new(BusQueue::default());
     let sender = BusSender {
-        queue: Arc::clone(&queue),
-        suspend_when_behind: mask.contains(NotifyWatchOpt::SUSPEND_WHEN_BEHIND),
+        sink: BusSink {
+            queue: Arc::clone(&queue),
+            suspend_when_behind: mask.contains(NotifyWatchOpt::SUSPEND_WHEN_BEHIND),
+        },
     };
     (sender, IpnBusWatcher { queue })
 }
 
-impl BusSender {
-    /// Return true to stop the bus task on disconnect or close-on-lag overflow.
-    fn deliver(&self, n: Notify) -> bool {
+impl BusSink {
+    /// Queue `n`, or lag or suspend the watcher when its queue is full. Returns true when the watch
+    /// is over, by this overflow or before it.
+    pub(crate) fn deliver(&self, n: Notify) -> bool {
         let should_notify;
         let should_stop;
         {
             let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.receiver_dropped {
+            if state.is_over() {
                 return true;
             }
-            if state.suspended {
-                // Go ipn/ipnlocal/local.go:4397: drop updates while suspended.
+            if state.suspended || state.resume_pending {
+                // Go ipn/ipnlocal/local.go:4397: drop updates while suspended. A requested replay
+                // discards the backlog and is built after this, so an update has no place in the
+                // queue, and must not overflow it.
                 return false;
             }
             if state.buf.len() < NOTIFY_BUFFER {
@@ -444,15 +488,50 @@ impl BusSender {
         if should_notify {
             self.queue.data_ready.notify_one();
         }
+        if should_stop {
+            // The bus task may not be the caller.
+            self.queue.closed_notify.notify_one();
+        }
         should_stop
     }
 
+    /// Queue the initial notification, or with `resume` replace the backlog by a replay
+    /// ([`resume_with`](Self::resume_with)). Returns true when the watch is over.
+    pub(crate) fn send_snapshot(&self, snapshot: Option<Notify>, resume: bool) -> bool {
+        if resume {
+            self.resume_with(snapshot)
+        } else {
+            snapshot.is_some_and(|snapshot| self.deliver(snapshot))
+        }
+    }
+
+    /// End the watch. What is queued can still be read.
+    pub(crate) fn close(&self) {
+        {
+            let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+        }
+        self.queue.data_ready.notify_one();
+        self.queue.closed_notify.notify_one();
+    }
+
+    /// Whether the watch is over: closed, lagged, or its watcher gone.
+    pub(crate) fn is_over(&self) -> bool {
+        let state = self.queue.state.lock();
+        state.unwrap_or_else(|e| e.into_inner()).is_over()
+    }
+
+    /// Whether both belong to the same watcher.
+    pub(crate) fn same_watcher(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.queue, &other.queue)
+    }
+
     /// Clear suspension, drain any stale backlog, and enqueue the replayed initial snapshot.
-    /// Returns true if the receiver has already dropped.
+    /// Returns true if the watch is already over.
     fn resume_with(&self, initial: Option<Notify>) -> bool {
         {
             let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.receiver_dropped {
+            if state.is_over() {
                 return true;
             }
             state.suspended = false;
@@ -465,19 +544,21 @@ impl BusSender {
         self.queue.data_ready.notify_one();
         false
     }
+}
 
+impl BusSender {
+    /// [`BusSink::deliver`].
+    fn deliver(&self, n: Notify) -> bool {
+        self.sink.deliver(n)
+    }
+
+    /// Wait until the watch is over.
     async fn wait_closed(&self) {
         loop {
-            let notified = self.queue.closed_notify.notified();
+            let notified = self.sink.queue.closed_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self
-                .queue
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .receiver_dropped
-            {
+            if self.sink.is_over() {
                 return;
             }
             notified.await;
@@ -486,10 +567,11 @@ impl BusSender {
 
     async fn wait_resume(&self) {
         loop {
-            let notified = self.queue.resume_notify.notified();
+            let notified = self.sink.queue.resume_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self
+                .sink
                 .queue
                 .state
                 .lock()
@@ -504,6 +586,8 @@ impl BusSender {
 }
 
 /// Spawn one bus task per watcher. Shutdown, source closure, consumer drop or lag ends it.
+///
+/// The watcher is registered when this returns: every session state change from then on reaches it.
 pub(crate) fn spawn_watcher(
     mask: NotifyWatchOpt,
     state_rx: watch::Receiver<DeviceState>,
@@ -511,6 +595,7 @@ pub(crate) fn spawn_watcher(
     browser_rx: watch::Receiver<Option<url::Url>>,
     self_rx: watch::Receiver<Option<ts_control::Node>>,
     shutdown_rx: watch::Receiver<bool>,
+    peer_states: &PeerStates,
 ) -> IpnBusWatcher {
     let (sender, watcher) = bus_channel_for(mask);
     tokio::spawn(run_bus(
@@ -521,6 +606,8 @@ pub(crate) fn spawn_watcher(
         self_rx,
         shutdown_rx,
         sender,
+        mask.contains(NotifyWatchOpt::PEER_WIREGUARD_STATE)
+            .then(|| peer_states.clone()),
     ));
     watcher
 }
@@ -664,11 +751,39 @@ fn snapshot_initial(
     (initial, last_peers, last_self)
 }
 
+/// Send the initial notification or a resume replay. The future has true when the watch is over.
+///
+/// With `states`, their worker adds the current session states, sends the notification and has the
+/// watcher follow the changes from there, as one step (Go holds one lock for it,
+/// `ipn/ipnlocal/local.go:3980-4009`, `4147-4149`). The request is made at once, not when the future
+/// is polled. The caller sends nothing else until the future is ready.
+fn send_snapshot(
+    sender: &BusSender,
+    states: Option<&PeerStates>,
+    snapshot: Option<Notify>,
+    resume: bool,
+) -> impl Future<Output = bool> + Send + use<> {
+    let sent = match states {
+        None => Ok(sender.sink.send_snapshot(snapshot, resume)),
+        Some(states) => Err(states.follow(sender.sink.clone(), snapshot, resume)),
+    };
+    async move {
+        match sent {
+            Ok(over) => over,
+            // The worker is gone: end the watch rather than send no states.
+            Err(over) => over.await.unwrap_or(true),
+        }
+    }
+}
+
 /// The bus loop, factored out of [`spawn_watcher`] so the (subtle) ordering — the masked initial
 /// snapshot, the `borrow_and_update` that prevents an initial-value busy-loop, the shutdown arm, and
 /// sender-drop termination — is unit-testable against plain `watch`/`mpsc` channels without standing
 /// up a runtime (mirrors [`device_state::wait_for_running`](crate::device_state::wait_for_running)).
-async fn run_bus(
+///
+/// The initial snapshot is taken by the call, not by the first poll of the future.
+#[allow(clippy::too_many_arguments)]
+fn run_bus(
     mask: NotifyWatchOpt,
     mut state_rx: watch::Receiver<DeviceState>,
     mut peer_rx: watch::Receiver<Vec<StatusNode>>,
@@ -676,110 +791,85 @@ async fn run_bus(
     mut self_rx: watch::Receiver<Option<ts_control::Node>>,
     mut shutdown_rx: watch::Receiver<bool>,
     sender: BusSender,
-) {
+    peer_states: Option<PeerStates>,
+) -> impl Future<Output = ()> + Send {
     // If the runtime is already shutting down, end before doing anything. This also marks the
     // shutdown cell's initial `false` as *seen* so the `select!` arm below doesn't fire spuriously
     // on the unobserved initial value (the classic `watch`-in-`select!` busy-loop).
-    if *shutdown_rx.borrow_and_update() {
-        return;
-    }
+    let shut_down = *shutdown_rx.borrow_and_update();
 
     let wants_peer_changes =
         mask.contains(NotifyWatchOpt::PEER_CHANGES) || mask.contains(NotifyWatchOpt::PEER_PATCHES);
     let wants_peer_patches = mask.contains(NotifyWatchOpt::PEER_PATCHES);
 
-    let (initial, mut last_peers, mut last_self) = snapshot_initial(
-        mask,
-        wants_peer_changes,
-        false,
-        &mut state_rx,
-        &mut peer_rx,
-        &mut browser_rx,
-        &mut self_rx,
-    );
-    if let Some(initial) = initial
-        && sender.deliver(initial)
-    {
-        return;
-    }
+    let started = (!shut_down).then(|| {
+        let (initial, last_peers, last_self) = snapshot_initial(
+            mask,
+            wants_peer_changes,
+            false,
+            &mut state_rx,
+            &mut peer_rx,
+            &mut browser_rx,
+            &mut self_rx,
+        );
+        let sent = send_snapshot(&sender, peer_states.as_ref(), initial, false);
+        (sent, last_peers, last_self)
+    });
 
-    // Stream subsequent changes. `biased` makes shutdown take priority over data so a teardown is
-    // observed promptly. Each data arm re-reads with `borrow_and_update().clone()` into an owned
-    // value and drops the borrow guard *before* the next await — never holding a `watch` read guard
-    // across `.changed()` (which would deadlock). A sender-drop (`changed()` => `Err`) ends the
-    // stream, exactly as `wait_for_running` treats it.
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => return,
-            // The consumer dropped its `IpnBusWatcher`: reclaim the task immediately rather than
-            // waiting for the next source change.
-            _ = sender.wait_closed() => return,
-            // Resume requested (Go `LocalBackend.ResumeWatchNotifications`, local.go:4183-4210):
-            // reset dedup baselines, drain stale backlog, replay initial snapshot plus the current
-            // peer set and self node the new baselines came from, and resume.
-            _ = sender.wait_resume() => {
-                let (replayed, peers, me) = snapshot_initial(
-                    mask,
-                    wants_peer_changes,
-                    true,
-                    &mut state_rx,
-                    &mut peer_rx,
-                    &mut browser_rx,
-                    &mut self_rx,
-                );
-                last_peers = peers;
-                last_self = me;
-                if sender.resume_with(replayed) {
-                    return;
-                }
-            }
-            changed = state_rx.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let state = state_rx.borrow_and_update().clone();
-                if sender.deliver(state_notify(state)) {
-                    return;
-                }
-            }
-            changed = peer_rx.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let peers = peer_rx.borrow_and_update().clone();
-                let notify = if wants_peer_changes {
-                    diff_peers(&mut last_peers, &peers, wants_peer_patches)
-                } else {
-                    Notify {
-                        net_map: Some(peers),
-                        ..Default::default()
+    async move {
+        let Some((sent, mut last_peers, mut last_self)) = started else {
+            return;
+        };
+        if sent.await {
+            return;
+        }
+
+        // Stream subsequent changes. `biased` makes shutdown take priority over data so a teardown is
+        // observed promptly. Each data arm re-reads with `borrow_and_update().clone()` into an owned
+        // value and drops the borrow guard *before* the next await — never holding a `watch` read guard
+        // across `.changed()` (which would deadlock). A sender-drop (`changed()` => `Err`) ends the
+        // stream, exactly as `wait_for_running` treats it.
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => return,
+                // The consumer dropped its `IpnBusWatcher`, or the worker of the session states ended the
+                // watch: reclaim the task immediately rather than waiting for the next source change.
+                _ = sender.wait_closed() => return,
+                // Resume requested (Go `LocalBackend.ResumeWatchNotifications`, local.go:4183-4210):
+                // reset dedup baselines, drain stale backlog, replay initial snapshot plus the current
+                // peer set and self node the new baselines came from, and resume.
+                _ = sender.wait_resume() => {
+                    let (replayed, peers, me) = snapshot_initial(
+                        mask,
+                        wants_peer_changes,
+                        true,
+                        &mut state_rx,
+                        &mut peer_rx,
+                        &mut browser_rx,
+                        &mut self_rx,
+                    );
+                    last_peers = peers;
+                    last_self = me;
+                    if send_snapshot(&sender, peer_states.as_ref(), replayed, true).await {
+                        return;
                     }
-                };
-                if !notify.is_empty() && sender.deliver(notify) {
-                    return;
                 }
-            }
-            changed = self_rx.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                // Go `Notify.SelfChange` (`ipn/backend.go:363-379`): a netmap update that moved
-                // only this node (key-expiry extension, rename, reassigned addresses) leaves the
-                // peer cell untouched. Every watcher gets the new self node; a watcher without
-                // peer deltas also gets a `net_map` tick with the current peer set.
-                let moved = {
-                    let node = self_rx.borrow_and_update();
-                    if *node == last_self {
-                        None
-                    } else {
-                        last_self = node.clone();
-                        Some(node.clone())
+                changed = state_rx.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
-                };
-                if let Some(node) = moved {
+                    let state = state_rx.borrow_and_update().clone();
+                    if sender.deliver(state_notify(state)) {
+                        return;
+                    }
+                }
+                changed = peer_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
                     let peers = peer_rx.borrow_and_update().clone();
-                    let mut notify = if wants_peer_changes {
+                    let notify = if wants_peer_changes {
                         diff_peers(&mut last_peers, &peers, wants_peer_patches)
                     } else {
                         Notify {
@@ -787,28 +877,60 @@ async fn run_bus(
                             ..Default::default()
                         }
                     };
-                    notify.self_change = node;
                     if !notify.is_empty() && sender.deliver(notify) {
                         return;
                     }
                 }
-            }
-            changed = browser_rx.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                // The running-node consent URL (`MapResponse.PopBrowserURL`). The producer cell is
-                // de-thrashed (updated only on a new non-empty URL, never reset to `None`), so a
-                // change here carries a fresh `Some(url)`; skip the defensive `None` case rather than
-                // emit an empty `browse_to_url`.
-                let url = browser_rx.borrow_and_update().clone();
-                if let Some(url) = url {
-                    let notify = Notify {
-                        browse_to_url: Some(url),
-                        ..Default::default()
-                    };
-                    if sender.deliver(notify) {
+                changed = self_rx.changed() => {
+                    if changed.is_err() {
                         return;
+                    }
+                    // Go `Notify.SelfChange` (`ipn/backend.go:363-379`): a netmap update that moved
+                    // only this node (key-expiry extension, rename, reassigned addresses) leaves the
+                    // peer cell untouched. Every watcher gets the new self node; a watcher without
+                    // peer deltas also gets a `net_map` tick with the current peer set.
+                    let moved = {
+                        let node = self_rx.borrow_and_update();
+                        if *node == last_self {
+                            None
+                        } else {
+                            last_self = node.clone();
+                            Some(node.clone())
+                        }
+                    };
+                    if let Some(node) = moved {
+                        let peers = peer_rx.borrow_and_update().clone();
+                        let mut notify = if wants_peer_changes {
+                            diff_peers(&mut last_peers, &peers, wants_peer_patches)
+                        } else {
+                            Notify {
+                                net_map: Some(peers),
+                                ..Default::default()
+                            }
+                        };
+                        notify.self_change = node;
+                        if !notify.is_empty() && sender.deliver(notify) {
+                            return;
+                        }
+                    }
+                }
+                changed = browser_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // The running-node consent URL (`MapResponse.PopBrowserURL`). The producer cell is
+                    // de-thrashed (updated only on a new non-empty URL, never reset to `None`), so a
+                    // change here carries a fresh `Some(url)`; skip the defensive `None` case rather than
+                    // emit an empty `browse_to_url`.
+                    let url = browser_rx.borrow_and_update().clone();
+                    if let Some(url) = url {
+                        let notify = Notify {
+                            browse_to_url: Some(url),
+                            ..Default::default()
+                        };
+                        if sender.deliver(notify) {
+                            return;
+                        }
                     }
                 }
             }
@@ -856,7 +978,15 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(None);
         let (self_tx, self_rx) = watch::channel(self_node);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let watcher = spawn_watcher(mask, state_rx, peer_rx, browser_rx, self_rx, shutdown_rx);
+        let watcher = spawn_watcher(
+            mask,
+            state_rx,
+            peer_rx,
+            browser_rx,
+            self_rx,
+            shutdown_rx,
+            &PeerStates::spawn(),
+        );
         (state_tx, peer_tx, browser_tx, shutdown_tx, self_tx, watcher)
     }
 
@@ -1114,6 +1244,7 @@ mod tests {
             browser_rx,
             self_rx,
             shutdown_rx,
+            &PeerStates::spawn(),
         );
         assert_eq!(w.next().await, None, "already-shutdown must emit nothing");
         // Keep the source senders alive until after the assertion so termination is attributable to
@@ -1258,6 +1389,7 @@ mod tests {
             self_rx,
             shutdown_rx,
             sender,
+            None
         ));
         assert!(futures::poll!(bus.as_mut()).is_pending());
         me.send_replace(Some(self_node("me")));
@@ -1272,6 +1404,21 @@ mod tests {
         );
         assert_eq!(watcher.recv().await, Err(WatchError::Closed));
         assert_eq!(watcher.next().await, None);
+    }
+
+    /// A watch that ended by falling behind cannot be resumed, also before its bus task has closed it
+    /// (Go `ResumeWatchNotifications` refuses a session that is gone,
+    /// `ipn/ipnlocal/local.go:4183-4203`). The overflow is still reported.
+    #[tokio::test]
+    async fn a_lagged_watch_cannot_be_resumed() {
+        let (sender, mut watcher) = bus_channel();
+        for _ in 0..NOTIFY_BUFFER {
+            assert!(!sender.deliver(state_notify(DeviceState::Connecting)));
+        }
+        assert!(sender.deliver(state_notify(DeviceState::Running)));
+        assert_eq!(watcher.resume(), Err(WatchError::Closed));
+        assert_eq!(watcher.recv().await, Err(WatchError::Lagged));
+        assert_eq!(watcher.recv().await, Err(WatchError::Closed));
     }
 
     /// Only the stalled watch should close on overflow (Go ipn/ipnlocal/local.go:3972,
@@ -1297,6 +1444,7 @@ mod tests {
                 self_tx.subscribe(),
                 shutdown_tx.subscribe(),
                 sender,
+                None,
             )
         };
         let peers = |i: usize| vec![peer(&format!("n{i}"))];
@@ -1433,6 +1581,7 @@ mod tests {
             browser_rx,
             self_rx,
             shutdown_rx,
+            &PeerStates::spawn(),
         );
         let snap = w.next().await.expect("initial snapshot");
         // The snapshot carries state + net_map (masked) but NOT the pre-existing browser URL.
@@ -1623,6 +1772,10 @@ mod tests {
     fn watch_opt_v106_bits_match_go_literals() {
         assert_eq!(NotifyWatchOpt::PEER_CHANGES, NotifyWatchOpt(1 << 12));
         assert_eq!(NotifyWatchOpt::PEER_PATCHES, NotifyWatchOpt(1 << 15));
+        assert_eq!(
+            NotifyWatchOpt::PEER_WIREGUARD_STATE,
+            NotifyWatchOpt(1 << 18)
+        );
         assert_eq!(NotifyWatchOpt::SUSPEND_WHEN_BEHIND, NotifyWatchOpt(1 << 19));
     }
 
@@ -1757,6 +1910,7 @@ mod tests {
             self_tx.subscribe(),
             shutdown_tx.subscribe(),
             sender,
+            None
         ));
 
         // Subscribe and consume the initial state frame.
@@ -1833,6 +1987,7 @@ mod tests {
             self_tx.subscribe(),
             shutdown_tx.subscribe(),
             sender,
+            None
         ));
 
         // Initial Connecting frame is queued, plus a stale peer update.
@@ -1944,6 +2099,7 @@ mod tests {
             self_tx.subscribe(),
             shutdown_tx.subscribe(),
             sender,
+            None
         ));
         assert!(bus.as_mut().now_or_never().is_none());
         let init = watcher.recv().now_or_never().unwrap().unwrap();
@@ -2029,6 +2185,7 @@ mod tests {
             self_tx.subscribe(),
             shutdown_tx.subscribe(),
             sender,
+            None
         ));
         assert!(bus.as_mut().now_or_never().is_none());
         let init = watcher.recv().now_or_never().unwrap().unwrap();

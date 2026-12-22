@@ -17,7 +17,7 @@ pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{
         Endpoint, Event, EventResult, KeyChanged, MAX_PRIORITY_MESSAGE_CONTENT_SIZE, PeerStats,
-        RecvResult, SendResult,
+        PeerWireGuardState, RecvResult, SendResult,
     },
     messages::is_retry,
 };
