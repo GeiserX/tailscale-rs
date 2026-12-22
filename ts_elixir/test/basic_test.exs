@@ -27,6 +27,49 @@ defmodule Tailscale.Test do
     end
   end
 
+  # A device whose control server never answers.
+  defp offline_device do
+    {:ok, silent} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(silent)
+    Tailscale.connect(control_url: "http://127.0.0.1:#{port}")
+  end
+
+  test "a listener keeps its device running" do
+    # The process that made the device is gone, so only the listener still refers to it.
+    listener =
+      Task.await(
+        Task.async(fn ->
+          {:ok, dev} = offline_device()
+          {:ok, listener} = Tailscale.Tcp.listen(dev, {0, 0, 0, 0}, 8080)
+          listener
+        end)
+      )
+
+    accepting = Task.async(fn -> Tailscale.Tcp.Listener.accept(listener) end)
+    # A stopped device ends the call at once.
+    assert Task.yield(accepting, 2_000) == nil
+    assert {{0, 0, 0, 0}, 8080} = Tailscale.Tcp.Listener.local_addr(listener)
+    Task.shutdown(accepting, :brutal_kill)
+  end
+
+  # Without the ACME client in the binding, every certificate and so every Funnel listener is refused
+  # at once. With it, the call waits for control, which is needed to publish the DNS record.
+  test "the binding can obtain certificates" do
+    {:ok, dev} = offline_device()
+    issuing = Task.async(fn -> Tailscale.get_certificate(dev, "node.example.ts.net") end)
+    assert Task.yield(issuing, 1_000) == nil
+    Task.shutdown(issuing, :brutal_kill)
+  end
+
+  # A Funnel or Service listener needs a tailnet: before the first netmap these calls wait for one,
+  # so only what they refuse at once can be checked here.
+  test "a malformed listener request is refused with a reason" do
+    {:ok, dev} = offline_device()
+
+    assert {:error, "invalid serve config"} = Tailscale.listen_funnel(dev, {"no port"})
+    assert {:error, "invalid service mode"} = Tailscale.listen_service(dev, "svc:a", :tcp)
+  end
+
   describe "client connect" do
     setup [:check_net, :auth_key, :state_file]
 
