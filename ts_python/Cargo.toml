@@ -22,6 +22,7 @@ pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime", "attribut
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+ts_control_serde.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 
 [lib]

@@ -22,6 +22,7 @@ type PyFut<'p> = PyResult<Bound<'p, PyAny>>;
 mod awaitable;
 mod funnel;
 mod ip_or_str;
+mod ipn;
 mod key_state;
 mod node_info;
 mod recv;
@@ -31,10 +32,11 @@ mod tcp;
 mod udp;
 
 use funnel::FunnelListener;
+use ipn::{ClientVersionWatcher, IpnBusWatcher};
 use key_state::Keystate;
 use node_info::NodeInfo;
 use serve::{ServeConfigArg, ServiceModeArg};
-use status::{Status, WhoIs};
+use status::{ClientVersion, EngineStatus, PingResult, Status, WhoIs};
 
 /// Tailscale API.
 #[pymodule]
@@ -42,11 +44,24 @@ pub mod _internal {
     use super::*;
     #[pymodule_export]
     use crate::{
-        Device, Keystate, LocalClient, LoopbackHandle, Server,
+        ClientVersionWatcher, Device, IpnBusWatcher, Keystate, LocalClient, LoopbackHandle, Server,
         funnel::{FunnelListener, FunnelStream},
         tcp::{TcpListener, TcpStream},
         udp::UdpSocket,
     };
+
+    #[pymodule_init]
+    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("NOTIFY_INITIAL_STATE", ipn::NOTIFY_INITIAL_STATE)?;
+        m.add("NOTIFY_INITIAL_NETMAP", ipn::NOTIFY_INITIAL_NETMAP)?;
+        m.add("NOTIFY_PEER_CHANGES", ipn::NOTIFY_PEER_CHANGES)?;
+        m.add("NOTIFY_PEER_PATCHES", ipn::NOTIFY_PEER_PATCHES)?;
+        m.add(
+            "NOTIFY_PEER_WIREGUARD_STATE",
+            ipn::NOTIFY_PEER_WIREGUARD_STATE,
+        )?;
+        Ok(())
+    }
 
     /// Connect to tailscale using the specified parameters.
     ///
@@ -59,11 +74,15 @@ pub mod _internal {
     /// - `forward_tcp_ports` / `forward_udp_ports` (list[int]): ports the inbound forwarder splices.
     /// - `forward_all_ports` (bool): forward every TCP/UDP port on advertised routes.
     /// - `forward_exit_egress` (bool): actually egress exit-node flows via this host's real IP.
+    ///
+    /// `auto_update_check` (bool, off by default) looks for a newer client version: `status()` then
+    /// has the one control offers in `client_version`. Nothing is installed.
     #[pyfunction]
     #[pyo3(signature = (
         key_file_path=None, /, auth_key=None, *, control_server_url=None, hostname=None, tags=None, keys=None,
         accept_routes=None, exit_node=None, advertise_routes=None, advertise_exit_node=None,
-        forward_tcp_ports=None, forward_udp_ports=None, forward_all_ports=None, forward_exit_egress=None
+        forward_tcp_ports=None, forward_udp_ports=None, forward_all_ports=None, forward_exit_egress=None,
+        auto_update_check=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn connect(
@@ -82,6 +101,7 @@ pub mod _internal {
         forward_udp_ports: Option<Vec<u16>>,
         forward_all_ports: Option<bool>,
         forward_exit_egress: Option<bool>,
+        auto_update_check: Option<bool>,
     ) -> PyFut<'_> {
         static TRACING_ONCE: Once = Once::new();
         TRACING_ONCE.call_once(|| {
@@ -155,6 +175,10 @@ pub mod _internal {
 
             if let Some(forward_exit_egress) = forward_exit_egress {
                 config.forward_exit_egress = forward_exit_egress;
+            }
+
+            if let Some(auto_update_check) = auto_update_check {
+                config.auto_update_check = auto_update_check;
             }
 
             let dev = ts::Device::new(&config, auth_key)
@@ -403,14 +427,71 @@ impl Device {
 
     /// Snapshot of this device and its tailnet peers (like `tailscale status`).
     ///
-    /// Returns a dict `{"self_node": <node>|None, "peers": [<node>, ...]}` where each node carries
-    /// `stable_id`, `display_name`, `ipv4`, `ipv6`, `online`, `allowed_routes`, and `is_exit_node`.
+    /// Returns a dict `{"self_node": <node>|None, "peers": [<node>, ...], "magic_dns_suffix": ...,
+    /// "current_tailnet": ..., "client_version": ...}` where each node carries `stable_id`,
+    /// `display_name`, `ipv4`, `ipv6`, `online`, `last_seen` (Unix seconds or `None`),
+    /// `allowed_routes`, `is_exit_node`, `rx_bytes`, `tx_bytes`, `last_handshake` (Unix seconds or
+    /// `None`), and `in_engine`. `client_version` is `None` unless the device was connected with
+    /// `auto_update_check=True`.
     pub fn status<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let dev = self.dev.clone();
 
         future_into_py(py, async move {
             let status = dev.status().await.map_err(py_value_err)?;
             Ok(Status::from(&status))
+        })
+    }
+
+    /// Snapshot the WireGuard engine's traffic and handshake counters (Go `ipn.EngineStatus`).
+    ///
+    /// Returns a dict `{"rx_bytes": int, "tx_bytes": int, "live_derps": int, "live_peers":
+    /// {node_key: {"rx_bytes": int, "tx_bytes": int, "last_handshake": int | None}}}`.
+    pub fn engine_status<'p>(&self, py: Python<'p>) -> PyFut<'p> {
+        let dev = self.dev.clone();
+
+        future_into_py(py, async move {
+            let status = dev.engine_status().await.map_err(py_value_err)?;
+            Ok(EngineStatus::from(&status))
+        })
+    }
+
+    /// The latest Tailscale client version offered by control, or `None` if none has arrived yet
+    /// (Go `tailcfg.ClientVersion`). Synchronous and non-blocking. It does not depend on
+    /// `auto_update_check`.
+    pub fn client_version(&self) -> Option<ClientVersion> {
+        self.dev
+            .watch_client_version()
+            .borrow()
+            .as_ref()
+            .map(ClientVersion::from)
+    }
+
+    /// Subscribe to updates of the Tailscale client version offered by control.
+    ///
+    /// Returns a [`ClientVersionWatcher`] whose `current()` reads the latest version immediately
+    /// and whose `next()` awaits each update without losing data on cancellation.
+    pub fn watch_client_version(&self) -> ClientVersionWatcher {
+        ClientVersionWatcher::new(self.dev.watch_client_version())
+    }
+
+    /// Subscribe to IPN bus notifications (state, login URL, peers, and WireGuard peer states),
+    /// matching Go's `LocalClient.WatchIPNBus`.
+    ///
+    /// `mask` is a bitwise OR of `NOTIFY_*` constants (`NOTIFY_INITIAL_STATE`,
+    /// `NOTIFY_INITIAL_NETMAP`, `NOTIFY_PEER_CHANGES`, `NOTIFY_PEER_PATCHES`,
+    /// `NOTIFY_PEER_WIREGUARD_STATE`). Returns an [`IpnBusWatcher`] whose `next()` can be
+    /// cancelled without losing notifications, and says what a notification has.
+    ///
+    /// This also works while the device registers for the first time: a device that nobody has
+    /// logged in yet reports its login URL here.
+    #[pyo3(signature = (mask=0))]
+    pub fn watch_ipn_bus<'p>(&self, py: Python<'p>, mask: u64) -> PyFut<'p> {
+        let dev = self.dev.clone();
+        let opts = ipn::watch_opts(mask);
+
+        future_into_py(py, async move {
+            let watcher = dev.watch_ipn_bus(opts).await.map_err(py_value_err)?;
+            Ok(IpnBusWatcher::new(watcher))
         })
     }
 
@@ -430,7 +511,8 @@ impl Device {
 
     /// One-shot snapshot of the current netmap peers (the current value of the netmap watch).
     ///
-    /// Returns the list of peer nodes as of now, in the same shape as `status()["peers"]`. Mirrors
+    /// Returns the list of peer nodes as of now. A node has the keys it has in `status()["peers"]`,
+    /// without the traffic counters (`rx_bytes`, `tx_bytes`, `last_handshake`, `in_engine`). Mirrors
     /// reading the current value off `tsnet`'s `WatchIPNBus` subscription.
     pub fn netmap<'p>(&self, py: Python<'p>) -> PyFut<'p> {
         let dev = self.dev.clone();
@@ -481,12 +563,11 @@ impl Device {
 
     // --- Lane 4: Ping ---
 
-    /// Ping a tailnet peer over the overlay with an ICMPv4 echo (like `tailscale ping`).
+    /// Ping a tailnet peer over the overlay with an ICMPv4 or ICMPv6 echo (like `tailscale ping`).
     ///
-    /// `addr` is the peer's tailnet IP; `timeout_ms` is the timeout in milliseconds. Returns the
-    /// round-trip time in milliseconds (a float), or raises on timeout / unsupported IPv6
-    /// destination. The echo is sent from this device's own tailnet IPv4 over the overlay netstack
-    /// — never a host socket.
+    /// `addr` is the destination IP (tailnet peer, subnet-routed, or exit-node address);
+    /// `timeout_ms` is the timeout in milliseconds. Returns the round-trip time in milliseconds
+    /// (a float), or raises on timeout / disabled IPv6.
     pub fn ping<'p>(&self, py: Python<'p>, addr: IpRepr, timeout_ms: u64) -> PyFut<'p> {
         let dev = self.dev.clone();
         let ip: Result<IpAddr, _> = addr.try_into();
@@ -498,6 +579,36 @@ impl Device {
                 .await
                 .map_err(py_value_err)?;
             Ok(rtt.as_secs_f64() * 1000.0)
+        })
+    }
+
+    /// Ping `addr` using any Tailscale ping type (`"disco"`, `"TSMP"`, `"ICMP"`, or `"peerapi"`),
+    /// returning Go's `PingResult` as a dict.
+    ///
+    /// `addr` may be a direct tailnet peer IP or (for `disco`, `TSMP`, and `ICMP`) an address
+    /// behind a subnet router or active exit node. `timeout_ms` is the timeout in milliseconds.
+    ///
+    /// Look at `err` first: a ping that could not be done returns and says why there, for example
+    /// when no peer has the address. Raises `ValueError` with the reason when no answer came.
+    pub fn ping_typed<'p>(
+        &self,
+        py: Python<'p>,
+        addr: IpRepr,
+        ping_type: String,
+        timeout_ms: u64,
+    ) -> PyFut<'p> {
+        let dev = self.dev.clone();
+        let ip: Result<IpAddr, _> = addr.try_into();
+        let ping_type = ipn::parse_ping_type(&ping_type);
+
+        future_into_py(py, async move {
+            let ip = ip?;
+            let ping_type = ping_type?;
+            let result = dev
+                .ping_typed(ip, ping_type, Duration::from_millis(timeout_ms))
+                .await
+                .map_err(py_value_err)?;
+            Ok(PingResult::from(&result))
         })
     }
 
