@@ -1770,6 +1770,37 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
     assert_eq!(maps, 1, "keep-alives are not statuses");
 }
 
+/// A `ControlTime` sample keeps its frame's arrival time even when the same frame asks for a
+/// `Debug.SleepSeconds` pause. `PeerSeenChange` is applied after the pause, as in Go, so the two
+/// times are the pause apart. Real time: the paused tokio clock does not move the wall clock.
+#[tokio::test]
+async fn control_time_sample_excludes_the_requested_sleep() {
+    let mut client = start(|_| FakeControl {
+        stream_prefix: frames(&[
+            SELF_AND_PEER,
+            r#"{"ControlTime": "2026-01-02T03:04:05Z", "PeerSeenChange": {"2": true},
+                "Debug": {"SleepSeconds": 0.5}}"#,
+        ]),
+        ..FakeControl::with_keep_alives()
+    });
+    let folded_at = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (_, map) = client.next_frame().await;
+            if let Some(seen) = map.peers.values().find_map(|peer| peer.last_seen) {
+                break seen;
+            }
+        }
+    })
+    .await
+    .expect("the peer's last-seen time within the wait");
+    let sample = client.sideband.control_time.borrow().unwrap();
+    let pause = folded_at - sample.local_at_receive;
+    assert!(
+        pause.num_milliseconds() >= 500,
+        "the sample was stamped {pause} before the fold"
+    );
+}
+
 /// A logout expires the key control accepted, not one a login only proposed: queued right after
 /// a login with a new key, or after that key's registration failed, the expiry request names the
 /// registered key. Once a new key is registered, a logout expires that one.
