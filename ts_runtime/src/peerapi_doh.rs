@@ -28,11 +28,11 @@
 //!
 //! Matching Go by making this path blanket forward-only would be a **regression in the unsafe
 //! direction**: `decide`'s authoritative replies include this fork's anti-leak guards — a PTR for a
-//! tailnet CGNAT IP (`100.64.0.0/10`) that misses the peer set, and any `ip6.arpa` reverse, are
+//! tailnet IP (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) that misses the peer set is
 //! answered `NXDOMAIN` precisely so a probed tailnet address is never relayed to an upstream
 //! resolver. A forward-only rewrite that simply dropped the authoritative step would forward those
 //! tailnet-reverse queries upstream and leak the probed IP. A faithful narrowing must therefore
-//! forward only the *peer-name / ExtraRecord* authoritative cases while keeping the CGNAT/`ip6.arpa`
+//! forward only the *peer-name / ExtraRecord* authoritative cases while keeping the tailnet-reverse
 //! NXDOMAIN guards — tracked as a follow-up, not the blanket change. The forward *target* does follow
 //! Go once the exit host's resolver is known ([`Env::exit_host_resolver`][crate::env::Env::exit_host_resolver]):
 //! every name we forward goes to it, split-DNS names included. Without one, this path forwards to the
