@@ -29,6 +29,7 @@ async fn runner(stack: &Stack) -> (ActorRef<ControlRunner>, ts_control::ControlH
             tka_authority: watch::Sender::new(None),
             home_region: watch::Sender::new(None),
             control_time: watch::Sender::new(None),
+            client_version: watch::Sender::new(None),
             epoch: watch::Sender::new(Epoch::initial()),
             tka_store: TkaChainStore::memory(),
             health: crate::health::HealthTracker::new(),

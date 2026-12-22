@@ -297,6 +297,7 @@ impl Rig {
                 tka_authority,
                 home_region: home,
                 control_time: control_time.clone(),
+                client_version: watch::Sender::new(None),
                 epoch,
                 tka_store: TkaChainStore::memory(),
                 direct,

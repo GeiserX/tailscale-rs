@@ -1,6 +1,6 @@
 //! The control client's ordered status stream: Go's `controlclient.Status` and the queue
 //! `Auto.sendStatus` feeds (`control/controlclient/status.go`, `auto.go`), plus the values Go
-//! publishes outside that queue (control time and consent URLs).
+//! publishes outside that queue (control time, consent URLs and the client version).
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use url::Url;
 
 use super::fold::FoldedMap;
-use crate::{Error, NetmapCacheAck};
+use crate::{ClientVersion, Error, NetmapCacheAck};
 
 /// The backend's client identity, Go's `b.cc`: bumped on logout (and, later, on profile change,
 /// client replacement and shutdown). The client stamps it on every status it produces, and the
@@ -436,6 +436,8 @@ pub struct Sideband {
     /// Each consent URL (`MapResponse.PopBrowserURL`) that differs from the one before it, in
     /// arrival order, with the epoch it arrived in. A full queue drops the new URL.
     pub consent_urls: mpsc::Receiver<(Epoch, Url)>,
+    /// The last `MapResponse.ClientVersion`. A response without one leaves it as it is.
+    pub client_version: watch::Receiver<Option<ClientVersion>>,
 }
 
 /// How many consent URLs the sideband queue holds.

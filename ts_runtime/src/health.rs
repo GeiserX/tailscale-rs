@@ -9,6 +9,8 @@
 //! - [`DNS`] (`health/health.go:170,182-194,574`) and [`DNS_SET_OS_CONFIG_FAILED`]
 //!   (`net/dns/manager.go:241-246,325-333`), both raised by one host-DNS apply failure as in Go
 //!   (`wgengine/userspace.go:947-948`)
+//! - [`UPDATE_AVAILABLE`] and [`SECURITY_UPDATE_AVAILABLE`] (`health/health.go:1077-1085,1271-1289`),
+//!   from the version control offers
 //! - [`CONTROL_STATUS_BEHIND`] (fork-specific map-poll backpressure warning)
 //!
 //! Reads ([`HealthTracker::current_state`], [`HealthTracker::strings`],
@@ -43,6 +45,10 @@ pub type Args = BTreeMap<String, String>;
 
 /// Canonical Go warnable code constants (`tsconst/health.go:7-29`, `ipn/ipnlocal/local.go:3555`).
 pub mod codes {
+    /// A newer version is available (`tsconst/health.go:7`).
+    pub const UPDATE_AVAILABLE: &str = "update-available";
+    /// A newer version with an important security fix is available (`tsconst/health.go:8`).
+    pub const SECURITY_UPDATE_AVAILABLE: &str = "security-update-available";
     /// Control sent an invalid packet filter permitting traffic to unlocked nodes
     /// (`ipn/ipnlocal/local.go:3555`).
     pub const INVALID_PACKET_FILTER: &str = "invalid-packet-filter";
@@ -72,6 +78,13 @@ pub const ARG_LEGACY_ERROR: &str = "LegacyError";
 
 /// Error argument key (Go `health.ArgError`, `health/args.go:20`).
 pub const ARG_ERROR: &str = "error";
+
+/// Argument key of the version this node runs (Go `health.ArgCurrentVersion`, `health/args.go:14`).
+pub const ARG_CURRENT_VERSION: &str = "current-version";
+
+/// Argument key of the version control offers (Go `health.ArgAvailableVersion`,
+/// `health/args.go:11`).
+pub const ARG_AVAILABLE_VERSION: &str = "available-version";
 
 /// Text prefix of [`DNS_SET_OS_CONFIG_FAILED`] (Go `net/dns/manager.go:328-330`). The host-DNS
 /// health cell carries the whole sentence; the tracker splits the error back out of it.
@@ -464,6 +477,42 @@ pub static DNS_SET_OS_CONFIG_FAILED: Warnable = Warnable {
     time_to_visible: Duration::ZERO,
 };
 
+/// The text of an update warning that starts with `what`. Go ends it with "Run `tailscale update`"
+/// only in the builds which that command updates (`health/warnings.go:31-37,50-56`); nothing
+/// updates this engine that way.
+fn update_text(what: &str, args: &Args) -> String {
+    let arg = |key| args.get(key).map(String::as_str).unwrap_or_default();
+    format!(
+        "{what} from version {} to {} is available.",
+        arg(ARG_CURRENT_VERSION),
+        arg(ARG_AVAILABLE_VERSION)
+    )
+}
+
+/// Control offers a newer version (Go `health/warnings.go:26-40`). Set only while
+/// `Config::auto_update_check` is on and `Config::auto_update_apply` is not.
+pub static UPDATE_AVAILABLE: Warnable = Warnable {
+    code: codes::UPDATE_AVAILABLE,
+    title: "Update available",
+    severity: Severity::Low,
+    text: |args| update_text("An update", args),
+    depends_on: &[],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
+/// Control offers a newer version and this one misses an important security fix (Go
+/// `health/warnings.go:42-59`). Set only while `Config::auto_update_check` is on.
+pub static SECURITY_UPDATE_AVAILABLE: Warnable = Warnable {
+    code: codes::SECURITY_UPDATE_AVAILABLE,
+    title: "Security update available",
+    severity: Severity::Medium,
+    text: |args| update_text("A security update", args),
+    depends_on: &[],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
 /// Fork-specific warning while the control client pauses its map poll because the status consumer
 /// fell behind. Not a Go warnable code (`tsconst/health.go` has no such entry).
 pub static CONTROL_STATUS_BEHIND: Warnable = Warnable {
@@ -529,6 +578,41 @@ struct WarningState {
     args: Args,
 }
 
+/// The longest version from control that a warning shows, in characters.
+const MAX_SHOWN_VERSION: usize = 64;
+
+/// What the update warnings need of a [`ts_control::ClientVersion`]. Health is read often, so the
+/// notification text and URL are not copied with it.
+struct UpdateOffer {
+    /// The offered version as a warning shows it.
+    version: String,
+    urgent: bool,
+}
+
+impl UpdateOffer {
+    /// The newer version `v` offers, or `None` when it offers none. Control writes the version, so
+    /// only its first [`MAX_SHOWN_VERSION`] characters count, and only the visible ASCII ones are
+    /// shown: a warning stays one short line. Go shows the string as it is.
+    fn new(v: &ts_control::ClientVersion) -> Option<Self> {
+        if v.running_latest || v.latest_version.is_empty() {
+            return None;
+        }
+        let mut version: String = v
+            .latest_version
+            .chars()
+            .take(MAX_SHOWN_VERSION)
+            .filter(char::is_ascii_graphic)
+            .collect();
+        if version.is_empty() {
+            version.push_str("unknown");
+        }
+        Some(Self {
+            version,
+            urgent: v.urgent_security_update,
+        })
+    }
+}
+
 struct TrackerInner {
     clock: Arc<dyn HealthClock>,
     warnables: BTreeMap<&'static str, WarningState>,
@@ -552,6 +636,10 @@ struct TrackerInner {
     dns_health_rx: Option<FailureRx>,
     /// Optional watch receiver mirroring the host-router apply error.
     router_health_rx: Option<FailureRx>,
+    /// The version control offers, attached only while update checks are on.
+    client_version_rx: Option<watch::Receiver<Option<ts_control::ClientVersion>>>,
+    /// Whether updates are installed without the user (Go `AutoUpdatePrefs.Apply`).
+    auto_update_apply: bool,
 }
 
 impl TrackerInner {
@@ -567,6 +655,8 @@ impl TrackerInner {
             invalid_filter_rx: None,
             dns_health_rx: None,
             router_health_rx: None,
+            client_version_rx: None,
+            auto_update_apply: false,
         }
     }
 
@@ -633,6 +723,39 @@ impl TrackerInner {
                 self.set_healthy(&DNS_SET_OS_CONFIG_FAILED);
                 self.set_healthy(&DNS);
             }
+        }
+    }
+
+    /// Raise or clear the update warnables for the version control offers (Go
+    /// `updateBuiltinWarnablesLocked` and `showUpdateWarnable`, `health/health.go:1077-1085,
+    /// 1271-1289`). Go leaves the first warnable raised when the second replaces it; here only the
+    /// one that applies is raised.
+    fn apply_client_version(
+        &mut self,
+        offer: Option<UpdateOffer>,
+        now_mono: Instant,
+        now_wall: DateTime<Utc>,
+    ) {
+        let (raise, clear) = match &offer {
+            Some(offer) if offer.urgent => (Some(&SECURITY_UPDATE_AVAILABLE), &UPDATE_AVAILABLE),
+            Some(_) if !self.auto_update_apply => {
+                (Some(&UPDATE_AVAILABLE), &SECURITY_UPDATE_AVAILABLE)
+            }
+            _ => {
+                self.set_healthy(&UPDATE_AVAILABLE);
+                (None, &SECURITY_UPDATE_AVAILABLE)
+            }
+        };
+        self.set_healthy(clear);
+        if let (Some(warnable), Some(offer)) = (raise, offer) {
+            let args = Args::from([
+                (
+                    ARG_CURRENT_VERSION.to_string(),
+                    ts_control::TAILSCALE_VERSION.to_string(),
+                ),
+                (ARG_AVAILABLE_VERSION.to_string(), offer.version),
+            ]);
+            self.set_unhealthy_at(warnable, args, now_mono, now_wall);
         }
     }
 
@@ -764,6 +887,11 @@ impl TrackerInner {
             }
             Some(None) => self.set_healthy(&ROUTER),
             None => {}
+        }
+
+        if let Some(rx) = &self.client_version_rx {
+            let offer = rx.borrow().as_ref().and_then(UpdateOffer::new);
+            self.apply_client_version(offer, now_mono, now_wall);
         }
 
         self.sync_control_inner(now_mono, now_wall);
@@ -1157,6 +1285,23 @@ impl HealthTracker {
         self.publisher.wake();
     }
 
+    /// Warn about the version control offers, sampled on reads and followed on change like
+    /// [`attach_invalid_filter`](Self::attach_invalid_filter). Call it only while update checks are
+    /// on; `apply` says updates are installed without the user (Go `SetLatestVersion` and
+    /// `SetAutoUpdatePrefs`, `health/health.go:930-957`).
+    pub(crate) fn attach_client_version(
+        &self,
+        rx: watch::Receiver<Option<ts_control::ClientVersion>>,
+        apply: bool,
+    ) {
+        self.follow(rx.clone());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.client_version_rx = Some(rx);
+        inner.auto_update_apply = apply;
+        inner.sync_inputs();
+        self.publisher.wake();
+    }
+
     /// Re-sample the attached inputs whenever `rx` changes, on the current Tokio runtime (none:
     /// reads alone sample). The task holds the tracker weakly and ends when the cell's sender
     /// drops or the tracker is gone.
@@ -1291,6 +1436,89 @@ mod tests {
         assert_eq!(decoded, state);
         let decoded_empty_obj: HealthState = serde_json::from_str(r#"{"Warnings":{}}"#).unwrap();
         assert_eq!(decoded_empty_obj, state);
+    }
+
+    /// Go's `TestShowUpdateWarnable` table (`health/health_test.go:490-575`): whether each version
+    /// raises a warning, which one, and its text.
+    #[test]
+    fn the_offered_version_raises_the_warning_go_raises() {
+        let offer = |json: &str| serde_json::from_str::<ts_control::ClientVersion>(json).unwrap();
+        let regular = offer(r#"{"LatestVersion": "1.110.0"}"#);
+        let security = offer(r#"{"LatestVersion": "1.110.0", "UrgentSecurityUpdate": true}"#);
+        let (update, urgent) = (codes::UPDATE_AVAILABLE, codes::SECURITY_UPDATE_AVAILABLE);
+        for (name, apply, version, want) in [
+            ("no version", false, None, None),
+            (
+                "running latest",
+                false,
+                Some(offer(r#"{"RunningLatest": true}"#)),
+                None,
+            ),
+            ("no latest version", false, Some(offer("{}")), None),
+            ("update", false, Some(regular.clone()), Some(update)),
+            (
+                "security update",
+                false,
+                Some(security.clone()),
+                Some(urgent),
+            ),
+            ("update, auto-updates on", true, Some(regular.clone()), None),
+            (
+                "security, auto-updates on",
+                true,
+                Some(security.clone()),
+                Some(urgent),
+            ),
+        ] {
+            let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+            let cell = watch::Sender::new(version);
+            tracker.attach_client_version(cell.subscribe(), apply);
+            let raised: Vec<_> = tracker.current_state().warnings.into_keys().collect();
+            assert_eq!(raised, Vec::from_iter(want), "{name}");
+        }
+
+        // One tracker through several versions: each replaces what the one before it raised.
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let cell = watch::Sender::new(Some(regular));
+        tracker.attach_client_version(cell.subscribe(), false);
+        assert_eq!(
+            tracker.strings(),
+            ["An update from version 1.106.0 to 1.110.0 is available."]
+        );
+        cell.send_replace(Some(security));
+        assert_eq!(
+            tracker.strings(),
+            ["A security update from version 1.106.0 to 1.110.0 is available."]
+        );
+        cell.send_replace(Some(offer(r#"{"RunningLatest": true}"#)));
+        assert!(tracker.strings().is_empty());
+    }
+
+    #[test]
+    fn a_warning_shows_a_short_clean_version() {
+        for (latest_version, shown) in [
+            (
+                format!("1.110.0\n{}", "x".repeat(1 << 20)),
+                "1.110.0".to_string() + &"x".repeat(56),
+            ),
+            (
+                "1.110.0\r\n\u{1b}[31m\u{202e}".to_string(),
+                "1.110.0[31m".to_string(),
+            ),
+            ("\n \t".to_string(), "unknown".to_string()),
+        ] {
+            let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+            let mut version = ts_control::ClientVersion::default();
+            version.latest_version = latest_version;
+            let cell = watch::Sender::new(Some(version));
+            tracker.attach_client_version(cell.subscribe(), false);
+            assert_eq!(
+                tracker.strings(),
+                [format!(
+                    "An update from version 1.106.0 to {shown} is available."
+                )]
+            );
+        }
     }
 
     #[test]

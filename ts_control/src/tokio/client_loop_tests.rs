@@ -1801,6 +1801,49 @@ async fn control_time_sample_excludes_the_requested_sleep() {
     );
 }
 
+/// `MapResponse.ClientVersion` reaches the sideband from a map and from a keep-alive, a response
+/// without one keeps the last (Go `direct.go:1320-1322`), and one with text Go accepts does not
+/// cost the node its map.
+#[tokio::test(start_paused = true)]
+async fn the_client_version_is_kept_until_control_sends_another() {
+    let with_version = SELF_AND_PEER.replacen(
+        '{',
+        r#"{"ClientVersion": {"LatestVersion": "1.110.0\u002b1", "NotifyURL": "no url"}, "#,
+        1,
+    );
+    let mut client = start(move |_| FakeControl {
+        stream_prefix: frames(&[&with_version, r#"{"KeepAlive": true}"#]),
+        ..FakeControl::with_keep_alives()
+    });
+    tokio::time::timeout(WAIT, client.sideband.client_version.changed())
+        .await
+        .expect("a client version within the wait")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let version = client.sideband.client_version.borrow().clone().unwrap();
+    assert_eq!(version.latest_version, "1.110.0+1");
+    assert_eq!(version.notify_url, "no url");
+    let mut maps = 0;
+    while let Ok(st) = client.statuses.0.try_recv() {
+        maps += usize::from(st.map.is_some());
+    }
+    assert_eq!(maps, 1, "the map that carried it is installed");
+
+    let mut client = start(|_| FakeControl {
+        stream_prefix: frames(&[
+            SELF_AND_PEER,
+            r#"{"KeepAlive": true, "ClientVersion": {"RunningLatest": true}}"#,
+        ]),
+        ..FakeControl::with_keep_alives()
+    });
+    tokio::time::timeout(WAIT, client.sideband.client_version.changed())
+        .await
+        .expect("a keep-alive's client version within the wait")
+        .unwrap();
+    let version = client.sideband.client_version.borrow().clone();
+    assert!(version.is_some_and(|v| v.running_latest));
+}
+
 /// A logout expires the key control accepted, not one a login only proposed: queued right after
 /// a login with a new key, or after that key's registration failed, the expiry request names the
 /// registered key. Once a new key is registered, a logout expires that one.

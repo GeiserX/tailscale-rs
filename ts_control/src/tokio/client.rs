@@ -19,7 +19,7 @@ use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
 use crate::{
-    ControlDialer, DialPlan, Error, RateLimitError,
+    ClientVersion, ControlDialer, DialPlan, Error, RateLimitError,
     control_dialer::ControlKeyCache,
     map_request_builder::MapRequestBuilder,
     tokio::{
@@ -1447,6 +1447,7 @@ pub(super) struct ClientLoop {
     consent_urls: mpsc::Sender<(Epoch, Url)>,
     last_consent_url: Option<Url>,
     connected: watch::Sender<MapPollState>,
+    client_version: watch::Sender<Option<ClientVersion>>,
     /// Everyone waiting for the logout request in flight.
     logout_done: Vec<oneshot::Sender<Result<(), crate::tokio::LogoutError>>>,
 }
@@ -1485,6 +1486,7 @@ impl ClientLoop {
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
         let (control_time, control_time_rx) = watch::channel(None);
         let (consent_urls, consent_urls_rx) = mpsc::channel(CONSENT_URL_QUEUE);
+        let (client_version, client_version_rx) = watch::channel(None);
         let map_url = p
             .config
             .server_url
@@ -1540,6 +1542,7 @@ impl ClientLoop {
             control_time,
             consent_urls,
             last_consent_url: None,
+            client_version,
             connected,
             logout_done: Vec::new(),
         };
@@ -1554,6 +1557,7 @@ impl ClientLoop {
         let sideband = Sideband {
             control_time: control_time_rx,
             consent_urls: consent_urls_rx,
+            client_version: client_version_rx,
         };
         (client_loop, handle, StatusReceiver(status_rx), sideband)
     }
@@ -2211,6 +2215,12 @@ impl ClientLoop {
             self.shared
                 .connector
                 .update_dial_plan(&DialPlan::from(plan));
+        }
+
+        // Go publishes every version it is sent, a keep-alive's too, and never clears the last one
+        // (`direct.go:1320-1322`, `ipn/ipnlocal/local.go:4738-4749`).
+        if let Some(version) = &resp.client_version {
+            self.client_version.send_replace(Some(version.into()));
         }
 
         let now = crate::tokio::netmap_cache_writer::now();

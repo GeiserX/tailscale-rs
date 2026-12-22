@@ -109,6 +109,10 @@ func main() {
 			10: {ID: 10, LoginName: "alice@example.com", DisplayName: "Alice", Groups: []string{"group:eng"}},
 			11: {ID: 11, LoginName: "bob@example.com"},
 		},
+		ClientVersion: &tailcfg.ClientVersion{
+			LatestVersion: "1.110.0", UrgentSecurityUpdate: true, Notify: true,
+			NotifyURL: "https://example.com/a?b&c", NotifyText: "Update",
+		},
 	}
 	// Health is health.Tracker.Strings, which is never nil.
 	empty := &ipnstate.Status{

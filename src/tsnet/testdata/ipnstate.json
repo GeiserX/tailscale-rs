@@ -237,6 +237,12 @@
         "DisplayName": ""
       }
     },
-    "ClientVersion": null
+    "ClientVersion": {
+      "LatestVersion": "1.110.0",
+      "UrgentSecurityUpdate": true,
+      "Notify": true,
+      "NotifyURL": "https://example.com/a?b\u0026c",
+      "NotifyText": "Update"
+    }
   }
 }

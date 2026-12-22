@@ -228,6 +228,10 @@ pub struct Runtime {
     /// Structured, non-blocking health tracker (Go `health.Tracker`). Read by [`Runtime::health`],
     /// [`Runtime::health_state`], [`Runtime::is_node_removed`], and [`Runtime::status`].
     health: health::HealthTracker,
+    /// The last client version control sent. Read by [`Runtime::watch_client_version`].
+    client_version_rx: watch::Receiver<Option<ts_control::ClientVersion>>,
+    /// `Config::auto_update_check`: whether [`Runtime::status`] reports the client version.
+    auto_update_check: bool,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -718,6 +722,17 @@ impl Runtime {
         health.attach_invalid_filter(invalid_filter_rx.clone());
         health.attach_dns_health(dns_health_rx);
         health.attach_router_health(router_health_rx);
+        // The last client version control sent. Go shows it, in the status and as a warning, only
+        // while update checks are on (`ipn/ipnlocal/local.go:1566-1568`,
+        // `health/health.go:1271-1274`).
+        let (client_version_tx, client_version_rx) = watch::channel(None);
+        let auto_update_check = config.auto_update_check;
+        if auto_update_check {
+            health.attach_client_version(
+                client_version_rx.clone(),
+                config.auto_update_apply == Some(true),
+            );
+        }
 
         // Control's disco, ICMP and PeerAPI pings run against this runtime (Go passes
         // `LocalBackend` as `controlclient.Options.Pinger`, `ipn/ipnlocal/local.go:3464`). An
@@ -773,6 +788,7 @@ impl Runtime {
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
+                client_version: client_version_tx,
                 epoch: control_epoch_tx,
                 tka_store,
                 direct: direct.clone(),
@@ -874,6 +890,8 @@ impl Runtime {
             cap_grants_rx,
             invalid_filter_rx,
             health,
+            client_version_rx,
+            auto_update_check,
             advertise,
             hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
@@ -1166,6 +1184,7 @@ impl Runtime {
                 state,
                 tun,
                 health: self.health.strings(),
+                client_version: self.status_client_version(),
                 ..Default::default()
             });
         }
@@ -1197,6 +1216,7 @@ impl Runtime {
             backend_state: BackendState::new(&state, usable),
             state,
             tun,
+            client_version: self.status_client_version(),
             ..Status::from_parts(
                 self_node_domain.as_ref(),
                 peers,
@@ -2400,6 +2420,23 @@ impl Runtime {
     /// its grace delay ended. See [`HealthTracker::watch`](health::HealthTracker::watch).
     pub fn watch_health(&self) -> watch::Receiver<health::HealthState> {
         self.health.watch()
+    }
+
+    /// Watch the client version control offers (Go `b.lastClientVersion`, `Notify.ClientVersion`,
+    /// `ipn/ipnlocal/local.go:4738-4749`). The receiver holds the last one, `None` until control
+    /// sends the first, and changes every time control sends one, also when it is the same.
+    /// It is not a queue: of two versions that arrive before a reader looks, it sees the second.
+    pub fn watch_client_version(&self) -> watch::Receiver<Option<ts_control::ClientVersion>> {
+        let mut rx = self.client_version_rx.clone();
+        rx.mark_unchanged();
+        rx
+    }
+
+    /// The client version for a [`Status`], which Go fills only while update checks are on
+    /// (`ipn/ipnlocal/local.go:1566-1568`).
+    fn status_client_version(&self) -> Option<ts_control::ClientVersion> {
+        let version = self.client_version_rx.borrow();
+        self.auto_update_check.then(|| version.clone()).flatten()
     }
 
     /// The profile of user `id` from the current netmap (Go `LocalBackend.UserProfile`,
