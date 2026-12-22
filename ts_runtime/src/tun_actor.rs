@@ -1731,6 +1731,7 @@ fn build_dns_view(
         exit_node_configured: env.exit_node().is_some(),
         accept_routes: env.accept_routes(),
         enable_ipv6,
+        tailnet_ipv6: env.tailnet_ipv6,
         // Re-read the live accept-dns cell on every view rebuild (it is runtime-settable via
         // `Device::set_accept_dns`); the in-datapath responder's `decide` gate refuses every query
         // when false. Same trap as the netstack `PeerState` site — read at rebuild, never snapshot.
@@ -2573,6 +2574,7 @@ impl kameo::Actor for TunActor {
         // StateUpdate) but keeps the pre-update view internally consistent.
         let (dns_view, _) = watch::channel(Arc::new(DnsView {
             enable_ipv6: env.enable_ipv6,
+            tailnet_ipv6: env.tailnet_ipv6,
             accept_dns: env.accept_dns(),
             exit_node_configured: env.exit_node().is_some(),
             ..DnsView::default()

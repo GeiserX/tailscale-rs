@@ -23,7 +23,7 @@
 //!
 //! Anti-leak / IPv6-off posture: upstream forwarding binds `0.0.0.0:0` on the overlay netstack —
 //! UDP for the query, TCP for the hop raced against it, IPv4 only either way — and never opens an
-//! IPv6 socket, nor a host socket. AAAA handling is gated on [`DnsView::enable_ipv6`] (default
+//! IPv6 socket, nor a host socket. AAAA handling is gated on [`DnsView::tailnet_ipv6`] (default
 //! off): with the gate OFF an AAAA query for a tailnet/overlay/self name returns NoError with an
 //! empty answer (NODATA) rather than the overlay v6 address — answering a v6 the IPv4-only client
 //! can't route would only create dead connections and a fingerprint. With the gate ON, AAAA is
@@ -193,13 +193,15 @@ pub(crate) struct DnsView {
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
     pub(crate) accept_routes: bool,
-    /// Whether IPv6 is enabled on the tailnet overlay (from [`Env::enable_ipv6`], default `false`).
-    ///
-    /// Governs the AAAA answer path only: with the gate OFF (default) an AAAA query for a
-    /// tailnet/overlay/self name is answered NoError-with-empty-answer (NODATA) instead of the
-    /// overlay v6 address; with it ON, AAAA is answered from overlay data as historically. Set once
-    /// from the runtime `Env` when the actor starts; never changes for the life of the runtime.
+    /// Whether the netstack that forwards queries over the overlay carries IPv6 (from
+    /// [`Env::enable_ipv6`], default `false`). Without it no query goes to an upstream at a
+    /// tailnet IPv6 address, in TUN mode too. Set once from the runtime `Env` when the actor starts;
+    /// never changes for the life of the runtime.
     pub(crate) enable_ipv6: bool,
+    /// Whether this host uses IPv6 inside the tailnet (from [`Env::tailnet_ipv6`]). Without it, an
+    /// AAAA query for a tailnet name gets no address (NODATA), because the host could not use one.
+    /// With it, [`DnsView::node_addrs`] decides. Set once, like `enable_ipv6`.
+    pub(crate) tailnet_ipv6: bool,
     /// Whether the tailnet's DNS configuration is accepted (`--accept-dns` / `CorpDNS`, from
     /// [`Env::accept_dns`]). When `false`, [`decide`] refuses every query (the responder serves
     /// nothing), mirroring Go applying an empty `dns.Config` when `CorpDNS` is off — so a node can
@@ -313,10 +315,30 @@ impl DnsView {
                 return Some(addrs);
             }
         }
-        let addrs = node
-            .or_else(|| self.subdomain_host_for(canon))?
-            .tailnet_address;
-        Some(vec![addrs.ipv4.addr().into(), addrs.ipv6.addr().into()])
+        let node = node.or_else(|| self.subdomain_host_for(canon))?;
+        Some(self.node_addrs(&node))
+    }
+
+    /// The addresses MagicDNS gives for `node`, IPv4 first.
+    ///
+    /// As in Go, a node with an IPv4 address is known by that one alone, because nothing says that
+    /// it can speak IPv6, unless control sets the `magicdns-aaaa` attribute on this node. A node
+    /// with only IPv6 gives its IPv6 address (v1.106.0
+    /// `ipn/ipnlocal/node_backend.go:1266-1278,1353-1388`). Go's rule for a querier with only IPv6 is
+    /// left out: this node always has an IPv4 address.
+    fn node_addrs(&self, node: &Node) -> Vec<IpAddr> {
+        let want_aaaa = self
+            .self_node
+            .as_ref()
+            .is_some_and(|me| me.has_node_attr("magicdns-aaaa"));
+        let own = &node.tailnet_address;
+        let v4 = Some(own.ipv4.addr()).filter(|ip| !ip.is_unspecified());
+        let v6 =
+            Some(own.ipv6.addr()).filter(|ip| !ip.is_unspecified() && (v4.is_none() || want_aaaa));
+        v4.map(IpAddr::from)
+            .into_iter()
+            .chain(v6.map(IpAddr::from))
+            .collect()
     }
 
     /// Whether an exit node is selected.
@@ -750,13 +772,12 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         return Some(forward_or_nodata(view, &canon, buf, id, q, query_flags));
     }
 
-    // The first of `addrs` that the query asks for. IPv6 only with the gate on: with it OFF
-    // (default) the client is IPv4-only, so the overlay v6 address would be unroutable — dead
-    // connections plus a fingerprint. Without an address it is NODATA with the SOA, as Go sets
-    // `SOAZone` on exactly this case (`rcode == RCodeSuccess && !ip.IsValid()` for an A/AAAA/ALL
-    // question). The name exists, so it is never forwarded either way.
+    // The first of `addrs` that the query asks for. IPv6 only where this host uses it: elsewhere
+    // the overlay v6 address would be unroutable — dead connections plus a fingerprint. Without an
+    // address it is NODATA with the SOA, as Go sets `SOAZone` on exactly this case
+    // (`rcode == RCodeSuccess && !ip.IsValid()` for an A/AAAA/ALL question). The name exists, so it is never forwarded either way.
     let reply_addr = |addrs: Vec<IpAddr>, wanted: fn(&IpAddr) -> bool| {
-        let usable = |ip: &IpAddr| wanted(ip) && (ip.is_ipv4() || view.enable_ipv6);
+        let usable = |ip: &IpAddr| wanted(ip) && (ip.is_ipv4() || view.tailnet_ipv6);
         match addrs.into_iter().find(usable) {
             Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
             Some(IpAddr::V6(v6)) => reply(Rcode::NoError, &[RData::Aaaa(v6.octets())]),
@@ -2482,6 +2503,7 @@ impl kameo::Actor for MagicDnsActor {
         // StateUpdate — but seeding it keeps the pre-update view internally consistent.
         let (view_tx, view_rx) = watch::channel(Arc::new(DnsView {
             enable_ipv6: env.enable_ipv6,
+            tailnet_ipv6: env.tailnet_ipv6,
             accept_dns: env.accept_dns(),
             accept_routes: env.accept_routes(),
             exit_node_configured: env.exit_node().is_some(),
@@ -2871,6 +2893,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         }
     }
@@ -3370,7 +3393,7 @@ mod tests {
         // empty answer (NODATA) — NOT the overlay v6 address, which the IPv4-only client can't
         // route. This is the anti-fingerprint / no-dead-connections posture.
         let view = view_with_peer();
-        assert!(!view.enable_ipv6, "default gate is off");
+        assert!(!view.tailnet_ipv6, "default gate is off");
         let buf = build_query(0x5, &["host", "user", "ts", "net"], 28, 1);
 
         let resp = answer(&view, &buf).expect("answers");
@@ -3393,21 +3416,58 @@ mod tests {
         assert_eq!(tail, &[100, 64, 0, 1]);
     }
 
-    #[test]
-    fn aaaa_query_for_known_peer_answers_v6_when_ipv6_on() {
-        // Gate ON: historical behavior — answer AAAA from the overlay v6 address.
-        let mut view = view_with_peer();
-        view.enable_ipv6 = true;
-        let buf = build_query(0x5, &["host", "user", "ts", "net"], 28, 1);
+    /// A view of a host that uses IPv6, whose self node has the attribute that asks for AAAA.
+    fn view_wanting_aaaa(mut view: DnsView) -> DnsView {
+        let mut me = test_node();
+        me.id = 99;
+        me.stable_id = StableNodeId("me".to_string());
+        me.hostname = "me".to_string();
+        me.cap_map.insert("magicdns-aaaa".to_string(), vec![]);
+        view.self_node = Some(me);
+        view.tailnet_ipv6 = true;
+        view
+    }
 
-        let resp = answer(&view, &buf).expect("answers");
+    /// The address of the answer to an AAAA query for the peer, if it has one.
+    fn peer_aaaa(view: &DnsView) -> Option<std::net::Ipv6Addr> {
+        let buf = build_query(0x5, &["host", "user", "ts", "net"], 28, 1);
+        let resp = answer(view, &buf).expect("answers");
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!(rcode, 0, "NoError");
-        assert_eq!(ancount, 1);
+        let tail: [u8; 16] = resp[resp.len() - 16..].try_into().unwrap();
+        (ancount == 1).then(|| tail.into())
+    }
 
-        let expected = "fd7a::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
-        let tail = &resp[resp.len() - 16..];
-        assert_eq!(tail, expected);
+    /// Go v1.106.0 `ipn/ipnlocal/node_backend.go:1353-1388`: a peer with an IPv4 address has an
+    /// AAAA record only when this node's `magicdns-aaaa` attribute asks for it, and a peer without
+    /// one always has.
+    #[test]
+    fn aaaa_for_a_peer_follows_the_magicdns_aaaa_attribute() {
+        let v6 = "fd7a::1".parse().ok();
+        let wanting = view_wanting_aaaa(view_with_peer());
+        assert_eq!(peer_aaaa(&wanting), v6);
+
+        let mut plain = wanting.clone();
+        plain.self_node.as_mut().unwrap().cap_map.clear();
+        assert_eq!(peer_aaaa(&plain), None, "the peer has an IPv4 address");
+
+        let mut v6_only = test_node();
+        v6_only.tailnet_address.ipv4 = "0.0.0.0/32".parse().unwrap();
+        let mut db = PeerDb::default();
+        db.upsert(&v6_only);
+        plain.peers = Some(Arc::new(db));
+        assert_eq!(peer_aaaa(&plain), v6);
+        let a = answer(
+            &plain,
+            &build_query(1, &["host", "user", "ts", "net"], 1, 1),
+        )
+        .unwrap();
+        assert_eq!(parse_header(&a).2, 0, "no A record of 0.0.0.0");
+
+        // A host that does not use IPv6 gets none, whatever control says.
+        let mut off = wanting;
+        off.tailnet_ipv6 = false;
+        assert_eq!(peer_aaaa(&off), None);
     }
 
     #[test]
@@ -3435,6 +3495,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
         let buf = build_query(0x5A, &["ghost", "user", "ts", "net"], 28, 1);
@@ -3652,7 +3713,7 @@ mod tests {
         assert_eq!(address(&view, peer), "100.64.0.1".parse().ok());
         assert_eq!(address(&view, six), None, "IPv6 is off");
         assert_eq!(address(&view, both), "192.0.2.1".parse().ok());
-        view.enable_ipv6 = true;
+        view.tailnet_ipv6 = true;
         assert_eq!(address(&view, peer), "100.64.0.1".parse().ok());
         assert_eq!(address(&view, six), "2001:db8::1".parse().ok());
         assert_eq!(address(&view, both), "2001:db8::1".parse().ok());
@@ -3792,6 +3853,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
 
@@ -3833,6 +3895,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
 
@@ -3929,6 +3992,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
         let buf = build_query(0x44, &["host", "user", "ts", "net"], 1, 1);
@@ -4291,7 +4355,7 @@ mod tests {
     fn aaaa_for_a_subdomain_host_follows_the_ipv6_gate() {
         // The subdomain answer is the parent node's address, so it takes the same AAAA gate an
         // exact peer match does: NODATA with IPv6 off, the overlay v6 with it on.
-        let mut view = view_with_subdomain_host();
+        let view = view_with_subdomain_host();
         let buf = build_query(0x97, &["my", "host", "user", "ts", "net"], 28, 1);
 
         let resp = answer(&view, &buf).expect("answers");
@@ -4299,7 +4363,7 @@ mod tests {
         assert_eq!(rcode, 0, "NoError (NODATA) with the gate off");
         assert_eq!(ancount, 0);
 
-        view.enable_ipv6 = true;
+        let view = view_wanting_aaaa(view);
         let resp = answer(&view, &buf).expect("answers");
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!(rcode, 0, "NoError");
@@ -4388,6 +4452,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         }
     }
@@ -5445,6 +5510,7 @@ mod tests {
             exit_node_configured: false,
             accept_routes: false,
             enable_ipv6: false,
+            tailnet_ipv6: false,
             accept_dns: true,
         };
         let buf = build_query(0x107, &["host", "user", "ts", "net"], 1, 1);
@@ -7331,7 +7397,7 @@ mod tests {
     #[test]
     fn nodata_aaaa_for_known_peer_carries_the_soa() {
         let view = view_with_peer();
-        assert!(!view.enable_ipv6, "default gate is off");
+        assert!(!view.tailnet_ipv6, "default gate is off");
         let buf = build_query(0x2222, &["host", "user", "ts", "net"], 28, 1);
 
         let resp = answer(&view, &buf).expect("answers");
@@ -7538,7 +7604,7 @@ mod tests {
     #[test]
     fn a_short_name_outside_every_zone_gets_no_soa() {
         let mut view = view_with_peer();
-        view.enable_ipv6 = false;
+        view.tailnet_ipv6 = false;
         // `host` resolves to the peer via search-domain qualification, and with IPv6 off the AAAA
         // is a NODATA — but `host` sits under no zone we serve.
         let resp = answer(&view, &build_query(0xE, &["host"], 28, 1)).expect("answers");
