@@ -12,9 +12,10 @@ use core::{net::SocketAddr, time::Duration};
 
 use rand::Rng;
 use ts_disco_protocol::{
+    AllocateUdpRelayEndpointsRequest, AllocateUdpRelayEndpointsResponse,
     BIND_UDP_RELAY_CHALLENGE_LEN, BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer,
     BindUdpRelayEndpointChallenge, BindUdpRelayEndpointCommon, CallMeMaybe, CallMeMaybeVia,
-    Endpoint, Header, Message, MessageType, Packet, Ping, Pong, is_disco_message,
+    Endpoint, Header, Message, MessageType, Packet, Ping, Pong, UdpRelayEndpoint, is_disco_message,
 };
 use ts_keys::{DiscoPrivateKey, DiscoPublicKey, NodePublicKey};
 use ts_packet::geneve::{
@@ -192,8 +193,7 @@ pub fn seal_relay_bind_answer(
 
 /// Seal a [`CallMeMaybeVia`] (disco `0x07`) advertising `endpoint` to `receiver`.
 ///
-/// Provided for completeness of the codec and exercised by the round-trip tests: this fork does
-/// not run a relay server and so never allocates an endpoint to advertise. Sent over DERP.
+/// Sent over DERP to tell a peer about an endpoint a relay server allocated for the two of us.
 ///
 /// `endpoint` must carry at least one `addr:port`: Go's `UDPRelayEndpoint.decode` treats a message
 /// with none as short and errors, so a zero-address message would be unparseable at the far end.
@@ -209,20 +209,73 @@ pub fn seal_call_me_maybe_via(
         ))
     ];
     let pkt = Packet::init_from_bytes::<CallMeMaybeVia>(&mut buf, |m| {
-        m.endpoint.server_disco = endpoint.server_disco;
-        m.endpoint.client_disco = endpoint.client_disco;
-        m.endpoint.lamport_id = endpoint.lamport_id.into();
-        m.endpoint.vni = endpoint.vni.into();
-        // Go marshals `time.Duration`, an int64 nanosecond count. Saturate rather than wrap: a
-        // lifetime past ~584 years is nonsense, and a wrapped one would read as a tiny lifetime.
-        m.endpoint.bind_lifetime_nanos = duration_nanos(endpoint.bind_lifetime).into();
-        m.endpoint.steady_state_lifetime_nanos =
-            duration_nanos(endpoint.steady_state_lifetime).into();
-        for (slot, addr) in m.endpoint.addr_ports.iter_mut().zip(&endpoint.addr_ports) {
-            *slot = Endpoint::from(*addr);
-        }
+        write_relay_endpoint(&mut m.endpoint, endpoint);
     })?;
     pkt.encrypt_in_place(our_disco, receiver, random_nonce())?;
+    Ok(buf)
+}
+
+/// Write `endpoint` into the wire form shared by `CallMeMaybeVia` (0x07) and
+/// `AllocateUDPRelayEndpointResponse` (0x09).
+fn write_relay_endpoint(wire: &mut UdpRelayEndpoint, endpoint: &RelayServerEndpoint) {
+    wire.server_disco = endpoint.server_disco;
+    wire.client_disco = endpoint.client_disco;
+    wire.lamport_id = endpoint.lamport_id.into();
+    wire.vni = endpoint.vni.into();
+    // Go marshals `time.Duration`, an int64 nanosecond count. Saturate rather than wrap: a
+    // lifetime past ~584 years is nonsense, and a wrapped one would read as a tiny lifetime.
+    wire.bind_lifetime_nanos = duration_nanos(endpoint.bind_lifetime).into();
+    wire.steady_state_lifetime_nanos = duration_nanos(endpoint.steady_state_lifetime).into();
+    for (slot, addr) in wire.addr_ports.iter_mut().zip(&endpoint.addr_ports) {
+        *slot = Endpoint::from(*addr);
+    }
+}
+
+/// Seal an [`AllocateUdpRelayEndpointsRequest`] (disco `0x08`) asking the relay server whose disco
+/// key is `server` to allocate an endpoint for `client_disco`. Sent only over DERP, to the relay
+/// server's node key (Go `relayManager.allocateServerEndpoint`,
+/// `wgengine/magicsock/relaymanager.go:1048-1065`).
+///
+/// `client_disco` is the sorted pair Go's `key.NewSortedPairOfDiscoPublic` builds; the relay server
+/// echoes it, with `generation`, in its response.
+pub fn seal_allocate_request(
+    our_disco: &DiscoPrivateKey,
+    server: &DiscoPublicKey,
+    client_disco: [DiscoPublicKey; 2],
+    generation: u32,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![0u8; Packet::size_for_message(AllocateUdpRelayEndpointsRequest::size())];
+    let pkt = Packet::init_from_bytes::<AllocateUdpRelayEndpointsRequest>(&mut buf, |m| {
+        m.client_disco = client_disco;
+        m.generation = generation.into();
+    })?;
+    pkt.encrypt_in_place(our_disco, server, random_nonce())?;
+    Ok(buf)
+}
+
+/// Seal an [`AllocateUdpRelayEndpointsResponse`] (disco `0x09`) carrying `endpoint` to
+/// `receiver`.
+///
+/// Only a relay *server* sends this message, and this fork is not one. It is provided so the codec
+/// is complete in both directions and so the allocation-client tests can stand in for a relay
+/// server. `endpoint` must carry at least one `addr:port`, as for [`seal_call_me_maybe_via`].
+pub fn seal_allocate_response(
+    server_disco: &DiscoPrivateKey,
+    receiver: &DiscoPublicKey,
+    generation: u32,
+    endpoint: &RelayServerEndpoint,
+) -> Result<Vec<u8>, DiscoError> {
+    let mut buf = vec![
+        0u8;
+        Packet::size_for_message(
+            AllocateUdpRelayEndpointsResponse::size_for_addr_port_count(endpoint.addr_ports.len())
+        )
+    ];
+    let pkt = Packet::init_from_bytes::<AllocateUdpRelayEndpointsResponse>(&mut buf, |m| {
+        m.generation = generation.into();
+        write_relay_endpoint(&mut m.endpoint, endpoint);
+    })?;
+    pkt.encrypt_in_place(server_disco, receiver, random_nonce())?;
     Ok(buf)
 }
 
@@ -407,11 +460,8 @@ pub enum Inbound {
         /// The request generation, to be echoed in the response.
         generation: u32,
     },
-    /// A relay server's response to an allocation request.
-    ///
-    /// This fork does not *request* allocations (it has no relay-allocation client; peers that
-    /// run a relay allocate on our behalf and tell us with a `CallMeMaybeVia`), so an unsolicited
-    /// response is decoded and dropped rather than acted on.
+    /// A relay server's response to an allocation request we sent. Arrives over DERP. Acted on
+    /// only when it answers a request in flight to the node that relayed it.
     AllocateUdpRelayEndpointsResponse {
         /// The disco key that sealed the message: the relay server's.
         sender: DiscoPublicKey,
