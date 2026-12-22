@@ -4,12 +4,16 @@
 //! - `cmd/tailscale/cli/netcheck.go:283-322` (`createNetcheckBindString`)
 //! - `net/netcheck/standalone.go:25-67` (`Client.Standalone`)
 
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::io;
+use core::{
+    future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+};
+use std::{io, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::mpsc::UnboundedSender};
 
 /// Optional local bind address and/or UDP port for netcheck STUN probe sockets.
 ///
@@ -45,6 +49,11 @@ pub enum BindParseError {
 }
 
 impl ProbeBindConfig {
+    /// Whether a bind address or port was asked for. Such a report always binds its own sockets.
+    pub fn is_explicit(&self) -> bool {
+        self.bind_address.is_some() || self.bind_port.is_some()
+    }
+
     /// Resolve CLI `--bind-address`, `--bind-port`, and `TS_DEBUG_NETCHECK_UDP_BIND` into a
     /// [`ProbeBindConfig`], matching Go `createNetcheckBindString`
     /// (`cmd/tailscale/cli/netcheck.go:288-322`).
@@ -129,6 +138,39 @@ impl ProbeBindConfig {
             Some(IpAddr::V4(_)) => None,
         }
     }
+}
+
+/// A UDP socket that its owner reads, and that netcheck sends its STUN probes from.
+///
+/// With one set ([`NetcheckClient::with_probe_socket`](crate::NetcheckClient::with_probe_socket)),
+/// a report describes the NAT mapping of that socket. It is Go's `Client.SendPacket` and
+/// `Client.ReceiveSTUNPacket` (`net/netcheck/netcheck.go:238-240,310-354`).
+pub trait ProbeSocket: core::fmt::Debug + Send + Sync {
+    /// Send `request`, a STUN Binding Request with the id `tx_id`, to `server`. The owner of the
+    /// socket passes the matching response to `replies`, or drops `replies` when none can come.
+    /// A send that cannot finish may wait: the report drops it at its deadline.
+    fn send_probe<'a>(
+        &'a self,
+        tx_id: crate::stun::TxId,
+        request: &'a [u8],
+        server: SocketAddr,
+        replies: &'a UnboundedSender<ProbeReply>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    /// Which socket is bound now: a number that goes up each time the owner binds a new one, or 0
+    /// while none is bound.
+    fn generation(&self) -> u64;
+}
+
+/// A response to a probe sent through a [`ProbeSocket`].
+#[derive(Debug, Clone)]
+pub struct ProbeReply {
+    /// The STUN message as it arrived.
+    pub packet: Vec<u8>,
+    /// The [`ProbeSocket::generation`] that sent the probe.
+    pub generation: u64,
+    /// When the message arrived.
+    pub received: Instant,
 }
 
 /// Bound UDP sockets for a single netcheck report (`net/netcheck/standalone.go:34-48`).

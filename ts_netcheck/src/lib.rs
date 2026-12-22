@@ -7,7 +7,7 @@ pub mod https;
 pub mod report;
 pub mod stun;
 
-pub use bind::{BindParseError, ProbeBindConfig};
+pub use bind::{BindParseError, ProbeBindConfig, ProbeReply, ProbeSocket};
 pub use derp_latency::{Config, REPORT_TIMEOUT, RegionResult, measure_derp_map};
 #[doc(inline)]
 pub use https::measure_https_latency;

@@ -588,7 +588,7 @@ impl DirectManager {
         let Some(sock) = self.sock.as_ref() else {
             return Ok(false);
         };
-        if sock.socket_generation() != generation {
+        if sock.socket_replaced(generation) {
             tracing::trace!(
                 req_gen = generation,
                 "socket already replaced, skipping error-driven rebind"
@@ -2005,7 +2005,7 @@ async fn run_error_rebind_loop(
     let rx = sock.subscribe_rebind_wanted();
     run_error_rebind_with(
         rx,
-        move || sock.socket_generation(),
+        move |generation| sock.socket_replaced(generation),
         move |reason, generation| {
             let direct = direct.clone();
             async move {
@@ -2025,7 +2025,7 @@ async fn run_error_rebind_loop(
 
 async fn run_error_rebind_with<F, Fut>(
     mut rebind_rx: tokio::sync::watch::Receiver<Option<ts_magicsock::RebindRequest>>,
-    current_gen: impl Fn() -> u64,
+    replaced: impl Fn(u64) -> bool,
     mut do_rebind: F,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -2047,7 +2047,7 @@ async fn run_error_rebind_with<F, Fut>(
         let Some(req) = *rebind_rx.borrow_and_update() else {
             continue;
         };
-        if current_gen() != req.generation {
+        if replaced(req.generation) {
             tracing::trace!(
                 reason = req.reason,
                 req_gen = req.generation,
@@ -4960,7 +4960,7 @@ mod tests {
         let current = generation.clone();
         let task = tokio::spawn(run_error_rebind_with(
             rx,
-            move || current.load(std::sync::atomic::Ordering::SeqCst),
+            move |generation| current.load(std::sync::atomic::Ordering::SeqCst) != generation,
             {
                 let generation = generation.clone();
                 move |_reason, req_gen| {
@@ -5026,7 +5026,7 @@ mod tests {
             rx,
             {
                 let sock = sock_for_loop.clone();
-                move || sock.socket_generation()
+                move |generation| sock.socket_replaced(generation)
             },
             move |reason, _generation| {
                 let sock = sock_for_loop.clone();
@@ -5079,7 +5079,7 @@ mod tests {
         let (stop2_tx, stop2_rx) = tokio::sync::watch::channel(false);
         let stale_task = tokio::spawn(run_error_rebind_with(
             stale_rx,
-            || 2,
+            |generation| generation != 2,
             move |reason, _generation| {
                 let stale_rebound_tx = stale_rebound_tx.clone();
                 async move {

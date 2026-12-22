@@ -641,6 +641,9 @@ pub struct MagicSock {
     /// this map (never sent, or already expired/consumed) inserts **nothing** into `reflexive`.
     /// Locked disjointly from `paths`/`addr_to_disco`/`reflexive` — never nested with them.
     stun_in_flight: Arc<Mutex<HashMap<crate::stun::StunTxId, Instant>>>,
+
+    /// Netcheck's STUN probes from this socket ([`send_netcheck_probe`](Self::send_netcheck_probe)).
+    netcheck: crate::netcheck::NetcheckProbes,
     /// Optional disco<->node-key binding verifier, wired by the netmap-owning route layer.
     ///
     /// When present, every inbound disco frame that would cause us to learn a candidate endpoint
@@ -823,6 +826,9 @@ pub struct MagicSock {
     /// throttling deterministically.
     #[cfg(any(test, feature = "test-util"))]
     injected_write_error: Mutex<Option<std::io::ErrorKind>>,
+    /// Test-only: make a [`rebind`](Self::rebind) in the default mode find nothing to bind.
+    #[cfg(test)]
+    bind_fails: AtomicBool,
 }
 
 /// Test-only: the sending half of [`MagicSock::relay_send_tap`], as `(destination, bytes)`.
@@ -898,6 +904,7 @@ impl MagicSock {
             reflexive: Default::default(),
             portmapped: Mutex::new(None),
             stun_in_flight: Default::default(),
+            netcheck: Default::default(),
             binding_verifier: None,
             peer_cap_version: None,
             warned_no_verifier: AtomicBool::new(false),
@@ -935,6 +942,8 @@ impl MagicSock {
             link_mtu: Mutex::default(),
             #[cfg(any(test, feature = "test-util"))]
             injected_write_error: Mutex::new(None),
+            #[cfg(test)]
+            bind_fails: AtomicBool::new(false),
         })
     }
 
@@ -975,9 +984,17 @@ impl MagicSock {
     }
 
     /// Monotonic generation of the currently bound underlay socket (starts at 1 and increments on
-    /// every successful [`rebind`](Self::rebind)).
+    /// every successful [`rebind`](Self::rebind)), or 0 while no socket is bound: during a rebind,
+    /// and after one that could bind nothing.
     pub fn socket_generation(&self) -> u64 {
-        self.sock_gen.load(Ordering::Acquire)
+        self.sock.borrow().as_ref().map_or(0, |s| s.generation)
+    }
+
+    /// Whether another socket has taken the place of the one with `generation`. While none is
+    /// bound nothing has, so an error of the closed socket can still ask for a rebind.
+    pub fn socket_replaced(&self, generation: u64) -> bool {
+        let current = self.socket_generation();
+        current != 0 && current != generation
     }
 
     /// Subscribe to coalesced error-driven rebind requests raised when a UDP write or read
@@ -999,13 +1016,11 @@ impl MagicSock {
     /// again under the channel's lock, so a notifier that passed the first check and then paused
     /// cannot overwrite a newer socket's request with its stale one.
     fn raise_rebind_wanted(&self, reason: &'static str, generation: u64) {
-        if self.sock_gen.load(Ordering::Acquire) != generation {
+        if self.socket_replaced(generation) {
             return;
         }
         self.rebind_wanted.send_if_modified(|slot| {
-            if self.sock_gen.load(Ordering::Acquire) != generation
-                || slot.is_some_and(|r| r.generation > generation)
-            {
+            if self.socket_replaced(generation) || slot.is_some_and(|r| r.generation > generation) {
                 return false;
             }
             let seq = slot.map_or(1, |r| r.seq.wrapping_add(1));
@@ -1206,7 +1221,14 @@ impl MagicSock {
             // lets its clone go; a send in flight finishes on its clone. The socket closes, and
             // its port is free, when the last clone is dropped, so wait for that before binding.
             if let Some(old) = self.sock.send_replace(None) {
+                // No reply can come to the closed socket, also if nothing can be bound below.
+                lock(&self.stun_in_flight).clear();
+                self.netcheck.keep_generation(0);
                 self.wait_for_release(old.udp).await;
+            }
+            #[cfg(test)]
+            if self.bind_fails.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into());
             }
             match rebind_socket(current_port, want_v6, false).await {
                 Ok(s) => s,
@@ -1252,6 +1274,7 @@ impl MagicSock {
         // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
         // the new one, so drop them rather than leave them pinned until TTL.
         lock(&self.stun_in_flight).clear();
+        self.netcheck.keep_generation(next_gen);
 
         tracing::info!("magicsock rebound underlay socket (link change)");
         Ok(())
@@ -3313,7 +3336,8 @@ impl MagicSock {
         // only a response matching an in-flight transaction id is consumed here (fail-closed),
         // anything else falls through to the disco/data demux below.
         if crate::stun::looks_like_stun_success(datagram)
-            && self.handle_stun_response(from, datagram)
+            && (self.netcheck.deliver(datagram, Instant::now())
+                || self.handle_stun_response(from, datagram))
         {
             return Ok(None);
         }
@@ -4748,6 +4772,66 @@ impl MagicSock {
             lock(&self.stun_in_flight).remove(&tx_id);
             self.note_write_error(&e, generation);
             return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Send netcheck's STUN `request` to `server` from this socket. `on_reply` gets the
+    /// response, or is dropped when none can come.
+    ///
+    /// Go v1.106.0 `sendUDPNetcheck` (`wgengine/magicsock/magicsock.go:1703-1718`): refused with
+    /// [`Error::OnlyTcp443`] in TCP-443-only mode, and a write error starts no rebind. While no
+    /// socket is bound this waits for one, so the caller must bound the wait. A
+    /// [`rebind`](Self::rebind) drops the probes of the old socket, whose replies cannot arrive.
+    pub async fn send_netcheck_probe(
+        &self,
+        tx_id: [u8; 12],
+        request: &[u8],
+        server: SocketAddr,
+        on_reply: impl FnOnce(crate::NetcheckReply) + Send + 'static,
+    ) -> Result<(), Error> {
+        if self.only_tcp_443() {
+            return Err(Error::OnlyTcp443);
+        }
+        if server.is_ipv6() && !self.sends_ipv6() {
+            return Err(Error::Io(std::io::ErrorKind::Unsupported.into()));
+        }
+        let BoundSocket { udp, generation } = self.sock_with_gen().await;
+        // An IPv6 socket takes only IPv6 addresses on some platforms (macOS), so give an IPv4
+        // server in its mapped form.
+        let server = match server.ip() {
+            core::net::IpAddr::V4(ip) if udp.local_addr()?.is_ipv6() => {
+                SocketAddr::from((ip.to_ipv6_mapped(), server.port()))
+            }
+            _ => server,
+        };
+        self.expect_netcheck_reply(tx_id, generation, Box::new(on_reply))?;
+        if let Err(e) = udp.send_to(request, server).await {
+            self.netcheck.forget(&tx_id);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Expect the reply to a probe about to leave from the socket with `generation`.
+    ///
+    /// A rebind takes the socket away first and then drops its probes. So a probe recorded before
+    /// that is dropped there, and one recorded after it finds the socket gone here.
+    fn expect_netcheck_reply(
+        &self,
+        tx_id: [u8; 12],
+        generation: u64,
+        on_reply: crate::netcheck::OnReply,
+    ) -> Result<(), Error> {
+        if !self
+            .netcheck
+            .expect(tx_id, generation, on_reply, Instant::now())
+        {
+            return Err(std::io::Error::other("too many netcheck probes in flight").into());
+        }
+        if self.socket_generation() != generation {
+            self.netcheck.forget(&tx_id);
+            return Err(std::io::Error::other("the socket was replaced").into());
         }
         Ok(())
     }
@@ -12421,6 +12505,143 @@ mod tests {
         encode_success_ipv4 as stun_success_v4, encode_success_ipv6 as stun_success_v6,
     };
 
+    /// A netcheck probe leaves from the socket that carries WireGuard, also to an IPv4 server from
+    /// a dual-stack socket. Its reply goes to netcheck alone, and the sweep's reply to the sweep.
+    #[tokio::test]
+    async fn netcheck_probe_uses_this_socket_and_keeps_out_of_the_sweep() {
+        let stun_server = UdpSocket::bind(localhost()).await.unwrap();
+        let server = stun_server.local_addr().unwrap();
+        for bind in ["127.0.0.1:0", "[::]:0"] {
+            let Ok(sock) = MagicSock::bind(
+                bind.parse().unwrap(),
+                DiscoPrivateKey::random(),
+                ts_keys::NodePrivateKey::random().public_key(),
+            )
+            .await
+            else {
+                assert_eq!(bind, "[::]:0", "only a host without IPv6 may refuse");
+                continue;
+            };
+            let mapped: SocketAddrV4 = "198.51.100.7:51820".parse().unwrap();
+            let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+            let request = crate::stun::encode_binding_request([7; 12]);
+            sock.send_netcheck_probe([7; 12], &request, server, move |r| drop(tx.send(r)))
+                .await
+                .unwrap();
+            assert!(sock.stun_in_flight.lock().unwrap().is_empty());
+
+            let mut buf = [0; 64];
+            let (n, from) = stun_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &request[..]);
+            assert_eq!(from.port(), sock.local_addr().unwrap().port());
+
+            let reply = stun_success_v4([7; 12], mapped);
+            assert!(
+                sock.demux_datagram((PacketMut::from(&reply[..]), server))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let got = replies.try_recv().expect("the reply reached netcheck");
+            assert_eq!((got.packet, got.generation), (reply, 1));
+            assert!(sock.reflexive.lock().unwrap().is_empty());
+
+            sock.stun_in_flight
+                .lock()
+                .unwrap()
+                .insert([8; 12], Instant::now());
+            let reply = stun_success_v4([8; 12], mapped);
+            assert!(
+                sock.demux_datagram((PacketMut::from(&reply[..]), server))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(sock.reflexive.lock().unwrap().len(), 1);
+            assert!(replies.try_recv().is_err());
+        }
+    }
+
+    /// A rebind ends the probes of the old socket, and the next ones carry the new generation.
+    /// TCP-443-only mode sends none.
+    #[tokio::test]
+    async fn netcheck_probes_end_with_their_socket() {
+        let stun_server = UdpSocket::bind(localhost()).await.unwrap();
+        let server = stun_server.local_addr().unwrap();
+        let sock = plain_sock().await;
+        let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let probe = |id: u8| {
+            let tx = tx.clone();
+            sock.send_netcheck_probe([id; 12], b"probe", server, move |r| drop(tx.send(r)))
+        };
+        probe(1).await.unwrap();
+        sock.rebind().await.unwrap();
+        probe(2).await.unwrap();
+        assert!(!sock.netcheck.deliver(
+            &stun_success_v4([1; 12], "198.51.100.7:1".parse().unwrap()),
+            Instant::now()
+        ));
+        assert!(sock.netcheck.deliver(
+            &stun_success_v4([2; 12], "198.51.100.7:1".parse().unwrap()),
+            Instant::now()
+        ));
+        assert_eq!(replies.try_recv().unwrap().generation, 2);
+
+        sock.set_only_tcp_443(true);
+        assert!(matches!(probe(3).await, Err(Error::OnlyTcp443)));
+        assert!(!sock.netcheck.deliver(
+            &stun_success_v4([3; 12], "198.51.100.7:1".parse().unwrap()),
+            Instant::now()
+        ));
+    }
+
+    /// A rebind that closes the socket and can bind no other leaves nothing of the old one: its
+    /// generation is over, and its probes and STUN requests are dropped.
+    #[tokio::test]
+    async fn a_failed_rebind_ends_the_old_socket() {
+        let stun_server = UdpSocket::bind(localhost()).await.unwrap();
+        let server = stun_server.local_addr().unwrap();
+        let sock = plain_sock().await;
+        let (tx, mut reply) = tokio::sync::oneshot::channel();
+        let on_reply = move |r| drop(tx.send(r));
+        sock.send_netcheck_probe([1; 12], b"probe", server, on_reply)
+            .await
+            .unwrap();
+        sock.send_stun_request(server).await.unwrap();
+
+        sock.bind_fails.store(true, Ordering::Relaxed);
+        assert!(sock.rebind().await.is_err());
+        assert_eq!(sock.socket_generation(), 0);
+        assert_eq!(
+            reply.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
+        assert!(lock(&sock.stun_in_flight).is_empty());
+
+        // An error of the closed socket still asks for the rebind that is needed now.
+        let mut wanted = sock.subscribe_rebind_wanted();
+        sock.raise_rebind_wanted("bad-socket", 1);
+        assert_eq!(wanted.borrow_and_update().unwrap().generation, 1);
+
+        sock.bind_fails.store(false, Ordering::Relaxed);
+        sock.rebind().await.unwrap();
+        assert_eq!(sock.socket_generation(), 2);
+        sock.raise_rebind_wanted("bad-socket", 1);
+        assert!(!wanted.has_changed().unwrap(), "replaced");
+    }
+
+    /// A probe that read the socket before a rebind and is recorded after it does not stay behind.
+    #[tokio::test]
+    async fn a_netcheck_probe_that_a_rebind_overtakes_is_dropped() {
+        let sock = plain_sock().await;
+        let generation = sock.sock_with_gen().await.generation;
+        sock.rebind().await.unwrap();
+        let expected = sock.expect_netcheck_reply([1; 12], generation, Box::new(|_| {}));
+        assert!(expected.is_err());
+        let reply = stun_success_v4([1; 12], "198.51.100.7:1".parse().unwrap());
+        assert!(!sock.netcheck.deliver(&reply, Instant::now()));
+    }
+
     /// A STUN response whose transaction id we never sent must insert nothing into the reflexive
     /// set and report itself unconsumed (so it falls through the demux).
     #[tokio::test]
@@ -15056,7 +15277,8 @@ mod tests {
         assert!(!rx.has_changed().unwrap(), "stale generation");
 
         // As if the notifier for generation 1 had checked before the rebind and resumed now.
-        sock.sock_gen.store(1, Ordering::Release);
+        sock.sock
+            .send_modify(|bound| bound.as_mut().unwrap().generation = 1);
         sock.raise_rebind_wanted("broken-pipe", 1);
         assert!(!rx.has_changed().unwrap(), "the newer request is kept");
         assert_eq!(*rx.borrow(), Some(newer));
