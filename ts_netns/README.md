@@ -12,3 +12,6 @@ the tunnel:
   policy routing rules in `ts_host_net` (`wgengine/router/osrouter/router_linux.go:1601-1635`).
 - **macOS**: binds the socket to the host's default-route interface index with
   `IP_BOUND_IF` / `IPV6_BOUND_IF` (Go `net/netns/netns_darwin.go:295-315`).
+- **Windows**: binds the socket to the non-Tailscale default-route interface
+  index with `IP_UNICAST_IF` (big-endian) and/or `IPV6_UNICAST_IF` (host order),
+  binding both on dual-stack IPv6 sockets (Go `net/netns/netns_windows.go:33-208`).

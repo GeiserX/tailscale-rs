@@ -25,5 +25,5 @@ set -x
 
 cargo check  --target "${TARGET}" --keep-going --workspace --all-targets
 cargo clippy --target "${TARGET}" --keep-going --workspace --all-targets --no-deps -- -D warnings -A missing_docs
-# TUN mode is not a default feature.
-cargo clippy --target "${TARGET}" --keep-going -p geiserx_ts_runtime --features tun --all-targets --no-deps -- -D warnings -A missing_docs
+# TUN mode and the link monitor are not default features.
+cargo clippy --target "${TARGET}" --keep-going -p geiserx_ts_runtime --features tun,network-monitor --all-targets --no-deps -- -D warnings -A missing_docs

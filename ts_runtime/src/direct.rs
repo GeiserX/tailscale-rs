@@ -369,7 +369,7 @@ pub struct DirectManager {
     /// `only-tcp-443` kick it.
     #[cfg(feature = "portmapper")]
     portmap: Option<crate::portmap::PortmapHandle>,
-    #[cfg(feature = "network-monitor")]
+    #[cfg(any(feature = "network-monitor", feature = "tun"))]
     network_monitor: bool,
     /// Where a round of pings sends the peers due a `CallMeMaybe` ([`run_call_me_maybe`]). `None`
     /// exactly when `sock` is.
@@ -650,13 +650,13 @@ impl DirectManager {
     /// interface and ping the rest (Go v1.106.0 `Conn.Rebind` -> `maybeCloseDERPsOnRebind`,
     /// wgengine/magicsock/magicsock.go:4079-4089).
     async fn notify_derp_rebind(&self) {
-        #[cfg(feature = "network-monitor")]
-        let local_ips = if self.network_monitor {
+        #[cfg(any(feature = "network-monitor", feature = "tun"))]
+        let local_ips = if self.network_monitor || cfg!(windows) {
             crate::netmon::default_route_ips().await
         } else {
             None
         };
-        #[cfg(not(feature = "network-monitor"))]
+        #[cfg(not(any(feature = "network-monitor", feature = "tun")))]
         let local_ips = None;
         if let Err(e) = self
             .multiderp
@@ -1756,7 +1756,7 @@ impl kameo::Actor for DirectManager {
                     peer_activity: env.peer_activity.clone(),
                     #[cfg(feature = "portmapper")]
                     portmap: None,
-                    #[cfg(feature = "network-monitor")]
+                    #[cfg(any(feature = "network-monitor", feature = "tun"))]
                     network_monitor: env.network_monitor,
                     relay_self: tokio::sync::watch::Sender::new(None),
                     relay_server: Arc::new(Mutex::new(relay_server::RelayServerController::new(
@@ -1971,7 +1971,7 @@ impl kameo::Actor for DirectManager {
             peer_activity: env.peer_activity.clone(),
             #[cfg(feature = "portmapper")]
             portmap,
-            #[cfg(feature = "network-monitor")]
+            #[cfg(any(feature = "network-monitor", feature = "tun"))]
             network_monitor: env.network_monitor,
             relay_self: tokio::sync::watch::Sender::new(None),
             relay_server,
@@ -4903,7 +4903,7 @@ mod tests {
             peer_activity: env.peer_activity.clone(),
             #[cfg(feature = "portmapper")]
             portmap: None,
-            #[cfg(feature = "network-monitor")]
+            #[cfg(any(feature = "network-monitor", feature = "tun"))]
             network_monitor: false,
             discovering: Some(discovering_tx),
             relay_self: tokio::sync::watch::Sender::new(None),

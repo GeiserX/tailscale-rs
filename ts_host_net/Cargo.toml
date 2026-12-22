@@ -33,6 +33,8 @@ tracing.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+ts_netmon.workspace = true
+ts_netns.workspace = true
 windows-registry = "0.6.1"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

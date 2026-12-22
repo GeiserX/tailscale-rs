@@ -359,7 +359,7 @@ fn dns_without_a_route_to_the_nameserver_is_refused() {
     .unwrap();
 }
 
-// The node's own sockets would follow such a route into the TUN.
+// Exit nodes and subnet routes are not supported in TUN mode on Windows yet.
 #[test]
 fn an_exit_node_and_subnet_routes_are_refused() {
     for routes in [

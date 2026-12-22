@@ -85,6 +85,11 @@ impl HostNet for WindowsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
         let failed = |e: io::Error| HostNetError::Route(format!("interface lookup: {e}"));
         let luid = luid_of(&routes.if_name).map_err(failed)?;
+        // SAFETY: `NET_LUID_LH.Value` is a plain u64 valid for any bit pattern.
+        let luid_val = unsafe { luid.Value };
+        ts_netns::set_excluded_interface_luid(Some(luid_val));
+        ts_netmon::windows::set_excluded_interface_luid(Some(luid_val));
+        ts_netmon::set_excluded_interface_name(Some(&routes.if_name));
         let have = families(luid).map_err(failed)?;
         // For DNS settings that start withdrawn, and so name no interface.
         self.adapter = Some(Adapter {
@@ -134,6 +139,9 @@ impl HostNet for WindowsHostNet {
         if let Ok(luid) = luid_of(self.routes.installed.if_name()) {
             self.routes.teardown(&Tun(luid));
         }
+        ts_netns::set_excluded_interface_luid(None);
+        ts_netmon::windows::set_excluded_interface_luid(None);
+        ts_netmon::set_excluded_interface_name(None);
         if let Some(adapter) = &self.adapter {
             if let Err(e) = self.dns.remove(adapter) {
                 tracing::warn!(error = %e, "could not remove the host DNS settings");

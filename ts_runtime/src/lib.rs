@@ -65,7 +65,7 @@ pub mod bench_hooks;
 mod multiderp;
 /// OS network-link-change supervisor (opt-in `network-monitor` feature): re-binds + re-probes
 /// connectivity on a link change. Compiled out entirely when the feature is off.
-#[cfg(feature = "network-monitor")]
+#[cfg(any(feature = "network-monitor", feature = "tun"))]
 mod netmon;
 mod netstack_actor;
 mod overlay_dialer;
@@ -305,7 +305,7 @@ struct Teardown {
     /// `Config::network_monitor` flag). Retained so the actor, and thus the `LinkMonitorHandle` it
     /// holds, which aborts the monitor's watcher task on drop, lives until the teardown or the
     /// runtime's drop. `None` when the flag is off.
-    #[cfg(feature = "network-monitor")]
+    #[cfg(any(feature = "network-monitor", feature = "tun"))]
     netmon_supervisor: Option<ActorRef<netmon::NetmonSupervisor>>,
     /// The runtime's own hold on its profile directory's lease (design F2a-3), so the directory
     /// stays this runtime's until it is torn down, even when the control runner has stopped (a
@@ -368,7 +368,7 @@ impl Teardown {
 
         // The other actors serve nobody now, and a caller that waits for one gets its error.
         self.failure.stop();
-        #[cfg(feature = "network-monitor")]
+        #[cfg(any(feature = "network-monitor", feature = "tun"))]
         if let Some(netmon) = &self.netmon_supervisor {
             netmon.kill();
             netmon.wait_for_shutdown_with_result(|_| ()).await;
@@ -477,6 +477,12 @@ impl Runtime {
 
         let tailnet_routes_only =
             cfg!(windows) && matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
+        #[cfg(any(feature = "network-monitor", feature = "tun"))]
+        let start_netmon = should_start_netmon(
+            &config.transport_mode,
+            config.network_monitor,
+            cfg!(windows),
+        );
 
         // The Tailnet-Lock chain's lease comes first, before any actor starts, so a start that
         // cannot own the profile replays no cached netmap and never reaches control (design F2a-3).
@@ -978,15 +984,6 @@ impl Runtime {
         // feature OFF, setting the flag is a HARD error at spawn (mirrors the `TransportMode::Tun`
         // without-`tun`-feature error above), so a build that cannot honor the request fails loudly
         // rather than booting a node that silently won't auto-recover.
-        #[cfg(feature = "network-monitor")]
-        let netmon_supervisor = if env.network_monitor {
-            Some(netmon::NetmonSupervisor::spawn(
-                netmon::NetmonSupervisorArgs::from((direct.clone(), env.clone(), health.clone())),
-            ))
-        } else {
-            None
-        };
-
         #[cfg(not(feature = "network-monitor"))]
         if env.network_monitor {
             // The flag is set but this build cannot honor it. Fail loudly (never a silent no-op).
@@ -996,6 +993,15 @@ impl Runtime {
                 message_ty: None,
             });
         }
+
+        #[cfg(any(feature = "network-monitor", feature = "tun"))]
+        let netmon_supervisor = if start_netmon {
+            Some(netmon::NetmonSupervisor::spawn(
+                netmon::NetmonSupervisorArgs::from((direct.clone(), env.clone(), health.clone())),
+            ))
+        } else {
+            None
+        };
 
         let (ended_tx, ended) = watch::channel(false);
         let teardown = Teardown {
@@ -1008,7 +1014,7 @@ impl Runtime {
             #[cfg(feature = "portmapper")]
             portmap: portmap.get().cloned(),
             failure: security.failure(),
-            #[cfg(feature = "network-monitor")]
+            #[cfg(any(feature = "network-monitor", feature = "tun"))]
             netmon_supervisor,
             profile_lease,
             lease_released,
@@ -3161,6 +3167,24 @@ const _: () = assert!(
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
 
+/// Whether the runtime should spawn `NetmonSupervisor`.
+///
+/// Always starts when `config_network_monitor` is enabled. On Windows in TUN mode, also starts
+/// automatically even when `config_network_monitor` is `false`, because underlay sockets bind to
+/// the default interface (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) and must rebind when the host
+/// comes online or switches adapters.
+#[cfg_attr(
+    not(any(feature = "network-monitor", feature = "tun", test)),
+    allow(dead_code)
+)]
+fn should_start_netmon(
+    mode: &ts_control::TransportMode,
+    config_network_monitor: bool,
+    is_windows: bool,
+) -> bool {
+    config_network_monitor || (is_windows && matches!(mode, ts_control::TransportMode::Tun(_)))
+}
+
 /// Whether `mode` starts a TUN that this build can run, so underlay sockets need the bypass.
 /// A start that asks for the network monitor in a build without it fails before it is up.
 fn wants_underlay_bypass(mode: &ts_control::TransportMode, network_monitor: bool) -> bool {
@@ -4343,6 +4367,23 @@ mod tests {
         assert!(!wants_underlay_bypass(
             &ts_control::TransportMode::Netstack,
             false
+        ));
+    }
+
+    #[test]
+    fn windows_tun_always_starts_network_monitor() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        assert!(should_start_netmon(&tun, false, true));
+        assert!(should_start_netmon(&tun, true, true));
+        assert!(!should_start_netmon(&tun, false, false));
+        assert!(should_start_netmon(&tun, true, false));
+        assert!(!should_start_netmon(
+            &ts_control::TransportMode::Netstack,
+            false,
+            true
         ));
     }
 
