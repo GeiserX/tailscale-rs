@@ -737,7 +737,8 @@ impl Runtime {
         // This telemetry subscriber also has a bounded mailbox and multiple subscriptions.
         // Starting it after control publishes could deadlock its second Register behind
         // delivery to its first subscription while on_start cannot drain its mailbox.
-        let latency = derp_latency::DerpLatencyMeasurer::spawn(env.clone());
+        let sock = direct.ask(direct::SockHandle).await?;
+        let latency = derp_latency::DerpLatencyMeasurer::spawn((env.clone(), sock));
         security.watch(&latency);
         security.ready(&latency).await?;
 

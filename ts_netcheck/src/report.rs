@@ -25,7 +25,7 @@ use ts_derp::{IpUsage, RegionId, ServerConnInfo};
 
 use crate::{
     REPORT_TIMEOUT, RegionResult,
-    bind::{ProbeBindConfig, bind_probe_sockets},
+    bind::{ProbeBindConfig, ProbeReply, ProbeSocket, ProbeSockets, bind_probe_sockets},
     captive_portal, stun,
 };
 
@@ -347,6 +347,7 @@ pub struct NetcheckClient {
     last: Option<Report>,
     last_full: Option<Instant>,
     last_derp_activity: LastDerpActivity,
+    socket: Option<Arc<dyn ProbeSocket>>,
 }
 
 /// Go `GetReportOpts.GetLastDERPActivity` (`net/netcheck/netcheck.go:785-806`).
@@ -365,6 +366,13 @@ impl NetcheckClient {
     /// Create a new [`NetcheckClient`] with empty history.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Send the STUN probes from `socket` instead of from sockets bound for each report. A report
+    /// whose config has a [`bind`](ReportConfig::bind) address or port still binds its own.
+    pub fn with_probe_socket(mut self, socket: Arc<dyn ProbeSocket>) -> Self {
+        self.socket = Some(socket);
+        self
     }
 
     /// Force the next [`get_report`](Self::get_report) call to run a full report
@@ -449,7 +457,8 @@ impl NetcheckClient {
             .and_then(core::num::NonZeroU32::new)
             .map(RegionId);
 
-        let mut report = probe_once(map, config, do_full, prev_preferred).await?;
+        let mut report =
+            probe_once(map, config, do_full, prev_preferred, self.socket.as_ref()).await?;
         let finish_mono = Instant::now();
         let finish_utc = Utc::now();
         self.fold_report(
@@ -639,16 +648,42 @@ struct StunState {
     report: Report,
     in_flight: HashMap<stun::TxId, (u32, Instant)>,
     got_ep4: Option<SocketAddrV4>,
+    /// The generation of the socket that the mapping fields of `report` describe.
+    mapped_socket: Option<u64>,
     enough_regions: usize,
     stop_tx: Option<tokio::sync::oneshot::Sender<Duration>>,
 }
 
 impl StunState {
-    fn record_stun_reply(&mut self, tx_id: stun::TxId, mapped: SocketAddr) {
+    /// Drop what the replies so far said about the NAT mapping.
+    fn forget_mapping(&mut self) {
+        self.got_ep4 = None;
+        self.report.mapping_varies_by_dest_ip = None;
+        self.report.global_v4 = None;
+        self.report.global_v6 = None;
+        self.report.global_v4_counters.clear();
+        self.report.global_v6_counters.clear();
+    }
+
+    fn record_stun_reply(
+        &mut self,
+        tx_id: stun::TxId,
+        mapped: SocketAddr,
+        generation: u64,
+        received: Instant,
+    ) {
         let Some((rid, sent_at)) = self.in_flight.remove(&tx_id) else {
             return;
         };
-        let latency = sent_at.elapsed();
+        // A new socket has a new mapping. Compared with one of the old socket it would look like
+        // a NAT that maps each destination differently. A reply of the old socket that comes late
+        // says nothing about the new one.
+        if self.mapped_socket < Some(generation) {
+            self.forget_mapping();
+            self.mapped_socket = Some(generation);
+        }
+        let current = self.mapped_socket == Some(generation);
+        let latency = received.saturating_duration_since(sent_at);
         self.report.udp = true;
         update_latency(&mut self.report.region_latency, rid, latency);
 
@@ -658,16 +693,21 @@ impl StunState {
                 self.report.ipv6_can_send = true;
                 update_latency(&mut self.report.region_v6_latency, rid, latency);
                 self.report.ipv6 = true;
-                self.report.global_v6 = Some(v6);
-                *self.report.global_v6_counters.entry(v6).or_insert(0) += 1;
+                if current {
+                    self.report.global_v6 = Some(v6);
+                    *self.report.global_v6_counters.entry(v6).or_insert(0) += 1;
+                }
             }
             SocketAddr::V4(v4) => {
                 // Go `netcheck.go:719-733`: track MappingVariesByDestIP across v4 replies.
                 self.report.ipv4_can_send = true;
                 update_latency(&mut self.report.region_v4_latency, rid, latency);
                 self.report.ipv4 = true;
-                *self.report.global_v4_counters.entry(v4).or_insert(0) += 1;
+                if current {
+                    *self.report.global_v4_counters.entry(v4).or_insert(0) += 1;
+                }
                 match self.got_ep4 {
+                    _ if !current => {}
                     None => {
                         self.got_ep4 = Some(v4);
                         self.report.global_v4 = Some(v4);
@@ -703,6 +743,7 @@ async fn probe_once(
     config: &ReportConfig,
     do_full: bool,
     prev_preferred: Option<RegionId>,
+    shared: Option<&Arc<dyn ProbeSocket>>,
 ) -> Result<Report, ReportError> {
     let report_deadline = tokio::time::Instant::now() + config.report_timeout;
     let mut base_report = Report {
@@ -733,14 +774,17 @@ async fn probe_once(
     // Phase 1: UDP STUN probing (unless only_tcp_443).
     if !config.only_tcp_443 {
         let targets = collect_stun_targets(map, config.enable_ipv6);
-        let has_explicit_bind =
-            config.bind.bind_address.is_some() || config.bind.bind_port.is_some();
+        let has_explicit_bind = config.bind.is_explicit();
+        let shared = shared.filter(|_| !has_explicit_bind);
 
         // Bind probe sockets when there are STUN targets OR when the caller explicitly requested
         // a bind address/port (so an invalid/unavailable bind surfaces as `ReportError::BindFailed`).
         if !targets.is_empty() || has_explicit_bind {
-            let socks = bind_probe_sockets(&config.bind, config.enable_ipv6)
-                .map_err(|e| ReportError::BindFailed(e.to_string()))?;
+            let socks = match shared {
+                Some(_) => ProbeSockets { v4: None, v6: None },
+                None => bind_probe_sockets(&config.bind, config.enable_ipv6)
+                    .map_err(|e| ReportError::BindFailed(e.to_string()))?,
+            };
 
             if !targets.is_empty() {
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -748,22 +792,28 @@ async fn probe_once(
                     report: base_report,
                     in_flight: HashMap::new(),
                     got_ep4: None,
+                    mapped_socket: None,
                     enough_regions: config.complete_threshold.max(1),
                     stop_tx: Some(stop_tx),
                 }));
 
-                let v4_sock = socks.v4.map(Arc::new);
-                let v6_sock = socks.v6.map(Arc::new);
-
                 let mut recv_tasks = tokio::task::JoinSet::new();
-                if let Some(s) = v4_sock.clone() {
-                    let st = state.clone();
-                    recv_tasks.spawn(async move { stun_recv_loop(s, st).await });
-                }
-                if let Some(s) = v6_sock.clone() {
-                    let st = state.clone();
-                    recv_tasks.spawn(async move { stun_recv_loop(s, st).await });
-                }
+                let (v4_sock, v6_sock) = match shared {
+                    Some(socket) => {
+                        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                        recv_tasks.spawn(shared_recv_loop(rx, state.clone()));
+                        let sender = StunSender::Shared(socket.clone(), tx);
+                        (Some(sender.clone()), Some(sender))
+                    }
+                    None => {
+                        let mut own = |sock: Option<tokio::net::UdpSocket>| {
+                            let sock = Arc::new(sock?);
+                            recv_tasks.spawn(stun_recv_loop(sock.clone(), state.clone()));
+                            Some(StunSender::Own(sock))
+                        };
+                        (own(socks.v4), own(socks.v6))
+                    }
+                };
 
                 // Spawn STUN send tasks (up to 3 tries per region/family spaced by 100 ms,
                 // mirroring `makeProbePlanInitial`, `netcheck.go:569-578`).
@@ -798,6 +848,13 @@ async fn probe_once(
                 recv_tasks.abort_all();
 
                 let mut guard = state.lock().await;
+                if let Some(socket) = shared
+                    && guard.mapped_socket != Some(socket.generation())
+                {
+                    // Rebound since the last reply: this mapping is gone. The rebind asks for a
+                    // new report.
+                    guard.forget_mapping();
+                }
                 base_report = core::mem::take(&mut guard.report);
             }
         }
@@ -886,11 +943,37 @@ fn collect_stun_targets(map: &DerpMap, enable_ipv6: bool) -> Vec<StunTarget> {
     targets
 }
 
-async fn send_stun_probe(
-    sock: Arc<tokio::net::UdpSocket>,
-    target: StunTarget,
-    state: Arc<Mutex<StunState>>,
-) {
+/// Where a probe leaves from.
+#[derive(Clone)]
+enum StunSender {
+    /// A socket bound for this report.
+    Own(Arc<tokio::net::UdpSocket>),
+    /// A socket of the caller, and where it sends the replies.
+    Shared(
+        Arc<dyn ProbeSocket>,
+        tokio::sync::mpsc::UnboundedSender<ProbeReply>,
+    ),
+}
+
+impl StunSender {
+    async fn send(&self, tx_id: stun::TxId, req: &[u8], server: SocketAddr) -> bool {
+        match self {
+            Self::Own(sock) => sock
+                .send_to(req, server)
+                .await
+                .is_ok_and(|n| n == req.len()),
+            Self::Shared(sock, replies) => {
+                let sent = sock.send_probe(tx_id, req, server, replies).await;
+                if let Err(error) = &sent {
+                    tracing::debug!(%server, %error, "netcheck: shared socket sent no probe");
+                }
+                sent.is_ok()
+            }
+        }
+    }
+}
+
+async fn send_stun_probe(sock: StunSender, target: StunTarget, state: Arc<Mutex<StunState>>) {
     if !target.delay.is_zero() {
         tokio::time::sleep(target.delay).await;
     }
@@ -915,9 +998,7 @@ async fn send_stun_probe(
         guard.in_flight.insert(tx_id, (target.region_id, sent_at));
     }
 
-    if let Ok(n) = sock.send_to(&req, target.addr).await
-        && n == req.len()
-    {
+    if sock.send(tx_id, &req, target.addr).await {
         let mut guard = state.lock().await;
         match target.addr {
             SocketAddr::V4(_) => guard.report.ipv4_can_send = true,
@@ -938,7 +1019,20 @@ async fn stun_recv_loop(sock: Arc<tokio::net::UdpSocket>, state: Arc<Mutex<StunS
         }
         if let Some((tx_id, mapped)) = stun::parse_binding_response(pkt) {
             let mut guard = state.lock().await;
-            guard.record_stun_reply(tx_id, mapped);
+            guard.record_stun_reply(tx_id, mapped, 0, Instant::now());
+        }
+    }
+}
+
+/// Take the replies that the owner of a shared socket passes on.
+async fn shared_recv_loop(
+    mut replies: tokio::sync::mpsc::UnboundedReceiver<ProbeReply>,
+    state: Arc<Mutex<StunState>>,
+) {
+    while let Some(reply) = replies.recv().await {
+        if let Some((tx_id, mapped)) = stun::parse_binding_response(&reply.packet) {
+            let mut guard = state.lock().await;
+            guard.record_stun_reply(tx_id, mapped, reply.generation, reply.received);
         }
     }
 }
@@ -1228,6 +1322,192 @@ mod tests {
         assert_eq!(
             report.global_v4,
             Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, probe_port))
+        );
+    }
+
+    /// The caller's socket of [`NetcheckClient::with_probe_socket`]. It answers each probe from a
+    /// script: the mapping, and the generation the socket has from then on.
+    #[derive(Debug, Default)]
+    struct ScriptedSocket {
+        generation: std::sync::atomic::AtomicU64,
+        script: std::sync::Mutex<std::collections::VecDeque<(u64, &'static str)>>,
+        /// The generation once the script is used up.
+        last: Option<u64>,
+        sent: std::sync::atomic::AtomicUsize,
+        /// A socket that is closed, so that a send never ends.
+        closed: bool,
+    }
+
+    impl ProbeSocket for ScriptedSocket {
+        fn send_probe<'a>(
+            &'a self,
+            tx_id: stun::TxId,
+            _request: &'a [u8],
+            _server: SocketAddr,
+            replies: &'a tokio::sync::mpsc::UnboundedSender<ProbeReply>,
+        ) -> core::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            Box::pin(async move {
+                self.sent.fetch_add(1, SeqCst);
+                if self.closed {
+                    return core::future::pending().await;
+                }
+                let mut script = self.script.lock().unwrap();
+                if let Some((generation, mapped)) = script.pop_front() {
+                    self.generation.store(generation, SeqCst);
+                    let reply = ProbeReply {
+                        packet: stun::encode_binding_response(tx_id, mapped.parse().unwrap()),
+                        generation,
+                        received: Instant::now(),
+                    };
+                    replies.send(reply).unwrap();
+                }
+                if let (true, Some(last)) = (script.is_empty(), self.last) {
+                    self.generation.store(last, SeqCst);
+                }
+                Ok(())
+            })
+        }
+
+        fn generation(&self) -> u64 {
+            self.generation.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A map with one IPv4 server in each of `regions` regions, on ports nobody listens on.
+    fn v4_map(regions: u32) -> DerpMap {
+        let server = || {
+            make_server(
+                IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                IpUsage::Disable,
+                Some(9),
+                false,
+            )
+        };
+        (1..=regions)
+            .map(|id| make_region(id, vec![server()]))
+            .collect()
+    }
+
+    async fn report_from(socket: ScriptedSocket, regions: u32) -> (Report, usize) {
+        let socket = Arc::new(socket);
+        let cfg = ReportConfig {
+            enable_ipv6: false,
+            only_stun: true,
+            skip_external_network: true,
+            captive_portal_check: false,
+            stun_probe_timeout: Duration::from_millis(600),
+            complete_threshold: 9,
+            ..Default::default()
+        };
+        let mut client = NetcheckClient::new().with_probe_socket(socket.clone());
+        let map = v4_map(regions);
+        let report = tokio::time::timeout(Duration::from_secs(5), client.get_report(&map, &cfg))
+            .await
+            .expect("the report ends")
+            .expect("report succeeds");
+        let sent = socket.sent.load(std::sync::atomic::Ordering::SeqCst);
+        (report, sent)
+    }
+
+    fn scripted(script: &[(u64, &'static str)]) -> ScriptedSocket {
+        ScriptedSocket {
+            script: std::sync::Mutex::new(script.iter().copied().collect()),
+            ..Default::default()
+        }
+    }
+
+    const A: &str = "198.51.100.1:40001";
+    const B: &str = "198.51.100.1:40002";
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_socket_reports_its_own_mapping() {
+        let (report, _) = report_from(scripted(&[(1, A), (1, A)]), 2).await;
+        assert!(report.udp && report.ipv4 && report.ipv4_can_send);
+        assert_eq!(report.global_v4, Some(A.parse().unwrap()));
+        assert_eq!(report.mapping_varies_by_dest_ip, Some(false));
+
+        let (report, _) = report_from(scripted(&[(1, A), (1, B)]), 2).await;
+        assert_eq!(report.mapping_varies_by_dest_ip, Some(true), "a hard NAT");
+    }
+
+    /// Two mappings of two sockets say nothing about the NAT.
+    #[tokio::test(start_paused = true)]
+    async fn rebind_during_a_report_is_no_hard_nat() {
+        let (report, _) = report_from(scripted(&[(1, A), (2, B)]), 2).await;
+        assert_ne!(report.mapping_varies_by_dest_ip, Some(true));
+        assert_eq!(report.global_v4, Some(B.parse().unwrap()));
+        assert_eq!(report.global_v4_counters.len(), 1);
+        assert_eq!(report.region_v4_latency.len(), 2, "latency stays valid");
+
+        // The socket is replaced after the last reply, or closed with nothing in its place.
+        for last in [2, 0] {
+            let gone = ScriptedSocket {
+                last: Some(last),
+                ..scripted(&[(1, A), (1, B)])
+            };
+            let (report, _) = report_from(gone, 2).await;
+            assert!(report.udp);
+            assert_eq!(report.mapping_varies_by_dest_ip, None);
+            assert_eq!(report.global_v4, None, "a mapping of a closed socket");
+        }
+
+        // A reply of the old socket arrives after one of the new socket.
+        let late = ScriptedSocket {
+            last: Some(2),
+            ..scripted(&[(2, B), (1, A)])
+        };
+        let (report, _) = report_from(late, 2).await;
+        assert_eq!(report.global_v4, Some(B.parse().unwrap()));
+        assert_eq!(report.global_v4_counters.len(), 1);
+        assert_ne!(report.mapping_varies_by_dest_ip, Some(true));
+        assert_eq!(report.region_v4_latency.len(), 2, "latency stays valid");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_shared_socket_does_not_hold_the_report() {
+        let closed = ScriptedSocket {
+            closed: true,
+            ..Default::default()
+        };
+        let (report, sent) = report_from(closed, 2).await;
+        assert!(sent > 0);
+        assert!(!report.udp && !report.ipv4_can_send);
+        assert_eq!(report.mapping_varies_by_dest_ip, None);
+    }
+
+    /// A bind address or port asks for sockets of its own.
+    #[tokio::test]
+    async fn explicit_bind_does_not_use_the_shared_socket() {
+        let socket = Arc::new(scripted(&[(1, A)]));
+        let (server, seen, handle) =
+            spawn_mock_stun(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None).await;
+        let server = make_server(
+            IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+            IpUsage::Disable,
+            Some(server.port()),
+            false,
+        );
+        let map = DerpMap::from_iter([make_region(1, vec![server])]);
+        let cfg = ReportConfig {
+            enable_ipv6: false,
+            bind: ProbeBindConfig {
+                bind_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                bind_port: None,
+            },
+            only_stun: true,
+            skip_external_network: true,
+            captive_portal_check: false,
+            complete_threshold: 1,
+            ..Default::default()
+        };
+        let mut client = NetcheckClient::new().with_probe_socket(socket.clone());
+        let report = client.get_report(&map, &cfg).await.unwrap();
+        handle.abort();
+        assert_eq!(socket.sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            report.global_v4.map(SocketAddr::V4),
+            seen.lock().await.first().copied()
         );
     }
 

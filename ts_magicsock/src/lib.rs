@@ -38,6 +38,7 @@ mod endpoint;
 mod error;
 mod local_addrs;
 mod metrics;
+mod netcheck;
 mod path;
 mod peer_mtu;
 mod receive_batch;
@@ -57,6 +58,7 @@ pub use disco::{
 };
 pub use endpoint::{SelfEndpoint, SelfEndpointType};
 pub use error::{DiscoError, Error};
+pub use netcheck::NetcheckReply;
 pub use path::{LearnedCandidates, PeerPaths, SESSION_ACTIVE_TIMEOUT, TRUST_DURATION};
 /// Bounded kernel receive batch counters (Apple recvmsg_x / Linux recvmmsg).
 pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_batch_snapshot};

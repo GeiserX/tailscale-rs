@@ -1,5 +1,9 @@
 use std::{
     collections::HashMap,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -8,9 +12,12 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 use ts_derp::RegionId;
-use ts_netcheck::{NetcheckClient, RegionResult, Report, ReportConfig, ReportError};
+use ts_magicsock::{MagicSock, NetcheckReply};
+use ts_netcheck::{
+    NetcheckClient, ProbeReply, ProbeSocket, RegionResult, Report, ReportConfig, ReportError,
+};
 
 use crate::{Error, env::Env};
 
@@ -134,8 +141,50 @@ pub struct MeasureNow;
 /// [`ReportConfig`] (including optional `--bind-address` / `--bind-port`).
 pub struct RunNetcheck(pub ReportConfig);
 
+/// Lets netcheck send its STUN probes from the socket that carries WireGuard, as Go does
+/// (v1.106.0 `wgengine/magicsock/magicsock.go:731-738`).
+struct MagicSockProbes(Arc<MagicSock>);
+
+impl core::fmt::Debug for MagicSockProbes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MagicSockProbes")
+    }
+}
+
+impl ProbeSocket for MagicSockProbes {
+    fn send_probe<'a>(
+        &'a self,
+        tx_id: [u8; 12],
+        request: &'a [u8],
+        server: SocketAddr,
+        replies: &'a UnboundedSender<ProbeReply>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let replies = replies.clone();
+            let on_reply = move |reply: NetcheckReply| {
+                // The report may have ended.
+                drop(replies.send(ProbeReply {
+                    packet: reply.packet,
+                    generation: reply.generation,
+                    received: reply.received,
+                }));
+            };
+            self.0
+                .send_netcheck_probe(tx_id, request, server, on_reply)
+                .await
+                .map_err(io::Error::other)
+        })
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.socket_generation()
+    }
+}
+
 pub struct DerpLatencyMeasurer {
     env: Env,
+    /// The underlay socket, `None` when the node runs over DERP only.
+    sock: Option<Arc<MagicSock>>,
     /// Stateful netcheck client holding rolling report history for `PreferredDERP` smoothing.
     client: NetcheckClient,
     /// The most recently observed derp map, cached so [`MeasureNow`] and [`RunNetcheck`] can
@@ -145,13 +194,22 @@ pub struct DerpLatencyMeasurer {
 }
 
 impl DerpLatencyMeasurer {
+    /// Apply the limits of this device to `config`, whatever its caller asked for.
+    fn limit(&self, config: &mut ReportConfig) {
+        // An IPv4-only device sends no IPv6 probe.
+        config.enable_ipv6 &= self.env.enable_ipv6;
+        // In TCP-443-only mode netcheck sends no UDP (Go v1.106.0
+        // `wgengine/magicsock/magicsock.go:1055`). A bind address or port asks for sockets of its
+        // own, which that mode does not cover.
+        config.only_tcp_443 |= !config.bind.is_explicit()
+            && self.sock.as_ref().is_some_and(|sock| sock.only_tcp_443());
+    }
+
     /// Run a full netcheck against `derp_map`, update the live [`Env::last_netcheck_report`]
     /// (and [`Env::prefer_ipv6`]) cell, and publish [`DerpLatencyMeasurement`] on the bus.
     async fn measure_and_publish(&mut self, derp_map: &ts_control::DerpMap) {
-        let config = ReportConfig {
-            enable_ipv6: self.env.enable_ipv6,
-            ..ReportConfig::default()
-        };
+        let mut config = ReportConfig::default();
+        self.limit(&mut config);
 
         let latencies = match self.client.get_report(derp_map, &config).await {
             Ok(report) => {
@@ -180,10 +238,10 @@ impl DerpLatencyMeasurer {
 }
 
 impl kameo::Actor for DerpLatencyMeasurer {
-    type Args = Env;
+    type Args = (Env, Option<Arc<MagicSock>>);
     type Error = Error;
 
-    async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start((env, sock): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         // Also listen for on-demand re-measure requests (the supervisor publishes `MeasureNow` on a
         // link change). Same bus, no extra ActorRef threading.
@@ -192,11 +250,15 @@ impl kameo::Actor for DerpLatencyMeasurer {
         tracing::trace!("derp latency measurer running");
 
         let mut client = NetcheckClient::new();
+        if let Some(sock) = &sock {
+            client = client.with_probe_socket(Arc::new(MagicSockProbes(sock.clone())));
+        }
         let activity = env.derp_activity.clone();
         client.set_last_derp_activity(move |id| activity.last_heard(id));
 
         Ok(Self {
             env,
+            sock,
             client,
             last_derp_map: None,
         })
@@ -250,8 +312,7 @@ impl Message<RunNetcheck> for DerpLatencyMeasurer {
         RunNetcheck(mut config): RunNetcheck,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        // An IPv4-only device sends no IPv6 probe, whatever the caller's config says.
-        config.enable_ipv6 &= self.env.enable_ipv6;
+        self.limit(&mut config);
         let Some(derp_map) = self.last_derp_map.clone() else {
             return Err(ReportError::NoDerpMap);
         };
@@ -347,7 +408,7 @@ mod tests {
         let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
         env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
 
-        let measurer = DerpLatencyMeasurer::spawn(env.clone());
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
 
         // Push an (empty) derp map: this measures + publishes once and caches the map.
         measurer
@@ -382,7 +443,7 @@ mod tests {
         let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
         env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
 
-        let _measurer = DerpLatencyMeasurer::spawn(env.clone());
+        let _measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
 
         env.publish(MeasureNow).await.unwrap();
 
@@ -406,7 +467,7 @@ mod tests {
             shutdown_rx,
             forwarder_cfg(false),
         );
-        let measurer = DerpLatencyMeasurer::spawn(env.clone());
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
 
         let err = measurer
             .ask(RunNetcheck(ReportConfig::default()))
@@ -510,7 +571,7 @@ mod tests {
         );
         assert!(!env.prefer_ipv6(), "false before first report");
 
-        let measurer = DerpLatencyMeasurer::spawn(env.clone());
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
 
         let mut map = ts_control::DerpMap::new();
         map.insert(
@@ -553,6 +614,109 @@ mod tests {
         assert!(env.prefer_ipv6(), "live prefer_ipv6 signal must flip true");
     }
 
+    /// The netcheck of a running node probes from its underlay socket, so that the mapping it
+    /// reports is the one WireGuard uses. In TCP-443-only mode it sends no probe, and with a bind
+    /// address it uses a socket of its own.
+    #[tokio::test]
+    async fn netcheck_probes_from_the_underlay_socket() {
+        let stun_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_port = stun_sock.local_addr().unwrap().port();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = stun_sock.recv_from(&mut buf).await {
+                if let Some(tx_id) = ts_netcheck::stun::parse_binding_request(&buf[..n]) {
+                    seen_tx.send(src).unwrap();
+                    let resp = ts_netcheck::stun::encode_binding_response(tx_id, src);
+                    drop(stun_sock.send_to(&resp, src).await);
+                }
+            }
+        });
+        let map = ts_control::DerpMap::from_iter([(
+            RegionId(core::num::NonZeroU32::new(7).unwrap()),
+            ts_control::DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "Local".to_owned(),
+                    code: "l".to_owned(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![ts_derp::ServerConnInfo {
+                    hostname: "local.test".to_owned(),
+                    ipv4: ts_derp::IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                    ipv6: ts_derp::IpUsage::Disable,
+                    tls_validation_config: ts_derp::TlsValidationConfig::CommonName {
+                        common_name: "local.test".to_owned(),
+                    },
+                    https_port: 1,
+                    stun_port: Some(stun_port),
+                    stun_only: false,
+                    supports_port_80: false,
+                }],
+            },
+        )]);
+
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                ts_keys::DiscoPrivateKey::random(),
+                ts_keys::NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let reader = sock.clone();
+        tokio::spawn(async move { while reader.recv_data().await.is_ok() {} });
+        let underlay = sock.local_addr().unwrap();
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), Some(sock.clone())));
+        measurer.tell(derp_update_with(map)).await.unwrap();
+        let config = ReportConfig {
+            skip_external_network: true,
+            captive_portal_check: false,
+            report_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let report = measurer.ask(RunNetcheck(config.clone())).await.unwrap();
+        assert_eq!(report.global_v4.map(SocketAddr::V4), Some(underlay));
+        while let Ok(src) = seen.try_recv() {
+            assert_eq!(src, underlay);
+        }
+
+        sock.set_only_tcp_443(true);
+        let report = measurer.ask(RunNetcheck(config.clone())).await.unwrap();
+        assert!(!report.udp);
+        assert!(seen.try_recv().is_err(), "a UDP probe left");
+        // The report knows the mode, so it does not wait for replies that cannot come.
+        let only_stun = ReportConfig {
+            only_stun: true,
+            ..config.clone()
+        };
+        let refused = measurer.ask(RunNetcheck(only_stun)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(kameo::error::SendError::HandlerError(
+                    ReportError::ConflictingOptions
+                ))
+            ),
+            "{refused:?}"
+        );
+
+        let bind = ts_netcheck::ProbeBindConfig {
+            bind_address: Some(Ipv4Addr::LOCALHOST.into()),
+            bind_port: None,
+        };
+        let own = ReportConfig { bind, ..config };
+        assert!(measurer.ask(RunNetcheck(own)).await.unwrap().udp);
+        assert_ne!(seen.try_recv().unwrap(), underlay);
+    }
+
     /// An on-demand netcheck on an IPv4-only device sends no IPv6 probe, even though the config's
     /// default asks for them.
     #[tokio::test]
@@ -590,7 +754,7 @@ mod tests {
                 }],
             },
         )]);
-        let measurer = DerpLatencyMeasurer::spawn(env);
+        let measurer = DerpLatencyMeasurer::spawn((env, None));
         measurer.tell(derp_update_with(map)).await.unwrap();
         let config = ReportConfig {
             only_stun: true,
