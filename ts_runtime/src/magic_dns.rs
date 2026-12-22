@@ -207,6 +207,8 @@ pub(crate) struct DnsView {
     pub(crate) live_exit_node: Option<watch::Receiver<Option<ts_control::ExitNodeSelector>>>,
     /// Live LAN-access preference cell from `Env::exit_node_allow_lan_access_rx`.
     pub(crate) live_exit_node_allow_lan_access: Option<watch::Receiver<bool>>,
+    /// The peer routes that packets take now, from [`Env::installed_routes`].
+    pub(crate) installed_routes: Option<watch::Receiver<crate::env::InstalledRoutes>>,
     /// DNS resolvers listed by control for the active WireGuard-only exit node
     /// (Go v1.106.0 `ipn/ipnlocal/local.go:8376-8396`, `wireguardExitNodeDNSResolvers`).
     pub(crate) exit_node_dns_resolvers: Vec<DnsResolver>,
@@ -246,6 +248,7 @@ impl DnsView {
             tailnet_ipv6: env.tailnet_ipv6,
             live_exit_node: Some(env.exit_node_rx.clone()),
             live_exit_node_allow_lan_access: Some(env.exit_node_allow_lan_access_rx.clone()),
+            installed_routes: Some(env.installed_routes.subscribe()),
             tun,
             ..Self::default()
         };

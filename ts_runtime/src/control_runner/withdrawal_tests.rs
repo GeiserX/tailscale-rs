@@ -411,13 +411,16 @@ impl Rig {
 
     async fn held_id(&self, peer: PeerId, octet: u8) -> Probed {
         self.settle().await;
-        self.dataplane
-            .ask(Probe {
-                peer,
-                dst: [100, 64, 0, octet].into(),
-            })
-            .await
-            .unwrap()
+        let dst = std::net::Ipv4Addr::from([100, 64, 0, octet]);
+        let probed = self.dataplane.ask(Probe { peer, dst }).await.unwrap();
+        // The dataplane reports the routes that it has.
+        let routes = self.env.installed_routes.borrow().clone();
+        let reported = match ts_bart::RoutingTable::lookup(&routes.overlay_out_routes, dst.into()) {
+            Some(ts_overlay_router::outbound::RouteAction::Wireguard(peer)) => Some(*peer),
+            _ => None,
+        };
+        assert_eq!(reported, probed.overlay, "{dst}");
+        probed
     }
 
     /// Whether the tunnel has `stable` with its key and its outbound routes.

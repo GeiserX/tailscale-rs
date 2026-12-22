@@ -6,15 +6,15 @@ use std::task::Poll;
 
 use futures::poll;
 use kameo::actor::Spawn as _;
-use netstack::HasChannel as _;
+use netstack::{HasChannel as _, netcore::NetstackControl as _};
 use tokio::net::{TcpListener, UdpSocket};
 use ts_control::{ExitNodeSelector, ResolverTransport, StableNodeId};
 
 use super::*;
 use crate::{
     dns_forward_encrypted::{
-        EncryptedScheme, LivePlan, ScheduledUpstream, UpstreamTarget, forward_scheduled,
-        select_dial_transport,
+        Attempt, DialTarget, EncryptedScheme, LivePlan, ScheduledUpstream, Server, UpstreamTarget,
+        forward_scheduled, select_dial_transport,
     },
     env::RuntimePrefCells,
     peer_tracker::tka_tests::peer_node,
@@ -164,6 +164,21 @@ impl Rig {
         view.update(&self.env, None, Some(&state(peers)));
         self.views.send_replace(Arc::new(view));
         self.views.borrow().clone()
+    }
+
+    /// Install the packet routes of `peers`, as the dataplane reports them.
+    fn install(&self, peers: &[Node]) {
+        let exit = match self.env.exit_node_rx.borrow().clone() {
+            Some(ExitNodeSelector::StableId(id)) => Some(id),
+            _ => None,
+        };
+        let (overlay_out_routes, _) =
+            crate::route_updater::overlay_routes(&state(peers).peers, true, exit.as_ref());
+        let routes = crate::route_updater::PeerRoutesInner {
+            overlay_out_routes,
+            ..Default::default()
+        };
+        (self.env.installed_routes).send_replace(Arc::new(routes));
     }
 
     fn select(&self, exit: Option<ExitNodeSelector>) {
@@ -453,6 +468,196 @@ async fn the_resolver_of_the_previous_exit_node_is_not_asked() {
     rig.publish(&[wireguard("a", 2, "192.0.2.53:53")]);
     assert_eq!(asking.await, Vec::<u8>::new());
     assert!(untouched_udp(&socket), "the resolver changed");
+}
+
+/// Go installs the packet routes before the DNS configuration (v1.106.0
+/// `wgengine/userspace.go:935-948`), so the previous exit node never carries a query for the
+/// resolver of the next one. Here a query waits for the routes, whichever comes first.
+#[tokio::test(start_paused = true)]
+async fn a_query_waits_until_packets_go_where_its_plan_says() {
+    let peers = [
+        wireguard("a", 2, "192.0.2.2:53"),
+        wireguard("b", 3, "192.0.2.3:53"),
+        node("router", 4, &["198.51.100.0/24"]),
+    ];
+    let ask = query("example.com");
+    // The selection and the peers of the installed routes, those of the view, and a tailnet resolver.
+    for (case, installed, viewed, resolver) in [
+        ("switched", ("a", &peers[..]), ("b", &peers[..]), None),
+        ("selected", ("", &peers), ("b", &peers), None),
+        ("restored", ("", &[]), ("b", &peers), None),
+        ("nothing reported yet", ("", &[]), ("b", &peers), None),
+        (
+            "cleared",
+            ("a", &peers),
+            ("", &peers),
+            Some("100.101.102.103"),
+        ),
+        (
+            "new router",
+            ("", &peers[..2]),
+            ("", &peers),
+            Some("198.51.100.53"),
+        ),
+    ] {
+        // Routes that never come, or that come after or before a view that numbers the peers anew.
+        for routes_come in [None, Some("last"), Some("first")] {
+            let resolvers = resolver.map(|ip| udp(&format!("{ip}:53")));
+            let rig = Rig::new(None, resolvers.into_iter().collect());
+            let select = |name: &str| rig.select(selector(name).filter(|_| !name.is_empty()));
+            select(installed.0);
+            if case != "nothing reported yet" {
+                rig.install(installed.1);
+            }
+            select(viewed.0);
+            let view = rig.publish(viewed.1);
+            let (_, scheduled) = plan(&view, "example.com");
+            let [
+                ScheduledUpstream {
+                    target: UpstreamTarget::Udp(addr),
+                    ..
+                },
+            ] = scheduled[..]
+            else {
+                panic!("{case}: {scheduled:?}");
+            };
+            let attempt = Attempt {
+                server: Server::Plain,
+                to: DialTarget {
+                    addr,
+                    transport: DialTransport::Overlay,
+                },
+            };
+
+            let live = LivePlan::new(view.clone(), rig.views.subscribe(), ask.clone());
+            let start = tokio::time::Instant::now();
+            let mut asking = std::pin::pin!(live.run(attempt, async { "sent" }));
+            assert!(poll!(&mut asking).is_pending(), "{case}");
+            if let Some(order) = routes_come {
+                let renumbered = [&[node("c", 5, &[])][..], viewed.1].concat();
+                if order == "first" {
+                    rig.install(&renumbered);
+                    // No peer has a route there, and that needs no new view.
+                    let done = poll!(&mut asking).is_ready();
+                    assert_eq!(done, case == "cleared", "{case}");
+                    if done {
+                        continue;
+                    }
+                }
+                rig.publish(&renumbered);
+                if order == "last" {
+                    assert!(poll!(&mut asking).is_pending(), "{case}");
+                    rig.install(&renumbered);
+                }
+                let sent = Poll::Ready(Some("sent"));
+                assert_eq!(poll!(&mut asking), sent, "{case} {order}");
+            } else {
+                assert_eq!(asking.await, None, "{case}");
+                assert_eq!(start.elapsed().as_secs(), 5, "{case}");
+            }
+        }
+    }
+}
+
+/// The routes of another selection can also arrive late, while the DNS view stays the same. A query
+/// that waits for its socket is then not sent, and a truncated answer is not asked again over TCP.
+#[tokio::test]
+async fn a_query_ends_when_packets_go_to_another_peer_than_its_plan_says() {
+    let peers = [
+        wireguard("a", 2, "192.0.2.2:53"),
+        wireguard("b", 3, "192.0.2.3:53"),
+    ];
+    let resolver: SocketAddr = "192.0.2.2:53".parse().unwrap();
+    let ask = query("example.com");
+    let no_wait = Duration::from_millis(100);
+    for rerouted in ["never", "before the socket", "before the answer"] {
+        let mut rig = Rig::new(selector("a"), vec![]);
+        let (mut client_ns, mut server_ns) = netstack::piped_pair(Default::default());
+        let (client, server) = (client_ns.command_channel(), server_ns.command_channel());
+        rig.channel = client.clone();
+        let mut netstacks = tokio::task::JoinSet::new();
+        netstacks.spawn(async move { server_ns.run_tokio().await });
+        server.set_ips([resolver.ip()]).await.unwrap();
+        let udp = server.udp_bind(resolver).await.unwrap();
+        let tcp = server.tcp_listen(resolver).await.unwrap();
+
+        rig.install(&peers);
+        let view = rig.publish(&peers);
+        let (_, scheduled) = plan(&view, "example.com");
+        let reroute = || {
+            rig.select(selector("b"));
+            rig.install(&peers);
+            rig.select(selector("a"));
+        };
+
+        // The netstack of this node does not run yet, so the query waits for its socket.
+        let own = IpAddr::from([100, 64, 0, 1]);
+        let mut set_ips = std::pin::pin!(client.set_ips([own]));
+        assert!(poll!(&mut set_ips).is_pending());
+        let mut asking = std::pin::pin!(rig.send(&view, &scheduled, &ask));
+        assert!(poll!(&mut asking).is_pending());
+        if rerouted == "before the socket" {
+            reroute();
+        }
+        netstacks.spawn(async move { client_ns.run_tokio().await });
+        set_ips.await.unwrap();
+
+        let serve = async {
+            let Ok(received) = timeout(no_wait, udp.recv_from_bytes()).await else {
+                return ["nothing"; 2];
+            };
+            let (from, question) = received.unwrap();
+            if rerouted == "before the answer" {
+                reroute();
+            }
+            let mut answer = question.to_vec();
+            answer[2] |= 0x82; // QR, TC
+            udp.send_to(from, &answer).await.unwrap();
+            let Ok(accepted) = timeout(no_wait, tcp.accept()).await else {
+                return ["a question", "nothing"];
+            };
+            let mut stream = accepted.unwrap();
+            let mut framed = vec![0; question.len() + 2];
+            stream.read_exact(&mut framed).await.unwrap();
+            framed[4] |= 0x80; // QR
+            stream.write_all(&framed).await.unwrap();
+            ["a question", "a question"]
+        };
+        let (answer, received) = in_time(asking, serve).await;
+        let expected = match rerouted {
+            "never" => ["a question", "a question"],
+            "before the socket" => ["nothing", "nothing"],
+            _ => ["a question", "nothing"],
+        };
+        assert_eq!(received, expected, "{rerouted}");
+        assert_eq!(answer.is_empty(), rerouted != "never", "{rerouted}");
+    }
+}
+
+/// A query that this host or this node itself carries does not wait for the routes of the peers.
+#[tokio::test]
+async fn a_query_that_no_peer_carries_does_not_wait_for_routes() {
+    for (ip, transport) in [
+        ("127.0.0.53", DialTransport::Host),
+        ("100.64.0.1", DialTransport::Overlay),
+    ] {
+        let addr = format!("{ip}:53").parse().unwrap();
+        let rig = Rig::new(selector("a"), vec![udp(&format!("{ip}:53"))]);
+        let peers = ["a", "b"].map(|name| node(name, name.as_bytes()[0], &["0.0.0.0/0"]));
+        rig.install(&peers);
+        rig.select(selector("b"));
+        let mut view = (*rig.publish(&peers)).clone();
+        view.self_node = Some(node("self", 1, &[]));
+        view.refresh_exit();
+        let view = Arc::new(view);
+        rig.views.send_replace(view.clone());
+
+        let live = LivePlan::new(view, rig.views.subscribe(), query("example.com"));
+        let to = DialTarget { addr, transport };
+        let server = Server::Plain;
+        let mut asking = std::pin::pin!(live.run(Attempt { server, to }, async { "sent" }));
+        assert_eq!(poll!(&mut asking), Poll::Ready(Some("sent")), "{ip}");
+    }
 }
 
 /// The same for the DNS proxy of the previous exit node.

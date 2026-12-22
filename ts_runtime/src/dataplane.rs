@@ -528,6 +528,8 @@ pub struct DataplaneActor {
     kept: Withdrawal,
     /// Control's clock minus ours, written by the peer tracker ([`Env::clock_offset`]).
     clock_offset: Arc<tokio::sync::watch::Sender<chrono::TimeDelta>>,
+    /// The same cell as [`Env::installed_routes`].
+    installed_routes: Arc<tokio::sync::watch::Sender<crate::env::InstalledRoutes>>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -816,6 +818,7 @@ impl kameo::Actor for DataplaneActor {
             withheld: Withheld::default(),
             kept: Withdrawal::default(),
             clock_offset: env.clock_offset.clone(),
+            installed_routes: env.installed_routes.clone(),
             datapath_activity,
             peer_activity,
             peer_states,
@@ -840,6 +843,7 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         if self.kept.snapshot.is_none() {
             install_peer_routes(&mut *self.dataplane.inner().await, &msg.inner);
         }
+        self.report_installed_routes();
     }
 }
 
@@ -1017,6 +1021,19 @@ impl DataplaneActor {
             &mut self.withheld,
             &|| crate::peer_tracker::local_now() + *offset.borrow(),
         );
+        drop(dp);
+        self.report_installed_routes();
+    }
+
+    /// Say which peer routes the dataplane has now ([`Env::installed_routes`]).
+    fn report_installed_routes(&self) {
+        let routes = match &self.kept {
+            Withdrawal {
+                snapshot: Some(_), ..
+            } => Arc::default(),
+            Withdrawal { routes, .. } => routes.clone().unwrap_or_default(),
+        };
+        self.installed_routes.send_replace(routes);
     }
 }
 
