@@ -875,18 +875,20 @@ fn element_text(mut content: &str) -> String {
     const CDATA: &str = "<![CDATA[";
     const COMMENT: &str = "<!--";
     let mut out = String::with_capacity(content.len());
-    while let Some(at) = [CDATA, COMMENT]
-        .iter()
-        .filter_map(|open| content.find(open))
-        .min()
-    {
-        out.push_str(&unescape_xml(&content[..at]));
+    // Each byte is scanned once: both openers start with `<!`.
+    let mut from = 0;
+    while let Some(found) = content[from..].find("<!") {
+        let at = from + found;
         let section = &content[at..];
         let (open, close) = if section.starts_with(CDATA) {
             (CDATA, "]]>")
-        } else {
+        } else if section.starts_with(COMMENT) {
             (COMMENT, "-->")
+        } else {
+            from = at + "<!".len();
+            continue;
         };
+        out.push_str(&unescape_xml(&content[..at]));
         let body = &section[open.len()..];
         // `iter_element_blocks` found the closing tag after this section, so it does end.
         let (text, rest) = body.split_once(close).unwrap_or((body, ""));
@@ -894,6 +896,7 @@ fn element_text(mut content: &str) -> String {
             out.push_str(text);
         }
         content = rest;
+        from = 0;
     }
     out.push_str(&unescape_xml(content));
     out
@@ -1493,6 +1496,7 @@ USN: uuid:00e0fc37-2525-2828-2500-0C31DCD93368::urn:schemas-upnp-org:device:Inte
         let text = |inner: &str| extract_tag_text(&format!("<a><t>{inner}</t></a>"), "t").unwrap();
         assert_eq!(text("<![CDATA[/ctl?a=1&amp;b]]>"), "/ctl?a=1&amp;b");
         assert_eq!(text("x&amp;<!-- <t> no --><![CDATA[<y>]]>z"), "x&<y>z");
+        assert_eq!(element_text("a&lt;<!b><!-- c --><!d>"), "a<<!b><!d>");
         assert_eq!(text("plain"), "plain");
     }
 

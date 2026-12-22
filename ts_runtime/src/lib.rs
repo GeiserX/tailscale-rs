@@ -219,6 +219,9 @@ pub struct Runtime {
     /// mutate their part under this lock then re-send the composed set, so the two compose.
     /// Shared (`Arc`) with the c2n `/debug/prefs` state adapter so live updates are visible there.
     advertise: Arc<std::sync::Mutex<AdvertiseState>>,
+    /// Held by [`Runtime::set_hostname`] across its two updates, so concurrent calls leave control
+    /// and [`advertise`](Self::advertise) with the same name.
+    hostname_update: tokio::sync::Mutex<()>,
     /// The most recent exit-node suggestion's stable id (Go `LocalBackend.lastSuggestedExitNode`),
     /// remembered across calls so [`Runtime::suggest_exit_node`] can apply *stickiness* — if the
     /// previously-suggested node is still an eligible candidate in the winning region it is kept, to
@@ -790,6 +793,7 @@ impl Runtime {
             invalid_filter_rx,
             health,
             advertise,
+            hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
             #[cfg(feature = "network-monitor")]
@@ -1184,6 +1188,15 @@ impl Runtime {
             .await
             .map_err(|_| std::io::Error::other("control runner unavailable"))?;
         result.await.map_err(std::io::Error::other)?
+    }
+
+    /// Create a client for one SSH check hold. Its requests share one Noise connection
+    /// (Go ssh/tailssh/tailssh.go:1339-1374).
+    pub async fn ssh_action_client(&self) -> std::io::Result<ts_control::SshActionClient> {
+        self.control
+            .ask(control_runner::SshActionClient)
+            .await
+            .map_err(|_| std::io::Error::other("control runner unavailable"))
     }
 
     /// Request an OIDC ID token from control scoped to `audience` (workload-identity federation).
@@ -1751,6 +1764,7 @@ impl Runtime {
     /// (control reflects it in the netmap), so there is no dataplane half. The new value is also
     /// what a subsequent re-registration reports, so it persists across a reconnect.
     pub async fn set_hostname(&self, hostname: String) -> Result<(), Error> {
+        let _ordered = self.hostname_update.lock().await;
         self.control
             .ask(control_runner::SetHostname {
                 hostname: hostname.clone(),
@@ -3938,6 +3952,14 @@ mod tests {
         })
         .await
         .unwrap();
+        // The publish only queues the reset at the broker.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while snapshot.lock().unwrap().has_netmap {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the observer receives the reset");
         let empty = peer_tracker::PeerState {
             deletions: Default::default(),
             upserts: Default::default(),
