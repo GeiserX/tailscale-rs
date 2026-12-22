@@ -3,7 +3,10 @@
 //! (`ipn/ipnlocal/local.go:5046-5081`).
 
 use core::{net::IpAddr, time::Duration};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use kameo::actor::WeakActorRef;
 use netstack::CreateSocket;
@@ -26,6 +29,67 @@ const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Most bytes of a PeerAPI response head read before giving up on it.
 const MAX_PEERAPI_HEAD: usize = 8 * 1024;
+
+/// Go's answer for an address that no node holds or routes (`wgengine/userspace.go:1287`).
+const NO_MATCHING_PEER: &str = "no matching peer";
+
+/// Go's answer when this node has no address of the target's family
+/// (`wgengine/userspace.go:1326`).
+const NO_ADDRESS_OF_FAMILY: &str = "no self address matching address family";
+
+/// Why a ping has no result.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PingError {
+    /// The ping was sent, or was about to be, and no reply came within the timeout.
+    #[error("ping timed out")]
+    Timeout,
+    /// No reply came within the timeout, and as the ping started the peer had no known UDP
+    /// endpoint, no peer relay and no DERP region to send to. A path found later during the ping
+    /// does not change the reason. A peer whose DERP region is known counts as having a path, also
+    /// when that relay cannot be reached.
+    #[error("no path to the peer")]
+    NoPath,
+    /// No peer holds or routes the address.
+    #[error("no matching peer")]
+    NoMatchingPeer,
+    /// This node has received no netmap yet: it still connects, or waits for a login or an
+    /// approval. The device state says which.
+    #[error("the node is not running")]
+    NotRunning,
+    /// The node stopped before the ping ended.
+    #[error("ping cancelled: the node stopped")]
+    Cancelled,
+    /// The destination is an IPv6 address, and IPv6 is off or this node has no IPv6 address.
+    #[error("this node has no IPv6 address to ping from")]
+    Ipv6Unsupported,
+    /// Another reason, in words.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for PingError {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl From<&str> for PingError {
+    fn from(reason: &str) -> Self {
+        Self::Other(reason.into())
+    }
+}
+
+/// The round-trip time of an ICMP ping to `dst`, or the reason that Go's answer gives in
+/// [`PingResult::err`].
+pub(crate) fn echo_latency(dst: IpAddr, res: PingResult) -> Result<Duration, PingError> {
+    match res.err.as_str() {
+        "" => Ok(Duration::from_secs_f64(res.latency_seconds)),
+        NO_MATCHING_PEER => Err(PingError::NoMatchingPeer),
+        NO_ADDRESS_OF_FAMILY if dst.is_ipv6() => Err(PingError::Ipv6Unsupported),
+        _ => Err(PingError::Other(res.err)),
+    }
+}
 
 /// Runs control's pings against the live runtime. Every actor is held weakly: the pinger lives in
 /// the control runner's config, so a strong reference would keep the actors alive past shutdown.
@@ -160,18 +224,60 @@ impl ControlPinger {
         ip: IpAddr,
         ping_type: PingType,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
+        // Tells a peer that did not answer from one with no path as the ping starts.
+        let no_path = AtomicBool::new(false);
         // The caller's timeout covers the entire ping operation, including waiting for self
         // node and peer/route lookup.
-        tokio::time::timeout(timeout, async {
+        let res = tokio::time::timeout(timeout, async {
             if ping_type == PingType::PeerApi {
                 return self.ping_peer_api(ip, timeout).await;
             }
             let target = self.target(ip).await?;
+            if let Target::Peer(peer) = &target {
+                no_path.store(!self.has_path(peer).await, Ordering::Relaxed);
+            }
             self.ping_target(ip, ping_type, target, timeout).await
         })
         .await
-        .map_err(|_| "ping timed out".to_string())?
+        .unwrap_or(Err(PingError::Timeout));
+        match res {
+            Err(PingError::Timeout) if no_path.load(Ordering::Relaxed) => Err(PingError::NoPath),
+            res => res,
+        }
+    }
+
+    /// The DERP region that reaches `peer`: its home, or else one it was last heard on.
+    async fn derp_region(&self, peer: &Node) -> Option<ts_derp::RegionId> {
+        if peer.derp_region.is_some() {
+            return peer.derp_region;
+        }
+        let node = peer.node_key;
+        self.multiderp
+            .upgrade()?
+            .ask(multiderp::RegionForNode { node })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a packet for `peer` has anywhere to go. A peer without a disco key is not judged.
+    async fn has_path(&self, peer: &Node) -> bool {
+        let Some(disco) = peer.disco_key else {
+            return true;
+        };
+        if self.derp_region(peer).await.is_some() {
+            return true;
+        }
+        let Some(direct) = self.direct.upgrade() else {
+            return false;
+        };
+        let sock = direct.ask(direct::SockHandle).await.ok().flatten();
+        sock.is_some_and(|sock| {
+            sock.best_addr(&disco).is_some()
+                || sock.has_trusted_peer_relay(&disco)
+                || !sock.candidate_addrs(&disco).is_empty()
+        })
     }
 
     /// Whether a disco ping to `ip` gets a pong within `timeout`, over a direct path, a peer relay
@@ -184,7 +290,7 @@ impl ControlPinger {
             .is_ok_and(|res| res.err.is_empty())
     }
 
-    async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, String> {
+    async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, PingError> {
         self.ping_with_timeout(ip, ping_type, PING_TIMEOUT).await
     }
 
@@ -195,14 +301,14 @@ impl ControlPinger {
         ping_type: PingType,
         target: Target,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
         let mut res = PingResult {
             ip: ip.to_string(),
             ..Default::default()
         };
         let peer = match target {
             Target::None => {
-                res.err = "no matching peer".into();
+                res.err = NO_MATCHING_PEER.into();
                 return Ok(res);
             }
             Target::SelfNode => {
@@ -216,7 +322,7 @@ impl ControlPinger {
             PingType::Disco => self.ping_disco(&peer, res, timeout).await,
             PingType::Tsmp => self.ping_tsmp(ip, &peer, res, timeout).await,
             PingType::Icmp => self.ping_icmp(ip, &peer, res, timeout).await,
-            other => Err(format!("unsupported ping type {other:?}")),
+            other => Err(format!("unsupported ping type {other:?}").into()),
         }
     }
 
@@ -229,7 +335,7 @@ impl ControlPinger {
         peer: &Node,
         mut res: PingResult,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
         if let Some(first) = peer.addresses.first() {
             res.node_ip = first.addr().to_string();
         }
@@ -257,7 +363,7 @@ impl ControlPinger {
                 .ping_udp_now(&disco, timeout)
                 .await
                 .map_err(|e| format!("disco ping: {e}"))?
-                .ok_or("no disco pong on direct or peer-relay path")?;
+                .ok_or(PingError::Timeout)?;
             match pong {
                 ts_magicsock::DiscoUdpPong::Direct { endpoint, latency } => {
                     res.latency_seconds = latency.as_secs_f64();
@@ -278,19 +384,7 @@ impl ControlPinger {
         // Neither direct nor peer relay is trusted: start DERP disco ping (if a region is known)
         // and race with all direct candidates via `ping_udp_now`. Go `endpoint.go:1067-1102`.
         let multiderp = self.multiderp.upgrade();
-        let derp_region = match peer.derp_region {
-            Some(r) => Some(r),
-            None => match &multiderp {
-                Some(md) => md
-                    .ask(multiderp::RegionForNode {
-                        node: peer.node_key,
-                    })
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            },
-        };
+        let derp_region = self.derp_region(peer).await;
 
         let derp_waiter = if let (Some(region), Some(md)) = (derp_region, &multiderp) {
             let (wire, waiter) = sock
@@ -352,7 +446,7 @@ impl ControlPinger {
                 .wait(timeout)
                 .await
                 .map(|rtt| DiscoOutcome::Derp(region, rtt)),
-            (false, None) => None,
+            (false, None) => return Err(PingError::NoPath),
         };
 
         match outcome {
@@ -380,7 +474,7 @@ impl ControlPinger {
                 }
                 Ok(res)
             }
-            None => Err("no disco pong on direct or DERP path".into()),
+            None => Err(PingError::Timeout),
         }
     }
 
@@ -389,7 +483,7 @@ impl ControlPinger {
     /// `enable_ipv6`.
     async fn self_ip_matching_family(&self, dst: IpAddr) -> Result<IpAddr, String> {
         if dst.is_ipv6() && !self.enable_ipv6 {
-            return Err("no self address matching address family".into());
+            return Err(NO_ADDRESS_OF_FAMILY.into());
         }
         let Some(own) = self.self_node().await? else {
             return Err("no self node".into());
@@ -402,7 +496,7 @@ impl ControlPinger {
             .filter(|p| p.prefix_len() == p.max_prefix_len())
             .map(|p| p.addr())
             .find(|a| a.is_ipv4() == dst.is_ipv4())
-            .ok_or_else(|| "no self address matching address family".into())
+            .ok_or_else(|| NO_ADDRESS_OF_FAMILY.into())
     }
 
     async fn peer_id_for_node(&self, peer: &Node) -> Result<ts_transport::PeerId, String> {
@@ -422,7 +516,7 @@ impl ControlPinger {
         peer: &Node,
         mut res: PingResult,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
         let src = match self.self_ip_matching_family(ip).await {
             Ok(src) => src,
             Err(err) => {
@@ -458,10 +552,7 @@ impl ControlPinger {
             })
             .await
             .map_err(|e| format!("TSMP inject: {e}"))?;
-        let pong = waiter
-            .wait(timeout)
-            .await
-            .ok_or_else(|| "TSMP ping timed out".to_string())?;
+        let pong = waiter.wait(timeout).await.ok_or(PingError::Timeout)?;
         res.latency_seconds = start.elapsed().as_secs_f64();
         res.node_ip = ip.to_string();
         res.node_name = peer.hostname.clone();
@@ -478,7 +569,7 @@ impl ControlPinger {
         peer: &Node,
         mut res: PingResult,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
         let src = match self.self_ip_matching_family(ip).await {
             Ok(src) => src,
             Err(err) => {
@@ -504,14 +595,14 @@ impl ControlPinger {
             .await
             .map_err(|e| format!("ICMP waiter: {e}"))?;
         let packet = ts_dataplane::build_icmp_echo_request(src, ip, id, seq, &payload_token)
-            .ok_or_else(|| "no self address matching address family".to_string())?;
+            .ok_or_else(|| NO_ADDRESS_OF_FAMILY.to_string())?;
         let start = tokio::time::Instant::now();
         dataplane
             .ask(dataplane::InjectOutbound { packet })
             .await
             .map_err(|e| format!("ICMP inject: {e}"))?;
         if !waiter.wait(timeout).await {
-            return Err("ICMP ping timed out".into());
+            return Err(PingError::Timeout);
         }
         res.latency_seconds = start.elapsed().as_secs_f64();
         res.node_ip = ip.to_string();
@@ -529,13 +620,13 @@ impl ControlPinger {
             .ask(control_runner::Ipv4)
             .await
             .map_err(|e| format!("own address: {e}"))?
-            .ok_or_else(|| "no self address matching address family".into())
+            .ok_or_else(|| NO_ADDRESS_OF_FAMILY.into())
     }
 
     /// Go `LocalBackend.Ping` for PeerAPI (`ipn/ipnlocal/local.go:5047-5067,5083-5118`): a `HEAD`
     /// to the peer's PeerAPI base over the tailnet. A failure is reported in the result's `err`,
     /// with the time it took, so control sees it.
-    async fn ping_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<PingResult, String> {
+    async fn ping_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<PingResult, PingError> {
         let start = tokio::time::Instant::now();
         let outcome = self.head_peer_api(ip, timeout).await;
         let mut res = PingResult {
@@ -817,7 +908,10 @@ impl ts_control::Pinger for ControlPinger {
     ) -> core::pin::Pin<
         Box<dyn core::future::Future<Output = Result<PingResult, String>> + Send + 'a>,
     > {
-        Box::pin(ControlPinger::ping(self, ip, ping_type))
+        Box::pin(async move {
+            let res = ControlPinger::ping(self, ip, ping_type).await;
+            res.map_err(|e| e.to_string())
+        })
     }
 }
 
@@ -995,6 +1089,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.err, "peer's node key has expired");
+    }
+
+    /// A ping without a reply says whether anything could be sent, for every ping type alike; an
+    /// address that no peer holds is told from both.
+    #[tokio::test]
+    async fn a_ping_without_a_reply_says_why() {
+        let own = Node {
+            addresses: vec!["192.0.2.100/32".parse().unwrap()],
+            ..peer_node("own", [6; 32], vec![])
+        };
+        let ip: IpAddr = PEER_IP.parse().unwrap();
+        let region = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+        for (derp_region, want) in [
+            (None, PingError::NoPath),
+            (Some(region), PingError::Timeout),
+        ] {
+            let peer = Node {
+                disco_key: Some([9; 32].into()),
+                derp_region,
+                ..peer()
+            };
+            let (mut pinger, _tracker, _dp, _direct) = pinger_with(vec![peer]).await;
+            pinger.test_self_node = Some(own.clone());
+            for ping_type in [PingType::Disco, PingType::Tsmp, PingType::Icmp] {
+                let res = pinger
+                    .ping_with_timeout(ip, ping_type, Duration::from_millis(100))
+                    .await;
+                assert_eq!(res, Err(want.clone()), "{ping_type:?}");
+            }
+            let nobody: IpAddr = "192.0.2.9".parse().unwrap();
+            let res = pinger
+                .ping_with_timeout(nobody, PingType::Icmp, Duration::from_secs(5))
+                .await
+                .expect("an answer");
+            assert_eq!(echo_latency(nobody, res), Err(PingError::NoMatchingPeer));
+        }
+    }
+
+    /// The ICMP latency, or the typed reason behind Go's answer.
+    #[test]
+    fn an_answer_with_an_error_is_not_a_timeout() {
+        let latency = |dst: &str, err: &str| {
+            let res = PingResult {
+                latency_seconds: 0.5,
+                err: err.into(),
+                ..Default::default()
+            };
+            echo_latency(dst.parse().unwrap(), res)
+        };
+        assert_eq!(latency("192.0.2.1", ""), Ok(Duration::from_millis(500)));
+        assert_eq!(
+            latency("2001:db8::1", NO_ADDRESS_OF_FAMILY),
+            Err(PingError::Ipv6Unsupported)
+        );
+        let local = "192.0.2.1 is local Tailscale IP";
+        assert_eq!(
+            latency("192.0.2.1", local),
+            Err(PingError::Other(local.into()))
+        );
     }
 
     /// A route check counts a router that answers only over DERP as reachable, as Go's does

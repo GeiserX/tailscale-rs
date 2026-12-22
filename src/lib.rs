@@ -216,7 +216,6 @@ pub use ts_control::{
 pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_control::{PingResult, PingType};
-pub use ts_netstack_smoltcp::PingError;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// Persistent per-profile client audit log queue and disconnect policy (Go `ipn/auditlog/`).
 #[doc(inline)]
@@ -244,11 +243,11 @@ pub use ts_runtime::{
     BackendState, BindParseError, DeviceState, DnsQueryResult, EngineStatus, ExitNodeSuggestion,
     FileTarget, FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location,
     NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
-    PeerState, PeerTraffic, PeerWireGuardState, PortMapFacets, PortMapProbeResult, PortMapStatus,
-    ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo, RelayServerSession,
-    RelayServerStatus, Severity, Status, StatusNode, TaildropTargetStatus, TailnetStatus,
-    TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError,
-    WhoIs, WhoIsProto,
+    PeerState, PeerTraffic, PeerWireGuardState, PingError, PortMapFacets, PortMapProbeResult,
+    PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo,
+    RelayServerSession, RelayServerStatus, Severity, Status, StatusNode, TaildropTargetStatus,
+    TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode,
+    WatchError, WhoIs, WhoIsProto,
 };
 #[cfg(feature = "tun")]
 #[doc(inline)]
@@ -2423,19 +2422,13 @@ impl Device {
     ///
     /// The echo is injected directly into the dataplane from this device's own tailnet address of
     /// the matching IP family — never a host socket — so it works in both userspace netstack mode
-    /// and TUN mode, and over both IPv4 and IPv6. Returns [`PingError::Ipv6Unsupported`] when
-    /// pinging an IPv6 destination without a local IPv6 tailnet address.
+    /// and TUN mode, and over both IPv4 and IPv6.
+    ///
+    /// The [`PingError`] says why there is no reply. [`ping_typed`](Self::ping_typed) gives the same
+    /// reasons, except that it reports Go's own answers, such as an address that no peer holds, in
+    /// [`PingResult::err`].
     pub async fn ping(&self, dst: IpAddr, timeout: Duration) -> Result<Duration, PingError> {
-        if dst.is_ipv6() && !self.runtime.enable_ipv6() {
-            return Err(PingError::Ipv6Unsupported);
-        }
-        match self.runtime.ping(dst, PingType::Icmp, timeout).await {
-            Ok(res) if res.err.is_empty() => Ok(Duration::from_secs_f64(res.latency_seconds)),
-            Ok(res) if dst.is_ipv6() && res.err == "no self address matching address family" => {
-                Err(PingError::Ipv6Unsupported)
-            }
-            Ok(_) | Err(_) => Err(PingError::Timeout),
-        }
+        self.runtime.ping_icmp(dst, timeout).await
     }
 
     /// The current **direct path** to the peer at tailnet IP `dst`: its confirmed direct UDP
@@ -2464,7 +2457,7 @@ impl Device {
         dst: IpAddr,
         ping_type: PingType,
         timeout: Duration,
-    ) -> Result<PingResult, String> {
+    ) -> Result<PingResult, PingError> {
         self.runtime.ping(dst, ping_type, timeout).await
     }
 
