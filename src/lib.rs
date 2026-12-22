@@ -2909,12 +2909,17 @@ impl Device {
     }
 
     /// `call`, or [`InternalErrorKind::Actor`] when the device stops first or has stopped.
-    async fn until_stop<T>(
+    ///
+    /// Not an `async fn`, for the reason in [`ts_runtime::Runtime::until_stop`].
+    fn until_stop<T>(
         &self,
         call: impl Future<Output = Result<T, Error>>,
-    ) -> Result<T, Error> {
-        let answer = self.runtime.until_stop(call).await;
-        answer.unwrap_or(Err(Error::Internal(InternalErrorKind::Actor)))
+    ) -> impl Future<Output = Result<T, Error>> {
+        let answer = self.runtime.until_stop(call);
+        async move {
+            let answer = answer.await;
+            answer.unwrap_or(Err(Error::Internal(InternalErrorKind::Actor)))
+        }
     }
 
     /// Stop this device now, also while other callers still hold it, for example in an
@@ -3340,6 +3345,20 @@ mod tests {
             wait.poll(&mut cx),
             std::task::Poll::Ready(Err(Error::Internal(InternalErrorKind::BadRequest)))
         ));
+    }
+
+    /// A program holds the future of a send on its own stack, or inside the future of a connection.
+    /// The transfer takes about 64 KiB, so it must not be part of that future. The limit is the size
+    /// from which `clippy::large_futures` warns.
+    #[test]
+    fn send_file_future_leaves_the_transfer_on_the_heap() {
+        fn size<A, F: Future>(_: impl FnOnce(A) -> F) -> usize {
+            size_of::<F>()
+        }
+        let send = size(|(device, peer): (&'static Device, &'static NodeInfo)| {
+            device.send_file(peer, "file", 0, tokio::io::empty())
+        });
+        assert!(send < 16 * 1024, "{send} bytes");
     }
 
     /// `Device::new` checks the experimental opt-in before it validates the config, so this test
