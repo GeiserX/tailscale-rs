@@ -45,8 +45,8 @@ These are features that are currently implemented:
       node, and the DNS proxy of an exit node. Up to version 0.68.0, TUN mode got no answer from any
       of these. On Windows it still gets none
     - Listeners and dials of the program itself in TUN mode: `tcp_listen`, `udp_bind`, `listen_tls`,
-      `tcp_connect`, `dial`, the loopback proxy, SSH and Serve. They share the tailnet addresses with
-      the kernel, see [caveats](caveats.md)
+      `tcp_connect`, `dial`, `query_dns`, the loopback proxy, SSH and Serve. They share the tailnet
+      addresses with the kernel, see [caveats](caveats.md)
     - Tailscale Serve: `Proxy`, `Text`, `TcpForward`, plus HTTP `Path` (path-prefix mux) and
       `Redirect` (HTTP 3xx) handlers; all TLS-terminating targets are validated and dispatched
       fail-closed (unmatched path → 404, backend dial failure → drop)

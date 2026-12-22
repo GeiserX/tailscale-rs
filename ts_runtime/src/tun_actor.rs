@@ -30,6 +30,7 @@ use std::{
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
+    reply::DelegatedReply,
 };
 use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
 use tokio::{sync::watch, task::JoinSet};
@@ -50,8 +51,8 @@ use crate::{
     env::Env,
     failure::{FailureTx, publish_failure},
     magic_dns::{
-        ClientTransport, Decision, DnsView, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, RecursivePlan,
-        check_response_size_and_set_tc, decide, truncated_response,
+        ClientTransport, Decision, DnsQueryResult, DnsView, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, Queries,
+        Query, RecursivePlan, check_response_size_and_set_tc, decide, truncated_response,
     },
     overlay_dialer::{OverlayDialer, TunDialer},
     peer_tracker::{MapInstalled, PeerState},
@@ -194,6 +195,9 @@ pub struct TunActor {
     /// reads it fresh for every intercepted query; `exit_doh` is populated from the active exit
     /// peer (see [`DnsView::refresh_exit`]) so recursive / exit-node-DoH forwarding works in TUN mode.
     dns_view: watch::Sender<Arc<DnsView>>,
+
+    /// The DNS questions of this process.
+    queries: Queries,
 
     /// Optional deterministic LAN-subnet scan result for unit tests, bypassing `getifaddrs`.
     #[cfg(test)]
@@ -2583,6 +2587,7 @@ impl kameo::Actor for TunActor {
             withdrawal_cleanup_attempt: 0,
             withdrawal_cleanup_gen: 0,
             dns_view,
+            queries: Queries::default(),
             #[cfg(test)]
             lan_subnets_override: None,
         })
@@ -2668,7 +2673,28 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
     }
 }
 
+/// A DNS question of this process, answered as the UP pump answers the programs of the host.
+impl Message<Query> for TunActor {
+    type Reply = DelegatedReply<DnsQueryResult>;
+
+    async fn handle(&mut self, query: Query, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        let channel = self.dns_channel();
+        self.queries
+            .answer(query, self.dns_view.subscribe(), channel, ctx)
+    }
+}
+
 impl TunActor {
+    /// Forwards the questions of the MagicDNS responders. Not through the forwarder's netstack: it
+    /// has none of the node's addresses, and the replies come here. Nothing is sent before the
+    /// device is up.
+    fn dns_channel(&self) -> OverlayDialer {
+        OverlayDialer::Tun(TunDialer {
+            iface: self.env.tun_iface.subscribe(),
+            view: self.dns_view.subscribe(),
+        })
+    }
+
     /// Take in the settings of a map, the peers it left installed, or both, and bring the MagicDNS
     /// view and the host in line with them. The first map with a self node builds the device.
     async fn take_in(
@@ -2769,12 +2795,7 @@ impl TunActor {
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
         let dns_view_rx = self.dns_view.subscribe();
-        // Forwards the questions of the MagicDNS responders. Not through the forwarder's netstack:
-        // it has none of the node's addresses, and the replies come here.
-        let dns_channel = OverlayDialer::Tun(TunDialer {
-            iface: self.env.tun_iface.subscribe(),
-            view: self.dns_view.subscribe(),
-        });
+        let dns_channel = self.dns_channel();
         // Stand up the service netstack that terminates quad-100 TCP/53 (DNS over TCP), and take
         // the pipe the UP pump injects those segments into. Built before the pump is spawned so the
         // listener is already accepting when the first SYN arrives.

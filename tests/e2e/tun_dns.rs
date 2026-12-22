@@ -16,8 +16,9 @@ use tokio::{
 use ts_test_util::{in_new_netns, sh};
 
 use crate::{
-    nodes::{Net, sees_peer},
+    nodes::{Net, round_trip, sees_peer},
     tun::{NAME, prints, tun_config},
+    within,
 };
 
 /// MagicDNS, as every program on the machine asks it.
@@ -81,19 +82,19 @@ async fn serve_stream(mut stream: impl AsyncRead + AsyncWrite + Unpin, ip: Ipv4A
     }
 }
 
-/// A name server on a tailnet address of `device`, which has a netstack.
-async fn serve_on_tailnet(device: &Arc<Device>, ip: IpAddr) {
+/// A name server on a tailnet address of `device`, which has a netstack. It answers `with`.
+async fn serve_on_tailnet(device: &Arc<Device>, ip: IpAddr, with: Ipv4Addr) {
     let addr = SocketAddr::new(ip, 53);
     let udp = device.udp_bind(addr).await.unwrap();
     tokio::spawn(async move {
         while let Ok((from, query)) = udp.recv_from_bytes().await {
-            udp.send_to(from, &answer(&query, FROM_PEER)).await.ok();
+            udp.send_to(from, &answer(&query, with)).await.ok();
         }
     });
     let tcp = device.tcp_listen(addr).await.unwrap();
     tokio::spawn(async move {
         while let Ok(stream) = tcp.accept().await {
-            tokio::spawn(serve_stream(stream, FROM_PEER));
+            tokio::spawn(serve_stream(stream, with));
         }
     });
 }
@@ -179,6 +180,35 @@ async fn check(what: &str, name: &str, expected: Ipv4Addr) -> Vec<String> {
     udp.into_iter().chain(tcp).collect()
 }
 
+/// Let the program itself ask for `name` until the answer is `expected`, for a while. Gives the
+/// failure.
+async fn check_program(tun: &Device, what: &str, name: &str, expected: Ipv4Addr) -> Option<String> {
+    let end = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let got = tun.query_dns(name, 1).await.unwrap();
+        if got.first_address(name, 1) == Some(expected.into()) {
+            eprintln!("{what} for the program: ok");
+            return None;
+        }
+        if tokio::time::Instant::now() > end {
+            return Some(format!("{what} for the program: {got:?}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The program dials `name`, which only a name server in the tailnet knows.
+async fn dials_by_name(tun: &Device, peer: &Device, name: &str) {
+    let ip = peer.ipv4_addr().await.unwrap();
+    let listener = peer.tcp_listen((ip, 80).into()).await.unwrap();
+    let addr = format!("{name}:80");
+    let (client, server) = within("a dial by name", async {
+        tokio::join!(tun.dial_tcp(&addr), listener.accept())
+    })
+    .await;
+    round_trip(&mut client.unwrap(), &mut server.unwrap(), b"by name").await;
+}
+
 /// In namespaces of its own: an exit node takes the traffic of the whole machine, and the settings
 /// for the system resolver must not reach the real one.
 #[tokio::test(flavor = "multi_thread")]
@@ -219,8 +249,9 @@ async fn root_a_tun_device_asks_name_servers_in_the_tailnet() {
     let peer = Arc::new(net.join_with(peer).await);
     let v4 = IpAddr::from(peer.ipv4_addr().await.unwrap());
     let v6 = IpAddr::from(peer.ipv6_addr().await.unwrap());
-    serve_on_tailnet(&peer, v4).await;
-    serve_on_tailnet(&peer, v6).await;
+    let peer_v4 = peer.ipv4_addr().await.unwrap();
+    serve_on_tailnet(&peer, v4, FROM_PEER).await;
+    serve_on_tailnet(&peer, v6, peer_v4).await;
     net.control.set_routes("peer", &[&format!("{BEHIND}/32")]);
     let dns = json!({
         "Resolvers": [{ "Addr": BEHIND.to_string() }],
@@ -244,10 +275,10 @@ async fn root_a_tun_device_asks_name_servers_in_the_tailnet() {
     prints("ip route show table 52", &BEHIND.to_string()).await;
 
     // The programs of this machine reach the name servers in the tailnet by themselves.
-    for server in [v4, v6] {
+    for (server, answer) in [(v4, FROM_PEER), (v6, peer_v4)] {
         for over in [Over::Udp, Over::Tcp] {
             let got = ask((server, 53).into(), "a.test", over).await;
-            assert_eq!(got, Ok(FROM_PEER), "{server} over {over:?}");
+            assert_eq!(got, Ok(answer), "{server} over {over:?}");
         }
     }
 
@@ -263,13 +294,25 @@ async fn root_a_tun_device_asks_name_servers_in_the_tailnet() {
 
     let mut failures = Vec::new();
     // MagicDNS itself works.
-    let peer_v4 = peer.ipv4_addr().await.unwrap();
     failures.extend(check("a node's name", "peer.example.ts.net", peer_v4).await);
     failures.extend(check("a route to an IPv4 address", "a.four.test", FROM_PEER).await);
-    failures.extend(check("a route to an IPv6 address", "a.six.test", FROM_PEER).await);
+    failures.extend(check("a route to an IPv6 address", "a.six.test", peer_v4).await);
     failures.extend(check("an own IPv4 address", "a.own-four.test", FROM_SELF).await);
     failures.extend(check("an own IPv6 address", "a.own-six.test", FROM_SELF).await);
     failures.extend(check("behind a subnet route", "one.example.org", FROM_BEHIND).await);
+    // The program of the node gets the same answers, and can dial by them.
+    for (what, name, expected) in [
+        ("a node's name", "peer.example.ts.net", peer_v4),
+        ("a route to an IPv4 address", "a.four.test", FROM_PEER),
+        ("a route to an IPv6 address", "a.six.test", peer_v4),
+        ("an own IPv4 address", "a.own-four.test", FROM_SELF),
+        ("behind a subnet route", "one.example.org", FROM_BEHIND),
+    ] {
+        failures.extend(check_program(&tun, what, name, expected).await);
+    }
+    if failures.is_empty() {
+        dials_by_name(&tun, &peer, "b.six.test").await;
+    }
 
     // Now the peer is the exit node, first without and then with its PeerAPI.
     net.control.hand_out_services(false);
@@ -279,7 +322,9 @@ async fn root_a_tun_device_asks_name_servers_in_the_tailnet() {
     prints("ip route get 203.0.113.9", NAME).await;
     failures.extend(check("behind the exit node", "two.example.org", FROM_BEHIND).await);
     net.control.hand_out_services(true);
-    failures.extend(check("the exit node's own DNS", "three.example.org", FROM_EXIT).await);
+    let what = "the exit node's own DNS";
+    failures.extend(check(what, "three.example.org", FROM_EXIT).await);
+    failures.extend(check_program(&tun, what, "three.example.org", FROM_EXIT).await);
 
     assert!(tun.shutdown(None).await);
     assert!(failures.is_empty(), "{failures:#?}");
