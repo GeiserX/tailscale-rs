@@ -52,7 +52,7 @@ not a facade, and would discard the fork's typed values. So the design draws a d
   can iterate against `Device`/`Config` in-tree with no versioning surface. Extracting a
   `tailscale-tsnet` crate later is a pure re-export move if ever wanted (see §12).
 - **Not** an engine change. Where Go exposes a knob the engine doesn't yet thread (e.g.
-  `FunnelTLSConfig`), the facade surfaces the option and documents the gap rather than faking it.
+  the TLS and PROXY-protocol service modes), the facade documents the gap rather than faking it.
 
 ---
 
@@ -325,7 +325,7 @@ The Rust-idiomatic collapse of variadic options is one options value with Go-nam
 #[derive(Default)]
 pub struct FunnelOptions {
     pub funnel_only: bool,             // Go FunnelOnly()
-    pub tls: Option<crate::TlsAcceptor>, // Go FunnelTLSConfig(conf) — see gap below
+    pub tls: Option<crate::TlsAcceptor>, // Go FunnelTLSConfig(conf)
 }
 impl FunnelOptions {
     pub fn funnel_only() -> Self { /* funnel_only = true */ }
@@ -336,12 +336,9 @@ impl From<FunnelOptions> for ts_control::FunnelOptions { /* funnel_only passthro
 
 - **`funnel_only`** maps straight to the engine's existing `ts_control::FunnelOptions { funnel_only }`
   (`ts_control/src/serve.rs:287`).
-- **`FunnelTLSConfig` is a designed-over engine gap.** The engine's `Device::listen_funnel`
-  (`lib.rs:1874`) always builds its own acceptor from the node's `*.ts.net` cert and currently
-  ignores `opts` for TLS. The facade therefore accepts `tls` for **surface stability**, `warn!`s if
-  set, and documents the exact engine change needed to honor it (thread the acceptor into
-  `FunnelManager::new`). This matches how the engine already treats `funnel_only` as partly a no-op on
-  the relay-fed ingress path — the facade is faithful about it rather than silently dropping it.
+- **`FunnelTLSConfig`** goes to the engine as its own argument: with `tls` set, the facade calls
+  `Device::listen_funnel_with_tls`, which skips the node's `*.ts.net` certificate and terminates
+  public and tailnet connections with the given acceptor. The access gate is unchanged.
 - **Shape delta to document:** Go's `ListenFunnel(net, addr, opts…)` returns a `net.Listener`; the
   fork returns a [`FunnelAcceptedReceiver`] and takes a [`ServeConfig`] (MagicDNS name + port +
   target) instead of a bare `addr`. The facade forwards the fork's shape directly. A future
@@ -533,7 +530,6 @@ Each is documented at its call site; none blocks the facade shape.
 
 | Item | Where | Parity ref |
 |---|---|---|
-| Thread `FunnelTLSConfig` acceptor into `Device::listen_funnel` | `FunnelOptions::tls` warns until then | §9 |
 | `ServiceMode` `TerminateTLS` / `HTTPS` / `PROXYProtocol*` / `AcceptAppCaps` | enum gains fields; re-export follows | §10, matrix §3 |
 | Prefs + netmap persistence (full Go `Store` semantics) | `StateStore` KV already shaped for it | §8, matrix §5.3 |
 | ~~`localAPICred` + in-process LocalAPI HTTP on loopback~~ **(done, §11)** — both creds + a live LocalAPI server now ship; only the single-listener mux remains a delta | resolved | §11, `tsr-ask7` |
