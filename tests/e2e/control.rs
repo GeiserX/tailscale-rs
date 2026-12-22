@@ -48,6 +48,8 @@ pub struct Node {
     disco: Value,
     endpoints: Value,
     home_derp: u64,
+    user: u64,
+    tags: Vec<String>,
     ipv6: Option<Ipv6Addr>,
     /// The prefixes it routes for others.
     routes: Vec<String>,
@@ -73,7 +75,8 @@ impl Node {
             "ID": self.id,
             "StableID": format!("n{}", self.id),
             "Name": format!("{}.example.ts.net.", self.name),
-            "User": 1,
+            "User": self.user,
+            "Tags": self.tags,
             "Key": self.key,
             "Machine": self.machine,
             "DiscoKey": self.disco,
@@ -81,6 +84,7 @@ impl Node {
             "AllowedIPs": allowed,
             // MagicDNS then gives the IPv6 address of a node too.
             "CapMap": { "magicdns-aaaa": null },
+            "PrimaryRoutes": self.routes,
             "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
             "HomeDERP": self.home_derp,
             "Created": "2026-01-01T00:00:00Z",
@@ -236,6 +240,26 @@ impl Control {
         self.inner.change_node(name, |n| n.routes = routes);
     }
 
+    /// Make `user` the owner of the node named `name`, and give the node these tags. Control sends
+    /// a profile for user 1, `user@example.com`, for user 2, `tagged-devices`, and for user 4, with
+    /// an empty login name.
+    pub fn set_owner(&self, name: &str, user: u64, tags: &[&str]) {
+        self.inner.change(|s| {
+            let node = s.nodes.values_mut().find(|n| n.name == name);
+            let node = node.expect("a registered node");
+            node.user = user;
+            node.tags = tags.iter().map(ToString::to_string).collect();
+        });
+    }
+
+    /// Give the node named `name` the subnet route `route`.
+    pub fn set_route(&self, name: &str, route: &str) {
+        self.inner.change(|s| {
+            let node = s.nodes.values_mut().find(|n| n.name == name);
+            node.expect("a registered node").routes = vec![route.to_owned()];
+        });
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -275,6 +299,8 @@ impl State {
                 endpoints: Value::Null,
                 home_derp: 0,
                 ipv6: Some(ipv6(id)),
+                user: 1,
+                tags: Vec::new(),
                 routes: Vec::new(),
             });
     }
@@ -487,7 +513,11 @@ impl Inner {
                 "SrcIPs": ["*"],
                 "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],
             }],
-            "UserProfiles": [{ "ID": 1, "LoginName": "user@example.com", "DisplayName": "User" }],
+            "UserProfiles": [
+                { "ID": 1, "LoginName": "user@example.com", "DisplayName": "User" },
+                { "ID": 2, "LoginName": "tagged-devices", "DisplayName": "Tagged Devices" },
+                { "ID": 4, "LoginName": "", "DisplayName": "Nameless" },
+            ],
             "SSHPolicy": s.ssh_policy,
         })
     }
