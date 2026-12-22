@@ -16,7 +16,9 @@ defmodule TsElixir.MixProject do
       source_url: @source_url,
       homepage_url: @source_url,
       docs: docs(),
-      package: package()
+      package: package(),
+      # The test helpers call ExUnit.
+      dialyzer: [plt_add_apps: [:ex_unit]]
     ]
   end
 
