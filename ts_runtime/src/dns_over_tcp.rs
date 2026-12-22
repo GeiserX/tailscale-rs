@@ -46,7 +46,7 @@ use tokio::{
 
 use crate::magic_dns::{
     ClientTransport, Decision, DnsView, RecursivePlan, check_response_size_and_set_tc, decide,
-    forward_plan, forward_query,
+    forward_plan_with_encrypted,
 };
 
 /// How a query is answered: at once, or by a forward that has to wait on an upstream.
@@ -81,23 +81,28 @@ fn overlay_resolver(
             )),
             Decision::Forward {
                 upstreams,
+                scheduled,
                 query,
                 servfail,
                 recursive,
             } => {
                 let channel = channel.clone();
                 Answer::Pending(Box::pin(async move {
-                    match forward_plan(&view, upstreams, recursive) {
+                    let (plan, scheduled) =
+                        forward_plan_with_encrypted(&view, upstreams, scheduled, recursive);
+                    match plan {
                         RecursivePlan::Udp(upstreams) => {
-                            forward_query(
+                            let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
                                 &channel,
+                                &scheduled,
                                 &upstreams,
                                 &query,
                                 servfail,
                                 ClientTransport::Tcp,
                                 view.upstream_tcp_retry(),
                             )
-                            .await
+                            .await;
+                            resp
                         }
                         RecursivePlan::Doh(doh_addr) => {
                             crate::peerapi_doh::forward_doh(
@@ -506,6 +511,8 @@ mod tests {
             peers: Some(Arc::new(db)),
             self_node: None,
             exit_doh: None,
+            exit_node_id: None,
+            accept_routes: false,
             enable_ipv6: false,
             accept_dns: true,
         }

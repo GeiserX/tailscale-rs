@@ -30,6 +30,7 @@ mod derp_latency;
 /// ([`RegistrationError`]).
 pub mod device_state;
 mod direct;
+mod dns_forward_encrypted;
 /// DNS over TCP for the MagicDNS service IP: the transport a stub resolver retries on when a UDP
 /// answer comes back truncated. Only the TUN application data path serves it today, so it is
 /// compiled with `tun`.
@@ -3299,10 +3300,26 @@ mod c2n_state {
     /// Project [`ts_control::DnsConfig`] to Go's `tailcfg.DNSConfig` JSON shape.
     fn dns_to_go_json(dns: &ts_control::DnsConfig) -> serde_json::Value {
         let resolver_json = |r: &ts_control::DnsResolver| {
-            serde_json::json!({
-                "Addr": r.udp_addr().to_string(),
+            let (addr, bootstrap) = match &r.transport {
+                ts_control::ResolverTransport::Udp(addr) => (addr.to_string(), &[][..]),
+                ts_control::ResolverTransport::Http(url) => (url.clone(), &[][..]),
+                ts_control::ResolverTransport::Doh {
+                    url,
+                    bootstrap_resolution,
+                }
+                | ts_control::ResolverTransport::Dot {
+                    url,
+                    bootstrap_resolution,
+                } => (url.clone(), bootstrap_resolution.as_slice()),
+            };
+            let mut v = serde_json::json!({
+                "Addr": addr,
                 "UseWithExitNode": r.use_with_exit_node,
-            })
+            });
+            if !bootstrap.is_empty() {
+                v["BootstrapResolution"] = serde_json::json!(bootstrap);
+            }
+            v
         };
         let resolvers = if dns.resolvers.is_empty() {
             serde_json::Value::Null
