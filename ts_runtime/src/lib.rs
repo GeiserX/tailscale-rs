@@ -765,19 +765,20 @@ impl Runtime {
         // `LocalBackend` as `controlclient.Options.Pinger`, `ipn/ipnlocal/local.go:3464`). An
         // embedder's own pinger wins. The control runner is set once it exists.
         let pinger_control = Arc::new(std::sync::OnceLock::new());
+        let pinger = control_pinger::ControlPinger {
+            peer_tracker: peer_tracker.downgrade(),
+            dataplane: dataplane.downgrade(),
+            direct: direct.downgrade(),
+            multiderp: multiderp.downgrade(),
+            netstack: netstack.clone(),
+            control: pinger_control.clone(),
+            enable_ipv6: env.enable_ipv6,
+            tun_iface: env.tun_iface.subscribe(),
+            #[cfg(test)]
+            test_self_node: None,
+        };
         if config.pinger.is_none() {
-            config.pinger = Some(Arc::new(control_pinger::ControlPinger {
-                peer_tracker: peer_tracker.downgrade(),
-                dataplane: dataplane.downgrade(),
-                direct: direct.downgrade(),
-                multiderp: multiderp.downgrade(),
-                netstack: netstack.clone(),
-                control: pinger_control.clone(),
-                enable_ipv6: env.enable_ipv6,
-                tun_iface: env.tun_iface.subscribe(),
-                #[cfg(test)]
-                test_self_node: None,
-            }));
+            config.pinger = Some(Arc::new(pinger.clone()));
         }
 
         // Install the runtime c2n debug state adapter (`/debug/prefs`, `/debug/component-logging`,
@@ -848,8 +849,7 @@ impl Runtime {
             Ok(netmap_rx) => Some(tokio::spawn(routecheck_loop(
                 control.downgrade(),
                 peer_tracker.downgrade(),
-                dataplane.downgrade(),
-                direct.downgrade(),
+                pinger,
                 route_check.clone(),
                 netmap_rx,
                 std::env::var(routecheck::FORCE_ENV).ok(),
@@ -2126,9 +2126,16 @@ impl Runtime {
         ping_type: ts_control::PingType,
         timeout: Duration,
     ) -> Result<ts_control::PingResult, String> {
+        self.pinger()
+            .ping_with_timeout(dst, ping_type, timeout)
+            .await
+    }
+
+    /// A pinger over this runtime's actors.
+    fn pinger(&self) -> control_pinger::ControlPinger {
         let control = Arc::new(std::sync::OnceLock::new());
         drop(control.set(self.control.downgrade()));
-        let pinger = control_pinger::ControlPinger {
+        control_pinger::ControlPinger {
             peer_tracker: self.peer_tracker.clone(),
             dataplane: self.dataplane.downgrade(),
             direct: self.direct.downgrade(),
@@ -2139,8 +2146,7 @@ impl Runtime {
             tun_iface: self.env.tun_iface.subscribe(),
             #[cfg(test)]
             test_self_node: None,
-        };
-        pinger.ping_with_timeout(dst, ping_type, timeout).await
+        }
     }
 
     /// Send a disco ping to the peer holding tailnet IP `dst` **now** and await the pong, returning
@@ -2208,20 +2214,9 @@ impl Runtime {
             })?
             .ask(peer_tracker::AllPeers)
             .await?;
-        let control = self.control.downgrade();
-        let tracker = self.peer_tracker.clone();
-        let dataplane = self.dataplane.downgrade();
-        let direct = self.direct.downgrade();
-        let report = routecheck::probe(&self_node, &peers, |ip| {
-            let (control, tracker, dataplane, direct) = (
-                control.clone(),
-                tracker.clone(),
-                dataplane.clone(),
-                direct.clone(),
-            );
-            async move { ping_answers(&control, &tracker, &dataplane, &direct, ip, timeout).await }
-        })
-        .await;
+        let pinger = self.pinger();
+        let report =
+            routecheck::probe(&self_node, &peers, |ip| pinger.clone().answers(ip, timeout)).await;
         Ok(report.map(|r| self.route_check.store(r)))
     }
 
@@ -2931,25 +2926,6 @@ async fn ping_disco(
     })
 }
 
-/// Whether a disco ping to `ip` is answered within `timeout`: Go's routecheck pinger
-/// (`net/routecheck/probe.go`). A gone actor or a send error reads as unanswered.
-async fn ping_answers(
-    control: &WeakActorRef<ControlRunner>,
-    peer_tracker: &WeakActorRef<PeerTracker>,
-    dataplane: &WeakActorRef<dataplane::DataplaneActor>,
-    direct: &WeakActorRef<DirectManager>,
-    ip: core::net::IpAddr,
-    timeout: Duration,
-) -> bool {
-    let Some(direct) = direct.upgrade() else {
-        return false;
-    };
-    matches!(
-        ping_disco(control, peer_tracker, dataplane, &direct, ip, timeout).await,
-        Ok(Some(_))
-    )
-}
-
 /// The background routecheck refresh (Go `routecheck.Client.Start` with the `RouterTracker`
 /// triggers, `net/routecheck/routecheck.go`, `feature/routecheck/routertracker.go`). On every
 /// netmap peer change, while routecheck is enabled: seed a report from control's online flags if
@@ -2957,8 +2933,7 @@ async fn ping_answers(
 async fn routecheck_loop(
     control: WeakActorRef<ControlRunner>,
     peer_tracker: WeakActorRef<PeerTracker>,
-    dataplane: WeakActorRef<dataplane::DataplaneActor>,
-    direct: WeakActorRef<DirectManager>,
+    pinger: control_pinger::ControlPinger,
     cache: Arc<routecheck::RouteCheck>,
     mut netmap_rx: watch::Receiver<Vec<status::StatusNode>>,
     force: Option<String>,
@@ -2989,23 +2964,9 @@ async fn routecheck_loop(
             continue;
         }
         let report = routecheck::probe(&self_node, &peers, |ip| {
-            let (control, tracker, dataplane, direct) = (
-                control.downgrade(),
-                peer_tracker.clone(),
-                dataplane.clone(),
-                direct.clone(),
-            );
-            async move {
-                ping_answers(
-                    &control,
-                    &tracker,
-                    &dataplane,
-                    &direct,
-                    ip,
-                    routecheck::DEFAULT_PROBE_TIMEOUT,
-                )
-                .await
-            }
+            pinger
+                .clone()
+                .answers(ip, routecheck::DEFAULT_PROBE_TIMEOUT)
         })
         .await;
         if let Some(report) = report {

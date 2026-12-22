@@ -29,6 +29,7 @@ const MAX_PEERAPI_HEAD: usize = 8 * 1024;
 
 /// Runs control's pings against the live runtime. Every actor is held weakly: the pinger lives in
 /// the control runner's config, so a strong reference would keep the actors alive past shutdown.
+#[derive(Clone)]
 pub(crate) struct ControlPinger {
     pub(crate) peer_tracker: WeakActorRef<PeerTracker>,
     pub(crate) dataplane: WeakActorRef<DataplaneActor>,
@@ -171,6 +172,16 @@ impl ControlPinger {
         })
         .await
         .map_err(|_| "ping timed out".to_string())?
+    }
+
+    /// Whether a disco ping to `ip` gets a pong within `timeout`, over a direct path, a peer relay
+    /// or DERP: what a route check needs to know (Go v1.106.0 `net/routecheck/probe.go:127`, which
+    /// pings through `LocalBackend.Ping` too). A ping that was answered here without reaching the
+    /// peer, such as one to an expired peer, is not a pong. Go counts such an answer.
+    pub(crate) async fn answers(self, ip: IpAddr, timeout: Duration) -> bool {
+        self.ping_with_timeout(ip, PingType::Disco, timeout)
+            .await
+            .is_ok_and(|res| res.err.is_empty())
     }
 
     async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, String> {
@@ -984,6 +995,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.err, "peer's node key has expired");
+    }
+
+    /// A route check counts a router that answers only over DERP as reachable, as Go's does
+    /// (v1.106.0 `net/routecheck/probe.go:127`). A router that no ping can reach stays out.
+    #[tokio::test]
+    async fn a_route_check_counts_a_router_that_answers_only_over_derp() {
+        let (mut pinger, tracker, _dp, direct) = pinger_with(vec![]).await;
+        let mut own = peer_node("self", [1; 32], vec![]);
+        own.id = 1;
+        own.addresses = vec!["100.64.0.1/32".parse().unwrap()];
+        pinger.test_self_node = Some(own.clone());
+
+        let region = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+        let disco = ts_keys::DiscoPrivateKey::random();
+        let router = |id: u8, disco_key| {
+            let mut n = peer_node(
+                &format!("router{id}"),
+                ts_keys::NodePrivateKey::random().public_key().to_bytes(),
+                vec![],
+            );
+            n.id = id.into();
+            n.tailnet_address.ipv4 = format!("100.64.0.{id}/32").parse().unwrap();
+            n.tailnet_address.ipv6 = format!("fd7a::{id}/128").parse().unwrap();
+            n.addresses = vec![n.tailnet_address.ipv4.into()];
+            n.accepted_routes = vec![n.addresses[0], "10.0.0.0/24".parse().unwrap()];
+            n.disco_key = disco_key;
+            n.derp_region = Some(region);
+            n
+        };
+        let relayed = router(2, Some(disco.public_key()));
+        let peers = vec![relayed.clone(), router(3, None)];
+
+        // The direct manager has started, so it hears of the peers.
+        let sock = direct.ask(direct::SockHandle).await.unwrap().unwrap();
+        let map = ts_control::FoldedMap {
+            peers: Arc::new(peers.iter().map(|p| (p.id, Arc::new(p.clone()))).collect()),
+            ..Default::default()
+        };
+        let opening = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+
+        let multiderp = pinger.multiderp.upgrade().unwrap();
+        multiderp
+            .ask(multiderp::test_support::derp_update(&[1]))
+            .await
+            .unwrap();
+        let (mut over_derp,) = multiderp
+            .ask(multiderp::test_support::TapDisco(region))
+            .await
+            .unwrap();
+
+        // The router: it answers each ping that comes over DERP with a pong over DERP.
+        let router_sock =
+            ts_magicsock::MagicSock::bind("127.0.0.1:0".parse().unwrap(), disco, relayed.node_key)
+                .await
+                .unwrap()
+                .with_binding_verifier(Arc::new(|_, _| true));
+        let answer = async {
+            let (to, frames) = over_derp.recv().await.unwrap();
+            assert_eq!(to, relayed.node_key);
+            let mut ping = frames.into_iter().next().unwrap();
+            let from = |node_key| ts_magicsock::DerpSource {
+                node_key,
+                region_id: 1,
+            };
+            let ts_magicsock::RelayedDisco::Reply { frame, .. } = router_sock
+                .handle_relayed_disco(&mut ping, from(own.node_key))
+                .await
+            else {
+                panic!("the router answers a ping");
+            };
+            // Until the direct manager has the peers it refuses the pong, so send it again.
+            loop {
+                sock.handle_relayed_disco(&mut frame.clone(), from(relayed.node_key))
+                    .await;
+                tokio::task::yield_now().await;
+            }
+        };
+        let probe = crate::routecheck::probe(&own, &peers, |ip| {
+            pinger.clone().answers(ip, Duration::from_secs(10))
+        });
+        let report = tokio::select! {
+            report = probe => report.unwrap(),
+            () = answer => unreachable!("answers until the probe ends"),
+        };
+        let ids: Vec<_> = report.reachable.iter().map(|r| r.node_id).collect();
+        assert_eq!(ids, [2], "only the router that answered over DERP");
+        assert!(sock.best_addr(&relayed.disco_key.unwrap()).is_none());
     }
 
     /// When no self node is available (control runner not attached), TSMP ping reports the error
