@@ -414,7 +414,7 @@ pub struct MagicSock {
     /// current conn, a write during the gap waits on the lock and goes out of the new conn
     /// (`rebinding_conn.go`). A `tokio::net::UdpSocket` cannot be closed while a clone is parked
     /// on it, so instead the channel's change wakes the parked receive, which lets its clone go,
-    /// and [`sock`](Self::sock) waits for the new socket to be published. Datagrams that arrive in
+    /// and [`sock_with_gen`](Self::sock_with_gen) waits for the new socket to be published. Datagrams that arrive in
     /// the gap are lost, as in Go.
     sock: tokio::sync::watch::Sender<Option<BoundSocket>>,
     /// Monotonic generation of the current bound socket (starts at 1; incremented on each
@@ -730,7 +730,7 @@ impl MagicSock {
         })
     }
 
-    /// The current underlay socket. Clones the `Arc` out of the watch channel, so a concurrent
+    /// The current underlay socket and its generation. Clones the `Arc` out of the watch channel, so a concurrent
     /// [`rebind`](Self::rebind) swaps the socket for *subsequent* calls while an in-progress send
     /// keeps using the socket it already cloned. A parked receive does not keep it:
     /// [`fill_receive`](Self::fill_receive) also watches the channel and lets go when it changes.
@@ -741,16 +741,18 @@ impl MagicSock {
     /// the lock). After a rebind that could bind nothing at all this waits for the next rebind to
     /// publish a socket, as Go parks its receive funcs on a conn that blocks forever "for a future
     /// in which we get a link change and we can try binding again".
-    async fn sock(&self) -> Arc<UdpSocket> {
-        self.sock_with_gen().await.udp
-    }
-
     async fn sock_with_gen(&self) -> BoundSocket {
         let mut rx = self.sock.subscribe();
         Self::bound_socket(&mut rx).await
     }
 
-    /// [`sock`](Self::sock) through a receiver the caller keeps, so the receiver has seen the
+    /// The current underlay socket alone. Test-only: production sends need the generation too.
+    #[cfg(test)]
+    async fn sock(&self) -> Arc<UdpSocket> {
+        self.sock_with_gen().await.udp
+    }
+
+    /// [`sock_with_gen`](Self::sock_with_gen) through a receiver the caller keeps, so the receiver has seen the
     /// socket it returns and `changed()` on it fires only for the next swap.
     async fn bound_socket(
         rx: &mut tokio::sync::watch::Receiver<Option<BoundSocket>>,
@@ -785,17 +787,26 @@ impl MagicSock {
         *lock(&self.injected_write_error) = err;
     }
 
+    /// Publish a rebind request for an error on socket `generation`. The generation is checked
+    /// again under the channel's lock, so a notifier that passed the first check and then paused
+    /// cannot overwrite a newer socket's request with its stale one.
     fn raise_rebind_wanted(&self, reason: &'static str, generation: u64) {
         if self.sock_gen.load(Ordering::Acquire) != generation {
             return;
         }
-        self.rebind_wanted.send_modify(|slot| {
+        self.rebind_wanted.send_if_modified(|slot| {
+            if self.sock_gen.load(Ordering::Acquire) != generation
+                || slot.is_some_and(|r| r.generation > generation)
+            {
+                return false;
+            }
             let seq = slot.map_or(1, |r| r.seq.wrapping_add(1));
             *slot = Some(RebindRequest {
                 seq,
                 generation,
                 reason,
             });
+            true
         });
     }
 
@@ -3678,7 +3689,30 @@ impl MagicSock {
         }
 
         let req = crate::stun::encode_binding_request(tx_id);
-        self.sock().await.send_to(&req, server).await?;
+        let BoundSocket {
+            udp: sock,
+            generation,
+        } = self.sock_with_gen().await;
+        #[cfg(any(test, feature = "test-util"))]
+        let injected = lock(&self.injected_write_error).map(std::io::Error::from);
+        #[cfg(not(any(test, feature = "test-util")))]
+        let injected: Option<std::io::Error> = None;
+        let sent = match injected {
+            Some(err) => Err(err),
+            None => sock.send_to(&req, server).await.map(drop),
+        };
+        if let Err(e) = sent {
+            // A write error that a rebind heals takes the same recovery path as the disco and
+            // WireGuard writes (`send_udp`; Go `maybeRebindOnWriteError`,
+            // `wgengine/magicsock/magicsock.go:1621,1640,1668-1674`). Go's netcheck write
+            // (`sendUDPNetcheck`, `:1706-1718`) skips it, but on an idle node a STUN probe can be
+            // the only write that sees the dead socket, so recovering here loses nothing and the
+            // rebind stays throttled. Drop our socket clone first so the rebind never waits on it.
+            drop(sock);
+            lock(&self.stun_in_flight).remove(&tx_id);
+            self.note_write_error(&e, generation);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -11899,6 +11933,71 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A STUN write that fails with an error a rebind heals asks for the rebind like any other
+    /// write, for the current socket generation, and leaves no transaction in flight. The
+    /// TCP-443-only refusal stays its own error and asks for nothing.
+    #[tokio::test]
+    async fn a_failed_stun_write_asks_for_a_rebind() {
+        let sock = MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let mut rx = sock.subscribe_rebind_wanted();
+        let server: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::HostUnreachable));
+        assert!(sock.send_stun_request(server).await.is_err());
+        assert!(
+            !rx.has_changed().unwrap(),
+            "EHOSTUNREACH is not healed by a rebind"
+        );
+
+        sock.set_injected_write_error_for_test(Some(std::io::ErrorKind::BrokenPipe));
+        assert!(sock.send_stun_request(server).await.is_err());
+        let req = rx.borrow_and_update().expect("a rebind is requested");
+        assert_eq!((req.generation, req.reason), (1, "broken-pipe"));
+        assert!(sock.stun_in_flight.lock().unwrap().is_empty());
+
+        sock.set_injected_write_error_for_test(None);
+        sock.set_only_tcp_443(true);
+        assert!(matches!(
+            sock.send_stun_request(server).await,
+            Err(Error::OnlyTcp443)
+        ));
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    /// A rebind request for an older socket never replaces a newer one, even from a notifier that
+    /// passed the first generation check before the socket was replaced: the check runs again
+    /// under the channel's lock, and receivers are not woken.
+    #[tokio::test]
+    async fn a_stale_rebind_request_never_overwrites_a_newer_one() {
+        let sock = MagicSock::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let mut rx = sock.subscribe_rebind_wanted();
+        sock.rebind().await.unwrap();
+        assert_eq!(sock.socket_generation(), 2);
+        sock.raise_rebind_wanted("bad-socket", 2);
+        let newer = rx.borrow_and_update().expect("requested");
+
+        sock.raise_rebind_wanted("broken-pipe", 1);
+        assert!(!rx.has_changed().unwrap(), "stale generation");
+
+        // As if the notifier for generation 1 had checked before the rebind and resumed now.
+        sock.sock_gen.store(1, Ordering::Release);
+        sock.raise_rebind_wanted("broken-pipe", 1);
+        assert!(!rx.has_changed().unwrap(), "the newer request is kept");
+        assert_eq!(*rx.borrow(), Some(newer));
     }
 
     /// An injected EPERM/EPIPE/ENOTCONN write error raises a `RebindRequest` for the current
