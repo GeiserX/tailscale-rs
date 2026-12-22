@@ -282,7 +282,9 @@ impl RelayPath {
     pub(crate) fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, now: Instant) -> bool {
         let refresh = self.confirmed.is_some();
         if !refresh && self.handshake_expired(now) {
-            self.in_flight.clear();
+            // Refuse the handshake ping, but keep refresh probes still inside their own deadline:
+            // a pong to one of them can still restore trust.
+            self.in_flight.retain(|_, ping| ping.deadline > now);
             return false;
         }
         self.in_flight.retain(|_, ping| ping.deadline > now);
@@ -861,6 +863,31 @@ mod tests {
 
         let in_time = start + RELAY_PING_TIMEOUT - Duration::from_millis(1);
         assert!(path.note_pong([3; 12], in_time).is_some());
+        assert_eq!(path.usable(in_time), Some((relay, 7)));
+    }
+
+    /// A handshake ping refused because the bind window has closed leaves a refresh probe that is
+    /// still inside its own deadline in place, so its pong can still restore trust after a rebind.
+    #[test]
+    fn a_refused_handshake_ping_keeps_live_refresh_probes() {
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        path.endpoint.bind_lifetime = Duration::from_secs(1);
+        let relay = path.endpoint.addr_ports[0];
+        path.note_answered(relay);
+        let start = Instant::now() - Duration::from_secs(2);
+        assert!(path.note_ping_sent([1; 12], relay, start));
+        assert!(path.note_pong([1; 12], start).is_some());
+        assert!(path.note_ping_sent([2; 12], relay, start));
+        path.invalidate_trust();
+
+        let now = Instant::now();
+        assert!(
+            !path.note_ping_sent([3; 12], relay, now + Duration::from_secs(2)),
+            "the bind window has closed"
+        );
+        let in_time = now + Duration::from_millis(2500);
+        assert!(in_time < start + RELAY_PING_TIMEOUT);
+        assert!(path.note_pong([2; 12], in_time).is_some());
         assert_eq!(path.usable(in_time), Some((relay, 7)));
     }
 
