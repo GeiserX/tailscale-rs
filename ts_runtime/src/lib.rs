@@ -1079,6 +1079,11 @@ impl Runtime {
         self.env.ingress_active.clone()
     }
 
+    /// The live [`ts_control::ControlHandle`], once the control runner has started.
+    pub fn control_handle(&self) -> Option<ts_control::ControlHandle> {
+        self.health.control_handle()
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` tees every plaintext packet crossing the datapath to `hook` until it is cleared;
     /// `None` stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.

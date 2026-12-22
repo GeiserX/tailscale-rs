@@ -1679,6 +1679,7 @@ async fn a_dropped_login_permit_submits_nothing() {
         connected: watch::channel(false).1,
         pauses: Arc::default(),
         link: watch::Sender::new(LinkLevel::default()),
+        ingress_active: Arc::default(),
     };
     let permit = handle.try_reserve_login().unwrap();
     assert_eq!(handle.try_reserve_login().unwrap_err(), SubmitError::Busy);
@@ -1707,6 +1708,7 @@ async fn a_logout_on_a_full_queue_is_not_submitted() {
         connected: watch::channel(false).1,
         pauses: Arc::default(),
         link: watch::Sender::new(LinkLevel::default()),
+        ingress_active: Arc::default(),
     };
     handle
         .try_reserve_login()
@@ -4072,4 +4074,156 @@ async fn services_hash_changes_during_an_update_in_flight_all_reach_control() {
         .expect("register 445 again");
     let (b_again, _) = client.next_update().await;
     assert_eq!(sent(&b_again), hash_b, "B again reaches control");
+}
+
+/// `ControlHandle::set_ingress_enabled` pushes a non-streaming Hostinfo update when Funnel turns
+/// on or off, suppresses `WireIngress` while `IngressEnabled` is true, and sends nothing when the
+/// value does not change (Go `ipn/ipnlocal/local.go:8052-8066`, `ipn/ipnlocal/serve.go:1893-1913`).
+#[tokio::test(start_paused = true)]
+async fn set_ingress_enabled_pushes_hostinfo_updates_and_dedups() {
+    let mut setup = Setup::default();
+    setup.config.wire_ingress = true;
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+
+    let (initial, _) = client.next_update().await;
+    assert_eq!(initial["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(initial["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+
+    // Initial set_ingress_enabled(false) when already false must send no update.
+    client.handle.set_ingress_enabled(false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        drain(&mut client),
+        Vec::<String>::new(),
+        "an initial set_ingress_enabled(false) when already false must not send a map update"
+    );
+
+    // Enabling Funnel pushes an update with IngressEnabled=true and omits WireIngress.
+    client.handle.set_ingress_enabled(true);
+    let (on, _) = client.next_update().await;
+    assert_eq!(on["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(on["Hostinfo"]["WireIngress"].as_bool(), None);
+
+    // Setting the same value again sends nothing.
+    client.handle.set_ingress_enabled(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        drain(&mut client),
+        Vec::<String>::new(),
+        "an unchanged IngressEnabled must not send a map update"
+    );
+
+    // Turning Funnel off pushes an update right away with IngressEnabled omitted (false) and
+    // restores WireIngress=true.
+    client.handle.set_ingress_enabled(false);
+    let (off, _) = client.next_update().await;
+    assert_eq!(off["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(off["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+}
+
+/// The Funnel listener stores the shared flag first and then calls `set_ingress_enabled`, so the
+/// flag already has the new value. The change still reaches control, both ways.
+#[tokio::test(start_paused = true)]
+async fn set_ingress_enabled_pushes_a_change_the_flag_already_has() {
+    let setup = Setup::default();
+    let active = setup.config.ingress_active.clone();
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    drop(client.next_update().await);
+
+    for (enabled, sent) in [(true, Some(true)), (false, None)] {
+        active.store(enabled, Ordering::Relaxed);
+        client.handle.set_ingress_enabled(enabled);
+        let (update, _) = client.next_update().await;
+        assert_eq!(update["Hostinfo"]["IngressEnabled"].as_bool(), sent);
+    }
+}
+
+/// An ingress toggle while an update is in flight reaches control, and a reconnect carries the
+/// live `IngressEnabled` state on both `/machine/register` and the new streaming `/machine/map`.
+#[tokio::test(start_paused = true)]
+async fn set_ingress_enabled_survives_inflight_update_and_reconnect() {
+    let mut setup = Setup::default();
+    setup.config.wire_ingress = true;
+    let mut client = start_with(setup, |attempt| FakeControl {
+        update_delay: (attempt == 0).then_some(Duration::from_secs(5)),
+        stream_ends_after: (attempt == 0).then_some(Duration::from_secs(20)),
+        ..FakeControl::with_keep_alives()
+    });
+
+    // Wait for the initial post-connect update.
+    let (initial, _) = client.next_update().await;
+    assert_eq!(initial["Hostinfo"]["IngressEnabled"].as_bool(), None);
+
+    // Start an update with IngressEnabled=true; while it is in flight (5 s delay), flip to false,
+    // then back to true so the reconnect sees true.
+    client.handle.set_ingress_enabled(true);
+    let (on, _) = client.next_update().await;
+    assert_eq!(on["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(on["Hostinfo"]["WireIngress"].as_bool(), None);
+
+    client.handle.set_ingress_enabled(false);
+    let (off, _) = client.next_update().await;
+    assert_eq!(off["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(off["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+
+    client.handle.set_ingress_enabled(true);
+    let (on_again, _) = client.next_update().await;
+    assert_eq!(on_again["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+
+    // Attempt 0's map stream ends at 20 s; the reconnect must register and stream with
+    // IngressEnabled=true and WireIngress omitted.
+    let (re_reg, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(re_reg["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(re_reg["Hostinfo"]["WireIngress"].as_bool(), None);
+
+    let (re_poll, _) = client
+        .next_request("/machine/map", |r| r["Stream"] == true)
+        .await;
+    assert_eq!(re_poll["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(re_poll["Hostinfo"]["WireIngress"].as_bool(), None);
+}
+
+/// Flipping `Config::ingress_active` directly (as plain `FunnelManager::advertise` does without a
+/// `ControlHandle`) is never hidden by `CarriedNodeState`: both start and withdrawal reach control
+/// on subsequent reconnects (`/machine/register` and `/machine/map`).
+#[tokio::test(start_paused = true)]
+async fn plain_ingress_active_atomic_changes_reach_control_on_reconnect() {
+    let mut setup = Setup::default();
+    setup.config.wire_ingress = true;
+    let active = setup.config.ingress_active.clone();
+    let mut client = start_with(setup, |attempt| FakeControl {
+        stream_ends_after: (attempt < 2).then_some(Duration::from_secs(10)),
+        ..FakeControl::with_keep_alives()
+    });
+
+    // Wait for initial post-connect update (IngressEnabled=false, WireIngress=true).
+    let (initial, _) = client.next_update().await;
+    assert_eq!(initial["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(initial["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+
+    // Start Funnel via the atomic alone (plain `FunnelManager::advertise`): reconnect 1 sees true.
+    active.store(true, Ordering::Relaxed);
+    assert!(client.handle.ingress_enabled());
+    let (reg1, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(reg1["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(reg1["Hostinfo"]["WireIngress"].as_bool(), None);
+    let (poll1, _) = client
+        .next_request("/machine/map", |r| r["Stream"] == true)
+        .await;
+    assert_eq!(poll1["Hostinfo"]["IngressEnabled"].as_bool(), Some(true));
+    assert_eq!(poll1["Hostinfo"]["WireIngress"].as_bool(), None);
+    drop(client.next_update().await);
+
+    // Stop Funnel via the atomic alone (plain `FunnelManager::advertise` withdrawal): reconnect 2
+    // sees false and restores WireIngress=true.
+    active.store(false, Ordering::Relaxed);
+    assert!(!client.handle.ingress_enabled());
+    let (reg2, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(reg2["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(reg2["Hostinfo"]["WireIngress"].as_bool(), Some(true));
+    let (poll2, _) = client
+        .next_request("/machine/map", |r| r["Stream"] == true)
+        .await;
+    assert_eq!(poll2["Hostinfo"]["IngressEnabled"].as_bool(), None);
+    assert_eq!(poll2["Hostinfo"]["WireIngress"].as_bool(), Some(true));
 }

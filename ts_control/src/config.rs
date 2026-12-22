@@ -522,29 +522,28 @@ pub struct Config {
     /// endpoint is currently active.
     ///
     /// Unlike the dataplane fields above, this one *is* read inside `ts_control`: it sets
-    /// `HostInfo.WireIngress` on registration and the streaming map request, asking control to
-    /// provision the DNS / ingress records a Funnel node needs so a later `serve`/funnel session
-    /// works immediately. It mirrors Go `tsnet`'s "would like to be wired up for Funnel" signal.
-    ///
-    /// This fork cannot yet *terminate* public Funnel ingress — [`crate::listen_funnel`] is
-    /// fail-closed (no client-side ACME engine, and a self-hosted control plane provides no public
-    /// ingress relay). So `HostInfo.IngressEnabled` (Funnel endpoints actually live) is never set;
-    /// only `WireIngress` is, and only when this flag is `true`. Defaults to `false` (fail-closed):
-    /// a node requests Funnel wiring only when explicitly opted in.
+    /// `HostInfo.WireIngress` on registration and map requests while no Funnel listener is active,
+    /// asking control to provision the DNS / ingress records a Funnel node needs so a later
+    /// `listen_funnel` session works immediately. When a Funnel listener is active
+    /// (`HostInfo.IngressEnabled` is `true`), `WireIngress` is omitted as in Go
+    /// (`ipn/ipnlocal/serve.go:1893-1913`), because control already knows DNS records are needed.
+    /// Defaults to `false` (fail-closed): a node requests Funnel wiring only when explicitly opted
+    /// in.
     #[serde(default)]
     pub wire_ingress: bool,
 
     /// Live signal that this node currently has an active Funnel ingress listener
     /// (`Device::listen_funnel` was called and its listener is up), driving `HostInfo.IngressEnabled`
-    /// on the streaming map request.
+    /// on registration and map requests.
     ///
     /// Unlike [`wire_ingress`](Self::wire_ingress) (a static "please provision Funnel records" hint),
-    /// this is a *dynamic* flag: the runtime flips it `true` when a funnel listener starts serving and
-    /// back to `false` when it stops, so the next map request advertises `IngressEnabled` accordingly
-    /// (Go sets `HostInfo.IngressEnabled` only while Funnel endpoints are actually live, and
-    /// `IngressEnabled` implies `WireIngress`). Shared (`Arc`) with the runtime so the device can flip
-    /// it without rebuilding the config. Defaults to a fresh `false` (fail-closed: no live endpoint).
-    /// Not serialized — it is process-local runtime state, not persisted configuration.
+    /// this is a *dynamic* flag: the runtime flips it `true` when a funnel listener starts serving
+    /// and back to `false` when it stops, and notifies the live control session via
+    /// `ControlHandle::set_ingress_enabled` so control receives a non-streaming Hostinfo update
+    /// right away (Go `ipn/ipnlocal/local.go:8052-8066`, `ipn/ipnlocal/serve.go:1893-1913`). Shared
+    /// (`Arc`) with the runtime so the device can flip it without rebuilding the config. Defaults to
+    /// a fresh `false` (fail-closed: no live endpoint). Not serialized — it is process-local runtime
+    /// state, not persisted configuration.
     #[serde(skip, default)]
     pub ingress_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 

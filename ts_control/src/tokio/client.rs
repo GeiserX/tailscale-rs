@@ -98,6 +98,12 @@ pub(super) struct CarriedNodeState {
     /// The hostname from the last `SetHostname` (Go `Hostinfo.Hostname`). `None` until the first
     /// one, which sends `config.hostname`.
     hostname: Option<String>,
+    /// The last `IngressEnabled` value pushed through `ControlHandle::set_ingress_enabled`
+    /// (seeded from `config.ingress_active` when the loop starts). Used only to deduplicate
+    /// `set_ingress_enabled` notifications; the live `config.ingress_active` atomic remains the
+    /// single source of truth read into every register and map request (Go
+    /// `ipn/ipnlocal/serve.go:1893-1913`).
+    ingress_enabled_pushed: bool,
 }
 
 impl CarriedNodeState {
@@ -144,9 +150,19 @@ impl CarriedNodeState {
         changed
     }
 
-    /// Set the node's current routes and hostname on a [`MapRequestBuilder`]: the runtime ones when
-    /// set, else the start-up ones from `config`. Then [`apply`](Self::apply) the rest. Every map
-    /// request is built through here, so none of them reverts a runtime change at control.
+    /// Record the last pushed `Hostinfo.IngressEnabled` value for dedup. `prev_live` is the
+    /// live `config.ingress_active` value before this call, so an external atomic mutation (such
+    /// as plain `FunnelManager::advertise`) is never hidden by a stale pushed value.
+    fn note_ingress_pushed(&mut self, prev_live: bool, enabled: bool) -> bool {
+        let changed = prev_live != enabled || self.ingress_enabled_pushed != enabled;
+        self.ingress_enabled_pushed = enabled;
+        changed
+    }
+
+    /// Set the node's current routes, hostname, and Funnel ingress state on a [`MapRequestBuilder`]:
+    /// the runtime ones when set, else the start-up ones from `config`. Then [`apply`](Self::apply)
+    /// the rest. Every map request is built through here, so none of them reverts a runtime change
+    /// at control.
     fn apply_hostinfo<'a>(
         &'a self,
         builder: MapRequestBuilder<'a>,
@@ -156,7 +172,20 @@ impl CarriedNodeState {
         if let Some(hostname) = self.current_hostname(config) {
             builder = builder.hostname(hostname);
         }
+        let ingress_enabled = self.current_ingress_enabled(config);
+        builder = builder
+            .wire_ingress(config.wire_ingress && !ingress_enabled)
+            .ingress_enabled(ingress_enabled);
         self.apply(builder)
+    }
+
+    /// Whether a Funnel ingress listener is currently live: always reads the live
+    /// `config.ingress_active` atomic so callers that only flip the atomic (e.g. plain
+    /// `FunnelManager::advertise`) are never shadowed.
+    pub(super) fn current_ingress_enabled(&self, config: &crate::Config) -> bool {
+        config
+            .ingress_active
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// The node's current routes: those from the last `SetRoutableIPs`, else the start-up ones.
@@ -495,6 +524,13 @@ impl AsyncControlClient {
         self.handle.set_hostname(hostname);
     }
 
+    /// Update this node's `Hostinfo.IngressEnabled` at control mid-session and push a non-streaming
+    /// Hostinfo update when the value changes (Go `ipn/ipnlocal/local.go:8052-8066`,
+    /// `ipn/ipnlocal/serve.go:1893-1913`).
+    pub async fn set_ingress_enabled(&mut self, enabled: bool) {
+        self.handle.set_ingress_enabled(enabled);
+    }
+
     /// Construct the URL that should be used to fetch the netmap.
     pub fn map_url(&self) -> Url {
         self.base_url
@@ -523,6 +559,7 @@ pub struct ControlHandle {
     connected: watch::Receiver<bool>,
     pauses: Arc<PauseState>,
     link: watch::Sender<LinkLevel>,
+    ingress_active: Arc<core::sync::atomic::AtomicBool>,
 }
 
 /// Whether the host link is down, as the embedder last said (Go `Auto.SetPaused`), and how many
@@ -756,6 +793,25 @@ impl ControlHandle {
     pub fn set_hostname(&self, hostname: String) {
         self.carried
             .send_if_modified(|carried| carried.set_hostname(hostname));
+    }
+
+    /// Set whether a Funnel ingress listener is currently live (`Hostinfo.IngressEnabled`),
+    /// updating the shared `Config::ingress_active` atomic and pushing a non-streaming Hostinfo
+    /// update to control when the value changes (Go `ipn/ipnlocal/local.go:8052-8066`,
+    /// `ipn/ipnlocal/serve.go:1893-1913`).
+    pub fn set_ingress_enabled(&self, enabled: bool) {
+        let prev = self
+            .ingress_active
+            .swap(enabled, core::sync::atomic::Ordering::Relaxed);
+        self.carried
+            .send_if_modified(|carried| carried.note_ingress_pushed(prev, enabled));
+    }
+
+    /// Whether Funnel ingress is currently marked active in the live `Config::ingress_active`
+    /// atomic.
+    pub fn ingress_enabled(&self) -> bool {
+        self.ingress_active
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1416,7 +1472,12 @@ impl Drop for ClientLoop {
 impl ClientLoop {
     pub(super) fn new(p: LoopParams) -> (Self, ControlHandle, StatusReceiver, Sideband) {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
-        let (carried_tx, carried) = watch::channel(CarriedNodeState::default());
+        let ingress_active = p.config.ingress_active.clone();
+        let initial_ingress = ingress_active.load(core::sync::atomic::Ordering::Relaxed);
+        let (carried_tx, carried) = watch::channel(CarriedNodeState {
+            ingress_enabled_pushed: initial_ingress,
+            ..CarriedNodeState::default()
+        });
         let (connected, connected_rx) = watch::channel(false);
         let (link_tx, link) = watch::channel(LinkLevel::default());
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
@@ -1486,6 +1547,7 @@ impl ClientLoop {
             connected: connected_rx,
             pauses: client_loop.pauses.clone(),
             link: link_tx,
+            ingress_active,
         };
         let sideband = Sideband {
             control_time: control_time_rx,
@@ -2551,17 +2613,16 @@ fn with_hostinfo<'a>(
     host: &'a crate::hostinfo::HostInfoData,
     services_hash: &'a str,
 ) -> MapRequestBuilder<'a> {
+    let ingress_enabled = config
+        .ingress_active
+        .load(core::sync::atomic::Ordering::Relaxed);
     b.client_info(client_name, crate::PKG_VERSION)
         .host_environment(host)
         .request_tags(config.tags.iter().map(String::as_str))
         .services(config.advertised_services())
         .services_hash(services_hash)
-        .wire_ingress(config.wire_ingress)
-        .ingress_enabled(
-            config
-                .ingress_active
-                .load(core::sync::atomic::Ordering::Relaxed),
-        )
+        .wire_ingress(config.wire_ingress && !ingress_enabled)
+        .ingress_enabled(ingress_enabled)
         // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
         // connector (`b.appConnector != nil`). This engine has no app connector (classic or
         // conn25), so map requests never advertise `true` and always send explicit `false`

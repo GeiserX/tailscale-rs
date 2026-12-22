@@ -225,9 +225,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// Ask control to wire this node up server-side for Tailscale Funnel
     /// (`HostInfo.WireIngress`, capver 113), so the DNS/ingress records a Funnel node needs are
     /// provisioned even when no Funnel endpoint is currently live. Mirrors Go `tsnet`'s
-    /// "would like to be wired up for Funnel" signal. `HostInfo.IngressEnabled` (endpoints actually
-    /// active) is intentionally left unset: this fork's [`crate::listen_funnel`] is fail-closed, so
-    /// no Funnel endpoint ever goes live.
+    /// "would like to be wired up for Funnel" signal (`ipn/ipnlocal/serve.go:1900-1911`).
     pub fn wire_ingress(mut self, value: bool) -> Self {
         self.host_info_mut().wire_ingress = value;
         self
@@ -450,7 +448,7 @@ mod tests {
             .build();
         let hi = req.host_info.unwrap();
         // WireIngress is the capver-113 "wire me up for Funnel" signal; IngressEnabled (endpoints
-        // actually live) must stay false — listen_funnel is fail-closed in this fork.
+        // actually live) is set on its own.
         assert!(hi.wire_ingress);
         assert!(!hi.ingress_enabled);
     }
