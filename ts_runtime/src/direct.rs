@@ -803,6 +803,7 @@ async fn run_direct(
     mut from_dataplane: UnderlayFromDataplane,
     to_dataplane: UnderlayToDataplane,
     path_lost: Arc<tokio::sync::Notify>,
+    mut derp_handoff: Option<DerpHandoffBridge>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // The WG core is a single owner even without RX batching. With the opt-in RX batching
@@ -841,10 +842,14 @@ async fn run_direct(
                     break;
                 };
 
+                let peer = from_net.0;
                 match transport.send([from_net]).await {
                     Ok(()) => {}
                     Err(ts_magicsock::Error::NoPath) => path_lost.notify_one(),
                     Err(e) => tracing::trace!(error = %e, "sending direct packet"),
+                }
+                if let Some(bridge) = derp_handoff.as_mut() {
+                    bridge.forward(peer);
                 }
             }
         }
@@ -887,12 +892,42 @@ async fn run_untrusted_copies(
 /// a trust lapse and the route change that follows it come here.
 const DERP_HANDOFF_QUEUE: usize = 64;
 
-/// Send over DERP the packets a direct send found no trusted path for
-/// ([`MagicSock::subscribe_derp_handoff`]). The route updater moves the peer to DERP right after,
-/// but Go sends that very packet over DERP too (`endpoint.go:635-652,1189-1200`).
+/// Carries the packets a direct send found no trusted path for
+/// ([`MagicSock::subscribe_derp_handoff`]) to DERP under the peer that send was for.
+///
+/// [`run_direct`] sends one peer's batch at a time and awaits it, and magicsock hands a lapsed
+/// batch off during that send, so whatever is queued once the send returns is that peer's. Its
+/// `PeerId` is kept rather than looked up again from the disco key, which two peers can share or
+/// which can change owner meanwhile: Go sends to DERP under the endpoint's own public key
+/// (`endpoint.go:1192-1196`).
+struct DerpHandoffBridge {
+    from_sock: tokio::sync::mpsc::Receiver<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
+    to_derp: tokio::sync::mpsc::Sender<(PeerId, Vec<ts_packet::PacketMut>)>,
+}
+
+impl DerpHandoffBridge {
+    /// Pass what the send to `peer` handed off on to DERP. A retried handshake is left out: the
+    /// dataplane already copied it to the peer's DERP transport when it routed it direct
+    /// (`DataPlane::route_mirroring_retries`), and Go sends one packet to DERP once
+    /// (`endpoint.go:638-651,1192-1196`).
+    fn forward(&mut self, peer: PeerId) {
+        while let Ok((_, packets)) = self.from_sock.try_recv() {
+            let packets: Vec<_> = packets
+                .into_iter()
+                .filter(|p| !ts_tunnel::is_retry(p.as_ref()))
+                .collect();
+            if !packets.is_empty() && self.to_derp.try_send((peer, packets)).is_err() {
+                tracing::debug!(?peer, "DERP hand-off queue full, dropping a lapsed batch");
+            }
+        }
+    }
+}
+
+/// Send over DERP the packets a direct send found no trusted path for ([`DerpHandoffBridge`]).
+/// The route updater moves the peer to DERP right after, but Go sends that very packet over DERP
+/// too (`endpoint.go:635-652,1189-1200`).
 async fn run_derp_handoff<S, SFut>(
-    mut rx: tokio::sync::mpsc::Receiver<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
-    peer_for: impl Fn(DiscoPublicKey) -> Option<PeerId>,
+    mut rx: tokio::sync::mpsc::Receiver<(PeerId, Vec<ts_packet::PacketMut>)>,
     send: S,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -900,16 +935,14 @@ async fn run_derp_handoff<S, SFut>(
     SFut: Future<Output = ()>,
 {
     while !*shutdown.borrow() {
-        let (disco, packets) = tokio::select! {
+        let (peer, packets) = tokio::select! {
             _ = shutdown.changed() => break,
             next = rx.recv() => match next {
                 Some(next) => next,
                 None => break,
             },
         };
-        if let Some(peer) = peer_for(disco) {
-            send(peer, packets).await;
-        }
+        send(peer, packets).await;
     }
 }
 
@@ -1615,19 +1648,20 @@ impl kameo::Actor for DirectManager {
             .with_receive_batching(receive_batching_enabled())
             .with_key_lookup(DiscoPeerLookup(peer_db.clone()));
 
+        let (to_derp, derp_rx) = tokio::sync::mpsc::channel(DERP_HANDOFF_QUEUE);
         tasks.spawn(run_direct(
             transport,
             from_dataplane,
             to_dataplane,
             env.send_path_lost.clone(),
+            Some(DerpHandoffBridge {
+                from_sock: sock.subscribe_derp_handoff(DERP_HANDOFF_QUEUE),
+                to_derp,
+            }),
             env.shutdown.clone(),
         ));
         tasks.spawn(run_derp_handoff(
-            sock.subscribe_derp_handoff(DERP_HANDOFF_QUEUE),
-            {
-                let lookup = DiscoPeerLookup(peer_db.clone());
-                move |disco| PeerLookup::<DiscoPublicKey, PeerId>::lookup_key(&lookup, disco)
-            },
+            derp_rx,
             {
                 let dataplane = dataplane.clone();
                 move |peer, packets| {
@@ -2223,6 +2257,7 @@ mod tests {
             from_dataplane,
             to_dataplane,
             path_lost.clone(),
+            None,
             shutdown,
         ));
         tx.send((PeerId(1), vec![ts_packet::PacketMut::from(vec![0u8])]))
@@ -2301,13 +2336,11 @@ mod tests {
     /// A lapsed batch handed back by magicsock goes to the peer's DERP send, for a known peer only.
     #[tokio::test]
     async fn a_lapsed_batch_is_sent_over_derp() {
-        let known = DiscoPrivateKey::random().public_key();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(run_derp_handoff(
             rx,
-            move |disco| (disco == known).then_some(PeerId(3)),
             move |peer, packets: Vec<ts_packet::PacketMut>| {
                 sent_tx.send((peer, packets.len())).unwrap();
                 async {}
@@ -2315,14 +2348,123 @@ mod tests {
             shutdown,
         ));
         let pkt = || ts_packet::PacketMut::from(&b"p"[..]);
-        tx.send((DiscoPrivateKey::random().public_key(), vec![pkt()]))
-            .await
-            .unwrap();
-        tx.send((known, vec![pkt(), pkt()])).await.unwrap();
+        tx.send((PeerId(3), vec![pkt(), pkt()])).await.unwrap();
         drop(tx);
         task.await.unwrap();
         assert_eq!(sent.try_recv().ok(), Some((PeerId(3), 2)));
-        assert!(sent.try_recv().is_err(), "the unknown peer sends nothing");
+        assert!(sent.try_recv().is_err());
+    }
+
+    /// A direct underlay standing in for magicsock when a peer's trust has lapsed: every send hands
+    /// its packets off to DERP under `disco` and reports no path.
+    struct LapsedTransport {
+        disco: DiscoPublicKey,
+        handoff: tokio::sync::mpsc::Sender<(DiscoPublicKey, Vec<ts_packet::PacketMut>)>,
+    }
+
+    impl UnderlayTransport for LapsedTransport {
+        type PeerKey = PeerId;
+        type Error = ts_magicsock::Error;
+
+        async fn send(
+            &self,
+            batch: impl ts_transport::BatchSendIter<PeerId>,
+        ) -> Result<(), ts_magicsock::Error> {
+            for (_, pkts) in batch.batch_iter() {
+                self.handoff
+                    .try_send((self.disco, pkts.into_iter().collect()))
+                    .unwrap();
+            }
+            Err(ts_magicsock::Error::NoPath)
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl ts_transport::BatchRecvIter<PeerId, Error = ts_magicsock::Error> {
+            std::future::pending::<
+                Vec<Result<(PeerId, Vec<ts_packet::PacketMut>), ts_magicsock::Error>>,
+            >()
+            .await
+        }
+    }
+
+    /// A lapsed batch goes to DERP under the peer it was sent for, even when its disco key is one
+    /// the peer db elects for another node: two node keys can share a disco key, and Go sends under
+    /// the endpoint's own public key (`endpoint.go:1192-1196`). A retried handshake is not sent
+    /// again, as the dataplane already copied it to DERP (`endpoint.go:638-651`).
+    #[tokio::test]
+    async fn a_lapsed_batch_goes_to_derp_under_the_peer_it_was_sent_for() {
+        let shared = DiscoPrivateKey::random().public_key();
+        let mut db = PeerDb::default();
+        let node = |id: i64| {
+            let mut node = node_with_keys(
+                shared,
+                NodePrivateKey::random().public_key(),
+                &format!("n{id}"),
+            );
+            node.id = id;
+            node.addresses = vec![format!("100.64.0.{id}/32").parse().unwrap()];
+            node.tailnet_address = TailnetAddress {
+                ipv4: format!("100.64.0.{id}/32").parse().unwrap(),
+                ipv6: format!("fd7a::{id}/128").parse().unwrap(),
+            };
+            node
+        };
+        let first = db.upsert(&node(1));
+        let second = db.upsert(&node(2));
+        let (elected, ..) = db.peer_by_known_disco_key(&shared).unwrap();
+        let sent_for = if elected == first { second } else { first };
+        let db = Arc::new(RwLock::new(Some(Arc::new(db))));
+        assert_ne!(
+            PeerLookup::<DiscoPublicKey, PeerId>::lookup_key(&DiscoPeerLookup(db), shared),
+            Some(sent_for),
+            "a lookup by disco key names the other peer"
+        );
+
+        let (handoff_tx, from_sock) = tokio::sync::mpsc::channel(4);
+        let (to_derp, mut derp) = tokio::sync::mpsc::channel(4);
+        let (from_dataplane, tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, _rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let path_lost = Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_direct(
+            LapsedTransport {
+                disco: shared,
+                handoff: handoff_tx,
+            },
+            from_dataplane,
+            to_dataplane,
+            path_lost.clone(),
+            Some(DerpHandoffBridge { from_sock, to_derp }),
+            shutdown,
+        ));
+        let mut retry = vec![1u8, 0, 0, 0];
+        retry.extend([0u8; 144]);
+        retry[3] = 0x80;
+        assert!(
+            ts_tunnel::is_retry(&retry),
+            "the test needs a retry-marked initiation"
+        );
+        let data = ts_packet::PacketMut::from(vec![4u8; 48]);
+        tx.send((
+            sent_for,
+            vec![ts_packet::PacketMut::from(retry), data.clone()],
+        ))
+        .unwrap();
+        let (peer, packets) = tokio::time::timeout(Duration::from_secs(5), derp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, sent_for, "the batch keeps the peer it was sent for");
+        assert_eq!(
+            packets
+                .iter()
+                .map(|p| p.as_ref().to_vec())
+                .collect::<Vec<_>>(),
+            vec![data.as_ref().to_vec()],
+            "the retry already has its DERP copy"
+        );
+        task.abort();
     }
 
     #[tokio::test]
