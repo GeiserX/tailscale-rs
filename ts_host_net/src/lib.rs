@@ -103,8 +103,11 @@ pub struct HostDns {
     pub if_name: String,
     /// IPv4 nameservers (typically the MagicDNS address `100.100.100.100`).
     pub nameservers: Vec<Ipv4Addr>,
-    /// Search domains: bare names expand to them, and their queries also go to `nameservers`
-    /// (Go `OSConfig.SearchDomains`).
+    /// Search domains: bare names expand to them (Go `OSConfig.SearchDomains`).
+    ///
+    /// With systemd-resolved on Linux their queries also go to `nameservers`. On macOS split DNS
+    /// only covers `match_domains`, as in Go (v1.106.0 `net/dns/manager_darwin.go:89-121`), so list
+    /// a search domain there too if `nameservers` must answer it.
     pub search_domains: Vec<String>,
     /// Routing-only suffixes whose queries go to `nameservers` without becoming search domains
     /// (Go `OSConfig.MatchDomains`): split-DNS routes, the MagicDNS suffix and the tailnet reverse
@@ -122,6 +125,27 @@ impl HostDns {
         self.nameservers.is_empty()
             || (self.search_domains.is_empty() && self.match_domains.is_empty())
     }
+
+    /// Remove the search and match domains that cannot be given to the host resolver safely, and
+    /// return them, each once. [`HostNet::apply_dns`] refuses a config that holds one, so without
+    /// this one bad domain from control takes DNS away from all the others.
+    ///
+    /// The scope only gets smaller. A [`PRIMARY_RESOLVER_DOMAIN`] entry stays and is never added,
+    /// and a config that has no domain left [withdraws](Self::is_withdrawal).
+    pub fn drop_invalid_domains(&mut self) -> Vec<String> {
+        let mut dropped = Vec::new();
+        let mut keep = |domain: &String| {
+            let valid = valid_dns_name(domain);
+            if !valid && !dropped.contains(domain) {
+                dropped.push(domain.clone());
+            }
+            valid
+        };
+        self.search_domains.retain(&mut keep);
+        self.match_domains
+            .retain(|d| d == PRIMARY_RESOLVER_DOMAIN || keep(d));
+        dropped
+    }
 }
 
 /// The reverse-lookup zones of the tailnet address ranges, `100.64.0.0/10` (one
@@ -137,7 +161,7 @@ pub fn tailnet_reverse_zones() -> Vec<String> {
 const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
 
 /// Whether `domain` is one of [`tailnet_reverse_zones`].
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_tailnet_reverse_zone(domain: &str) -> bool {
     domain == TAILNET_IPV6_REVERSE_ZONE
         || domain
@@ -210,7 +234,8 @@ pub trait HostNet: Send + Sync {
     /// Replace the TUN interface's resolver settings. Empty nameservers or
     /// match domains withdraw this instance's DNS settings without changing
     /// routes. An empty scope never requests a global resolver; only a
-    /// [`PRIMARY_RESOLVER_DOMAIN`] entry does.
+    /// [`PRIMARY_RESOLVER_DOMAIN`] entry does. A domain that is not safe to hand to the host
+    /// refuses the whole config: call [`HostDns::drop_invalid_domains`] first to keep the others.
     ///
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning.
@@ -483,32 +508,33 @@ pub(crate) fn expand_best_effort(
     out
 }
 
-/// Validate a DNS match/search domain before it is placed into a privileged
-/// resolver-programming argv or `scutil` stdin script.
+/// Whether a DNS match/search domain can go into a `resolvectl` argv, a `scutil` script and an
+/// `/etc/resolver` file and file name. All of them run with privileges, and the domains come from
+/// the untrusted control server, so this is the one guard for all of them.
 ///
-/// This is the host-side anti-leak chokepoint's input guard: `match_domains`
-/// originate from the (untrusted) control server, and the `scutil` script is a
-/// newline-delimited interpreter — a domain containing a newline could inject a
-/// `scutil` verb (e.g. repoint the system global resolver). A leading `-` could
-/// be parsed by `resolvectl`/`ip` as an option, and `~.` is systemd-resolved's
-/// "route all DNS here" wildcard. We accept only strict DNS names: non-empty,
-/// `<= 253` bytes, dot-separated labels of `[a-z0-9-]` (`1..=63` bytes each),
-/// and never a leading `-`. Anything else is rejected so `apply_dns` fails
-/// closed rather than feeding the interpreter attacker-shaped input.
-// Only the macOS and Linux implementations program routes and DNS, so on any other target
-// (Windows) this would be dead code. The unit tests below still run on every target.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-pub(crate) fn valid_dns_name(s: &str) -> bool {
-    if s.is_empty() || s.len() > 253 || s.starts_with('-') {
-        return false;
-    }
-    s.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+/// These rules protect the path and the formats:
+/// - No empty label. That refuses `..`, a leading dot, a trailing dot and the empty name, so a
+///   name cannot leave the resolver directory or be a hidden file.
+/// - Only ASCII letters, digits, `-` and `_`. That refuses `/`, `\` and NUL in a path, a space or
+///   line break that would add a second domain or a `scutil` verb, and `~`, which
+///   systemd-resolved reads as "route here" (`~.` is every name).
+/// - No leading `-`, which `resolvectl` could read as an option.
+///
+/// The lengths, 63 bytes for a label and 253 for the name, are only DNS limits. A longer name can
+/// never match a query. (They also stay below the 255 bytes of a file name.)
+///
+/// `_` is not a host name character but is common in DNS: Active Directory needs split DNS for
+/// `_msdcs.corp.example`. Go accepts it too (v1.106.0 `util/dnsname/dnsname.go`, `ToFQDN`).
+fn valid_dns_name(s: &str) -> bool {
+    !s.starts_with('-')
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
 }
 
 /// Validate a TUN interface name before it is placed into a route-programming
@@ -524,6 +550,19 @@ pub(crate) fn valid_if_name(s: &str) -> bool {
         && s.len() <= 15
         && !s.starts_with('-')
         && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Remove the host DNS settings that an earlier process of this crate left behind, for example
+/// after a crash. Call it before the new process uses DNS, as Go's tailscaled does (v1.106.0
+/// `cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager.go:834-855`).
+///
+/// Only macOS has such settings: the files in `/etc/resolver` and the primary resolver stay when
+/// the process and its interface are gone. Elsewhere this does nothing. Like the settings
+/// themselves, this is host-wide: it also removes those of another live process of this crate.
+pub fn clean_up_dns() -> Result<(), HostNetError> {
+    #[cfg(target_os = "macos")]
+    macos::MacOsHostNet::new().clean_up_dns()?;
+    Ok(())
 }
 
 /// Construct the platform implementation. Returns a typed `Unsupported` error
@@ -846,6 +885,16 @@ mod tests {
         assert!(valid_dns_name("ts.net"));
         assert!(valid_dns_name("user.example.com"));
         assert!(valid_dns_name("a-b.c-d.example"));
+        // Active Directory.
+        assert!(valid_dns_name("_msdcs.corp.example"));
+        assert!(valid_dns_name("_ldap._tcp.dc._msdcs.corp.example"));
+        let label = "a".repeat(63);
+        assert!(valid_dns_name(&label));
+        assert!(!valid_dns_name(&"a".repeat(64)), "label too long");
+        let longest = [&*label, &label, &label, &"a".repeat(61)].join(".");
+        assert_eq!(longest.len(), 253);
+        assert!(valid_dns_name(&longest));
+        assert!(!valid_dns_name(&format!("{longest}a")), "name too long");
     }
 
     #[test]
@@ -859,6 +908,39 @@ mod tests {
         assert!(!valid_dns_name(""));
         assert!(!valid_dns_name("a..b"));
         assert!(!valid_dns_name(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn dropping_invalid_domains_never_widens_the_scope() {
+        let strings =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        for (search, matches, kept_search, kept_matches, withdraws) in [
+            (
+                &["a", "x y"][..],
+                &["b", "x/y"][..],
+                &["a"][..],
+                &["b"][..],
+                false,
+            ),
+            // The only match domain goes: nothing is left to scope a resolver to.
+            (&[], &["x/y"], &[], &[], true),
+            (&[], &["~."], &[], &[], true),
+            (&["a"], &["x/y"], &["a"], &[], false),
+            // An asked-for primary resolver stays one.
+            (&["x y"], &["."], &[], &["."], false),
+        ] {
+            let mut dns = HostDns {
+                if_name: "utun9".into(),
+                nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+                search_domains: strings(search),
+                match_domains: strings(matches),
+            };
+            let dropped = dns.drop_invalid_domains();
+            assert_eq!(dns.search_domains, strings(kept_search));
+            assert_eq!(dns.match_domains, strings(kept_matches));
+            assert_eq!(dns.is_withdrawal(), withdraws, "{matches:?}");
+            assert!(!dropped.is_empty() && !dropped.iter().any(|d| valid_dns_name(d)));
+        }
     }
 
     #[test]

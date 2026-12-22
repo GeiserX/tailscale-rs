@@ -317,13 +317,23 @@ impl HostGuard {
         desired: ts_host_net::HostDns,
         dns_health_tx: &watch::Sender<Option<String>>,
     ) -> Option<PendingDnsRetry> {
-        let is_empty = desired.nameservers.is_empty()
-            && desired.search_domains.is_empty()
-            && desired.match_domains.is_empty();
-        match self.host.apply_dns(&desired) {
+        // One bad domain from control must not take DNS away from the others. It is reported, but
+        // not retried: only a new config can fix it.
+        let mut config = desired.clone();
+        let skipped = config.drop_invalid_domains();
+        if !skipped.is_empty() {
+            tracing::warn!(?skipped, "skipping invalid host DNS domains");
+        }
+        let withdraws = config.is_withdrawal();
+        match self.host.apply_dns(&config) {
             Ok(()) => {
                 self.last_applied_dns = Some(desired);
-                dns_health_tx.send_replace(None);
+                dns_health_tx.send_replace((!skipped.is_empty()).then(|| {
+                    format!(
+                        "Tailscale failed to set the DNS configuration of your device: \
+                         skipped invalid domains {skipped:?}"
+                    )
+                }));
                 None
             }
             Err(e) => {
@@ -336,7 +346,7 @@ impl HostGuard {
                 dns_health_tx.send_replace(Some(format!(
                     "Tailscale failed to set the DNS configuration of your device: {e}"
                 )));
-                Some(if is_empty {
+                Some(if withdraws {
                     PendingDnsRetry::Withdraw
                 } else {
                     PendingDnsRetry::Restore
@@ -7501,6 +7511,50 @@ mod tests {
             assert!(dns_calls[1].match_domains.is_empty());
             assert_eq!(dns_calls[2], dns_calls[0]);
             assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // An invalid domain from control is skipped and reported through DNS health. The others are
+        // applied, once, and a config without it clears the report. When it is the only domain,
+        // host DNS is withdrawn.
+        #[tokio::test]
+        async fn an_invalid_domain_is_skipped_and_reported_while_the_others_apply() {
+            let (actor, _env, _prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(
+                    None,
+                    Some(dns_cfg(&["../evil", "_msdcs.corp.example"])),
+                ))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            // The same config again is neither applied nor retried.
+            actor.ask(empty_peer_state()).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.dns_calls.len(), 1);
+                assert_eq!(l.dns_calls[0].search_domains, ["_msdcs.corp.example"]);
+            }
+            assert!(
+                dns_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("../evil"))
+            );
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["corp.example"]))))
+                .await
+                .unwrap();
+            assert!(dns_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
         }
 
         // Domain change A -> B by a DNS-only StateUpdate (no self node), then repeated identical

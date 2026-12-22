@@ -637,6 +637,15 @@ impl Runtime {
 
             #[cfg(feature = "tun")]
             ts_control::TransportMode::Tun(tun_cfg) => {
+                // Before control is contacted: a primary resolver left by a crash points at an
+                // interface that is gone, and control's own name would not resolve (Go v1.106.0
+                // `cmd/tailscaled/tailscaled.go:561-564`). Go only logs a failure too. Not in unit
+                // tests, which must leave the DNS settings of their machine alone.
+                #[cfg(not(test))]
+                if let Err(e) = ts_host_net::clean_up_dns() {
+                    tracing::warn!(error = %e, "could not remove the DNS settings of an earlier run");
+                }
+
                 // Reuse the same `netstack_up`/`netstack_down` overlay-transport pair that would
                 // have fed the netstack — it is just the application-side overlay seam (the name
                 // is historical). No NetstackActor / MagicDnsActor is spawned.
