@@ -121,6 +121,8 @@ pub struct FunnelManager {
     /// The task accepting tailnet connections for the same listener, when set by
     /// [`serve_tailnet`](FunnelManager::serve_tailnet). It owns the overlay listener.
     tailnet: Option<tokio::task::JoinHandle<()>>,
+    /// The tailnet port that task listens on.
+    tailnet_port: Option<u16>,
     /// The ingress advertisement this manager owns, when built with
     /// [`advertise`](FunnelManager::advertise). Dropping it withdraws the advertisement.
     advertisement: Option<AdvertisementGuard>,
@@ -196,6 +198,7 @@ impl FunnelManager {
                 ingress_tx: ingress_tx.clone(),
                 pump,
                 tailnet: None,
+                tailnet_port: None,
                 advertisement,
             },
             ingress_tx,
@@ -214,6 +217,7 @@ impl FunnelManager {
     /// drops or the embedder drops the receiver. Use [`shutdown`](FunnelManager::shutdown) to know
     /// the port is free again.
     pub fn serve_tailnet(&mut self, listener: netstack::netsock::TcpListener) {
+        self.tailnet_port = Some(listener.local_addr().port());
         let task = tokio::spawn(forward_tailnet(listener, self.ingress_tx.clone()));
         if let Some(old) = self.tailnet.replace(task) {
             old.abort();
@@ -229,6 +233,69 @@ impl FunnelManager {
             tailnet.abort();
             tailnet.await.ok();
         }
+    }
+}
+
+/// The one Funnel listener a `Device` runs, which a new `listen_funnel` replaces.
+#[derive(Default)]
+pub struct FunnelSlot {
+    held: std::sync::Mutex<Option<FunnelManager>>,
+}
+
+impl FunnelSlot {
+    /// Replace the held listener with the one `start` builds. With `tailnet = Some((port, bind))`
+    /// the new listener also serves the tailnet on the listener `bind` returns.
+    ///
+    /// Only a held listener on that same port is in the way of the bind, so only that one closes
+    /// first, and the bind waits until its socket is gone. A held listener on another port keeps
+    /// serving until the bind succeeds, so a failed bind returns its error and leaves it live, as
+    /// Go checks for a conflict before it touches any listener (`tsnet/tsnet.go:2239-2243`). A
+    /// replaced listener is shut down before this returns, so its port is free again at once.
+    pub async fn listen<B, F, E>(
+        &self,
+        tailnet: Option<(u16, B)>,
+        start: impl FnOnce() -> (FunnelManager, FunnelAcceptedReceiver),
+    ) -> Result<FunnelAcceptedReceiver, E>
+    where
+        B: FnOnce() -> F,
+        F: Future<Output = Result<netstack::netsock::TcpListener, E>>,
+    {
+        let listener = match tailnet {
+            None => None,
+            Some((port, bind)) => {
+                let in_the_way = {
+                    let mut held = self.lock();
+                    if held.as_ref().and_then(|m| m.tailnet_port) == Some(port) {
+                        held.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = in_the_way {
+                    old.shutdown().await;
+                }
+                Some(bind().await?)
+            }
+        };
+        // Serialize publication and replacement. Otherwise concurrent listens could publish A
+        // then B, store B then A, and drop B while its sink is the current one. Take this lock
+        // before the ingress slot, and shut the old manager down outside both.
+        let (old, receiver) = {
+            let mut held = self.lock();
+            let (mut manager, receiver) = start();
+            if let Some(listener) = listener {
+                manager.serve_tailnet(listener);
+            }
+            (held.replace(manager), receiver)
+        };
+        if let Some(old) = old {
+            old.shutdown().await;
+        }
+        Ok(receiver)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FunnelManager>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -556,6 +623,88 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         assert!(!net.port_free().await);
         manager.shutdown().await;
         assert!(net.port_free().await);
+    }
+
+    /// A bind that fails on a new port leaves the held listener on its own port serving.
+    #[tokio::test]
+    async fn a_failed_bind_on_another_port_keeps_the_live_listener() {
+        let net = Tailnet::new().await;
+        let slot = FunnelSlot::default();
+        let first = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        let other = std::net::SocketAddr::from(([0, 0, 0, 0], 8443));
+        let _foreign = net.srv.tcp_listen(other).await.unwrap();
+
+        let refused = slot
+            .listen(
+                Some((8443, async || {
+                    net.srv.tcp_listen(other).await.map_err(|_| ())
+                })),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(
+            !net.port_free().await,
+            "the first listener still holds its port"
+        );
+        assert!(slot.lock().is_some(), "and is still the held listener");
+        drop(first);
+    }
+
+    /// Replacing a tailnet-serving listener, even with a public-only one, frees its port before
+    /// `listen` returns.
+    #[tokio::test]
+    async fn a_replaced_listener_frees_its_port_before_listen_returns() {
+        let net = Tailnet::new().await;
+        let slot = FunnelSlot::default();
+        let _first = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        type Bind = fn() -> std::future::Ready<Result<netstack::netsock::TcpListener, ()>>;
+        let no_bind: Option<(u16, Bind)> = None;
+        let _public_only = slot
+            .listen(no_bind, || {
+                FunnelManager::new(test_acceptor()).tap_receiver()
+            })
+            .await
+            .unwrap();
+        assert!(net.port_free().await);
+
+        // The same port again: the held listener closes first, so the bind succeeds.
+        let _again = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        let _same = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+    }
+
+    trait TapReceiver {
+        fn tap_receiver(self) -> (FunnelManager, FunnelAcceptedReceiver);
+    }
+
+    impl TapReceiver for (FunnelManager, FunnelIngressSink, FunnelAcceptedReceiver) {
+        fn tap_receiver(self) -> (FunnelManager, FunnelAcceptedReceiver) {
+            (self.0, self.2)
+        }
     }
 
     #[tokio::test]
