@@ -1679,6 +1679,10 @@ enum Intercept {
     /// An ICMP or ICMPv6 echo request to either service IP. The pump writes the reply this carries
     /// back into the TUN. Never forwarded to the overlay.
     EchoReply(Vec<u8>),
+    /// A packet the host sent to this node's own tailnet address. The pump writes it back into the
+    /// TUN unchanged, so the host receives it. Never forwarded to the overlay. See
+    /// [`plan_outbound`].
+    ToSelf,
     /// A segment of a DNS-over-TCP connection to `100.100.100.100:53` or
     /// `[fd7a:115c:a1e0::53]:53`. The pump injects the packet into the service netstack, which
     /// terminates the connection and answers through [`dns_over_tcp`](crate::dns_over_tcp); the
@@ -1804,6 +1808,31 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
     }
 }
 
+/// Whether this OS sends packets for the TUN interface's own address into the TUN, instead of
+/// delivering them inside the kernel.
+const HOST_SENDS_SELF_TRAFFIC_TO_TUN: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
+/// What the UP pump does with one packet from the host: [`plan_intercept`], then
+/// [`Intercept::ToSelf`] for a packet to `own_ip`. That is the address of the interface where the OS
+/// needs it ([`HOST_SENDS_SELF_TRAFFIC_TO_TUN`]). Without it, a ping or a connection from the host
+/// to its own tailnet IP is lost: no peer owns the address (Go v1.106.0
+/// `wgengine/userspace.go:654-672`, `handleLocalPackets`, which netstack's own check precedes).
+///
+/// Go also does this for the node's IPv6 address, which it gives the interface. Here the interface
+/// has none, so the host would not take such a packet back.
+fn plan_outbound(view: &DnsView, pkt: &[u8], own_ip: Option<Ipv4Addr>) -> Intercept {
+    match plan_intercept(view, pkt) {
+        Intercept::NotIntercepted
+            if own_ip.is_some_and(|own| {
+                base_header_addrs(pkt).is_some_and(|(_, dst)| dst == IpAddr::from(own))
+            }) =>
+        {
+            Intercept::ToSelf
+        }
+        plan => plan,
+    }
+}
+
 /// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
 /// IPv4/IPv6+UDP packet goes straight back to the querier via `device` — no host loopback socket
 /// and no overlay egress for the DNS itself (anti-leak).
@@ -1836,7 +1865,7 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 /// [`JoinSet`] when the device is built (see the StateUpdate handler). It moves application
 /// packets `device -> {in-datapath MagicDNS responder | dataplane}`:
 ///
-/// - For every received packet it runs the PURE [`plan_intercept`] against the latest MagicDNS
+/// - For every received packet it runs the PURE [`plan_outbound`] against the latest MagicDNS
 ///   [`DnsView`] (read fresh per packet; the borrow guard is never held across an `await`):
 ///   - [`Intercept::NotIntercepted`] — forward the original packet to the overlay (`up`) unchanged.
 ///   - [`Intercept::Absorbed`] — a quad-100 packet that is not a DNS query, or any packet to the
@@ -1844,6 +1873,8 @@ async fn send_local_reply(device: &Arc<AsyncTunTransport>, pkt: Vec<u8>, what: &
 ///     quad-100 gets a RST written back.
 ///   - [`Intercept::EchoReply`] — an ICMP or ICMPv6 echo request to either service IP: the echo
 ///     reply is written straight back into the TUN, never forwarded.
+///   - [`Intercept::ToSelf`] — on macOS, a packet for the interface's own address: written
+///     straight back into the TUN, never forwarded.
 ///   - [`Intercept::DnsStream`] — a quad-100 TCP/53 segment: injected into the service netstack
 ///     (`dns_tcp_tx`), which terminates the connection and answers it over DNS-over-TCP.
 ///   - [`Intercept::Dropped`] — a malformed quad-100 query: consumed, never forwarded.
@@ -1863,6 +1894,7 @@ async fn up_pump(
     dns_view_rx: watch::Receiver<Arc<DnsView>>,
     dns_channel: Channel,
     dns_tcp_tx: netstack::WakingPipeSender,
+    own_ip: Option<Ipv4Addr>,
 ) {
     // In-flight MagicDNS forward tasks. The slow `Decision::Forward` overlay round-trip
     // (bounded only by a ~5s timeout) is SPAWNED here rather than awaited inline, so one
@@ -1896,7 +1928,7 @@ async fn up_pump(
                     // Everything else forwards to the overlay unchanged. The view is read
                     // fresh per packet (mirrors the netstack serve loop); the borrow guard
                     // is dropped at the end of this statement, never held across an `await`.
-                    let plan = plan_intercept(&dns_view_rx.borrow(), p.as_ref());
+                    let plan = plan_outbound(&dns_view_rx.borrow(), p.as_ref(), own_ip);
                     match plan {
                         Intercept::NotIntercepted => {
                             overlay.push(p);
@@ -1923,6 +1955,12 @@ async fn up_pump(
                         // wrapper does.
                         Intercept::EchoReply(reply) => {
                             send_local_reply(&dev_up, reply, "service ip echo reply").await;
+                        }
+                        // The host is talking to itself: hand its packet back.
+                        Intercept::ToSelf => {
+                            if let Err(e) = dev_up.send(core::iter::once(p)).await {
+                                tracing::warn!(error = %e, "tun loopback of own traffic failed");
+                            }
                         }
                         // DNS over TCP: hand the segment to the service netstack, which owns the
                         // TCP state machine for `100.100.100.100:53`. Its replies come back out of
@@ -2602,8 +2640,17 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
             dns_channel.clone(),
         )
         .await;
-        self._joinset
-            .spawn(up_pump(dev_up, up, dns_view_rx, dns_channel, dns_tcp_tx));
+        // The address the device was built with. It keeps this one if control assigns another.
+        let own_ip =
+            HOST_SENDS_SELF_TRAFFIC_TO_TUN.then_some(self_node.tailnet_address.ipv4.addr());
+        self._joinset.spawn(up_pump(
+            dev_up,
+            up,
+            dns_view_rx,
+            dns_channel,
+            dns_tcp_tx,
+            own_ip,
+        ));
 
         // DOWN: dataplane -> device.
         let dev_down = device.clone();
@@ -3071,7 +3118,7 @@ mod tests {
         CGNAT_THRESHOLD, ExitNodeHostRoutes, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6,
         MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes, default_tun_name,
         host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for, plan_intercept,
-        rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
+        plan_outbound, rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
         tun_config_from_control,
     };
     use crate::{
@@ -7215,6 +7262,46 @@ mod tests {
         assert!(matches!(
             plan_intercept(&view, &elsewhere),
             Intercept::NotIntercepted
+        ));
+    }
+
+    /// On an OS that sends the host's traffic for its own tailnet IP into the TUN, every such
+    /// packet goes back to the host; elsewhere, and for any other address, it goes to the overlay.
+    /// Go v1.106.0 `wgengine/userspace.go:654-672`.
+    #[tokio::test]
+    async fn traffic_to_the_nodes_own_ip_returns_to_the_host() {
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
+        let node = &view.self_node.as_ref().unwrap().tailnet_address;
+        let own = Some(node.ipv4.addr());
+        for tcp in [false, true] {
+            let pkt = service_probe(node.ipv4.addr().into(), tcp, 80);
+            assert!(
+                matches!(plan_outbound(&view, &pkt, own), Intercept::ToSelf),
+                "tcp {tcp}"
+            );
+            assert!(
+                matches!(plan_outbound(&view, &pkt, None), Intercept::NotIntercepted),
+                "tcp {tcp}: this OS delivers it itself"
+            );
+        }
+        // The interface has neither the node's IPv6 address nor the `::` an IPv4-only node gets.
+        for dst in [
+            "100.64.0.99".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            IpAddr::from(node.ipv6.addr()),
+            "::".parse().unwrap(),
+        ] {
+            let pkt = service_probe(dst, true, 80);
+            assert!(
+                matches!(plan_outbound(&view, &pkt, own), Intercept::NotIntercepted),
+                "{dst} is not an address of the interface"
+            );
+        }
+        // The service IP keeps its own handling.
+        let service = service_probe(MAGIC_DNS_IP.into(), true, 853);
+        assert!(matches!(
+            plan_outbound(&view, &service, Some(MAGIC_DNS_IP)),
+            Intercept::Absorbed { reset: Some(_) }
         ));
     }
 
