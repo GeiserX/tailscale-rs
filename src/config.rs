@@ -308,16 +308,12 @@ pub struct Config {
     /// Funnel endpoint is currently active (Go `tsnet`'s "would like to be wired up for Funnel"
     /// signal, `HostInfo.WireIngress`, capver 113).
     ///
-    /// When `true`, registration and map requests set `HostInfo.WireIngress` so control provisions
-    /// the DNS / ingress records a Funnel node needs, making a later
-    /// [`Device::listen_funnel`](crate::Device::listen_funnel) (or
-    /// `serve`) session work immediately. Defaults to `false` (fail-closed): a node requests Funnel
-    /// wiring only when explicitly opted in.
-    ///
-    /// Note this fork cannot yet *terminate* public Funnel ingress — `Device::listen_funnel` is
-    /// fail-closed (no client-side ACME engine, and a self-hosted control plane provides no public
-    /// ingress relay). Setting this flag only requests server-side wiring; it does not by itself
-    /// make Funnel live.
+    /// When `true`, registration and map requests set `HostInfo.WireIngress` while no Funnel
+    /// listener is active, so control provisions the DNS / ingress records a Funnel node needs and a
+    /// later [`Device::listen_funnel`](crate::Device::listen_funnel) works immediately. While one is
+    /// active, `HostInfo.IngressEnabled` is sent instead, as in Go
+    /// (`ipn/ipnlocal/serve.go:1893-1913`). Defaults to `false` (fail-closed): a node requests
+    /// Funnel wiring only when explicitly opted in. This flag alone does not make Funnel live.
     pub wire_ingress: bool,
 
     /// VIP services this node advertises that it **hosts** (`svc:<dns-label>` names), the advertise

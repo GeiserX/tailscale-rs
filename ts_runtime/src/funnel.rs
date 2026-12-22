@@ -177,18 +177,37 @@ impl FunnelManager {
         slot: FunnelIngressSlot,
         active: Arc<AtomicBool>,
     ) -> (Self, FunnelAcceptedReceiver) {
-        let (manager, _, receiver) = Self::start(acceptor, Some((slot, active)));
+        Self::advertise_with_control(acceptor, slot, active, None)
+    }
+
+    /// Like [`advertise`](Self::advertise), and when `control` is `Some`, also pushes each
+    /// `HostInfo.IngressEnabled` transition to the live control session via
+    /// [`ts_control::ControlHandle::set_ingress_enabled`] so control stops routing public traffic
+    /// as soon as Funnel turns off (Go `ipn/ipnlocal/local.go:8052-8066`,
+    /// `ipn/ipnlocal/serve.go:1893-1913`).
+    pub fn advertise_with_control(
+        acceptor: TlsAcceptor,
+        slot: FunnelIngressSlot,
+        active: Arc<AtomicBool>,
+        control: Option<ts_control::ControlHandle>,
+    ) -> (Self, FunnelAcceptedReceiver) {
+        let (manager, _, receiver) = Self::start(acceptor, Some((slot, active, control)));
         (manager, receiver)
     }
 
     fn start(
         acceptor: TlsAcceptor,
-        advertise: Option<(FunnelIngressSlot, Arc<AtomicBool>)>,
+        advertise: Option<(
+            FunnelIngressSlot,
+            Arc<AtomicBool>,
+            Option<ts_control::ControlHandle>,
+        )>,
     ) -> (Self, FunnelIngressSink, FunnelAcceptedReceiver) {
         let (ingress_tx, ingress_rx) = mpsc::channel::<IngressConn>(MAX_INGRESS_INFLIGHT);
         let (accept_tx, accept_rx) = mpsc::channel::<FunnelAccepted>(MAX_INGRESS_INFLIGHT);
-        let advertisement = advertise
-            .map(|(slot, active)| AdvertisementGuard::install(slot, active, ingress_tx.clone()));
+        let advertisement = advertise.map(|(slot, active, control)| {
+            AdvertisementGuard::install(slot, active, control, ingress_tx.clone())
+        });
         let pump = tokio::spawn(run_pump(
             acceptor,
             ingress_rx,
@@ -229,6 +248,15 @@ impl FunnelManager {
         }
     }
 
+    /// Close only the tailnet listener, and return once its port is free. Public ingress and the
+    /// advertisement stay up.
+    async fn close_tailnet(&mut self) {
+        if let Some(tailnet) = self.tailnet.take() {
+            tailnet.abort();
+            tailnet.await.ok();
+        }
+    }
+
     /// Tear the listener down like a drop, and return once its tailnet listener is closed, so
     /// the same port can be bound again at once.
     pub async fn shutdown(mut self) {
@@ -252,7 +280,9 @@ impl FunnelSlot {
     /// the new listener also serves the tailnet on the listener `bind` returns.
     ///
     /// Only a held listener on that same port is in the way of the bind, so only that one closes
-    /// first, and the bind waits until its socket is gone. A held listener on another port keeps
+    /// first, and the bind waits until its socket is gone. It stays advertised until the new one
+    /// takes over, so control is never told that Funnel went off in between; a failed bind
+    /// withdraws it. A held listener on another port keeps
     /// serving until the bind succeeds, so a failed bind returns its error and leaves it live, as
     /// Go checks for a conflict before it touches any listener (`tsnet/tsnet.go:2239-2243`). A
     /// replaced listener is shut down before this returns, so its port is free again at once.
@@ -265,10 +295,12 @@ impl FunnelSlot {
         B: FnOnce() -> F,
         F: Future<Output = Result<netstack::netsock::TcpListener, E>>,
     {
+        // Dropped, and so withdrawn, on a failed bind or a cancelled call.
+        let mut in_the_way = None;
         let listener = match tailnet {
             None => None,
             Some((port, bind)) => {
-                let in_the_way = {
+                in_the_way = {
                     let mut held = self.lock();
                     if held.as_ref().and_then(|m| m.tailnet_port) == Some(port) {
                         held.take()
@@ -276,8 +308,8 @@ impl FunnelSlot {
                         None
                     }
                 };
-                if let Some(old) = in_the_way {
-                    old.shutdown().await;
+                if let Some(old) = &mut in_the_way {
+                    old.close_tailnet().await;
                 }
                 Some(bind().await?)
             }
@@ -293,7 +325,7 @@ impl FunnelSlot {
             }
             (held.replace(manager), receiver)
         };
-        if let Some(old) = old {
+        for old in [in_the_way, old].into_iter().flatten() {
             old.shutdown().await;
         }
         Ok(receiver)
@@ -337,17 +369,31 @@ async fn forward_tailnet(listener: netstack::netsock::TcpListener, sink: FunnelI
 struct AdvertisementGuard {
     slot: FunnelIngressSlot,
     active: Arc<AtomicBool>,
+    control: Option<ts_control::ControlHandle>,
     sink: FunnelIngressSink,
 }
 
 impl AdvertisementGuard {
-    fn install(slot: FunnelIngressSlot, active: Arc<AtomicBool>, sink: FunnelIngressSink) -> Self {
+    fn install(
+        slot: FunnelIngressSlot,
+        active: Arc<AtomicBool>,
+        control: Option<ts_control::ControlHandle>,
+        sink: FunnelIngressSink,
+    ) -> Self {
         {
             let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
             *held = Some(sink.clone());
             active.store(true, Ordering::Relaxed);
+            if let Some(control) = &control {
+                control.set_ingress_enabled(true);
+            }
         }
-        Self { slot, active, sink }
+        Self {
+            slot,
+            active,
+            control,
+            sink,
+        }
     }
 }
 
@@ -357,6 +403,9 @@ impl Drop for AdvertisementGuard {
         if held.as_ref().is_some_and(|s| s.same_channel(&self.sink)) {
             *held = None;
             self.active.store(false, Ordering::Relaxed);
+            if let Some(control) = &self.control {
+                control.set_ingress_enabled(false);
+            }
         }
     }
 }
@@ -790,6 +839,41 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             .unwrap();
     }
 
+    /// Listening again on the same port keeps the advertisement up all along, so control sees no
+    /// off and on. A failed bind withdraws it.
+    #[tokio::test]
+    async fn a_same_port_replacement_stays_advertised_unless_its_bind_fails() {
+        let net = Tailnet::new().await;
+        let parts = Parts::default();
+        let slot = FunnelSlot::default();
+        let start =
+            || FunnelManager::advertise(test_acceptor(), parts.slot.clone(), parts.active.clone());
+        let port = net.local.port();
+        let _first = slot
+            .listen(
+                Some((port, async || Ok::<_, ()>(net.listen().await))),
+                start,
+            )
+            .await
+            .unwrap();
+        let bind_while_advertised = async || {
+            assert!(parts.active.load(Ordering::Relaxed));
+            assert!(net.port_free().await);
+            Ok::<_, ()>(net.listen().await)
+        };
+        let _second = slot
+            .listen(Some((port, bind_while_advertised)), start)
+            .await
+            .unwrap();
+        assert!(parts.active.load(Ordering::Relaxed));
+        assert!(parts.slot.lock().unwrap().is_some());
+
+        let failed = slot.listen(Some((port, async || Err(()))), start).await;
+        assert!(failed.is_err());
+        assert!(!parts.active.load(Ordering::Relaxed));
+        assert!(parts.slot.lock().unwrap().is_none());
+    }
+
     trait TapReceiver {
         fn tap_receiver(self) -> (FunnelManager, FunnelAcceptedReceiver);
     }
@@ -814,5 +898,84 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         .await
         .expect("the tailnet listener closed with the receiver");
         drop(manager);
+    }
+
+    fn test_control_handle(active: Arc<AtomicBool>) -> ts_control::ControlHandle {
+        let config = ts_control::Config {
+            ingress_active: active,
+            ..Default::default()
+        };
+        let keys = ts_keys::NodeState::generate();
+        let (client, _statuses, _sideband) = ts_control::AsyncControlClient::unstarted_for_test(
+            &config,
+            &keys,
+            ts_control::Epoch::initial(),
+            ts_control::LoginGen::next(),
+        );
+        client.handle().clone()
+    }
+
+    /// `FunnelManager::advertise_with_control` drives `ControlHandle::set_ingress_enabled` on
+    /// start, receiver-drop withdrawal, manager drop/shutdown, and replacement without withdrawing
+    /// its successor. Plain `FunnelManager::advertise` (without a handle) also remains visible to
+    /// `ControlHandle::ingress_enabled()` through the shared atomic.
+    #[tokio::test(start_paused = true)]
+    async fn advertise_with_control_notifies_control_handle_on_lifecycle() {
+        let parts = Parts::default();
+        let handle = test_control_handle(parts.active.clone());
+        assert!(!handle.ingress_enabled());
+
+        // Plain advertise (no control handle) still flips the shared atomic read by ControlHandle.
+        let (plain, plain_rx) =
+            FunnelManager::advertise(test_acceptor(), parts.slot.clone(), parts.active.clone());
+        let plain_sink = parts.slot.lock().unwrap().clone().unwrap();
+        assert!(handle.ingress_enabled());
+        drop(plain_rx);
+        wait_for_close(&plain_sink).await;
+        assert!(!handle.ingress_enabled());
+        drop(plain);
+
+        // Start -> true; dropping receiver -> false.
+        let (first, receiver) = FunnelManager::advertise_with_control(
+            test_acceptor(),
+            parts.slot.clone(),
+            parts.active.clone(),
+            Some(handle.clone()),
+        );
+        let sink = parts.slot.lock().unwrap().clone().unwrap();
+        assert!(handle.ingress_enabled());
+        drop(receiver);
+        wait_for_close(&sink).await;
+        assert!(!handle.ingress_enabled());
+        drop(first);
+
+        // Start -> true; replacing with second keeps true when old drops/shuts down; shutting down
+        // second -> false.
+        let (old, old_rx) = FunnelManager::advertise_with_control(
+            test_acceptor(),
+            parts.slot.clone(),
+            parts.active.clone(),
+            Some(handle.clone()),
+        );
+        let old_sink = parts.slot.lock().unwrap().clone().unwrap();
+        assert!(handle.ingress_enabled());
+        let (new, _new_rx) = FunnelManager::advertise_with_control(
+            test_acceptor(),
+            parts.slot.clone(),
+            parts.active.clone(),
+            Some(handle.clone()),
+        );
+        drop(old_rx);
+        old.shutdown().await;
+        wait_for_close(&old_sink).await;
+        assert!(
+            handle.ingress_enabled(),
+            "old listener teardown must not withdraw successor"
+        );
+        new.shutdown().await;
+        assert!(
+            !handle.ingress_enabled(),
+            "shutting down the active listener must withdraw ingress"
+        );
     }
 }

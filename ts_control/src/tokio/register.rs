@@ -204,6 +204,7 @@ pub(super) fn register_hostinfo<'a>(
     host: &'a crate::hostinfo::HostInfoData,
     services_hash: &'a str,
 ) -> HostInfo<'a> {
+    let ingress_enabled = carried.current_ingress_enabled(config);
     HostInfo {
         hostname: carried
             .current_hostname(config)
@@ -235,9 +236,11 @@ pub(super) fn register_hostinfo<'a>(
             let services = config.advertised_services();
             (!services.is_empty()).then_some(services)
         },
-        // capver-113 Funnel "wire me up server-side" signal. IngressEnabled stays false:
-        // listen_funnel is fail-closed in this fork, so no Funnel endpoint ever goes live.
-        wire_ingress: config.wire_ingress,
+        // Funnel signals (Go `ipn/ipnlocal/serve.go:1893-1913`): `IngressEnabled` advertises a
+        // live Funnel listener; when true, `WireIngress` is omitted because control already knows
+        // DNS records are needed.
+        wire_ingress: config.wire_ingress && !ingress_enabled,
+        ingress_enabled,
         // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
         // connector (`b.appConnector != nil`). This engine has no app connector (classic or
         // conn25), so register never advertises `true` and always sends explicit `false` (Go's

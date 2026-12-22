@@ -1071,6 +1071,15 @@ impl HealthTracker {
         self.attach_connected(connected);
     }
 
+    /// The attached [`ControlHandle`](ts_control::ControlHandle), once control has started.
+    pub(crate) fn control_handle(&self) -> Option<ts_control::ControlHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .control
+            .clone()
+    }
+
     /// Follow the control client's map-poll state (see
     /// [`attach_control_handle`](Self::attach_control_handle)).
     fn attach_connected(&self, rx: watch::Receiver<bool>) {

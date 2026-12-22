@@ -2499,8 +2499,8 @@ impl Device {
     /// sockets, so only public ingress is served.
     ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
-    /// When the pump observes the close it removes the `/v0/ingress` route and clears
-    /// `HostInfo.IngressEnabled` for the next Hostinfo update to control. Calling
+    /// When the pump observes the close it removes the `/v0/ingress` route, clears
+    /// `HostInfo.IngressEnabled`, and pushes a Hostinfo update to control right away. Calling
     /// `listen_funnel` again turns it back on.
     pub async fn listen_funnel(
         &self,
@@ -2543,10 +2543,11 @@ impl Device {
         });
         self.funnel
             .listen(tailnet, || {
-                ts_runtime::funnel::FunnelManager::advertise(
+                ts_runtime::funnel::FunnelManager::advertise_with_control(
                     acceptor,
                     self.runtime.funnel_ingress_slot(),
                     self.runtime.ingress_active_flag(),
+                    self.runtime.control_handle(),
                 )
             })
             .await
