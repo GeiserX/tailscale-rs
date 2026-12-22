@@ -2141,6 +2141,7 @@ version = "0.68.0"
 dependencies = [
  "cbindgen",
  "geiserx_tailscale",
+ "geiserx_ts_control_serde",
  "geiserx_ts_keys",
  "serde_json",
  "tokio",

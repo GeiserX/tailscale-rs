@@ -18,9 +18,17 @@
 use std::{
     ffi::{self, CString, c_char, c_void},
     net::SocketAddr,
+    time::Duration,
 };
 
-use crate::{TOKIO_RUNTIME, device, ffi_guard, into_c_string, net_types::sockaddr};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, watch};
+
+use crate::{
+    TOKIO_RUNTIME, device, ffi_guard, into_c_string,
+    ipn::{node_json, out_string},
+    net_types::sockaddr,
+};
 
 /// A single node in a [`ts_status`] / [`ts_whois`] result.
 ///
@@ -287,9 +295,352 @@ pub unsafe extern "C" fn ts_whois(
     })
 }
 
+/// Snapshot this device's full status as a JSON object (like `tailscale status --json`).
+///
+/// The object has:
+/// - `self_node` (`null` before the first netmap) and `peers`. A node has the fields a node of
+///   [`ts_ipn_bus_next`](crate::ts_ipn_bus_next) has, and its traffic: `rx_bytes`, `tx_bytes`,
+///   `last_handshake` (Unix seconds or `null`) and `in_engine`.
+/// - `magic_dns_suffix`: a string or `null`.
+/// - `current_tailnet`: `null` before the first netmap, or an object with `stable_id`.
+/// - `client_version`: the object of [`ts_client_version`]. It is `null` unless
+///   `auto_update_check` of `ts_config` or [`ts_set_auto_update_check`] turned the check on, which
+///   is off by default, and control offered a version.
+///
+/// More fields may be added.
+///
+/// Returns 0 and writes a newly-allocated, NUL-terminated JSON string to `*out` (free it with
+/// [`ts_string_free`](crate::ts_string_free)). Returns -1 on error, leaving `*out` set to `NULL`.
+///
+/// This may be called from any thread while `dev` stays live.
+///
+/// # Safety
+///
+/// `dev` must be `NULL` or a live handle. `out` must be `NULL` or a valid, writable pointer to a
+/// `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_status_json(dev: Option<&device>, out: *mut *mut c_char) -> ffi::c_int {
+    // SAFETY: null or writable by precondition.
+    let out = unsafe { out_string(out) };
+    ffi_guard(move || {
+        let (Some(dev), Some(out)) = (dev, out) else {
+            tracing::error!("status_json: dev or out is null");
+            return -1;
+        };
+        match TOKIO_RUNTIME.block_on(dev.inner.status()) {
+            Ok(status) => {
+                *out = into_c_string(status_to_json(&status).to_string());
+                if out.is_null() { -1 } else { 0 }
+            }
+            Err(e) => {
+                tracing::error!(err = %e, "status_json");
+                -1
+            }
+        }
+    })
+}
+
+/// Turn the check for a newer client version on or off (like `tailscale set --update-check`). It
+/// starts as `auto_update_check` of `ts_config`, which is off by default.
+///
+/// While it is on, `client_version` of [`ts_status_json`] has the version control offers. Nothing
+/// is installed.
+///
+/// Returns 0 on success and a negative number when `dev` is `NULL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_set_auto_update_check(dev: Option<&device>, enable: bool) -> ffi::c_int {
+    ffi_guard(move || {
+        let Some(dev) = dev else {
+            tracing::error!("set_auto_update_check: dev is null");
+            return -1;
+        };
+        dev.inner.set_auto_update_check(enable);
+        0
+    })
+}
+
+/// Snapshot the WireGuard engine's traffic and handshake counters as a JSON object (Go
+/// `ipn.EngineStatus`).
+///
+/// The JSON object has `rx_bytes`, `tx_bytes`, `live_derps`, and `live_peers` (an object keyed by
+/// peer node public key, each entry carrying `rx_bytes`, `tx_bytes`, and `last_handshake` as Unix
+/// seconds or `null`).
+///
+/// Returns 0 and writes a newly-allocated, NUL-terminated JSON string to `*out` (free it with
+/// [`ts_string_free`](crate::ts_string_free)). Returns -1 on error, leaving `*out` set to `NULL`.
+///
+/// This may be called from any thread while `dev` stays live.
+///
+/// # Safety
+///
+/// `dev` must be `NULL` or a live handle. `out` must be `NULL` or a valid, writable pointer to a
+/// `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_engine_status(
+    dev: Option<&device>,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    // SAFETY: null or writable by precondition.
+    let out = unsafe { out_string(out) };
+    ffi_guard(move || {
+        let (Some(dev), Some(out)) = (dev, out) else {
+            tracing::error!("engine_status: dev or out is null");
+            return -1;
+        };
+        match TOKIO_RUNTIME.block_on(dev.inner.engine_status()) {
+            Ok(status) => {
+                *out = into_c_string(engine_status_json(&status).to_string());
+                if out.is_null() { -1 } else { 0 }
+            }
+            Err(e) => {
+                tracing::error!(err = %e, "engine_status");
+                -1
+            }
+        }
+    })
+}
+
+/// Fetch the latest Tailscale client version that control offered this node (Go
+/// `tailcfg.ClientVersion`).
+///
+/// Returns 0 and writes a newly-allocated, NUL-terminated JSON object to `*out` (free it with
+/// [`ts_string_free`](crate::ts_string_free)) with fields `running_latest`, `latest_version`,
+/// `urgent_security_update`, `notify`, `notify_url`, and `notify_text`. Returns 1 and sets `*out`
+/// to `NULL` if control has not sent a version yet. Returns -1 and sets `*out` to `NULL` on error.
+///
+/// It does not depend on `auto_update_check`.
+///
+/// Non-blocking. May be called from any thread while `dev` stays live.
+///
+/// # Safety
+///
+/// `dev` must be `NULL` or a live handle. `out` must be `NULL` or a valid, writable pointer to a
+/// `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_client_version(
+    dev: Option<&device>,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    // SAFETY: null or writable by precondition.
+    let out = unsafe { out_string(out) };
+    ffi_guard(move || {
+        let (Some(dev), Some(out)) = (dev, out) else {
+            tracing::error!("client_version: dev or out is null");
+            return -1;
+        };
+        let rx = dev.inner.watch_client_version();
+        let version = rx.borrow().clone();
+        write_client_version(version.as_ref(), out)
+    })
+}
+
+/// A subscription to the client version control offers, created with [`ts_watch_client_version`].
+pub struct client_version_watcher(Mutex<watch::Receiver<Option<tailscale::ClientVersion>>>);
+
+/// Subscribe to updates of the Tailscale client version control offers this node.
+///
+/// The subscription starts after the version control has already sent, which it never reports. To
+/// miss none, subscribe first and then read the current version with [`ts_client_version`].
+///
+/// Read updates with [`ts_client_version_next`] and free the handle with
+/// [`ts_client_version_close`]. The watcher may outlive the device; it then ends.
+///
+/// Returns `NULL` if `dev` is `NULL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_watch_client_version(
+    dev: Option<&device>,
+) -> Option<Box<client_version_watcher>> {
+    ffi_guard(move || {
+        let Some(dev) = dev else {
+            tracing::error!("watch_client_version: dev is null");
+            return None;
+        };
+        Some(Box::new(client_version_watcher(Mutex::new(
+            dev.inner.watch_client_version(),
+        ))))
+    })
+}
+
+/// Wait for the next client version offered by control, for at most `timeout_ms` milliseconds, or
+/// without limit when `timeout_ms` is negative.
+///
+/// Only the newest version is kept: when several arrive between two calls, the next call gives the
+/// last one. See [`ts_watch_client_version`] for the version that was there before.
+///
+/// Returns 1 and writes a newly-allocated, NUL-terminated JSON object to `*out` (free it with
+/// [`ts_string_free`](crate::ts_string_free)), 0 when the timeout expired, or -1 on error or once
+/// the device has stopped. `*out` is `NULL` unless the result is 1.
+///
+/// # Safety
+///
+/// `watcher` must be `NULL` or a live handle. `out` must be `NULL` or a valid, writable pointer to
+/// a `char *`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_client_version_next(
+    watcher: Option<&client_version_watcher>,
+    timeout_ms: ffi::c_int,
+    out: *mut *mut c_char,
+) -> ffi::c_int {
+    // SAFETY: null or writable by precondition.
+    let out = unsafe { out_string(out) };
+    ffi_guard(move || {
+        let (Some(watcher), Some(out)) = (watcher, out) else {
+            tracing::error!("client_version_next: watcher or out is null");
+            return -1;
+        };
+        let next = async {
+            let mut rx = watcher.0.lock().await;
+            loop {
+                rx.changed().await.ok()?;
+                if let Some(version) = rx.borrow_and_update().clone() {
+                    return Some(version);
+                }
+            }
+        };
+        let result = TOKIO_RUNTIME.block_on(async {
+            match u64::try_from(timeout_ms) {
+                Ok(ms) => tokio::time::timeout(Duration::from_millis(ms), next)
+                    .await
+                    .ok(),
+                Err(_) => Some(next.await),
+            }
+        });
+        match result {
+            None => 0,
+            Some(None) => -1,
+            Some(Some(version)) => {
+                *out = into_c_string(client_version_json(&version).to_string());
+                if out.is_null() { -1 } else { 1 }
+            }
+        }
+    })
+}
+
+/// End a client-version subscription and free its handle. `NULL` is ignored.
+///
+/// Must not be called concurrently with [`ts_client_version_next`] on the same handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn ts_client_version_close(watcher: Option<Box<client_version_watcher>>) {
+    ffi_guard(move || drop(watcher))
+}
+
+fn write_client_version(
+    version: Option<&tailscale::ClientVersion>,
+    out: &mut *mut c_char,
+) -> ffi::c_int {
+    let Some(version) = version else {
+        *out = std::ptr::null_mut();
+        return 1;
+    };
+    *out = into_c_string(client_version_json(version).to_string());
+    if out.is_null() { -1 } else { 0 }
+}
+
+pub(crate) fn client_version_json(v: &tailscale::ClientVersion) -> Value {
+    json!({
+        "running_latest": v.running_latest,
+        "latest_version": v.latest_version,
+        "urgent_security_update": v.urgent_security_update,
+        "notify": v.notify,
+        "notify_url": v.notify_url,
+        "notify_text": v.notify_text,
+    })
+}
+
+/// A node as the status has it: with its traffic counters.
+fn status_node_json(node: &tailscale::StatusNode) -> Value {
+    let mut object = node_json(node);
+    object["rx_bytes"] = node.rx_bytes.into();
+    object["tx_bytes"] = node.tx_bytes.into();
+    object["last_handshake"] = node.last_handshake.map(|at| at.timestamp()).into();
+    object["in_engine"] = node.in_engine.into();
+    object
+}
+
+pub(crate) fn status_to_json(s: &tailscale::Status) -> Value {
+    json!({
+        "self_node": s.self_node.as_ref().map(status_node_json),
+        "peers": s.peers.iter().map(status_node_json).collect::<Vec<_>>(),
+        "magic_dns_suffix": s.magic_dns_suffix,
+        "current_tailnet": s.current_tailnet.as_ref().map(|t| json!({
+            "stable_id": t.stable_id.as_ref().map(|id| id.0.as_str()),
+        })),
+        "client_version": s.client_version.as_ref().map(client_version_json),
+    })
+}
+
+pub(crate) fn engine_status_json(s: &tailscale::EngineStatus) -> Value {
+    let live_peers: serde_json::Map<String, Value> = s
+        .live_peers
+        .iter()
+        .map(|(key, peer)| {
+            (
+                key.to_string(),
+                json!({
+                    "rx_bytes": peer.rx_bytes,
+                    "tx_bytes": peer.tx_bytes,
+                    "last_handshake": peer.last_handshake.map(|at| at.timestamp()),
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "rx_bytes": s.rx_bytes,
+        "tx_bytes": s.tx_bytes,
+        "live_derps": s.live_derps,
+        "live_peers": live_peers,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A peer with a different value in each field that a binding could mix up.
+    pub(crate) fn node() -> tailscale::StatusNode {
+        let wire = ts_control_serde::Node {
+            stable_id: ts_control_serde::StableNodeId("n1"),
+            name: "peer.tail1.ts.net.".into(),
+            addresses: vec![
+                "100.64.0.2/32".parse().unwrap(),
+                "fd7a:115c:a1e0::2/128".parse().unwrap(),
+            ],
+            allowed_ips: Some(vec!["10.0.0.0/24".parse().unwrap()]),
+            online: Some(true),
+            last_seen: Some("2026-02-03T04:05:06Z".parse().unwrap()),
+            ..Default::default()
+        };
+        let mut node = tailscale::StatusNode::from_node(&(&wire).into());
+        node.rx_bytes = 11;
+        node.tx_bytes = 22;
+        node.last_handshake = Some("2026-02-03T04:05:07.5Z".parse().unwrap());
+        node.in_engine = true;
+        node
+    }
+
+    #[test]
+    fn a_node_in_the_status_has_its_traffic_counters() {
+        let mut s = status(None);
+        s.self_node = Some(node());
+        s.peers = vec![node()];
+        let encoded = status_to_json(&s);
+        let expected = json!({
+            "stable_id": "n1",
+            "display_name": "peer.tail1.ts.net",
+            "ipv4": "100.64.0.2",
+            "ipv6": "fd7a:115c:a1e0::2",
+            "online": true,
+            "last_seen": 1_770_091_506,
+            "allowed_routes": ["10.0.0.0/24"],
+            "is_exit_node": false,
+            "rx_bytes": 11,
+            "tx_bytes": 22,
+            "last_handshake": 1_770_091_507,
+            "in_engine": true,
+        });
+        assert_eq!(encoded["peers"], json!([expected]));
+        assert_eq!(encoded["self_node"], expected);
+    }
 
     fn status(current_tailnet: Option<tailscale::TailnetStatus>) -> tailscale::Status {
         tailscale::Status {
@@ -370,5 +721,122 @@ mod tests {
             call(Box::new(move || Ok(populated))),
             (0, Some("tailnet-abcd".to_string()))
         );
+    }
+
+    #[test]
+    fn null_handles_fail_and_zero_out_pointers() {
+        let mut out: *mut c_char = std::ptr::dangling_mut();
+        // SAFETY: null handles are allowed and `out` is writable.
+        unsafe {
+            assert_eq!(ts_status_json(None, &mut out), -1);
+            assert!(out.is_null());
+
+            out = std::ptr::dangling_mut();
+            assert_eq!(ts_engine_status(None, &mut out), -1);
+            assert!(out.is_null());
+
+            out = std::ptr::dangling_mut();
+            assert_eq!(ts_client_version(None, &mut out), -1);
+            assert!(out.is_null());
+
+            out = std::ptr::dangling_mut();
+            assert_eq!(ts_client_version_next(None, 0, &mut out), -1);
+            assert!(out.is_null());
+        }
+        assert_eq!(ts_set_auto_update_check(None, true), -1);
+        assert!(ts_watch_client_version(None).is_none());
+        ts_client_version_close(None);
+    }
+
+    #[test]
+    fn status_and_engine_status_json_carry_counters_and_client_version() {
+        let hs = "2026-02-03T04:05:06Z".parse().unwrap();
+        let key = ts_keys::NodePrivateKey::random().public_key();
+        let mut engine = tailscale::EngineStatus::default();
+        engine.rx_bytes = 4096;
+        engine.tx_bytes = 8192;
+        engine.live_derps = 2;
+        let mut traffic = tailscale::PeerTraffic::default();
+        traffic.rx_bytes = 4096;
+        traffic.tx_bytes = 8192;
+        traffic.last_handshake = Some(hs);
+        engine.live_peers.insert(key, traffic);
+        assert_eq!(
+            engine_status_json(&engine),
+            json!({
+                "rx_bytes": 4096,
+                "tx_bytes": 8192,
+                "live_derps": 2,
+                "live_peers": {
+                    key.to_string(): {
+                        "rx_bytes": 4096,
+                        "tx_bytes": 8192,
+                        "last_handshake": hs.timestamp(),
+                    }
+                }
+            })
+        );
+
+        let mut cv = tailscale::ClientVersion::default();
+        cv.latest_version = "1.110.0".to_owned();
+        cv.urgent_security_update = true;
+        cv.notify = true;
+        cv.notify_url = "https://example.com/update".to_owned();
+        cv.notify_text = "Update available".to_owned();
+
+        let mut s = status(None);
+        s.client_version = Some(cv.clone());
+        let encoded = status_to_json(&s);
+        assert_eq!(
+            encoded["client_version"],
+            json!({
+                "running_latest": false,
+                "latest_version": "1.110.0",
+                "urgent_security_update": true,
+                "notify": true,
+                "notify_url": "https://example.com/update",
+                "notify_text": "Update available",
+            })
+        );
+    }
+
+    #[test]
+    fn client_version_watcher_delivers_updates_timeouts_and_close() {
+        let (tx, rx) = watch::channel(None);
+        let watcher = Box::new(client_version_watcher(Mutex::new(rx)));
+
+        let mut out: *mut c_char = std::ptr::dangling_mut();
+        // SAFETY: `watcher` is live and `out` is writable.
+        assert_eq!(
+            unsafe { ts_client_version_next(Some(&watcher), 5, &mut out) },
+            0
+        );
+        assert!(out.is_null());
+
+        let mut cv = tailscale::ClientVersion::default();
+        cv.latest_version = "1.110.0".to_owned();
+        tx.send_replace(Some(cv));
+
+        // SAFETY: `watcher` is live and `out` is writable.
+        assert_eq!(
+            unsafe { ts_client_version_next(Some(&watcher), 1000, &mut out) },
+            1
+        );
+        assert!(!out.is_null());
+        // SAFETY: `out` came from `into_c_string`.
+        let text = unsafe { CString::from_raw(out) }.into_string().unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["latest_version"], "1.110.0");
+
+        drop(tx);
+        out = std::ptr::dangling_mut();
+        // SAFETY: `watcher` is live and `out` is writable.
+        assert_eq!(
+            unsafe { ts_client_version_next(Some(&watcher), 1000, &mut out) },
+            -1
+        );
+        assert!(out.is_null());
+
+        ts_client_version_close(Some(watcher));
     }
 }

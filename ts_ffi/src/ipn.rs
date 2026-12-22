@@ -246,6 +246,9 @@ pub const NOTIFY_PEER_CHANGES: u64 = 1 << 12;
 /// [`ts_watch_ipn_bus`]: like [`NOTIFY_PEER_CHANGES`], and report a change of only the online state
 /// or the last-seen time as a patch.
 pub const NOTIFY_PEER_PATCHES: u64 = 1 << 15;
+/// [`ts_watch_ipn_bus`]: report each peer's WireGuard session state (`peer_state`): every non-`none`
+/// state in the first notification, then each transition in order.
+pub const NOTIFY_PEER_WIREGUARD_STATE: u64 = 1 << 18;
 
 /// A subscription to a device's notifications, made with [`ts_watch_ipn_bus`].
 pub struct ipn_bus_watcher(Mutex<tailscale::IpnBusWatcher>);
@@ -257,8 +260,8 @@ pub struct ipn_bus_watcher(Mutex<tailscale::IpnBusWatcher>);
 /// notifications with [`ts_ipn_bus_next`], and free the watcher with [`ts_ipn_bus_close`]. The
 /// watcher may outlive the device; it then ends.
 ///
-/// Blocks until the device's first registration is done, so a device that has never logged in does
-/// not report its first login URL here.
+/// This also works while the device registers for the first time: a device that nobody has logged in
+/// yet reports its login URL here.
 ///
 /// Returns `NULL` on error.
 #[unsafe(no_mangle)]
@@ -284,6 +287,10 @@ fn watch_opts(mask: u64) -> NotifyWatchOpt {
         (NOTIFY_INITIAL_NETMAP, NotifyWatchOpt::INITIAL_NETMAP),
         (NOTIFY_PEER_CHANGES, NotifyWatchOpt::PEER_CHANGES),
         (NOTIFY_PEER_PATCHES, NotifyWatchOpt::PEER_PATCHES),
+        (
+            NOTIFY_PEER_WIREGUARD_STATE,
+            NotifyWatchOpt::PEER_WIREGUARD_STATE,
+        ),
     ]
     .into_iter()
     .filter(|(bit, _)| mask & bit != 0)
@@ -306,11 +313,14 @@ fn watch_opts(mask: u64) -> NotifyWatchOpt {
 /// - `peers`: every peer. With `TS_NOTIFY_PEER_CHANGES`, `peers_changed` (peers) and `peers_removed`
 ///   (stable ids) instead. With `TS_NOTIFY_PEER_PATCHES`, also `peers_patched`: objects with a
 ///   `stable_id` and the new `online` or `last_seen`.
+/// - `peer_state`: with `TS_NOTIFY_PEER_WIREGUARD_STATE`, an object keyed by peer `stable_id`,
+///   each entry `{"state": "none"|"handshake"|"established"|"expired", "at_ms": <Unix ms>}`.
 /// - `self`: this node, when it changed.
 ///
 /// A node has `stable_id`, `display_name`, `ipv4`, `ipv6`, `online` (`null` for unknown),
 /// `last_seen` (Unix seconds or `null`), `allowed_routes` and `is_exit_node`. More fields may be
-/// added.
+/// added. The traffic counters of a peer are not part of a notification: read them with
+/// [`ts_status_json`](crate::ts_status_json).
 ///
 /// # Safety
 ///
@@ -367,7 +377,7 @@ pub extern "C" fn ts_ipn_bus_close(watcher: Option<Box<ipn_bus_watcher>>) {
 /// # Safety
 ///
 /// `out` must be null or valid for writes for as long as the result is used.
-unsafe fn out_string<'a>(out: *mut *mut c_char) -> Option<&'a mut *mut c_char> {
+pub(crate) unsafe fn out_string<'a>(out: *mut *mut c_char) -> Option<&'a mut *mut c_char> {
     if out.is_null() {
         return None;
     }
@@ -416,12 +426,31 @@ fn notify_json(notify: &Notify) -> Value {
                 .collect()
         }),
     );
+    let peer_state = notify.peer_state.as_ref();
+    set(
+        "peer_state",
+        peer_state.map(|states| {
+            states
+                .iter()
+                .map(|(id, state)| {
+                    let entry = json!({
+                        "state": state.state.to_string(),
+                        "at_ms": state.at.timestamp_millis(),
+                    });
+                    (id.0.clone(), entry)
+                })
+                .collect::<serde_json::Map<String, Value>>()
+                .into()
+        }),
+    );
     let me = notify.self_change.as_ref();
     set("self", me.map(|n| node_json(&StatusNode::from_node(n))));
     Value::Object(object)
 }
 
-fn node_json(node: &StatusNode) -> Value {
+/// A node as a notification has it. The bus does not fill in the traffic counters, so they are
+/// left out instead of shown as zero.
+pub(crate) fn node_json(node: &StatusNode) -> Value {
     json!({
         "stable_id": node.stable_id.0,
         "display_name": node.display_name,
@@ -635,13 +664,59 @@ mod tests {
         let all = NotifyWatchOpt::INITIAL_STATE
             | NotifyWatchOpt::INITIAL_NETMAP
             | NotifyWatchOpt::PEER_CHANGES
-            | NotifyWatchOpt::PEER_PATCHES;
+            | NotifyWatchOpt::PEER_PATCHES
+            | NotifyWatchOpt::PEER_WIREGUARD_STATE;
         assert_eq!(
-            watch_opts(0x900a),
+            watch_opts(0x4900a),
             all,
-            "(1<<1) | (1<<3) | (1<<12) | (1<<15)"
+            "(1<<1) | (1<<3) | (1<<12) | (1<<15) | (1<<18)"
         );
         assert_eq!(watch_opts(u64::MAX), all, "unknown bits are ignored");
+    }
+
+    #[test]
+    fn a_notification_carries_peer_wireguard_state() {
+        use tailscale::PeerWireGuardState as State;
+
+        let at = "2026-02-03T04:05:06.780Z".parse().unwrap();
+        for (state, name) in [
+            (State::None, "none"),
+            (State::Handshake, "handshake"),
+            (State::Established, "established"),
+            (State::Expired, "expired"),
+        ] {
+            let mut notify = Notify::default();
+            let id = tailscale::StableNodeId("n1".into());
+            notify.peer_state = Some([(id, tailscale::PeerState::new(state, at))].into());
+            assert_eq!(
+                notify_json(&notify),
+                json!({"peer_state": {"n1": {"state": name, "at_ms": 1_770_091_506_780_i64}}})
+            );
+        }
+    }
+
+    /// Every list of nodes has the node's fields, and none has traffic counters, whatever the node
+    /// says: the bus never measures them.
+    #[test]
+    fn a_node_in_a_notification_has_no_traffic_counters() {
+        let node = crate::status::tests::node();
+        let mut notify = Notify::default();
+        notify.net_map = Some(vec![node.clone()]);
+        notify.peers_changed = Some(vec![node]);
+        let expected = json!([{
+            "stable_id": "n1",
+            "display_name": "peer.tail1.ts.net",
+            "ipv4": "100.64.0.2",
+            "ipv6": "fd7a:115c:a1e0::2",
+            "online": true,
+            "last_seen": 1_770_091_506,
+            "allowed_routes": ["10.0.0.0/24"],
+            "is_exit_node": false,
+        }]);
+        assert_eq!(
+            notify_json(&notify),
+            json!({"peers": expected, "peers_changed": expected})
+        );
     }
 
     #[test]
