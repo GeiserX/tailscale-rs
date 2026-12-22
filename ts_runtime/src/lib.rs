@@ -1670,7 +1670,9 @@ impl Runtime {
         timeout: Option<Duration>,
     ) -> Result<Option<Arc<routecheck::RouteCheckReport>>, Error> {
         let timeout = routecheck::clamp_timeout(timeout);
-        let Some(self_node) = self.control.ask(control_runner::SelfNode).await? else {
+        // The current value: `SelfNode` would wait for the first netmap.
+        let self_node = self.control.ask(control_runner::WatchSelfNode).await?;
+        let Some(self_node) = self_node.borrow().clone() else {
             return Ok(None);
         };
         let peers = self
@@ -1781,7 +1783,8 @@ impl Runtime {
     }
 
     /// Publish the Linux firewall settings as a single route change. As with
-    /// LAN access, host programming follows asynchronously on the TUN actor.
+    /// LAN access, host programming follows asynchronously on the TUN actor. Dropping the call does
+    /// not take the settings back: they apply with the next route change.
     pub async fn set_linux_netfilter(
         &self,
         prefs: ts_control::LinuxNetfilter,
@@ -2334,6 +2337,8 @@ async fn routecheck_loop(
     force: Option<String>,
 ) {
     let mut refresher = routecheck::Refresher::default();
+    // The first netmap may have arrived before this watch began.
+    netmap_rx.mark_changed();
     while netmap_rx.changed().await.is_ok() {
         let (Some(control), Some(tracker)) = (control.upgrade(), peer_tracker.upgrade()) else {
             return;
@@ -2661,6 +2666,7 @@ mod c2n_state {
         exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
         active_exit_rx: watch::Receiver<Option<ts_control::StableNodeId>>,
         exit_node_allow_lan_access_rx: watch::Receiver<bool>,
+        linux_netfilter_rx: watch::Receiver<ts_control::LinuxNetfilter>,
         state_rx: watch::Receiver<DeviceState>,
         health: HealthTracker,
         snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
@@ -2701,6 +2707,7 @@ mod c2n_state {
                 exit_node_rx: env.exit_node_rx.clone(),
                 active_exit_rx,
                 exit_node_allow_lan_access_rx: env.exit_node_allow_lan_access_rx.clone(),
+                linux_netfilter_rx: env.linux_netfilter_rx.clone(),
                 state_rx,
                 health,
                 snapshot,
@@ -2843,8 +2850,18 @@ mod c2n_state {
             map.insert("AdvertiseRoutes".into(), advertise_routes_val);
             map.insert("AdvertiseServices".into(), advertise_services_val);
             map.insert("Sync".into(), serde_json::Value::String(String::new()));
-            map.insert("NoSNAT".into(), serde_json::Value::Bool(false));
-            map.insert("NetfilterMode".into(), serde_json::json!(0));
+            let netfilter = *self.linux_netfilter_rx.borrow();
+            map.insert(
+                "NoSNAT".into(),
+                serde_json::Value::Bool(!netfilter.snat_subnet_routes),
+            );
+            // Go `types/preftype/netfiltermode.go:16-20`.
+            let mode = match netfilter.mode {
+                ts_control::NetfilterMode::Off => 0,
+                ts_control::NetfilterMode::NoDivert => 1,
+                ts_control::NetfilterMode::On => 2,
+            };
+            map.insert("NetfilterMode".into(), serde_json::json!(mode));
             if let Some(op) = &self.static_prefs.operator_user
                 && !op.is_empty()
             {
@@ -4409,6 +4426,8 @@ mod tests {
         assert_eq!(prefs_before["Hostname"], "test-box");
         assert_eq!(prefs_before["RouteAll"], false);
         assert_eq!(prefs_before["CorpDNS"], true);
+        assert_eq!(prefs_before["NoSNAT"], false);
+        assert_eq!(prefs_before["NetfilterMode"], 0);
         assert_eq!(prefs_before["Config"]["PrivateNodeKey"], "");
         assert_eq!(prefs_before["Config"]["OldPrivateNodeKey"], "");
         assert_eq!(prefs_before["Config"]["NetworkLockKey"], "");
@@ -4416,8 +4435,15 @@ mod tests {
         // Live pref update is reflected immediately without rebuilding C2nState.
         let _ = pref_cells.accept_routes.send(true);
         let _ = pref_cells.accept_dns.send(false);
+        let _ = pref_cells.linux_netfilter.send(ts_control::LinuxNetfilter {
+            mode: ts_control::NetfilterMode::On,
+            snat_subnet_routes: false,
+            ..Default::default()
+        });
         advertise.lock().unwrap().hostname = "renamed".into();
         let prefs_after = c2n.prefs_json();
+        assert_eq!(prefs_after["NoSNAT"], true);
+        assert_eq!(prefs_after["NetfilterMode"], 2);
         assert_eq!(prefs_after["Hostname"], "renamed");
         assert_eq!(prefs_after["RouteAll"], true);
         assert_eq!(prefs_after["CorpDNS"], false);

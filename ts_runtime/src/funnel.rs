@@ -40,7 +40,7 @@ use std::sync::{
 use netstack::netsock::TcpStream as OverlayStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
 };
 use ts_control::tls::TlsAcceptor;
 
@@ -52,6 +52,10 @@ use crate::serve::AsyncReadWrite;
 /// queued conn pins an overlay TCP socket (~512 KiB rx+tx buffers — see `tcp_buffer_size` in
 /// AGENTS.md), so the cap is deliberately modest.
 const MAX_INGRESS_INFLIGHT: usize = 256;
+
+/// How long a client may take for its TLS handshake. Without it, clients that connect and send
+/// nothing would hold every in-flight place of the listener.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A raw (not-yet-TLS-terminated) Funnel ingress connection the peerAPI `/v0/ingress` handler
 /// hijacked off the relay's POST and handed to the [`FunnelManager`]'s sink.
@@ -190,6 +194,7 @@ impl FunnelManager {
             ingress_rx,
             accept_tx,
             advertisement.clone(),
+            MAX_INGRESS_INFLIGHT,
         ))
         .abort_handle();
 
@@ -361,20 +366,29 @@ impl Drop for AdvertisementGuard {
 /// One handshake per connection, spawned so a slow handshake on one public client can't head-of-line
 /// block another. A handshake failure drops the connection (fail-closed, logged). Ends when
 /// `ingress_rx` closes (sink dropped) or `accept_tx` closes (embedder dropped the receiver).
+///
+/// At most `inflight` connections are in a handshake or wait for room in `accept_tx`. The rest stay
+/// queued in `ingress_rx`, so an embedder that stops accepting back-pressures both legs.
 async fn run_pump(
     acceptor: TlsAcceptor,
     mut ingress_rx: mpsc::Receiver<IngressConn>,
     accept_tx: mpsc::Sender<FunnelAccepted>,
     advertisement: Option<AdvertisementGuard>,
+    inflight: usize,
 ) {
+    let places = Arc::new(Semaphore::new(inflight));
     loop {
+        let next = async {
+            let place = Arc::clone(&places).acquire_owned().await.ok()?;
+            Some((place, ingress_rx.recv().await?))
+        };
         // Prefer closure over queued ingress, including sends through a peerAPI snapshot
         // taken before withdrawal. No separate task is needed to watch the receiver.
-        let conn = tokio::select! {
+        let (place, conn) = tokio::select! {
             biased;
             _ = accept_tx.closed() => break,
-            conn = ingress_rx.recv() => match conn {
-                Some(conn) => conn,
+            next = next => match next {
+                Some(next) => next,
                 None => break,
             },
         };
@@ -382,6 +396,7 @@ async fn run_pump(
         let accept_tx = accept_tx.clone();
         tokio::spawn(async move {
             terminate_and_forward(&acceptor, conn, &accept_tx).await;
+            drop(place);
         });
     }
     drop(advertisement);
@@ -389,7 +404,7 @@ async fn run_pump(
 
 /// Terminate TLS on one hijacked ingress stream and forward the decrypted stream. Anti-leak: TLS is
 /// terminated on the overlay stream (never a host socket); no plaintext downgrade — a handshake
-/// failure drops the connection.
+/// failure drops the connection, and so does a closed receiver or [`HANDSHAKE_TIMEOUT`].
 async fn terminate_and_forward(
     acceptor: &TlsAcceptor,
     conn: IngressConn,
@@ -400,12 +415,21 @@ async fn terminate_and_forward(
         src,
         stream,
     } = conn;
-    let tls = match acceptor.accept(stream).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::debug!(%target, %src, error = %e, "funnel ingress: TLS handshake failed; dropping conn");
-            return;
-        }
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+    let tls = tokio::select! {
+        biased;
+        () = accept_tx.closed() => return,
+        tls = handshake => match tls {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                tracing::debug!(%target, %src, error = %e, "funnel ingress: TLS handshake failed; dropping conn");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%target, %src, "funnel ingress: TLS handshake timed out; dropping conn");
+                return;
+            }
+        },
     };
     let accepted = FunnelAccepted {
         target,
@@ -612,6 +636,75 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             .unwrap();
         assert_eq!(conn.target, net.local.to_string());
         assert_eq!(conn.src, net.remote.to_string());
+    }
+
+    /// A pump with one place, two silent clients, and the sink and receiver around it. The first
+    /// client has the place, the second waits in the queue.
+    async fn full_pump(
+        net: &Tailnet,
+    ) -> (
+        [netstack::netsock::TcpStream; 2],
+        FunnelIngressSink,
+        FunnelAcceptedReceiver,
+    ) {
+        let (sink, ingress) = mpsc::channel(1);
+        let (accept_tx, receiver) = mpsc::channel(1);
+        tokio::spawn(run_pump(test_acceptor(), ingress, accept_tx, None, 1));
+        tokio::spawn(forward_tailnet(net.listen().await, sink.clone()));
+        let mut clients = Vec::new();
+        for port in [40000, 40001] {
+            let from = std::net::SocketAddr::new(net.remote.ip(), port);
+            clients.push(net.cli.tcp_connect(from, net.local).await.unwrap());
+        }
+        let queued = async {
+            while sink.capacity() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+            .await
+            .expect("the second client waits in the queue");
+        (clients.try_into().ok().unwrap(), sink, receiver)
+    }
+
+    /// A connection waits in the queue while every in-flight place is taken, and moves up when one
+    /// becomes free.
+    #[tokio::test]
+    async fn inflight_connections_are_bounded() {
+        let net = Tailnet::new().await;
+        let ([first, _second], sink, _receiver) = full_pump(&net).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(sink.capacity(), 0, "the first client still has the place");
+        drop(first);
+        let moved_up = async {
+            while sink.capacity() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), moved_up)
+            .await
+            .expect("the second client got the place");
+    }
+
+    /// A client that never starts its handshake is cut off after the limit, or at once when the
+    /// embedder drops the receiver.
+    #[tokio::test]
+    async fn a_silent_client_is_cut_off() {
+        use tokio::io::AsyncReadExt as _;
+
+        for close in [false, true] {
+            let net = Tailnet::new().await;
+            let ([mut first, _second], _sink, receiver) = full_pump(&net).await;
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let receiver = (!close).then_some(receiver);
+            let end = tokio::time::timeout(HANDSHAKE_TIMEOUT * 2, first.read(&mut [0; 1])).await;
+            assert!(matches!(end, Ok(Ok(0) | Err(_))), "closed: {end:?}");
+            let waited = start.elapsed();
+            assert_eq!(waited < HANDSHAKE_TIMEOUT / 2, close, "after {waited:?}");
+            drop(receiver);
+            tokio::time::resume();
+        }
     }
 
     #[tokio::test]

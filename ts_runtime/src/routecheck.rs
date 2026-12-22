@@ -239,16 +239,21 @@ where
     })
 }
 
-/// Each overlapping router's id, routes and online flag.
-pub(crate) type RouterKey = BTreeSet<(NodeId, Vec<ipnet::IpNet>, Option<bool>)>;
+/// Each overlapping router's id, routes, online flag and underlay endpoints.
+pub(crate) type RouterKey = BTreeSet<(
+    NodeId,
+    Vec<ipnet::IpNet>,
+    Option<bool>,
+    Vec<std::net::SocketAddr>,
+)>;
 
 /// What a background refresh compares to decide whether the routers changed (Go's
 /// `RouterTracker` reports added, modified and removed routers): each overlapping router's id,
-/// routes and online flag.
+/// routes, online flag and underlay endpoints.
 pub(crate) fn router_key(peers: &[Node]) -> RouterKey {
     ha_routers(peers)
         .into_iter()
-        .map(|n| (n.id, routes(n), n.online))
+        .map(|n| (n.id, routes(n), n.online, n.underlay_addresses.clone()))
         .collect()
 }
 
@@ -275,13 +280,18 @@ impl Refresher {
     }
 
     /// Seed an empty cache from control's online flags, and answer whether the overlapping
-    /// routers changed since the last probe, so a new one must run.
+    /// routers changed since the last probe, so a new one must run. Without a tailnet address there
+    /// is nothing to probe from, and the first address starts a probe.
     pub(crate) fn needs_probe(
         &mut self,
         cache: &RouteCheck,
         self_node: &Node,
         peers: &[Node],
     ) -> bool {
+        if families(self_node) == (false, false) {
+            self.last_key = None;
+            return false;
+        }
         if cache.report().is_none()
             && let Some(seed) = bootstrap(self_node, peers, now())
         {
@@ -468,6 +478,25 @@ mod tests {
             1,
             "bootstrapped again, not the old session's empty report"
         );
+    }
+
+    /// A router's new endpoints start a probe, and so does the first tailnet address of this node.
+    #[test]
+    fn new_endpoints_and_a_first_address_need_a_probe() {
+        let cache = RouteCheck::default();
+        let mut refresher = Refresher::default();
+        let mut peers = vec![
+            node(2, "100.64.0.2", &["10.0.0.0/24"], Some(true)),
+            node(3, "100.64.0.3", &["10.0.0.0/24"], Some(true)),
+        ];
+        let mut bare = self_node();
+        bare.addresses.clear();
+        assert!(!refresher.needs_probe(&cache, &bare, &peers));
+        assert!(refresher.needs_probe(&cache, &self_node(), &peers));
+        assert!(!refresher.needs_probe(&cache, &self_node(), &peers));
+        peers[0].underlay_addresses = vec!["192.0.2.7:41641".parse().unwrap()];
+        assert!(refresher.needs_probe(&cache, &self_node(), &peers));
+        assert!(!refresher.needs_probe(&cache, &self_node(), &peers));
     }
 
     /// The cache never replaces a newer report with an older one (Go `Refresh`).
