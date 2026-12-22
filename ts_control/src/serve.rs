@@ -270,7 +270,8 @@ pub async fn listen_tls(cfg: &ServeConfig) -> Result<TlsAcceptor, CertError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FunnelOptions {
     /// Reject tailnet-internal connections, serving *only* public Funnel ingress (`tsnet`'s
-    /// `FunnelOnly`). When `false`, the same listener accepts both tailnet and Funnel traffic.
+    /// `FunnelOnly`). When `false` (the default, as in Go), the listener also binds the port on
+    /// the tailnet and yields those connections, TLS-terminated, over the same receiver.
     pub funnel_only: bool,
 }
 
@@ -306,6 +307,15 @@ pub enum FunnelError {
         /// Names exactly what is missing to serve public Funnel ingress.
         detail: String,
     },
+    /// The tailnet side of a listener without `funnel_only` could not bind `port` on this node's
+    /// overlay, most often because another listener already holds it (Go
+    /// `tsnet: listener already open`, `tsnet/tsnet.go:2239-2242`). `detail` is the bind error.
+    Listen {
+        /// The tailnet port that could not be bound.
+        port: u16,
+        /// The overlay bind error.
+        detail: String,
+    },
 }
 
 impl core::fmt::Display for FunnelError {
@@ -322,6 +332,9 @@ impl core::fmt::Display for FunnelError {
             FunnelError::Unsupported { detail } => {
                 write!(f, "Funnel ingress is unsupported in this fork: {detail}")
             }
+            FunnelError::Listen { port, detail } => {
+                write!(f, "Funnel tailnet listener on port {port}: {detail}")
+            }
         }
     }
 }
@@ -332,7 +345,8 @@ impl std::error::Error for FunnelError {
             FunnelError::Cert(e) => Some(e),
             FunnelError::NotAllowed
             | FunnelError::PortNotAllowed(_)
-            | FunnelError::Unsupported { .. } => None,
+            | FunnelError::Unsupported { .. }
+            | FunnelError::Listen { .. } => None,
         }
     }
 }

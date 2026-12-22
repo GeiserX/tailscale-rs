@@ -115,9 +115,14 @@ pub type FunnelAcceptedReceiver = mpsc::Receiver<FunnelAccepted>;
 pub struct FunnelManager {
     /// Kept so the [`FunnelIngressSink`] installed in the shared slot stays valid for the manager's
     /// life; dropping the manager drops this, closing the channel and ending the pump task.
-    _ingress_tx: FunnelIngressSink,
+    ingress_tx: FunnelIngressSink,
     /// Aborts the TLS-termination pump task when the manager drops.
     pump: tokio::task::AbortHandle,
+    /// The task accepting tailnet connections for the same listener, when set by
+    /// [`serve_tailnet`](FunnelManager::serve_tailnet). It owns the overlay listener.
+    tailnet: Option<tokio::task::JoinHandle<()>>,
+    /// The tailnet port that task listens on.
+    tailnet_port: Option<u16>,
     /// The ingress advertisement this manager owns, when built with
     /// [`advertise`](FunnelManager::advertise). Dropping it withdraws the advertisement.
     advertisement: Option<AdvertisementGuard>,
@@ -128,6 +133,9 @@ impl Drop for FunnelManager {
         // Remove the route before stopping the pump, even if the runtime is no longer polling.
         drop(self.advertisement.take());
         self.pump.abort();
+        if let Some(tailnet) = &self.tailnet {
+            tailnet.abort();
+        }
     }
 }
 
@@ -187,13 +195,133 @@ impl FunnelManager {
 
         (
             Self {
-                _ingress_tx: ingress_tx.clone(),
+                ingress_tx: ingress_tx.clone(),
                 pump,
+                tailnet: None,
+                tailnet_port: None,
                 advertisement,
             },
             ingress_tx,
             accept_rx,
         )
+    }
+}
+
+impl FunnelManager {
+    /// Also accept tailnet connections on `listener` and TLS-terminate them like public ingress,
+    /// so one receiver yields both (Go `ListenFunnel` without `FunnelOnly` listens with
+    /// `listenOnBoth`, `tsnet/tsnet.go:1605-1615,2234-2236`).
+    ///
+    /// A tailnet connection arrives as a [`FunnelAccepted`] whose `target` is the local overlay
+    /// address it hit and whose `src` is the peer's address. The listener closes when the manager
+    /// drops or the embedder drops the receiver. Use [`shutdown`](FunnelManager::shutdown) to know
+    /// the port is free again.
+    pub fn serve_tailnet(&mut self, listener: netstack::netsock::TcpListener) {
+        self.tailnet_port = Some(listener.local_addr().port());
+        let task = tokio::spawn(forward_tailnet(listener, self.ingress_tx.clone()));
+        if let Some(old) = self.tailnet.replace(task) {
+            old.abort();
+        }
+    }
+
+    /// Tear the listener down like a drop, and return once its tailnet listener is closed, so
+    /// the same port can be bound again at once.
+    pub async fn shutdown(mut self) {
+        let tailnet = self.tailnet.take();
+        drop(self);
+        if let Some(tailnet) = tailnet {
+            tailnet.abort();
+            tailnet.await.ok();
+        }
+    }
+}
+
+/// The one Funnel listener a `Device` runs, which a new `listen_funnel` replaces.
+#[derive(Default)]
+pub struct FunnelSlot {
+    held: std::sync::Mutex<Option<FunnelManager>>,
+}
+
+impl FunnelSlot {
+    /// Replace the held listener with the one `start` builds. With `tailnet = Some((port, bind))`
+    /// the new listener also serves the tailnet on the listener `bind` returns.
+    ///
+    /// Only a held listener on that same port is in the way of the bind, so only that one closes
+    /// first, and the bind waits until its socket is gone. A held listener on another port keeps
+    /// serving until the bind succeeds, so a failed bind returns its error and leaves it live, as
+    /// Go checks for a conflict before it touches any listener (`tsnet/tsnet.go:2239-2243`). A
+    /// replaced listener is shut down before this returns, so its port is free again at once.
+    pub async fn listen<B, F, E>(
+        &self,
+        tailnet: Option<(u16, B)>,
+        start: impl FnOnce() -> (FunnelManager, FunnelAcceptedReceiver),
+    ) -> Result<FunnelAcceptedReceiver, E>
+    where
+        B: FnOnce() -> F,
+        F: Future<Output = Result<netstack::netsock::TcpListener, E>>,
+    {
+        let listener = match tailnet {
+            None => None,
+            Some((port, bind)) => {
+                let in_the_way = {
+                    let mut held = self.lock();
+                    if held.as_ref().and_then(|m| m.tailnet_port) == Some(port) {
+                        held.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = in_the_way {
+                    old.shutdown().await;
+                }
+                Some(bind().await?)
+            }
+        };
+        // Serialize publication and replacement. Otherwise concurrent listens could publish A
+        // then B, store B then A, and drop B while its sink is the current one. Take this lock
+        // before the ingress slot, and shut the old manager down outside both.
+        let (old, receiver) = {
+            let mut held = self.lock();
+            let (mut manager, receiver) = start();
+            if let Some(listener) = listener {
+                manager.serve_tailnet(listener);
+            }
+            (held.replace(manager), receiver)
+        };
+        if let Some(old) = old {
+            old.shutdown().await;
+        }
+        Ok(receiver)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FunnelManager>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Hand each tailnet connection accepted on `listener` to the TLS pump through `sink`. Ends, and
+/// closes the listener, when the pump's receiving end closes or accepting fails.
+async fn forward_tailnet(listener: netstack::netsock::TcpListener, sink: FunnelIngressSink) {
+    loop {
+        let stream = tokio::select! {
+            biased;
+            _ = sink.closed() => break,
+            stream = listener.accept() => match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %e, "funnel tailnet listener: accept failed; closing");
+                    break;
+                }
+            },
+        };
+        let conn = IngressConn {
+            target: stream.local_addr().to_string(),
+            src: stream.remote_addr().to_string(),
+            stream,
+        };
+        if sink.send(conn).await.is_err() {
+            break;
+        }
     }
 }
 
@@ -295,6 +423,8 @@ fn _assert_accepted_is_io<S: AsyncRead + AsyncWrite>() {}
 
 #[cfg(test)]
 mod tests {
+    use netstack::{CreateSocket, netcore::NetstackControl};
+
     use super::*;
 
     #[test]
@@ -416,5 +546,180 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         parts.assert_current(&new_sink);
         drop(old);
         parts.assert_current(&new_sink);
+    }
+
+    /// Two in-memory stacks: a listener on the server's tailnet address and a client to dial it.
+    struct Tailnet {
+        srv: netstack::netcore::Channel,
+        cli: netstack::netcore::Channel,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+        _stacks: tokio::task::JoinSet<()>,
+    }
+
+    impl Tailnet {
+        async fn new() -> Self {
+            use netstack::HasChannel;
+
+            let (mut server, mut client) = netstack::piped_pair(Default::default());
+            let (srv, cli) = (server.command_channel(), client.command_channel());
+            let mut stacks = tokio::task::JoinSet::new();
+            stacks.spawn(async move {
+                let _ = server.run_tokio().await;
+            });
+            stacks.spawn(async move {
+                let _ = client.run_tokio().await;
+            });
+            let local = "192.0.2.1:443".parse::<std::net::SocketAddr>().unwrap();
+            let remote = "192.0.2.2:40000".parse::<std::net::SocketAddr>().unwrap();
+            srv.set_ips([local.ip()]).await.unwrap();
+            cli.set_ips([remote.ip()]).await.unwrap();
+            Self {
+                srv,
+                cli,
+                local,
+                remote,
+                _stacks: stacks,
+            }
+        }
+
+        async fn listen(&self) -> netstack::netsock::TcpListener {
+            let wildcard = std::net::SocketAddr::from(([0, 0, 0, 0], self.local.port()));
+            self.srv.tcp_listen(wildcard).await.unwrap()
+        }
+
+        async fn port_free(&self) -> bool {
+            let wildcard = std::net::SocketAddr::from(([0, 0, 0, 0], self.local.port()));
+            self.srv.tcp_listen(wildcard).await.is_ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tailnet_connection_reaches_the_pump_with_its_addresses() {
+        let net = Tailnet::new().await;
+        let (sink, mut ingress) = mpsc::channel(1);
+        tokio::spawn(forward_tailnet(net.listen().await, sink));
+        let _client = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            net.cli.tcp_connect(net.remote, net.local),
+        )
+        .await
+        .expect("in-memory handshake")
+        .unwrap();
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(5), ingress.recv())
+            .await
+            .expect("the tailnet connection was forwarded")
+            .unwrap();
+        assert_eq!(conn.target, net.local.to_string());
+        assert_eq!(conn.src, net.remote.to_string());
+    }
+
+    #[tokio::test]
+    async fn shutdown_returns_with_the_tailnet_port_free() {
+        let net = Tailnet::new().await;
+        let (mut manager, _sink, _receiver) = FunnelManager::new(test_acceptor());
+        manager.serve_tailnet(net.listen().await);
+        // The control: a second bind on the same port is refused while the leg is live.
+        assert!(!net.port_free().await);
+        manager.shutdown().await;
+        assert!(net.port_free().await);
+    }
+
+    /// A bind that fails on a new port leaves the held listener on its own port serving.
+    #[tokio::test]
+    async fn a_failed_bind_on_another_port_keeps_the_live_listener() {
+        let net = Tailnet::new().await;
+        let slot = FunnelSlot::default();
+        let first = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        let other = std::net::SocketAddr::from(([0, 0, 0, 0], 8443));
+        let _foreign = net.srv.tcp_listen(other).await.unwrap();
+
+        let refused = slot
+            .listen(
+                Some((8443, async || {
+                    net.srv.tcp_listen(other).await.map_err(|_| ())
+                })),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(
+            !net.port_free().await,
+            "the first listener still holds its port"
+        );
+        assert!(slot.lock().is_some(), "and is still the held listener");
+        drop(first);
+    }
+
+    /// Replacing a tailnet-serving listener, even with a public-only one, frees its port before
+    /// `listen` returns.
+    #[tokio::test]
+    async fn a_replaced_listener_frees_its_port_before_listen_returns() {
+        let net = Tailnet::new().await;
+        let slot = FunnelSlot::default();
+        let _first = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        type Bind = fn() -> std::future::Ready<Result<netstack::netsock::TcpListener, ()>>;
+        let no_bind: Option<(u16, Bind)> = None;
+        let _public_only = slot
+            .listen(no_bind, || {
+                FunnelManager::new(test_acceptor()).tap_receiver()
+            })
+            .await
+            .unwrap();
+        assert!(net.port_free().await);
+
+        // The same port again: the held listener closes first, so the bind succeeds.
+        let _again = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+        let _same = slot
+            .listen(
+                Some((net.local.port(), async || Ok::<_, ()>(net.listen().await))),
+                || FunnelManager::new(test_acceptor()).tap_receiver(),
+            )
+            .await
+            .unwrap();
+    }
+
+    trait TapReceiver {
+        fn tap_receiver(self) -> (FunnelManager, FunnelAcceptedReceiver);
+    }
+
+    impl TapReceiver for (FunnelManager, FunnelIngressSink, FunnelAcceptedReceiver) {
+        fn tap_receiver(self) -> (FunnelManager, FunnelAcceptedReceiver) {
+            (self.0, self.2)
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_receiver_closes_the_tailnet_listener() {
+        let net = Tailnet::new().await;
+        let (mut manager, _sink, receiver) = FunnelManager::new(test_acceptor());
+        manager.serve_tailnet(net.listen().await);
+        drop(receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !net.port_free().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the tailnet listener closed with the receiver");
+        drop(manager);
     }
 }
