@@ -67,8 +67,8 @@ const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 ///
 /// The UP pump serves UDP/53 and TCP/53 MagicDNS, resets unserved TCP ports, answers ICMPv6 echo
 /// requests, and absorbs every other packet to this address (Go v1.106.0
-/// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`). Host route installation and OS
-/// resolver registration for this address are handled separately (not yet published to the OS).
+/// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`). [`host_routes_from_node`] routes
+/// it into the TUN when the node has an IPv6 address.
 const MAGIC_DNS_IP_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 
 /// The DNS service port.
@@ -763,7 +763,8 @@ pub(crate) fn host_routes_from_node(
     }
 
     // Go v1.106.0 ipn/ipnlocal/local.go:7003-7012 adds the service route for each local
-    // address family. This TUN always has IPv4, even when the host opts out of DNS.
+    // address family, even when the host opts out of DNS. This TUN always has IPv4; IPv6 follows
+    // below.
     let service = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
     push_v4(&mut routed, service);
 
@@ -771,6 +772,13 @@ pub(crate) fn host_routes_from_node(
     // /128s -> fd7a:115c:a1e0::/48.
     collapse_cgnat_routes(&mut routed, cgnat_threshold(one_cgnat_route));
     collapse_ula_routes(&mut routed_v6);
+    // After the collapse, which would fold it into the `/48` as if it were a peer.
+    if assigned_v6(node).is_some() {
+        push_v6(
+            &mut routed_v6,
+            ipnet::Ipv6Net::new_assert(MAGIC_DNS_IP_V6, 128),
+        );
+    }
 
     ts_host_net::HostRoutes {
         netfilter: Default::default(),
@@ -3602,6 +3610,15 @@ mod tests {
             !routes_v6_no_accept.routed_v6.contains(&self_v6_subnet),
             "self v6 subnet must be excluded when accept_routes is false"
         );
+
+        // The IPv6 service IP has its own route, also without a peer, and only for a node with an
+        // IPv6 address (Go local.go:7008-7012).
+        let service: ipnet::Ipv6Net = "fd7a:115c:a1e0::53/128".parse().unwrap();
+        assert!(routes_v6_no_accept.routed_v6.contains(&service));
+        let mut v4_only = node_v6.clone();
+        v4_only.tailnet_address.ipv6 = "::/128".parse().unwrap();
+        let v4_only = host_routes_from_node(&v4_only, None, "utun9".into(), false, None, false);
+        assert!(!v4_only.routed_v6.contains(&service));
 
         // Peer ULA /128 collapses into fd7a:115c:a1e0::/48 (Go routemanager.go:962-965), while
         // non-ULA v6 subnet routes remain distinct.
