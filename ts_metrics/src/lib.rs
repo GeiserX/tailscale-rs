@@ -86,6 +86,9 @@ impl Metric {
     /// Register a counter in a family partitioned by a fixed `reason` label.
     /// As for the name, only non-empty ASCII alphanumerics and underscores are accepted.
     /// Use a static set of reasons, never peer-provided strings.
+    ///
+    /// # Panics
+    /// Panics if `name` or `reason` breaks that rule, like [`Metric::new_counter`].
     pub fn new_counter_with_reason(name: &'static str, reason: &'static str) -> &'static Metric {
         assert!(is_valid_name(reason), "illegal metric reason: {reason:?}");
         Self::register(name, MetricType::Counter, Some(reason))

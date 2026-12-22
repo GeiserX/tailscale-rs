@@ -816,8 +816,8 @@ struct Publisher {
     /// Woken after every write. `notify_one` keeps a permit while the task is busy, so a write
     /// made while it computes the state is not lost.
     wake: tokio::sync::Notify,
-    /// The live channel, created by the first [`HealthTracker::watch`] and replaced once every
-    /// receiver has gone.
+    /// The live channel, created by the first [`HealthTracker::watch`]. Its task clears it when it
+    /// ends, so a channel in here has a task that serves it.
     tx: Mutex<Option<watch::Sender<HealthState>>>,
 }
 
@@ -827,14 +827,46 @@ impl Publisher {
     }
 }
 
+/// A channel and the task that publishes on it. Dropping it takes the channel out of the
+/// [`Publisher`], also when a runtime shutdown drops the task: the next
+/// [`HealthTracker::watch`] then starts a new one, and the receivers left see the channel close.
+struct Publishing {
+    publisher: Arc<Publisher>,
+    tx: watch::Sender<HealthState>,
+}
+
+impl Publishing {
+    /// Take the channel out of `slot`, unless a newer one has replaced it.
+    fn clear(&self, slot: &mut Option<watch::Sender<HealthState>>) {
+        if slot.as_ref().is_some_and(|tx| tx.same_channel(&self.tx)) {
+            *slot = None;
+        }
+    }
+
+    /// End the channel if it still has no receiver. [`HealthTracker::watch`] subscribes under the
+    /// same lock, so it gets either a channel that goes on or a new one.
+    fn retire(&self) -> bool {
+        let mut slot = self.publisher.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.tx.is_closed() {
+            return false;
+        }
+        self.clear(&mut slot);
+        true
+    }
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        self.clear(&mut self.publisher.tx.lock().unwrap_or_else(|e| e.into_inner()));
+        // This task may have taken a wake-up meant for the task that replaced it.
+        self.publisher.wake();
+    }
+}
+
 /// Publish the tracker's state on `tx` until every receiver has gone or the tracker is dropped:
 /// at once after a write, when the next visibility delay ends, and at least every
 /// [`WATCH_RESAMPLE_INTERVAL`]. Only a changed state is sent.
-async fn publish_health(
-    inner: Weak<Mutex<TrackerInner>>,
-    publisher: Arc<Publisher>,
-    tx: watch::Sender<HealthState>,
-) {
+async fn publish_health(inner: Weak<Mutex<TrackerInner>>, publishing: Publishing) {
     loop {
         let Some(tracker) = inner.upgrade() else {
             return;
@@ -845,7 +877,7 @@ async fn publish_health(
         };
         drop(tracker);
         let state = HealthState::from_warnings(warnings);
-        tx.send_if_modified(|current| {
+        publishing.tx.send_if_modified(|current| {
             let changed = *current != state;
             if changed {
                 *current = state;
@@ -854,9 +886,13 @@ async fn publish_health(
         });
         let wait = next.map_or(WATCH_RESAMPLE_INTERVAL, |d| d.min(WATCH_RESAMPLE_INTERVAL));
         tokio::select! {
-            () = publisher.wake.notified() => {}
+            () = publishing.publisher.wake.notified() => {}
             () = tokio::time::sleep(wait) => {}
-            () = tx.closed() => return,
+            () = publishing.tx.closed() => {
+                if publishing.retire() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -896,8 +932,10 @@ impl HealthTracker {
     /// timer, `health/health.go:441-456`). The control connection is sampled, so a change there is
     /// seen when control reports it, or at most 5 s later.
     ///
-    /// Publishing runs on the current Tokio runtime. Called outside one, the receiver holds the
-    /// state at the call and never changes.
+    /// Publishing runs on the Tokio runtime of the first call and serves every receiver. When that
+    /// runtime shuts down, the receivers see the channel close, and the next call publishes on its
+    /// own runtime. Called outside a runtime, with no other receiver, the receiver holds the state
+    /// at the call and never changes.
     pub fn watch(&self) -> watch::Receiver<HealthState> {
         let mut slot = self.publisher.tx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = slot.as_ref().filter(|tx| !tx.is_closed()) {
@@ -906,10 +944,14 @@ impl HealthTracker {
         let (tx, rx) = watch::channel(self.current_state());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             *slot = Some(tx.clone());
+            // Spawning on a runtime that shuts down drops the task here, and that takes the lock.
+            drop(slot);
             rt.spawn(publish_health(
                 Arc::downgrade(&self.inner),
-                Arc::clone(&self.publisher),
-                tx,
+                Publishing {
+                    publisher: Arc::clone(&self.publisher),
+                    tx,
+                },
             ));
         }
         rx
@@ -1734,6 +1776,61 @@ mod tests {
             .await
             .expect("a new watch publishes");
         assert!(state.warnings.contains_key(codes::NODE_REMOVED));
+    }
+
+    /// A watch made between the last receiver going and the publisher ending keeps the publisher:
+    /// it looks for receivers again under the lock before it ends.
+    #[tokio::test(start_paused = true)]
+    async fn publisher_with_a_new_receiver_does_not_retire() {
+        let tracker = HealthTracker::with_clock(Arc::new(TokioClock));
+        let (tx, rx) = watch::channel(tracker.current_state());
+        *tracker.publisher.tx.lock().unwrap() = Some(tx.clone());
+        let publishing = Publishing {
+            publisher: Arc::clone(&tracker.publisher),
+            tx,
+        };
+        let revived = tracker.watch();
+        drop(rx);
+        assert!(!publishing.retire(), "the new receiver still needs it");
+        assert!(tracker.publisher.tx.lock().unwrap().is_some());
+
+        drop(revived);
+        assert!(publishing.retire());
+        assert!(tracker.publisher.tx.lock().unwrap().is_none());
+    }
+
+    /// When the first subscriber's runtime shuts down, its receivers see the channel close, and a
+    /// watch from another runtime publishes again.
+    #[test]
+    fn watch_survives_the_first_runtime() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let tracker = HealthTracker::with_clock(Arc::new(SystemClock));
+        let first = runtime();
+        let mut old = first.block_on(async { tracker.watch() });
+        let handle = first.handle().clone();
+        drop(first);
+
+        runtime().block_on(async {
+            tokio::time::timeout(WATCH_RESAMPLE_INTERVAL, old.changed())
+                .await
+                .expect("the old channel reports an end")
+                .expect_err("the old channel closed");
+            let mut rx = tracker.watch();
+            tracker.set_node_removed(true);
+            let state = next_state(&mut rx, WATCH_RESAMPLE_INTERVAL * 2)
+                .await
+                .expect("the new watch publishes");
+            assert!(state.warnings.contains_key(codes::NODE_REMOVED));
+        });
+
+        // A watch on a runtime that has already shut down returns, with a closed channel.
+        let _entered = handle.enter();
+        assert!(tracker.watch().has_changed().is_err());
     }
 
     /// Outside a Tokio runtime the receiver holds the state at the call.

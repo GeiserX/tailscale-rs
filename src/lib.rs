@@ -1867,12 +1867,15 @@ impl Device {
     /// when its delay ends, such as `not-in-map-poll` 10 s + 8 min after the map poll stopped
     /// (Go publishes these from a timer, `health/health.go:441-456`). Only a changed state is sent.
     /// Non-blocking.
+    ///
+    /// Publishing runs on the Tokio runtime of the first call. If that runtime shuts down while the
+    /// device lives on, the receivers see the channel close: call this again from a live runtime.
     pub fn watch_health(&self) -> tokio::sync::watch::Receiver<HealthState> {
         self.runtime.watch_health()
     }
 
-    /// The profile of user `id` from the current netmap: login name, display name, profile picture
-    /// and groups (Go `LocalBackend.UserProfile`, `ipn/ipnlocal/local.go:1894-1896`; LocalAPI
+    /// The profile of user `id` from the current netmap: login name, display name and groups
+    /// (Go `LocalBackend.UserProfile`, `ipn/ipnlocal/local.go:1894-1896`; LocalAPI
     /// `user-profile`, `ipn/localapi/localapi.go:1217-1241`).
     ///
     /// `Ok(None)` before the first netmap, for user id 0 (a tagged node has no user) and for a user
@@ -1887,7 +1890,9 @@ impl Device {
     /// `ipn/localapi/localapi.go:1117-1126`). Each [`GoDerpNode`] carries the node's IPv4 and
     /// `CanPort80`, which captive-portal detection probes (`net/captivedetection/endpoints.go`).
     ///
-    /// `Ok(None)` before the first netmap and after a logout, where Go encodes `null`.
+    /// `Ok(None)` before the first netmap and after a logout, where Go encodes `null`. A netmap
+    /// replayed from the cache at startup does not count: the answer stays `None` until control
+    /// sends a live one.
     pub async fn derp_map(&self) -> Result<Option<std::sync::Arc<FoldedDerpMap>>, Error> {
         self.runtime.derp_map().await.map_err(Into::into)
     }
