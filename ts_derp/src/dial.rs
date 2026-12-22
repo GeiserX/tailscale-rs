@@ -261,7 +261,13 @@ pub async fn dial_server_prefer_ipv6(
     server: &ServerConnInfo,
     prefer_ipv6: bool,
 ) -> Result<Option<TcpStream>, Error> {
-    dial_server_with(server, prefer_ipv6, dial_by_ipusage, dial_by_ipusage).await
+    dial_server_with(
+        server,
+        prefer_ipv6,
+        |ip, host, port| dial_by_ipusage(ip, host, port, SocketAddr::is_ipv4),
+        |ip, host, port| dial_by_ipusage(ip, host, port, SocketAddr::is_ipv6),
+    )
+    .await
 }
 
 /// [`dial_server_prefer_ipv6`] with injectable per-family dialers for deterministic tests.
@@ -328,13 +334,17 @@ async fn dial_by_ipusage(
     ip: IpUsage<impl Into<IpAddr>>,
     hostname: String,
     port: u16,
+    family: fn(&SocketAddr) -> bool,
 ) -> io::Result<Option<TcpStream>> {
     match ip {
         IpUsage::Disable => Ok(None),
         IpUsage::FixedAddr(ip) => ts_netns::connect_tcp(SocketAddr::new(ip.into(), port))
             .await
             .map(Some),
-        IpUsage::UseDns => ts_netns::connect_tcp_host(&hostname, port).await.map(Some),
+        // Go dials "tcp4" and "tcp6", so a task never takes an address of the other family.
+        IpUsage::UseDns => ts_netns::connect_tcp_host_where(&hostname, port, family)
+            .await
+            .map(Some),
     }
 }
 
@@ -356,6 +366,24 @@ mod tests {
             stun_only: false,
             supports_port_80: false,
         }
+    }
+
+    /// A name with only IPv4 addresses is not dialed by the IPv6 task, which starts first when
+    /// IPv6 is preferred.
+    #[tokio::test]
+    async fn a_dns_dial_keeps_to_its_address_family() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dial = |family| {
+            dial_by_ipusage(
+                IpUsage::<core::net::Ipv4Addr>::UseDns,
+                "127.0.0.1".to_owned(),
+                port,
+                family,
+            )
+        };
+        assert!(dial(SocketAddr::is_ipv6).await.is_err());
+        assert!(dial(SocketAddr::is_ipv4).await.unwrap().is_some());
     }
 
     /// A server that never answers the TCP dial is given up after Go's 1.5 s `dialNodeTimeout`,

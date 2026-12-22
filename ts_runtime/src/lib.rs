@@ -644,6 +644,7 @@ impl Runtime {
         let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState {
             routes: config.advertise_routes.clone(),
             exit_node: config.advertise_exit_node,
+            hostname: config.hostname.clone().unwrap_or_default(),
         }));
 
         // This telemetry subscriber also has a bounded mailbox and multiple subscriptions.
@@ -1751,9 +1752,15 @@ impl Runtime {
     /// what a subsequent re-registration reports, so it persists across a reconnect.
     pub async fn set_hostname(&self, hostname: String) -> Result<(), Error> {
         self.control
-            .ask(control_runner::SetHostname { hostname })
-            .await
-            .map_err(Into::into)
+            .ask(control_runner::SetHostname {
+                hostname: hostname.clone(),
+            })
+            .await?;
+        self.advertise
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hostname = hostname;
+        Ok(())
     }
 
     /// Subscribe to netmap peer-change events: the **narrow** peer-set view.
@@ -2158,6 +2165,9 @@ struct AdvertiseState {
     routes: Vec<ipnet::IpNet>,
     /// Whether this node advertises the exit-node default routes (`0.0.0.0/0` + `::/0`).
     exit_node: bool,
+    /// The configured hostname (the last value passed to `set_hostname`), which c2n
+    /// `/debug/prefs` reports.
+    hostname: String,
 }
 
 /// Runtime installer for [`ts_control::C2nState`], backing the four stateful c2n debug routes
@@ -2173,15 +2183,15 @@ mod c2n_state {
     use std::{
         collections::BTreeMap,
         sync::{Arc, Mutex},
-        time::{Duration, Instant},
     };
 
     use kameo::message::{Context, Message};
     use tokio::sync::watch;
 
     use crate::{
-        AdvertiseState, DeviceState, Env, Error, compose_advertised_routes, health::HealthTracker,
-        peer_tracker::PeerState,
+        AdvertiseState, DeviceState, Env, Error, compose_advertised_routes,
+        health::HealthTracker,
+        peer_tracker::{PeerState, Reset},
     };
 
     /// Latest non-blocking netmap snapshot updated by [`C2nNetmapObserver`] from `env.bus`.
@@ -2212,7 +2222,18 @@ mod c2n_state {
         ) -> Result<Self, Self::Error> {
             env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
             env.subscribe::<Arc<PeerState>>(&slf).await?;
+            env.subscribe::<Reset>(&slf).await?;
             Ok(Self { snapshot })
+        }
+    }
+
+    /// A logout drops the netmap (Go `setNetMapLocked(nil)`), so the old account's map is no
+    /// longer reported.
+    impl Message<Reset> for C2nNetmapObserver {
+        type Reply = ();
+
+        async fn handle(&mut self, _reset: Reset, _ctx: &mut Context<Self, Self::Reply>) {
+            *self.snapshot.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         }
     }
 
@@ -2261,15 +2282,15 @@ mod c2n_state {
             // Go keeps `NetworkMap.Peers` sorted by `Node.ID` (`types/netmap/netmap.go:39`).
             peers.sort_by_key(|p| p.id);
             let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            // The tracker also publishes the empty peer set of a logout, which is not a netmap.
+            snap.has_netmap |= !peers.is_empty();
             snap.peers = peers;
-            snap.has_netmap = true;
         }
     }
 
     /// Non-secret static prefs cloned from [`ts_control::Config`] at `Runtime::spawn`.
     struct StaticPrefs {
         control_url: String,
-        hostname: String,
         tags: Vec<String>,
         shields_up: bool,
         advertise_services: Vec<String>,
@@ -2298,7 +2319,6 @@ mod c2n_state {
         snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
         initial_node_public_key: ts_keys::NodePublicKey,
         machine_public_key: ts_keys::MachinePublicKey,
-        component_logging_until: Mutex<BTreeMap<String, Instant>>,
     }
 
     impl RuntimeC2nState {
@@ -2316,7 +2336,6 @@ mod c2n_state {
             Self {
                 static_prefs: StaticPrefs {
                     control_url: config.server_url.as_str().to_owned(),
-                    hostname: config.hostname.clone().unwrap_or_default(),
                     tags: config.tags.clone(),
                     shields_up: config.block_incoming,
                     advertise_services: config.advertise_services.clone(),
@@ -2340,7 +2359,6 @@ mod c2n_state {
                 snapshot,
                 initial_node_public_key: env.keys.node_keys.public,
                 machine_public_key: env.keys.machine_keys.public,
-                component_logging_until: Mutex::new(BTreeMap::new()),
             }
         }
     }
@@ -2366,9 +2384,12 @@ mod c2n_state {
                 _ => (String::new(), String::new()),
             };
 
-            let adv_routes = {
+            let (adv_routes, hostname) = {
                 let adv = self.advertise.lock().unwrap_or_else(|p| p.into_inner());
-                compose_advertised_routes(adv.routes.clone(), adv.exit_node)
+                (
+                    compose_advertised_routes(adv.routes.clone(), adv.exit_node),
+                    adv.hostname.clone(),
+                )
             };
             let advertise_routes_val = if adv_routes.is_empty() {
                 serde_json::Value::Null
@@ -2470,10 +2491,7 @@ mod c2n_state {
                 serde_json::Value::Bool(self.static_prefs.shields_up),
             );
             map.insert("AdvertiseTags".into(), advertise_tags_val);
-            map.insert(
-                "Hostname".into(),
-                serde_json::Value::String(self.static_prefs.hostname.clone()),
-            );
+            map.insert("Hostname".into(), serde_json::Value::String(hostname));
             map.insert("NotepadURLs".into(), serde_json::Value::Bool(false));
             map.insert("AdvertiseRoutes".into(), advertise_routes_val);
             map.insert("AdvertiseServices".into(), advertise_services_val);
@@ -2664,36 +2682,11 @@ mod c2n_state {
             serde_json::to_value(&state).ok()
         }
 
-        fn set_component_debug_logging(&self, component: &str, secs: i64) -> Result<(), String> {
-            // Go `LocalBackend.SetComponentDebugLogging` (`ipn/ipnlocal/local.go:909-969`):
-            // `"magicsock"` is always recognized; `"sockstats"` requires a non-nil
-            // `sockstatLogger` (absent here, matching `POST /sockstats` -> 500); `"syspolicy"`
-            // requires a syspolicy client (absent here). Unwired/unknown components return
-            // `unknown component "<name>"`.
-            if component != "magicsock" {
-                return Err(format!("unknown component {:?}", component));
-            }
-            let mut map = self
-                .component_logging_until
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if secs > 0 {
-                let dur = Duration::from_secs(secs as u64);
-                let until = Instant::now() + dur;
-                map.insert(component.to_owned(), until);
-                tracing::info!(
-                    component,
-                    secs,
-                    "debugging logging for component enabled via c2n"
-                );
-            } else {
-                map.remove(component);
-                tracing::info!(
-                    component,
-                    "debugging logging for component disabled via c2n"
-                );
-            }
-            Ok(())
+        fn set_component_debug_logging(&self, component: &str, _secs: i64) -> Result<(), String> {
+            // Go answers this for a component it cannot switch (`ipn/ipnlocal/local.go:934-936`).
+            // The embedder owns the log filter here, so no component has a switch, `magicsock`
+            // included. An OK would tell control that logging changed.
+            Err(format!("unknown component {component:?}"))
         }
     }
 
@@ -2815,7 +2808,7 @@ mod c2n_state {
         } else {
             serde_json::json!(dns.search_domains)
         };
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "Resolvers": resolvers,
             "Routes": routes,
             "FallbackResolvers": fallback_resolvers,
@@ -2823,7 +2816,20 @@ mod c2n_state {
             "Nameservers": null,
             "Proxied": dns.magic_dns,
             "CertDomains": dns.cert_domains,
-        })
+        });
+        // Go leaves these out when empty, and a record's `Type` for A and AAAA
+        // (`tailcfg/tailcfg.go:1858,1873,1882-1897`).
+        if !dns.extra_records.is_empty() {
+            json["ExtraRecords"] = dns
+                .extra_records
+                .iter()
+                .map(|r| serde_json::json!({ "Name": r.name, "Value": r.addr.to_string() }))
+                .collect();
+        }
+        if !dns.exit_node_filtered_set.is_empty() {
+            json["ExitNodeFilteredSet"] = serde_json::json!(dns.exit_node_filtered_set);
+        }
+        json
     }
 
     /// Project [`ts_control::DerpMap`] to Go's `tailcfg.DERPMap` JSON shape.
@@ -3902,6 +3908,50 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::TunUnavailable);
     }
 
+    /// A logout clears the map that c2n `/debug/netmap` reports, and the empty peer set the tracker
+    /// publishes with it does not bring one back.
+    #[tokio::test]
+    async fn a_reset_clears_the_c2n_netmap() {
+        let env = peer_tracker::tka_tests::test_env();
+        let snapshot = Arc::new(std::sync::Mutex::new(
+            c2n_state::C2nNetmapSnapshot::default(),
+        ));
+        let observer = c2n_state::C2nNetmapObserver::spawn((env.clone(), snapshot.clone()));
+        let map = ts_control::FoldedMap {
+            self_node: Some(Arc::new(peer_tracker::tka_tests::peer_node(
+                "self",
+                [7; 32],
+                vec![],
+            ))),
+            ..Default::default()
+        };
+        let update = Arc::new(
+            crate::compat::LegacyProjection::default()
+                .project(ts_control::SessionOpen::Fresh, &map),
+        );
+        observer.ask(update).await.unwrap();
+        assert!(snapshot.lock().unwrap().has_netmap);
+
+        env.publish(peer_tracker::Reset {
+            epoch: ts_control::Epoch::initial(),
+            blocked: false,
+        })
+        .await
+        .unwrap();
+        let empty = peer_tracker::PeerState {
+            deletions: Default::default(),
+            upserts: Default::default(),
+            peers: Default::default(),
+            silent_disco: false,
+            withdrawn: false,
+            self_key: None,
+        };
+        observer.ask(Arc::new(empty)).await.unwrap();
+        let snap = snapshot.lock().unwrap();
+        assert!(!snap.has_netmap);
+        assert!(snap.self_node.is_none());
+    }
+
     /// `RuntimeC2nState` serves live prefs, health, netmap and component-logging without ever
     /// exposing private keys (Go `ipn/ipnlocal/c2n.go:59,61,63-64`, `local.go:1486-1497`).
     #[tokio::test]
@@ -3924,7 +3974,10 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let forwarding = env::ForwarderConfig::from_control_config(&config);
         let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
-        let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState::default()));
+        let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState {
+            hostname: "test-box".into(),
+            ..Default::default()
+        }));
         let (_active_exit_tx, active_exit_rx) = watch::channel(None);
         let (_state_tx, state_rx) = watch::channel(DeviceState::Running);
         let health = health::HealthTracker::new();
@@ -3960,7 +4013,9 @@ mod tests {
         // Live pref update is reflected immediately without rebuilding C2nState.
         let _ = pref_cells.accept_routes.send(true);
         let _ = pref_cells.accept_dns.send(false);
+        advertise.lock().unwrap().hostname = "renamed".into();
         let prefs_after = c2n.prefs_json();
+        assert_eq!(prefs_after["Hostname"], "renamed");
         assert_eq!(prefs_after["RouteAll"], true);
         assert_eq!(prefs_after["CorpDNS"], false);
 
@@ -3973,6 +4028,14 @@ mod tests {
         {
             let mut snap = snapshot.lock().unwrap();
             snap.has_netmap = true;
+            snap.dns_config = Some(ts_control::DnsConfig {
+                extra_records: vec![ts_control::ExtraRecord {
+                    name: "extra.example".into(),
+                    addr: "192.0.2.7".parse().unwrap(),
+                }],
+                exit_node_filtered_set: vec![".corp.example".into()],
+                ..Default::default()
+            });
         }
         let nm = c2n.netmap_json().expect("netmap json");
         let nm_str = serde_json::to_string(&nm).unwrap();
@@ -3982,9 +4045,20 @@ mod tests {
         assert_eq!(nm["NodeKey"], env.keys.node_keys.public.to_string());
         assert_eq!(nm["MachineKey"], env.keys.machine_keys.public.to_string());
 
-        // Component logging accepts magicsock and refuses unknown/unwired components.
-        assert!(c2n.set_component_debug_logging("magicsock", 60).is_ok());
-        assert!(c2n.set_component_debug_logging("magicsock", -1).is_ok());
+        assert_eq!(
+            nm["DNS"]["ExtraRecords"],
+            serde_json::json!([{ "Name": "extra.example", "Value": "192.0.2.7" }])
+        );
+        assert_eq!(
+            nm["DNS"]["ExitNodeFilteredSet"],
+            serde_json::json!([".corp.example"])
+        );
+
+        // No component has a log switch here, so none is confirmed, whatever the duration.
+        assert_eq!(
+            c2n.set_component_debug_logging("magicsock", i64::MAX),
+            Err("unknown component \"magicsock\"".into())
+        );
         assert_eq!(
             c2n.set_component_debug_logging("sockstats", 60),
             Err("unknown component \"sockstats\"".into())

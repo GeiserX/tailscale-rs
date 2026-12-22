@@ -394,6 +394,28 @@ impl SendGate {
     }
 }
 
+/// Start the connection of the nonblocking `sock` to `to` through `gate`: a connect sends a packet
+/// too, so none starts once the capability is disabled or invalid.
+fn connect_gated(
+    gate: &SendGate,
+    sock: &Socket,
+    to: SocketAddrV4,
+    deadline: Instant,
+) -> Result<(), CapError> {
+    let mut connected = Ok(());
+    gate.send(|| {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        connected = sock.connect(&to.into());
+        Ok(0)
+    })?;
+    match connected {
+        Err(e) if !is_in_progress(&e) => Err(CapError::io("connect", &e)),
+        _ => Ok(()),
+    }
+}
+
 /// Send `reqs` to `to` (each send gated), then receive until `on_reply` says [`Flow::Done`], the
 /// absolute `deadline` passes, or [`MAX_EXAMINED`] datagrams were seen. Only datagrams whose
 /// source, as presented by `present`, is exactly `expected` reach `on_reply`.
@@ -1169,11 +1191,7 @@ impl PxpTransport for GatewayCap {
         apply_bind_mode(&s, &self.gateway, self.bind_mode)?;
         s.bind(&SocketAddrV4::new(self.gateway.self_ip, 0).into())
             .map_err(|e| CapError::io("bind", &e))?;
-        match s.connect(&target.into()) {
-            Ok(()) => {}
-            Err(e) if is_in_progress(&e) => {}
-            Err(e) => return Err(CapError::io("connect", &e)),
-        }
+        connect_gated(&self.gate, &s, target, deadline)?;
         let std_stream: std::net::TcpStream = s.into();
         let stream =
             tokio::net::TcpStream::from_std(std_stream).map_err(|e| CapError::io("socket", &e))?;
@@ -1587,6 +1605,28 @@ pub(crate) mod send_tests {
         task::Poll,
         time::Duration,
     };
+
+    /// No connection starts through a disabled gate or after the deadline.
+    #[test]
+    fn a_connect_goes_through_the_gate() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(to) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let later = Instant::now() + Duration::from_secs(5);
+        let connect = |enabled, deadline| {
+            let gate = SendGate::new(PolicyHandle::new(enabled), None);
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let result = connect_gated(&gate, &sock, to, deadline);
+            std::thread::sleep(Duration::from_millis(50));
+            (result.is_ok(), listener.accept().is_ok())
+        };
+        assert_eq!(connect(true, later), (true, true));
+        assert_eq!(connect(false, later), (false, false));
+        assert_eq!(connect(true, Instant::now()), (false, false));
+    }
 
     #[tokio::test]
     async fn fenced_during_source_route_validation() {

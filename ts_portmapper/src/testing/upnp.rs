@@ -432,7 +432,13 @@ async fn upnp_only_router_full_lifecycle() {
     // Advance past half-lease and renew: should reuse the same external port.
     clock.advance(Duration::from_secs(3700));
     let _ = client.tick().await;
-    wait_for("UPnP renewal", || add_calls.load(Ordering::SeqCst) >= 2).await;
+    wait_for("UPnP renewal", || {
+        rx.borrow()
+            .mapping
+            .is_some_and(|m| m.expires_at > mapped.expires_at)
+    })
+    .await;
+    assert_eq!(add_calls.load(Ordering::SeqCst), 2);
     let renewed = rx.borrow().mapping.unwrap();
     assert_eq!(renewed.external, mapped.external);
 

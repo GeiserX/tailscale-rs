@@ -167,13 +167,23 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
 /// Resolve `(host, port)` and dial the first address that connects, applying
 /// [`apply_underlay_bypass`] to each socket before `connect(2)`.
 pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_tcp_host_where(host, port, |_| true).await
+}
+
+/// [`connect_tcp_host`], but only to the resolved addresses that `wanted` accepts, such as those
+/// of one address family.
+pub async fn connect_tcp_host_where(
+    host: &str,
+    port: u16,
+    wanted: impl Fn(&SocketAddr) -> bool,
+) -> io::Result<TcpStream> {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     let addrs = tokio::net::lookup_host((host, port)).await?;
     let mut last_err = None;
-    for addr in addrs {
+    for addr in addrs.filter(wanted) {
         match connect_tcp(addr).await {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),

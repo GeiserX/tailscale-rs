@@ -278,21 +278,20 @@ pub fn process_disco_responses(metas: &mut Vec<DiscoResponse>) {
     metas.dedup_by(|b, a| a.location == b.location && a.server == b.server);
 }
 
+/// `url` without its `http://` scheme, in any case. The URL comes from the network, so it can hold
+/// any UTF-8.
+fn strip_http_scheme(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_at_checked("http://".len())?;
+    scheme.eq_ignore_ascii_case("http://").then_some(rest)
+}
+
 /// Parse an HTTP `LOCATION` URL and validate its host/port (Go `net/portmapper/upnp.go:258-272`).
 ///
 /// Only plain `http://` URLs with a literal IPv4 `host:port` authority are accepted (no DNS
 /// lookup, no TLS). If the literal IPv4 differs from `gw`, it is repointed at `gw` as Go does
 /// for floating gateway IPs (tailscale/tailscale#5502).
 pub fn parse_location_for_gateway(location: &str, gw: Ipv4Addr) -> Result<LocationUrl, UpnpError> {
-    let rest = location
-        .strip_prefix("http://")
-        .or_else(|| {
-            if location.len() >= 7 && location[..7].eq_ignore_ascii_case("http://") {
-                Some(&location[7..])
-            } else {
-                None
-            }
-        })
+    let rest = strip_http_scheme(location)
         .ok_or_else(|| UpnpError::BadLocation(format!("non-http location {location:?}")))?;
 
     let (authority, path_part) = match rest.find('/') {
@@ -340,8 +339,7 @@ fn resolve_control_url(control_url: &str, base: &LocationUrl) -> Result<(u16, St
     if trimmed.is_empty() {
         return Err(UpnpError::BadLocation("empty controlURL".to_owned()));
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        let rest = &trimmed[7..];
+    if let Some(rest) = strip_http_scheme(trimmed) {
         let (authority, path_part) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
@@ -430,10 +428,8 @@ pub fn parse_root_device(xml: &str, location: &LocationUrl) -> Result<RootDevice
 }
 
 fn parse_location_port_and_path(url: &str) -> Result<LocationUrl, UpnpError> {
-    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("http://") {
-        return Err(UpnpError::BadLocation(format!("non-http URLBase {url:?}")));
-    }
-    let rest = &url[7..];
+    let rest = strip_http_scheme(url)
+        .ok_or_else(|| UpnpError::BadLocation(format!("non-http URLBase {url:?}")))?;
     let (authority, path_part) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -557,8 +553,10 @@ pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, UpnpError> {
         if len > MAX_HTTP_BODY {
             return Err(UpnpError::BadHttp("response exceeds size limit".to_owned()));
         }
-        let take = len.min(body_raw.len());
-        body_raw[..take].to_vec()
+        body_raw
+            .get(..len)
+            .ok_or_else(|| UpnpError::BadHttp("truncated body".to_owned()))?
+            .to_vec()
     } else {
         if body_raw.len() > MAX_HTTP_BODY {
             return Err(UpnpError::BadHttp("response exceeds size limit".to_owned()));
@@ -868,7 +866,37 @@ impl<'a> Iterator for ElementBlockIter<'a> {
 /// Extract and unescape the text content of the first `<[ns:]tag>...</[ns:]tag>` element.
 fn extract_tag_text(xml: &str, target_local: &str) -> Option<String> {
     let inner = iter_element_blocks(xml, target_local).next()?;
-    Some(unescape_xml(inner))
+    Some(element_text(inner))
+}
+
+/// The character data of an element's content: CDATA sections taken literally, comments left out,
+/// entities decoded in the rest.
+fn element_text(mut content: &str) -> String {
+    const CDATA: &str = "<![CDATA[";
+    const COMMENT: &str = "<!--";
+    let mut out = String::with_capacity(content.len());
+    while let Some(at) = [CDATA, COMMENT]
+        .iter()
+        .filter_map(|open| content.find(open))
+        .min()
+    {
+        out.push_str(&unescape_xml(&content[..at]));
+        let section = &content[at..];
+        let (open, close) = if section.starts_with(CDATA) {
+            (CDATA, "]]>")
+        } else {
+            (COMMENT, "-->")
+        };
+        let body = &section[open.len()..];
+        // `iter_element_blocks` found the closing tag after this section, so it does end.
+        let (text, rest) = body.split_once(close).unwrap_or((body, ""));
+        if open == CDATA {
+            out.push_str(text);
+        }
+        content = rest;
+    }
+    out.push_str(&unescape_xml(content));
+    out
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -1428,6 +1456,44 @@ USN: uuid:00e0fc37-2525-2828-2500-0C31DCD93368::urn:schemas-upnp-org:device:Inte
         let resp = parse_http_response(raw).unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"hello world");
+    }
+
+    #[test]
+    fn a_truncated_http_body_is_an_error() {
+        let bad = |raw: &[u8]| matches!(parse_http_response(raw), Err(UpnpError::BadHttp(_)));
+        assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"));
+        assert!(bad(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell"));
+        let whole = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello!!");
+        assert_eq!(whole.unwrap().body, b"hello");
+    }
+
+    /// A URL whose seventh byte is inside a character must not panic.
+    #[test]
+    fn a_non_ascii_url_is_refused() {
+        let gw = Ipv4Addr::new(192, 168, 1, 1);
+        let bad = "aaaaaa\u{e9}";
+        assert!(matches!(
+            parse_location_for_gateway(bad, gw),
+            Err(UpnpError::BadLocation(_))
+        ));
+        assert!(matches!(
+            parse_location_port_and_path(bad),
+            Err(UpnpError::BadLocation(_))
+        ));
+        let base = parse_location_for_gateway("HTTP://192.168.1.1:5000/", gw).unwrap();
+        // A control URL without a scheme is a path on the same host.
+        assert_eq!(
+            resolve_control_url(bad, &base).unwrap(),
+            (5000, format!("/{bad}"))
+        );
+    }
+
+    #[test]
+    fn element_text_reads_cdata_and_skips_comments() {
+        let text = |inner: &str| extract_tag_text(&format!("<a><t>{inner}</t></a>"), "t").unwrap();
+        assert_eq!(text("<![CDATA[/ctl?a=1&amp;b]]>"), "/ctl?a=1&amp;b");
+        assert_eq!(text("x&amp;<!-- <t> no --><![CDATA[<y>]]>z"), "x&<y>z");
+        assert_eq!(text("plain"), "plain");
     }
 
     #[test]
