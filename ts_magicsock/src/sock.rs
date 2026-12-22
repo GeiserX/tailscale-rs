@@ -654,7 +654,9 @@ pub struct MagicSock {
     /// [`rebind`](Self::rebind) because the mapping targets the old socket's port.
     portmapped: Mutex<Option<(SocketAddr, Instant)>>,
     /// Outstanding STUN Binding Requests, keyed by the transaction id we sent. The value is the
-    /// [`Instant`] we sent at, so stale transactions can be pruned (see [`STUN_TX_TTL`]).
+    /// [`Instant`] we sent at, so stale transactions can be pruned (see [`STUN_TX_TTL`]), and the
+    /// generation of the socket that sends, so a [`rebind`](Self::rebind) drops only those of
+    /// other sockets.
     ///
     /// The transaction id alone is the anti-spoof match: a response is attributed solely by its
     /// 96-bit txid being present here. We deliberately do **not** store or match the server address
@@ -664,7 +666,7 @@ pub struct MagicSock {
     /// Fail-closed is the whole point: a STUN Binding Response whose transaction id is absent from
     /// this map (never sent, or already expired/consumed) inserts **nothing** into `reflexive`.
     /// Locked disjointly from `paths`/`addr_to_disco`/`reflexive` — never nested with them.
-    stun_in_flight: Arc<Mutex<HashMap<crate::stun::StunTxId, Instant>>>,
+    stun_in_flight: Arc<Mutex<HashMap<crate::stun::StunTxId, (Instant, u64)>>>,
 
     /// Netcheck's STUN probes from this socket ([`send_netcheck_probe`](Self::send_netcheck_probe)).
     netcheck: crate::netcheck::NetcheckProbes,
@@ -1296,9 +1298,9 @@ impl MagicSock {
         // network and port are unchanged.
         *lock(&self.portmapped) = None;
         self.reset_endpoint_states();
-        // Outstanding STUN transactions were sent from the old socket; their replies can't arrive on
-        // the new one, so drop them rather than leave them pinned until TTL.
-        lock(&self.stun_in_flight).clear();
+        // Replies to STUN transactions of the old socket can't arrive on the new one, so drop them
+        // rather than leave them pinned until TTL. The new socket may already have sent some.
+        lock(&self.stun_in_flight).retain(|_, (_, generation)| *generation == next_gen);
         self.netcheck.keep_generation(next_gen);
 
         tracing::info!("magicsock rebound underlay socket (link change)");
@@ -4786,25 +4788,18 @@ impl MagicSock {
         let mut tx_id: crate::stun::StunTxId = [0u8; 12];
         rand::rng().fill_bytes(&mut tx_id);
 
-        {
-            let now = Instant::now();
-            let mut in_flight = lock(&self.stun_in_flight);
-            // Drop transactions whose responses can no longer be trusted. Note the count cap below
-            // — not this TTL — is the hard memory bound: we only insert on our own sends, so a
-            // bursty caller can fill the map within one TTL window and the cap is what stops it.
-            in_flight.retain(|_, sent| now.duration_since(*sent) < STUN_TX_TTL);
-            if in_flight.len() >= MAX_STUN_IN_FLIGHT {
-                tracing::debug!(
-                    %server,
-                    "STUN in-flight set full, dropping new request (fail-safe)"
-                );
-                return Ok(());
-            }
-            in_flight.insert(tx_id, now);
+        // Before the transaction is recorded: while a rebind has the socket this waits, and the
+        // rebind drops what was recorded for the old one.
+        let sock = self.sock_with_gen().await;
+        if !self.expect_stun_reply(tx_id, sock.generation)? {
+            tracing::debug!(
+                %server,
+                "STUN in-flight set full, dropping new request (fail-safe)"
+            );
+            return Ok(());
         }
 
         let req = crate::stun::encode_binding_request(tx_id);
-        let sock = self.sock_with_gen().await;
         #[cfg(any(test, feature = "test-util"))]
         let injected = lock(&self.injected_write_error).map(std::io::Error::from);
         #[cfg(not(any(test, feature = "test-util")))]
@@ -4827,6 +4822,36 @@ impl MagicSock {
             return Err(e.into());
         }
         Ok(())
+    }
+
+    /// Expect the reply to a STUN request about to leave from the socket with `generation`.
+    /// Returns `false` when too many are in flight.
+    ///
+    /// Fails when a rebind has taken that socket away, as
+    /// [`expect_netcheck_reply`](Self::expect_netcheck_reply) does. No write failed then, so this
+    /// asks for no rebind.
+    fn expect_stun_reply(
+        &self,
+        tx_id: crate::stun::StunTxId,
+        generation: u64,
+    ) -> Result<bool, Error> {
+        {
+            let now = Instant::now();
+            let mut in_flight = lock(&self.stun_in_flight);
+            // Drop transactions whose responses can no longer be trusted. Note the count cap below
+            // — not this TTL — is the hard memory bound: we only insert on our own sends, so a
+            // bursty caller can fill the map within one TTL window and the cap is what stops it.
+            in_flight.retain(|_, (sent, _)| now.duration_since(*sent) < STUN_TX_TTL);
+            if in_flight.len() >= MAX_STUN_IN_FLIGHT {
+                return Ok(false);
+            }
+            in_flight.insert(tx_id, (now, generation));
+        }
+        if self.socket_generation() != generation {
+            lock(&self.stun_in_flight).remove(&tx_id);
+            return Err(std::io::Error::other("the socket was replaced").into());
+        }
+        Ok(true)
     }
 
     /// Send netcheck's STUN `request` to `server` from this socket. `on_reply` gets the
@@ -4901,7 +4926,7 @@ impl MagicSock {
     pub fn stun_in_flight_remaining(&self) -> usize {
         let now = Instant::now();
         let mut in_flight = lock(&self.stun_in_flight);
-        in_flight.retain(|_, sent| now.duration_since(*sent) < STUN_TX_TTL);
+        in_flight.retain(|_, (sent, _)| now.duration_since(*sent) < STUN_TX_TTL);
         MAX_STUN_IN_FLIGHT.saturating_sub(in_flight.len())
     }
 
@@ -12762,7 +12787,7 @@ mod tests {
             sock.stun_in_flight
                 .lock()
                 .unwrap()
-                .insert([8; 12], Instant::now());
+                .insert([8; 12], (Instant::now(), 1));
             let reply = stun_success_v4([8; 12], mapped);
             assert!(
                 sock.demux_datagram((PacketMut::from(&reply[..]), server))
@@ -12843,6 +12868,61 @@ mod tests {
         assert!(!wanted.has_changed().unwrap(), "replaced");
     }
 
+    /// A STUN request made while no socket is bound leaves from the socket of the next rebind, and
+    /// that rebind does not drop it: the reply gives the reflexive address.
+    #[tokio::test]
+    async fn a_stun_request_that_waits_for_a_rebind_takes_its_reply() {
+        let stun_server = UdpSocket::bind(localhost()).await.unwrap();
+        let server = stun_server.local_addr().unwrap();
+        let sock = plain_sock().await;
+        sock.bind_fails.store(true, Ordering::Relaxed);
+        assert!(sock.rebind().await.is_err());
+        sock.bind_fails.store(false, Ordering::Relaxed);
+
+        // The request is polled first, so it waits when the rebind starts.
+        let (sent, rebound) = tokio::join!(sock.send_stun_request(server), sock.rebind());
+        sent.unwrap();
+        rebound.unwrap();
+
+        let mut buf = [0; 64];
+        let (n, _) = stun_server.recv_from(&mut buf).await.unwrap();
+        let tx_id = buf[..n][8..20].try_into().unwrap();
+        let mapped = "198.51.100.7:51820".parse().unwrap();
+        assert!(sock.handle_stun_response(server, &stun_success_v4(tx_id, mapped)));
+        assert_eq!(sock.reflexive.lock().unwrap().len(), 1);
+    }
+
+    /// A send can take the new socket before the rebind has finished. The end of the rebind drops
+    /// the STUN requests of the old socket and keeps those of the new one.
+    #[tokio::test]
+    async fn a_rebind_keeps_the_stun_requests_of_its_new_socket() {
+        let sock = plain_sock().await;
+        let old = sock.sock.send_replace(None).unwrap();
+        for (id, generation) in [(1, old.generation), (2, old.generation + 1)] {
+            lock(&sock.stun_in_flight).insert([id; 12], (Instant::now(), generation));
+        }
+        drop(old);
+        sock.rebind().await.unwrap();
+        let kept: Vec<_> = lock(&sock.stun_in_flight).keys().copied().collect();
+        assert_eq!(kept, [[2; 12]]);
+    }
+
+    /// A STUN request that read the socket before a rebind and is recorded after it does not stay
+    /// behind, also when the rebind could bind no other socket. It asks for no other rebind.
+    #[tokio::test]
+    async fn a_stun_request_that_a_rebind_overtakes_is_dropped() {
+        for bind_fails in [false, true] {
+            let sock = plain_sock().await;
+            let wanted = sock.subscribe_rebind_wanted();
+            let generation = sock.sock_with_gen().await.generation;
+            sock.bind_fails.store(bind_fails, Ordering::Relaxed);
+            assert_eq!(sock.rebind().await.is_err(), bind_fails);
+            assert!(sock.expect_stun_reply([1; 12], generation).is_err());
+            assert!(lock(&sock.stun_in_flight).is_empty());
+            assert!(!wanted.has_changed().unwrap());
+        }
+    }
+
     /// A probe that read the socket before a rebind and is recorded after it does not stay behind.
     #[tokio::test]
     async fn a_netcheck_probe_that_a_rebind_overtakes_is_dropped() {
@@ -12894,7 +12974,10 @@ mod tests {
 
         let tx: crate::stun::StunTxId = [1u8; 12];
         let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
-        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+        s.stun_in_flight
+            .lock()
+            .unwrap()
+            .insert(tx, (Instant::now(), 1));
 
         let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 7), 51820);
         let buf = stun_success_v4(tx, mapped);
@@ -12941,7 +13024,10 @@ mod tests {
                 t
             };
             let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
-            s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+            s.stun_in_flight
+                .lock()
+                .unwrap()
+                .insert(tx, (Instant::now(), 1));
 
             // Each response maps to a distinct public address.
             let octets = (i + 1).to_be_bytes();
@@ -12974,7 +13060,10 @@ mod tests {
 
         let tx: crate::stun::StunTxId = [9u8; 12];
         let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
-        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+        s.stun_in_flight
+            .lock()
+            .unwrap()
+            .insert(tx, (Instant::now(), 1));
 
         let buf = stun_success_v6(tx);
         let consumed = s.handle_stun_response(server, &buf);
@@ -13115,7 +13204,7 @@ mod tests {
         {
             let mut in_flight = s.stun_in_flight.lock().unwrap();
             let stale_when = Instant::now() - (STUN_TX_TTL + Duration::from_secs(1));
-            for sent in in_flight.values_mut() {
+            for (sent, _) in in_flight.values_mut() {
                 *sent = stale_when;
             }
         }
@@ -13149,7 +13238,7 @@ mod tests {
             for i in 0..MAX_STUN_IN_FLIGHT {
                 let mut tx = [0u8; 12];
                 tx[0] = i as u8;
-                in_flight.insert(tx, stale_when);
+                in_flight.insert(tx, (stale_when, 1));
             }
             assert_eq!(in_flight.len(), MAX_STUN_IN_FLIGHT);
         }
@@ -13164,7 +13253,7 @@ mod tests {
             1,
             "expired transactions must be pruned, leaving only the freshly sent one"
         );
-        for sent in in_flight.values() {
+        for (sent, _) in in_flight.values() {
             assert!(
                 Instant::now().duration_since(*sent) < STUN_TX_TTL,
                 "the surviving transaction must be the live one, not a stale entry"
@@ -13226,7 +13315,10 @@ mod tests {
         ];
 
         for (label, buf) in &variants {
-            s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+            s.stun_in_flight
+                .lock()
+                .unwrap()
+                .insert(tx, (Instant::now(), 1));
             assert!(
                 s.handle_stun_response(server, buf),
                 "{label}: a matched-txid response is consumed even when malformed"
@@ -13257,7 +13349,10 @@ mod tests {
         .unwrap();
 
         let tx: crate::stun::StunTxId = [3u8; 12];
-        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+        s.stun_in_flight
+            .lock()
+            .unwrap()
+            .insert(tx, (Instant::now(), 1));
 
         // The reply arrives from a different source than the server we (notionally) probed.
         let other_source: SocketAddr = "198.51.100.250:3478".parse().unwrap();
@@ -13628,7 +13723,10 @@ mod tests {
 
         let tx: crate::stun::StunTxId = [21u8; 12];
         let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
-        s.stun_in_flight.lock().unwrap().insert(tx, Instant::now());
+        s.stun_in_flight
+            .lock()
+            .unwrap()
+            .insert(tx, (Instant::now(), 1));
         let mapped = SocketAddrV4::new(core::net::Ipv4Addr::new(198, 51, 100, 7), 51820);
         let buf = stun_success_v4(tx, mapped);
 
