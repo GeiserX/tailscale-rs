@@ -564,8 +564,8 @@ app-cap options are open, 2026-10-14 rows R4 and R5), ~~symmetric-NAT traversal~
 
 ## Invariants that must never regress
 - Real origin IP must never leak; no silent direct-dial fallback (fail-closed is sacred).
-- IPv4-only on the tailnet by default (bind `0.0.0.0`, never `::`); any IPv6 work is opt-in and must
-  not weaken the deployment posture.
+- IPv4-only for the node's own addresses by default (bind `0.0.0.0`, never `::`). Forwarded traffic
+  follows the routes that the operator advertises, in both families, as in Go.
 - Stay on `ring` for the tailnet/TLS path; confine `aws-lc-rs` to the optional `ssh` feature.
 - Keep `panic=unwind` (actor model isolates per-flow panics; `panic=abort` would weaken isolation).
 - Unaudited crypto is acceptable *only* because the deployer owns both ends (their control plane +
