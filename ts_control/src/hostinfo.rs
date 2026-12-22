@@ -40,9 +40,7 @@ const GO_VERSION: &str = "go1.25.1";
 ///
 /// Construct with [`HostInfoData::detect`], bind it at the call site (so its owned strings outlive
 /// the borrowing `HostInfo`), then borrow its fields into the `HostInfo` literal — directly at the
-/// register/logout sites, or via
-/// [`MapRequestBuilder::host_environment`](crate::map_request_builder::MapRequestBuilder::host_environment)
-/// on the map-poll path.
+/// register/logout sites, or via `MapRequestBuilder::host_environment` on the map-poll path.
 #[derive(Debug, Clone)]
 pub struct HostInfoData {
     /// `version.Long()`-shaped client version string.
@@ -71,7 +69,7 @@ pub struct HostInfoData {
     /// (Go returns the empty `opt.Bool` there, which omits the wire field).
     pub container: Option<bool>,
     /// The known managed runtime environment (`HostInfo.Env`), mirroring Go `GetEnvType()`: a short
-    /// code like `k8s`/`lm`/`fly` detected from environment variables, or [`EnvType::Unknown`] when
+    /// code like `k8s`/`lm`/`fly` detected from environment variables, or [`EnvType::Unknown`](crate::EnvType::Unknown) when
     /// none matches (the common case for a plain host, which omits the wire field).
     pub env: ts_control_serde::EnvType,
 }
