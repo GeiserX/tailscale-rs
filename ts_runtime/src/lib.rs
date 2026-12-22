@@ -4560,7 +4560,7 @@ mod tests {
                 .unwrap(),
             netmap_cache_dir: Some(dir.clone()),
             disable_port_mapper: true,
-            // TLS to an IPv6 address fails before it asks anything.
+            // The accepted connections stay silent, so the key can come without TLS.
             allow_http_key_fetch: true,
             ..Default::default()
         };

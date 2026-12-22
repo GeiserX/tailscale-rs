@@ -196,7 +196,11 @@ async fn dial_tcp(url: &url::Url, route: Route) -> Result<TcpStream, Error> {
         .ok_or(Error::InvalidInput)
         .inspect_err(|_err| tracing::error!("unknown url port"))?;
     let conn = match route {
-        Route::Default => TcpStream::connect((host, port)).await,
+        Route::Default => {
+            // The URL has an IPv6 address in brackets, which no lookup takes.
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            TcpStream::connect((host, port)).await
+        }
         Route::System => ts_netns::connect_tcp_host(host, port).await,
     }
     .map_err(|e| {
@@ -259,6 +263,31 @@ mod tests {
         let (name, value) = host_header(&url("https://localhost:14000/")).unwrap();
         assert_eq!(name, HOST);
         assert_eq!(value, "localhost:14000");
+        let (_, value) = host_header(&url("https://[::1]:14000/")).unwrap();
+        assert_eq!(value, "[::1]:14000", "an IPv6 address keeps its brackets");
+    }
+
+    /// Both routes reach a server whose URL has an IPv6 address, up to the TLS handshake.
+    #[tokio::test]
+    async fn a_tls_dial_takes_an_ipv6_address() {
+        use tokio::io::AsyncReadExt as _;
+
+        let server = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let url = url(&format!("https://{}/", server.local_addr().unwrap()));
+        for route in [Route::Default, Route::System] {
+            let hello = async {
+                let mut conn = server.accept().await.unwrap().0;
+                conn.read_u8().await.unwrap()
+            };
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    first = hello => Ok(first),
+                    ended = dial_tls(&url, [], route) => Err(ended.map(drop)),
+                }
+            });
+            // 22 is a TLS handshake record.
+            assert_eq!(first.await.expect("in time"), Ok(22), "{route:?}");
+        }
     }
 
     /// `collect_bytes_limited` must accept a body up to and including `max` bytes and reject anything
