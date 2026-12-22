@@ -24,7 +24,7 @@ flowchart LR
         DataNoise["Data plane (WireGuard Noise_IKpsk2)<br/>hand-implemented"]
         Acme["ACME / JWS (RFC 8555)<br/>hand-implemented"]
         TKA["Tailnet Lock verify<br/>wired, ENFORCING on a verified chain"]
-        Dialer["RealDialer chokepoint<br/>fail-closed, IPv4-only"]
+        Dialer["RealDialer chokepoint<br/>fail-closed"]
     end
 
     Control["Control plane<br/>(Tailscale or self-hosted)"]
@@ -213,19 +213,23 @@ access to the running user) is the **embedding application's** responsibility.
 
 ## Anti-leak posture (the strong part)
 
-The design invariant this fork is built around — **the origin IP never leaks, egress is
-fail-closed, and egress is IPv4-only** — is enforced both structurally and in CI:
+The design invariant this fork is built around — **the origin IP never leaks and egress is
+fail-closed** — is enforced both structurally and in CI:
 
 - The `RealDialer` trait in `ts_forwarder` is the single anti-leak chokepoint. The default
   `DirectDialer` structurally refuses exit egress, so the real origin IP cannot leak by accident; the
   proxy dialer is selected only when exit egress is explicitly enabled and a proxy is configured.
 - Any proxy connect/handshake failure **drops the flow** — there is never a fallback to a direct
-  host-IP dial. UDP over the proxy fails closed. An SSRF guard rejects forbidden exit destinations
-  (loopback / link-local / unspecified), and proxy credentials are redacted from `Debug` output.
-- The `checks` crate runs in CI and statically guards these invariants: `ipv4_only_forwarder`,
-  `funnel_fail_closed`, `portmapper_lan_only`, `ssh_isolation`, and lint enablement. The IPv4-only
-  rule is about the traffic this node forwards for others. The node's own DNS forwarding can use an
-  IPv6 server in the tailnet in TUN mode, and any IPv6 server with `enable_ipv6`.
+  host-IP dial. UDP and IPv6 over the proxy fail closed. An SSRF guard rejects forbidden exit
+  destinations (loopback / link-local / unspecified), and proxy credentials are redacted from `Debug`
+  output.
+- A node with `forward_exit_egress` and no proxy sends exit traffic from the host's own addresses,
+  IPv4 and IPv6. IPv6 exit traffic goes to `2000::/3` only, and never to a network that the host is
+  attached to. An IPv6 address that holds an IPv4 address is judged by the IPv4 address.
+- The `checks` crate runs in CI and statically guards these invariants: `forwarder_egress`,
+  `funnel_fail_closed`, `portmapper_lan_only`, `ssh_isolation`, and lint enablement. The node's own
+  DNS forwarding can use an IPv6 server in the tailnet in TUN mode, and any IPv6 server with
+  `enable_ipv6`.
 
 ## Reporting a Vulnerability
 

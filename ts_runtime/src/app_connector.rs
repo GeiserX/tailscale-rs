@@ -15,7 +15,7 @@
 //! (`store-appc-routes`, Go `ipn/ipnlocal/local.go:9118-9160`); this one does not, so after a restart
 //! the next lookups of the peers bring them back.
 //!
-//! This engine advertises IPv4 only, so IPv6 routes and `AAAA` answers are skipped.
+//! The connector covers IPv4 only: IPv6 routes and `AAAA` answers are skipped.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},

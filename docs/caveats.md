@@ -129,10 +129,6 @@ On Linux and macOS the interface gets the node's tailnet IPv6 address, and the h
 IPv6 subnet routes and an exit node over IPv6. This does not need `enable_ipv6`, which is about IPv6
 outside the tunnel. On Windows the backend also sets the address, but see the section above.
 
-- **Not an IPv6 router.** This node does not carry IPv6 for others. It does not advertise IPv6
-  subnet routes, and as an exit node it refuses IPv6 connections. A client can still reach a
-  destination that also has an IPv4 address, if it tries that one next. A destination with only IPv6
-  cannot be reached.
 - **IPv6 must be on in the kernel.** Linux can turn it off for the whole host or for one interface.
   The node then installs no IPv6 address, route or DNS server on the interface. IPv6 of the host
   then does not go through an exit node, as with Go.
@@ -148,6 +144,28 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   tailnet sets the `magicdns-aaaa` attribute. DNS servers with an IPv6 address in the tailnet
   or behind a subnet router are used without `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
   IPv6 DNS server needs it, except public ones that are asked over HTTPS.
+
+### Carrying IPv6 for other nodes
+
+A subnet router can advertise IPv6 routes and 4via6 routes, and an exit node carries IPv6 traffic.
+This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
+
+- **The host's own IPv6 address is the source.** An exit node with `forward_exit_egress` sends IPv6
+  traffic from the host's own IPv6 address, as it does for IPv4. There is no switch for IPv6 alone,
+  as in Go.
+- **A host without IPv6 refuses at once.** The connection gets a reset and the datagram gets an ICMPv6
+  error, so clients fall back to IPv4. If the host has an IPv6 route that leads nowhere, the refusal
+  comes only after 10 seconds.
+- **An upstream proxy carries IPv4 only.** With `exit_proxy`, IPv6 is refused. 4via6 routes work,
+  because they lead to IPv4 addresses.
+- **Exit traffic over IPv6 goes to public addresses only.** That is `2000::/3`, without the networks
+  that the host is attached to. Private addresses need a subnet route.
+- **Routes that are left out.** The node drops these prefixes with a warning: link-local, multicast,
+  the tailnet's own range, and the forms that hold an IPv4 address. A 4via6 route must be at least a
+  `/96` and have a site ID of at most 65535.
+- **No fragments.** A UDP datagram that does not fit in one packet of the tunnel is not carried over
+  IPv6.
+- **App connector.** It learns and advertises IPv4 addresses only.
 
 ### TUN mode: listeners of the program
 

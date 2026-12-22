@@ -41,9 +41,9 @@ Verdict legend: **PRESENT** = works, no material gap · **PARTIAL** = works with
 | Taildrop / PeerAPI | **PARTIAL** | full send/receive data path, arrival wait (#838), capability checks (#918) and resume of a partial file work | — |
 | Serve / Funnel | **PARTIAL** | all handlers (Path/Redirect/Proxy/Text/TcpForward) + funnel client leg ship | `tsr-0xn` closed by `50611ab` (ServeConfig stored in Go's `ipn.ServeConfig` shape; deliberate refusals listed at `ts_control/src/serve/ipn.rs:386-394`), `tsr-am9.11` (Funnel public relay leg — externally blocked) |
 | SSH server | **PARTIAL** | login-shell PTY, check mode (`HoldAndDelegate`, #849) and policy-driven session recording work, a policy change ends the sessions it no longer allows, and `SessionDuration` limits end a session on time | `tsr-v5gw` (no exec/SFTP/port-forward) |
-| Exit nodes / subnet routes (using and being) | **PARTIAL** | accept-routes + exit-node + `suggest_exit_node` shipped. Being one ships too: `advertise_routes`, `advertise_exit_node`, `forward_exit_egress`, `exit_proxy` (`src/config.rs:109`, `:118`, `:155`, `:174`) and runtime setters (`src/lib.rs:1574`, `:1592`), served by `ts_forwarder`. The forwarder refuses a dead backend with RST (#841) and relays a ping to an IPv4 subnet host (`ts_forwarder/src/icmp_ping.rs`). Exit-node pings get no answer, and IPv6 is not carried for others | — |
+| Exit nodes / subnet routes (using and being) | **PARTIAL** | accept-routes + exit-node + `suggest_exit_node` shipped. Being one ships too: `advertise_routes`, `advertise_exit_node`, `forward_exit_egress`, `exit_proxy` (`src/config.rs:109`, `:118`, `:155`, `:174`) and runtime setters (`src/lib.rs:1574`, `:1592`), served by `ts_forwarder`. The forwarder carries IPv4, IPv6 and 4via6, refuses a dead backend with RST (#841) and relays a ping to a subnet host (`ts_forwarder/src/icmp_ping.rs`). Exit-node pings get no answer, and IPv6 fragments are not carried for others | — |
 | netmon / link-change | **PARTIAL** | opt-in Linux netlink and macOS PF_ROUTE event sources, supervisor + debouncer + rebind/re-probe shipped (#833), and a Windows source that has not run on a Windows host yet; off by default, except in TUN mode on Windows; other platforms unsupported | — |
-| App-connector / 4via6 | **PARTIAL** | subnet-mode app connector with `peerapi_port` set, in both transport modes (`ts_runtime/src/app_connector.rs`): advertises control's routes and IPv4 addresses learned from peerAPI DNS answers. IPv6 is skipped, Windows needs `exit_node_dns`, learned addresses are not saved across a restart. No 4via6 and no conn25 (clients cannot reach conn25 apps, as in Go `tsnet`) | `tsr-o7m8` |
+| App-connector / 4via6 | **PARTIAL** | subnet-mode app connector with `peerapi_port` set, in both transport modes (`ts_runtime/src/app_connector.rs`): advertises control's routes and IPv4 addresses learned from peerAPI DNS answers. IPv6 is skipped, Windows needs `exit_node_dns`, learned addresses are not saved across a restart. 4via6 routes work as subnet routes, but the app connector maps no domains to them. No conn25 (clients cannot reach conn25 apps, as in Go `tsnet`) | `tsr-o7m8` |
 | ACME / cert | **PARTIAL** | issuance, a certificate cache per name, and renewal at two thirds of the lifetime work; a running TLS listener serves the renewed certificate (`ts_control/src/cert_cache.rs`). ACME Renewal Information is not implemented | — |
 
 ```mermaid
@@ -63,9 +63,9 @@ graph TD
 These are deliberate, CI-enforced (the `checks` crate) fork choices. Do **not** file them as missing
 parity — several are *stricter* or *additive* versus Go.
 
-- **IPv4-only egress** — what this node forwards for others is IPv4 only, enforced by `checks`
-  (`ipv4_only_forwarder`) and described in `SECURITY.md`. Tailnet IPv6 for this node itself works: in
-  TUN mode, and in netstack mode with `enable_ipv6`.
+- **One place for forwarded sockets** — enforced by `checks` (`forwarder_egress`) and described in
+  `SECURITY.md`. The forwarder carries IPv4 and IPv6. IPv6 fragments are not forwarded. Tailnet IPv6
+  for this node itself works in TUN mode, and in netstack mode with `enable_ipv6`.
 - **Fail-closed egress** — the `RealDialer` chokepoint never falls back to a host-IP dial; any
   proxy/exit failure drops the flow. `DirectDialer` structurally refuses exit egress.
 - **Ring-clean / pure-Rust crypto** (stricter than "ring-only" — no aws-lc/openssl on the default

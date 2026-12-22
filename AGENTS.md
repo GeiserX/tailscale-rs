@@ -24,12 +24,12 @@ host's real IP never appears upstream.
   `ts_forwarder::ProxyConfig` at the `ts_runtime` boundary) → `forwarder_actor::dialer_choice`.
 - **Fail-closed is sacred.** The proxy dialer is only selected when `forward_exit_egress` is
   set AND an `exit_proxy` is configured. Any proxy connect/handshake failure **drops the flow**
-  — it never falls back to a direct host-IP dial. UDP over proxy fails closed. An SSRF guard
+  — it never falls back to a direct host-IP dial. UDP and IPv6 over proxy fail closed. An SSRF guard
   rejects forbidden exit destinations (loopback / link-local / unspecified). Proxy credentials
   are redacted from `Debug`. The default `DirectDialer` structurally refuses exit egress, so the
   real origin IP can never leak by accident.
 - **Deployer note — the SSRF guard is scoped to `ExitNode` flows by design.** The
-  forbidden-destination check (`exit_dst_is_forbidden`) gates only the `0.0.0.0/0` exit class; a
+  forbidden-destination check (`exit_dst_is_forbidden`) gates only the `0.0.0.0/0` and `::/0` exit class; a
   `Subnet` flow (a destination covered by a *narrower* advertised route) skips it, because a subnet
   route legitimately targets a private range — that private range **is** the routed subnet. This is
   **not** an attacker-controllable SSRF: the flow class is derived from the operator's **own

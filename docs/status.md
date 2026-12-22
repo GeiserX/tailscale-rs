@@ -69,10 +69,11 @@ These are features that are currently implemented:
       part has not run on a Windows host yet
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
 - Node services
-    - Being a subnet router or exit node (`advertise_routes`, `advertise_exit_node`, also settable at
-      runtime); inbound flows are dialed out by the forwarder, and exit egress can go through an
-      upstream proxy (`exit_proxy`). A ping to an IPv4 host behind an advertised subnet route is
-      relayed to that host
+    - Being a subnet router or exit node for IPv4 and IPv6 (`advertise_routes`,
+      `advertise_exit_node`, also settable at runtime), including 4via6 routes; inbound flows are
+      dialed out by the forwarder, and IPv4 exit egress can go through an upstream proxy
+      (`exit_proxy`). A ping to a host behind an advertised subnet route is relayed to that host. See
+      [caveats](caveats.md#carrying-ipv6-for-other-nodes)
     - Taildrop send and receive over a direct path, including waiting for received files
     - HTTPS certificates through ACME DNS-01 (`listen_tls`, `get_certificate`, feature `acme`). A
       certificate is renewed at two thirds of its lifetime, and a running TLS listener serves the new
@@ -113,8 +114,6 @@ Unsupported features
 
 - Networking
     - Private DERP relays
-    - IPv6 when being a subnet router or an exit node: IPv6 subnet routes are not advertised and IPv6
-      connections are refused
     - Pings through this node as an exit node: they get no answer
 - Platforms
     - AIX

@@ -1031,17 +1031,13 @@ No commit is new at this pin, so this list is the previous revision's, carried u
 re-checked: the seven commits in `023255e8a..e2ed43239`. One of them is §A row 147; the rest are here so the next
 revision does not re-derive them.
 
-- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **not applicable.**
+- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **not ported.**
   Upstream added `TS_4VIA6_ALLOW_LOCAL`, an envknob of IPv4 ranges/prefixes/addresses that
   `viaTargetAllowed` consults *before* its loopback / multicast / unspecified / broadcast / CGNAT /
   link-local refusals, so a deployer can deliberately expose host-scoped addresses through a 4via6
-  subnet router. This tree has no 4via6 data path to guard: 4via6 appears only in doc comments
-  (`ts_control/src/map_request_builder.rs:223`, `ts_control/src/config.rs:468`, `src/config.rs:302`)
-  recording that the app-connector data path — control-pushed domain routes, the 4via6 domain→route
-  mapping, the per-domain DNS — is deliberately out of scope, which is the same reason §A row 143 is
-  not applicable. There is no `viaTargetAllowed` here to add exceptions to. **If 4via6 is ever
-  ported, port `viaTargetAllowed` with it and this envknob after it** — the guard is the sole check
-  on the embedded IPv4 target, because the packet filter only ever sees the outer via address.
+  subnet router. The filter itself is here: `dial_target` (`ts_forwarder/src/dialer.rs`) refuses those
+  targets for every dialer, and nothing can make an exception. The refusal is the sole check on the
+  embedded IPv4 target, because the packet filter only ever sees the outer via address.
 - **`control/controlclient`: `mapSession` no longer runs in its own goroutine** (`4b60ec876`) —
   **not applicable**, and worth one sentence of *why* because it touches a swept core package. The
   commit reverts plumbing added so that disco keys could flow into `mapSession` for TSMP-learned-key
