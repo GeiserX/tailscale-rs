@@ -333,6 +333,8 @@ fn apply_dns<R: Registry>(
     dns: &HostDns,
     new_guid: impl FnMut() -> io::Result<String>,
 ) -> Result<(), HostNetError> {
+    // IPv4 nameservers only: `write_interface` gives them to the IPv4 half of the adapter.
+    let dns = &dns.reachable(false);
     if !dns.is_withdrawal()
         && let Err(e) = check_nameservers(interface, adapter.have, &dns.nameservers)
     {
@@ -345,15 +347,10 @@ fn apply_dns<R: Registry>(
 fn check_nameservers(
     interface: &impl Interface,
     have: Families,
-    nameservers: &[Ipv4Addr],
+    nameservers: &[IpAddr],
 ) -> Result<(), HostNetError> {
     let routes = interface.routes()?;
-    let reachable = |ip: &Ipv4Addr| {
-        have.v4
-            && routes
-                .iter()
-                .any(|row| row.net.contains(&IpAddr::from(*ip)))
-    };
+    let reachable = |ip: &IpAddr| have.v4 && routes.iter().any(|row| row.net.contains(ip));
     match nameservers.iter().find(|ip| !reachable(ip)) {
         Some(ip) => Err(HostNetError::Dns(format!(
             "the adapter has no IPv4 route to the nameserver {ip}"
@@ -483,7 +480,7 @@ impl<R: Registry> DnsSettings<R> {
         } else {
             match_domains.iter().map(|d| format!(".{d}")).collect()
         };
-        let servers: Vec<String> = dns.nameservers.iter().map(Ipv4Addr::to_string).collect();
+        let servers: Vec<String> = dns.nameservers.iter().map(IpAddr::to_string).collect();
 
         let result = self
             .write_rules(adapter, &servers, &domains, new_guid)

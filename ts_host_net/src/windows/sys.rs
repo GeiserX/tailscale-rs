@@ -118,6 +118,10 @@ impl HostNet for WindowsHostNet {
         result
     }
 
+    fn reachable_dns(&self, dns: &HostDns) -> HostDns {
+        dns.reachable(false)
+    }
+
     fn teardown(&mut self) {
         // Without the adapter its routes are gone too.
         if let Ok(luid) = luid_of(self.routes.installed.if_name()) {

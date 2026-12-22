@@ -45,7 +45,7 @@
 //! New files are written in the lock directory, which only this user can write to, and renamed into
 //! `/etc/resolver`. Both are on the same file system on macOS.
 
-use core::net::Ipv4Addr;
+use core::net::IpAddr;
 use std::{
     collections::BTreeMap,
     fs,
@@ -486,6 +486,11 @@ impl MacOsHostNet {
         keys.and(files)
     }
 
+    /// An IPv6 nameserver needs the node's IPv6 address on the interface.
+    fn dns_in_reach(&self, dns: &HostDns) -> HostDns {
+        dns.reachable(!self.address.is_empty())
+    }
+
     /// Go `manager_darwin.go:60-122`. Only an explicit root entry installs a primary resolver.
     /// Everything else is written as files that each cover one domain, so split DNS can never
     /// become a resolver for every name.
@@ -498,6 +503,7 @@ impl MacOsHostNet {
         dns: &HostDns,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
+        let dns = &self.dns_in_reach(dns);
         if dns.is_withdrawal() {
             // Not `dns.if_name`: a withdrawal need not name the interface.
             return self.withdraw_dns(&mut run);
@@ -801,7 +807,7 @@ fn scutil_set_script(dns: &HostDns) -> String {
     let servers = dns
         .nameservers
         .iter()
-        .map(Ipv4Addr::to_string)
+        .map(IpAddr::to_string)
         .collect::<Vec<_>>()
         .join(" ");
     let mut script = format!(
@@ -938,6 +944,10 @@ impl HostNet for MacOsHostNet {
         self.apply_dns_with(dns, run_scutil)
     }
 
+    fn reachable_dns(&self, dns: &HostDns) -> HostDns {
+        self.dns_in_reach(dns)
+    }
+
     fn teardown(&mut self) {
         self.teardown_routes_with(run_route, run_ifconfig);
         if let Err(e) = self.stop_dns_with(run_scutil) {
@@ -948,6 +958,8 @@ impl HostNet for MacOsHostNet {
 
 #[cfg(test)]
 mod tests {
+    use core::net::Ipv4Addr;
+
     use super::*;
 
     /// `route` exits 0 when the routing socket refuses an add, so the error text decides.
@@ -1049,7 +1061,7 @@ mod tests {
     fn dns(search_domains: &[&str], match_domains: &[&str]) -> HostDns {
         HostDns {
             if_name: "utun9".into(),
-            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100).into()],
             search_domains: owned(search_domains),
             match_domains: owned(match_domains),
         }
@@ -1352,7 +1364,7 @@ mod tests {
         drop(dir.hold(DNS_LOCK));
         symlink(&target, dir.0.join("locks").join(new_file("utun9"))).unwrap();
         let mut config = dns(&[], &["corp.example", "ts.net"]);
-        config.nameservers = vec![Ipv4Addr::new(192, 0, 2, 1)];
+        config.nameservers = vec![Ipv4Addr::new(192, 0, 2, 1).into()];
         let mut host = dir.host();
         apply(&mut host, &config);
         apply(&mut host, &withdrawal());
@@ -1614,6 +1626,30 @@ mod tests {
         assert!(matches!(result, Err(HostNetError::Route(_))));
         assert_eq!(log.last().unwrap(), "utun9 inet6 fd7a::1/128 -alias");
         assert!(host.address.is_empty());
+    }
+
+    /// Both kinds of resolver settings name the IPv6 nameserver only while the interface has the
+    /// node's IPv6 address.
+    #[test]
+    fn an_ipv6_nameserver_needs_the_ipv6_address() {
+        for addr in [None, Some("fd7a::1")] {
+            let dir = TestDir::new();
+            let mut host = dir.host();
+            apply_routes(&mut host, &v6_node(addr), |_| None).1.unwrap();
+            let v6 = "fd7a:115c:a1e0::53";
+            let mut split = dns(&[], &["ts.net"]);
+            split.nameservers.push(v6.parse().unwrap());
+            apply(&mut host, &split);
+            let file = &dir.files()["ts.net"];
+            assert!(file.contains("nameserver 100.100.100.100\n"));
+            assert_eq!(file.contains(v6), addr.is_some(), "{file}");
+
+            let mut primary = primary();
+            primary.nameservers.push(v6.parse().unwrap());
+            let scripts = apply(&mut host, &primary).join("");
+            assert!(scripts.contains("ServerAddresses * 100.100.100.100"));
+            assert_eq!(scripts.contains(v6), addr.is_some(), "{scripts}");
+        }
     }
 
     #[test]

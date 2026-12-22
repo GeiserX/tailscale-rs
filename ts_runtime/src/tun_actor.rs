@@ -231,8 +231,9 @@ pub struct TunActor {
 /// (`userspace.go:1183-1215`).
 struct HostGuard {
     host: Box<dyn ts_host_net::HostNet>,
-    /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error. Cleared to `None`
-    /// on any apply error so the next update retries even if desired returns to a prior value.
+    /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error, without the
+    /// nameservers that the host could not reach then. Cleared to `None` on any apply error so the
+    /// next update retries even if desired returns to a prior value.
     last_applied_dns: Option<ts_host_net::HostDns>,
     /// The last desired [`ts_host_net::HostDns`] handed to [`Self::reconcile_dns`], kept so a
     /// major link change can re-apply it unconditionally (Go `e.lastDNSConfig`).
@@ -311,9 +312,10 @@ impl HostGuard {
     }
 
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
-    /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`). Passing an empty config
-    /// withdraws host DNS. Returns `None` when `desired` is in place (or already applied), or the
-    /// pending retry kind for the config that failed.
+    /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`), or when the interface got or lost
+    /// the IPv6 address that an IPv6 nameserver needs. Passing an empty config withdraws host DNS.
+    /// Returns `None` when `desired` is in place (or already applied), or the pending retry kind for
+    /// the config that failed.
     ///
     /// `unreachable_resolvers` can change alone, so the warning about them is updated even then.
     fn reconcile_dns(
@@ -325,7 +327,7 @@ impl HostGuard {
         let changed = self.dns_gaps.unreachable_resolvers != unreachable_resolvers;
         self.dns_gaps.unreachable_resolvers = unreachable_resolvers;
         self.last_desired_dns = Some(desired.clone());
-        if self.last_applied_dns.as_ref() == Some(&desired) {
+        if self.last_applied_dns.as_ref() == Some(&self.host.reachable_dns(&desired)) {
             if changed {
                 publish_failure(dns_health_tx, self.dns_gaps.warning());
             }
@@ -374,7 +376,7 @@ impl HostGuard {
         let withdraws = config.is_withdrawal();
         match self.host.apply_dns(&config) {
             Ok(()) => {
-                self.last_applied_dns = Some(desired);
+                self.last_applied_dns = Some(self.host.reachable_dns(&desired));
                 self.dns_gaps.invalid_domains = skipped;
                 publish_failure(dns_health_tx, self.dns_gaps.warning());
                 None
@@ -1023,7 +1025,7 @@ fn host_dns_from_dns_config_with_exit(
 
     ts_host_net::HostDns {
         if_name,
-        nameservers: vec![MAGIC_DNS_IP],
+        nameservers: vec![MAGIC_DNS_IP.into()],
         search_domains,
         match_domains,
     }
@@ -1067,6 +1069,12 @@ pub(crate) fn desired_host_dns(
         magic_dns_suffix,
         view,
     )
+}
+
+/// Whether the OS also gets the IPv6 address of MagicDNS as a nameserver: this node has an IPv6
+/// address, and control does not ask for IPv4 alone (Go v1.106.0 `net/dns/config.go:79-94`).
+fn registers_ipv6_magic_dns(node: &ts_control::Node) -> bool {
+    assigned_v6(node).is_some() && !node.has_node_attr("force-register-magicdns-ipv4-only")
 }
 
 /// Whether `self_node`'s key is expired either by control's flag or by its expiry timestamp.
@@ -2352,7 +2360,7 @@ impl TunActor {
             })
         };
         let view = self.dns_view.borrow().clone();
-        let desired = desired_host_dns(
+        let mut desired = desired_host_dns(
             self.dns_config.as_ref(),
             if_name,
             self.env.accept_dns(),
@@ -2363,6 +2371,14 @@ impl TunActor {
             self.self_node.as_deref().and_then(|n| n.tailnet.as_deref()),
             Some(&view),
         );
+        if !desired.nameservers.is_empty()
+            && self
+                .self_node
+                .as_deref()
+                .is_some_and(registers_ipv6_magic_dns)
+        {
+            desired.nameservers.push(MAGIC_DNS_IP_V6.into());
+        }
         // Without the peers no route is known yet, so nothing can be said about a resolver.
         let unreachable = match &self.dns_config {
             Some(dns) if peers.is_some() && self.env.accept_dns() && !self_expired => {
@@ -2877,16 +2893,6 @@ impl Message<crate::MajorLinkChange> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
-        // The same live gates `reconcile_host_dns` applies (Go v1.106.0
-        // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
-        let withdraw = self.withdrawn
-            || self.routes_withdrawn
-            || is_self_expired(self.self_node.as_deref(), now_unix_secs())
-            || !self.env.accept_dns();
-        if let Some(guard) = self.host_guard.as_mut() {
-            self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
-        }
-
         // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
         // and re-apply the routes so the new LAN gets its exception and the old one loses it
         // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
@@ -2901,14 +2907,27 @@ impl Message<crate::MajorLinkChange> for TunActor {
         // gives no stale LAN exception, as Go does when its scan fails
         // (`ipn/ipnlocal/local.go:6978-6986`).
         self.last_lan_subnets.clear();
-        if rescan_lan || retry_recovery || self.route_apply_pending {
-            let routes_were_withdrawn = self.routes_withdrawn;
-            if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-                log_resteer_failure(&e);
-            }
+        let routes_were_withdrawn = self.routes_withdrawn;
+        if (rescan_lan || retry_recovery || self.route_apply_pending)
+            && let Some(Err(e)) = self.apply_host_routes(exit_node_configured)
+        {
+            log_resteer_failure(&e);
+        }
+
+        // DNS after the routes, as on every other path: which nameservers the host can reach depends
+        // on them.
+        if routes_were_withdrawn && !self.routes_withdrawn {
             // The routes of a live snapshot went in after a failed recovery: DNS may follow.
-            if routes_were_withdrawn && !self.routes_withdrawn {
-                self.reconcile_host_dns();
+            self.reconcile_host_dns();
+        } else {
+            // The same live gates `reconcile_host_dns` applies (Go v1.106.0
+            // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
+            let withdraw = self.withdrawn
+                || self.routes_withdrawn
+                || is_self_expired(self.self_node.as_deref(), now_unix_secs())
+                || !self.env.accept_dns();
+            if let Some(guard) = self.host_guard.as_mut() {
+                self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
             }
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
@@ -3017,21 +3036,17 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
         } else {
             // Live mode: retry routes only when routes are still withdrawn or a route apply /
             // obsolete-route cleanup is pending, so a DNS-only retry wake never re-applies healthy
-            // routes. Reconcile DNS once routes leave withdrawal, on any pending DNS withdrawal,
-            // or on a pending DNS restore once the route gate (`!routes_withdrawn`) allows it.
-            let routes_were_withdrawn = self.routes_withdrawn;
+            // routes. Reconcile DNS on any pending DNS withdrawal, and whenever the route gate
+            // (`!routes_withdrawn`) allows it: a restore can be pending, the routes can have left
+            // withdrawal, or the apply can have put an address on the interface that a nameserver
+            // needs. Nothing happens when DNS is up to date.
             if self.routes_withdrawn || self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
                 if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
                     log_resteer_failure(&e);
                 }
             }
-            let dns_restore_ready =
-                self.dns_retry_pending == Some(PendingDnsRetry::Restore) && !self.routes_withdrawn;
-            if (routes_were_withdrawn && !self.routes_withdrawn)
-                || self.dns_retry_pending == Some(PendingDnsRetry::Withdraw)
-                || dns_restore_ready
-            {
+            if !self.routes_withdrawn || self.dns_retry_pending == Some(PendingDnsRetry::Withdraw) {
                 self.reconcile_host_dns();
             }
         }
@@ -7527,6 +7542,21 @@ mod tests {
         ));
     }
 
+    /// Go v1.106.0 `net/dns/config.go:79-94`: the OS gets both MagicDNS addresses, unless control
+    /// asks for IPv4 alone. A node without an IPv6 address registers only the IPv4 one.
+    #[test]
+    fn ipv6_magic_dns_is_registered_unless_control_says_ipv4_only() {
+        let mut node = fixture_node();
+        node.tailnet_address.ipv6 = "fd7a:115c:a1e0::1/128".parse().unwrap();
+        assert!(super::registers_ipv6_magic_dns(&node));
+        let mut v4_only = node.clone();
+        v4_only.tailnet_address.ipv6 = "::/128".parse().unwrap();
+        assert!(!super::registers_ipv6_magic_dns(&v4_only));
+        let attr = "force-register-magicdns-ipv4-only".to_owned();
+        node.cap_map.insert(attr, vec![]);
+        assert!(!super::registers_ipv6_magic_dns(&node));
+    }
+
     /// On an OS that sends the host's traffic for its own tailnet IP into the TUN, every such
     /// packet goes back to the host; elsewhere, and for any other address, it goes to the overlay.
     /// Go v1.106.0 `wgengine/userspace.go:654-672`.
@@ -7655,6 +7685,81 @@ mod tests {
             peer_tracker::{PeerDb, PeerState},
         };
 
+        /// Start a node with DNS settings on a host that first refuses its IPv6 address if
+        /// `refused`. The IPv6 nameserver is registered only while the address is there.
+        async fn start_with_dns(
+            refused: bool,
+        ) -> (ActorRef<TunActor>, Arc<Mutex<FakeHostLog>>, impl Sized) {
+            let (actor, env, prefs, _health, shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            if refused {
+                let refusal = Err("address: no buffer".to_owned());
+                log.lock().unwrap().route_results.push_back(refusal);
+            }
+            let dns = Some(dns_cfg(&["tailnet.ts.net"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let want = if refused { v4_only() } else { magic_dns() };
+            assert_eq!(registered(&log), want);
+            (actor, log, (env, prefs, shutdown))
+        }
+
+        /// The nameservers the host has.
+        fn registered(log: &Mutex<FakeHostLog>) -> Vec<std::net::IpAddr> {
+            log.lock().unwrap().dns_registered.clone()
+        }
+
+        fn v4_only() -> Vec<std::net::IpAddr> {
+            vec![MAGIC_DNS_IP.into()]
+        }
+
+        /// IPv6 goes off on the interface and on again, with no change of the DNS config. The IPv6
+        /// nameserver goes and comes back with the address.
+        #[tokio::test]
+        async fn the_ipv6_nameserver_follows_the_address_on_the_interface() {
+            let (actor, log, _keep) = start_with_dns(false).await;
+            for off in [true, false] {
+                log.lock().unwrap().v6_off = off;
+                actor.ask(empty_peer_state()).await.unwrap();
+                let want = if off { v4_only() } else { magic_dns() };
+                assert_eq!(registered(&log), want, "IPv6 off: {off}");
+                let calls = log.lock().unwrap().dns_calls.len();
+                actor.ask(empty_peer_state()).await.unwrap();
+                assert_eq!(log.lock().unwrap().dns_calls.len(), calls, "up to date");
+            }
+        }
+
+        /// The retry after a refused address brings the IPv6 nameserver along.
+        #[tokio::test(start_paused = true)]
+        async fn a_retried_ipv6_address_brings_its_nameserver() {
+            let (_actor, log, _keep) = start_with_dns(true).await;
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), 2, "one retry");
+            assert_eq!(registered(&log), magic_dns());
+        }
+
+        /// So does a link change, which applies the routes before DNS and DNS once.
+        #[tokio::test]
+        async fn a_link_change_applies_the_ipv6_address_before_its_nameserver() {
+            let (actor, log, _keep) = start_with_dns(true).await;
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 2);
+            assert_eq!(registered(&log), magic_dns());
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+        }
+
+        /// What the fixture node, which has an IPv6 address, registers with the OS.
+        fn magic_dns() -> Vec<std::net::IpAddr> {
+            vec![MAGIC_DNS_IP.into(), super::MAGIC_DNS_IP_V6.into()]
+        }
+
         #[derive(Default)]
         struct FakeHostLog {
             dns_calls: Vec<HostDns>,
@@ -7662,6 +7767,12 @@ mod tests {
             teardowns: usize,
             dns_results: VecDeque<Result<(), String>>,
             route_results: VecDeque<Result<(), String>>,
+            /// IPv6 is off on the interface, as with `disable_ipv6` on Linux.
+            v6_off: bool,
+            /// The interface lacks the node's IPv6 address, as of the last route apply.
+            v6_unaddressed: bool,
+            /// The nameservers the host has, after [`HostNet::reachable_dns`].
+            dns_registered: Vec<std::net::IpAddr>,
         }
 
         struct FakeHostNet {
@@ -7679,10 +7790,15 @@ mod tests {
             fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
                 let mut log = self.log.lock().unwrap();
                 log.route_calls.push(routes.clone());
+                log.v6_unaddressed = log.v6_off;
                 match log.route_results.pop_front() {
-                    Some(Err(msg)) => match msg.strip_prefix("cleanup: ") {
-                        Some(cleanup) => Err(HostNetError::RouteCleanup(cleanup.to_owned())),
-                        None => Err(HostNetError::Route(msg)),
+                    Some(Err(msg)) => match msg.split_once(": ") {
+                        Some(("cleanup", e)) => Err(HostNetError::RouteCleanup(e.to_owned())),
+                        Some(("address", e)) => {
+                            log.v6_unaddressed = true;
+                            Err(HostNetError::Address(e.to_owned()))
+                        }
+                        _ => Err(HostNetError::Route(msg)),
                     },
                     _ => Ok(()),
                 }
@@ -7691,10 +7807,20 @@ mod tests {
             fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
                 let mut log = self.log.lock().unwrap();
                 log.dns_calls.push(dns.clone());
+                let v6 = !log.v6_unaddressed;
+                log.dns_registered = dns.nameservers.clone();
+                log.dns_registered.retain(|ip| ip.is_ipv4() || v6);
                 match log.dns_results.pop_front() {
                     Some(Err(msg)) => Err(HostNetError::Dns(msg)),
                     _ => Ok(()),
                 }
+            }
+
+            fn reachable_dns(&self, dns: &HostDns) -> HostDns {
+                let v6 = !self.log.lock().unwrap().v6_unaddressed;
+                let mut dns = dns.clone();
+                dns.nameservers.retain(|ip| ip.is_ipv4() || v6);
+                dns
             }
 
             fn teardown(&mut self) {
@@ -7932,7 +8058,7 @@ mod tests {
 
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
-            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].nameservers, magic_dns());
             assert_eq!(dns_calls[0].search_domains, vec!["alpha.ts.net"]);
             assert!(dns_calls[1].nameservers.is_empty());
             assert!(dns_calls[1].match_domains.is_empty());
@@ -8061,9 +8187,9 @@ mod tests {
 
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
-            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].nameservers, magic_dns());
             assert!(dns_calls[1].nameservers.is_empty());
-            assert_eq!(dns_calls[2].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[2].nameservers, magic_dns());
             assert_eq!(dns_calls[2].search_domains, vec!["tailnet.ts.net"]);
         }
 
@@ -8092,7 +8218,7 @@ mod tests {
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 2);
             assert_eq!(dns_calls[0], dns_calls[1]);
-            assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[1].nameservers, magic_dns());
             assert_eq!(dns_calls[1].search_domains, vec!["tailnet.ts.net"]);
         }
 
@@ -8313,7 +8439,7 @@ mod tests {
             .expect("the expiry withdraws host DNS with no other event");
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 2);
-            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].nameservers, magic_dns());
             assert!(dns_calls[1].nameservers.is_empty());
             assert!(dns_calls[1].match_domains.is_empty());
         }
@@ -8346,7 +8472,7 @@ mod tests {
 
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
-            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].nameservers, magic_dns());
             for call in &dns_calls[1..] {
                 assert!(call.nameservers.is_empty(), "no enabled config reinstalled");
                 assert!(call.match_domains.is_empty());
@@ -8398,9 +8524,9 @@ mod tests {
 
             let dns_calls = log.lock().unwrap().dns_calls.clone();
             assert_eq!(dns_calls.len(), 3);
-            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].nameservers, magic_dns());
             assert_eq!(dns_calls[0].search_domains, vec!["tailnet.ts.net"]);
-            assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[1].nameservers, magic_dns());
             assert_eq!(dns_calls[1].search_domains, vec!["tailnet.ts.net"]);
             assert_eq!(
                 dns_calls[1].match_domains,
@@ -8450,7 +8576,7 @@ mod tests {
                 let routes = l.route_calls.last().unwrap();
                 assert!(routes.routed.contains(&default_v4));
                 assert!(routes.routed.contains(&peer_v4));
-                assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+                assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
             }
 
             actor.ask(withdrawn.clone()).await.unwrap();
@@ -8473,7 +8599,7 @@ mod tests {
             let routes = l.route_calls.last().unwrap();
             assert!(routes.routed.contains(&default_v4));
             assert!(routes.routed.contains(&peer_v4));
-            assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
@@ -10825,7 +10951,7 @@ mod tests {
                 assert_eq!(l.teardowns, 0);
                 assert_eq!(
                     l.dns_calls.last().map(|d| d.nameservers.clone()),
-                    Some(vec![MAGIC_DNS_IP])
+                    Some(magic_dns())
                 );
             }
             // The pending cleanup is retried on the next link change.
