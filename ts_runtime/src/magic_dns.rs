@@ -233,6 +233,9 @@ pub(crate) struct DnsView {
     /// [`Env::accept_dns`] cell on **every** view rebuild (the `StateUpdate` and `PeerState`
     /// handlers), not just at spawn — otherwise a runtime toggle would never reach the served view.
     pub(crate) accept_dns: bool,
+    /// The tailnet routes of this view ([`dial_routes`](crate::dns_forward_encrypted::dial_routes)),
+    /// kept so that a query does not walk all peers.
+    pub(crate) dial_routes: Option<Arc<[crate::dns_forward_encrypted::DialRoute]>>,
 }
 
 impl DnsView {
@@ -279,7 +282,7 @@ impl DnsView {
     }
 
     /// Resolve [`Self::exit_selector`] against the peers and set all that DNS takes from the exit
-    /// node. This is the only place that does.
+    /// node, and the routes that depend on it. This is the only place that does.
     pub(crate) fn refresh_exit(&mut self) {
         let peers = self.peers.as_deref().filter(|_| !self.withdrawn);
         let exit = self.exit_selector.as_ref().zip(peers);
@@ -300,6 +303,7 @@ impl DnsView {
         self.exit_proxies_dns = proxies_dns;
         self.exit_doh = doh;
         self.exit_node_dns_resolvers = resolvers;
+        self.dial_routes = Some(crate::dns_forward_encrypted::dial_routes(self).into());
     }
 
     /// Whether the user's selection is still the one this view was built for. Until the view of a new

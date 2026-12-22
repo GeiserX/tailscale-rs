@@ -14,6 +14,7 @@ use super::*;
 use crate::{
     dns_forward_encrypted::{
         EncryptedScheme, LivePlan, ScheduledUpstream, UpstreamTarget, forward_scheduled,
+        select_dial_transport,
     },
     env::RuntimePrefCells,
     peer_tracker::tka_tests::peer_node,
@@ -747,4 +748,69 @@ async fn one_programmatic_query_too_many_fails_at_once() {
     assert_eq!(first.rcode, RCODE_SERVFAIL);
     assert!(first.resolvers_consulted.is_empty(), "nobody was asked");
     assert!(poll!(futures::StreamExt::next(&mut asking)).is_pending());
+}
+
+/// The kept routes follow each of their inputs, in both modes, and are the ones a query uses.
+#[tokio::test]
+async fn the_kept_dial_routes_follow_every_input() {
+    use DialTransport::{Host, Overlay};
+    let own = |v6: &str| {
+        let mut own = node("self", 1, &[]);
+        own.tailnet_address.ipv6 = v6.parse().unwrap();
+        Arc::new(ts_control::StateUpdate {
+            node: Some(own),
+            ..Arc::into_inner(map(None)).unwrap()
+        })
+    };
+    let peers = state(&[
+        node("exit", 2, &["0.0.0.0/0"]),
+        node("sub", 3, &["10.20.0.0/24"]),
+    ]);
+    for tun in [false, true] {
+        for enable_ipv6 in [false, true] {
+            let mut rig = Rig::new(None, vec![]);
+            rig.env.enable_ipv6 = enable_ipv6;
+            let mut view = DnsView::new(&rig.env, tun);
+            let reach = |view: &DnsView, ip: &str| {
+                let ip = ip.parse().unwrap();
+                let kept = select_dial_transport(Some(view), ip);
+                let fresh = DnsView {
+                    dial_routes: None,
+                    ..view.clone()
+                };
+                assert_eq!(kept, select_dial_transport(Some(&fresh), ip), "{ip}");
+                kept
+            };
+
+            // This node, and its IPv6 address, which only counts with IPv6 on.
+            let over_ipv6 = if enable_ipv6 { Overlay } else { Host };
+            view.update(&rig.env, Some(&own("fd7a::1/128")), None);
+            assert_eq!(reach(&view, "100.64.0.1"), Some(Overlay));
+            assert_eq!(reach(&view, "fd7a::1"), Some(over_ipv6));
+            view.update(&rig.env, Some(&own("fd7a::11/128")), None);
+            assert_eq!(reach(&view, "fd7a::1"), Some(Host), "the address is gone");
+            assert_eq!(reach(&view, "fd7a::11"), Some(over_ipv6));
+
+            // The peers and the subnet-route setting.
+            assert_eq!(reach(&view, "10.20.0.53"), Some(Host));
+            view.update(&rig.env, None, Some(&peers));
+            assert_eq!(reach(&view, "10.20.0.53"), Some(Overlay));
+            rig.prefs.accept_routes.send_replace(false);
+            view.update(&rig.env, None, None);
+            assert_eq!(reach(&view, "10.20.0.53"), Some(Host));
+
+            // The exit node.
+            assert_eq!(reach(&view, "192.0.2.53"), Some(Host));
+            rig.select(selector("exit"));
+            view.update(&rig.env, None, None);
+            assert_eq!(reach(&view, "192.0.2.53"), Some(Overlay));
+
+            // A query asks the kept routes and not the peers.
+            view.peers = None;
+            assert_eq!(
+                select_dial_transport(Some(&view), "192.0.2.53".parse().unwrap()),
+                Some(Overlay)
+            );
+        }
+    }
 }

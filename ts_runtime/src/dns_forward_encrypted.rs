@@ -589,12 +589,12 @@ pub(crate) enum UpstreamTarget {
     Udp(SocketAddr),
 }
 
-/// The longest installed tailnet route in `view` that covers `ip`: its length and the peer that has
-/// it, `None` for this node's own addresses. Computed from the exact installed route set
-/// (`src_filter::peer_routes`, honoring `accept_routes`, `exit_node_id` including WireGuard-only exit
-/// nodes, peer expiry, and contested keys) plus `self_node`'s own tailnet addresses. Mirrors Go
-/// `tsdial.go:658-664` (`routes.Lookup`).
-fn tailnet_route(view: &DnsView, ip: IpAddr) -> Option<(u8, Option<PeerId>)> {
+/// The installed tailnet routes of `view`, each with the peer that has it, `None` for this node's own
+/// addresses: the exact route set (`src_filter::peer_routes`, honoring `accept_routes`,
+/// `exit_node_id` including WireGuard-only exit nodes, peer expiry, and contested keys) plus
+/// `self_node`'s own tailnet addresses. [`DnsView::refresh_exit`] keeps them in the view, as Go keeps
+/// its table (v1.106.0 `net/tsdial/tsdial.go:199-210`, `SetRoutes`).
+pub(crate) fn dial_routes(view: &DnsView) -> Vec<DialRoute> {
     let own = view.self_node.iter().flat_map(|node| {
         let addrs = &node.tailnet_address;
         let v6 = (view.enable_ipv6).then(|| IpAddr::from(addrs.ipv6.addr()));
@@ -607,10 +607,25 @@ fn tailnet_route(view: &DnsView, ip: IpAddr) -> Option<(u8, Option<PeerId>)> {
         crate::src_filter::peer_routes(peers, view.accept_routes, view.exit_node_id.as_ref())
             .map(|(id, route)| (Some(id), *route))
     });
-    let covering = own.chain(peers).filter(|(_, route)| route.contains(&ip));
-    covering
-        .map(|(peer, route)| (route.prefix_len(), peer))
-        .max_by_key(|(len, _)| *len)
+    own.chain(peers).collect()
+}
+
+/// A route and the peer that has it.
+pub(crate) type DialRoute = (Option<PeerId>, IpNet);
+
+/// The longest installed tailnet route in `view` that covers `ip`: its length and its peer. Mirrors
+/// Go `tsdial.go:658-664` (`routes.Lookup`). A view that no actor made has no kept routes.
+fn tailnet_route(view: &DnsView, ip: IpAddr) -> Option<(u8, Option<PeerId>)> {
+    let longest = |routes: &[DialRoute]| {
+        let covering = routes.iter().filter(|(_, route)| route.contains(&ip));
+        covering
+            .map(|(peer, route)| (route.prefix_len(), *peer))
+            .max_by_key(|(len, _)| *len)
+    };
+    match &view.dial_routes {
+        Some(routes) => longest(routes),
+        None => longest(&dial_routes(view)),
+    }
 }
 
 /// The peer that a packet for `ip` goes to.
