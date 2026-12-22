@@ -194,6 +194,10 @@ pub enum ErrorKind {
     /// [`Runtime::device_state`](crate::Runtime::device_state) has the reason.
     RegistrationRefused,
 
+    /// The caller reported the state of the network while the built-in monitor
+    /// (`Config::network_monitor`) reports it.
+    NetworkMonitorActive,
+
     /// Another runtime held the configured profile directory's Tailnet-Lock chain
     /// ([`netmap_cache_dir`](ts_control::Config::netmap_cache_dir)) for the whole start-up wait:
     /// one runtime owns a directory at a time. Retry once the other runtime has stopped.
@@ -214,6 +218,9 @@ impl core::fmt::Display for ErrorKind {
                 write!(f, "netstack operation unsupported in TUN transport mode")
             }
             Self::TunUnavailable => write!(f, "TUN transport unavailable"),
+            Self::NetworkMonitorActive => {
+                write!(f, "the built-in network monitor reports the network state")
+            }
             Self::NetworkMonitorUnavailable => write!(
                 f,
                 "network monitor requested but the `network-monitor` feature is not enabled"

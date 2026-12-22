@@ -112,8 +112,12 @@ pub enum InternalErrorKind {
     /// The internal OS network monitor was requested (`Config::network_monitor`)
     /// but this build was compiled without the `network-monitor` feature, so the
     /// supervisor could not be started. Rebuild with the feature enabled, or leave
-    /// `network_monitor` off and drive `Device::rebind` from your own link monitor.
+    /// `network_monitor` off and drive `Device::rebind` and `Device::set_network_up` from your own
+    /// link monitor.
     NetworkMonitorUnavailable,
+    /// `Device::set_network_up` was called while the built-in monitor (`Config::network_monitor`)
+    /// reports the state of the network.
+    NetworkMonitorActive,
     /// The requested resource (e.g. a Taildrop file) does not exist.
     NotFound,
     /// The resource already exists (e.g. a Taildrop transfer for the same file is in progress).
@@ -137,6 +141,9 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::Actor => write!(f, "actor missing or shutdown"),
             InternalErrorKind::UnsupportedInTunMode => {
                 write!(f, "operation unsupported in TUN transport mode")
+            }
+            InternalErrorKind::NetworkMonitorActive => {
+                write!(f, "the built-in network monitor reports the network state")
             }
             InternalErrorKind::NetworkMonitorUnavailable => {
                 write!(
@@ -191,6 +198,9 @@ impl From<ts_runtime::Error> for Error {
             // The network monitor was requested but this build lacks the `network-monitor` feature.
             ts_runtime::ErrorKind::NetworkMonitorUnavailable => {
                 Error::Internal(InternalErrorKind::NetworkMonitorUnavailable)
+            }
+            ts_runtime::ErrorKind::NetworkMonitorActive => {
+                Error::Internal(InternalErrorKind::NetworkMonitorActive)
             }
             ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
             ts_runtime::ErrorKind::InvalidConfig(err) => Error::InvalidConfig(err),

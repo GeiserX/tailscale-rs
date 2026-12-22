@@ -133,7 +133,7 @@ pub struct Multiderp {
     rebind_check: watch::Sender<RebindSignal>,
     /// Whether the host currently has any usable network interface (`LinkState.up`), mirroring
     /// Go's `Conn.networkUp` (`wgengine/magicsock/magicsock.go:243-246`). Defaults to `true`
-    /// until `NetmonSupervisor` reports `LinkState { up: false }`.
+    /// until the network monitor or the embedder reports `LinkState { up: false }`.
     network_up: watch::Sender<Link>,
     tasks: JoinSet<()>,
 }
@@ -1704,7 +1704,10 @@ impl kameo::Actor for Multiderp {
         });
 
         let (rebind_check, _) = watch::channel(RebindSignal::default());
-        let (network_up, _) = watch::channel(Link::UP);
+        // A report published before the subscription above is only in the cell.
+        let mut link = Link::UP;
+        link.update(env.network_up().await);
+        let (network_up, _) = watch::channel(link);
 
         Ok(Self {
             keys: Arc::new(env.keys.node_keys.clone()),
@@ -1743,6 +1746,19 @@ impl Message<crate::control_runner::LinkState> for Multiderp {
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
         self.network_up.send_if_modified(|link| link.update(msg.up));
+    }
+}
+
+/// Whether the DERP regions may dial: the host's network counts as up.
+#[cfg(test)]
+pub(crate) struct NetworkUp;
+
+#[cfg(test)]
+impl Message<NetworkUp> for Multiderp {
+    type Reply = bool;
+
+    async fn handle(&mut self, _: NetworkUp, _: &mut Context<Self, Self::Reply>) -> bool {
+        self.network_up.borrow().up
     }
 }
 
@@ -6505,6 +6521,78 @@ mod tests {
             shutdown_tx.send(true).unwrap();
             task.await.unwrap();
         }
+    }
+
+    /// Reports made before this actor starts are not lost: it starts with the last one, and the
+    /// return of the network still reaches it.
+    #[tokio::test]
+    async fn a_report_before_the_start_counts_and_the_network_comes_back() {
+        use kameo::actor::Spawn as _;
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        for up in [true, false] {
+            env.report_network(&health, up).await.unwrap();
+        }
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        assert!(
+            !multiderp.ask(NetworkUp).await.unwrap(),
+            "lost before the start"
+        );
+
+        env.report_network(&health, true).await.unwrap();
+        let back = async { while !multiderp.ask(NetworkUp).await.unwrap() {} };
+        let in_time = tokio::time::timeout(Duration::from_secs(5), back).await;
+        in_time.expect("the return reaches the actor");
+    }
+
+    /// While the network is reported lost, before this actor starts or later, nothing dials the home
+    /// region: not its selection, not a new map. One connection goes out when the network is back
+    /// (Go's `SetNetworkUp`, `wgengine/magicsock/magicsock.go:2841-2859`).
+    #[tokio::test]
+    async fn a_lost_network_dials_no_home_region_until_it_is_back() {
+        use kameo::actor::Spawn as _;
+
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let map = |code: &str| {
+            let map = ts_control::FoldedMap::default()
+                .with_response(
+                    format!(
+                        r#"{{"DERPMap": {{"Regions": {{"7": {{"RegionID": 7, "RegionCode": "{code}",
+                        "RegionName": "R", "Nodes": [{{"Name": "7a", "RegionID": 7,
+                        "HostName": "derp.example.com", "IPv4": "127.0.0.1", "IPv6": "none",
+                        "DERPPort": {port}}}]}}}}}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .expect("a map");
+            Arc::new(map.state_update())
+        };
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        env.report_network(&health, false).await.unwrap();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home, home_rx) = watch::channel(Some(region_id(7)));
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        for code in ["one", "two"] {
+            multiderp.ask(map(code)).await.unwrap();
+        }
+        let quiet = async || {
+            let dial = tokio::time::timeout(Duration::from_millis(300), relay.accept()).await;
+            dial.is_err()
+        };
+        assert!(quiet().await, "dialed before the first report of a network");
+
+        env.report_network(&health, true).await.unwrap();
+        let dial = tokio::time::timeout(Duration::from_secs(5), relay.accept()).await;
+        let held = dial.expect("the home region is dialed").unwrap();
+        env.report_network(&health, false).await.unwrap();
+        while multiderp.ask(NetworkUp).await.unwrap() {}
+        drop(held);
+        multiderp.ask(map("three")).await.unwrap();
+        assert!(quiet().await, "redialed without a network");
     }
 
     /// Publishing `LinkState` on the real [`Env`] bus updates `Multiderp::network_up` and reaches

@@ -2164,8 +2164,9 @@ impl Device {
     /// or any event that invalidates the device's local address/NAT mapping. This is the Rust
     /// analog of Go magicsock's `Conn.Rebind()`.
     ///
-    /// The embedder owns deciding *when* to call this (it watches the OS for link changes — there is
-    /// no built-in network monitor); `rebind` is the engine half that does the socket work:
+    /// The embedder decides *when* to call this, unless [`Config::network_monitor`](crate::Config)
+    /// is on. When the network is lost or comes back, also report it with
+    /// [`set_network_up`](Self::set_network_up). `rebind` is the engine half that does the socket work:
     /// - Re-binds the underlay UDP socket, preferring the same local port (so the advertised
     ///   endpoint stays stable) and falling back to an ephemeral port. The IPv4-only-by-default
     ///   invariant is preserved.
@@ -2180,6 +2181,23 @@ impl Device {
     /// connectivity is preserved on a re-bind error (the old socket is kept; the error is returned).
     pub async fn rebind(&self) -> Result<(), Error> {
         self.runtime.rebind().await.map_err(Into::into)
+    }
+
+    /// Tell the device whether the host has any usable network, for a program that watches the
+    /// network itself. A program that never calls this is not affected: the network counts as up.
+    ///
+    /// Call it with `false` when the last interface goes down. The control client then pauses, no
+    /// DERP relay is dialed, and [`health_state`](Self::health_state) shows `network-status` after
+    /// 5 seconds. A wrong `false` cuts the node off from control and from every relay. Call it with
+    /// `true` when a network is back, then [`rebind`](Self::rebind). Go does the same on each link
+    /// change (`wgengine/userspace.go:1165-1235`).
+    ///
+    /// Only one side reports. With [`Config::network_monitor`](crate::Config) on, that is the
+    /// built-in monitor: this call then changes nothing and fails with
+    /// [`InternalErrorKind::NetworkMonitorActive`]. It works in builds without the
+    /// `network-monitor` feature.
+    pub async fn set_network_up(&self, up: bool) -> Result<(), Error> {
+        self.runtime.set_network_up(up).await.map_err(Into::into)
     }
 
     /// Force an immediate STUN re-probe / endpoint re-derivation **without** rebinding the underlay

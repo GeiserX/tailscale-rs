@@ -39,7 +39,6 @@ use ts_netmon::{LinkAction, LinkChangeEvent, LinkMonitor, LinkMonitorHandle};
 
 use crate::{
     Env, Error,
-    control_runner::LinkState,
     derp_latency::MeasureNow,
     direct::{DirectManager, ReStun, RebindAndReprobe},
     health::HealthTracker,
@@ -215,14 +214,10 @@ async fn reactions<A>(
             biased;
             event = events.recv() => {
                 let action = event.map(LinkChangeEvent::action);
-                // Go `linkChange` sets health first (`wgengine/userspace.go:1176`).
-                if let Some(action) = action {
-                    health.set_any_interface_up(action != LinkAction::Offline);
-                }
-                // Go `pauseOrResumeControlClientLocked` on a network change: down only when no
-                // path is up, which is `Offline`. Published before any await below.
+                // Down only when no path is up, which is `Offline`. Before any await below.
                 if let Some(action) = action
-                    && let Err(e) = env.publish(LinkState { up: action != LinkAction::Offline }).await
+                    && let Err(e) =
+                        env.report_network(health, action != LinkAction::Offline).await
                 {
                     tracing::warn!(error = %e, "publishing the link state");
                 }
@@ -293,6 +288,7 @@ mod tests {
     use ts_netmon::ManualLinkMonitor;
 
     use super::*;
+    use crate::control_runner::LinkState;
 
     /// Build a minimal `Env` for the supervisor tests (only the bus + shutdown matter here).
     fn test_env(shutdown_rx: watch::Receiver<bool>) -> Env {

@@ -345,6 +345,9 @@ impl AsyncControlClient {
     /// caller, who can stop the client. The map poll starts after the first success. A value set
     /// through the [`ControlHandle`] meanwhile goes into the next register request.
     ///
+    /// With `paused`, the client starts as [`ControlHandle::set_paused`] leaves it: nothing dials
+    /// control until that is lifted (`auto.go:169-174`).
+    ///
     /// Fails only for a configuration that no retry can fix.
     pub fn start(
         config: &crate::Config,
@@ -352,11 +355,14 @@ impl AsyncControlClient {
         auth_key: Option<&str>,
         epoch: Epoch,
         login_gen: LoginGen,
+        paused: bool,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         config.validate()?;
         let params = LoopParams::new(config, node_keys, auth_key, epoch, login_gen);
         let mut started = ClientLoop::new(params);
         started.0.register_first();
+        // The loop applies the pause before it first polls that registration.
+        started.1.set_paused(paused);
         Ok(Self::spawn(started))
     }
 
@@ -796,10 +802,9 @@ impl ControlHandle {
     /// Differences from Go (`ipn/ipnlocal/local.go:1159-1197`, `auto.go:473-484`, `:625-648`):
     /// the caller decides what counts as down (here the network monitor's `Offline`, with none of
     /// Go's Stopped, Sync-preference, test or environment inputs); every observed down edge resets
-    /// the map backoff, where Go resets it when a poll ends paused or on a full netmap; the
-    /// cancelled map poll is reported as stopped; and a client cannot start paused
-    /// (`auto.go:169-174`, `local.go:3473`), so a link change before the caller's first call is
-    /// not applied.
+    /// the map backoff, where Go resets it when a poll ends paused or on a full netmap; and the
+    /// cancelled map poll is reported as stopped. [`AsyncControlClient::start`] takes the first
+    /// level (`auto.go:169-174`, `local.go:3473`).
     pub fn set_paused(&self, paused: bool) {
         self.link.send_if_modified(|link| {
             if link.paused == paused {
