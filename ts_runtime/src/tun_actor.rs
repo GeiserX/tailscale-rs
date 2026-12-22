@@ -747,7 +747,9 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
 fn has_default_resolvers(
     dns: &ts_control::DnsConfig,
     exit_node: Option<&ts_control::Node>,
+    enable_ipv6: bool,
     routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
 ) -> bool {
     let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
     let go_default = exit_doh
@@ -760,17 +762,30 @@ fn has_default_resolvers(
     } else {
         &dns.fallback_resolvers
     };
-    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(None, recursive);
+    let (scheduled, _) = crate::dns_forward_encrypted::plan_scheduled_upstreams(view, recursive);
     go_default
         && (exit_doh
             || scheduled.iter().any(|entry| match &entry.target {
-                // Any dialable DoH/HTTP upstream (including public DoH, IPv6-only bootstrap DoH,
-                // and upgraded public IPv4/IPv6 resolvers) is reachable through either the host
-                // dialer or the overlay netstack.
                 crate::dns_forward_encrypted::UpstreamTarget::Encrypted(up) => {
-                    !up.dial_addrs.is_empty()
+                    if view.is_some() {
+                        // `plan_scheduled_upstreams(Some(view), ..)` already filtered
+                        // `dial_addrs` against the live view's `enable_ipv6` and `exit_node_id`.
+                        !up.dial_addrs.is_empty()
+                    } else {
+                        up.dial_addrs.iter().any(|target| {
+                            let ip = target.addr.ip();
+                            if routed(ip) {
+                                ip.is_ipv4() || enable_ipv6
+                            } else {
+                                exit_node.is_none()
+                            }
+                        })
+                    }
                 }
-                crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => routed(addr.ip()),
+                crate::dns_forward_encrypted::UpstreamTarget::Udp(addr) => {
+                    let ip = addr.ip();
+                    routed(ip) && (ip.is_ipv4() || enable_ipv6)
+                }
             }))
 }
 
@@ -780,7 +795,7 @@ pub(crate) fn host_dns_from_dns_config(
     if_name: String,
     accept_dns: bool,
 ) -> ts_host_net::HostDns {
-    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, &|_| false)
+    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, false, &|_| false, None)
 }
 
 /// Translate the control DNS config into the host resolver programming for the TUN (the
@@ -817,7 +832,9 @@ fn host_dns_from_dns_config_with_exit(
     if_name: String,
     accept_dns: bool,
     exit_node: Option<&ts_control::Node>,
+    enable_ipv6: bool,
     routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
 ) -> ts_host_net::HostDns {
     let empty = |if_name| ts_host_net::HostDns {
         if_name,
@@ -829,7 +846,7 @@ fn host_dns_from_dns_config_with_exit(
     };
 
     let mut match_domains = d.search_domains.clone();
-    if has_default_resolvers(d, exit_node, routed) {
+    if has_default_resolvers(d, exit_node, enable_ipv6, routed, view) {
         match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
     } else {
         // Search domains first, then any split-DNS route suffix not already covered, deduped
@@ -865,7 +882,9 @@ pub(crate) fn desired_host_dns(
     accept_dns: bool,
     self_expired: bool,
     exit_node: Option<&ts_control::Node>,
+    enable_ipv6: bool,
     routed: &dyn Fn(IpAddr) -> bool,
+    view: Option<&DnsView>,
 ) -> ts_host_net::HostDns {
     if self_expired {
         return ts_host_net::HostDns {
@@ -874,7 +893,15 @@ pub(crate) fn desired_host_dns(
             match_domains: vec![],
         };
     }
-    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, exit_node, routed)
+    host_dns_from_dns_config_with_exit(
+        dns,
+        if_name,
+        accept_dns,
+        exit_node,
+        enable_ipv6,
+        routed,
+        view,
+    )
 }
 
 /// Whether `self_node`'s key is expired either by control's flag or by its expiry timestamp.
@@ -2046,13 +2073,16 @@ impl TunActor {
                     .any(|(_, route)| route.contains(&ip))
             })
         };
+        let view = self.dns_view.borrow().clone();
         let desired = desired_host_dns(
             self.dns_config.as_ref(),
             if_name,
             self.env.accept_dns(),
             self_expired,
             exit_node,
+            self.env.enable_ipv6,
             &routed,
+            Some(&view),
         );
         self.reconcile_host_dns_with(desired);
     }
@@ -4116,9 +4146,10 @@ mod tests {
             }
         };
         // `subnets` are accepted peer routes; the selected exit node routes everything else.
-        let domains_via = |cfg: &ts_control::DnsConfig,
-                           exit: Option<&ts_control::Node>,
-                           subnets: &[&str]| {
+        let domains_via_v6 = |cfg: &ts_control::DnsConfig,
+                              exit: Option<&ts_control::Node>,
+                              subnets: &[&str],
+                              enable_ipv6: bool| {
             let subnets: Vec<ipnet::IpNet> = subnets.iter().map(|r| r.parse().unwrap()).collect();
             let routed = |ip: IpAddr| {
                 subnets.iter().any(|net| net.contains(&ip))
@@ -4127,10 +4158,23 @@ mod tests {
                             .any(|net| net.contains(&ip))
                     })
             };
-            let dns = super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit, &routed);
+            let dns = super::desired_host_dns(
+                Some(cfg),
+                "tun0".into(),
+                true,
+                false,
+                exit,
+                enable_ipv6,
+                &routed,
+                None,
+            );
             assert_eq!(dns.nameservers, vec![MAGIC_DNS_IP]);
             dns.match_domains
         };
+        let domains_via =
+            |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>, subnets: &[&str]| {
+                domains_via_v6(cfg, exit, subnets, false)
+            };
         let domains = |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>| {
             domains_via(cfg, exit, &[])
         };
@@ -4142,9 +4186,11 @@ mod tests {
 
         // 1. Control-pushed global resolvers:
         //    - Public DoH / upgraded public DNS (1.1.1.1, IPv6-only bootstrap DoH) is reachable
-        //      through the host dialer even without an overlay route -> primary.
-        //    - Non-public UDP (198.51.100.53 or fd7a::53) requires an overlay route -> primary
-        //      when routed, split when unrouted.
+        //      through the host dialer when no exit node is active -> primary.
+        //    - An IPv6-only bootstrap DoH with an IPv4-only exit node has no dialable target
+        //      (must not bypass the exit node via the host) -> split.
+        //    - Non-public UDP (198.51.100.53 or fd7a::53) requires an overlay route (and
+        //      enable_ipv6=true for IPv6) -> primary when usable, split otherwise.
         let public_global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
         assert_eq!(domains(&public_global, None), primary);
         let v6_bootstrap_doh = cfg(
@@ -4158,6 +4204,25 @@ mod tests {
             vec![],
         );
         assert_eq!(domains(&v6_bootstrap_doh, None), primary);
+        assert_eq!(domains(&v6_bootstrap_doh, Some(&plain_exit)), split);
+        // Same check through the live DnsView path (as `reconcile_host_dns` calls it).
+        let live_v4_exit_view = DnsView {
+            peers: Some(peer_db_with(&plain_exit)),
+            exit_node_id: Some(plain_exit.stable_id.clone()),
+            enable_ipv6: false,
+            ..DnsView::default()
+        };
+        let live_dns = super::desired_host_dns(
+            Some(&v6_bootstrap_doh),
+            "tun0".into(),
+            true,
+            false,
+            Some(&plain_exit),
+            false,
+            &|ip| ip.is_ipv4(),
+            Some(&live_v4_exit_view),
+        );
+        assert_eq!(live_dns.match_domains, split);
 
         let private_global = cfg(vec![udp_resolver("198.51.100.53:53")], vec![]);
         assert_eq!(
@@ -4167,8 +4232,13 @@ mod tests {
         assert_eq!(domains(&private_global, Some(&plain_exit)), primary);
         let v6_private_global = cfg(vec![udp_resolver("[fd7a::53]:53")], vec![]);
         assert_eq!(
-            domains_via(&v6_private_global, None, &["fd7a::/64"]),
+            domains_via_v6(&v6_private_global, None, &["fd7a::/64"], true),
             primary
+        );
+        // With enable_ipv6=false, IPv6 UDP is dropped at forward time, so host DNS must stay split.
+        assert_eq!(
+            domains_via_v6(&v6_private_global, None, &["fd7a::/64"], false),
+            split
         );
         assert_eq!(domains(&v6_private_global, None), split);
 
@@ -4205,7 +4275,9 @@ mod tests {
                 accept_dns,
                 expired,
                 Some(&doh_exit),
+                false,
                 &|_| true,
+                None,
             );
             assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
         }
@@ -6931,16 +7003,42 @@ mod tests {
         #[test]
         fn desired_host_dns_clears_on_self_expiry_or_disabled_accept_dns() {
             let cfg = dns_cfg(&["tailnet.ts.net"]);
-            let active = desired_host_dns(Some(&cfg), "tun0".into(), true, false, None, &|_| false);
+            let active = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                true,
+                false,
+                None,
+                false,
+                &|_| false,
+                None,
+            );
             assert_eq!(active.nameservers, vec![MAGIC_DNS_IP]);
             assert_eq!(active.match_domains, vec!["tailnet.ts.net"]);
 
-            let expired = desired_host_dns(Some(&cfg), "tun0".into(), true, true, None, &|_| false);
+            let expired = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                true,
+                true,
+                None,
+                false,
+                &|_| false,
+                None,
+            );
             assert!(expired.nameservers.is_empty());
             assert!(expired.match_domains.is_empty());
 
-            let declined =
-                desired_host_dns(Some(&cfg), "tun0".into(), false, false, None, &|_| false);
+            let declined = desired_host_dns(
+                Some(&cfg),
+                "tun0".into(),
+                false,
+                false,
+                None,
+                false,
+                &|_| false,
+                None,
+            );
             assert!(declined.nameservers.is_empty());
             assert!(declined.match_domains.is_empty());
         }

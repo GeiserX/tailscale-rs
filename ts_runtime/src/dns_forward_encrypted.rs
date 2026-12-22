@@ -482,8 +482,11 @@ fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTrans
             Some(DialTransport::Overlay)
         }
     } else if view.exit_node_id.is_some() {
-        // When an exit node is active, never bypass it through the host dialer for an unrouted
-        // address family (e.g. IPv6 on an IPv4-only exit node).
+        // Deliberate stricter divergence from Go v1.106.0 `net/tsdial/tsdial.go:658-664`: Go's
+        // `dialOneUser` falls back to `SystemDial` for any address not matched by `routes.Lookup`,
+        // which would let an IPv6 DoH target bypass an IPv4-only exit node over the host network
+        // and leak the host's real origin IP. Fail closed for unrouted families while an exit node
+        // is active.
         None
     } else {
         Some(DialTransport::Host)
