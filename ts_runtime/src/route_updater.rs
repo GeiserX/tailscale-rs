@@ -38,11 +38,10 @@ use crate::{
 
 /// How often to recompute routes to re-evaluate magicsock send-path availability.
 ///
-/// Direct and peer-relay paths are confirmed/expired asynchronously by the disco machinery, so we
-/// poll on this interval to move peers onto the magicsock transport once one is trusted and
-/// (critically) back to DERP once neither is. Matched to the disco pinger interval;
-/// `TRUST_DURATION` (6.5s) is the actual bound on staleness. A send that finds no trusted path
-/// also triggers a recompute at once ([`Env::send_path_lost`]).
+/// Trust in a direct or peer-relay path ends with time alone, so we poll on this interval to move
+/// peers back to DERP. Matched to the disco pinger interval; `TRUST_DURATION` (6.5s) is the actual
+/// bound on staleness. A peer that gets a trusted path, and a send that finds none, trigger a
+/// recompute at once ([`Env::send_path_changed`]).
 const RECOMPUTE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct RouteUpdater {
@@ -134,7 +133,7 @@ impl kameo::Actor for RouteUpdater {
 
         spawn_recompute_ticker(
             actor_ref.downgrade(),
-            env.send_path_lost.clone(),
+            env.send_path_changed.clone(),
             RECOMPUTE_INTERVAL,
         );
 
@@ -156,13 +155,13 @@ impl kameo::Actor for RouteUpdater {
 }
 
 /// Ask `updater` to recompute routes every `every`, to re-evaluate direct-path availability, and
-/// at once when the direct underlay found no trusted path for a send (`path_lost`, from
-/// [`Env::send_path_lost`]). Each recompute is awaited before the next wait, so the one permit
-/// that `Notify` stores folds every lost send during a rebuild into one follow-up rebuild. Holds
+/// at once when a peer gained a trusted path or a send found none (`path_changed`, from
+/// [`Env::send_path_changed`]). Each recompute is awaited before the next wait, so the one permit
+/// that `Notify` stores folds every change during a rebuild into one follow-up rebuild. Holds
 /// a weak ref, so the loop ends once the actor is gone.
 fn spawn_recompute_ticker<A>(
     updater: WeakActorRef<A>,
-    path_lost: Arc<tokio::sync::Notify>,
+    path_changed: Arc<tokio::sync::Notify>,
     every: Duration,
 ) where
     A: Message<RecomputeRoutes, Reply = ()>,
@@ -173,7 +172,7 @@ fn spawn_recompute_ticker<A>(
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
-                () = path_lost.notified() => {}
+                () = path_changed.notified() => {}
             }
             let Some(aref) = updater.upgrade() else {
                 break;
@@ -1264,7 +1263,7 @@ mod tests {
         }
     }
 
-    use harness::{Harness, RELAY, direct_addr, disco, node, snapshot};
+    use harness::{Harness, RELAY, Routes, direct_addr, disco, node, snapshot};
 
     /// A peer with only a relay path is routed over the magicsock transport and gets there by the
     /// real readiness query; when readiness is lost the next rebuild withdraws it (it has no DERP
@@ -1390,6 +1389,27 @@ mod tests {
 
         sock.forget_relay_path(&peer);
         h.settle(None, |r| !r.contains_key(&ids[0])).await;
+    }
+
+    /// A path that becomes trusted takes its peer's traffic at once. The clock is paused, and it
+    /// moves only when every task waits, so no time passes unless the route waits for the tick.
+    #[tokio::test]
+    async fn a_new_path_is_routed_without_waiting_for_the_tick() {
+        let mut h = Harness::start().await;
+        let (known, direct, relay) = (disco(), disco(), disco());
+        let (state, ids) = snapshot(&[known, direct, relay]);
+        let sock = h.sock().await;
+        sock.confirm_direct_path_for_test(known, direct_addr(40001));
+        h.settle(Some(state), |r| r.contains_key(&ids[0])).await;
+
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        sock.confirm_direct_path_for_test(direct, direct_addr(40002));
+        let routed = |r: &Option<Routes>, id| r.as_ref().unwrap().get(id) == Some(&h.tid);
+        h.routes.wait_for(|r| routed(r, &ids[1])).await.unwrap();
+        sock.confirm_relay_path_for_test(relay, RELAY, 1);
+        h.routes.wait_for(|r| routed(r, &ids[2])).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO, "the route waited");
     }
 
     /// The readiness query returns a relay-only peer; the status read `best_addrs` does not, and

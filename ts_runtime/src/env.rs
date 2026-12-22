@@ -488,9 +488,10 @@ pub struct Env {
     /// Raised by the direct underlay when a send to a peer it carries finds no trusted path: the
     /// peer's direct or peer-relay trust lapsed since the last route rebuild. The route updater
     /// rebuilds at once instead of at its next periodic tick, so the peer moves back to DERP
-    /// without waiting up to the full interval. A [`Notify`](tokio::sync::Notify) holds one
-    /// permit, so a burst of failed sends asks for one rebuild.
-    pub send_path_lost: Arc<tokio::sync::Notify>,
+    /// without waiting up to the full interval. `MagicSock` raises it too, when a peer gets a
+    /// trusted path, so the peer leaves DERP at once. A [`Notify`](tokio::sync::Notify) holds one
+    /// permit, so a burst asks for one rebuild.
+    pub send_path_changed: Arc<tokio::sync::Notify>,
 
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
@@ -719,7 +720,7 @@ impl Env {
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
             peer_states: crate::peer_state::PeerStates::spawn(),
-            send_path_lost: Arc::default(),
+            send_path_changed: Arc::default(),
             tracker_inputs: Arc::default(),
             network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
