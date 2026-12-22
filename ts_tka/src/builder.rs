@@ -180,6 +180,9 @@ impl UpdateBuilder<'_> {
 
     /// Update the key-value metadata stored against an existing key (Go
     /// `UpdateBuilder.SetKeyMeta`, `tka/builder.go:100-105`).
+    ///
+    /// `meta` must not be empty: an update without votes and without metadata is not valid, so
+    /// metadata can be replaced but not removed.
     pub fn set_key_meta(
         &mut self,
         key_id: &[u8],
