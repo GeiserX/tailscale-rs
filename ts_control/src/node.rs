@@ -405,6 +405,87 @@ pub struct NodeExtra {
     /// [`Node`] projects the parts the runtime reads (peerAPI services, SSH host keys, peer relay,
     /// preferred DERP).
     pub hostinfo: Option<alloc::sync::Arc<str>>,
+    /// The members of [`hostinfo`](Self::hostinfo) a status shows, decoded once with the node.
+    pub host: HostFacts,
+}
+
+/// What a node says about itself in its Hostinfo, as far as a status shows it. All empty when
+/// control sent no Hostinfo.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct HostFacts {
+    /// Go `Hostinfo.Hostname`.
+    pub hostname: String,
+    /// Go `Hostinfo.OS`.
+    pub os: String,
+    /// Go `Hostinfo.ShareeNode`.
+    pub sharee_node: bool,
+    /// Go `Hostinfo.Location`.
+    pub location: Option<Location>,
+}
+
+/// Where a node says it is: Go `tailcfg.Location` (`tailcfg/tailcfg.go`), owned. Set by the node
+/// itself in its Hostinfo; Go's `exit-node list` buckets exit nodes by country and city and keeps
+/// the highest [`priority`](Self::priority) per city (`cmd/tailscale/cli/exitnode.go`).
+#[derive(Debug, Clone, Default)]
+pub struct Location {
+    /// Country name, capitalized (Go `Country`, e.g. `"Canada"`).
+    pub country: String,
+    /// ISO 3166-1 alpha-2 code, upper case (Go `CountryCode`, e.g. `"CA"`).
+    pub country_code: String,
+    /// City name, capitalized (Go `City`, e.g. `"Squamish"`).
+    pub city: String,
+    /// Short city code, upper case (Go `CityCode`, e.g. `"YSE"`).
+    pub city_code: String,
+    /// Latitude in degrees, when the node gave one (Go `Latitude`).
+    pub latitude: Option<f64>,
+    /// Longitude in degrees, when the node gave one (Go `Longitude`).
+    pub longitude: Option<f64>,
+    /// Preference among exit nodes in one location: the highest wins, `0` for none (Go
+    /// `Priority`).
+    pub priority: usize,
+}
+
+/// Coordinates compare by bit pattern, so `Location` can be [`Eq`] and [`Hash`](core::hash::Hash) like
+/// the [`NodeExtra`] that holds it.
+impl PartialEq for Location {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |v: Option<f64>| v.map(f64::to_bits);
+        self.country == other.country
+            && self.country_code == other.country_code
+            && self.city == other.city
+            && self.city_code == other.city_code
+            && bits(self.latitude) == bits(other.latitude)
+            && bits(self.longitude) == bits(other.longitude)
+            && self.priority == other.priority
+    }
+}
+
+impl Eq for Location {}
+
+impl core::hash::Hash for Location {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.country.hash(state);
+        self.country_code.hash(state);
+        self.city.hash(state);
+        self.city_code.hash(state);
+        self.latitude.map(f64::to_bits).hash(state);
+        self.longitude.map(f64::to_bits).hash(state);
+        self.priority.hash(state);
+    }
+}
+
+impl From<&ts_control_serde::Location<'_>> for Location {
+    fn from(l: &ts_control_serde::Location<'_>) -> Self {
+        Self {
+            country: l.country.to_string(),
+            country_code: l.country_code.to_string(),
+            city: l.city.to_string(),
+            city_code: l.city_code.to_string(),
+            latitude: l.latitude,
+            longitude: l.longitude,
+            priority: l.priority,
+        }
+    }
 }
 
 /// The [`NodeExtra::hostinfo`] text of a `Hostinfo` member as control sent it (review 88 R3-M1).
@@ -1439,6 +1520,17 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 // The member as control sent it, so neither its presence nor a member the typed
                 // Hostinfo does not name is lost (review 88 M1).
                 hostinfo: value.host_info.raw.and_then(hostinfo_text).map(Into::into),
+                host: HostFacts {
+                    hostname: value
+                        .host_info
+                        .hostname
+                        .as_deref()
+                        .unwrap_or_default()
+                        .into(),
+                    os: value.host_info.os.into(),
+                    sharee_node: value.host_info.sharee_node,
+                    location: value.host_info.location.as_ref().map(Into::into),
+                },
             },
         }
     }
@@ -2355,6 +2447,36 @@ pub(crate) mod tests {
             assert_ne!(row(""), row(field), "{field}");
         }
         assert_eq!(row(r#", "Sharer": 9"#).extra.sharer, 9);
+    }
+
+    /// The status members of a Hostinfo are decoded with the node, JSON escapes included.
+    #[test]
+    fn the_host_facts_are_decoded_with_the_node() {
+        let host = |members: &str| {
+            let json = format!(r#"{{"ID": 9, "Name": "a.ts.net."{members}}}"#);
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).expect("decodes");
+            Node::from(&wire).extra.host
+        };
+        assert_eq!(host(""), HostFacts::default());
+        assert_eq!(
+            host(
+                r#", "Hostinfo": {"Hostname": "a \u0026 b", "OS": "linux", "ShareeNode": true,
+                "Location": {"Country": "Brasil", "City": "S\u00e3o Paulo", "CityCode": "GRU\/1",
+                             "Latitude": null, "Priority": 5}}"#
+            ),
+            HostFacts {
+                hostname: "a & b".into(),
+                os: "linux".into(),
+                sharee_node: true,
+                location: Some(Location {
+                    country: "Brasil".into(),
+                    city: "São Paulo".into(),
+                    city_code: "GRU/1".into(),
+                    priority: 5,
+                    ..Default::default()
+                }),
+            }
+        );
     }
 
     /// Review 88 M1: a node's Hostinfo keeps Go's distinction between none and an empty one, and

@@ -219,7 +219,7 @@ pub unsafe extern "C" fn ts_server_local_client(
 }
 
 /// `GET /localapi/v0/status` over the loopback (Go `LocalClient().Status`): the node + peer status
-/// as raw JSON.
+/// as the JSON of Go's `ipnstate.Status`.
 ///
 /// On success returns 0 and writes a newly-allocated, NUL-terminated JSON string to `*out_json`
 /// (free it with [`ts_string_free`](crate::ts_string_free)). Returns a negative number if the

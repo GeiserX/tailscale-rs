@@ -101,7 +101,8 @@ pub use ipn_bus::{
 };
 pub use proxymap::WhoIsProto;
 pub use status::{
-    FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
+    BackendState, FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode,
+    TailnetStatus, WhoIs,
 };
 pub use tka_sync::{TkaLogEntry, TkaWriteError};
 pub use ts_control::{PortMapFacets, StunFacts};
@@ -1130,21 +1131,40 @@ impl Runtime {
     /// Combines the self node held by the control runner with the peer set held by the peer
     /// tracker. Mirrors tsnet's `LocalClient::Status`.
     ///
-    /// `self_node` is `None` until the first netmap update has been received from control. Peer
-    /// entries carry no online/user/capability data (see the [`status`] module docs for that gap).
+    /// Waits for the first netmap, with one exception: while the first registration waits for a
+    /// person or an admin, there may be no netmap for a long time, so this answers at once with
+    /// [`Status::state`], [`Status::tun`] and [`Status::health`] alone.
     pub async fn status(&self) -> Result<Status, Error> {
+        use futures::FutureExt;
+
+        let state = self.device_state();
+        let tun = self.netstack.is_none();
+        if matches!(
+            state,
+            DeviceState::NeedsLogin(_) | DeviceState::NeedsMachineAuth
+        ) && self.control.wait_for_startup().now_or_never().is_none()
+        {
+            return Ok(Status {
+                backend_state: BackendState::new(&state, false),
+                state,
+                tun,
+                health: self.health.strings(),
+                ..Default::default()
+            });
+        }
+
         let self_node_domain = self.control.ask(control_runner::SelfNode).await?;
 
-        let peers_with_ids = self
-            .peer_tracker
-            .upgrade()
-            .ok_or(Error {
-                kind: ErrorKind::ActorGone,
-                target_actor: None,
-                message_ty: None,
-            })?
-            .ask(peer_tracker::GetStatus)
-            .await?;
+        let tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let status::StatusSnapshot {
+            peers: peers_with_ids,
+            facts,
+            usable,
+        } = tracker.ask(peer_tracker::GetStatus).await?;
 
         let peers = peer_path_state(
             &self.direct,
@@ -1154,12 +1174,20 @@ impl Runtime {
         )
         .await;
 
-        Ok(Status::from_parts(
-            self_node_domain.as_ref(),
-            peers,
-            self.active_exit_node(),
-            self.health.strings(),
-        ))
+        // Read again: the wait for the first netmap ends as the state changes.
+        let state = self.device_state();
+        Ok(Status {
+            backend_state: BackendState::new(&state, usable),
+            state,
+            tun,
+            ..Status::from_parts(
+                self_node_domain.as_ref(),
+                peers,
+                self.active_exit_node(),
+                self.health.strings(),
+                facts,
+            )
+        })
     }
 
     /// Suggest a reasonably good exit node to use, from the current netmap + recent DERP latency
@@ -4213,6 +4241,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert!(shut_down, "the shutdown completes");
         assert!(after.is_ok(), "and releases the lease: {after:?}");
+    }
+
+    /// While the first registration waits for a person, `status` gives the URL to visit instead of
+    /// waiting for a netmap that only comes after the visit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_answers_while_the_first_registration_needs_a_person() {
+        // Control never answers, so the registration stays in progress.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("status-login");
+        let mut runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let waits = tokio::time::timeout(Duration::from_millis(300), runtime.status())
+            .await
+            .is_err();
+        let url: url::Url = "https://login.example.com/a/1".parse().unwrap();
+        let (_state, state_rx) = watch::channel(DeviceState::NeedsLogin(url.clone()));
+        runtime.state_rx = state_rx;
+        let status = tokio::time::timeout(Duration::from_secs(5), runtime.status()).await;
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(waits, "a node that is still connecting has no status yet");
+        let status = status.expect("an answer at once").expect("a status");
+        assert_eq!(status.state.auth_url(), Some(&url));
+        assert_eq!(status.backend_state, BackendState::NeedsLogin);
+        assert_eq!(status.self_node, None);
     }
 
     /// Review 93 R1-B2: a runtime shut down while its registration waits on control (here a

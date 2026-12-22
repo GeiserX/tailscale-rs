@@ -1,0 +1,122 @@
+// Command ipnstate prints ipnstate.json: what Go's encoding/json writes for the two statuses the
+// tests in src/tsnet/ipnstate.rs build. Copy it to a directory of a tailscale v1.106.0 checkout and
+// run it there with `go run`.
+package main
+
+import (
+	"encoding/json"
+	"net/netip"
+	"os"
+	"time"
+
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
+)
+
+func nodeKey(b string) (k key.NodePublic) {
+	text := "nodekey:"
+	for range 32 {
+		text += b
+	}
+	if err := k.UnmarshalText([]byte(text)); err != nil {
+		panic(err)
+	}
+	return k
+}
+
+func at(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func ips(list ...string) (out []netip.Addr) {
+	for _, s := range list {
+		out = append(out, netip.MustParseAddr(s))
+	}
+	return out
+}
+
+func prefixes(list ...string) *views.Slice[netip.Prefix] {
+	var out []netip.Prefix
+	for _, s := range list {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	v := views.SliceOf(out)
+	return &v
+}
+
+func main() {
+	// ipnlocal rounds KeyExpiry to the second; the test's node has 03:04:05.6.
+	expiry := at("2027-01-02T03:04:05.6Z").Round(time.Second)
+	tags := views.SliceOf([]string{"tag:web"})
+	self := &ipnstate.PeerStatus{
+		ID: "self-1", NodeID: 1, PublicKey: nodeKey("01"), HostName: "me",
+		DNSName: "self.example.ts.net.", OS: "linux", UserID: 10,
+		TailscaleIPs: ips("100.64.0.1", "fd7a:115c:a1e0::1"),
+		AllowedIPs:   prefixes("100.64.0.1/32", "fd7a:115c:a1e0::1/128"),
+		Created:      at("2026-01-02T03:04:05Z"), KeyExpiry: &expiry, Online: true,
+		Capabilities: []nodecap.Cap{
+			"HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508",
+			"funnel", "https",
+		},
+		CapMap:       tailcfg.NodeCapMap{"funnel": nil, "https": nil},
+		InNetworkMap: true,
+	}
+	exit := &ipnstate.PeerStatus{
+		ID: "exit-2", NodeID: 2, PublicKey: nodeKey("02"), HostName: "exit & co",
+		DNSName: "exit.example.ts.net.", OS: "linux", UserID: 10, AltSharerUserID: 11,
+		TailscaleIPs:  ips("100.64.0.2"),
+		AllowedIPs:    prefixes("100.64.0.2/32", "0.0.0.0/0", "::/0", "10.0.0.0/24"),
+		PrimaryRoutes: prefixes("10.0.0.0/24"), Tags: &tags,
+		CurAddr: "[2001:db8::2]:41641", Created: at("2026-01-02T03:04:05.123Z"),
+		Online: true, ExitNode: true, ExitNodeOption: true, Active: true,
+		PeerAPIURL:   []string{"http://100.64.0.2:4242"},
+		CapMap:       tailcfg.NodeCapMap{"cap": nil},
+		SSH_HostKeys: []string{"ssh-ed25519 AAAA"}, ShareeNode: true, InNetworkMap: true,
+		Location: &tailcfg.Location{
+			Country: "Canada", CountryCode: "CA", City: "A & B", Latitude: 49.7, Priority: 100,
+		},
+	}
+	bare := &ipnstate.PeerStatus{
+		ID: "bare-3", NodeID: 3, PublicKey: nodeKey("03"), DNSName: "bare.example.ts.net.",
+		UserID: 11, TailscaleIPs: ips("100.64.0.3"),
+		AllowedIPs: prefixes("100.64.0.3/32", "0.0.0.0/0"), Relay: "nyc",
+		PeerRelay: "192.0.2.9:7777:vni:42", LastSeen: at("2026-02-03T04:05:06Z"),
+		InNetworkMap: true, Expired: true,
+	}
+	full := &ipnstate.Status{
+		Version: "test", TUN: true, BackendState: "Running", HaveNodeKey: true,
+		AuthURL:      "https://login.example.com/a/1",
+		TailscaleIPs: self.TailscaleIPs, Self: self,
+		ExitNodeStatus: &ipnstate.ExitNodeStatus{
+			ID: "exit-2", Online: true,
+			TailscaleIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+		},
+		Health: []string{"warning text"}, MagicDNSSuffix: "example.ts.net",
+		CurrentTailnet: &ipnstate.TailnetStatus{
+			Name: "example.com", StableID: "tailnet-abcd", MagicDNSSuffix: "example.ts.net",
+			MagicDNSEnabled: true,
+		},
+		CertDomains: []string{"self.example.ts.net"},
+		Peer:        map[key.NodePublic]*ipnstate.PeerStatus{exit.PublicKey: exit, bare.PublicKey: bare},
+		User: map[tailcfg.UserID]tailcfg.UserProfile{
+			10: {ID: 10, LoginName: "alice@example.com", DisplayName: "Alice", Groups: []string{"group:eng"}},
+			11: {ID: 11, LoginName: "bob@example.com"},
+		},
+	}
+	// Health is health.Tracker.Strings, which is never nil.
+	empty := &ipnstate.Status{
+		Version: "test", BackendState: "NoState", Self: new(ipnstate.PeerStatus), Health: []string{},
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(map[string]any{"full": full, "empty": empty}); err != nil {
+		panic(err)
+	}
+}

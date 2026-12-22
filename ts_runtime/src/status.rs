@@ -27,14 +27,24 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
-use ts_control::{Node, StableNodeId, StableTailnetId, UserId, UserProfile};
+pub use ts_control::Location;
+use ts_control::{Node, NodeId, StableNodeId, StableTailnetId, UserId, UserProfile};
+
+use crate::DeviceState;
 
 /// A snapshot of the local netmap: this node plus every known peer.
 ///
 /// Analogous to tsnet's `ipnstate.Status`. Built by [`Runtime::status`](crate::Runtime::status)
 /// from the self node held by the control runner and the peers held by the peer tracker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
+    /// What the node is doing. [`DeviceState::auth_url`] is Go's `Status.AuthURL`.
+    pub state: DeviceState,
+    /// [`state`](Self::state) as Go names it (Go `Status.BackendState`).
+    pub backend_state: BackendState,
+    /// Whether the node uses a kernel TUN interface instead of the userspace netstack (Go
+    /// `Status.TUN`).
+    pub tun: bool,
     /// This node, if a netmap has been received from control yet.
     pub self_node: Option<StatusNode>,
     /// Every peer currently known in the netmap.
@@ -58,6 +68,106 @@ pub struct Status {
     /// healthy. Includes a disconnected control map poll and Go's `invalid-packet-filter`
     /// warning for a filter granting an unlocked peer access.
     pub health: Vec<String>,
+    /// The names control can help this node get TLS certificates for (Go `Status.CertDomains`).
+    pub cert_domains: Vec<String>,
+    /// The users control described, by id: the owners [`StatusNode::user_id`] and
+    /// [`StatusNode::sharer`] name (Go `Status.User`).
+    pub users: BTreeMap<UserId, UserProfile>,
+}
+
+/// What Go calls the state of a node: its `ipn.State`, less `Stopped`, which a node here is never
+/// in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackendState {
+    /// First contact with control: whether a login is needed is not known yet.
+    #[default]
+    NoState,
+    /// Nothing works until someone logs in: there is no netmap, the key expired or control removed
+    /// the node.
+    NeedsLogin,
+    /// The node waits for an admin's approval.
+    NeedsMachineAuth,
+    /// The node has a netmap and is still connecting.
+    Starting,
+    /// The node is up. [`DeviceState::auth_url`] can still name a URL then: the old key works until
+    /// its replacement is approved.
+    Running,
+}
+
+impl BackendState {
+    /// Go's `nextStateLocked` (`ipn/ipnlocal/local.go:7251-7332`). `usable` is whether there is a
+    /// netmap that is not withdrawn, as it is after the key expires or control removes the node.
+    pub(crate) fn new(state: &DeviceState, usable: bool) -> Self {
+        match state {
+            DeviceState::Connecting if usable => Self::Starting,
+            DeviceState::Connecting => Self::NoState,
+            DeviceState::Running => Self::Running,
+            DeviceState::NeedsMachineAuth => Self::NeedsMachineAuth,
+            // A URL alone does not stop a session that still works.
+            DeviceState::NeedsLogin(_) if usable => Self::Running,
+            DeviceState::NeedsLogin(_)
+            | DeviceState::Reauthenticating
+            | DeviceState::Expired
+            | DeviceState::NodeRemoved
+            | DeviceState::Failed(_) => Self::NeedsLogin,
+        }
+    }
+
+    /// Go's name for the state, e.g. `"Running"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoState => "NoState",
+            Self::NeedsLogin => "NeedsLogin",
+            Self::NeedsMachineAuth => "NeedsMachineAuth",
+            Self::Starting => "Starting",
+            Self::Running => "Running",
+        }
+    }
+}
+
+/// What a [`Status`] takes from the peer tracker, all from one moment.
+///
+/// Public only because the peer tracker's messages are.
+#[doc(hidden)]
+#[derive(Debug, kameo::Reply)]
+pub struct StatusSnapshot {
+    pub(crate) peers: Vec<(ts_transport::PeerId, StatusNode)>,
+    pub(crate) facts: NetmapFacts,
+    /// Whether there is a netmap and the control runner has not withdrawn it.
+    pub(crate) usable: bool,
+}
+
+/// What a [`Status`] takes from the installed netmap besides its nodes.
+///
+/// Public only because the peer tracker's messages are.
+#[doc(hidden)]
+#[derive(Debug, Default, kameo::Reply)]
+pub struct NetmapFacts {
+    /// The tailnet's name (Go `NetworkMap.Domain`).
+    pub(crate) domain: Option<String>,
+    pub(crate) magic_dns: bool,
+    pub(crate) cert_domains: Vec<String>,
+    pub(crate) users: BTreeMap<UserId, UserProfile>,
+}
+
+impl From<&ts_control::FoldedMap> for NetmapFacts {
+    fn from(map: &ts_control::FoldedMap) -> Self {
+        Self {
+            domain: map.domain.clone(),
+            magic_dns: map.dns.as_ref().is_some_and(|dns| dns.magic_dns),
+            cert_domains: map
+                .dns
+                .as_ref()
+                .map(|dns| dns.cert_domains.clone())
+                .unwrap_or_default(),
+            users: map
+                .user_profiles
+                .iter()
+                .map(|(&id, profile)| (id, (**profile).clone()))
+                .collect(),
+        }
+    }
 }
 
 impl Status {
@@ -67,11 +177,20 @@ impl Status {
     /// status builder takes them from the netmap's self node.
     pub(crate) fn from_parts(
         self_node: Option<&Node>,
-        peers: Vec<StatusNode>,
+        mut peers: Vec<StatusNode>,
         active_exit_node: Option<StableNodeId>,
         health: Vec<String>,
+        facts: NetmapFacts,
     ) -> Self {
+        for peer in &mut peers {
+            // An empty id names no node, so it never matches (Go `ipn/ipnlocal/local.go:1702`).
+            peer.exit_node =
+                !peer.stable_id.0.is_empty() && active_exit_node.as_ref() == Some(&peer.stable_id);
+        }
         Self {
+            state: DeviceState::default(),
+            backend_state: BackendState::default(),
+            tun: false,
             self_node: self_node.map(StatusNode::from_node),
             peers,
             active_exit_node,
@@ -79,29 +198,43 @@ impl Status {
             // into `Node.tailnet` at decode time (Go derives it the same way in
             // `NetworkMap.MagicDNSSuffix`).
             magic_dns_suffix: self_node.and_then(|n| n.tailnet.clone()),
-            current_tailnet: TailnetStatus::from_self_node(self_node),
+            current_tailnet: TailnetStatus::from_self_node(self_node).map(|tailnet| {
+                TailnetStatus {
+                    name: facts.domain,
+                    magic_dns_enabled: facts.magic_dns,
+                    ..tailnet
+                }
+            }),
             health,
+            cert_domains: facts.cert_domains,
+            users: facts.users,
         }
     }
 }
 
 /// The tailnet this node is a member of — Go `ipnstate.TailnetStatus`, the subset carried here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TailnetStatus {
     /// The tailnet's stable, opaque identifier, as the Tailscale API names it (Go
     /// `TailnetStatus.StableID`, from `Node.StableTailnetID` on the self node, capability version
     /// 148). `None` when control sent none (Go's empty string), e.g. a control server older than
     /// 148 or one that does not implement it.
     pub stable_id: Option<StableTailnetId>,
+    /// The tailnet's name, for example the organization's domain (Go `TailnetStatus.Name`).
+    pub name: Option<String>,
+    /// Whether MagicDNS is on for the tailnet (Go `TailnetStatus.MagicDNSEnabled`).
+    pub magic_dns_enabled: bool,
 }
 
 impl TailnetStatus {
-    /// The tailnet status for a netmap whose self node is `self_node` (Go
+    /// The part of the tailnet status that comes from the self node `self_node`: its
+    /// [`stable_id`](Self::stable_id) (Go
     /// `NetworkMap.StableTailnetID`): `None` without a self node, otherwise the self node's
     /// tailnet id. Only the self node is read, as in Go.
     pub fn from_self_node(self_node: Option<&Node>) -> Option<Self> {
         self_node.map(|node| Self {
             stable_id: node.stable_tailnet_id.clone(),
+            ..Self::default()
         })
     }
 }
@@ -203,99 +336,41 @@ pub struct StatusNode {
     /// peers; always `false` for the self node, a whois lookup and the
     /// [`watch_netmap`](crate::Runtime::watch_netmap) view.
     pub active: bool,
-}
-
-/// Where a node says it is: Go `tailcfg.Location` (`tailcfg/tailcfg.go`), owned. Set by the node
-/// itself in its Hostinfo; Go's `exit-node list` buckets exit nodes by country and city and keeps
-/// the highest [`priority`](Self::priority) per city (`cmd/tailscale/cli/exitnode.go`).
-#[derive(Debug, Clone, Default)]
-pub struct Location {
-    /// Country name, capitalized (Go `Country`, e.g. `"Canada"`).
-    pub country: String,
-    /// ISO 3166-1 alpha-2 code, upper case (Go `CountryCode`, e.g. `"CA"`).
-    pub country_code: String,
-    /// City name, capitalized (Go `City`, e.g. `"Squamish"`).
-    pub city: String,
-    /// Short city code, upper case (Go `CityCode`, e.g. `"YSE"`).
-    pub city_code: String,
-    /// Latitude in degrees, when the node gave one (Go `Latitude`).
-    pub latitude: Option<f64>,
-    /// Longitude in degrees, when the node gave one (Go `Longitude`).
-    pub longitude: Option<f64>,
-    /// Preference among exit nodes in one location: the highest wins, `0` for none (Go
-    /// `Priority`).
-    pub priority: usize,
-}
-
-/// Coordinates compare by bit pattern, so `Location` can be [`Eq`] like the [`StatusNode`] that
-/// holds it.
-impl PartialEq for Location {
-    fn eq(&self, other: &Self) -> bool {
-        let bits = |v: Option<f64>| v.map(f64::to_bits);
-        self.country == other.country
-            && self.country_code == other.country_code
-            && self.city == other.city
-            && self.city_code == other.city_code
-            && bits(self.latitude) == bits(other.latitude)
-            && bits(self.longitude) == bits(other.longitude)
-            && self.priority == other.priority
-    }
-}
-
-impl Eq for Location {}
-
-impl From<&ts_control_serde::Location<'_>> for Location {
-    fn from(l: &ts_control_serde::Location<'_>) -> Self {
-        Self {
-            country: l.country.to_string(),
-            country_code: l.country_code.to_string(),
-            city: l.city.to_string(),
-            city_code: l.city_code.to_string(),
-            latitude: l.latitude,
-            longitude: l.longitude,
-            priority: l.priority,
-        }
-    }
-}
-
-impl Location {
-    /// The location in a node's Hostinfo as control sent it ([`ts_control::NodeExtra::hostinfo`]),
-    /// or `None` when there is no Hostinfo, no `Location` member, or it does not decode. Go reads
-    /// `Hostinfo.Location().AsStruct()`, which is `nil` for an absent location.
-    ///
-    /// Decodes into owned strings, as Go does: a name with a JSON escape (`"Montr\u00e9al"`)
-    /// cannot borrow from the input, so the borrowed wire type would reject it. A `null` member
-    /// leaves its zero value, as Go's `encoding/json` does.
-    pub fn from_hostinfo(hostinfo: Option<&str>) -> Option<Self> {
-        #[derive(serde::Deserialize)]
-        struct OnlyLocation {
-            #[serde(rename = "Location", default)]
-            location: Option<WireLocation>,
-        }
-        #[derive(serde::Deserialize, Default)]
-        #[serde(rename_all = "PascalCase", default)]
-        struct WireLocation {
-            country: Option<String>,
-            country_code: Option<String>,
-            city: Option<String>,
-            city_code: Option<String>,
-            latitude: Option<f64>,
-            longitude: Option<f64>,
-            priority: Option<usize>,
-        }
-        let wire = serde_json::from_str::<OnlyLocation>(hostinfo?)
-            .ok()?
-            .location?;
-        Some(Self {
-            country: wire.country.unwrap_or_default(),
-            country_code: wire.country_code.unwrap_or_default(),
-            city: wire.city.unwrap_or_default(),
-            city_code: wire.city_code.unwrap_or_default(),
-            latitude: wire.latitude,
-            longitude: wire.longitude,
-            priority: wire.priority.unwrap_or_default(),
-        })
-    }
+    /// The node's numeric id (Go `ipnstate.PeerStatus.NodeID`).
+    pub node_id: NodeId,
+    /// The node's public key (Go `ipnstate.PeerStatus.PublicKey`).
+    pub node_key: ts_keys::NodePublicKey,
+    /// The host name the node reports (Go `ipnstate.PeerStatus.HostName`, from Hostinfo). Not a
+    /// DNS name, and two nodes can share one. Empty when unknown.
+    pub host_name: String,
+    /// The operating system the node reports, in Go's `GOOS` form (Go `ipnstate.PeerStatus.OS`,
+    /// from Hostinfo). Empty when unknown.
+    pub os: String,
+    /// The user the node belongs to (Go `ipnstate.PeerStatus.UserID`). See [`Status::users`].
+    pub user_id: UserId,
+    /// The user who shared the node into this tailnet, when that is someone other than its owner
+    /// (Go `ipnstate.PeerStatus.AltSharerUserID`).
+    pub sharer: Option<UserId>,
+    /// The node's ACL tags (Go `ipnstate.PeerStatus.Tags`).
+    pub tags: Vec<String>,
+    /// When the node was added to the tailnet (Go `ipnstate.PeerStatus.Created`).
+    pub created: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the node's key expires (Go `ipnstate.PeerStatus.KeyExpiry`). `None` for never.
+    pub key_expiry: Option<chrono::DateTime<chrono::Utc>>,
+    /// The names of the node's capabilities, sorted (Go `ipnstate.PeerStatus.CapMap`). Only the
+    /// names, which is narrower than Go: Go gives the values too, less the ones it knows are
+    /// secret. [`WhoIs::capabilities`] has the values.
+    pub capabilities: Vec<String>,
+    /// The URLs of the node's PeerAPI servers (Go `ipnstate.PeerStatus.PeerAPIURL`). At most one
+    /// here, over IPv4.
+    pub peerapi_urls: Vec<String>,
+    /// Whether the node is here only because its owner was given access to a node of this tailnet
+    /// (Go `ipnstate.PeerStatus.ShareeNode`). Go's CLI hides such nodes by default.
+    pub sharee_node: bool,
+    /// Whether internet traffic goes through this node now, that is, whether it is
+    /// [`Status::active_exit_node`] (Go `ipnstate.PeerStatus.ExitNode`). Filled by
+    /// [`Runtime::status`](crate::Runtime::status) for peers.
+    pub exit_node: bool,
 }
 
 /// A peer-relay path in Go's `epAddr.String` form, `"{ip}:{port}:vni:{vni}"`
@@ -377,6 +452,7 @@ impl StatusNode {
             .accepted_routes
             .iter()
             .any(|route| route.prefix_len() == 0);
+        let host = &node.extra.host;
 
         Self {
             stable_id: node.stable_id.clone(),
@@ -408,9 +484,28 @@ impl StatusNode {
             ssh_host_keys: node.ssh_host_keys.clone(),
             expired: node.expired,
             primary_routes: node.extra.primary_routes.clone(),
-            location: Location::from_hostinfo(node.extra.hostinfo.as_deref()),
+            location: host.location.clone(),
             // Traffic is runtime state a bare `Node` does not carry; `status` fills it for peers.
             active: false,
+            node_id: node.id,
+            node_key: node.node_key,
+            host_name: host.hostname.clone(),
+            os: host.os.clone(),
+            user_id: node.user_id,
+            sharer: Some(node.extra.sharer).filter(|&id| id != 0 && id != node.user_id),
+            tags: node.tags.clone(),
+            // Control always sends one; the zero value means this node came from elsewhere.
+            created: Some(node.extra.created).filter(|at| at.timestamp() > 0),
+            key_expiry: node.node_key_expiry,
+            capabilities: node.cap_map.keys().cloned().collect(),
+            peerapi_urls: node
+                .peerapi_port
+                .map(|port| format!("http://{}:{port}", node.tailnet_address.ipv4.addr()))
+                .into_iter()
+                .collect(),
+            sharee_node: host.sharee_node,
+            // Which exit node is in use is runtime state too.
+            exit_node: false,
         }
     }
 }
@@ -832,7 +927,8 @@ pub(crate) mod tests {
         for (name, stable_id) in [("populated", Some("tailnet-abcd")), ("missing", None)] {
             let self_node = self_node_with(stable_id);
             for (with, peers) in [("with_peers", peers.clone()), ("no_peers", vec![])] {
-                let status = Status::from_parts(Some(&self_node), peers, None, vec![]);
+                let status =
+                    Status::from_parts(Some(&self_node), peers, None, vec![], Default::default());
                 let current = status
                     .current_tailnet
                     .unwrap_or_else(|| panic!("{name}/{with}: CurrentTailnet is nil"));
@@ -846,7 +942,7 @@ pub(crate) mod tests {
 
         // Before the first netmap there is no current tailnet (Go: nil `CurrentTailnet`).
         assert_eq!(
-            Status::from_parts(None, peers, None, vec![]).current_tailnet,
+            Status::from_parts(None, peers, None, vec![], Default::default()).current_tailnet,
             None
         );
     }
@@ -891,7 +987,8 @@ pub(crate) mod tests {
                 "{name}: installed CapMap dropped debug"
             );
 
-            let status = Status::from_parts(Some(self_node), vec![], None, vec![]);
+            let status =
+                Status::from_parts(Some(self_node), vec![], None, vec![], Default::default());
             assert!(
                 status.self_node.is_some(),
                 "{name}: status self node is nil"
@@ -929,6 +1026,7 @@ pub(crate) mod tests {
             vec![],
             Some(StableNodeId("nexit".to_string())),
             vec!["warning".to_string()],
+            Default::default(),
         );
         assert_eq!(status.self_node, Some(StatusNode::from_node(&self_node)));
         assert_eq!(status.magic_dns_suffix.as_deref(), Some("example.com"));
@@ -938,7 +1036,7 @@ pub(crate) mod tests {
         );
         assert_eq!(status.health, vec!["warning".to_string()]);
 
-        let empty = Status::from_parts(None, vec![], None, vec![]);
+        let empty = Status::from_parts(None, vec![], None, vec![], Default::default());
         assert_eq!(empty.self_node, None);
         assert_eq!(empty.magic_dns_suffix, None);
     }
@@ -1208,6 +1306,129 @@ pub(crate) mod tests {
         assert_eq!(out[2].relay.as_deref(), Some("sea"));
     }
 
+    /// The identity fields come from the node as control sent it, and a capability's value, which
+    /// can be a secret, is left out (Go `peerStatusFromNode` and `populatePeerStatusLocked`,
+    /// `ipn/ipnlocal/local.go:1649-1755`).
+    #[test]
+    fn status_node_carries_the_identity_fields_from_the_wire() {
+        let wire: ts_control_serde::Node<'_> = serde_json::from_str(
+            r#"{
+                "ID": 2,
+                "StableID": "peer-2",
+                "Name": "peer.example.ts.net.",
+                "User": 10,
+                "Sharer": 11,
+                "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+                "KeyExpiry": "2027-01-02T03:04:05Z",
+                "Addresses": ["100.64.0.2/32"],
+                "Tags": ["tag:web"],
+                "Created": "2026-01-02T03:04:05Z",
+                "CapMap": {"b-cap": ["a value"], "a-cap": null},
+                "Hostinfo": {
+                    "Hostname": "Peer Two",
+                    "OS": "linux",
+                    "ShareeNode": true,
+                    "Services": [{"Proto": "peerapi4", "Port": 4242}]
+                }
+            }"#,
+        )
+        .expect("a real node decodes");
+        let entry = StatusNode::from_node(&Node::from(&wire));
+
+        assert_eq!(entry.node_id, 2);
+        assert_eq!(entry.node_key, ts_keys::NodePublicKey::from([2; 32]));
+        assert_eq!(entry.host_name, "Peer Two");
+        assert_eq!(entry.os, "linux");
+        assert_eq!((entry.user_id, entry.sharer), (10, Some(11)));
+        assert_eq!(entry.tags, ["tag:web"]);
+        assert_eq!(entry.created.unwrap().timestamp(), 1_767_323_045);
+        assert_eq!(entry.key_expiry.unwrap().timestamp(), 1_798_859_045);
+        assert_eq!(entry.capabilities, ["a-cap", "b-cap"]);
+        assert_eq!(entry.peerapi_urls, ["http://100.64.0.2:4242"]);
+        assert!(entry.sharee_node);
+
+        // Nothing reported: nothing invented. A sharer that is the owner is not a sharer.
+        let mut bare = node("peer-3", "peer-3", None, "100.64.0.3");
+        bare.user_id = 10;
+        bare.extra.sharer = 10;
+        let entry = StatusNode::from_node(&bare);
+        assert_eq!((entry.host_name.as_str(), entry.os.as_str()), ("", ""));
+        assert_eq!(entry.sharer, None);
+        assert_eq!(entry.created, None);
+        assert!(!entry.sharee_node && entry.peerapi_urls.is_empty());
+    }
+
+    /// The tailnet's name, its DNS facts and the users come from the installed map, and the exit
+    /// node in use is marked on its peer.
+    #[test]
+    fn status_carries_the_netmap_facts_and_marks_the_exit_node() {
+        let map = ts_control::FoldedMap::default()
+            .with_response(
+                br#"{
+                    "Domain": "example.com",
+                    "DNSConfig": {"Proxied": true, "CertDomains": ["self.example.ts.net"]},
+                    "UserProfiles": [{"ID": 10, "LoginName": "alice@example.com"}]
+                }"#,
+            )
+            .expect("a map response");
+        let me = node("self", "self", Some("example.ts.net"), "100.64.0.1");
+        let peers = ["exit-1", "peer-2"]
+            .map(|id| StatusNode::from_node(&node(id, id, None, "100.64.0.2")))
+            .to_vec();
+        let exit = StableNodeId("exit-1".into());
+        let status = Status::from_parts(Some(&me), peers, Some(exit), vec![], (&map).into());
+
+        let tailnet = status.current_tailnet.expect("a tailnet");
+        assert_eq!(tailnet.name.as_deref(), Some("example.com"));
+        assert!(tailnet.magic_dns_enabled);
+        assert_eq!(status.cert_domains, ["self.example.ts.net"]);
+        assert_eq!(status.users[&10].login_name, "alice@example.com");
+        assert!(status.peers[0].exit_node && !status.peers[1].exit_node);
+    }
+
+    /// Go `ipn/ipnlocal/local.go:1702`: a peer without a stable id is not the exit node, whatever
+    /// the setting holds.
+    #[test]
+    fn a_peer_without_a_stable_id_is_never_the_exit_node() {
+        let peers = vec![StatusNode::from_node(&node("", "p", None, "100.64.0.2"))];
+        let empty = Some(StableNodeId(String::new()));
+        let status = Status::from_parts(None, peers, empty, vec![], NetmapFacts::default());
+        assert!(!status.peers[0].exit_node);
+    }
+
+    /// Go `nextStateLocked` (`ipn/ipnlocal/local.go:7251-7332`): first contact is `NoState`, and a
+    /// login URL in a session that still works leaves it `Running`.
+    #[test]
+    fn backend_state_is_what_go_calls_it() {
+        let url = || DeviceState::NeedsLogin("https://login.example.com/a/1".parse().unwrap());
+        let failed = DeviceState::Failed(crate::RegistrationError::KeyExpired);
+        for (state, without_map, with_map) in [
+            (DeviceState::Connecting, "NoState", "Starting"),
+            (url(), "NeedsLogin", "Running"),
+            (
+                DeviceState::NeedsMachineAuth,
+                "NeedsMachineAuth",
+                "NeedsMachineAuth",
+            ),
+            (DeviceState::Running, "Running", "Running"),
+            (DeviceState::Reauthenticating, "NeedsLogin", "NeedsLogin"),
+            (DeviceState::Expired, "NeedsLogin", "NeedsLogin"),
+            (DeviceState::NodeRemoved, "NeedsLogin", "NeedsLogin"),
+            (failed, "NeedsLogin", "NeedsLogin"),
+        ] {
+            assert_eq!(
+                BackendState::new(&state, false).as_str(),
+                without_map,
+                "{state:?}"
+            );
+            assert_eq!(
+                BackendState::new(&state, true).as_str(),
+                with_map,
+                "{state:?}"
+            );
+        }
+    }
+
     /// `location` and `primary_routes` come from the node as control sent it: a real wire node
     /// with a Hostinfo `Location` and `PrimaryRoutes` (Go `ipn/ipnlocal/local.go:1704,1741-1744`).
     #[test]
@@ -1251,36 +1472,9 @@ pub(crate) mod tests {
         );
         assert!(!entry.active, "a bare node carries no traffic state");
 
-        // No Location member, or no Hostinfo: `None`, never a fabricated empty location.
-        assert_eq!(Location::from_hostinfo(Some(r#"{"Hostname":"h"}"#)), None);
-        assert_eq!(Location::from_hostinfo(None), None);
-    }
-
-    /// Go decodes `Hostinfo.Location` into owned strings, so escaped names survive
-    /// (`tailcfg/tailcfg.go:884-909`, `ipn/ipnlocal/local.go:1704`). A borrowed decode drops the
-    /// whole location for `\u00e9` or `\/`.
-    #[test]
-    fn location_keeps_names_with_json_escapes() {
-        let hostinfo = r#"{"Location": {
-            "Country": "Brasil",
-            "City": "S\u00e3o Paulo",
-            "CityCode": "GRU\/1",
-            "Country\u0043ode": "BR",
-            "Latitude": null,
-            "Priority": 5
-        }}"#;
-        assert_eq!(
-            Location::from_hostinfo(Some(hostinfo)),
-            Some(Location {
-                country: "Brasil".into(),
-                country_code: "BR".into(),
-                city: "São Paulo".into(),
-                city_code: "GRU/1".into(),
-                latitude: None,
-                longitude: None,
-                priority: 5,
-            })
-        );
+        // No Hostinfo: `None`, never a fabricated empty location.
+        let bare = StatusNode::from_node(&node("bare", "bare", None, "100.64.0.3"));
+        assert_eq!(bare.location, None);
     }
 
     /// The peer-relay string is Go's `epAddr.String` for an address with a VNI.

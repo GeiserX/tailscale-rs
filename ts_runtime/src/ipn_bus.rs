@@ -911,6 +911,19 @@ mod tests {
             primary_routes: Vec::new(),
             location: None,
             active: false,
+            node_id: 7,
+            node_key: ts_keys::NodePublicKey::from([7; 32]),
+            host_name: String::new(),
+            os: String::new(),
+            user_id: 0,
+            sharer: None,
+            tags: Vec::new(),
+            created: None,
+            key_expiry: None,
+            capabilities: Vec::new(),
+            peerapi_urls: Vec::new(),
+            sharee_node: false,
+            exit_node: false,
         }
     }
 

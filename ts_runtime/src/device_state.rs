@@ -19,11 +19,12 @@
 /// embedder matching on this must include a wildcard arm and treat an unknown state conservatively
 /// (e.g. as "still coming up") rather than failing to compile on a fork upgrade. (Same-crate matches
 /// are unaffected — `#[non_exhaustive]` only forces the wildcard on out-of-crate consumers.)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeviceState {
     /// The runtime has spawned and is registering / establishing the control session. The initial
     /// state of every device.
+    #[default]
     Connecting,
     /// Registered and the netmap stream is live — the node is up.
     Running,
@@ -61,6 +62,16 @@ pub enum DeviceState {
     /// credentials (a bad, expired or unknown auth key) from one that may clear by itself (control
     /// unreachable). Only an invalid local configuration stops the runner.
     Failed(RegistrationError),
+}
+
+impl DeviceState {
+    /// The URL control wants a person to visit, if it is waiting for that.
+    pub fn auth_url(&self) -> Option<&url::Url> {
+        match self {
+            Self::NeedsLogin(url) => Some(url),
+            _ => None,
+        }
+    }
 }
 
 /// A typed registration outcome, distinguishing a **permanent** failure (don't retry — tell the

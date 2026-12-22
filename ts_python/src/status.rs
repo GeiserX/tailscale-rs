@@ -129,6 +129,7 @@ mod tests {
             magic_dns_suffix: None,
             current_tailnet,
             health: vec![],
+            ..Default::default()
         }
     }
 
@@ -139,6 +140,7 @@ mod tests {
     fn status_mirrors_the_current_tailnet_stable_id() {
         let populated = Status::from(&status(Some(tailscale::TailnetStatus {
             stable_id: Some(tailscale::StableTailnetId("tailnet-abcd".to_string())),
+            ..Default::default()
         })));
         assert_eq!(
             populated.current_tailnet,
@@ -147,7 +149,7 @@ mod tests {
             })
         );
 
-        let missing = Status::from(&status(Some(tailscale::TailnetStatus { stable_id: None })));
+        let missing = Status::from(&status(Some(tailscale::TailnetStatus::default())));
         assert_eq!(
             missing.current_tailnet,
             Some(TailnetStatus { stable_id: None })

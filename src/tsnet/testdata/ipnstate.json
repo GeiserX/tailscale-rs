@@ -1,0 +1,242 @@
+{
+  "empty": {
+    "Version": "test",
+    "TUN": false,
+    "BackendState": "NoState",
+    "AuthURL": "",
+    "TailscaleIPs": null,
+    "Self": {
+      "ID": "",
+      "NodeID": 0,
+      "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+      "HostName": "",
+      "DNSName": "",
+      "OS": "",
+      "UserID": 0,
+      "TailscaleIPs": null,
+      "Addrs": null,
+      "CurAddr": "",
+      "Relay": "",
+      "PeerRelay": "",
+      "RxBytes": 0,
+      "TxBytes": 0,
+      "Created": "0001-01-01T00:00:00Z",
+      "LastWrite": "0001-01-01T00:00:00Z",
+      "LastSeen": "0001-01-01T00:00:00Z",
+      "LastHandshake": "0001-01-01T00:00:00Z",
+      "Online": false,
+      "ExitNode": false,
+      "ExitNodeOption": false,
+      "Active": false,
+      "PeerAPIURL": null,
+      "TaildropTarget": 0,
+      "NoFileSharingReason": "",
+      "InNetworkMap": false,
+      "InMagicSock": false,
+      "InEngine": false
+    },
+    "Health": [],
+    "MagicDNSSuffix": "",
+    "CurrentTailnet": null,
+    "CertDomains": null,
+    "ExtraRecords": null,
+    "Peer": null,
+    "User": null,
+    "ClientVersion": null
+  },
+  "full": {
+    "Version": "test",
+    "TUN": true,
+    "BackendState": "Running",
+    "HaveNodeKey": true,
+    "AuthURL": "https://login.example.com/a/1",
+    "TailscaleIPs": [
+      "100.64.0.1",
+      "fd7a:115c:a1e0::1"
+    ],
+    "Self": {
+      "ID": "self-1",
+      "NodeID": 1,
+      "PublicKey": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+      "HostName": "me",
+      "DNSName": "self.example.ts.net.",
+      "OS": "linux",
+      "UserID": 10,
+      "TailscaleIPs": [
+        "100.64.0.1",
+        "fd7a:115c:a1e0::1"
+      ],
+      "AllowedIPs": [
+        "100.64.0.1/32",
+        "fd7a:115c:a1e0::1/128"
+      ],
+      "Addrs": null,
+      "CurAddr": "",
+      "Relay": "",
+      "PeerRelay": "",
+      "RxBytes": 0,
+      "TxBytes": 0,
+      "Created": "2026-01-02T03:04:05Z",
+      "LastWrite": "0001-01-01T00:00:00Z",
+      "LastSeen": "0001-01-01T00:00:00Z",
+      "LastHandshake": "0001-01-01T00:00:00Z",
+      "Online": true,
+      "ExitNode": false,
+      "ExitNodeOption": false,
+      "Active": false,
+      "PeerAPIURL": null,
+      "TaildropTarget": 0,
+      "NoFileSharingReason": "",
+      "Capabilities": [
+        "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508",
+        "funnel",
+        "https"
+      ],
+      "CapMap": {
+        "funnel": null,
+        "https": null
+      },
+      "InNetworkMap": true,
+      "InMagicSock": false,
+      "InEngine": false,
+      "KeyExpiry": "2027-01-02T03:04:06Z"
+    },
+    "ExitNodeStatus": {
+      "ID": "exit-2",
+      "Online": true,
+      "TailscaleIPs": [
+        "100.64.0.2/32"
+      ]
+    },
+    "Health": [
+      "warning text"
+    ],
+    "MagicDNSSuffix": "example.ts.net",
+    "CurrentTailnet": {
+      "Name": "example.com",
+      "StableID": "tailnet-abcd",
+      "MagicDNSSuffix": "example.ts.net",
+      "MagicDNSEnabled": true
+    },
+    "CertDomains": [
+      "self.example.ts.net"
+    ],
+    "ExtraRecords": null,
+    "Peer": {
+      "nodekey:0202020202020202020202020202020202020202020202020202020202020202": {
+        "ID": "exit-2",
+        "NodeID": 2,
+        "PublicKey": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
+        "HostName": "exit \u0026 co",
+        "DNSName": "exit.example.ts.net.",
+        "OS": "linux",
+        "UserID": 10,
+        "AltSharerUserID": 11,
+        "TailscaleIPs": [
+          "100.64.0.2"
+        ],
+        "AllowedIPs": [
+          "100.64.0.2/32",
+          "0.0.0.0/0",
+          "::/0",
+          "10.0.0.0/24"
+        ],
+        "Tags": [
+          "tag:web"
+        ],
+        "PrimaryRoutes": [
+          "10.0.0.0/24"
+        ],
+        "Addrs": null,
+        "CurAddr": "[2001:db8::2]:41641",
+        "Relay": "",
+        "PeerRelay": "",
+        "RxBytes": 0,
+        "TxBytes": 0,
+        "Created": "2026-01-02T03:04:05.123Z",
+        "LastWrite": "0001-01-01T00:00:00Z",
+        "LastSeen": "0001-01-01T00:00:00Z",
+        "LastHandshake": "0001-01-01T00:00:00Z",
+        "Online": true,
+        "ExitNode": true,
+        "ExitNodeOption": true,
+        "Active": true,
+        "PeerAPIURL": [
+          "http://100.64.0.2:4242"
+        ],
+        "TaildropTarget": 0,
+        "NoFileSharingReason": "",
+        "CapMap": {
+          "cap": null
+        },
+        "sshHostKeys": [
+          "ssh-ed25519 AAAA"
+        ],
+        "ShareeNode": true,
+        "InNetworkMap": true,
+        "InMagicSock": false,
+        "InEngine": false,
+        "Location": {
+          "Country": "Canada",
+          "CountryCode": "CA",
+          "City": "A \u0026 B",
+          "Latitude": 49.7,
+          "Priority": 100
+        }
+      },
+      "nodekey:0303030303030303030303030303030303030303030303030303030303030303": {
+        "ID": "bare-3",
+        "NodeID": 3,
+        "PublicKey": "nodekey:0303030303030303030303030303030303030303030303030303030303030303",
+        "HostName": "",
+        "DNSName": "bare.example.ts.net.",
+        "OS": "",
+        "UserID": 11,
+        "TailscaleIPs": [
+          "100.64.0.3"
+        ],
+        "AllowedIPs": [
+          "100.64.0.3/32",
+          "0.0.0.0/0"
+        ],
+        "Addrs": null,
+        "CurAddr": "",
+        "Relay": "nyc",
+        "PeerRelay": "192.0.2.9:7777:vni:42",
+        "RxBytes": 0,
+        "TxBytes": 0,
+        "Created": "0001-01-01T00:00:00Z",
+        "LastWrite": "0001-01-01T00:00:00Z",
+        "LastSeen": "2026-02-03T04:05:06Z",
+        "LastHandshake": "0001-01-01T00:00:00Z",
+        "Online": false,
+        "ExitNode": false,
+        "ExitNodeOption": false,
+        "Active": false,
+        "PeerAPIURL": null,
+        "TaildropTarget": 0,
+        "NoFileSharingReason": "",
+        "InNetworkMap": true,
+        "InMagicSock": false,
+        "InEngine": false,
+        "Expired": true
+      }
+    },
+    "User": {
+      "10": {
+        "ID": 10,
+        "LoginName": "alice@example.com",
+        "DisplayName": "Alice",
+        "Groups": [
+          "group:eng"
+        ]
+      },
+      "11": {
+        "ID": 11,
+        "LoginName": "bob@example.com",
+        "DisplayName": ""
+      }
+    },
+    "ClientVersion": null
+  }
+}

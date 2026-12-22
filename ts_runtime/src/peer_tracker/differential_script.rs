@@ -1852,7 +1852,7 @@ impl Harness {
                 self.parked.borrow_mut().push((
                     "status",
                     Parked::Waiting(Box::pin(async move {
-                        let peers = status.await.expect("alive");
+                        let peers = status.await.expect("alive").peers;
                         let mut nodes = peers
                             .iter()
                             .map(|(_, n)| {

@@ -298,6 +298,8 @@ axum = { version = "0.8", optional = true }
 # control/serde crates), so this adds no new crate — it is only newly referenced here, under `tsnet`.
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+# `tsnet` feature: the times in the LocalAPI status body.
+chrono = { workspace = true, features = ["serde"], optional = true }
 # `hyper` feature: a ready-made HTTP connector that dials over the tailnet (the analog of Go
 # `tsnet.Server.HTTPClient`'s `http.Transport{DialContext: s.Dial}`). Off by default — the default
 # facade build stays HTTP-stack-free. `hyper` provides the `rt::{Read,Write}` IO traits, `hyper-util`
@@ -372,10 +374,11 @@ portmapper = ["ts_runtime/portmapper"]
 # Enable the `tsnet` module: a Go-idiomatic `tsnet.Server`-shaped facade over `Device`/`Config`
 # (settable fields → `Config`, lazy start, `Listen`/`Dial`/`Up`/`Close`/`ListenFunnel`/`ListenService`).
 # A thin ergonomics layer only — no new engine, no new crate. Reuses the crate's existing
-# serde_json/tokio/thiserror/rand; the only pulled-in dep is `base64` (HTTP Basic-auth for the
-# loopback LocalAPI server), already in the workspace graph so no new crate enters it. See
+# serde_json/tokio/thiserror/rand; the pulled-in deps are `base64` (HTTP Basic-auth for the
+# loopback LocalAPI server) and `chrono` (its status times), already in the workspace graph so no
+# new crate enters it. See
 # `src/tsnet.rs` and `docs/TSNET_FACADE_DESIGN.md`.
-tsnet = ["dep:base64"]
+tsnet = ["dep:base64", "dep:chrono"]
 # Enable the `axum` module, which enables you to run an `axum` HTTP server on top of a tailscale TCP
 # listener.
 axum = ["dep:axum"]
