@@ -193,9 +193,9 @@ fn classify_login(resp: &RegisterResponse) -> Result<LoginAnswer, RegistrationEr
     })
 }
 
-/// The Hostinfo of a register request. The routes and hostname are the node's current ones from
-/// `carried`, like every map request's, so the re-register on a reconnect does not revert a
-/// runtime change at control (Go `doLogin` builds it with the same `hostInfoLocked`).
+/// The Hostinfo of a register request. The routes, hostname and NetInfo are the node's current
+/// ones from `carried`, like every map request's, so the re-register on a reconnect does not revert
+/// a runtime change at control (Go `doLogin` builds it with the same `hostInfoLocked`).
 pub(super) fn register_hostinfo<'a>(
     config: &'a crate::Config,
     carried: &'a CarriedNodeState,
@@ -251,6 +251,11 @@ pub(super) fn register_hostinfo<'a>(
         remote_config: config.advertises_remote_config(),
         // Advertise-side VIP services hash (empty when no services are advertised).
         services_hash,
+        // The node's current NetInfo, as every map request carries it (Go `hostInfoLocked`,
+        // `control/controlclient/direct.go:577-580`, sent by `doLogin` at `:651`). Control keeps
+        // the home DERP region and NAT facts from the first contact, and a re-register on a
+        // reconnect does not blank them.
+        net_info: carried.net_info(),
         ..Default::default()
     }
 }

@@ -43,6 +43,15 @@ impl<'a> MapRequestBuilder<'a> {
         }
     }
 
+    /// A builder over an empty request, used to read back the facets a caller sets, such as the
+    /// `NetInfo` a register request carries too.
+    #[cfg(feature = "async_tokio")]
+    pub(crate) fn empty() -> Self {
+        Self {
+            req: MapRequest::default(),
+        }
+    }
+
     /// Consumes this [`MapRequestBuilder`] and returns a [`MapRequest`] with the configured
     /// values.
     pub fn build(self) -> MapRequest<'a> {
