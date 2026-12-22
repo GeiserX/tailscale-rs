@@ -93,6 +93,7 @@ mod tka_sync;
 mod tun_actor;
 
 pub use device_state::{DeviceState, RegistrationError};
+pub use direct::{RelayClientInfo, RelayServerSession, RelayServerStatus};
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
@@ -428,7 +429,9 @@ impl Runtime {
         let hosted_services = config.hosted_services.clone();
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
-        let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        env.relay_server_port = config.relay_server_port;
+        env.relay_server_static_endpoints = config.relay_server_static_endpoints.clone();
         pref_cells
             .linux_netfilter
             .send_replace(config.linux_netfilter);
@@ -2448,6 +2451,38 @@ impl Runtime {
         Ok(())
     }
 
+    /// Set or clear the peer-relay server's UDP port at runtime (Go
+    /// `tailscale set --relay-server-port`, `ipn.Prefs.RelayServerPort`).
+    ///
+    /// Starts, restarts, or stops the local UDP relay server as needed and pushes the updated
+    /// `Hostinfo.PeerRelay` flag to control (`ipn/ipnlocal/local.go:7102-7103`).
+    pub async fn set_relay_server_port(&self, port: Option<u16>) -> Result<(), Error> {
+        apply_relay_server_port(&self.direct, &self.control, port).await
+    }
+
+    /// Update the static `ip:port` candidate endpoints advertised by the peer-relay server at
+    /// runtime (Go `tailscale set --relay-server-static-endpoints`,
+    /// `ipn.Prefs.RelayServerStaticEndpoints`). Takes effect in place without restarting a running
+    /// server.
+    pub async fn set_relay_server_static_endpoints(
+        &self,
+        endpoints: Vec<core::net::SocketAddr>,
+    ) -> Result<(), Error> {
+        self.direct
+            .ask(direct::SetRelayServerStaticEndpoints(endpoints))
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Return the current peer-relay server status and active sessions, backing the daemon's
+    /// `debug peer-relay-sessions` endpoint (Go `feature/relayserver/relayserver.go:44-63`).
+    pub async fn peer_relay_server_status(&self) -> Result<RelayServerStatus, Error> {
+        self.direct
+            .ask(direct::PeerRelayServerStatus)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Subscribe to netmap peer-change events: the **narrow** peer-set view.
     ///
     /// Returns a [`watch::Receiver`] whose value is the current set of peer [`StatusNode`]s,
@@ -3950,6 +3985,18 @@ async fn peer_path_state(
     )
 }
 
+pub(crate) async fn apply_relay_server_port(
+    direct: &ActorRef<direct::DirectManager>,
+    control: &ActorRef<control_runner::ControlRunner>,
+    port: Option<u16>,
+) -> Result<(), Error> {
+    direct.ask(direct::SetRelayServerPort(port)).await?;
+    control
+        .ask(control_runner::SetPeerRelay(port.is_some()))
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5099,7 +5146,9 @@ mod tests {
         };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let forwarding = env::ForwarderConfig::from_control_config(&config);
-        let (env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
+        env.relay_server_port = config.relay_server_port;
+        env.relay_server_static_endpoints = config.relay_server_static_endpoints.clone();
         let advertise = Arc::new(std::sync::Mutex::new(AdvertiseState {
             hostname: "test-box".into(),
             ..Default::default()
@@ -5230,5 +5279,39 @@ mod tests {
             c2n.set_component_debug_logging("bogus", 60),
             Err("unknown component \"bogus\"".into())
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_server_config_live_setters_and_control_wiring() {
+        let ep1: core::net::SocketAddr = "127.0.0.1:41641".parse().unwrap();
+        let ep2: core::net::SocketAddr = "127.0.0.1:41642".parse().unwrap();
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            relay_server_port: Some(0),
+            relay_server_static_endpoints: vec![ep1],
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+
+        // Startup copies both relay server config fields into Env and starts the server.
+        assert_eq!(runtime.env.relay_server_port, Some(0));
+        assert_eq!(runtime.env.relay_server_static_endpoints, vec![ep1]);
+        assert_eq!(
+            runtime.peer_relay_server_status().await.unwrap().udp_port,
+            Some(0)
+        );
+
+        // Live static endpoint update succeeds.
+        runtime
+            .set_relay_server_static_endpoints(vec![ep2])
+            .await
+            .unwrap();
+
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 }

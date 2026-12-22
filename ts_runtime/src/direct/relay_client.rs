@@ -48,6 +48,12 @@ impl Message<StartRelayClient> for DirectManager {
         let Some(sock) = self.sock.clone() else {
             return;
         };
+        sock.set_relay_alloc_handler(Some(super::relay_server::make_alloc_handler(
+            self.relay_server.clone(),
+            self.peer_db.clone(),
+            self.relay_self.subscribe(),
+            msg.0.clone(),
+        )));
         self.tasks.spawn(run_relay_client(
             sock,
             self.peer_db.clone(),
@@ -92,8 +98,8 @@ pub(super) fn node_has_cap(grants: &[CapGrant], src: &Node, dst: &Node, cap: &st
 /// `wgengine/magicsock/magicsock.go:3065-3085`): peers whose capability version is relay capable
 /// and which hold the `relay-target` capability on us. Empty when the relay client is off.
 ///
-/// Go also considers the self node, which qualifies when it runs a relay server itself. This node
-/// never serves as a relay, so it is left out.
+/// Go also considers the self node when it runs a relay server and shortcuts allocation locally;
+/// self-allocation shortcut is not yet wired on the client side, so only remote peers are listed.
 pub(super) fn relay_servers<'a>(
     self_node: &Node,
     peers: impl IntoIterator<Item = &'a Node>,
@@ -305,8 +311,8 @@ mod tests {
     }
 
     /// Go `TestConn_SetNetworkMap_updateRelayServersSet`
-    /// (`wgengine/magicsock/magicsock_test.go:4238-4390`), minus its self-as-relay case: this node
-    /// never serves as a relay.
+    /// (`wgengine/magicsock/magicsock_test.go:4238-4390`), covering remote peer candidates (self
+    /// local-allocation shortcut is not wired on the client side).
     #[test]
     fn relay_servers_match_go() {
         let peer = node("1.1.1.1/32", 121, &[]);

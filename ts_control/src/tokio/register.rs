@@ -241,6 +241,7 @@ pub(super) fn register_hostinfo<'a>(
         // DNS records are needed.
         wire_ingress: config.wire_ingress && !ingress_enabled,
         ingress_enabled,
+        peer_relay: carried.current_peer_relay(config),
         // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
         // connector (`b.appConnector != nil`). This engine has no app connector (classic or
         // conn25), so register never advertises `true` and always sends explicit `false` (Go's

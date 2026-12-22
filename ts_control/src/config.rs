@@ -517,6 +517,24 @@ pub struct Config {
     #[serde(default)]
     pub linux_netfilter: LinuxNetfilter,
 
+    /// UDP port for the peer relay server to bind (`ipn.Prefs.RelayServerPort`, Go
+    /// `ipn/prefs.go:329`). `None` (default) disables the relay server; `Some(0)` binds an
+    /// OS-chosen ephemeral port; `Some(port)` binds that port. Also drives `HostInfo.PeerRelay`
+    /// (`ipn/ipnlocal/local.go:7102-7103`).
+    ///
+    /// IPv6 relay listening is enabled only when [`enable_ipv6`](Self::enable_ipv6) is `true`, and
+    /// dynamic STUN discovery is IPv4-only (there is no IPv6 STUN; IPv6 candidates come from local
+    /// interface addresses and [`relay_server_static_endpoints`](Self::relay_server_static_endpoints)).
+    #[serde(default)]
+    pub relay_server_port: Option<u16>,
+
+    /// Static `ip:port` candidate endpoints advertised by the peer relay server alongside
+    /// dynamically discovered candidates (`ipn.Prefs.RelayServerStaticEndpoints`, Go
+    /// `ipn/prefs.go:334`). Only relevant when [`relay_server_port`](Self::relay_server_port) is
+    /// `Some`.
+    #[serde(default)]
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+
     /// Whether to ask control to wire this node up server-side for Tailscale Funnel
     /// (`HostInfo.WireIngress`, the capver-113 client→control Funnel signal), even when no Funnel
     /// endpoint is currently active.
@@ -1103,6 +1121,8 @@ impl Default for Config {
             persistent_keepalive_interval: None,
             transport_mode: TransportMode::default(),
             linux_netfilter: LinuxNetfilter::default(),
+            relay_server_port: None,
+            relay_server_static_endpoints: Vec::new(),
             wire_ingress: false,
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: Vec::new(),

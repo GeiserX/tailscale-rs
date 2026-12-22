@@ -67,5 +67,5 @@ pub use relay_server::{
 };
 pub use sock::{
     BindingVerifier, DerpPingWaiter, DerpSource, DirectTransport, DiscoUdpPong, MagicSock,
-    PeerCapVersionLookup, RebindRequest, ReceivedData, RelayedDisco,
+    PeerCapVersionLookup, RebindRequest, ReceivedData, RelayAllocHandler, RelayedDisco,
 };

@@ -304,6 +304,25 @@ pub struct Config {
     /// these live with [`Device::set_linux_netfilter`](crate::Device::set_linux_netfilter).
     pub linux_netfilter: ts_control::LinuxNetfilter,
 
+    /// UDP port for the peer-relay server to bind (`ipn.Prefs.RelayServerPort`, Go
+    /// `tailscale set --relay-server-port`). `None` (default) disables the relay server; `Some(0)`
+    /// picks a random unused port; `Some(port)` binds that port. Setting `Some(_)` also sets
+    /// `HostInfo.PeerRelay = true`. Runtime-settable via
+    /// [`Device::set_relay_server_port`](crate::Device::set_relay_server_port).
+    ///
+    /// IPv6 relay listening is enabled only when [`enable_ipv6`](Config::enable_ipv6) is `true`,
+    /// and dynamic STUN discovery is IPv4-only (there is no IPv6 STUN; IPv6 candidates come from
+    /// local interface addresses and
+    /// [`relay_server_static_endpoints`](Config::relay_server_static_endpoints)).
+    pub relay_server_port: Option<u16>,
+
+    /// Static `ip:port` candidate endpoints advertised by the peer-relay server alongside
+    /// dynamically discovered candidates (`ipn.Prefs.RelayServerStaticEndpoints`, Go
+    /// `tailscale set --relay-server-static-endpoints`). Only relevant when
+    /// [`relay_server_port`](Config::relay_server_port) is `Some`. Runtime-settable via
+    /// [`Device::set_relay_server_static_endpoints`](crate::Device::set_relay_server_static_endpoints).
+    pub relay_server_static_endpoints: Vec<core::net::SocketAddr>,
+
     /// Whether to ask control to wire this node up server-side for Tailscale Funnel, even when no
     /// Funnel endpoint is currently active (Go `tsnet`'s "would like to be wired up for Funnel"
     /// signal, `HostInfo.WireIngress`, capver 113).
@@ -752,6 +771,8 @@ impl From<&Config> for ts_control::Config {
             port_mapper: value.port_mapper.clone(),
             transport_mode: value.transport_mode.clone(),
             linux_netfilter: value.linux_netfilter,
+            relay_server_port: value.relay_server_port,
+            relay_server_static_endpoints: value.relay_server_static_endpoints.clone(),
             wire_ingress: value.wire_ingress,
             // A fresh runtime-local flag (default `false`): the runtime flips it when
             // `Device::listen_funnel` starts a listener. Not derived from the embedder config.
@@ -810,6 +831,8 @@ impl Default for Config {
             port_mapper: ts_control::PortMapperOptions::default(),
             transport_mode: ts_control::TransportMode::default(),
             linux_netfilter: ts_control::LinuxNetfilter::default(),
+            relay_server_port: None,
+            relay_server_static_endpoints: vec![],
             wire_ingress: false,
             advertise_services: vec![],
             advertise_app_connector: false,
