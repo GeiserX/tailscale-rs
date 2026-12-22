@@ -1178,10 +1178,9 @@ async fn run_stun_prober(
 ) {
     // Re-randomize the delay every cycle (Go re-arms `periodicReSTUNTimer` with a fresh
     // `RandomDurationBetween(20s, 26s)` each time) rather than using a fixed `interval`, so the
-    // sweep cadence is jittered and never a deterministic beat. No leading immediate sweep: the
-    // disco pong-harvest path already learns reflexives from the first peer ping, so we wait a full
-    // jittered delay before the first active sweep (matching Go, whose periodic timer is armed for a
-    // future instant, not fired immediately).
+    // sweep cadence is jittered and never a deterministic beat. No leading immediate sweep: Go's
+    // periodic timer is armed for a future instant too. The first sweep comes from the first peer,
+    // see `Message<Arc<PeerState>>` on [`DirectManager`].
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
@@ -2413,16 +2412,15 @@ impl Message<Arc<PeerState>> for DirectManager {
             let mut db = poisoned_write(&self.peer_db);
             *db = Some(msg.peers.clone());
         }
-        // The first peer is a reason to (re)establish the port mapping now.
-        #[cfg(feature = "portmapper")]
+        // The first peer is a reason to learn our addresses now: ask the STUN servers and
+        // (re)establish the port mapping (Go v1.106.0 `c.ReSTUN("non-zero-peers")`,
+        // wgengine/magicsock/magicsock.go:3291,3461). The periodic sweep starts 20 s later.
         if !had_peers
             && stun_probe_should_run(&self.peer_db)
-            && let Some(pm) = &self.portmap
+            && let Err(e) = self.re_stun().await
         {
-            pm.kick();
+            tracing::debug!(error = %e, "re-STUN on the first peer");
         }
-        #[cfg(not(feature = "portmapper"))]
-        let _ = had_peers;
     }
 }
 
