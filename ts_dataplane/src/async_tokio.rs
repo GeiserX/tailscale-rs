@@ -333,6 +333,21 @@ impl DataPlane {
         }
     }
 
+    /// Send already encrypted packets to `peer` over its DERP transport
+    /// ([`crate::DataPlane::derp_routes`]). Returns whether the peer has one.
+    ///
+    /// For packets another transport accepted but could not send because the peer's trusted path
+    /// lapsed between the route decision and the send: Go chooses DERP for that very send
+    /// (`wgengine/magicsock/endpoint.go:635-652`).
+    pub async fn send_via_derp(&self, peer: PeerId, packets: Vec<PacketMut>) -> bool {
+        let core = self.core_state.lock().await;
+        let Some(&derp) = core.sync.derp_routes.get(&peer) else {
+            return false;
+        };
+        write_to_underlay(&core, [((derp, peer), packets)]).await;
+        true
+    }
+
     /// Get a mutable reference to the inner [`crate::DataPlane`].
     ///
     /// Primarily intended for mutating the routing tables.

@@ -766,6 +766,7 @@ pub(crate) mod tests {
             let routes = crate::route_updater::PeerRoutesInner {
                 underlay_routes: [(peer, self.underlay)].into(),
                 derp_routes: Default::default(),
+                udp_mirror_routes: Default::default(),
                 overlay_out_routes: out,
             };
             let update = crate::route_updater::PeerRouteUpdate {
