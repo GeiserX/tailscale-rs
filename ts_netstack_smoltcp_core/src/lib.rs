@@ -29,6 +29,7 @@ use smoltcp::{
 
 mod command;
 mod config;
+mod endpoint;
 pub mod experiment;
 mod own_echo;
 mod pipe;
@@ -46,6 +47,7 @@ pub use command::{
     raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
 pub use config::Config;
+pub use endpoint::{Endpoint, EndpointChange};
 use own_echo::OwnEchoOnly;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
@@ -66,6 +68,7 @@ pub struct Netstack {
     metrics: Metrics,
     targeted_replay: Option<targeted_replay::TargetedReplay>,
     config: Config,
+    endpoint_observer: Option<endpoint::EndpointObserver>,
 
     iface: smoltcp::iface::Interface,
     /// Optional explicit allowlist of node-owned addresses for automatic outbound source selection.
@@ -180,6 +183,7 @@ impl Netstack {
             command_tx: tx,
             command_rx: rx,
             config: ns_config,
+            endpoint_observer: None,
             blocked_commands: Default::default(),
             socket_registry: BTreeMap::new(),
             next_gen: 0,
@@ -221,6 +225,7 @@ impl Netstack {
                 generation: g,
                 kind: T::KIND,
                 tcp_binding: None,
+                tcp_flow: None,
             },
         );
         if T::KIND == SocketKind::Tcp {
@@ -247,14 +252,19 @@ impl Netstack {
             {
                 self.tcp_bindings.remove(&binding);
             }
+            if let Some(flow) = entry.tcp_flow {
+                self.report_endpoint(flow, EndpointChange::Closed);
+            }
         }
         self.pending_tcp_closes.remove(&handle);
         self.connecting_tcp_sockets.remove(&handle);
         if let smoltcp::socket::Socket::Udp(sock) = self.socket_set.remove(handle) {
             self.pending_udp_binds.remove(&handle);
             let local = sock.endpoint();
-            self.udp_bindings
-                .remove(&(local.port, local.addr.map(Into::into)));
+            let (addr, port) = (local.addr.map(Into::into), local.port);
+            if self.udp_bindings.remove(&(port, addr)) {
+                self.report_endpoint(Endpoint::Udp { addr, port }, EndpointChange::Closed);
+            }
         }
     }
 

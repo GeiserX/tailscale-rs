@@ -51,6 +51,8 @@ pub(crate) struct SocketEntry {
     pub kind: SocketKind,
     // smoltcp can clear the tuple before we remove the socket.
     pub tcp_binding: Option<TcpBinding>,
+    /// The connection of the socket as reported to the endpoint observer.
+    pub tcp_flow: Option<crate::Endpoint>,
 }
 
 #[cfg(test)]
