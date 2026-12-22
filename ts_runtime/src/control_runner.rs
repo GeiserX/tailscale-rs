@@ -801,22 +801,26 @@ impl kameo::Actor for ControlRunner {
 
         #[cfg(feature = "acme")]
         let cert_keys = Arc::new(std::sync::RwLock::new(handoff.keys().clone()));
+        let cert_domains = watch::Sender::new(Vec::new());
+        let self_node = watch::Sender::new(None);
         #[cfg(feature = "acme")]
         let cert_renewal = cert_cache.spawn_renewal_loop(Arc::new(AcmeSetDnsIssuer {
             config: params.config.clone(),
             keys: Arc::clone(&cert_keys),
+            domains: cert_domains.subscribe(),
+            self_node: self_node.subscribe(),
         }));
 
         let mut runner = Self {
             client,
             backend,
             params,
-            self_node: Default::default(),
+            self_node,
             ssh_policy: Default::default(),
             tka: Default::default(),
             authority,
             tka_authority,
-            cert_domains: Default::default(),
+            cert_domains,
             dns_config: Default::default(),
             pop_browser_url,
             netcheck: Default::default(),
@@ -2027,6 +2031,8 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
+                    self_node: self.self_node.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -2063,6 +2069,8 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
+                    self_node: self.self_node.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -2101,6 +2109,8 @@ mod msg_impl {
                 let issuer = AcmeSetDnsIssuer {
                     config: self.params.config.clone(),
                     keys: Arc::clone(&self.cert_keys),
+                    domains: self.cert_domains.subscribe(),
+                    self_node: self.self_node.subscribe(),
                 };
                 tokio::spawn(async move {
                     let result = cache
@@ -2187,6 +2197,12 @@ async fn tka_init_run(
 struct AcmeSetDnsIssuer {
     config: ts_control::Config,
     keys: Arc<std::sync::RwLock<Arc<ts_keys::NodeState>>>,
+    /// This runtime's `CertDomains` from control, so its renewal loop leaves another runtime's
+    /// domains in a shared cache alone.
+    domains: watch::Receiver<Vec<String>>,
+    /// This runtime's self node: a wildcard is ours only while control grants it
+    /// `dns-subdomain-resolve`.
+    self_node: watch::Receiver<Option<Node>>,
 }
 
 #[cfg(feature = "acme")]
@@ -2207,6 +2223,31 @@ impl ts_control::CertIssuer for AcmeSetDnsIssuer {
             let issued = issue_cert_pair_inner(&self.config, &keys, &domain).await?;
             Ok(ts_control::CertBundle::from(issued))
         })
+    }
+
+    /// A domain control lists in this node's `CertDomains`, or the wildcard over one while the node
+    /// has `dns-subdomain-resolve` (Go checks a name against them before it issues,
+    /// `resolveCertDomain`, `feature/acme/cert.go:736-774`).
+    fn owns(&self, domain: &str) -> bool {
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let base = match domain.strip_prefix("*.") {
+            Some(base) => {
+                let wildcards_allowed = self
+                    .self_node
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(Node::resolves_subdomains);
+                if !wildcards_allowed {
+                    return false;
+                }
+                base
+            }
+            None => &domain,
+        };
+        self.domains
+            .borrow()
+            .iter()
+            .any(|d| d.trim_end_matches('.').eq_ignore_ascii_case(base))
     }
 }
 
@@ -3915,6 +3956,75 @@ mod startup_rate_limit_tests {
             assert!(outcome.is_ok());
             assert_eq!(start.elapsed(), Duration::from_secs(want));
         }
+    }
+}
+
+#[cfg(all(test, feature = "acme"))]
+mod cert_owner_tests {
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+    use ts_control::{CertIssuer as _, Node};
+
+    use super::AcmeSetDnsIssuer;
+
+    /// The runtime's issuer owns its `CertDomains` and the wildcard over each (Go
+    /// `resolveCertDomain`, `feature/acme/cert.go:736-774`), so its renewal loop leaves another
+    /// runtime's domains in a shared cache alone.
+    #[test]
+    fn the_issuer_owns_only_this_nodes_cert_domains() {
+        let (domains_tx, domains) = watch::channel(Vec::new());
+        let (self_tx, self_node) = watch::channel(None);
+        let issuer = AcmeSetDnsIssuer {
+            config: ts_control::Config::default(),
+            keys: Arc::new(std::sync::RwLock::new(Arc::new(
+                ts_keys::NodeState::generate(),
+            ))),
+            domains,
+            self_node,
+        };
+        assert!(
+            !issuer.owns("me.tail.ts.net"),
+            "nothing before control's DNS config"
+        );
+        domains_tx.send_replace(vec!["me.tail.ts.net".to_owned()]);
+        assert!(issuer.owns("me.tail.ts.net"));
+        assert!(issuer.owns("ME.tail.ts.net."));
+        assert!(!issuer.owns("other.tail.ts.net"));
+        assert!(!issuer.owns("sub.me.tail.ts.net"));
+
+        // A wildcard needs `dns-subdomain-resolve` on the self node (Go `cert.go:751-759`).
+        assert!(!issuer.owns("*.me.tail.ts.net"), "no self node yet");
+        let node = |cap_map: &str| {
+            let json =
+                format!(r#"{{"ID": 1, "Name": "me.tail.ts.net.", "CapMap": {{{cap_map}}}}}"#);
+            let wire: ts_control_serde::Node = serde_json::from_str(&json).unwrap();
+            Some(Node::from_self(&wire))
+        };
+        self_tx.send_replace(node(""));
+        assert!(!issuer.owns("*.me.tail.ts.net"), "capability missing");
+        self_tx.send_replace(node(r#""dns-subdomain-resolve": []"#));
+        assert!(issuer.owns("*.me.tail.ts.net"));
+        assert!(!issuer.owns("*.other.tail.ts.net"));
+    }
+
+    /// The runtime's cert entry points go through `get_or_issue`, which refuses a wildcard the
+    /// node may not hold before it reads the cache or reaches control.
+    #[tokio::test]
+    async fn a_denied_wildcard_is_refused_before_issuance() {
+        let (_domains_tx, domains) = watch::channel(vec!["me.tail.ts.net".to_owned()]);
+        let (_self_tx, self_node) = watch::channel(None);
+        let issuer = AcmeSetDnsIssuer {
+            config: ts_control::Config::default(),
+            keys: Arc::new(std::sync::RwLock::new(Arc::new(
+                ts_keys::NodeState::generate(),
+            ))),
+            domains,
+            self_node,
+        };
+        let cache = ts_control::CertCache::new();
+        let err = cache.get_or_issue("*.me.tail.ts.net", None, &issuer).await;
+        assert!(matches!(err, Err(ts_control::CertError::NotCertDomain(_))));
     }
 }
 
