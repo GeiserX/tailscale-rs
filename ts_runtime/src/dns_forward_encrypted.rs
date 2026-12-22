@@ -47,7 +47,9 @@ use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
+use ts_bart::RoutingTable as _;
 use ts_control::{DnsResolver, ResolverTransport, is_tailscale_ip};
+use ts_overlay_router::outbound::RouteAction;
 use ts_tls_util::ServerName;
 use ts_transport::PeerId;
 use url::{Host, Url};
@@ -59,6 +61,9 @@ use crate::magic_dns::{
 
 /// RFC 8484 media type for DNS wire-format messages (`forwarder.go:639`).
 const DOH_MEDIA_TYPE: &str = "application/dns-message";
+
+/// How long a query waits for the packet routes of its plan ([`LivePlan::run`]).
+const ROUTES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Total per-query deadline across all racing resolvers (Go v1.106.0
 /// `net/dns/resolver/tsdns.go:426`: `dnsQueryTimeout = 10 * time.Second`).
@@ -535,7 +540,15 @@ impl LivePlan {
                 || overlay_peer(&now, ip) == overlay_peer(&self.planned, ip))
     }
 
-    /// Run `work`, which makes `attempt`, for as long as the plan holds. `None` once it does not.
+    /// Run `work`, which makes `attempt`, once the installed packet routes send it to the peer that the
+    /// current view names, and for as long as they do and the plan holds. `None` once that ends, or
+    /// when the routes do not come in time.
+    ///
+    /// The DNS view and the packet routes come from two actors, in any order. Go installs the routes
+    /// before the DNS configuration (v1.106.0 `wgengine/userspace.go:935-948`).
+    ///
+    /// This follows what the dataplane reports, not each packet. Another peer can still get a packet
+    /// between a change of the routes and its report, or one that was already queued.
     pub(crate) async fn run<T>(
         &self,
         attempt: Attempt<'_>,
@@ -547,21 +560,53 @@ impl LivePlan {
                 tracing::debug!("dns: the plan changed, dropping the query to this server");
                 None
             }
-            res = work => Some(res),
+            res = async {
+                timeout(ROUTES_TIMEOUT, self.until_routed(&attempt, true)).await.ok()?;
+                tokio::select! {
+                    biased;
+                    () = self.until_routed(&attempt, false) => {
+                        tracing::debug!("dns: the packet routes changed, dropping the query");
+                        None
+                    }
+                    res = work => Some(res),
+                }
+            } => res,
+        }
+    }
+
+    /// Whether the installed packet routes send `attempt` to the peer that the current view names. A
+    /// query over the host's network or to this node itself needs no peer.
+    fn is_routed(&self, attempt: &Attempt<'_>) -> bool {
+        let Some(installed) = &self.planned.installed_routes else {
+            return true;
+        };
+        if attempt.to.transport == DialTransport::Host {
+            return true;
+        }
+        let ip = attempt.to.addr.ip();
+        let viewed = match tailnet_route(&self.live.borrow(), ip) {
+            Some((_, None)) => return true,
+            route => route.and_then(|(_, peer)| peer),
+        };
+        let peer = match installed.borrow().overlay_out_routes.lookup(ip) {
+            Some(RouteAction::Wireguard(peer)) => Some(*peer),
+            _ => None,
+        };
+        viewed == peer
+    }
+
+    async fn until_routed(&self, attempt: &Attempt<'_>, routed: bool) {
+        let mut live = Some(self.live.clone());
+        let mut installed = self.planned.installed_routes.clone();
+        while self.is_routed(attempt) != routed {
+            tokio::select! {
+                () = changed(&mut live) => {}
+                () = changed(&mut installed) => {}
+            }
         }
     }
 
     async fn outdated(&self, attempt: &Attempt<'_>) {
-        /// Without a sender the value cannot change any more.
-        async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) {
-            let gone = match rx {
-                Some(rx) => rx.changed().await.is_err(),
-                None => true,
-            };
-            if gone {
-                std::future::pending::<()>().await;
-            }
-        }
         let mut live = Some(self.live.clone());
         let mut exit_node = self.planned.live_exit_node.clone();
         let mut lan_access = self.planned.live_exit_node_allow_lan_access.clone();
@@ -572,6 +617,17 @@ impl LivePlan {
                 () = changed(&mut lan_access) => {}
             }
         }
+    }
+}
+
+/// Without a sender the value cannot change any more.
+async fn changed<T>(rx: &mut Option<watch::Receiver<T>>) {
+    let gone = match rx {
+        Some(rx) => rx.changed().await.is_err(),
+        None => true,
+    };
+    if gone {
+        std::future::pending::<()>().await;
     }
 }
 

@@ -183,6 +183,7 @@ pub struct PeerRouteUpdate {
     pub inner: Arc<PeerRoutesInner>,
 }
 
+#[derive(Default)]
 pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, UnderlayTransportId>,
     /// Each peer's DERP transport, also for peers `underlay_routes` sends direct: retried

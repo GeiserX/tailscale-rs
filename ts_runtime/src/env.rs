@@ -16,6 +16,9 @@ use crate::{
     peerapi_doh::{PeerDnsResolver, RESOLV_CONF},
 };
 
+/// See [`Env::installed_routes`].
+pub(crate) type InstalledRoutes = Arc<crate::route_updater::PeerRoutesInner>;
+
 /// The forwarding / routing preferences that flow from [`ts_control::Config`] into the runtime's
 /// dataplane actors, grouped into one named-field struct.
 ///
@@ -497,6 +500,10 @@ pub struct Env {
     /// permit, so a burst asks for one rebuild.
     pub send_path_changed: Arc<tokio::sync::Notify>,
 
+    /// The peer routes that the dataplane sends packets by, written after it has installed them. Empty
+    /// until the first ones and while the tunnel is withdrawn.
+    pub(crate) installed_routes: Arc<watch::Sender<InstalledRoutes>>,
+
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
     /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
@@ -738,6 +745,7 @@ impl Env {
             peer_activity: crate::dataplane::PeerActivity::default(),
             peer_states: crate::peer_state::PeerStates::spawn(),
             send_path_changed: Arc::default(),
+            installed_routes: Arc::new(watch::Sender::default()),
             tracker_inputs: Arc::default(),
             network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
