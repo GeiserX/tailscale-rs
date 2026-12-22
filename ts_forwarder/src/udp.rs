@@ -41,7 +41,8 @@ const MAX_DATAGRAM: usize = 65_535;
 /// materialize an unbounded number of sockets/tasks between reap cycles — process-wide fd
 /// exhaustion. At the cap a datagram that would open a *new* flow is dropped (fail-closed, never
 /// dialed), so existing flows keep working and the reaper frees slots as flows idle out. Mirrors
-/// the TCP path's `MAX_INFLIGHT_SPLICES`; comparable to Go's bounded UDP conntrack table.
+/// the TCP path's `MAX_INFLIGHT_SPLICES`. Go has no such limit: its netstack opens a socket for every
+/// forwarded flow (v1.106.0 `wgengine/netstack/netstack.go:2030-2084,2138-2189`).
 ///
 /// `pub(crate)` so the all-port manager's global-cap sizing invariant can be asserted in tests.
 pub(crate) const MAX_UDP_FLOWS: usize = 512;
