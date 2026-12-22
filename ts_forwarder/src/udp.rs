@@ -125,10 +125,16 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     let mut reap = tokio::time::interval(idle / 2);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Kept while the timer fires: the netstack may have handed a datagram to this receive already,
+    // and dropping it would lose the datagram.
+    let recv = overlay.recv_from_with_dst_bytes();
+    tokio::pin!(recv);
+
     loop {
         tokio::select! {
-            recv = overlay.recv_from_with_dst_bytes() => {
-                let (peer, dst, payload) = recv?;
+            received = &mut recv => {
+                recv.set(overlay.recv_from_with_dst_bytes());
+                let (peer, dst, payload) = received?;
 
                 let real = match flows.get_mut(&(peer, dst)) {
                     Some(flow) => {
@@ -346,6 +352,75 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), round_trip)
             .await
             .expect("the datagram was never relayed");
+    }
+
+    /// The timer that reaps idle flows fires while datagrams arrive, for the first time when the port
+    /// opens. It must not cost one of them.
+    #[test]
+    fn the_reap_timer_loses_no_datagram() {
+        // Look at the timers between any two tasks, as other threads do in a real runtime.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .event_interval(1)
+            .build()
+            .unwrap();
+        runtime.block_on(send_while_the_reap_timer_fires());
+    }
+
+    async fn send_while_the_reap_timer_fires() {
+        /// Reports each destination, and refuses it.
+        struct Report(tokio::sync::mpsc::UnboundedSender<SocketAddr>);
+        impl RealDialer for Report {
+            async fn dial_tcp(
+                &self,
+                _: crate::FlowClass,
+                _: SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                _: crate::FlowClass,
+                dst: SocketAddr,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                self.0.send(dst).unwrap();
+                Err(crate::DialError::NotAdvertised)
+            }
+        }
+
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let routes = RouteTable::new(["198.51.100.0/24".parse().unwrap()]);
+        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
+        let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        tokio::spawn(run_udp_port(
+            fwd_ch,
+            443,
+            routes,
+            Arc::new(Report(dialed)),
+            None,
+            None,
+            Some(ready),
+            None,
+        ));
+        bound.await.unwrap();
+        let peer = peer_ch
+            .udp_bind(SocketAddr::new(peer_ip.into(), 20000))
+            .await
+            .unwrap();
+        // The timer fires at each step of the way that a datagram takes through the two stacks.
+        for round in 0..=250u8 {
+            let dst = SocketAddr::from(([198, 51, 100, round], 443));
+            peer.send_to(dst, b"hi").await.unwrap();
+            for _ in 0..round % 25 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(UDP_IDLE / 2).await;
+            let arrived = tokio::time::timeout(Duration::from_secs(1), dials.recv()).await;
+            let arrived = arrived.unwrap_or_else(|_| panic!("datagram {round} was lost"));
+            assert_eq!(arrived, Some(dst));
+        }
     }
 
     const PEER6: std::net::Ipv6Addr =
