@@ -184,6 +184,8 @@ pub struct Runtime {
     /// Shared live VIP-service registry, cloned from `ts_control::Config::hosted_services` so
     /// `Device::listen_service` can advertise and withdraw service ports dynamically.
     hosted_services: Arc<ts_control::HostedServices>,
+    /// Shared live SSH-server registry, cloned from `ts_control::Config::ssh_servers`.
+    ssh_servers: Arc<ts_control::SshServers>,
     shutdown: watch::Sender<bool>,
     _security: security::SecurityGuard,
     /// Sender side of the exit-node selector `watch` cell. Held privately here (not on the cloned
@@ -437,6 +439,7 @@ impl Runtime {
         // contract) live on the cloned `Env`. Initial values come from `ForwarderConfig`.
         // Environment knobs are read once, here (Go caches its `envknob`s too).
         let hosted_services = config.hosted_services.clone();
+        let ssh_servers = config.ssh_servers.clone();
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
@@ -902,6 +905,7 @@ impl Runtime {
             tun,
             env,
             hosted_services,
+            ssh_servers,
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
@@ -1039,6 +1043,12 @@ impl Runtime {
     /// listener drop.
     pub fn hosted_services(&self) -> Arc<ts_control::HostedServices> {
         Arc::clone(&self.hosted_services)
+    }
+
+    /// Shared live SSH-server registry, mirroring `ts_control::Config::ssh_servers`.
+    /// `Device::serve_ssh` registers its host keys here while it listens, so control has them.
+    pub fn ssh_servers(&self) -> Arc<ts_control::SshServers> {
+        Arc::clone(&self.ssh_servers)
     }
 
     /// Get a channel to send commands to the netstack.
@@ -3274,6 +3284,7 @@ mod c2n_state {
     pub(super) struct RuntimeC2nState {
         static_prefs: StaticPrefs,
         hosted_services: Arc<ts_control::HostedServices>,
+        ssh_servers: Arc<ts_control::SshServers>,
         advertise: Arc<Mutex<AdvertiseState>>,
         accept_routes_rx: watch::Receiver<bool>,
         accept_dns_rx: watch::Receiver<bool>,
@@ -3315,6 +3326,7 @@ mod c2n_state {
                     remote_config: config.remote_config,
                 },
                 hosted_services,
+                ssh_servers: config.ssh_servers.clone(),
                 advertise,
                 accept_routes_rx: env.accept_routes_rx.clone(),
                 accept_dns_rx: env.accept_dns_rx.clone(),
@@ -3447,7 +3459,10 @@ mod c2n_state {
                 serde_json::Value::Bool(exit_node_allow_lan_access),
             );
             map.insert("CorpDNS".into(), serde_json::Value::Bool(corp_dns));
-            map.insert("RunSSH".into(), serde_json::Value::Bool(false));
+            map.insert(
+                "RunSSH".into(),
+                serde_json::Value::Bool(self.ssh_servers.is_running()),
+            );
             map.insert(
                 "RunWebClient".into(),
                 serde_json::Value::Bool(self.static_prefs.run_web_client),
@@ -5282,6 +5297,13 @@ mod tests {
         assert_eq!(prefs_after["Hostname"], "renamed");
         assert_eq!(prefs_after["RouteAll"], true);
         assert_eq!(prefs_after["CorpDNS"], false);
+
+        // `RunSSH` follows the running SSH servers.
+        assert_eq!(prefs_after["RunSSH"], false);
+        let server = config.ssh_servers.register(vec![]);
+        assert_eq!(c2n.prefs_json()["RunSSH"], true);
+        drop(server);
+        assert_eq!(c2n.prefs_json()["RunSSH"], false);
 
         // Health reflects HealthTracker live.
         let health_ok = c2n.health_json().expect("health json");

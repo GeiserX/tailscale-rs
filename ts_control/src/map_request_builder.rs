@@ -303,10 +303,6 @@ impl<'a> MapRequestBuilder<'a> {
     /// server is running, mirroring Go `ipn/ipnlocal/local.go:7087-7100` (`hi.SSH_HostKeys`) and
     /// `ssh/tailssh/hostkeys.go:43-53`. Each entry is an OpenSSH authorized-key line (trimmed).
     /// An empty iterator leaves the field `None` so it is omitted from the wire request.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into client.rs once #979 lands")
-    )]
     pub fn ssh_host_keys(mut self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         let keys: alloc::vec::Vec<&'a str> = keys.into_iter().collect();
         self.host_info_mut().ssh_host_keys = (!keys.is_empty()).then_some(keys);

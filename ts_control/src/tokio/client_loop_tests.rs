@@ -2737,7 +2737,11 @@ async fn end_after_unapproved_commit_keeps_it() {
             reg(&b, Some(&a)),
             "{name}: the reconnect"
         );
-        assert_eq!(logged_out_key(&mut client).await, expiry_from(&b, &a), "{name}");
+        assert_eq!(
+            logged_out_key(&mut client).await,
+            expiry_from(&b, &a),
+            "{name}"
+        );
     }
 }
 
@@ -4210,6 +4214,48 @@ async fn services_hash_changes_during_an_update_in_flight_all_reach_control() {
     assert_eq!(sent(&b_again), hash_b, "B again reaches control");
 }
 
+/// The host keys of the running SSH servers go out when a server starts or stops, and on every
+/// register and map request while it runs (Go `ipn/ipnlocal/local.go:7087-7100`). A change that
+/// leaves the keys as they were sends nothing.
+#[tokio::test(start_paused = true)]
+async fn ssh_host_keys_follow_the_running_servers() {
+    let setup = Setup::default();
+    let servers = setup.config.ssh_servers.clone();
+    let mut client = start_with(setup, |attempt| FakeControl {
+        stream_ends_after: (attempt == 0).then_some(Duration::from_secs(20)),
+        ..FakeControl::with_keep_alives()
+    });
+    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    let (initial, _) = client.next_update().await;
+    for body in [register, initial] {
+        assert!(body["Hostinfo"].get("sshHostKeys").is_none(), "{body}");
+    }
+
+    let key = "ssh-ed25519 AAAAC3Nz".to_owned();
+    let guard = servers.register(vec![key.clone()]);
+    let (on, _) = client.next_update().await;
+    assert_eq!(on["Hostinfo"]["sshHostKeys"], serde_json::json!([key]));
+
+    // A second server with the same key changes nothing for control.
+    drop(servers.register(vec![key.clone()]));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+
+    // Attempt 0's map stream ends; the reconnect carries the keys too.
+    let (register, _) = client.next_request("/machine/register", |_| true).await;
+    let (poll, _) = client
+        .next_request("/machine/map", |r| r["Stream"] == true)
+        .await;
+    let (update, _) = client.next_update().await;
+    for body in [register, poll, update] {
+        assert_eq!(body["Hostinfo"]["sshHostKeys"], serde_json::json!([key]));
+    }
+
+    drop(guard);
+    let (off, _) = client.next_update().await;
+    assert!(off["Hostinfo"].get("sshHostKeys").is_none(), "{off}");
+}
+
 /// `ControlHandle::set_ingress_enabled` pushes a non-streaming Hostinfo update when Funnel turns
 /// on or off, suppresses `WireIngress` while `IngressEnabled` is true, and sends nothing when the
 /// value does not change (Go `ipn/ipnlocal/local.go:8052-8066`, `ipn/ipnlocal/serve.go:1893-1913`).
@@ -4297,7 +4343,7 @@ async fn relay_server_port_config_advertises_peer_relay_on_register_and_initial_
     };
     let carried = crate::tokio::client::CarriedNodeState::default();
     let host = crate::hostinfo::HostInfoData::detect();
-    let reg_hi = crate::tokio::register::register_hostinfo(&cfg, &carried, "test", &host, "");
+    let reg_hi = crate::tokio::register::register_hostinfo(&cfg, &carried, "test", &host, "", &[]);
     assert!(reg_hi.peer_relay);
 
     let cfg_off = crate::Config {
@@ -4305,7 +4351,7 @@ async fn relay_server_port_config_advertises_peer_relay_on_register_and_initial_
         ..Default::default()
     };
     let reg_hi_off =
-        crate::tokio::register::register_hostinfo(&cfg_off, &carried, "test", &host, "");
+        crate::tokio::register::register_hostinfo(&cfg_off, &carried, "test", &host, "", &[]);
     assert!(!reg_hi_off.peer_relay);
 
     let mut setup = Setup::default();

@@ -591,6 +591,13 @@ pub struct Config {
     #[serde(skip, default)]
     pub hosted_services: std::sync::Arc<crate::HostedServices>,
 
+    /// Live registry of the SSH servers this node runs, shared (`Arc`) with the runtime. While a
+    /// server is registered, its host keys go out as `HostInfo.sshHostKeys` (Go
+    /// `ipn/ipnlocal/local.go:7087-7100`). Not serialized: process-local runtime state, not
+    /// persisted configuration.
+    #[serde(skip, default)]
+    pub ssh_servers: std::sync::Arc<crate::SshServers>,
+
     /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
     /// `tailscale set --advertise-connector`). Defaults to `false`.
     ///
@@ -1148,6 +1155,7 @@ impl Default for Config {
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: Vec::new(),
             hosted_services: std::sync::Arc::new(crate::HostedServices::new()),
+            ssh_servers: Default::default(),
             advertise_app_connector: false,
             auto_update_apply: None,
             auto_update_check: false,
