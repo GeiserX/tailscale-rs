@@ -370,6 +370,9 @@ pub struct DirectManager {
     portmap: Option<crate::portmap::PortmapHandle>,
     #[cfg(feature = "network-monitor")]
     network_monitor: bool,
+    /// Where a round of pings sends the peers due a `CallMeMaybe` ([`run_call_me_maybe`]). `None`
+    /// exactly when `sock` is.
+    discovering: Option<tokio::sync::mpsc::Sender<Vec<DiscoPublicKey>>>,
     /// The latest self node, for the peer-relay allocation client (see [`relay_client`]).
     relay_self: tokio::sync::watch::Sender<Option<Arc<ts_control::Node>>>,
     /// Lifecycle controller for this node's UDP peer-relay server (see [`relay_server`]).
@@ -506,7 +509,7 @@ impl DirectManager {
     ///
     /// 1. [`MagicSock::rebind`] — swap the socket; clear reflexive + every confirmed best path
     ///    (keeping candidates), so peers fail closed to DERP and re-probe over the new socket.
-    /// 2. [`MagicSock::send_pings`] — re-ping the candidates of every peer with recent traffic
+    /// 2. [`MagicSock::send_pings_and_report`] — re-ping the candidates of every peer with recent traffic
     ///    **now** on the freshly-swapped socket (idle peers are probed when their traffic resumes,
     ///    as after Go's noteConnectivityChange), so a still-reachable active peer re-confirms its
     ///    direct path immediately instead of after up to a full `PING_INTERVAL`.
@@ -551,9 +554,16 @@ impl DirectManager {
 
         // 3. Re-ping candidates now on the new socket (every best is None post-rebind, so this
         //    re-pings every candidate of every active peer under the normal cadence gates; idle
-        //    peers wait for traffic). A send error is non-fatal: the periodic pinger backstops it.
-        if let Err(e) = sock.send_pings().await {
-            tracing::trace!(error = %e, "rebind-and-reprobe: re-ping after rebind");
+        //    peers wait for traffic). Each peer pinged also gets a CallMeMaybe, as from the
+        //    periodic pinger, whose next round is 5 s away once these pings are out. A send error is
+        //    non-fatal: that pinger backstops it.
+        match sock.send_pings_and_report(discovery_now()).await {
+            Ok((_, peers)) => {
+                if let Some(discovering) = &self.discovering {
+                    queue_call_me_maybe(discovering, peers);
+                }
+            }
+            Err(e) => tracing::trace!(error = %e, "rebind-and-reprobe: re-ping after rebind"),
         }
 
         // 3. Immediate STUN sweep on the new socket, gated exactly like the periodic prober (skip
@@ -1102,9 +1112,25 @@ fn discovery_now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
 }
 
+/// Hand the peers a round of pings started discovery for to [`run_call_me_maybe`].
+fn queue_call_me_maybe(
+    discovering: &tokio::sync::mpsc::Sender<Vec<DiscoPublicKey>>,
+    peers: Vec<DiscoPublicKey>,
+) {
+    // Never wait on the relay side: a late ping lets a path lapse.
+    if !peers.is_empty() && discovering.try_send(peers).is_err() {
+        tracing::debug!("CallMeMaybe queue full; skipping this round");
+    }
+}
+
 /// Periodically (re)ping candidate endpoints to confirm and keep direct paths alive. Only peers
-/// with recent traffic are pinged; see [`MagicSock::send_pings_at`].
-async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+/// with recent traffic are pinged; see [`MagicSock::send_pings_at`]. The peers a discovery round
+/// started for go to [`run_call_me_maybe`] over `discovering`.
+async fn run_pinger(
+    sock: Arc<MagicSock>,
+    discovering: tokio::sync::mpsc::Sender<Vec<DiscoPublicKey>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut interval = tokio::time::interval(PING_INTERVAL);
     // If a tick is missed (e.g. send_pings ran long under load), space the next tick a full period
     // out rather than firing a burst of catch-up ticks back-to-back.
@@ -1114,8 +1140,9 @@ async fn run_pinger(sock: Arc<MagicSock>, mut shutdown: tokio::sync::watch::Rece
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = interval.tick() => {
-                if let Err(e) = sock.send_pings_at(discovery_now()).await {
-                    tracing::trace!(error = %e, "sending disco pings");
+                match sock.send_pings_and_report(discovery_now()).await {
+                    Ok((_, peers)) => queue_call_me_maybe(&discovering, peers),
+                    Err(e) => tracing::trace!(error = %e, "sending disco pings"),
                 }
             }
         }
@@ -1452,27 +1479,6 @@ impl DiscoRelay for ActorRef<Multiderp> {
     }
 }
 
-/// Whether `eps` holds a candidate a remote peer could reach across the internet: a STUN
-/// reflexive address or a port mapping. (This gate is a Rust addition; Go's `enqueueCallMeMaybe`
-/// sends whatever endpoints it last determined.)
-fn has_reflexive_candidate(eps: &[SelfEndpoint]) -> bool {
-    eps.iter().any(|e| {
-        matches!(
-            e.ty,
-            ts_magicsock::SelfEndpointType::Stun | ts_magicsock::SelfEndpointType::PortMapped
-        )
-    })
-}
-
-/// Whether a `CallMeMaybe` from us is worth sending at all.
-///
-/// A CallMeMaybe is only actionable to a remote peer if we have a reflexive (STUN-discovered) or
-/// port-mapped candidate it can actually reach across the internet; a purely local LAN address is
-/// useless to relay over DERP. See [`has_reflexive_candidate`].
-fn have_reflexive(sock: &MagicSock) -> bool {
-    has_reflexive_candidate(&sock.self_endpoints())
-}
-
 /// Seal a `CallMeMaybe` to `disco` and relay it to `node_key` over DERP.
 ///
 /// The relay region is the peer's netmap home region when control supplied one, else the inferred
@@ -1482,6 +1488,9 @@ fn have_reflexive(sock: &MagicSock) -> bool {
 /// WireGuard floor came up over DERP but the direct upgrade was never even attempted for a
 /// no-region peer). The frame carries our [`MagicSock::self_endpoints`] — the same set advertised
 /// to control — so no host-identifying address beyond that is disclosed.
+///
+/// Sends nothing while this node knows no endpoint of its own, as Go waits for its first endpoint
+/// update (`enqueueCallMeMaybe`, `wgengine/magicsock/magicsock.go:2780-2806`).
 async fn send_call_me_maybe(
     sock: &MagicSock,
     relay: &impl DiscoRelay,
@@ -1489,6 +1498,9 @@ async fn send_call_me_maybe(
     disco: DiscoPublicKey,
     netmap_region: Option<ts_derp::RegionId>,
 ) {
+    if sock.self_endpoints().is_empty() {
+        return;
+    }
     let region = match netmap_region {
         Some(region) => Some(region),
         None => relay.region_for_node(node_key).await,
@@ -1510,63 +1522,51 @@ async fn send_call_me_maybe(
     relay.send_disco(node_key, region, frame).await;
 }
 
-/// Periodically send a `CallMeMaybe` over DERP to each peer with recent traffic that has no
-/// confirmed direct path yet, prompting it to disco-ping our candidate endpoints so a direct path
-/// can open.
+/// How many rounds of peers may wait for [`run_call_me_maybe`]. A round is skipped when it is full.
+const CALL_ME_MAYBE_QUEUE: usize = 4;
+
+/// Send a `CallMeMaybe` over DERP to each peer the pinger just started a discovery round for,
+/// prompting it to disco-ping our candidate endpoints so a direct path can open.
 ///
-/// Gated on [`MagicSock::best_addr`] being `None`: once a path is confirmed we stop relaying to
-/// that peer, so this never spams DERP for peers that are already direct. Gated on
-/// [`MagicSock::is_peer_active`] too: Go only sends a `CallMeMaybe` from `sendDiscoPingsLocked`,
-/// which runs from `endpoint.send` and `endpoint.heartbeat`, both driven by traffic. A peer we
-/// exchange nothing with is left on DERP rather than prompted every few seconds forever.
+/// This is Go's cadence: `sendDiscoPingsLocked` sends one when it pinged at least one candidate
+/// (`wgengine/magicsock/endpoint.go:1428-1464`). So a peer with traffic and no trusted direct path
+/// gets one each time its candidates are pinged again (5 s apart at least), one whose direct path
+/// is slow gets one a minute, and an idle peer or one with no candidate gets none. As in Go, the
+/// frame carries whatever endpoints this node knows: without a reflexive address the peer still
+/// learns the local ones, which is enough when only the peer's side can be pinged.
 ///
 /// We only target peers that have a disco key; see [`send_call_me_maybe`] for the relay region.
 async fn run_call_me_maybe(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     relay: impl DiscoRelay,
+    mut discovering: tokio::sync::mpsc::Receiver<Vec<DiscoPublicKey>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(ADVERTISE_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
     while !*shutdown.borrow() {
-        tokio::select! {
+        let peers: HashSet<DiscoPublicKey> = tokio::select! {
             _ = shutdown.changed() => break,
-            _ = interval.tick() => {
-                // Skip the whole cadence until we have a reflexive or port-mapped candidate, so
-                // peers that can never go direct don't incur perpetual relay load.
-                if !have_reflexive(&sock) {
-                    continue;
-                }
-
-                // Snapshot the targets under the read lock, then release it before any await.
-                // `region` is the netmap home region when control gave one, else `None` to be
-                // resolved via the fallback (outside the lock — it's an actor `ask`). We keep the
-                // peer either way so a no-region peer is still prompted to go direct.
-                let now = discovery_now();
-                let targets: Vec<(NodePublicKey, DiscoPublicKey, Option<ts_derp::RegionId>)> = {
-                    let db = poisoned_read(&peer_db);
-                    let Some(db) = db.as_ref() else { continue; };
-
-                    db.peers()
-                        .values()
-                        .filter_map(|node| {
-                            let disco = node.disco_key?;
-                            // Only prompt peers with traffic that don't already have a confirmed
-                            // direct path.
-                            if !sock.is_peer_active(&disco, now) || sock.best_addr(&disco).is_some() {
-                                return None;
-                            }
-                            Some((node.node_key, disco, node.derp_region))
-                        })
-                        .collect()
-                };
-
-                for (node_key, disco, netmap_region) in targets {
-                    send_call_me_maybe(&sock, &relay, node_key, disco, netmap_region).await;
-                }
-            }
+            peers = discovering.recv() => match peers {
+                Some(peers) => peers.into_iter().collect(),
+                None => break,
+            },
+        };
+        // Snapshot the targets under the read lock, then release it before any await. `region` is
+        // the netmap home region when control gave one, else `None` to be resolved via the
+        // fallback (outside the lock, it's an actor `ask`).
+        let targets: Vec<(NodePublicKey, DiscoPublicKey, Option<ts_derp::RegionId>)> = {
+            let db = poisoned_read(&peer_db);
+            let Some(db) = db.as_ref() else { continue };
+            db.peers()
+                .values()
+                .filter_map(|node| {
+                    let disco = node.disco_key.filter(|d| peers.contains(d))?;
+                    Some((node.node_key, disco, node.derp_region))
+                })
+                .collect()
+        };
+        for (node_key, disco, netmap_region) in targets {
+            send_call_me_maybe(&sock, &relay, node_key, disco, netmap_region).await;
         }
     }
 }
@@ -1577,15 +1577,10 @@ async fn run_call_me_maybe(
 /// (`sendDiscoPingsLocked(now, true)`).
 ///
 /// The traffic is reported by [`PeerActivity`], fed by every underlay. Each report marks the peer
-/// active on the magicsock, which keeps the periodic pinger and `CallMeMaybe` loop running for it
-/// for the next 45s. A peer that was idle until now is also probed here at once, so its first
-/// packets leave DERP within a round trip rather than after the next pinger and `CallMeMaybe`
-/// ticks.
-///
-/// Unlike Go, which re-runs discovery on every send while the direct path is untrusted
-/// (endpoint.go:1066-1071), only the idle-to-active edge is handled here; a trust lapse during an
-/// active session is picked up by the next pinger tick (`PING_INTERVAL`, 2 s) and the
-/// `CallMeMaybe` loop (5 s), so the extra delay over Go is at most about 2 s.
+/// active on the magicsock, which keeps the periodic pinger running for it for the next 45s. While
+/// it has no trusted direct path it is also probed here at once, whether it was idle until now or
+/// its path just lapsed, so its packets leave DERP within a round trip rather than after the next
+/// pinger tick. The 5 s floor between pings to one candidate bounds this, as in Go.
 async fn run_discovery_on_traffic(
     sock: Arc<MagicSock>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
@@ -1607,11 +1602,9 @@ async fn run_discovery_on_traffic(
 /// One peer's report for [`run_discovery_on_traffic`].
 ///
 /// The `CallMeMaybe` goes only when at least one ping went out, as Go's `sendDiscoPingsLocked`
-/// requires (`sentAny`, endpoint.go:1394). It is not gated on a reflexive address: Go sends the
-/// `CallMeMaybe` with whatever endpoints it last learned (magicsock.go:2680-2685), re-STUNing first
-/// only when they are older than 27 s (magicsock.go:2662-2677). The re-STUN is left to the
-/// periodic prober here; the periodic `CallMeMaybe` loop keeps its reflexive gate so a peer that
-/// can never go direct is not prompted every 5 s.
+/// requires (`sentAny`, `wgengine/magicsock/endpoint.go:1428-1464`), with whatever endpoints this
+/// node knows. Go re-STUNs first when they are older than 27 s
+/// (`wgengine/magicsock/magicsock.go:2788-2806`); that is left to the periodic prober here.
 async fn discover_on_traffic(
     sock: &MagicSock,
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
@@ -1629,10 +1622,7 @@ async fn discover_on_traffic(
     };
 
     let now = discovery_now();
-    if !sock.note_peer_activity(&disco, now) {
-        // Already active: the periodic pinger and CallMeMaybe loop have it.
-        return;
-    }
+    sock.note_peer_activity(&disco, now);
     if sock.best_addr(&disco).is_some() {
         // A trusted direct path already exists; the pinger's heartbeat keeps it.
         return;
@@ -1640,7 +1630,7 @@ async fn discover_on_traffic(
 
     let sent = match sock.send_discovery_pings(&disco, now).await {
         Ok(sent) => {
-            tracing::trace!(%disco, sent, "traffic resumed; starting path discovery");
+            tracing::trace!(%disco, sent, "traffic without a direct path; path discovery");
             sent
         }
         Err(e) => {
@@ -1743,6 +1733,7 @@ impl kameo::Actor for DirectManager {
                     sock: None,
                     transport_id: None,
                     untrusted_transport_id: None,
+                    discovering: None,
                     peer_db,
                     multiderp,
                     stun_cursor,
@@ -1840,7 +1831,12 @@ impl kameo::Actor for DirectManager {
             env.peer_activity.clone(),
             env.shutdown.clone(),
         ));
-        tasks.spawn(run_pinger(sock.clone(), env.shutdown.clone()));
+        let (discovering_tx, discovering_rx) = tokio::sync::mpsc::channel(CALL_ME_MAYBE_QUEUE);
+        tasks.spawn(run_pinger(
+            sock.clone(),
+            discovering_tx.clone(),
+            env.shutdown.clone(),
+        ));
         tasks.spawn(run_error_rebind_loop(
             sock.clone(),
             slf.clone(),
@@ -1889,7 +1885,7 @@ impl kameo::Actor for DirectManager {
         }
 
         // Path discovery is driven by traffic: start it the moment a peer that was idle has
-        // traffic again, and keep it running (the pinger above, the CallMeMaybe loop below) while
+        // traffic again, and keep it running (the pinger above, the CallMeMaybe sender below) while
         // the peer stays active.
         tasks.spawn(run_discovery_on_traffic(
             sock.clone(),
@@ -1906,6 +1902,7 @@ impl kameo::Actor for DirectManager {
             sock.clone(),
             peer_db.clone(),
             multiderp,
+            discovering_rx,
             env.shutdown.clone(),
         ));
 
@@ -1950,6 +1947,7 @@ impl kameo::Actor for DirectManager {
             sock: Some(sock),
             transport_id: Some(transport_id),
             untrusted_transport_id: Some(untrusted_transport_id),
+            discovering: Some(discovering_tx),
             peer_db,
             multiderp: multiderp_for_field,
             stun_cursor,
@@ -3820,22 +3818,6 @@ mod tests {
         task.abort();
     }
 
-    /// A port mapping alone opens the CallMeMaybe gate, like a STUN address; a local
-    /// address alone does not.
-    #[test]
-    fn call_me_maybe_gate_counts_a_port_mapping() {
-        let ep = |ty| SelfEndpoint {
-            addr: "203.0.113.7:41641".parse().unwrap(),
-            ty,
-        };
-        use ts_magicsock::SelfEndpointType::{Local, PortMapped, Stun, Stun4LocalPort};
-        assert!(has_reflexive_candidate(&[ep(PortMapped)]));
-        assert!(has_reflexive_candidate(&[ep(Local), ep(Stun)]));
-        assert!(!has_reflexive_candidate(&[ep(Local)]));
-        assert!(!has_reflexive_candidate(&[ep(Stun4LocalPort)]));
-        assert!(!has_reflexive_candidate(&[]));
-    }
-
     /// Go `TestLoadCachedNetMap`'s knobs half: a netmap loaded from the cache feeds its self node's
     /// attributes into the control knobs (`UpdateFromNodeAttributes`, `local.go:3414`). Here the
     /// cold start publishes the cached update like a live one, and the knobs this manager owns are
@@ -4596,7 +4578,7 @@ mod tests {
         stun.send_to(&response, from).await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !have_reflexive(&sock) {
+            while sock.self_endpoints_with_stun().1.is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -4658,11 +4640,13 @@ mod tests {
 
         let relay = RecordingRelay::default();
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let pinger = tokio::spawn(run_pinger(sock.clone(), stopped.clone()));
+        let (discovering_tx, discovering) = tokio::sync::mpsc::channel(CALL_ME_MAYBE_QUEUE);
+        let pinger = tokio::spawn(run_pinger(sock.clone(), discovering_tx, stopped.clone()));
         let cmm = tokio::spawn(run_call_me_maybe(
             sock.clone(),
             peer_db,
             relay.clone(),
+            discovering,
             stopped,
         ));
 
@@ -4697,6 +4681,147 @@ mod tests {
         stop.send(true).unwrap();
         pinger.await.unwrap();
         cmm.await.unwrap();
+    }
+
+    /// A `CallMeMaybe` goes with the discovery pings and nothing else (Go `sendDiscoPingsLocked`,
+    /// `endpoint.go:1428-1464`): each time an unreachable peer's candidates are pinged again, never
+    /// to an active peer with no candidate to ping, and also from a node that has learned no
+    /// reflexive address.
+    #[tokio::test]
+    async fn call_me_maybe_goes_with_the_discovery_pings() {
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        tokio::time::pause();
+        let sink = ping_sink();
+        let (pinged, unknown) = (
+            DiscoPrivateKey::random().public_key(),
+            DiscoPrivateKey::random().public_key(),
+        );
+        let (pinged_node, unknown_node) = (
+            NodePrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+        );
+        sock.set_netmap_endpoints(pinged, [sink.local_addr().unwrap()]);
+        let db = db_of([
+            node_with_keys(pinged, pinged_node, "pinged"),
+            Node {
+                id: 2,
+                ..node_with_keys(unknown, unknown_node, "unknown")
+            },
+        ]);
+        for disco in [pinged, unknown] {
+            sock.note_peer_activity(&disco, discovery_now());
+        }
+
+        let relay = RecordingRelay::default();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (discovering_tx, discovering) = tokio::sync::mpsc::channel(CALL_ME_MAYBE_QUEUE);
+        let pinger = tokio::spawn(run_pinger(sock.clone(), discovering_tx, stopped.clone()));
+        let cmm = tokio::spawn(run_call_me_maybe(
+            sock.clone(),
+            Arc::new(RwLock::new(Some(Arc::new(db)))),
+            relay.clone(),
+            discovering,
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+
+        let pings = drain(&sink);
+        assert_eq!(pings, 6, "one every third 2 s tick, past the 5 s floor");
+        assert_eq!(relay.sent_to(pinged_node), pings);
+        assert_eq!(relay.sent_to(unknown_node), 0, "nothing was pinged");
+
+        stop.send(true).unwrap();
+        pinger.await.unwrap();
+        cmm.await.unwrap();
+    }
+
+    /// The pings of a rebind start a discovery round like any other, so their peers get a
+    /// `CallMeMaybe` with them (`endpoint.go:1428-1464`). The periodic pinger could send none for
+    /// another 5 s, because those pings are too recent to repeat.
+    #[tokio::test]
+    async fn a_rebind_sends_call_me_maybe_with_its_pings() {
+        use kameo::actor::Spawn as _;
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane, home_rx));
+        let sock = sock_with_reflexive().await;
+        let (sink, idle_sink) = (ping_sink(), ping_sink());
+        let (active, idle) = (
+            DiscoPrivateKey::random().public_key(),
+            DiscoPrivateKey::random().public_key(),
+        );
+        sock.set_netmap_endpoints(active, [sink.local_addr().unwrap()]);
+        sock.set_netmap_endpoints(idle, [idle_sink.local_addr().unwrap()]);
+        sock.note_peer_activity(&active, discovery_now());
+
+        let (discovering_tx, mut discovering) = tokio::sync::mpsc::channel(CALL_ME_MAYBE_QUEUE);
+        let manager = DirectManager {
+            sock: Some(sock),
+            transport_id: None,
+            untrusted_transport_id: None,
+            peer_db: Arc::default(),
+            multiderp,
+            stun_cursor: Arc::default(),
+            force_background_stun: Arc::default(),
+            peer_activity: env.peer_activity.clone(),
+            #[cfg(feature = "portmapper")]
+            portmap: None,
+            #[cfg(feature = "network-monitor")]
+            network_monitor: false,
+            discovering: Some(discovering_tx),
+            relay_self: tokio::sync::watch::Sender::new(None),
+            relay_server: Arc::new(Mutex::new(relay_server::RelayServerController::new(
+                env.relay_server_port,
+                env.relay_server_static_endpoints.clone(),
+                env.enable_ipv6,
+            ))),
+            shutdown: env.shutdown.clone(),
+            tasks: JoinSet::new(),
+        };
+        manager.rebind_and_reprobe().await.unwrap();
+        assert_eq!(discovering.try_recv(), Ok(vec![active]));
+        assert!(discovering.try_recv().is_err(), "one round");
+    }
+
+    /// Go's `endpoint.send` starts discovery on any send without a trusted direct path, not only
+    /// on the first one (`endpoint.go:1112-1200`). The pinger does not run here.
+    #[tokio::test]
+    async fn traffic_restarts_discovery_when_an_active_peers_path_lapsed() {
+        let sock = sock_with_reflexive().await;
+        tokio::time::pause();
+        let sink = ping_sink();
+        let addr = sink.local_addr().unwrap();
+        let disco = DiscoPrivateKey::random().public_key();
+        let node_key = NodePrivateKey::random().public_key();
+        sock.confirm_direct_path_for_test(disco, addr);
+        let mut db = PeerDb::default();
+        let peer = db.upsert(&node_with_keys(disco, node_key, "peer"));
+        let peer_db = RwLock::new(Some(Arc::new(db)));
+        let relay = RecordingRelay::default();
+
+        discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+        assert_eq!((drain(&sink), relay.sent_to(node_key)), (0, 0), "direct");
+
+        sock.lapse_direct_trust_for_test(&disco);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for _ in 0..2 {
+            discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+            assert_eq!(relay.sent_to(node_key), 1, "once per 5 s");
+        }
+        assert_eq!(drain(&sink), 1);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        discover_on_traffic(&sock, &peer_db, &relay, peer).await;
+        assert_eq!((drain(&sink), relay.sent_to(node_key)), (1, 2));
     }
 
     /// The first packet to an idle peer starts discovery at once, as Go's `endpoint.send` does

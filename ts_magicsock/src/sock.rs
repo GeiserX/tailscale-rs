@@ -2,7 +2,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -2208,6 +2208,20 @@ impl MagicSock {
     /// heartbeat and no discovery until [`note_peer_activity`](Self::note_peer_activity) reports
     /// traffic again, or it sends us a `CallMeMaybe`.
     pub async fn send_pings_at(&self, now: Instant) -> Result<usize, Error> {
+        Ok(self.send_pings_and_report(now).await?.0)
+    }
+
+    /// [`send_pings_at`](Self::send_pings_at), returning the number of pings sent and the peers
+    /// for which they started a discovery round. Each of those is due a `CallMeMaybe` now, so that
+    /// it pings back through the firewall these pings just opened: Go sends it from the same place
+    /// (`sendDiscoPingsLocked`, `wgengine/magicsock/endpoint.go:1428-1464`).
+    ///
+    /// A peer none of whose pings could be sent is not among them.
+    pub async fn send_pings_and_report(
+        &self,
+        now: Instant,
+    ) -> Result<(usize, Vec<DiscoPublicKey>), Error> {
+        let mut discovering = Vec::new();
         // Snapshot the work to do without holding the lock across awaits.
         let mut to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)> = Vec::new();
         {
@@ -2218,7 +2232,11 @@ impl MagicSock {
                 // ping rate matches a stock client rather than pinging every candidate every 2s
                 // tick. The confirmed best of an active peer is always included so its trust still
                 // refreshes on the `REFRESH_BEFORE_EXPIRY` schedule.
-                for addr in pp.pings_due(now) {
+                let (due, discovery) = pp.due_and_discovery(now);
+                if discovery {
+                    discovering.push(*peer);
+                }
+                for addr in due {
                     let tx_id = disco::random_tx_id();
                     pp.note_ping_sent(tx_id, addr, now);
                     to_ping.push((*peer, addr, tx_id));
@@ -2226,11 +2244,12 @@ impl MagicSock {
             }
         }
 
-        let direct = self.emit_disco_pings(to_ping).await?;
+        let (direct, pinged) = self.emit_disco_pings(to_ping).await?;
         // Peer-relay paths refresh on the same cadence; a relay path that is not re-pinged lapses
         // back to DERP exactly like a direct one.
         let relayed = self.send_relay_pings().await?;
-        Ok(direct + relayed)
+        discovering.retain(|peer| pinged.contains(peer));
+        Ok((direct + relayed, discovering))
     }
 
     /// Record traffic with `peer` at `now` — data sent to it or received from it, over any path —
@@ -2283,7 +2302,7 @@ impl MagicSock {
                 .collect()
         };
 
-        self.emit_disco_pings(to_ping).await
+        Ok(self.emit_disco_pings(to_ping).await?.0)
     }
 
     /// Force an immediate disco ping to **every** candidate endpoint of one peer, bypassing the
@@ -2321,11 +2340,12 @@ impl MagicSock {
                 .collect()
         };
 
-        self.emit_disco_pings(to_ping).await
+        Ok(self.emit_disco_pings(to_ping).await?.0)
     }
 
     /// Seal and send one disco ping per `(peer, addr, tx_id)` entry from the bound underlay socket,
-    /// returning the count sent. Shared by the periodic [`send_pings`](Self::send_pings) and the
+    /// returning the count sent and the peers they went to. Shared by the periodic
+    /// [`send_pings`](Self::send_pings) and the
     /// event-driven [`send_pings_to_peer_now`](Self::send_pings_to_peer_now): both snapshot the work
     /// to do under the `paths` lock (stamping each via [`PeerPaths::note_ping_sent`]), then release
     /// the lock and emit here so no lock is held across the socket `await`.
@@ -2338,8 +2358,9 @@ impl MagicSock {
     async fn emit_disco_pings(
         &self,
         to_ping: Vec<(DiscoPublicKey, SocketAddr, disco::TxId)>,
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, HashSet<DiscoPublicKey>), Error> {
         let mut sent = 0;
+        let mut pinged = HashSet::new();
         let mut failed = 0;
         let mut last_error = None;
         let m = crate::metrics::metrics();
@@ -2354,6 +2375,7 @@ impl MagicSock {
                     tracing::trace!(%peer, %addr, ?tx_id, "magicsock: disco ping sent");
                     m.disco_ping_sent.inc();
                     sent += 1;
+                    pinged.insert(peer);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -2377,7 +2399,7 @@ impl MagicSock {
             );
         }
 
-        Ok(sent)
+        Ok((sent, pinged))
     }
 
     /// Send a disco ping to `peer` **now** and await the matching pong, returning the fresh
@@ -5770,7 +5792,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            restarted.emit_disco_pings(work).await.unwrap(),
+            restarted.emit_disco_pings(work).await.unwrap().0,
             1,
             "one failed candidate must not abort discovery of the working endpoint"
         );
@@ -13213,6 +13235,31 @@ mod tests {
                 assert_eq!(sock.untrusted_addr(&newer), Some(selected), "once more");
             }
         }
+    }
+
+    /// Only a peer that was really pinged is reported as being discovered, whatever another peer's
+    /// pings did.
+    #[tokio::test]
+    async fn a_peer_whose_pings_all_failed_is_not_reported() {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
+            .await
+            .unwrap();
+        let key = || DiscoPrivateKey::random().public_key();
+        let (reached, failed) = (key(), key());
+        let now = Instant::now();
+        for (peer, addrs) in [
+            (reached, ["127.0.0.1:9", "127.0.0.1:10"]),
+            (failed, ["127.0.0.1:11", "127.0.0.1:12"]),
+        ] {
+            sock.add_peer_endpoints_unfiltered(peer, addrs.map(|a| a.parse().unwrap()));
+            sock.note_peer_activity(&peer, now);
+        }
+        for dead in ["127.0.0.1:10", "127.0.0.1:11", "127.0.0.1:12"] {
+            lock(&sock.unreachable).insert(dead.parse().unwrap());
+        }
+        let (sent, discovering) = sock.send_pings_and_report(now).await.unwrap();
+        assert_eq!((sent, discovering), (1, vec![reached]));
     }
 
     /// The no-op cases: an unchanged key, and a key with no path state behind it.

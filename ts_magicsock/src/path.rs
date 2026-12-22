@@ -485,10 +485,23 @@ impl PeerPaths {
     /// `CallMeMaybe` ([`force_ping_sweep`](Self::force_ping_sweep)) pings an idle peer too, as Go's
     /// `handleCallMeMaybe` does.
     pub fn pings_due(&mut self, now: Instant) -> Vec<SocketAddr> {
+        self.due_and_discovery(now).0
+    }
+
+    /// [`pings_due`](Self::pings_due), and whether they are a discovery round: a full sweep that
+    /// really pings a candidate other than the heartbeated best. Go sends a `CallMeMaybe` with
+    /// exactly those (`sentAny` in `sendDiscoPingsLocked`,
+    /// `wgengine/magicsock/endpoint.go:1428-1464`), so a heartbeat alone, a sweep whose candidates
+    /// were all pinged within `DISCO_PING_INTERVAL`, or a peer with no candidate asks for none.
+    pub(crate) fn due_and_discovery(&mut self, now: Instant) -> (Vec<SocketAddr>, bool) {
         if !self.is_active(now) || !self.needs_refresh(now) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
-        self.candidates_to_ping(now)
+        let full_sweep = self.want_full_ping(now);
+        let best = self.best_addr(now);
+        let due = self.candidates_to_ping(now);
+        let discovery = full_sweep && due.iter().any(|addr| Some(*addr) != best);
+        (due, discovery)
     }
 
     /// A rebind changes the local mapping. Drop the best path and let the very next
@@ -1021,6 +1034,46 @@ mod tests {
 
     fn tx(n: u8) -> TxId {
         [n; 12]
+    }
+
+    /// Go asks the peer to ping back only when `sendDiscoPingsLocked` pinged something
+    /// (`endpoint.go:1428-1464`): every discovery round without a trusted path, and the one-minute
+    /// search for a better path, but not the heartbeat.
+    #[test]
+    fn a_discovery_round_is_a_full_sweep_that_pings_a_candidate() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let best: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let other: SocketAddr = "192.0.2.2:41641".parse().unwrap();
+        let round = |pp: &mut PeerPaths, now: Instant| {
+            let (due, discovery) = pp.due_and_discovery(now);
+            for (i, addr) in due.iter().enumerate() {
+                pp.note_ping_sent([i as u8; 12], *addr, now);
+            }
+            (due.len(), discovery)
+        };
+
+        let mut nobody = PeerPaths::default();
+        nobody.note_active(t0);
+        assert_eq!(round(&mut nobody, t0), (0, false), "no candidate to ping");
+
+        let mut pp = PeerPaths::default();
+        pp.add_netmap_candidates([best, other]);
+        pp.note_active(t0);
+        assert_eq!(round(&mut pp, t0), (2, true));
+        assert_eq!(round(&mut pp, t0 + secs(2)), (0, false), "within 5 s");
+        assert_eq!(round(&mut pp, t0 + secs(6)), (2, true));
+
+        // A direct path that works but is slow: heartbeats, and a search once a minute.
+        let confirm = |pp: &mut PeerPaths, now: Instant| {
+            pp.note_ping_sent([9; 12], best, now - Duration::from_millis(50));
+            pp.note_pong([9; 12], best, now).unwrap();
+            pp.note_active(now);
+        };
+        confirm(&mut pp, t0 + secs(7));
+        assert_eq!(round(&mut pp, t0 + secs(11)), (1, false), "a heartbeat");
+        confirm(&mut pp, t0 + secs(63));
+        assert_eq!(round(&mut pp, t0 + secs(67)), (2, true), "the search");
     }
 
     #[test]
