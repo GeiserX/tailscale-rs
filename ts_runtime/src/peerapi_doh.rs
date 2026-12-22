@@ -1005,7 +1005,7 @@ mod tests {
             cfg: DnsConfig {
                 magic_dns: true,
                 search_domains: vec!["user.ts.net".to_string()],
-                fallback_resolvers: vec![ts_control::DnsResolver {
+                resolvers: vec![ts_control::DnsResolver {
                     transport: ts_control::ResolverTransport::Udp("9.9.9.9:53".parse().unwrap()),
                     use_with_exit_node: false,
                 }],
@@ -1109,7 +1109,7 @@ mod tests {
             }],
         );
         let mut bare = view(&[]);
-        bare.cfg.fallback_resolvers.clear();
+        bare.cfg.resolvers.clear();
 
         for (what, v, labels) in [
             ("split-DNS name", &split, &["db", "corp", "example"][..]),
@@ -1162,7 +1162,7 @@ mod tests {
     /// went there instead of to the host resolver comes back SERVFAIL rather than leaving the box.
     fn view_with_dead_tailnet_resolver() -> DnsView {
         let mut v = view(&[]);
-        v.cfg.fallback_resolvers = vec![ts_control::DnsResolver {
+        v.cfg.resolvers = vec![ts_control::DnsResolver {
             transport: ts_control::ResolverTransport::Udp("127.0.0.1:9".parse().unwrap()),
             use_with_exit_node: false,
         }];

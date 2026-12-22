@@ -2343,12 +2343,11 @@ Re-checked against this pin and against this tree; none moved.
   query over the overlay netstack `Channel`, and says why in its own doc comment — it is an anti-leak
   invariant here, not a mode.
 - **`ipn/ipnlocal`, `net/dns/resolver`: no bare-name resolution when MagicDNS is disabled**
-  (`1ec348784`) — **not applicable**. Upstream's `nodeByFQDNLocked` now refuses a short name when
+  (`1ec348784`) — **ported**. Upstream's `nodeByFQDNLocked` refuses a short name when
   `nm.DNS.Proxied` is false, because `nodeByName` intentionally holds both FQDNs and short names for
-  other callers. This tree is stricter and structurally so: `magic_dns::decide` returns `REFUSED` for
-  *every* query when `cfg.magic_dns` is false or the node does not accept the tailnet DNS config, and
-  that one read site covers the netstack responder, the peerAPI DoH server and the TUN query path.
-  There is no name of any shape that resolves through MagicDNS while it is disabled.
+  other callers. `magic_dns::DnsView::node_by_name` does the same: with `cfg.magic_dns` false only
+  the full name of a node resolves, and the search domains are not tried. That one read site covers
+  the netstack responder, the peerAPI DoH server and the TUN query path.
 - **`wgengine/magicsock`: only send `callMeMaybe` when disco pings were actually sent**
   (`9be21088f`, then `2690d58e4`) — **deliberate divergence, recorded rather than ported.**
   Upstream briefly let a node on a cached netmap send a `CallMeMaybe` with no peer endpoints known,

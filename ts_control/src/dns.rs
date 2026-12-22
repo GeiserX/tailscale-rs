@@ -112,7 +112,8 @@ fn resolvers_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> V
 /// Owned DNS configuration distilled from the control MapResponse for the MagicDNS responder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsConfig {
-    /// MagicDNS enabled (Go `Proxied`). When false the responder serves nothing (fail closed).
+    /// MagicDNS enabled (Go `Proxied`): the tailnet's own zones are ours to answer. When false, the
+    /// records, routes and resolvers below still count.
     pub magic_dns: bool,
     /// Tailnet DNS suffix(es), lowercased, no trailing dot, e.g. "user.ts.net".
     pub search_domains: Vec<String>,
@@ -124,15 +125,15 @@ pub struct DnsConfig {
     /// name casing, for `Status.ExtraRecords` (`ipn/ipnlocal/local.go:1579`).
     pub raw_extra_records: Vec<DnsRecord>,
     /// Global upstream resolvers (Go `Resolvers`) used to recursively resolve non-overlay names
-    /// when no split-DNS route and no fallback resolver matches.
+    /// when no split-DNS route matches.
     pub resolvers: Vec<Resolver>,
     /// Split-DNS routes (Go `Routes`): suffix (canonicalized, no leading/trailing dot) -> the
     /// upstreams that answer that suffix. An **empty** upstream list is a negative route: names
     /// under that suffix are not resolved (Go keeps them on the built-in resolver, which for us
     /// means fail-closed NXDOMAIN unless an overlay/extra record matches).
     pub routes: BTreeMap<String, Vec<Resolver>>,
-    /// Fallback resolvers (Go `FallbackResolvers`) used for non-overlay names that match no route,
-    /// preferred over [`resolvers`][DnsConfig::resolvers].
+    /// Fallback resolvers (Go `FallbackResolvers`) used for non-overlay names that match no route
+    /// while an exit node is selected and [`resolvers`][DnsConfig::resolvers] is empty.
     pub fallback_resolvers: Vec<Resolver>,
     /// DNS suffixes this node, **when acting as an exit-node DNS proxy**, must not answer (Go
     /// `ExitNodeFilteredSet`). Entries are lowercased, no trailing dot. An entry starting with a

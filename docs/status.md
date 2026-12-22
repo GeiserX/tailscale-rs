@@ -18,13 +18,13 @@ These are features that are currently implemented:
     - Peer lookups (addressing peers by MagicDNS name, in-process)
     - MagicDNS (an in-netstack resolver on `100.100.100.100:53` answering A/AAAA/PTR for tailnet
       peers and control-pushed static records (`ExtraRecords`); by default fail-closed — with no
-      `fallback_resolvers` configured, non-tailnet names get NXDOMAIN and are never forwarded
-      upstream. Configuring `fallback_resolvers` opts in to forwarding non-tailnet query names to
-      those upstream resolvers.)
+      default resolver, non-tailnet names get SERVFAIL and are never forwarded upstream. The default
+      resolvers are the exit node's DNS proxy, else the global resolvers of the tailnet
+      (`resolvers`), else, only with an exit node selected, its `fallback_resolvers`.)
     - Split DNS (per-domain `routes` from control: a query matching a route's suffix is forwarded to
       that route's resolvers by longest-suffix match; a route with an empty resolver list is a
-      negative route answering NXDOMAIN. Recursive forwarding to `fallback_resolvers`/`resolvers`
-      applies only when no route matches.)
+      negative route answering NXDOMAIN. Recursive forwarding to the default
+      resolvers applies only when no route matches.)
     - Using a subnet router (accepting peer-advertised subnet routes via `accept_routes`; opt-in,
       fail-closed off by default)
     - Using an exit node (routing internet-bound traffic through a chosen peer via `exit_node`,
@@ -38,7 +38,7 @@ These are features that are currently implemented:
       usable auth key is retained (`reauth_on_expiry`, on by default).
     - Recursive MagicDNS forwarding in TUN mode (the `100.100.100.100:53` resolver now forwards
       non-tailnet names recursively in TUN mode, matching the netstack-mode behavior; the same
-      fail-closed default applies — without `fallback_resolvers`, non-tailnet names get NXDOMAIN)
+      fail-closed default applies — without a default resolver, non-tailnet names get SERVFAIL)
     - Tailscale Serve: `Proxy`, `Text`, `TcpForward`, plus HTTP `Path` (path-prefix mux) and
       `Redirect` (HTTP 3xx) handlers; all TLS-terminating targets are validated and dispatched
       fail-closed (unmatched path → 404, backend dial failure → drop)
