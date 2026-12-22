@@ -57,7 +57,18 @@ use ts_control::{ServeState, ServeTarget, tls::TlsAcceptor};
 
 mod proxy;
 
+use crate::proxymap::{ProxyMapper, WhoIsProto};
+
 type Tracker = kameo::actor::WeakActorRef<crate::peer_tracker::PeerTracker>;
+
+/// How a serve port identifies the peer that opened a connection.
+#[derive(Clone)]
+struct Callers {
+    /// WhoIs, for the identity headers of an HTTP proxy.
+    tracker: Option<Tracker>,
+    /// Where a raw forward is registered, so its backend can ask WhoIs.
+    proxy_map: ProxyMapper,
+}
 
 /// Max concurrent in-flight connections served per bound port. Bounds the per-port spawn fan-out so
 /// a flood of accepts on one serve port cannot grow tasks (and overlay sockets) without limit;
@@ -126,6 +137,7 @@ pub struct ServeManager {
     channel: Channel,
     self_ipv4: Ipv4Addr,
     tracker: Option<Tracker>,
+    proxy_map: ProxyMapper,
 }
 
 impl ServeManager {
@@ -141,13 +153,18 @@ impl ServeManager {
             channel,
             self_ipv4,
             tracker: None,
+            proxy_map: ProxyMapper::default(),
         }
     }
 
     /// Resolve HTTP proxy callers using this device's WhoIs peer tracker. Without a tracker,
     /// the proxy still strips all incoming identity headers and leaves user identity unset.
+    ///
+    /// Also lets [`Runtime::whois`](crate::Runtime::whois) name the peer behind a connection a
+    /// [`ServeTarget::TcpForward`] port forwards, given the source address its backend sees.
     pub fn with_whois(mut self, runtime: &crate::Runtime) -> Self {
         self.tracker = Some(runtime.peer_tracker.clone());
+        self.proxy_map = runtime.proxy_map.clone();
         self
     }
 
@@ -183,10 +200,13 @@ impl ServeManager {
         for (port, rp) in resolved {
             let channel = self.channel.clone();
             let self_ipv4 = self.self_ipv4;
-            let tracker = self.tracker.clone();
+            let callers = Callers {
+                tracker: self.tracker.clone(),
+                proxy_map: self.proxy_map.clone(),
+            };
             let accept_tx = accept_tx.clone();
             let handle = tokio::spawn(async move {
-                if let Err(e) = run_port(channel, self_ipv4, port, rp, accept_tx, tracker).await {
+                if let Err(e) = run_port(channel, self_ipv4, port, rp, accept_tx, callers).await {
                     tracing::warn!(%port, error = %e, "serve listener exited");
                 }
             })
@@ -246,7 +266,7 @@ async fn run_port(
     port: u16,
     rp: ResolvedPort,
     accept_tx: mpsc::Sender<ServeAccepted>,
-    tracker: Option<Tracker>,
+    callers: Callers,
 ) -> Result<(), netstack::netcore::Error> {
     // Anti-leak: bind the OVERLAY netstack on this node's own tailnet IPv4, never a host socket.
     let listen_addr = SocketAddr::new(self_ipv4.into(), port);
@@ -264,11 +284,11 @@ async fn run_port(
         let overlay = listener.accept().await?;
 
         let rp = rp.clone();
-        let tracker = tracker.clone();
+        let callers = callers.clone();
         let accept_tx = accept_tx.clone();
         tokio::spawn(async move {
             let _permit = permit; // released when this connection finishes
-            dispatch_conn(port, overlay, rp, accept_tx, tracker).await;
+            dispatch_conn(port, overlay, rp, accept_tx, callers).await;
         });
     }
 }
@@ -280,12 +300,12 @@ async fn dispatch_conn(
     overlay: OverlayStream,
     rp: Arc<ResolvedPort>,
     accept_tx: mpsc::Sender<ServeAccepted>,
-    tracker: Option<Tracker>,
+    callers: Callers,
 ) {
     match &rp.target {
         // Raw passthrough: NO TLS. Splice the raw overlay stream to the local backend.
         ServeTarget::TcpForward { to } => {
-            forward_to_backend(port, overlay, to).await;
+            forward_to_backend(port, overlay, to, &callers.proxy_map).await;
         }
         // TLS-terminating targets: terminate TLS once, then act on the decrypted stream.
         _ => {
@@ -315,7 +335,7 @@ async fn dispatch_conn(
                     }
                 }
                 ServeTarget::Proxy { .. } | ServeTarget::Path { .. } => {
-                    let caller = proxy::Caller::lookup(src, tracker.as_ref());
+                    let caller = proxy::Caller::lookup(src, callers.tracker.as_ref());
                     serve_http(port, tls, &rp.target, caller).await;
                 }
                 ServeTarget::Text { body } => {
@@ -342,11 +362,40 @@ async fn dispatch_conn(
 
 /// Forward a RAW (non-TLS) overlay stream to a local host backend (Go `TCPForward` handler). The
 /// backend dial is a LOCAL host socket — never the forwarder egress path.
-async fn forward_to_backend(port: u16, mut overlay: OverlayStream, to: &str) {
+///
+/// The local address the backend sees is registered in `proxy_map` for as long as the splice runs,
+/// so the backend can ask WhoIs who is calling. Go registers the connections its netstack forwards
+/// to localhost (`wgengine/netstack/netstack.go:1868-1879`) and leaves the same for Serve as a
+/// TODO (`ipn/ipnlocal/serve.go:734`). As there, a connection that cannot be registered is dropped.
+async fn forward_to_backend(
+    port: u16,
+    mut overlay: OverlayStream,
+    to: &str,
+    proxy_map: &ProxyMapper,
+) {
     let mut backend = match tokio::net::TcpStream::connect(to).await {
         Ok(b) => b,
         Err(e) => {
             tracing::debug!(%port, %to, error = %e, "serve forward: backend dial failed; dropping conn");
+            return;
+        }
+    };
+    // The backend can accept, and ask who is calling, before the lines below run. Go has the same
+    // race (`wgengine/netstack/netstack.go:1858-1861`, tailscale/tailscale#1616), and WhoIs retries
+    // to cover it. Binding first would not do: the source address is known only once connected.
+    let registered = backend
+        .local_addr()
+        .map_err(|e| e.to_string())
+        .and_then(|local| {
+            proxy_map
+                .register(WhoIsProto::Tcp, local, overlay.remote_addr().ip())
+                .map_err(|e| e.to_string())
+        });
+    // Held until the splice ends, and removed before the backend socket closes.
+    let _registration = match registered {
+        Ok(registration) => registration,
+        Err(error) => {
+            tracing::warn!(%port, %to, %error, "serve forward: could not register the caller; dropping conn");
             return;
         }
     };
@@ -1585,6 +1634,113 @@ mod tests {
                 assert!(!sent.contains("Tailscale-App-Capabilities"));
             }
         }
+    }
+
+    /// The backend of a raw forward sees a connection from this host. WhoIs on that address names
+    /// the peer that opened it, for as long as it is open (Go `LocalBackend.WhoIs`,
+    /// `ipn/ipnlocal/local.go:1816-1843`).
+    #[tokio::test]
+    async fn whois_names_the_peer_behind_a_forwarded_connection() {
+        use crate::peer_tracker::{
+            PeerTracker,
+            tka_tests::{no_logout, peer_node, test_env},
+        };
+        use kameo::actor::Spawn;
+        use netstack::{HasChannel, netcore::NetstackControl};
+        use tokio::sync::watch;
+
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let tracker = PeerTracker::spawn((
+            test_env(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        // `peer_node` lives at 192.0.2.1, the address the client stack dials from.
+        let peer = peer_node("peer", [7; 32], vec![]);
+        let map = ts_control::FoldedMap {
+            peers: Arc::new([(peer.id, Arc::new(peer.clone()))].into_iter().collect()),
+            ..Default::default()
+        };
+        let opening = crate::compat::LegacyProjection::default()
+            .project(ts_control::SessionOpen::Fresh, &map);
+        tracker.ask(Arc::new(opening)).await.unwrap();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = tokio::task::JoinSet::new();
+        stacks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        stacks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        let (me, caller) = (Ipv4Addr::new(192, 0, 2, 9), Ipv4Addr::new(192, 0, 2, 1));
+        srv.set_ips([me.into()]).await.unwrap();
+        cli.set_ips([caller.into()]).await.unwrap();
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager = ServeManager::new(srv, me);
+        let _accepted = manager.set(
+            ServeState::default(),
+            BTreeMap::from([(
+                5432,
+                ResolvedPort {
+                    target: ServeTarget::TcpForward {
+                        to: backend.local_addr().unwrap().to_string(),
+                    },
+                    acceptor: None,
+                },
+            )]),
+        );
+
+        // The port binds in its own task, so the first dials may be refused.
+        let conn = tokio::time::timeout(WAIT, async {
+            for port in 40000.. {
+                if let Ok(conn) = cli
+                    .tcp_connect((caller, port).into(), (me, 5432).into())
+                    .await
+                {
+                    return conn;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            unreachable!()
+        })
+        .await
+        .expect("the serve port accepts");
+        let (mut inbound, seen) = tokio::time::timeout(WAIT, backend.accept())
+            .await
+            .expect("the forward dials its backend")
+            .unwrap();
+
+        let who = manager.proxy_map.whois(&tracker, None, seen).await.unwrap();
+        assert_eq!(who.expect("a known caller").node.stable_id, peer.stable_id);
+        let no_port = SocketAddr::new(seen.ip(), 0);
+        assert!(
+            manager
+                .proxy_map
+                .whois(&tracker, None, no_port)
+                .await
+                .unwrap()
+                .is_none(),
+            "an address without a port names no connection"
+        );
+
+        drop(conn);
+        inbound.shutdown().await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while manager
+                .proxy_map
+                .whois(&tracker, None, seen)
+                .await
+                .unwrap()
+                .is_some()
+            {}
+        })
+        .await
+        .expect("the closed connection is forgotten");
     }
 
     #[tokio::test]
