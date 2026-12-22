@@ -701,7 +701,7 @@ impl Runtime {
         #[cfg(feature = "network-monitor")]
         let netmon_supervisor = if env.network_monitor {
             Some(netmon::NetmonSupervisor::spawn(
-                netmon::NetmonSupervisorArgs::from((direct.clone(), env.clone())),
+                netmon::NetmonSupervisorArgs::from((direct.clone(), env.clone(), health.clone())),
             ))
         } else {
             None

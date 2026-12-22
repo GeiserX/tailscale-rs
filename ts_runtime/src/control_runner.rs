@@ -3405,9 +3405,6 @@ impl Message<LinkState> for ControlRunner {
 
     async fn handle(&mut self, msg: LinkState, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::debug!(up = msg.up, "host link state");
-        // Go `linkChange`: health first, then the control client (`wgengine/userspace.go:1176`,
-        // `ipn/ipnlocal/local.go:1159`).
-        self.params.health.set_any_interface_up(msg.up);
         self.client.handle().set_paused(!msg.up);
     }
 }
@@ -7345,14 +7342,6 @@ mod status_handoff_tests {
     async fn runner(
         stack: &Stack,
     ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
-        runner_with_health(stack, crate::health::HealthTracker::new()).await
-    }
-
-    /// [`runner`], reporting to `health`.
-    async fn runner_with_health(
-        stack: &Stack,
-        health: crate::health::HealthTracker,
-    ) -> (ActorRef<ControlRunner>, watch::Receiver<crate::DeviceState>) {
         let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
         let config = ts_control::Config::default();
         let registered = AsyncControlClient::unstarted_for_test(
@@ -7376,7 +7365,7 @@ mod status_handoff_tests {
                 direct: stack.direct.clone(),
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
-                health,
+                health: crate::health::HealthTracker::new(),
                 registered: Some((registered.0, registered.1, registered.2, None)),
             },
             kameo::mailbox::unbounded(),
@@ -7384,19 +7373,6 @@ mod status_handoff_tests {
         runner.wait_for_startup().await;
         assert!(runner.is_alive(), "the runner starts");
         (runner, state_rx)
-    }
-
-    /// The host's link state reaches health: all links down raises `network-status`, a link
-    /// that comes back clears it (Go `wgengine/userspace.go:1176`).
-    #[tokio::test]
-    async fn the_link_state_reaches_health() {
-        let stack = Stack::start().await;
-        let health = crate::health::HealthTracker::new();
-        let (runner, _state) = runner_with_health(&stack, health.clone()).await;
-        runner.ask(LinkState { up: false }).await.unwrap();
-        assert!(health.is_unhealthy(crate::health::codes::NETWORK_STATUS));
-        runner.ask(LinkState { up: true }).await.unwrap();
-        assert!(!health.is_unhealthy(crate::health::codes::NETWORK_STATUS));
     }
 
     #[tokio::test]
