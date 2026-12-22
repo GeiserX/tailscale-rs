@@ -40,6 +40,14 @@ pub const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// (`net/netcheck/netcheck.go:1387`).
 const PREFERRED_DERP_ABS_DIFF: Duration = Duration::from_millis(10);
 
+/// A region that sent a DERP frame within this time counts as reachable without a probe answer
+/// (`net/netcheck/netcheck.go:1388-1392`).
+pub const PREFERRED_DERP_FRAME_TIME: Duration = Duration::from_secs(8);
+
+/// With no latency data at all, the home region stays while it sent a DERP frame within this time:
+/// two DERP KeepAlive periods (`net/netcheck/netcheck.go:1393-1401`).
+pub const PREFERRED_DERP_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
 /// Retransmit spacing for initial STUN probes (`net/netcheck/netcheck.go:87`).
 const INITIAL_RETRANSMIT_DELAY: Duration = Duration::from_millis(100);
 
@@ -338,6 +346,19 @@ pub struct NetcheckClient {
     prev: Vec<(Instant, Report)>,
     last: Option<Report>,
     last_full: Option<Instant>,
+    last_derp_activity: LastDerpActivity,
+}
+
+/// Go `GetReportOpts.GetLastDERPActivity` (`net/netcheck/netcheck.go:785-806`).
+#[derive(Default)]
+struct LastDerpActivity(Option<Box<dyn Fn(RegionId) -> Option<Instant> + Send + Sync>>);
+
+impl core::fmt::Debug for LastDerpActivity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LastDerpActivity")
+            .field(&self.0.is_some())
+            .finish()
+    }
 }
 
 impl NetcheckClient {
@@ -350,6 +371,16 @@ impl NetcheckClient {
     /// (`netcheck.go:304-308`).
     pub fn make_next_report_full(&mut self) {
         self.next_full = true;
+    }
+
+    /// Give the client the time the last DERP frame arrived from a region. A home region that
+    /// still sends frames is then kept when its probe answer is lost
+    /// (`GetReportOpts.GetLastDERPActivity`, `netcheck.go:785-806`).
+    pub fn set_last_derp_activity(
+        &mut self,
+        last_heard: impl Fn(RegionId) -> Option<Instant> + Send + Sync + 'static,
+    ) {
+        self.last_derp_activity = LastDerpActivity(Some(Box::new(last_heard)));
     }
 
     /// Return the most recently produced [`Report`], if any.
@@ -421,11 +452,12 @@ impl NetcheckClient {
         let mut report = probe_once(map, config, do_full, prev_preferred).await?;
         let finish_mono = Instant::now();
         let finish_utc = Utc::now();
-        self.add_report_history_and_set_preferred_derp(
+        self.fold_report(
             &mut report,
             map,
             region_scores,
             config.force_preferred_derp,
+            Some(now_mono),
             finish_mono,
             finish_utc,
         );
@@ -435,12 +467,40 @@ impl NetcheckClient {
     /// Record `report` in rolling history, prune entries older than
     /// `FULL_REPORT_INTERVAL + REPORT_TIMEOUT`, and set `report.preferred_derp` using Go's
     /// hysteresis rules (`net/netcheck/netcheck.go:1426-1541`).
+    ///
+    /// The start of the report is not known here, so only the age of the last DERP frame (see
+    /// [`set_last_derp_activity`](Self::set_last_derp_activity)) keeps a region without a probe
+    /// answer.
     pub fn add_report_history_and_set_preferred_derp(
         &mut self,
         report: &mut Report,
         map: &DerpMap,
         region_scores: Option<&HashMap<RegionId, f64>>,
         force_preferred_derp: Option<u32>,
+        now_mono: Instant,
+        now_utc: DateTime<Utc>,
+    ) {
+        self.fold_report(
+            report,
+            map,
+            region_scores,
+            force_preferred_derp,
+            None,
+            now_mono,
+            now_utc,
+        );
+    }
+
+    /// `started` is when `report` started (Go `reportState.start`): a region that sent a DERP frame
+    /// since then is reachable.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_report(
+        &mut self,
+        report: &mut Report,
+        map: &DerpMap,
+        region_scores: Option<&HashMap<RegionId, f64>>,
+        force_preferred_derp: Option<u32>,
+        started: Option<Instant>,
         now_mono: Instant,
         now_utc: DateTime<Utc>,
     ) {
@@ -506,10 +566,28 @@ impl NetcheckClient {
             }
         }
 
-        // Stickiness check (`net/netcheck/netcheck.go:1503-1522`).
+        let last_heard = |rid: u32| -> Option<Instant> {
+            let id = RegionId(core::num::NonZeroU32::new(rid)?);
+            self.last_derp_activity.0.as_ref()?(id)
+        };
+        let heard_within = |rid: u32, window: Duration| {
+            last_heard(rid).is_some_and(|at| now_mono.saturating_duration_since(at) < window)
+        };
+        let heard_recently = |rid: u32| {
+            last_heard(rid).is_some_and(|at| started.is_some_and(|start| at > start))
+                || heard_within(rid, PREFERRED_DERP_FRAME_TIME)
+        };
+
+        // Stickiness check (`net/netcheck/netcheck.go:1487-1522`). A region without a probe answer
+        // that sent a DERP frame counts as reachable, with a latency of zero.
+        let old_region_cur_latency =
+            old_region_cur_latency.filter(|d| !d.is_zero()).or_else(|| {
+                prev_derp
+                    .is_some_and(heard_recently)
+                    .then_some(Duration::ZERO)
+            });
         if let (Some(prev), Some(old_cur)) = (prev_derp, old_region_cur_latency)
-            && report.preferred_derp != Some(prev)
-            && !old_cur.is_zero()
+            && report.preferred_derp.is_some_and(|new| new != prev)
             && (old_cur.saturating_sub(best_any) < PREFERRED_DERP_ABS_DIFF
                 || best_any > old_cur / 3 * 2)
         {
@@ -521,9 +599,16 @@ impl NetcheckClient {
             && core::num::NonZeroU32::new(forced)
                 .map(RegionId)
                 .is_some_and(|id| map.contains_key(&id))
-            && report.region_latency.contains_key(&forced)
+            && (report.region_latency.contains_key(&forced) || heard_recently(forced))
         {
             report.preferred_derp = Some(forced);
+        }
+
+        // Without any latency data, keep a home region whose connection is alive
+        // (`net/netcheck/netcheck.go:1535-1540`).
+        if report.preferred_derp.is_none() {
+            report.preferred_derp =
+                prev_derp.filter(|&prev| heard_within(prev, PREFERRED_DERP_KEEP_ALIVE_TIMEOUT));
         }
 
         // Update the stored copy with the resolved `preferred_derp`.
@@ -1227,6 +1312,110 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(r3.preferred_derp, Some(3));
+    }
+
+    /// The cases of `net/netcheck/netcheck_test.go:408-575` that use `GetLastDERPActivity`.
+    #[test]
+    fn a_region_that_still_sends_frames_stays_preferred() {
+        let map: DerpMap = [1, 2]
+            .map(|rid| {
+                make_region(
+                    rid,
+                    vec![make_server(
+                        IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                        IpUsage::Disable,
+                        Some(3478),
+                        false,
+                    )],
+                )
+            })
+            .into_iter()
+            .collect();
+        let now = Instant::now() + Duration::from_secs(1000);
+        let ago = |secs| now - Duration::from_secs(secs);
+        // Home is region 1; the next report has `latency` and the region `heard` is heard from at
+        // `at`, with `started` as the start of the report.
+        let next = |latency: &[(u32, u64)],
+                    heard: u32,
+                    at: Instant,
+                    started: Instant,
+                    forced: Option<u32>| {
+            let mut client = NetcheckClient::new();
+            client.set_last_derp_activity(move |id| (id.0.get() == heard).then_some(at));
+            let mut first = Report::default();
+            first.region_latency.insert(1, Duration::from_millis(4));
+            let utc = Utc::now();
+            client.add_report_history_and_set_preferred_derp(
+                &mut first,
+                &map,
+                None,
+                None,
+                ago(300),
+                utc,
+            );
+            assert_eq!(first.preferred_derp, Some(1));
+            let mut report = Report::default();
+            for &(rid, ms) in latency {
+                report.region_latency.insert(rid, Duration::from_millis(ms));
+            }
+            client.fold_report(&mut report, &map, None, forced, Some(started), now, utc);
+            report.preferred_derp
+        };
+
+        // Region 1 did not answer the probe, but sent a frame lately or since the report started.
+        assert_eq!(next(&[(2, 4)], 1, ago(2), ago(1), None), Some(1));
+        assert_eq!(next(&[(2, 4)], 1, ago(20), ago(30), None), Some(1));
+        // It has been silent for longer, or another region was heard.
+        assert_eq!(next(&[(2, 4)], 1, ago(20), ago(10), None), Some(2));
+        assert_eq!(next(&[(2, 4)], 2, ago(2), ago(1), None), Some(2));
+        // Nothing answered: the KeepAlive window decides.
+        assert_eq!(next(&[], 1, ago(119), ago(1), None), Some(1));
+        assert_eq!(next(&[], 1, ago(121), ago(1), None), None);
+        // A forced region is taken on its frames alone.
+        assert_eq!(next(&[(1, 4)], 2, ago(2), ago(1), Some(2)), Some(2));
+        assert_eq!(next(&[(1, 4)], 2, ago(20), ago(1), Some(2)), Some(1));
+    }
+
+    /// The start of an earlier report does not count for measurements the caller folds in itself.
+    #[tokio::test]
+    async fn an_earlier_report_start_does_not_keep_a_silent_region() {
+        let map: DerpMap = [1, 2]
+            .map(|rid| {
+                let any = IpUsage::FixedAddr(Ipv4Addr::LOCALHOST);
+                let server = make_server(any, IpUsage::Disable, Some(3478), false);
+                make_region(rid, vec![server])
+            })
+            .into_iter()
+            .collect();
+        let mut client = NetcheckClient::new();
+        let config = ReportConfig {
+            only_stun: true,
+            captive_portal_check: false,
+            ..Default::default()
+        };
+        client
+            .get_report(&DerpMap::default(), &config)
+            .await
+            .unwrap();
+
+        // Region 1 answers and sends its last frame a second later. 300 seconds on, only region 2
+        // answers.
+        let base = Instant::now();
+        let heard = base + Duration::from_secs(1);
+        client.set_last_derp_activity(move |id| (id.0.get() == 1).then_some(heard));
+        for (rid, after) in [(1, 1), (2, 300)] {
+            let mut report = Report::default();
+            report.region_latency.insert(rid, Duration::from_millis(4));
+            client.add_report_history_and_set_preferred_derp(
+                &mut report,
+                &map,
+                None,
+                None,
+                base + Duration::from_secs(after),
+                Utc::now(),
+            );
+            assert_eq!(report.preferred_derp, Some(rid));
+        }
     }
 
     #[test]

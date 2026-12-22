@@ -112,12 +112,12 @@ pub struct ControlRunner {
     /// time the DERP-latency measurer reports in. The facade reads this for `Device::netcheck` (the
     /// daemon's `tnet netcheck`). Empty until the first measurement.
     netcheck: watch::Sender<crate::status::NetcheckReport>,
-    /// The DERP home region currently selected, with the latency measured for it at selection time.
+    /// The DERP home region currently selected.
     /// `None` until the first home region is chosen. Used to apply selection **hysteresis** (Go
     /// `netcheck.addReportHistoryAndSetPreferredDERP`): the home region is only switched when a new
     /// region is *meaningfully* lower-latency than the current one, so jitter between near-equal
     /// regions does not flap the home relay (which would cause repeated reconnects + brief loss).
-    home_region: Option<(ts_derp::RegionId, core::time::Duration)>,
+    home_region: Option<ts_derp::RegionId>,
     /// Rolling history of per-cycle DERP-latency reports within the last [`DERP_HISTORY_MAX_AGE`]
     /// (Go `netcheck` `maxAge`), each stamped with its arrival `Instant`. This is Go's one
     /// `netcheck.Client.prev` history and, like it, has two readers:
@@ -3759,33 +3759,34 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
     async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
         let measurements = msg.measurement.as_ref().clone();
 
-        if measurements.is_empty() {
-            self.netcheck
-                .send_replace(crate::status::NetcheckReport::from_region_results(
-                    &measurements,
-                ));
-            tracing::debug!("derp latency measurements empty");
-            return;
-        };
-
         // Record this cycle into the rolling history and evict reports older than the smoothing
         // window, then compute each region's `bestRecent` (5-min min). `Instant::now()` is the
         // arrival stamp; `best_recent` takes it as a param so the decision stays unit-testable.
         let now = Instant::now();
-        self.derp_report_history
-            .push((now, msg.measurement.clone()));
+        if !measurements.is_empty() {
+            self.derp_report_history
+                .push((now, msg.measurement.clone()));
+        }
         self.derp_report_history
             .retain(|(stamp, _)| now.saturating_duration_since(*stamp) <= DERP_HISTORY_MAX_AGE);
         let best_recent = best_recent(&self.derp_report_history, now, DERP_HISTORY_MAX_AGE);
 
+        let current = self.home_region;
+        let silent_for = current
+            .and_then(|id| self.params.env.derp_activity.last_heard(id))
+            .map(|heard| now.saturating_duration_since(heard));
         let selected = publish_home_report(
             &self.netcheck,
-            self.home_region.map(|(id, _)| id),
+            current,
+            silent_for,
             &measurements,
             &best_recent,
             self.map_hold.derp_map.as_deref(),
         );
-        let (selected_id, selected_latency) = (selected.id, selected.latency);
+        let Some(selected_id) = selected.filter(|_| !measurements.is_empty()) else {
+            tracing::debug!("derp latency measurements empty");
+            return;
+        };
 
         let iter = measurements.iter().map(|result| {
             (
@@ -3794,12 +3795,12 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
             )
         });
 
-        if self.home_region.map(|(id, _)| id) != Some(selected_id) {
+        if current != Some(selected_id) {
             tracing::debug!(selected_region_id = ?selected_id, "updating home region");
         }
         // The home region the relay uses, which a cold start may have restored from the cache.
         let previous_home = *self.params.home_region.borrow();
-        self.home_region = Some((selected_id, selected_latency));
+        self.home_region = Some(selected_id);
         // Without a live map poll, keep the home region the relay has: peers could not learn of a
         // new one (Go `maybeSetNearestDERP`, which a cached home region relies on).
         let home = relay_home(selected_id, previous_home, self.client.is_connected());
@@ -3905,18 +3906,24 @@ fn best_recent(
 }
 
 /// Commit the netcheck decision before applying the separate disconnected relay hold.
-/// Control and the latency history always receive unweighted samples.
-fn publish_home_report<'a>(
+/// Control and the latency history always receive unweighted samples. `silent_for` is the time
+/// since the current home region last sent a DERP frame.
+fn publish_home_report(
     watch: &watch::Sender<crate::status::NetcheckReport>,
     current: Option<ts_derp::RegionId>,
-    measurements: &'a [ts_netcheck::RegionResult],
+    silent_for: Option<Duration>,
+    measurements: &[ts_netcheck::RegionResult],
     best_recent: &HashMap<ts_derp::RegionId, Duration>,
     map: Option<&ts_control::FoldedDerpMap>,
-) -> &'a ts_netcheck::RegionResult {
-    let (selected, report) =
+) -> Option<ts_derp::RegionId> {
+    let (selected, mut report) =
         crate::status::NetcheckReport::select_home(current, measurements, best_recent, map);
+    let kept = current
+        .filter(|&id| crate::derp_latency::keeps_unprobed_home(id, silent_for, measurements, map));
+    let home = kept.or(selected.map(|m| m.id));
+    report.preferred_derp = home.map(|id| id.0.get());
     watch.send_replace(report);
-    selected.expect("non-empty measurements always yield a selection")
+    home
 }
 
 #[cfg(test)]
@@ -4872,12 +4879,47 @@ mod home_region_hysteresis_tests {
     fn runner_reports_the_home_it_keeps_after_a_second_cycle() {
         let (tx, rx) = tokio::sync::watch::channel(crate::status::NetcheckReport::default());
         let first = [region(1, 4), region(2, 5)];
-        let home = super::publish_home_report(&tx, None, &first, &HashMap::new(), None);
+        let home = super::publish_home_report(&tx, None, None, &first, &HashMap::new(), None);
         let second = [region(2, 1), region(1, 4)];
-        let choice = super::publish_home_report(&tx, Some(home.id), &second, &HashMap::new(), None);
-        assert_eq!(choice.id, rid(1));
+        let choice = super::publish_home_report(&tx, home, None, &second, &HashMap::new(), None);
+        assert_eq!(choice, Some(rid(1)));
         assert_eq!(rx.borrow().preferred_derp, Some(1));
         assert_eq!(rx.borrow().region_latencies[0].region_id, 2);
+    }
+
+    /// A lost probe answer does not move the home region while its DERP connection is alive.
+    #[test]
+    fn a_home_that_still_sends_frames_is_kept_without_a_measurement() {
+        let map = ts_control::FoldedMap::default()
+            .with_response(
+                br#"{"DERPMap":{"Regions":{
+                    "1":{"RegionID":1,"RegionCode":"a","RegionName":"A","Nodes":[]},
+                    "2":{"RegionID":2,"RegionCode":"b","RegionName":"B","Nodes":[]}}}}"#,
+            )
+            .unwrap();
+        let other = [region(2, 4)];
+        let choose = |home, silent: Option<u64>, measured: &[RegionResult]| {
+            let (tx, rx) = tokio::sync::watch::channel(Default::default());
+            let choice = super::publish_home_report(
+                &tx,
+                Some(rid(home)),
+                silent.map(Duration::from_secs),
+                measured,
+                &HashMap::new(),
+                map.derp_map.as_deref(),
+            );
+            assert_eq!(rx.borrow().preferred_derp, choice.map(|id| id.0.get()));
+            choice.map(|id| id.0.get())
+        };
+        assert_eq!(choose(1, Some(7), &other), Some(1));
+        assert_eq!(choose(1, Some(8), &other), Some(2));
+        assert_eq!(choose(1, None, &other), Some(2));
+        // Nothing answered: two KeepAlive periods.
+        assert_eq!(choose(1, Some(119), &[]), Some(1));
+        assert_eq!(choose(1, Some(120), &[]), None);
+        // The region left the map.
+        assert_eq!(choose(3, Some(1), &other), Some(2));
+        assert_eq!(choose(3, Some(1), &[]), None);
     }
 
     /// Empty measurements yield no selection.
