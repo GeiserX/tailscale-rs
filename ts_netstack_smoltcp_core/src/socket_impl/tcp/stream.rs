@@ -152,6 +152,7 @@ impl Netstack {
 
                 let handle = self.add_socket(sock);
                 self.register_tcp_binding(handle, TcpBinding::new(local_endpoint, None));
+                self.open_tcp_flow(handle, local_endpoint, remote_endpoint);
                 self.connecting_tcp_sockets.insert(handle);
                 if let TcpStreamCommand::ConnectPending { state, .. } = cmd {
                     self.pending_tcp_connects.insert(handle, state);

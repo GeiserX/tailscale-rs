@@ -8,9 +8,12 @@ use smoltcp::{
     wire::{IpListenEndpoint, IpVersion},
 };
 
-use crate::command::{
-    Error, Response,
-    udp::{Command as UdpCommand, Response as UdpResponse},
+use crate::{
+    Endpoint, EndpointChange,
+    command::{
+        Error, Response,
+        udp::{Command as UdpCommand, Response as UdpResponse},
+    },
 };
 
 // Use the same dynamic port range as Device::tcp_connect, with independent UDP ownership.
@@ -92,6 +95,11 @@ impl crate::Netstack {
         }
         let handle = self.add_socket(sock);
         self.udp_bindings.insert((endpoint.port(), addr));
+        let bound = Endpoint::Udp {
+            addr,
+            port: endpoint.port(),
+        };
+        self.report_endpoint(bound, EndpointChange::Opened);
         if let Some(state) = pending {
             self.pending_udp_binds.insert(handle, state);
         }

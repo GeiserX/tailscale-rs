@@ -138,6 +138,14 @@ impl<D> Netstack<D> {
         self.core.set_ingress_budget(budget);
     }
 
+    /// Report each endpoint that opens or closes; see [`CoreStack::observe_endpoints`].
+    pub fn observe_endpoints(
+        &mut self,
+        observer: impl Fn(netcore::Endpoint, netcore::EndpointChange) + Send + Sync + 'static,
+    ) {
+        self.core.observe_endpoints(observer);
+    }
+
     /// Construct a new netstack with the given device and configuration.
     ///
     /// Uses [`std::time::Instant`] as a clock.
