@@ -1729,6 +1729,33 @@ impl DataPlane {
         from: Option<PeerId>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
+        self.process_inbound_reporting(from, packets, false).0
+    }
+
+    /// Processes WireGuard packets the underlay could not attribute to any peer, and reports the
+    /// peers whose packets in the batch authenticated: those that decrypted transport data or
+    /// completed a session with it.
+    ///
+    /// This is Go's `lazyEndpoint`: magicsock hands a packet from an unknown source to WireGuard,
+    /// and learns the source for a peer only once a packet from it decrypts as that peer
+    /// (`wgengine/magicsock/magicsock.go:1998-2003,4730-4756`, called from wireguard-go
+    /// `device/receive.go:500-501`). The caller learns the source only when exactly one peer is
+    /// reported.
+    pub fn process_unattributed(
+        &mut self,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> (InboundResult, Vec<PeerId>) {
+        self.process_inbound_reporting(None, packets, true)
+    }
+
+    /// The inbound step, also returning the authenticated peers when `report` is set (only the
+    /// unattributed path needs them, so the hot path allocates nothing for it).
+    fn process_inbound_reporting(
+        &mut self,
+        from: Option<PeerId>,
+        packets: impl IntoIterator<Item = PacketMut>,
+        report: bool,
+    ) -> (InboundResult, Vec<PeerId>) {
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
@@ -1736,6 +1763,18 @@ impl DataPlane {
         } = self
             .wireguard
             .recv_from(from.map(|p| ts_tunnel::PeerId(p.0)), packets);
+
+        let mut authenticated = Vec::new();
+        if report {
+            authenticated.extend(
+                to_local
+                    .keys()
+                    .chain(&sessions_established)
+                    .map(|p| PeerId(p.0)),
+            );
+            authenticated.sort_unstable();
+            authenticated.dedup();
+        }
 
         if let Some(hook) = &self.capture {
             for packets in to_local.values() {
@@ -1894,12 +1933,15 @@ impl DataPlane {
             prev.cancel();
         }
 
-        InboundResult {
-            to_local,
-            to_peers,
-            learned_disco_keys: harvest.learned_disco_keys,
-            rejected_flows: harvest.rejected_flows,
-        }
+        (
+            InboundResult {
+                to_local,
+                to_peers,
+                learned_disco_keys: harvest.learned_disco_keys,
+                rejected_flows: harvest.rejected_flows,
+            },
+            authenticated,
+        )
     }
 
     /// Route encrypted packets to their underlay transports, copy each retried handshake to its
@@ -6005,6 +6047,56 @@ mod tests {
                     .filter(move |p| t == DERP || p.as_ref().len() <= limit)
             })
             .collect()
+    }
+
+    /// Go's `lazyEndpoint` (`magicsock.go:4730-4756`): transport data from a source no peer owns
+    /// is decrypted anyway, and the peer it authenticates as is reported so the caller can learn
+    /// the source. An authenticated keepalive reports its peer too, as wireguard-go calls
+    /// `FromPeer` for any packet that decrypted (`device/receive.go:484-507`). A forged tag on a
+    /// live session, a replayed counter and bytes that decrypt as nobody report nobody.
+    #[test]
+    fn unattributed_data_reports_the_peer_it_authenticates_as() {
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let init = a
+            .process_outbound(vec![mirror_test_datagram(b_addr)])
+            .to_peers;
+        let resp = b.process_inbound(init.into_values().flatten()).to_peers;
+        let data = a.process_inbound(resp.into_values().flatten()).to_peers;
+        let data: Vec<_> = data
+            .into_iter()
+            .filter(|((t, _), _)| *t == DIRECT)
+            .flat_map(|(_, p)| p)
+            .collect();
+        assert!(!data.is_empty());
+        let copy = |p: &PacketMut| PacketMut::from(p.as_ref().to_vec());
+        let replay: Vec<_> = data.iter().map(copy).collect();
+        let mut forged = copy(&data[0]);
+        let last = forged.as_ref().len() - 1;
+        forged.as_mut()[last] ^= 1;
+
+        let (_, peers) = b.process_unattributed(vec![forged]);
+        assert!(peers.is_empty(), "a forged tag on the live session");
+        let (_, peers) = b.process_unattributed(data);
+        assert_eq!(peers, vec![PeerId(1)]);
+        let (_, peers) = b.process_unattributed(replay);
+        assert!(peers.is_empty(), "a replayed counter");
+
+        // B received data and sent none, so it owes A a keepalive.
+        let keepalive: Vec<_> = b
+            .process_events_at(Instant::now() + core::time::Duration::from_secs(11))
+            .to_peers
+            .into_values()
+            .flatten()
+            .filter(|p| p.as_ref().len() == 32 && p.as_ref()[0] == 4)
+            .collect();
+        assert!(!keepalive.is_empty(), "B sends a keepalive");
+        let (_, peers) = a.process_unattributed(keepalive);
+        assert_eq!(peers, vec![PeerId(1)], "an authenticated keepalive");
+
+        let mut junk = vec![4u8, 0, 0, 0];
+        junk.extend([0xAA; 60]);
+        let (_, peers) = b.process_unattributed(vec![PacketMut::from(junk)]);
+        assert!(peers.is_empty());
     }
 
     /// A peer whose direct path lapsed but kept its address is routed over DERP, and every packet
