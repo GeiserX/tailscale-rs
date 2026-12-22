@@ -277,7 +277,7 @@ pub struct Device {
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
     /// ingress sink stay alive until the receiver closes, a new listener replaces it or
     /// the `Device` drops. `None` until the first `listen_funnel`.
-    funnel: std::sync::Mutex<Option<ts_runtime::funnel::FunnelManager>>,
+    funnel: ts_runtime::funnel::FunnelSlot,
 }
 
 /// Map a [`ts_runtime::taildrop::TaildropError`] to the device-facing [`Error`]. `Error` is a
@@ -477,7 +477,7 @@ impl Device {
             channel,
             enable_ipv6: config.enable_ipv6,
             serve: std::sync::Mutex::new(None),
-            funnel: std::sync::Mutex::new(None),
+            funnel: Default::default(),
         })
     }
 
@@ -2313,6 +2313,15 @@ impl Device {
     /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
     /// down); dropping the `Device` tears it down too.
     ///
+    /// **Tailnet connections too.** Unless `opts.funnel_only` is set, this also binds `cfg.port` on
+    /// the tailnet (every tailnet address, like a bare `":port"` listen) and delivers those
+    /// connections, TLS-terminated with the same certificate, over the same receiver; their
+    /// [`target`](ts_runtime::funnel::FunnelAccepted::target) is the local overlay address and
+    /// [`src`](ts_runtime::funnel::FunnelAccepted::src) the peer's (Go `ListenFunnel` listens with
+    /// `listenOnBoth` unless `FunnelOnly`). A port already bound by another listener fails with
+    /// [`ts_control::FunnelError::Listen`]. In TUN transport mode the host stack owns tailnet
+    /// sockets, so only public ingress is served.
+    ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
     /// When the pump observes the close it removes the `/v0/ingress` route and clears
     /// `HostInfo.IngressEnabled` for the next Hostinfo update to control. Calling
@@ -2338,26 +2347,33 @@ impl Device {
             .await
             .map_err(ts_control::FunnelError::Cert)?;
 
-        // `opts.funnel_only` (reject tailnet-internal connections) is accepted for surface stability;
-        // the ingress data path only ever carries relay-delivered public traffic, so there is no
-        // tailnet-internal leg on this listener to reject. Documented as a no-op here for now.
-        let _ = opts;
-
-        // Serialize publication and manager replacement. Otherwise concurrent listens could
-        // publish A then B, store B then A, and drop B while its sink is the current one.
-        // Take the manager lock before the ingress slot and drop the old manager outside both.
-        let (old, receiver) = {
-            let mut held = self.funnel.lock().unwrap_or_else(|e| e.into_inner());
-            let (manager, receiver) = ts_runtime::funnel::FunnelManager::advertise(
-                acceptor,
-                self.runtime.funnel_ingress_slot(),
-                self.runtime.ingress_active_flag(),
-            );
-            (held.replace(manager), receiver)
-        };
-        drop(old);
-
-        Ok(receiver)
+        // Without `funnel_only` the listener also serves the tailnet (Go `listenOnBoth`,
+        // `tsnet/tsnet.go:1605-1615`), bound on the wildcard as `listen` does for a bare
+        // `":port"`. A port held by anything else fails like Go's `listener already open`
+        // (`tsnet/tsnet.go:2239-2242`), and leaves the current Funnel listener serving.
+        // In TUN mode the host stack owns tailnet sockets, so only the public leg is served here.
+        let tailnet = (!opts.funnel_only && self.channel.is_some()).then(|| {
+            let port = cfg.port;
+            let bind = async move || {
+                let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+                self.tcp_listen(any)
+                    .await
+                    .map_err(|e| ts_control::FunnelError::Listen {
+                        port,
+                        detail: e.to_string(),
+                    })
+            };
+            (port, bind)
+        });
+        self.funnel
+            .listen(tailnet, || {
+                ts_runtime::funnel::FunnelManager::advertise(
+                    acceptor,
+                    self.runtime.funnel_ingress_slot(),
+                    self.runtime.ingress_active_flag(),
+                )
+            })
+            .await
     }
 
     /// Host a Tailscale **VIP service** (`svc:<label>`) by binding an overlay listener on the
