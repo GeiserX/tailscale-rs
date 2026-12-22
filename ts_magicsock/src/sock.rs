@@ -29,6 +29,7 @@ use crate::{
     reflexive::{ReflexiveSet, ReflexiveSource},
     relay::{HandshakeState, PathKey, RelayPaths, RelayServerEndpoint},
     relay_manager::{PeerPathState, RelayManager, RelayServer},
+    relay_server::unmap_socket_addr,
 };
 
 /// Maximum UDP datagram we will read while peer path MTU discovery is off. Tailscale uses 1280-byte
@@ -239,6 +240,29 @@ type DuePing = (DiscoPublicKey, SocketAddr, disco::TxId, Option<u16>);
 struct BoundSocket {
     udp: Arc<UdpSocket>,
     generation: u64,
+    /// Whether this is an IPv6 socket, which also carries IPv4.
+    ipv6: bool,
+}
+
+impl BoundSocket {
+    /// Send one datagram to `to`. Every datagram of the underlay socket leaves here, except those
+    /// of a socket [connected](crate::connected) to its peer.
+    async fn send_to(&self, datagram: &[u8], to: SocketAddr) -> std::io::Result<()> {
+        let to = socket_destination(self.ipv6, to);
+        self.udp.send_to(datagram, to).await.map(drop)
+    }
+}
+
+/// `to` in the form that a socket takes: an IPv6 socket on macOS or Windows refuses a plain IPv4
+/// address with `EINVAL`, and Linux takes both forms. Go's `net` package maps it the same way for
+/// an IPv6 socket (`addrPortToSockaddrInet6`, `net/ipsock_posix.go`).
+pub(crate) fn socket_destination(ipv6_socket: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if ipv6_socket => {
+            SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port()))
+        }
+        _ => to,
+    }
 }
 
 /// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
@@ -877,6 +901,7 @@ impl MagicSock {
             sock: tokio::sync::watch::Sender::new(Some(BoundSocket {
                 udp: Arc::new(sock),
                 generation: 1,
+                ipv6: bound_addr.is_ipv6(),
             })),
             sock_gen: std::sync::atomic::AtomicU64::new(1),
             rebind_wanted: tokio::sync::watch::Sender::new(None),
@@ -1081,10 +1106,7 @@ impl MagicSock {
             self.note_write_error(&err, generation);
             return Err(Error::Io(err));
         }
-        let BoundSocket {
-            udp: sock,
-            generation,
-        } = self.sock_with_gen().await;
+        let sock = self.sock_with_gen().await;
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
@@ -1106,13 +1128,14 @@ impl MagicSock {
             }
         }
         if let Err(e) = sock.send_to(buf, addr).await {
+            let generation = sock.generation;
             // Release our Arc clone of the failed socket before signaling a rebind so
             // `rebind`'s `wait_for_release` never blocks on this send.
             drop(sock);
             self.note_write_error(&e, generation);
             return Err(e.into());
         }
-        self.note_shared_sent(addr, buf.len(), &sock);
+        self.note_shared_sent(addr, buf.len(), &sock.udp);
         Ok(true)
     }
 
@@ -1250,10 +1273,12 @@ impl MagicSock {
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
         }
+        let ipv6 = self.sends_ipv6();
         let next_gen = self.sock_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.sock.send_replace(Some(BoundSocket {
             udp: Arc::new(new_sock),
             generation: next_gen,
+            ipv6,
         }));
         // Connected sockets were bound to the old socket's address; start over.
         lock(&self.connected).clear();
@@ -3248,6 +3273,10 @@ impl MagicSock {
     /// port be bound again), the caller loops, and the next call waits for the new socket to be
     /// published and then on it. The socket is read through the same receiver the select watches,
     /// so a rebind that lands between the read and the select is a wake-up, never missed.
+    ///
+    /// The source of an IPv4 datagram on an IPv6 socket is IPv4-mapped. It becomes a plain address
+    /// here, at the read, because paths, relays and trust are keyed by plain addresses (Go
+    /// `RebindingUDPConn.ReadBatch`, `wgengine/magicsock/rebinding_conn.go:175`).
     async fn fill_receive(&self, state: &mut ReceiveState) -> Result<(), Error> {
         if !state.pending.is_empty() {
             return Ok(());
@@ -3256,6 +3285,7 @@ impl MagicSock {
         let BoundSocket {
             udp: sock,
             generation,
+            ..
         } = Self::bound_socket(&mut rebound).await;
         // Read after the subscription: a later change of the size wakes the select below.
         let recv_len = self.recv_len();
@@ -3263,7 +3293,12 @@ impl MagicSock {
             receiver.resize(recv_len);
             let (batch, shared) = tokio::select! {
                 r = receiver.recv(&sock, None) => match r {
-                    Ok(batch) => (crate::receive_batch::Received::Batch(batch), true),
+                    Ok(mut batch) => {
+                        for (_, from) in &mut batch {
+                            *from = unmap_socket_addr(*from);
+                        }
+                        (crate::receive_batch::Received::Batch(batch), true)
+                    }
                     Err(e) => {
                         drop(sock);
                         self.note_read_error(&e, generation);
@@ -3283,7 +3318,10 @@ impl MagicSock {
             crate::receive_batch::resize(buf, recv_len);
             let (batch, shared) = tokio::select! {
                 r = sock.recv_from(buf) => match r {
-                    Ok((n, from)) => (crate::receive_batch::Received::One((PacketMut::from(&buf[..n]), from)), true),
+                    Ok((n, from)) => {
+                        let datagram = (PacketMut::from(&buf[..n]), unmap_socket_addr(from));
+                        (crate::receive_batch::Received::One(datagram), true)
+                    }
                     Err(e) => {
                         drop(sock);
                         self.note_read_error(&e, generation);
@@ -4749,17 +4787,14 @@ impl MagicSock {
         }
 
         let req = crate::stun::encode_binding_request(tx_id);
-        let BoundSocket {
-            udp: sock,
-            generation,
-        } = self.sock_with_gen().await;
+        let sock = self.sock_with_gen().await;
         #[cfg(any(test, feature = "test-util"))]
         let injected = lock(&self.injected_write_error).map(std::io::Error::from);
         #[cfg(not(any(test, feature = "test-util")))]
         let injected: Option<std::io::Error> = None;
         let sent = match injected {
             Some(err) => Err(err),
-            None => sock.send_to(&req, server).await.map(drop),
+            None => sock.send_to(&req, server).await,
         };
         if let Err(e) = sent {
             // A write error that a rebind heals takes the same recovery path as the disco and
@@ -4768,6 +4803,7 @@ impl MagicSock {
             // (`sendUDPNetcheck`, `:1706-1718`) skips it, but on an idle node a STUN probe can be
             // the only write that sees the dead socket, so recovering here loses nothing and the
             // rebind stays throttled. Drop our socket clone first so the rebind never waits on it.
+            let generation = sock.generation;
             drop(sock);
             lock(&self.stun_in_flight).remove(&tx_id);
             self.note_write_error(&e, generation);
@@ -4796,17 +4832,9 @@ impl MagicSock {
         if server.is_ipv6() && !self.sends_ipv6() {
             return Err(Error::Io(std::io::ErrorKind::Unsupported.into()));
         }
-        let BoundSocket { udp, generation } = self.sock_with_gen().await;
-        // An IPv6 socket takes only IPv6 addresses on some platforms (macOS), so give an IPv4
-        // server in its mapped form.
-        let server = match server.ip() {
-            core::net::IpAddr::V4(ip) if udp.local_addr()?.is_ipv6() => {
-                SocketAddr::from((ip.to_ipv6_mapped(), server.port()))
-            }
-            _ => server,
-        };
-        self.expect_netcheck_reply(tx_id, generation, Box::new(on_reply))?;
-        if let Err(e) = udp.send_to(request, server).await {
+        let sock = self.sock_with_gen().await;
+        self.expect_netcheck_reply(tx_id, sock.generation, Box::new(on_reply))?;
+        if let Err(e) = sock.send_to(request, server).await {
             self.netcheck.forget(&tx_id);
             return Err(e.into());
         }
@@ -12504,6 +12532,174 @@ mod tests {
     use crate::stun::test_support::{
         encode_success_ipv4 as stun_success_v4, encode_success_ipv6 as stun_success_v6,
     };
+
+    /// What a socket has received within a short time, without the sources.
+    async fn arrived(sink: &UdpSocket) -> Option<Vec<u8>> {
+        let mut buf = vec![0; 2048];
+        let received = tokio::time::timeout(Duration::from_millis(500), sink.recv(&mut buf));
+        let len = received.await.ok()?.unwrap();
+        buf.truncate(len);
+        Some(buf)
+    }
+
+    async fn dual_stack_sock(
+        disco: &DiscoPrivateKey,
+        settings: crate::connected::Settings,
+    ) -> MagicSock {
+        let node_key = ts_keys::NodePrivateKey::random().public_key();
+        let bind = "[::]:0".parse().unwrap();
+        MagicSock::bind_with(bind, disco.clone(), node_key, settings)
+            .await
+            .expect("this test needs a host with IPv6")
+            .with_enable_ipv6(true)
+            .with_binding_verifier(allow_all())
+    }
+
+    /// An IPv6 socket refuses a plain IPv4 destination on macOS and Windows. Every kind of send
+    /// must reach an IPv4 peer from the dual-stack socket.
+    #[tokio::test]
+    async fn a_dual_stack_socket_reaches_an_ipv4_peer_with_every_kind_of_send() {
+        let sock = dual_stack_sock(&DiscoPrivateKey::random(), Default::default()).await;
+        let sink = UdpSocket::bind(localhost()).await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        let (direct, relayed) = (
+            DiscoPrivateKey::random().public_key(),
+            DiscoPrivateKey::random().public_key(),
+        );
+        let mut failed = Vec::new();
+        let mut check = async |what: &str, sent: Result<(), Error>, datagrams: usize| {
+            let mut got = 0;
+            while got < datagrams && arrived(&sink).await.is_some() {
+                got += 1;
+            }
+            if sent.is_err() || got != datagrams {
+                failed.push(format!("{what}: {sent:?}, {got} of {datagrams} arrived"));
+            }
+        };
+
+        sock.add_peer_endpoints_unfiltered(direct, [addr]);
+        let sent = sock.send_pings_to_peer_now(&direct).await.map(drop);
+        check("discovery ping", sent, 1).await;
+        sock.confirm_direct_path_for_test(direct, addr);
+        let sent = sock.send_wireguard(&direct, b"one").await;
+        check("WireGuard packet", sent, 1).await;
+        let sent = sock.send_wireguard_batch(&direct, &[b"one", b"two"]).await;
+        check("WireGuard batch", sent, 2).await;
+        sock.confirm_relay_path_for_test(relayed, addr, 7);
+        let sent = sock.send_wireguard_batch(&relayed, &[b"one", b"two"]).await;
+        check("peer relay batch", sent, 2).await;
+        check("STUN", sock.send_stun_request(addr).await, 1).await;
+        let sent = sock.send_netcheck_probe([1; 12], b"probe", addr, |_| {});
+        check("netcheck probe", sent.await, 1).await;
+        sock.rebind().await.unwrap();
+        let sent = sock.send_stun_request(addr).await;
+        check("STUN after a rebind", sent, 1).await;
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The same for a socket connected to the peer, one packet at a time and in one kernel batch.
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn a_dual_stack_socket_connects_to_an_ipv4_peer() {
+        for batched_io in [false, true] {
+            let settings = crate::connected::Settings {
+                connected_sockets: true,
+                dont_fragment: true,
+                batched_io,
+            };
+            let sock = dual_stack_sock(&DiscoPrivateKey::random(), settings).await;
+            let sink = UdpSocket::bind(localhost()).await.unwrap();
+            let addr = sink.local_addr().unwrap();
+            let peer = DiscoPrivateKey::random().public_key();
+            sock.confirm_direct_path_for_test(peer, addr);
+            let shared = sock.sock().await;
+            let connected = {
+                let mut c = lock(&sock.connected);
+                let enough = crate::connected::CONNECT_AFTER_BYTES as usize;
+                c.note_sent(addr, enough, &shared);
+                c.socket_for(addr).expect("a socket connected to the peer")
+            };
+            assert!(connected.peer_addr().unwrap().ip().to_canonical().is_ipv4());
+            sock.send_wireguard_batch(&peer, &[b"one", b"two"])
+                .await
+                .unwrap();
+            assert_eq!(arrived(&sink).await.as_deref(), Some(&b"one"[..]));
+            assert_eq!(arrived(&sink).await.as_deref(), Some(&b"two"[..]));
+
+            // The answer comes through the connected socket, from the plain address.
+            sink.send_to(b"reply", shared_v4(&sock)).await.unwrap();
+            let data = tokio::time::timeout(Duration::from_secs(2), sock.recv_data())
+                .await
+                .expect("the reply arrives")
+                .unwrap()
+                .unwrap();
+            assert_eq!((data.from_disco, data.from_addr), (peer, addr));
+        }
+    }
+
+    /// The loopback IPv4 address of a dual-stack socket.
+    fn shared_v4(sock: &MagicSock) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, sock.local_addr().unwrap().port()))
+    }
+
+    /// The kernel gives the source of an IPv4 datagram on a dual-stack socket in IPv4-mapped form.
+    /// Paths, relay endpoints and trust are keyed by the plain address.
+    #[tokio::test]
+    async fn a_dual_stack_socket_reports_ipv4_sources_as_plain() {
+        let mut failed = Vec::new();
+        for batched in [false, true] {
+            let disco = DiscoPrivateKey::random();
+            let sock = dual_stack_sock(&disco, Default::default()).await;
+            sock.connected_rx.lock().await.receiver =
+                batched.then(|| crate::receive_batch::Receiver::new(RECV_BUF));
+            let peer = UdpSocket::bind(localhost()).await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            let to = shared_v4(&sock);
+            let receive = async || {
+                let data = tokio::time::timeout(Duration::from_millis(500), sock.recv_data());
+                let data = data.await.ok()?.unwrap().unwrap();
+                Some((data.from_disco, data.from_addr))
+            };
+
+            let direct = DiscoPrivateKey::random().public_key();
+            sock.confirm_direct_path_for_test(direct, addr);
+            peer.send_to(b"data", to).await.unwrap();
+            let got = receive().await;
+            if got != Some((direct, addr)) {
+                failed.push(format!("batched {batched}, direct data: {got:?}"));
+            }
+
+            // A relay sends what it forwards with a Geneve header.
+            let relayed = DiscoPrivateKey::random().public_key();
+            sock.confirm_relay_path_for_test(relayed, addr, 7);
+            sock.send_wireguard(&relayed, b"data").await.ok();
+            let frame = disco::geneve_encap_wireguard(7, b"data");
+            peer.send_to(&frame, to).await.unwrap();
+            let got = receive().await;
+            if got != Some((relayed, addr)) {
+                failed.push(format!("batched {batched}, relayed data: {got:?}"));
+            }
+
+            // The source of a ping becomes a candidate unless the address filter refuses it. The
+            // filter refuses loopback, and must recognize it.
+            let pinger = DiscoPrivateKey::random();
+            let node_key = ts_keys::NodePrivateKey::random().public_key();
+            let ping = disco::seal_ping(&pinger, node_key, &disco.public_key(), [2; 12]).unwrap();
+            peer.send_to(&ping, to).await.unwrap();
+            peer.send_to(b"data", to).await.unwrap();
+            receive().await.expect("the data after the ping");
+            let learned = lock(&sock.paths)
+                .get(&pinger.public_key())
+                .map(|path| path.candidate_addrs())
+                .unwrap_or_default();
+            if !learned.is_empty() {
+                failed.push(format!(
+                    "batched {batched}, candidates from a ping: {learned:?}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 
     /// A netcheck probe leaves from the socket that carries WireGuard, also to an IPv4 server from
     /// a dual-stack socket. Its reply goes to netcheck alone, and the sweep's reply to the sweep.

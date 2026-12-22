@@ -257,7 +257,7 @@ pub(crate) fn short_disco_string(key: &DiscoPublicKey) -> String {
 
 /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4, matching Go's
 /// `netaddr.Unmap` (`net/udprelay/server.go:548`).
-fn unmap_socket_addr(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn unmap_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
             Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),

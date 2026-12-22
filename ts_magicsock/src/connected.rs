@@ -369,7 +369,7 @@ impl Drop for ConnectedSockets {
 /// Bind a reuse-port socket to the shared socket's `local` address and connect it to `remote`.
 fn open(local: SocketAddr, remote: SocketAddr, dont_fragment: bool) -> std::io::Result<UdpSocket> {
     let s = reuse_port_socket(local)?;
-    s.connect(&remote.into())?;
+    s.connect(&crate::sock::socket_destination(local.is_ipv6(), remote).into())?;
     if dont_fragment {
         crate::peer_mtu::set_dont_fragment((&s).into(), local.is_ipv6(), true)?;
     }
