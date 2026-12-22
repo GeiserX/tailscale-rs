@@ -30,6 +30,7 @@ use smoltcp::{
 mod command;
 mod config;
 pub mod experiment;
+mod own_echo;
 mod pipe;
 pub mod pipeline_metrics;
 mod registry;
@@ -45,6 +46,7 @@ pub use command::{
     raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
 pub use config::Config;
+use own_echo::OwnEchoOnly;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
 use registry::{RegisteredSocket, SocketEntry, SocketKind, TcpBinding};
@@ -603,6 +605,7 @@ impl Netstack {
         let mut changed = false;
 
         self.pump_waiters();
+        let own = self.own_addresses();
 
         'outer: loop {
             let mut changed_this_iter = false;
@@ -610,6 +613,7 @@ impl Netstack {
             let span_ingress = tracing::trace_span!("ingress");
 
             span_ingress.in_scope(|| {
+                let dev = &mut OwnEchoOnly { dev, own: &own };
                 loop {
                     match self
                         .iface
@@ -670,6 +674,13 @@ impl Netstack {
         changed || reclaimed
     }
 
+    /// The addresses of the interface, for [`OwnEchoOnly`].
+    fn own_addresses(
+        &self,
+    ) -> heapless::Vec<smoltcp::wire::IpCidr, { smoltcp::config::IFACE_MAX_ADDR_COUNT }> {
+        heapless::Vec::from_slice(self.iface.ip_addrs()).unwrap_or_default()
+    }
+
     /// Poll the device for all synchronously-available packets and process them.
     ///
     /// The return value indicates whether packets were consumed and if sockets made
@@ -704,6 +715,7 @@ impl Netstack {
 
         let mut remaining = budget.unwrap_or(usize::MAX);
         let mut exhausted = false;
+        let own = self.own_addresses();
         loop {
             if remaining == 0 {
                 exhausted = true;
@@ -728,9 +740,13 @@ impl Netstack {
             }
 
             let _span = tracing::trace_span!("poll_ingress_single").entered();
+            let mut dev = OwnEchoOnly {
+                dev: dev.as_mut().get_mut(),
+                own: &own,
+            };
             match self
                 .iface
-                .poll_ingress_single(now, dev.as_mut().get_mut(), &mut self.socket_set)
+                .poll_ingress_single(now, &mut dev, &mut self.socket_set)
             {
                 PollIngressSingleResult::None => {
                     break;

@@ -388,7 +388,7 @@ impl AttachedSubnets {
 
 /// Go `tsaddr.IsTailscaleIPv4`: in the CGNAT range `100.64.0.0/10` but not ChromeOS's VM range
 /// `100.115.92.0/23`.
-fn is_tailscale_v4(ip: Ipv4Addr) -> bool {
+pub(crate) fn is_tailscale_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 0x40;
     let is_chromeos_vm = o[0] == 100 && o[1] == 115 && (o[2] & 0xfe) == 92;

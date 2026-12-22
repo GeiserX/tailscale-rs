@@ -322,7 +322,7 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-qn2` | P3 | task | open | tunnel: make transport padding MTU-aware to match wireguard-go at non-16-aligned MTUs + recv-pad invariant doc |
 | `tsr-re6d8674` | P3 | bug | open | Port Go's CallMeMaybe admission refusals: DERP only, bound to the DERP sender, Via only from relay-capable peers |
 | `tsr-reh3` | P3 | bug | open | tsnet-api: small surface gaps, no Logf injection, no Port-pin, no RunWebClient, no Sys(); confirm ListenPacket/GetRootPath/OAuth-key |
-| `tsr-rsu` | P3 | bug | open | netstack: enable auto-icmp-echo-reply (node doesn't answer pings to its own IP vs Go gVisor) |
+| `tsr-rsu` | P3 | bug | done | netstack: enable auto-icmp-echo-reply (node doesn't answer pings to its own IP vs Go gVisor) |
 | `tsr-u5x` | P3 | task | open | tunnel/TUN: re-steer host FIB + host DNS on runtime set_accept_routes/set_exit_node/set_accept_dns toggle |
 | `tsr-v5gw` | P3 | bug | open | ssh: login-shell-only, no exec/SFTP/port-forward; userLogin principals never match (silent ACL divergence) |
 | `tsr-x72n` | P3 | bug | open | status/whois: per-peer online/last_seen + WhoIs.user not retained (reported None), wire delivers them |
