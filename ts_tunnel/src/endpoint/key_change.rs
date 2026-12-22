@@ -129,9 +129,8 @@ impl Endpoint {
     ///   retry under the new key and counts the attempt, if attempts remain; if the retired
     ///   initiation already used them all, it gives up at that deadline and drops the staged
     ///   packets instead (`expiredRetransmitHandshake`, `device/timers.go:87-116`). Either way a
-    ///   send, a reactive keepalive or a completed handshake may get there first. A peer with no initiation in flight starts its handshake on its next
-    ///   send or reactive keepalive. The persistent keepalive starts none: it lapses, as on any
-    ///   session that can no longer send.
+    ///   send, a keepalive or a completed handshake may get there first. A peer with no
+    ///   initiation in flight starts its handshake on its next send, including either keepalive.
     ///
     /// No Diffie-Hellman work happens here: this crate derives the static-static secret per
     /// handshake.

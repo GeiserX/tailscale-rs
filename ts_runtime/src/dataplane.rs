@@ -186,16 +186,12 @@ pub type OverlayFromDataplane = mpsc::UnboundedReceiver<Vec<PacketMut>>;
 /// This tree's tunnel does not always answer, so received data is counted directly.
 ///
 /// Only transport data with a payload counts. Go stamps `lastSendExt` for every packet
-/// wireguard-go sends, handshakes included (wgengine/magicsock/endpoint.go:1072, v1.102.4), but
-/// upstream (v1.102.4) sets no WireGuard persistent keepalive on any peer: wgcfg.Config carries no
-/// peers (wgengine/wgcfg/config.go:16-25) and SetPeerConfigFunc supplies only allowed IPs
-/// (wgengine/userspace.go:689), so an idle Go session exchanges nothing and never rekeys. This
-/// fork sends a persistent keepalive to every peer with a session
-/// ([`Env::persistent_keepalive_interval`]), and the initiator rekeys the keypair on the first
-/// packet received after it is 165 s old (ts_tunnel `keep_key_fresh_receiving`), so counting
-/// keepalives, or the handshakes they cause, would restart discovery for every idle session every
-/// few minutes. The cost is that discovery for a fresh session starts on its first data packet,
-/// one handshake round trip over DERP later than in Go.
+/// WireGuard sends, handshakes included (wgengine/magicsock/endpoint.go:1026,1134, v1.106.0).
+/// Like Go v1.106.0 (wgengine/wgcfg/config.go:28-39), the engine leaves persistent
+/// keepalives off by default. When an embedder opts in, counting empty packets or
+/// the handshakes they cause would repeatedly restart discovery on idle sessions.
+/// Discovery for a fresh session therefore starts on the first data packet, one
+/// handshake round trip over DERP later than in Go.
 ///
 /// The direct manager takes the peers with new traffic ([`next`](Self::next)) and marks them
 /// active on the magicsock, which starts discovery for a peer that was idle. A peer is reported at

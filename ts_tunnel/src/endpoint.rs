@@ -263,11 +263,6 @@ impl Peer {
     /// handshakes (wireguard-go a8c4fbf2, device/timers.go:229-233, device/receive.go:354,407,559
     /// and device/send.go:219,283,775). Only received data arms the separate reactive timer.
     fn arm_persistent_keepalive(&mut self, scheduler: &mut Scheduler<Event>) {
-        // A rekey refreshes the timer, but on the initial handshake wait for a current keypair.
-        // Our persistent keepalive cannot start a session (see send_persistent_keepalive).
-        if !self.keypairs.has_current() {
-            return;
-        }
         let Some(interval) = self.config.effective_persistent_keepalive() else {
             return;
         };
@@ -275,7 +270,7 @@ impl Peer {
         // `TimeRange`, so the window must end at `now + interval`; we give it a small lead so a
         // batched dispatch can coalesce nearby peers' keepalives without ever pushing a keepalive
         // *past* the interval. Pushing it later would risk the NAT/relay mapping (≈30s UDP timeout,
-        // which the 25s default sits under) expiring before the refresh — so, unlike the one-shot
+        // for example with a 25s interval) expiring before the refresh — so, unlike the one-shot
         // reactive keepalive (WireGuard §6.5, which jitters ±1s around its deadline), a recurring
         // persistent keepalive must not jitter upward. Each peer's timer is anchored to its own
         // last authenticated packet, so peers are naturally desynchronized without added jitter.
@@ -817,11 +812,9 @@ impl Peer {
         }
     }
 
-    /// wireguard-go `SendKeepalive` (`device/send.go:85-107`), for the reactive keepalive only: an
-    /// empty packet on `current`, or, if `current` may not send (after a key change, say), an empty
-    /// packet staged unless something is staged already, and [`Self::send_staged`], which starts a
-    /// handshake. Returns whether the keepalive went out on `current`. The persistent keepalive
-    /// does not come here ([`Self::send_persistent_keepalive`]).
+    /// Both timers use wireguard-go's `SendKeepalive` (device/send.go:85-107,573-578).
+    /// Returns true for an immediate transport send. Otherwise stage one empty packet
+    /// behind a handshake, unless data is already waiting for the new key.
     fn keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) -> bool {
         if let Some(packet) = self.encrypt_keepalive() {
             self.arm_persistent_keepalive(&mut endpoint.scheduler);
@@ -838,40 +831,16 @@ impl Peer {
         false
     }
 
-    /// Fire a *persistent* keepalive: emit one empty authenticated packet and unconditionally re-arm
-    /// the timer for the next interval.
-    ///
-    /// This is the load-bearing difference from [`send_keepalive`](Self::send_keepalive) (the
-    /// reactive WireGuard §6.5 keepalive, which only re-arms when more inbound traffic arrived): a
-    /// persistent keepalive keeps firing on a fully idle tunnel, so the NAT/relay path stays warm and
-    /// the session timers keep ticking.
-    ///
-    /// The emitted packet is empty, so it does **not** advance the send session's rotation/expiry
-    /// timers (those are keyed on session age from the handshake) — a genuinely dead peer is still
-    /// detected and rekey still fires.
-    ///
-    /// If `current` may not send (its session aged out, or a key change expired it), we do **not**
-    /// re-arm and start no handshake: the timer lapses, and the peer falls back to a handshake on
-    /// the next outbound packet. This is a deliberate divergence from wireguard-go, whose
-    /// `expiredPersistentKeepalive` goes through `SendKeepalive` and starts a handshake
-    /// (`device/timers.go:158-162`). Here a completed handshake arms this timer again, so that path
-    /// would make an idle tunnel rekey every `REJECT_AFTER_TIME` for as long as both ends are up.
-    /// Go Tailscale configures no persistent keepalive, so it never rekeys an idle tunnel, and the
-    /// keepalive must not drive rekey (`docs/IDLE-WEDGE-RESEARCH.md`).
-    fn send_persistent_keepalive(
-        &mut self,
-        scheduler: &mut Scheduler<Event>,
-        out: &mut EventResult,
-    ) {
-        let Some(packet) = self.encrypt_keepalive() else {
-            tracing::trace!("persistent keepalive: no keypair may send, not re-arming");
-            return;
-        };
-        self.cancel_keepalive();
-        out.queue_to_peer(self.id).push(packet);
-
-        // Re-arm unconditionally for the next interval — this is what keeps an idle tunnel alive.
-        self.arm_persistent_keepalive(scheduler);
+    /// wireguard-go device/timers.go:158-162,182-187,229-233. A keepalive or a new
+    /// initiation resets the persistent timer and supersedes any owed reactive reply.
+    fn send_persistent_keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) {
+        if self.keepalive(endpoint, out) {
+            self.cancel_keepalive();
+        } else if !self.timers.is_pending(TimerKind::PersistentKeepalive) {
+            // An initiation already in flight suppressed a duplicate send. Keep the
+            // configured interval alive even if that handshake eventually times out.
+            self.arm_persistent_keepalive(&mut endpoint.scheduler);
+        }
     }
 
     /// Tear the peer down (wireguard-go `ZeroAndFlushAll` and `timersStop`, from `Peer.Stop`):
@@ -1057,12 +1026,15 @@ impl Endpoint {
 
                 // Reconcile the persistent-keepalive timer if the *effective* interval changed (so a
                 // `None` ↔ `Some(ZERO)` flip is correctly a no-op — both normalize to "off" — and a
-                // zero/sub-minimum value cancels rather than arms). Only (re)arm when a session is
-                // actually live; otherwise the timer is armed at the next session activation.
+                // zero value cancels rather than arms). Preserve an active clock even while a
+                // handshake is in flight. A new peer waits for its first authenticated traffic.
                 let new_interval = peer.config.effective_persistent_keepalive();
                 if new_interval != prev_interval {
                     match new_interval {
-                        Some(_) if peer.keypairs.has_current() => {
+                        Some(_)
+                            if peer.keypairs.has_current()
+                                || peer.timers.is_pending(TimerKind::PersistentKeepalive) =>
+                        {
                             peer.arm_persistent_keepalive(&mut self.state.scheduler);
                         }
                         _ => peer.timers.cancel(TimerKind::PersistentKeepalive),
@@ -1434,9 +1406,7 @@ impl Endpoint {
         match kind {
             TimerKind::Retransmit => peer.handshake_timeout(&mut self.state, out),
             TimerKind::Keepalive => peer.send_keepalive(&mut self.state, out),
-            TimerKind::PersistentKeepalive => {
-                peer.send_persistent_keepalive(&mut self.state.scheduler, out)
-            }
+            TimerKind::PersistentKeepalive => peer.send_persistent_keepalive(&mut self.state, out),
             TimerKind::NewHandshake => peer.new_handshake_timeout(&mut self.state, out),
         }
     }
