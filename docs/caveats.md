@@ -73,6 +73,31 @@ tailnet. If no subnet router or exit node leads to it, the host keeps its own DN
 outside the tailnet, and a health warning names the server that the node cannot reach. Public DNS
 servers that offer DNS over HTTPS, such as `1.1.1.1`, and `https://` servers work without a route.
 
+### TUN mode: IPv6
+
+On Linux and macOS the interface gets the node's tailnet IPv6 address, and the host reaches peers,
+IPv6 subnet routes and an exit node over IPv6. This does not need `enable_ipv6`, which is about IPv6
+outside the tunnel. On Windows the backend also sets the address, but see the section above.
+
+- **Not an IPv6 router.** This node does not carry IPv6 for others. It does not advertise IPv6
+  subnet routes, and as an exit node it refuses IPv6 connections, so the clients fall back to IPv4.
+- **IPv6 must be on in the kernel.** Linux can turn it off for the whole host or for one interface.
+  The node then installs no IPv6 address, route or DNS server on the interface. IPv6 of the host
+  then does not go through an exit node, as with Go.
+- **An MTU of at least 1280.** Linux turns IPv6 off on an interface with a smaller MTU. The default
+  is 1280.
+- **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
+  tailnet sets the `magicdns-aaaa` attribute. It gives no names for IPv6 addresses (reverse lookups).
+  DNS servers of the tailnet that have only an IPv6 address inside it are not used without
+  `enable_ipv6`.
+
+### macOS: one node in TUN mode
+
+Only one node on a Mac can run in TUN mode. Every node routes the MagicDNS address,
+`100.100.100.100`, into its own interface, and macOS holds one such route. A second node, this
+library's or Go's `tailscaled`, cannot add it. A node of this library then does not start and names
+the route in its error. Run further nodes in netstack mode.
+
 ### macOS: two versions in TUN mode
 
 Nodes on the same Mac keep their DNS settings apart with file locks and with the interface name in
