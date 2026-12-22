@@ -1274,10 +1274,7 @@ impl Runtime {
     /// Targets are listed regardless of current online state (upstream's `FileTargets` does not gate
     /// on online either; an offline target's send will simply time out). The self node is never
     /// included. Returns empty before the first netmap.
-    ///
-    /// Divergence from Go: the upstream filter also excludes `tvOS` peers, which this fork cannot
-    /// reproduce (the domain node carries no OS string); the impact is negligible — the actual send
-    /// fail-closes if such a peer refused the transfer.
+    /// Peers that run tvOS are left out, as in Go (`feature/taildrop/ext.go:361-373`).
     pub async fn file_targets(&self) -> Result<Vec<FileTarget>, Error> {
         // Node-level gate: this node must hold the file-sharing capability (Taildrop enabled by the
         // admin). Read it off the self node's cap map, like Go's `hasCapFileSharing()`.
@@ -1422,17 +1419,19 @@ impl Runtime {
 
         if self.control.wait_for_startup().now_or_never().is_none() {
             self.startup_logout.send_replace(true);
-            let stopped = self
-                .control
-                .wait_for_startup_with_result(|result| match result {
-                    Ok(()) => None,
-                    Err(HookError::Error(LoggedOut(expired))) => Some(expired.clone()),
-                    Err(_) => Some(Err(ts_control::LogoutError::NetworkError)),
-                })
-                .await;
-            if let Some(expired) = stopped {
-                return expired;
-            }
+        }
+        // Also read when start-up has ended: an earlier logout may have ended it, and its caller
+        // may not have waited for the result.
+        let stopped = self
+            .control
+            .wait_for_startup_with_result(|result| match result {
+                Ok(()) => None,
+                Err(HookError::Error(LoggedOut(expired))) => Some(expired.clone()),
+                Err(_) => Some(Err(ts_control::LogoutError::NetworkError)),
+            })
+            .await;
+        if let Some(expired) = stopped {
+            return expired;
         }
         self.control
             .ask(control_runner::Logout)
@@ -4384,6 +4383,51 @@ mod tests {
         runtime
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
+    }
+
+    /// The result of the logout that ended start-up is still there for a later one, when the first
+    /// caller did not wait for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_logout_reads_the_result_of_the_one_that_ended_start_up() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Answers every request with a body that is no control key, a different error from the
+        // `NetworkError` a stopped runner reports.
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut conn, _)) = control.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    if matches!(conn.read(&mut request).await, Ok(n) if n > 0) {
+                        let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nnope";
+                        conn.write_all(reply).await.ok();
+                    }
+                });
+            }
+        });
+        let config = ts_control::Config {
+            server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts");
+
+        let logout = || tokio::time::timeout(Duration::from_secs(10), runtime.logout());
+        let first = logout().await.expect("the first logout ends");
+        assert!(
+            matches!(first, Err(ts_control::LogoutError::Internal(_))),
+            "{first:?}"
+        );
+        assert_eq!(logout().await.expect("the second logout ends"), first);
+
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

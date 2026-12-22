@@ -16,8 +16,9 @@
 //!     `forwarder.go:752-755` (`"tls:// resolvers not supported yet"`).
 //! - **Per-route dialing** ([`DialTransport`], Go `forwarder.go:611, 1084-1089`,
 //!   `tsdial.go:645-674`): targets covered by a tailnet route (or when an exit node is active)
-//!   dial through the overlay netstack (`channel.tcp_connect`); public/unrouted targets dial
-//!   through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
+//!   dial through the overlay netstack (`channel.tcp_connect`); public/unrouted `https://` targets
+//!   dial through the host dialer (`tokio::net::TcpStream::connect`), keeping usable IPv6 targets.
+//!   `http://` and any target while an exit node is configured never use the host dialer.
 //! - **Scheduling, delays, and deadlines** ([`plan_scheduled_upstreams`],
 //!   [`forward_scheduled`], Go `forwarder.go:403-453, 1438-1464`, `tsdns.go:426-446`):
 //!   - Each planned resolver races independently under a [`DNS_QUERY_TIMEOUT`] (10 s) total
@@ -475,7 +476,16 @@ pub(crate) fn is_tailnet_routed(view: &DnsView, ip: IpAddr) -> bool {
     false
 }
 
-fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
+/// The network that carries `scheme` to `ip`, or `None` when none may.
+///
+/// `http://` has no TLS and relies on WireGuard, so it only ever uses the overlay: Go sends it
+/// through `PeerAPIHTTPClient`, which dials peers only (v1.106.0
+/// `net/dns/resolver/forwarder.go:720-731`, `net/tsdial/tsdial.go:726-746`).
+fn select_dial_transport(
+    view: Option<&DnsView>,
+    scheme: EncryptedScheme,
+    ip: IpAddr,
+) -> Option<DialTransport> {
     let Some(view) = view else {
         return Some(DialTransport::Host);
     };
@@ -486,12 +496,14 @@ fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTrans
         } else {
             Some(DialTransport::Overlay)
         }
-    } else if view.exit_node_id.is_some() {
+    } else if scheme == EncryptedScheme::Http {
+        None
+    } else if view.exit_node_configured || view.exit_node_id.is_some() {
         // Deliberate stricter divergence from Go v1.106.0 `net/tsdial/tsdial.go:658-664`: Go's
         // `dialOneUser` falls back to `SystemDial` for any address not matched by `routes.Lookup`,
         // which would let an IPv6 DoH target bypass an IPv4-only exit node over the host network
-        // and leak the host's real origin IP. Fail closed for unrouted families while an exit node
-        // is active.
+        // and leak the host's real origin IP. Fail closed for unrouted addresses while an exit node
+        // is configured, also when its selector matches no usable peer.
         None
     } else {
         Some(DialTransport::Host)
@@ -565,7 +577,7 @@ fn build_encrypted_upstream(
     let dial_addrs: Vec<DialTarget> = candidate_ips
         .into_iter()
         .filter_map(|ip| {
-            let transport = select_dial_transport(view, ip)?;
+            let transport = select_dial_transport(view, scheme, ip)?;
             Some(DialTarget {
                 addr: SocketAddr::new(ip, port),
                 transport,
@@ -1690,6 +1702,36 @@ mod tests {
             &view_with_routes,
             "100.64.0.20".parse().unwrap()
         ));
+
+        // 4. `http://` reaches a peer over the overlay and never leaves over the host network.
+        let http = |addr: &str| DnsResolver {
+            transport: ResolverTransport::Http(format!("http://{addr}/dns-query")),
+            use_with_exit_node: false,
+        };
+        let peer = resolve_encrypted_upstream(Some(&view_no_routes), &http("100.64.0.20:8080"));
+        assert_eq!(
+            peer.unwrap().dial_addrs[0].transport,
+            DialTransport::Overlay
+        );
+        assert_eq!(
+            resolve_encrypted_upstream(Some(&view_no_routes), &http("203.0.113.53")),
+            None
+        );
+
+        // 5. A configured exit node that matches no peer keeps public DNS off the host network.
+        let view_unmatched_exit = DnsView {
+            exit_node_configured: true,
+            ..view_no_routes.clone()
+        };
+        let public = [udp_resolver("8.8.8.8:53")];
+        let encrypted = |view: &DnsView| {
+            plan_scheduled_upstreams(Some(view), &public)
+                .0
+                .iter()
+                .any(|s| matches!(s.target, UpstreamTarget::Encrypted(_)))
+        };
+        assert!(encrypted(&view_no_routes), "no exit node: host DoH");
+        assert!(!encrypted(&view_unmatched_exit));
     }
 
     #[test]
@@ -1802,16 +1844,21 @@ mod tests {
             sock.write_all(&reply_srv).await.unwrap();
         });
 
-        // Production transport selection via DnsView (no tailnet route for 127.0.0.1 -> Host).
+        // Production transport selection via DnsView (no tailnet route for 127.0.0.1 -> Host). Only
+        // `https://` may use the host network, so the test server's plain HTTP is set afterwards.
         let view = DnsView::default();
         let mut up = resolve_encrypted_upstream(
             Some(&view),
             &DnsResolver {
-                transport: ResolverTransport::Http(format!("http://{live_addr}/dns-query")),
+                transport: ResolverTransport::Doh {
+                    url: format!("https://{live_addr}/dns-query"),
+                    bootstrap_resolution: Vec::new(),
+                },
                 use_with_exit_node: false,
             },
         )
         .unwrap();
+        up.scheme = EncryptedScheme::Http;
         assert_eq!(up.dial_addrs[0].transport, DialTransport::Host);
         // Prepend the refused port so Happy Eyeballs tries it first and advances immediately.
         up.dial_addrs.insert(

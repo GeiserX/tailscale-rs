@@ -3498,6 +3498,10 @@ mod tests {
         assert_eq!(sent["IPNVersion"], host.ipn_version, "{json}");
         assert_eq!(sent["OS"], host.os, "{json}");
         assert_eq!(sent["GoArch"], host.go_arch, "{json}");
+        // An empty fact is left out of the request.
+        let text = |key: &str| sent[key].as_str().unwrap_or_default().to_owned();
+        assert_eq!(text("OSVersion"), host.os_version, "{json}");
+        assert_eq!(text("Machine"), host.machine, "{json}");
         assert_eq!(sent["GoVersion"], host.go_version, "{json}");
         assert_eq!(sent["Package"], crate::PACKAGE_TSNET, "{json}");
     }
