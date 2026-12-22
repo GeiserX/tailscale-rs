@@ -124,14 +124,24 @@ pub(crate) fn route_del_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     ]
 }
 
+/// Whether `scutil` takes `domains` as the values of one `d.add` line. It refuses more than 99
+/// values ("too many arguments"), and silently cuts a line off at about 2048 bytes.
+fn fits_scutil(domains: &[&str]) -> bool {
+    const MAX_VALUES: usize = 99;
+    /// Leaves room on the line for the verb and the key.
+    const MAX_BYTES: usize = 1900;
+    domains.len() <= MAX_VALUES && domains.iter().map(|d| d.len() + 1).sum::<usize>() <= MAX_BYTES
+}
+
 /// Build the `scutil` script that installs the DNS dictionary.
 ///
 /// A primary resolver (a [`PRIMARY_RESOLVER_DOMAIN`](crate::PRIMARY_RESOLVER_DOMAIN) match entry)
 /// keeps `search_domains` as its search domains. Split DNS scopes the resolver to the search
-/// domains and the match domains together, as before the two were separate. The tailnet reverse
-/// zones are left out there: they are 65 domains, and `scutil` refuses more than 99
-/// `SupplementalMatchDomains` values. Go writes one `/etc/resolver` file per domain instead
-/// (v1.106.0 `net/dns/manager_darwin.go:71-122`), which has no such limit.
+/// domains and the match domains together, as before the two were separate. `scutil` limits that
+/// list ([`fits_scutil`]), so the 65 tailnet reverse zones are left out when it is too long. Go
+/// writes one `/etc/resolver` file per domain instead (v1.106.0
+/// `net/dns/manager_darwin.go:71-122`), which has no such limit. A scope that holds only reverse
+/// zones never becomes an empty one: that would install a resolver for every name.
 ///
 /// The domains originate from the untrusted control server and are
 /// interpolated into a newline-delimited `scutil` interpreter script, so each is
@@ -172,12 +182,17 @@ pub(crate) fn scutil_set_script(
         search_domains.join(" ")
     } else {
         let mut scope: Vec<&str> = Vec::new();
-        for d in search_domains
-            .iter()
-            .chain(matches.iter().filter(|d| !is_tailnet_reverse_zone(d)))
-        {
+        for d in search_domains.iter().chain(&matches) {
             if !scope.contains(&d.as_str()) {
                 scope.push(d);
+            }
+        }
+        if !fits_scutil(&scope) {
+            scope.retain(|d| {
+                !is_tailnet_reverse_zone(d) || search_domains.iter().any(|search| search == d)
+            });
+            if scope.is_empty() {
+                return Err(HostNetError::Dns("too many match domains".into()));
             }
         }
         scope.join(" ")
@@ -353,20 +368,57 @@ mod tests {
         }
     }
 
-    // Split DNS scopes the resolver to the search and match domains together, without the
-    // tailnet reverse zones that would push it past scutil's 99-value limit.
-    #[test]
-    fn split_dns_scopes_search_and_match_domains_without_reverse_zones() {
-        let mut match_domains = vec!["routed.example".to_owned(), "corp.example".to_owned()];
-        match_domains.extend(crate::tailnet_reverse_zones());
+    fn split_scope(search_domains: &[String], match_domains: &[String]) -> Vec<String> {
         let script = scutil_set_script(
             &[Ipv4Addr::new(100, 100, 100, 100)],
-            &["corp.example".to_owned()],
-            &match_domains,
+            search_domains,
+            match_domains,
         )
         .unwrap();
-        assert!(script.contains("d.add SupplementalMatchDomains * corp.example routed.example\n"));
-        assert!(!script.contains("arpa"));
+        let (_, scope) = script
+            .split_once("d.add SupplementalMatchDomains * ")
+            .expect("a split resolver is always scoped");
+        let (scope, _) = scope.split_once('\n').unwrap();
+        scope.split(' ').map(str::to_owned).collect()
+    }
+
+    // Split DNS scopes the resolver to the search and match domains together, each once.
+    #[test]
+    fn split_dns_scopes_search_and_match_domains_with_reverse_zones() {
+        let zones = crate::tailnet_reverse_zones();
+        let mut match_domains = vec!["routed.example".to_owned(), "corp.example".to_owned()];
+        match_domains.extend(zones.clone());
+        let mut want = vec!["corp.example".to_owned(), "routed.example".to_owned()];
+        want.extend(zones);
+        assert_eq!(
+            split_scope(&["corp.example".to_owned()], &match_domains),
+            want
+        );
+    }
+
+    // scutil refuses more than 99 values and cuts a long line off, so the tailnet reverse zones
+    // are the ones to go. An explicit search domain or reverse route stays.
+    #[test]
+    fn split_dns_drops_reverse_zones_when_scutil_would_not_take_them() {
+        let zones = crate::tailnet_reverse_zones();
+        let many = (0..35).map(|n| format!("d{n}.example")).collect::<Vec<_>>();
+        let long = (0..12)
+            .map(|n| format!("{n}{}.example", "x".repeat(50)))
+            .collect::<Vec<_>>();
+        for names in [many, long] {
+            let mut own = names;
+            own.push("10.in-addr.arpa".to_owned());
+            let mut match_domains = own.clone();
+            match_domains.extend(zones.clone());
+            assert_eq!(split_scope(&[], &match_domains), own);
+        }
+    }
+
+    // A scope of reverse zones only must not become a resolver for every name.
+    #[test]
+    fn reverse_zones_alone_never_install_a_global_resolver() {
+        let zones = crate::tailnet_reverse_zones();
+        assert_eq!(split_scope(&[], &zones), zones);
     }
 
     fn output(stdout: &str, stderr: &str) -> Output {

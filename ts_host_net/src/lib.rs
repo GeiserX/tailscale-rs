@@ -107,7 +107,7 @@ pub fn tailnet_reverse_zones() -> Vec<String> {
 const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
 
 /// Whether `domain` is one of [`tailnet_reverse_zones`].
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn is_tailnet_reverse_zone(domain: &str) -> bool {
     domain == TAILNET_IPV6_REVERSE_ZONE
         || domain

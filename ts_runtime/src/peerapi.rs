@@ -309,6 +309,11 @@ async fn route_conn(
             };
             write_status(&mut stream, status).await
         }
+        Route::Root => {
+            let response = root_response(method, stream.remote_addr().ip());
+            stream.write_all(response.as_bytes()).await?;
+            stream.flush().await
+        }
         // Everything else is handed to the DoH handler (which itself returns 404 for a path that
         // is not `/dns-query`).
         Route::DohOrOther => {
@@ -346,6 +351,8 @@ enum Route {
     Ingress,
     /// A `/v0/ingress` path with a non-`POST` method → `405`.
     IngressMethodNotAllowed,
+    /// `/`, with any method: the greeting a PeerAPI ping reads.
+    Root,
     /// Anything else; handed to the DoH handler (`/dns-query`, else `404`).
     DohOrOther,
 }
@@ -370,7 +377,26 @@ fn classify_route(method: &str, full_path: &str) -> Route {
         }
         return Route::Ingress;
     }
+    if raw_path == "/" {
+        return Route::Root;
+    }
     Route::DohOrOther
+}
+
+/// The answer to `/`: Go greets every peer with a small page (v1.106.0
+/// `ipn/ipnlocal/peerapi.go:453-467`), and a PeerAPI ping is a `HEAD` of it that expects a 200.
+/// A `HEAD` gets the headers only.
+fn root_response(method: &str, peer: std::net::IpAddr) -> String {
+    let body = format!(
+        "<html>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<body>\n\
+         <h1>Hello, {peer}</h1>\nThis is my Tailscale device.\n"
+    );
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    if method == "HEAD" { head } else { head + &body }
 }
 
 /// Read from `stream` until the `\r\n\r\n` header terminator, returning the buffered bytes (which
@@ -1483,6 +1509,22 @@ mod tests {
         assert_eq!(classify_route("GET", "/something-else"), Route::DohOrOther);
     }
 
+    /// A PeerAPI ping is `HEAD /`: it gets a 200 with no body, and `GET /` gets the page.
+    #[test]
+    fn root_answers_a_peer_api_ping() {
+        assert_eq!(classify_route("HEAD", "/"), Route::Root);
+        assert_eq!(classify_route("GET", "/?x=1"), Route::Root);
+
+        let peer = "192.0.2.1".parse().unwrap();
+        let head = root_response("HEAD", peer);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.ends_with("\r\n\r\n"), "a HEAD answer has no body");
+        let get = root_response("GET", peer);
+        let body = get.strip_prefix(&head).expect("same headers");
+        assert!(body.contains("Hello, 192.0.2.1"));
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
+    }
+
     #[test]
     fn taildrop_ok_response_is_exact() {
         // Success is HTTP 200 with body exactly `{}\n` and Content-Length 3 (Go `taildropResp`).
@@ -1567,6 +1609,7 @@ mod tests {
             // This helper only drives Taildrop request paths; the ingress route is covered by its own
             // pure tests (classify / gate / 101 bytes), so it is not exercised here.
             Route::Ingress => status("INGRESS"),
+            Route::Root => status("200 OK"),
             Route::DohOrOther => status("DOH"), // would be handed to the DoH handler
             Route::TaildropPut { name } => {
                 // Gate (fail-closed): no store → 403; gate Deny → 403.
