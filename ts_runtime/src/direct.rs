@@ -519,6 +519,29 @@ impl DirectManager {
         Ok(())
     }
 
+    /// [`rebind_and_reprobe`](Self::rebind_and_reprobe) for a socket error seen on socket
+    /// `generation`, only if that socket is still the bound one. Returns whether it rebound.
+    ///
+    /// The error loop checks the generation before it asks, but an explicit rebind queued ahead
+    /// of this message can replace the socket first. Without this check the stale error would
+    /// rebind the new socket and clear every path again. Go ties a write error to the socket that
+    /// failed: its write retries on the current socket when that one was replaced
+    /// (`wgengine/magicsock/rebinding_conn.go:221-230`). An explicit rebind stays unconditional.
+    #[message]
+    pub async fn error_rebind(&self, generation: u64) -> Result<bool, ts_magicsock::Error> {
+        let Some(sock) = self.sock.as_ref() else {
+            return Ok(false);
+        };
+        if sock.socket_generation() != generation {
+            tracing::trace!(
+                req_gen = generation,
+                "socket already replaced, skipping error-driven rebind"
+            );
+            return Ok(false);
+        }
+        self.rebind_and_reprobe().await.map(|()| true)
+    }
+
     /// Force an immediate STUN/endpoint re-probe **without** rebinding the underlay socket — the
     /// engine half of `Device::re_stun` (Go magicsock's `Conn.ReSTUN`). This is the STUN sweep of
     /// [`rebind_and_reprobe`](Self::rebind_and_reprobe) (step 3) on its own: it does NOT swap the
@@ -1682,11 +1705,15 @@ async fn run_error_rebind_loop(
     run_error_rebind_with(
         rx,
         move || sock.socket_generation(),
-        move |reason| {
+        move |reason, generation| {
             let direct = direct.clone();
             async move {
-                if let Err(e) = direct.ask(RebindAndReprobe).await {
-                    tracing::warn!(error = %e, reason, "error-driven rebind-and-reprobe failed");
+                match direct.ask(ErrorRebind { generation }).await {
+                    Ok(rebound) => rebound,
+                    Err(e) => {
+                        tracing::warn!(error = %e, reason, "error-driven rebind-and-reprobe failed");
+                        true
+                    }
                 }
             }
         },
@@ -1701,8 +1728,10 @@ async fn run_error_rebind_with<F, Fut>(
     mut do_rebind: F,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
-    F: FnMut(&'static str) -> Fut,
-    Fut: Future<Output = ()>,
+    F: FnMut(&'static str, u64) -> Fut,
+    // Whether a rebind was attempted. `false`: the socket was already replaced, which is no
+    // attempt, so it does not start the throttle window.
+    Fut: Future<Output = bool>,
 {
     let mut last_rebind: Option<tokio::time::Instant> = None;
     while !*shutdown.borrow() {
@@ -1735,12 +1764,16 @@ async fn run_error_rebind_with<F, Fut>(
             );
             continue;
         }
-        last_rebind = Some(now);
         tracing::info!(
             reason = req.reason,
             "magicsock: performing rebind due to socket error",
         );
-        do_rebind(req.reason).await;
+        // Go's throttle guards an actual rebind (`maybeRebind`, `magicsock.go:1686-1700`). A
+        // request the direct manager skipped because an explicit rebind replaced the socket first
+        // must not hold back the new socket's own first error.
+        if do_rebind(req.reason, req.generation).await {
+            last_rebind = Some(now);
+        }
     }
 }
 
@@ -4009,6 +4042,58 @@ mod tests {
         kicker.await.unwrap();
     }
 
+    /// A request the direct manager skips (an explicit rebind replaced the socket first) does not
+    /// start the throttle window: the replacement socket's own first error rebinds at once. Go's
+    /// throttle guards an actual rebind (`maybeRebind`, `magicsock.go:1686-1700`).
+    #[tokio::test(start_paused = true)]
+    async fn a_skipped_stale_rebind_does_not_throttle_the_next_one() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let (calls_tx, mut calls) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let current = generation.clone();
+        let task = tokio::spawn(run_error_rebind_with(
+            rx,
+            move || current.load(std::sync::atomic::Ordering::SeqCst),
+            {
+                let generation = generation.clone();
+                move |_reason, req_gen| {
+                    let calls_tx = calls_tx.clone();
+                    let generation = generation.clone();
+                    async move {
+                        calls_tx.send(req_gen).unwrap();
+                        if req_gen == 1 {
+                            // An explicit rebind won the race: the manager skips this one.
+                            generation.store(2, std::sync::atomic::Ordering::SeqCst);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            },
+            stop_rx,
+        ));
+        tokio::task::yield_now().await;
+        let req = |seq, generation| ts_magicsock::RebindRequest {
+            seq,
+            generation,
+            reason: "broken-pipe",
+        };
+        tx.send_replace(Some(req(1, 1)));
+        assert_eq!(calls.recv().await, Some(1));
+        tx.send_replace(Some(req(2, 2)));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), calls.recv())
+                .await
+                .ok()
+                .flatten(),
+            Some(2),
+            "the new socket's error is not throttled by the skipped one"
+        );
+        task.abort();
+    }
+
     /// Error-driven rebinds fire at t = 0 s, are throttled just under 5 s, fire again at 5 s,
     /// ignore stale socket generations, and never trigger on `EHOSTUNREACH` (Go v1.106.0
     /// `maybeRebind` / `errRebindInterval`, wgengine/magicsock/magicsock.go:1686-1700,1808).
@@ -4037,12 +4122,13 @@ mod tests {
                 let sock = sock_for_loop.clone();
                 move || sock.socket_generation()
             },
-            move |reason| {
+            move |reason, _generation| {
                 let sock = sock_for_loop.clone();
                 let rebound_tx = rebound_tx.clone();
                 async move {
                     sock.rebind().await.unwrap();
                     let _ = rebound_tx.send(reason);
+                    true
                 }
             },
             stop_rx,
@@ -4088,10 +4174,11 @@ mod tests {
         let stale_task = tokio::spawn(run_error_rebind_with(
             stale_rx,
             || 2,
-            move |reason| {
+            move |reason, _generation| {
                 let stale_rebound_tx = stale_rebound_tx.clone();
                 async move {
                     let _ = stale_rebound_tx.send(reason);
+                    true
                 }
             },
             stop2_rx,
