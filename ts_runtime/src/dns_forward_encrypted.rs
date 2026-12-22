@@ -1242,7 +1242,7 @@ async fn connect_one_tcp(
             Ok((ConnectedStream::Overlay(tcp), target.addr))
         }
         DialTransport::Host => {
-            let tcp = tokio::net::TcpStream::connect(target.addr)
+            let tcp = ts_netns::connect_tcp(target.addr)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
             Ok((ConnectedStream::Host(tcp), target.addr))

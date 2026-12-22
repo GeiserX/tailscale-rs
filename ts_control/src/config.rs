@@ -924,11 +924,8 @@ impl Config {
     /// netstack mode with a configured PeerAPI port.
     ///
     /// On Windows, rejects an [`exit_node`](Self::exit_node) and
-    /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]. The engine's own UDP, DERP
-    /// and control sockets follow the host routes there, so a default route or a subnet route in the
-    /// TUN could capture them. Go binds those sockets to an interface (v1.106.0
-    /// `net/netns/netns_windows.go`) and binds them again after a network change. This engine does
-    /// not see network changes on Windows, so a bound socket would stay on the old interface.
+    /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]: exit nodes and accepted
+    /// subnet routes are not supported in TUN mode on Windows yet.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_on(cfg!(windows))
     }
@@ -1214,18 +1211,13 @@ pub enum ConfigError {
     )]
     AppConnectorUnsupported,
 
-    /// An exit node was selected for a TUN node on Windows. The sockets of the engine do not
-    /// bypass the TUN there yet, so a default route would send its own traffic back into it.
-    #[error(
-        "an exit node is not supported in TUN mode on Windows yet: the node's own traffic would loop"
-    )]
+    /// An exit node was selected for a TUN node on Windows, where exit nodes are not supported yet.
+    #[error("an exit node is not supported in TUN mode on Windows yet")]
     ExitNodeUnsupported,
 
-    /// `accept_routes = true` was set for a TUN node on Windows. The sockets of the engine do not
-    /// bypass the TUN there yet, so a subnet route could capture its own traffic.
-    #[error(
-        "accept_routes = true is not supported in TUN mode on Windows yet: a subnet route could capture the node's own traffic"
-    )]
+    /// `accept_routes = true` was set for a TUN node on Windows, where accepted subnet routes are
+    /// not supported yet.
+    #[error("accept_routes = true is not supported in TUN mode on Windows yet")]
     AcceptRoutesUnsupported,
 }
 
@@ -1941,8 +1933,8 @@ mod tests {
         assert_eq!(enabled.validate(), Ok(()));
     }
 
-    // The sockets of the engine do not bypass the TUN on Windows. A start checks this before it
-    // turns a client secret into an auth key.
+    // Exit nodes and subnet routes are not supported in TUN mode on Windows yet. A start checks
+    // this before it turns a client secret into an auth key.
     #[test]
     fn validate_refuses_an_exit_node_and_subnet_routes_in_tun_mode_on_windows() {
         let tun = Config {

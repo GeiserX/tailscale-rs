@@ -2176,6 +2176,8 @@ dependencies = [
 name = "geiserx_ts_host_net"
 version = "0.68.0"
 dependencies = [
+ "geiserx_ts_netmon",
+ "geiserx_ts_netns",
  "if-addrs",
  "ipnet",
  "libc",
@@ -2284,6 +2286,7 @@ version = "0.68.0"
 dependencies = [
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2294,6 +2297,7 @@ dependencies = [
  "socket2",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

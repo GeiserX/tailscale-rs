@@ -5,9 +5,8 @@
 //! decided here, on every platform, so the tests need no Windows. The [`sys`] module only passes it
 //! to the IP Helper API and the registry.
 //!
-//! Only tailnet addresses are routed ([`plan_routes`]): on Windows the sockets of this node do not
-//! yet bypass the TUN, so a default route or a subnet route could send its own encrypted traffic
-//! back into it.
+//! Only tailnet addresses are routed ([`plan_routes`]): exit nodes and subnet routes are not
+//! supported in TUN mode on Windows yet.
 //!
 //! A route is deleted only while its row is still the one Windows made of ours ([`RouteRow`]). If
 //! someone replaces it with an equal one, nothing tells the two apart, and that one is deleted.

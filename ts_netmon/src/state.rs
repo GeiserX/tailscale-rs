@@ -4,8 +4,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
+    sync::RwLock,
     time::Duration,
 };
+
+/// Optional process-wide custom TUN interface name registered by the TUN backend so a
+/// non-default interface name (other than `tailscale*` or `Tailscale`) is still ignored as an
+/// overlay interface and never keeps the node from reporting offline.
+static EXCLUDED_IFACE_NAME: RwLock<Option<String>> = RwLock::new(None);
+
+/// Record (or clear with `None`) a custom TUN interface name to treat as an overlay interface.
+pub fn set_excluded_interface_name(name: Option<&str>) {
+    let mut guard = EXCLUDED_IFACE_NAME
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = name.map(str::to_owned);
+}
 
 use crate::LinkAction;
 
@@ -27,6 +41,12 @@ struct Interface {
 
 // Go net/netmon/state.go:562-582. A utun need not belong to Tailscale.
 fn overlay(name: &str, iface: &Interface) -> bool {
+    let excluded = EXCLUDED_IFACE_NAME
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if excluded.as_deref() == Some(name) {
+        return true;
+    }
     name.starts_with("tailscale")
         || name == "Tailscale"
         || (name.starts_with("utun")

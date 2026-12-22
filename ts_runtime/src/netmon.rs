@@ -79,7 +79,7 @@ pub struct NetmonSupervisorArgs {
 /// Snapshot the current default-route interface's IP addresses, or `None` when unavailable
 /// (Go v1.106.0 `c.netMon.InterfaceState().InterfaceIPs[defIf]`,
 /// wgengine/magicsock/magicsock.go:4081-4083).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
     match system::snapshot().await {
         Ok(state) => {
@@ -93,7 +93,7 @@ pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) async fn default_route_ips() -> Option<Vec<std::net::IpAddr>> {
     None
 }
@@ -850,7 +850,7 @@ impl LinkMonitor for SystemLinkMonitor {
         if *shutdown.borrow() || shutdown.has_changed().is_err() {
             return ts_netmon::NoopLinkMonitor.watch(shutdown);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             Ok(ts_netmon::watch_changes(
                 shutdown,
@@ -858,7 +858,7 @@ impl LinkMonitor for SystemLinkMonitor {
                 system::snapshot,
             ))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             drop(shutdown);
             Err(std::io::Error::new(
@@ -1377,5 +1377,23 @@ mod system {
             assert_eq!(route_index(&msg).unwrap(), None);
             assert!(route_index(&msg[..hdr]).is_err());
         }
+    }
+}
+
+#[cfg(windows)]
+mod system {
+    use std::{future::Future, io};
+
+    use tokio::sync::mpsc;
+    use ts_netmon::NetworkState;
+
+    pub(super) fn subscribe(
+        tx: mpsc::Sender<()>,
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        ts_netmon::windows::subscribe(tx)
+    }
+
+    pub(super) async fn snapshot() -> io::Result<NetworkState> {
+        ts_netmon::windows::snapshot().await
     }
 }

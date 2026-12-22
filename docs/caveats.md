@@ -54,10 +54,9 @@ TUN mode on Windows needs administrator rights and `wintun.dll` next to the prog
 interface addresses, the routes and the DNS rules. This backend is type-checked and its decisions are
 tested, but it has not run on a Windows host yet.
 
-- **No exit node and no subnet routes.** The sockets of the node do not bypass the tunnel yet, so
-  such a route could capture its own traffic. A config with `exit_node` or `accept_routes = true`
-  does not start, and `set_exit_node` and `set_accept_routes(true)` return an error and change
-  nothing.
+- **No exit node and no subnet routes.** Exit nodes and accepted subnet routes are not supported in
+  TUN mode on Windows yet. A config with `exit_node` or `accept_routes = true` does not start, and
+  `set_exit_node` and `set_accept_routes(true)` return an error and change nothing.
 - **DNS address families.** The node gives Windows `100.100.100.100` for IPv4, and also
   `fd7a:115c:a1e0::53` for IPv6 when the adapter has a tailnet IPv6 address and route. If no
   reachable nameserver remains, it leaves the DNS settings alone and reports a health warning.

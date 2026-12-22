@@ -2,8 +2,12 @@
 
 mod state;
 mod watcher;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(all(not(windows), test))]
+mod windows;
 
-pub use state::NetworkState;
+pub use state::{NetworkState, set_excluded_interface_name};
 pub use watcher::watch_changes;
 
 use std::io;

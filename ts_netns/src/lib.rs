@@ -13,6 +13,11 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::set_excluded_interface_luid;
 
 /// Firewall mark set on Linux underlay sockets so policy routing rules send
 /// them to the host `main` table instead of Tailscale's table 52.
@@ -116,6 +121,13 @@ pub mod test_hooks {
 ///   for every socket, so a rebind after a link change follows the new default. If no
 ///   default route is present (e.g. offline), returns `Ok(())`
 ///   (Go `net/netns/netns_darwin.go:48-55,295-315`).
+/// - **Windows**: binds to the non-Tailscale `/0` default-route interface via
+///   `IP_UNICAST_IF` (big-endian index, v4) and/or `IPV6_UNICAST_IF` (host-endian
+///   index, v6), binding both on dual-stack IPv6 sockets. Queries the IP Helper
+///   routing table on every socket so a rebind after a link change follows the new
+///   default. Returns an error if the lookup or `setsockopt` fails; if no default
+///   route is present (`ERROR_NOT_FOUND` or none up), leaves that family unbound
+///   (Go `net/netns/netns_windows.go:33-208`).
 /// - **Other platforms**: no-op.
 pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result<()> {
     #[cfg(any(test, feature = "test-util"))]
@@ -132,7 +144,11 @@ pub fn apply_underlay_bypass(sock: &SockRef<'_>, addr: SocketAddr) -> io::Result
     {
         macos::bind_to_default_interface(sock, addr.is_ipv6())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::bind_to_default_interface(sock, addr)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = sock;
         Ok(())

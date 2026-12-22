@@ -106,8 +106,9 @@ ring-aead = ["ts_tunnel/ring-aead"]
 portmapper = ["dep:ts_portmapper"]
 # Off by default. Enables the TUN-mode overlay transport (ts_transport_tun) so the runtime can
 # run the application data path over a real OS TUN interface instead of the userspace netstack.
-# TUN device creation needs root/CAP_NET_ADMIN; off the ring-only egress path.
-tun = ["dep:ts_transport_tun", "dep:ts_host_net", "dep:etherparse"]
+# Includes `ts_netmon` so Windows TUN mode can always watch default-interface changes even when
+# the opt-in `network-monitor` feature is off.
+tun = ["dep:ts_transport_tun", "dep:ts_host_net", "dep:etherparse", "dep:ts_netmon"]
 # Linux and macOS link monitoring requires both this feature and the runtime
 # Config::network_monitor flag. Both default to off.
 network-monitor = ["dep:ts_netmon"]
