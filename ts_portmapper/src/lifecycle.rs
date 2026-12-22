@@ -85,6 +85,9 @@ pub(super) struct Lifecycle<T> {
 /// Read projections only. Production callers cannot bypass settlement with a mutable view.
 pub(super) struct View<T> {
     pub(super) generation: u64,
+    /// Bumped when UPnP is disabled so in-flight UPnP attempts become stale (even across a rapid
+    /// disable/re-enable toggle) without invalidating in-flight NAT-PMP or PCP probes.
+    pub(super) upnp_generation: u64,
     pub(super) phase: Phase,
     pub(super) local_port: Option<NonZeroU16>,
     pub(super) net: Option<NetSnapshot<T>>,
@@ -161,6 +164,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         Self {
             data: View {
                 generation: 0,
+                upnp_generation: 0,
                 phase: Phase::Running,
                 local_port: None,
                 net: None,
@@ -423,6 +427,8 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         ctx.generation != self.data.generation
             || self.data.phase != Phase::Running
             || self.data.disabled.is_some()
+            || (ctx.rule.proto() == Proto::Upnp
+                && (!self.data.upnp_enabled || ctx.upnp_generation != self.data.upnp_generation))
     }
     pub(super) fn map_refused(
         &mut self,
@@ -716,6 +722,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         self.data.next_attempt_id += 1;
         let ctx = AttemptCtx {
             generation: self.data.generation,
+            upnp_generation: self.data.upnp_generation,
             cap,
             net_gen,
             rule,
@@ -1014,12 +1021,63 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
 }
 
 impl<T: PxpTransport + 'static> Lifecycle<T> {
-    pub(super) fn set_upnp_enabled(&mut self, enabled: bool) {
+    /// Enable or disable UPnP-IGD. Disabling clears cached UPnP discovery state, aborts any
+    /// in-flight UPnP create, and withdraws/orphans any active UPnP mapping without bumping
+    /// `generation` (so in-flight NAT-PMP/PCP probes and mappings are undisturbed).
+    /// Returns `(publish_needed, cleanup_needed)`.
+    pub(super) fn set_upnp_enabled(&mut self, enabled: bool) -> (bool, bool) {
         self.data.upnp_enabled = enabled;
-        if !enabled {
-            self.data.probe.upnp_seen_at = None;
-            self.data.probe.upnp_metas.clear();
+        if enabled {
+            return (false, false);
         }
+        self.data.upnp_generation += 1;
+        self.data.probe.upnp_seen_at = None;
+        self.data.probe.upnp_metas.clear();
+
+        let mut publish = false;
+        let mut cleanup = false;
+        if self.data.facets.upnp == Some(true) {
+            self.data.facets.upnp = Some(false);
+            publish = true;
+        }
+
+        let inflight_upnp = self.data.inflight.as_ref().and_then(|i| {
+            self.data
+                .owned
+                .get(i.rule_id)
+                .is_some_and(|e| e.rule.proto() == Proto::Upnp)
+                .then_some(i.rule_id)
+        });
+        if let Some(rule_id) = inflight_upnp {
+            if let Some(i) = self.data.inflight.take()
+                && let Some(a) = i.abort
+            {
+                a.abort();
+            }
+            self.data.owned.orphan(rule_id);
+            publish = true;
+            cleanup = true;
+        }
+
+        if self
+            .data
+            .mapping
+            .as_ref()
+            .is_some_and(|h| h.m.proto == Proto::Upnp)
+            && let Some(h) = self.data.mapping.take()
+        {
+            self.data.owned.orphan(h.rule_id);
+            tracing::info!(
+                proto = %h.m.proto,
+                external = %h.m.external,
+                reason = "UPnP disabled",
+                "portmapper: mapping lost"
+            );
+            publish = true;
+            cleanup = true;
+        }
+
+        (publish, cleanup)
     }
 
     pub(super) fn probe_observed(
@@ -1067,7 +1125,7 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         } else if protos.pcp {
             self.data.facets.pcp = Some(true);
         }
-        if want_upnp {
+        if want_upnp && self.data.upnp_enabled {
             if r.upnp && !r.upnp_metas.is_empty() {
                 self.data.probe.upnp_seen_at = Some(now);
                 if self.data.probe.upnp_metas != r.upnp_metas {

@@ -2339,6 +2339,7 @@ async fn completed_stale_attempt_cannot_publish_after_invalidation() {
                 .unwrap();
             AttemptCtx {
                 generation: st.generation,
+                upnp_generation: st.upnp_generation,
                 cap,
                 net_gen: ng,
                 rule,
