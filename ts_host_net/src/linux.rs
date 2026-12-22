@@ -29,7 +29,7 @@
 // use them, so suppress the spurious dead-code lint there.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use core::net::Ipv4Addr;
+use core::net::IpAddr;
 
 use ipnet::IpNet;
 
@@ -297,9 +297,9 @@ fn interface_v6_usable(if_name: &str) -> bool {
 }
 
 /// Build the argv for `resolvectl dns <if_name> <ns...>`.
-pub(crate) fn resolvectl_dns_argv(if_name: &str, ns: &[Ipv4Addr]) -> Vec<String> {
+pub(crate) fn resolvectl_dns_argv(if_name: &str, ns: &[IpAddr]) -> Vec<String> {
     let mut argv = vec!["dns".to_owned(), if_name.to_owned()];
-    argv.extend(ns.iter().map(Ipv4Addr::to_string));
+    argv.extend(ns.iter().map(IpAddr::to_string));
     argv
 }
 
@@ -1311,11 +1311,17 @@ mod imp {
             }
         }
 
+        /// An IPv6 nameserver needs the node's IPv6 address on the TUN.
+        fn dns_in_reach(&self, dns: &HostDns) -> HostDns {
+            dns.reachable(!self.address.is_empty())
+        }
+
         pub(super) fn apply_dns_with(
             &mut self,
             dns: &HostDns,
             mut run: impl FnMut(&[String]) -> Result<(), HostNetError>,
         ) -> Result<(), HostNetError> {
+            let dns = &self.dns_in_reach(dns);
             // Go net/dns/manager.go:375-379. An empty scope withdraws; only an
             // explicit root entry asks for a primary resolver.
             if dns.is_withdrawal() {
@@ -1707,6 +1713,10 @@ mod imp {
             self.apply_dns_with(dns, run_resolvectl)
         }
 
+        fn reachable_dns(&self, dns: &HostDns) -> HostDns {
+            self.dns_in_reach(dns)
+        }
+
         fn teardown(&mut self) {
             // Keep the namespace claimed until our rules are out, so that a new router cannot
             // put its own under the same names in between.
@@ -1733,6 +1743,8 @@ pub(crate) use imp::LinuxHostNet;
 
 #[cfg(test)]
 mod tests {
+    use core::net::Ipv4Addr;
+
     use super::*;
 
     use crate::HostDns;
@@ -1741,7 +1753,7 @@ mod tests {
     fn scoped_dns() -> HostDns {
         HostDns {
             if_name: "tun0".into(),
-            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100).into()],
             search_domains: vec!["corp.example".into()],
             match_domains: vec![],
         }
@@ -1810,6 +1822,33 @@ mod tests {
                 "dns tun0 100.100.100.100"
             ]
         );
+    }
+
+    /// systemd-resolved gets the IPv6 nameserver only while the TUN has the node's IPv6 address.
+    #[test]
+    fn an_ipv6_nameserver_needs_the_ipv6_address() {
+        let mut dns = scoped_dns();
+        dns.nameservers.push("fd7a:115c:a1e0::53".parse().unwrap());
+        let fake = FakeIp {
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        for (usable, servers) in [
+            (false, "dns tun0 100.100.100.100"),
+            (true, "dns tun0 100.100.100.100 fd7a:115c:a1e0::53"),
+        ] {
+            let mut host = LinuxHostNet::new();
+            host.apply_routes_with(&v6_node("fd7a::1"), usable, &fake)
+                .unwrap();
+            let mut last = String::new();
+            host.apply_dns_with(&dns, |args| {
+                last = args.join(" ");
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(last, servers);
+        }
     }
 
     // Match domains alone still scope the link: split DNS with no search domain.
@@ -4846,7 +4885,7 @@ mod tests {
 
     #[test]
     fn resolvectl_dns_argv_exact() {
-        let ns = [Ipv4Addr::new(100, 100, 100, 100), Ipv4Addr::new(8, 8, 8, 8)];
+        let ns = [[100, 100, 100, 100], [8, 8, 8, 8]].map(IpAddr::from);
         assert_eq!(
             resolvectl_dns_argv("tailscale0", &ns),
             vec!["dns", "tailscale0", "100.100.100.100", "8.8.8.8"]

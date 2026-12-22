@@ -128,7 +128,7 @@ fn dns(search_domains: &[&str], match_domains: &[&str]) -> HostDns {
     let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
     HostDns {
         if_name: "Tailscale".to_owned(),
-        nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+        nameservers: vec![Ipv4Addr::new(100, 100, 100, 100).into()],
         search_domains: owned(search_domains),
         match_domains: owned(match_domains),
     }

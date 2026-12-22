@@ -99,13 +99,15 @@ pub struct HostRoutes {
     pub netfilter: LinuxNetfilter,
 }
 
-/// System-resolver programming for the TUN interface. IPv4 nameservers only.
+/// System-resolver programming for the TUN interface.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct HostDns {
     /// Name of the TUN interface the resolver is programmed for (e.g. `utun9`).
     pub if_name: String,
-    /// IPv4 nameservers (typically the MagicDNS address `100.100.100.100`).
-    pub nameservers: Vec<Ipv4Addr>,
+    /// Nameservers (typically the MagicDNS addresses `100.100.100.100` and `fd7a:115c:a1e0::53`).
+    /// An IPv6 one is left out while the interface does not have the node's IPv6 address, and
+    /// always on Windows.
+    pub nameservers: Vec<IpAddr>,
     /// Search domains: bare names expand to them (Go `OSConfig.SearchDomains`).
     ///
     /// With systemd-resolved on Linux their queries also go to `nameservers`. On macOS split DNS
@@ -122,6 +124,15 @@ pub struct HostDns {
 }
 
 impl HostDns {
+    /// This config without its IPv6 nameservers unless `v6`: a resolver that the host cannot reach
+    /// would delay every lookup that tries it.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+    pub(crate) fn reachable(&self, v6: bool) -> Self {
+        let mut dns = self.clone();
+        dns.nameservers.retain(|ip| ip.is_ipv4() || v6);
+        dns
+    }
+
     /// Whether this config installs nothing: no nameserver, or no domain to scope it to. Only an
     /// explicit [`PRIMARY_RESOLVER_DOMAIN`] asks for a primary resolver.
     pub fn is_withdrawal(&self) -> bool {
@@ -257,6 +268,14 @@ pub trait HostNet: Send + Sync {
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning.
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError>;
+
+    /// The part of `dns` that [`Self::apply_dns`] gives to the host now, without the nameservers
+    /// that the host cannot reach. It changes when an apply of the routes puts the node's IPv6
+    /// address on the interface or takes it off, so compare this to see whether the DNS settings
+    /// must be applied again.
+    fn reachable_dns(&self, dns: &HostDns) -> HostDns {
+        dns.clone()
+    }
 
     /// Reverse everything previously installed via `apply_*`.
     ///
@@ -672,7 +691,7 @@ mod tests {
 
         let dns = HostDns {
             if_name: "utun9".to_owned(),
-            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+            nameservers: vec![Ipv4Addr::new(100, 100, 100, 100).into()],
             search_domains: vec![],
             match_domains: vec!["ts.net".to_owned()],
         };
@@ -971,7 +990,7 @@ mod tests {
         ] {
             let mut dns = HostDns {
                 if_name: "utun9".into(),
-                nameservers: vec![Ipv4Addr::new(100, 100, 100, 100)],
+                nameservers: vec![Ipv4Addr::new(100, 100, 100, 100).into()],
                 search_domains: strings(search),
                 match_domains: strings(matches),
             };
