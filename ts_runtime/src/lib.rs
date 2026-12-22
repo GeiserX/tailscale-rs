@@ -32,6 +32,7 @@ mod direct;
 /// DNS over TCP for the MagicDNS service IP: the transport a stub resolver retries on when a UDP
 /// answer comes back truncated. Only the TUN application data path serves it today, so it is
 /// compiled with `tun`.
+mod dns_forward_encrypted;
 #[cfg(feature = "tun")]
 mod dns_over_tcp;
 mod env;

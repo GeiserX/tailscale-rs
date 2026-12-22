@@ -431,8 +431,11 @@ pub(crate) enum Decision {
     /// (an off-tailnet name we failed to forward is a soft failure, not a cacheable non-existence —
     /// Go forwarder.go:1297-1307).
     Forward {
-        /// UDP upstreams to try, in order.
+        /// UDP upstreams to try, in order (also used as fallback after `encrypted`).
         upstreams: Vec<SocketAddr>,
+        /// Encrypted (DoH / HTTP-over-WireGuard) upstreams to try ahead of `upstreams`, in Go
+        /// `resolversWithDelays` order.
+        encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
         /// The original query bytes to forward verbatim.
         query: Vec<u8>,
         /// Fallback SERVFAIL response if every upstream fails or times out.
@@ -791,21 +794,18 @@ fn forward_or_nxdomain(
         Upstreams::None => return Decision::Reply(servfail),
     };
 
-    let upstreams: Vec<SocketAddr> = resolvers
-        .iter()
-        .map(DnsResolver::udp_addr)
-        // Anti-leak / IPv6-off: only forward over IPv4 upstreams; never open a v6 socket.
-        .filter(SocketAddr::is_ipv4)
-        .collect();
+    let (encrypted, upstreams) = crate::dns_forward_encrypted::plan_encrypted_upstreams(resolvers);
     // A recursive forward with an active exit-node DoH proxy needs no local upstream:
     // `recursive_plan` delegates it to the exit node.
-    if upstreams.is_empty() && !(recursive && view.exit_doh.is_some()) {
-        // We had a route but every resolver was filtered out (IPv6-only): we cannot forward this
-        // off-tailnet name, so soft-fail rather than assert non-existence.
+    if upstreams.is_empty() && encrypted.is_empty() && !(recursive && view.exit_doh.is_some()) {
+        // We had a route but every resolver was filtered out (IPv6-only, unsupported tls://, or
+        // unbootstrapped https://): we cannot forward this off-tailnet name, so soft-fail rather
+        // than assert non-existence.
         Decision::Reply(servfail)
     } else {
         Decision::Forward {
             upstreams,
+            encrypted,
             query: buf.to_vec(),
             // All upstreams failing at runtime is also an inability to forward, not a non-existence
             // (Go forwarder.go:1297-1307): hand the forwarder a SERVFAIL fallback, not NXDOMAIN.
@@ -992,6 +992,7 @@ pub(crate) enum RecursivePlan {
 /// - Exit node active, no kept-local resolvers => delegate to the exit node's DoH. Recursive DNS
 ///   then egresses from the exit node, not this host (the whole point of routing through an exit
 ///   node: this node's real IP is never used to resolve the peer's public names).
+#[cfg(test)]
 pub(crate) fn recursive_plan(view: &DnsView, default_upstreams: Vec<SocketAddr>) -> RecursivePlan {
     let Some(doh) = view.exit_doh else {
         return RecursivePlan::Udp(default_upstreams);
@@ -999,7 +1000,7 @@ pub(crate) fn recursive_plan(view: &DnsView, default_upstreams: Vec<SocketAddr>)
     let kept: Vec<SocketAddr> = view
         .cfg
         .resolvers_with_exit_node()
-        .map(DnsResolver::udp_addr)
+        .filter_map(DnsResolver::udp_addr)
         // Anti-leak / IPv6-off: only ever resolve over IPv4 upstreams; never open a v6 socket.
         .filter(SocketAddr::is_ipv4)
         .collect();
@@ -1007,6 +1008,33 @@ pub(crate) fn recursive_plan(view: &DnsView, default_upstreams: Vec<SocketAddr>)
         RecursivePlan::Doh(doh)
     } else {
         RecursivePlan::Udp(kept)
+    }
+}
+
+/// Like [`forward_plan`], also carrying encrypted (DoH / HTTP-over-WireGuard) upstreams and
+/// honoring `use_with_exit_node` on encrypted resolvers when an exit node is active.
+pub(crate) fn forward_plan_with_encrypted(
+    view: &DnsView,
+    upstreams: Vec<SocketAddr>,
+    encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+    recursive: bool,
+) -> (
+    RecursivePlan,
+    Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
+) {
+    if !recursive {
+        return (RecursivePlan::Udp(upstreams), encrypted);
+    }
+    let Some(doh) = view.exit_doh else {
+        return (RecursivePlan::Udp(upstreams), encrypted);
+    };
+    let kept_resolvers: Vec<DnsResolver> = view.cfg.resolvers_with_exit_node().cloned().collect();
+    let (kept_enc, kept_udp) =
+        crate::dns_forward_encrypted::plan_encrypted_upstreams(&kept_resolvers);
+    if kept_enc.is_empty() && kept_udp.is_empty() {
+        (RecursivePlan::Doh(doh), Vec::new())
+    } else {
+        (RecursivePlan::Udp(kept_udp), kept_enc)
     }
 }
 
@@ -1042,6 +1070,7 @@ pub(crate) enum ClientTransport {
 /// instead of this host", so every caller — the UDP serve loop, the `query_dns` handler, the TUN
 /// datapath's `plan_intercept` and the DNS-over-TCP connection loop — reads it from here rather than
 /// spelling the branch out again.
+#[cfg(test)]
 pub(crate) fn forward_plan(
     view: &DnsView,
     upstreams: Vec<SocketAddr>,
@@ -1249,7 +1278,7 @@ const DNS_HEADER_LEN: usize = 12;
 /// byte 2). Used to reject off-path/forged datagrams before relaying them back to the stub resolver
 /// as authoritative: matching only the id + QR lets an injector that guesses the id swap in an
 /// answer for a different question, so we also require the echoed question to match.
-fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
+pub(crate) fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
     if query.len() < DNS_HEADER_LEN || resp.len() < DNS_HEADER_LEN {
         return false;
     }
@@ -1274,14 +1303,14 @@ const RCODE_REFUSED: u8 = 5;
 /// is too short to have a header. The EDNS(0) *extended* RCODE bits an OPT record can add are
 /// ignored, as they are in [`find_opt_record`] and in Go's forwarder, which reads the 4-bit
 /// `dnsmessage.Header.RCode`.
-fn response_rcode(msg: &[u8]) -> Option<u8> {
+pub(crate) fn response_rcode(msg: &[u8]) -> Option<u8> {
     msg.get(3).map(|b| b & 0x0F)
 }
 
 /// Whether `msg` carries an RCODE a forwarder must treat as a **soft** error — one that means "this
 /// resolver could not answer", not "here is the answer": [`RCODE_SERVFAIL`] or [`RCODE_REFUSED`].
 /// See [`forward_query`] for what that changes.
-fn is_soft_error(msg: &[u8]) -> bool {
+pub(crate) fn is_soft_error(msg: &[u8]) -> bool {
     matches!(response_rcode(msg), Some(RCODE_SERVFAIL | RCODE_REFUSED))
 }
 
@@ -2007,6 +2036,7 @@ async fn serve(
             }
             Some(Decision::Forward {
                 upstreams,
+                encrypted,
                 query,
                 servfail,
                 recursive,
@@ -2014,7 +2044,8 @@ async fn serve(
                 // A recursive forward is eligible for exit-node DoH delegation; a split-DNS route
                 // always stays on its configured upstreams. Decide the plan against the current
                 // view so a query routed while an exit node is active egresses from that exit node.
-                let plan = forward_plan(&view, upstreams, recursive);
+                let (plan, encrypted) =
+                    forward_plan_with_encrypted(&view, upstreams, encrypted, recursive);
                 // Fail closed at the in-flight cap: drop the query (the stub resolver retries or
                 // times out) rather than spawn an unbounded task that pins an overlay socket for up
                 // to UPSTREAM_TIMEOUT. The permit is moved into the task as a named `_permit` binding
@@ -2037,15 +2068,18 @@ async fn serve(
                     let _permit = permit;
                     let resp = match plan {
                         RecursivePlan::Udp(upstreams) => {
-                            forward_query(
-                                &channel,
-                                &upstreams,
-                                &query,
-                                servfail,
-                                ClientTransport::Udp,
-                                retry,
-                            )
-                            .await
+                            let (resp, _) =
+                                crate::dns_forward_encrypted::forward_encrypted_or_udp(
+                                    &channel,
+                                    &encrypted,
+                                    &upstreams,
+                                    &query,
+                                    servfail,
+                                    ClientTransport::Udp,
+                                    retry,
+                                )
+                                .await;
+                            resp
                         }
                         RecursivePlan::Doh(doh_addr) => {
                             crate::peerapi_doh::forward_doh(
@@ -2362,23 +2396,25 @@ impl Message<Query> for MagicDnsActor {
             ),
             Some(Decision::Forward {
                 upstreams,
+                encrypted,
                 query,
                 servfail,
                 recursive,
             }) => {
-                let plan = forward_plan(&view, upstreams, recursive);
+                let (plan, encrypted) =
+                    forward_plan_with_encrypted(&view, upstreams, encrypted, recursive);
                 match plan {
                     RecursivePlan::Udp(upstreams) => {
-                        let resp = forward_query(
+                        crate::dns_forward_encrypted::forward_encrypted_or_udp(
                             &self.channel,
+                            &encrypted,
                             &upstreams,
                             &query,
                             servfail,
                             ClientTransport::Udp,
                             view.upstream_tcp_retry(),
                         )
-                        .await;
-                        (resp, upstreams)
+                        .await
                     }
                     RecursivePlan::Doh(doh_addr) => {
                         let resp = crate::peerapi_doh::forward_doh(
@@ -2677,6 +2713,71 @@ mod tests {
             dns_result(reply).first_address("db.corp.test", 1),
             Some(addr)
         );
+    }
+
+    #[test]
+    fn decide_plans_doh_upstreams_and_rejects_unsupported_dot_or_unbootstrapped_https() {
+        let query = build_query(7, &["example", "com"], 1, 1);
+
+        // Explicit known DoH resolver (no UDP fallback) produces Decision::Forward with encrypted
+        // target rather than SERVFAIL.
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![DnsResolver {
+            transport: ts_control::ResolverTransport::Doh {
+                url: "https://dns.google/dns-query".into(),
+                bootstrap_resolution: Vec::new(),
+            },
+            use_with_exit_node: false,
+        }];
+        match decide(&view, &query) {
+            Some(Decision::Forward {
+                upstreams,
+                encrypted,
+                ..
+            }) => {
+                assert!(upstreams.is_empty());
+                assert_eq!(encrypted.len(), 1);
+                assert_eq!(encrypted[0].url, "https://dns.google/dns-query");
+            }
+            _ => panic!("expected Forward for known DoH resolver"),
+        }
+
+        // Unbootstrapped unknown https:// and tls:// (DoT) cannot be dialed -> SERVFAIL.
+        for transport in [
+            ts_control::ResolverTransport::Doh {
+                url: "https://unknown.example/dns-query".into(),
+                bootstrap_resolution: Vec::new(),
+            },
+            ts_control::ResolverTransport::Dot {
+                url: "tls://dns.quad9.net:853".into(),
+                bootstrap_resolution: vec!["9.9.9.9".parse().unwrap()],
+            },
+        ] {
+            view.cfg.resolvers = vec![DnsResolver {
+                transport,
+                use_with_exit_node: false,
+            }];
+            match decide(&view, &query) {
+                Some(Decision::Reply(resp)) => {
+                    assert_eq!(response_rcode(&resp), Some(RCODE_SERVFAIL))
+                }
+                _ => panic!("expected SERVFAIL for undialable encrypted resolver"),
+            }
+        }
+
+        // use_with_exit_node on a DoH resolver keeps it local even when an exit node is active.
+        view.cfg.resolvers = vec![DnsResolver {
+            transport: ts_control::ResolverTransport::Doh {
+                url: "https://dns.nextdns.io/c3a884".into(),
+                bootstrap_resolution: Vec::new(),
+            },
+            use_with_exit_node: true,
+        }];
+        view.exit_doh = Some("100.64.0.99:41234".parse().unwrap());
+        let (plan, enc) = forward_plan_with_encrypted(&view, Vec::new(), Vec::new(), true);
+        assert_eq!(plan, RecursivePlan::Udp(Vec::new()));
+        assert_eq!(enc.len(), 1);
+        assert_eq!(enc[0].url, "https://dns.nextdns.io/c3a884");
     }
 
     /// `build_query` plus an EDNS(0) OPT record in the additional section advertising `udp_size` as

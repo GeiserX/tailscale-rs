@@ -99,9 +99,7 @@ use ts_dns_wire::{Rcode, decode_query, encode_response_with_query_flags};
 use ts_packetfilter::FilterExt;
 
 use crate::{
-    magic_dns::{
-        ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide, forward_query,
-    },
+    magic_dns::{ClientTransport, Decision, DnsView, check_response_size_and_set_tc, decide},
     packetfilter::LiveFilterRx,
 };
 
@@ -484,6 +482,7 @@ async fn resolve(
         // egress gate there already applied.
         ServerDecision::Forward {
             upstreams,
+            encrypted: _,
             query,
             servfail,
         } if host_resolver.is_some() => {
@@ -496,18 +495,21 @@ async fn resolve(
         }
         ServerDecision::Forward {
             upstreams,
+            encrypted,
             query,
             servfail,
         } => {
-            forward_query(
+            let (resp, _) = crate::dns_forward_encrypted::forward_encrypted_or_udp(
                 channel,
+                &encrypted,
                 &upstreams,
                 &query,
                 servfail,
                 PEER_CLIENT_TRANSPORT,
                 view.upstream_tcp_retry(),
             )
-            .await
+            .await;
+            resp
         }
     }
 }
@@ -577,6 +579,7 @@ enum ServerDecision {
     Reply(Vec<u8>),
     Forward {
         upstreams: Vec<SocketAddr>,
+        encrypted: Vec<crate::dns_forward_encrypted::EncryptedUpstream>,
         query: Vec<u8>,
         /// Fallback response if every upstream fails — a SERVFAIL, carried over from the shared
         /// [`Decision::Forward`]: an off-tailnet name the exit-node DoH server couldn't forward is a
@@ -642,6 +645,7 @@ fn server_decide(
         {
             ServerDecision::Forward {
                 upstreams: host_resolver.into_iter().collect(),
+                encrypted: Vec::new(),
                 query: query.to_vec(),
                 servfail: resp,
             }
@@ -649,6 +653,7 @@ fn server_decide(
         Some(Decision::Reply(resp)) => ServerDecision::Reply(resp),
         Some(Decision::Forward {
             upstreams,
+            encrypted,
             query,
             servfail,
             // The exit-node DNS proxy resolves recursively itself; it never re-delegates to its own
@@ -666,12 +671,13 @@ fn server_decide(
             // none. A split-DNS resolver such as `10.0.0.53` is an address on the tailnet's side:
             // dialled from a host socket it would reach whatever holds `10.0.0.53` on the exit
             // host's LAN.
-            let upstreams = match host_resolver {
-                Some(resolver) => vec![resolver],
-                None => upstreams,
+            let (upstreams, encrypted) = match host_resolver {
+                Some(resolver) => (vec![resolver], Vec::new()),
+                None => (upstreams, encrypted),
             };
             ServerDecision::Forward {
                 upstreams,
+                encrypted,
                 query,
                 servfail,
             }

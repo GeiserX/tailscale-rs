@@ -14,13 +14,11 @@ pub struct ExtraRecord {
 
 /// An upstream DNS resolver to forward non-overlay queries to (Go `tailcfg.DNSResolver`).
 ///
-/// Only plaintext UDP resolvers (`IP:port`, default port 53) are supported today; encrypted
-/// transports (DoH/DoT) are parsed off the wire but dropped here as a documented TODO seam —
-/// adding them only requires extending [`from_serde`][DnsConfig::from_serde] and the magic_dns
-/// forwarder, not the wire format.
+/// Carries plaintext UDP (`IP:port`, default port 53), DNS-over-HTTPS (`https://...`),
+/// DNS-over-HTTP over WireGuard (`http://...`), and DNS-over-TLS (`tls://...`) endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Resolver {
-    /// The transport/address of this resolver. Only [`ResolverTransport::Udp`] is supported.
+    /// The transport and endpoint address of this resolver.
     pub transport: ResolverTransport,
     /// Continue using this resolver even while an exit node is in use (Go `UseWithExitNode`).
     ///
@@ -31,39 +29,66 @@ pub struct Resolver {
     pub use_with_exit_node: bool,
 }
 
-/// The transport of a [`Resolver`]. Only plaintext UDP is forwarded today; encrypted transports are
-/// dropped at parse time (see `Resolver::from_serde`).
+/// The transport of a [`Resolver`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResolverTransport {
     /// Classic plaintext DNS over UDP at this address.
     Udp(SocketAddr),
+    /// DNS over HTTPS (`https://...`), optionally carrying control-supplied bootstrap IPs
+    /// (Go `dnstype.Resolver.BootstrapResolution`).
+    Doh {
+        /// The `https://` DoH endpoint URL.
+        url: String,
+        /// Optional bootstrap IP addresses for the DoH server's hostname.
+        bootstrap_resolution: Vec<IpAddr>,
+    },
+    /// DNS over HTTP over WireGuard (`http://...`, e.g. peerAPI DoH / app connectors).
+    Http(String),
+    /// DNS over TLS (`tls://...`). Retained from the wire for Go parity; Go's forwarder
+    /// (`net/dns/resolver/forwarder.go:752-755`) does not yet dial `tls://` resolvers.
+    Dot {
+        /// The `tls://` DoT endpoint URI.
+        url: String,
+        /// Optional bootstrap IP addresses for the DoT server's hostname.
+        bootstrap_resolution: Vec<IpAddr>,
+    },
 }
 
 impl Resolver {
-    /// Build a UDP resolver from the borrowed serde view, or `None` for an encrypted transport
-    /// (DoH/DoT/DoH-over-WireGuard) we do not yet forward to.
+    /// Build a resolver from the borrowed serde view.
     pub(crate) fn from_serde(r: &ts_control_serde::DnsResolver<'_>) -> Option<Self> {
-        match r.addr {
-            ts_control_serde::DnsResolverAddr::Plaintext(addr) => Some(Resolver {
-                transport: ResolverTransport::Udp(addr),
-                use_with_exit_node: r.use_with_exit_node,
-            }),
-            // TODO: support DoH/DoT/HttpWireguard upstreams. Until then they are dropped so we
-            // never silently treat an encrypted resolver as a plaintext one.
-            _ => None,
-        }
+        let transport = match r.addr {
+            ts_control_serde::DnsResolverAddr::Plaintext(addr) => ResolverTransport::Udp(addr),
+            ts_control_serde::DnsResolverAddr::Https(url) => ResolverTransport::Doh {
+                url: url.into(),
+                bootstrap_resolution: r.bootstrap_resolution.clone(),
+            },
+            ts_control_serde::DnsResolverAddr::HttpWireguard(url) => {
+                ResolverTransport::Http(url.into())
+            }
+            ts_control_serde::DnsResolverAddr::Tls(url) => ResolverTransport::Dot {
+                url: url.into(),
+                bootstrap_resolution: r.bootstrap_resolution.clone(),
+            },
+        };
+        Some(Resolver {
+            transport,
+            use_with_exit_node: r.use_with_exit_node,
+        })
     }
 
-    /// The plaintext UDP socket address of this resolver.
-    pub fn udp_addr(&self) -> SocketAddr {
+    /// The plaintext UDP socket address of this resolver, or `None` for encrypted/URL transports.
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
         match self.transport {
-            ResolverTransport::Udp(addr) => addr,
+            ResolverTransport::Udp(addr) => Some(addr),
+            ResolverTransport::Doh { .. }
+            | ResolverTransport::Http(_)
+            | ResolverTransport::Dot { .. } => None,
         }
     }
 }
 
-/// Collect the supported (UDP) resolvers from a serde resolver list, dropping `None` entries and
-/// unsupported transports.
+/// Collect the resolvers from a serde resolver list, dropping `None` entries.
 fn resolvers_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> Vec<Resolver> {
     list.iter()
         .filter_map(|r| r.as_ref())
@@ -429,7 +454,62 @@ mod tests {
         assert_eq!(surviving.len(), 1);
         assert_eq!(
             surviving[0].udp_addr(),
-            SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 53))
+            Some(SocketAddr::from((Ipv4Addr::new(100, 64, 0, 1), 53)))
+        );
+    }
+
+    #[test]
+    fn from_serde_preserves_doh_http_and_dot_resolvers_with_bootstrap() {
+        use core::net::Ipv4Addr;
+
+        let bootstrap = alloc::vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))];
+        let doh = ts_control_serde::DnsResolver {
+            addr: ts_control_serde::DnsResolverAddr::Https("https://dns.corp.example/dns-query"),
+            bootstrap_resolution: bootstrap.clone(),
+            use_with_exit_node: true,
+        };
+        let http = ts_control_serde::DnsResolver {
+            addr: ts_control_serde::DnsResolverAddr::HttpWireguard(
+                "http://100.64.0.2:1234/dns-query",
+            ),
+            bootstrap_resolution: Vec::new(),
+            use_with_exit_node: false,
+        };
+        let dot = ts_control_serde::DnsResolver {
+            addr: ts_control_serde::DnsResolverAddr::Tls("tls://dns.quad9.net:853"),
+            bootstrap_resolution: Vec::new(),
+            use_with_exit_node: false,
+        };
+
+        let serde_config = ts_control_serde::DnsConfig {
+            magic_dns: true,
+            resolvers: alloc::vec![Some(doh), Some(http), Some(dot)],
+            ..Default::default()
+        };
+
+        let config = DnsConfig::from_serde(&serde_config);
+        assert_eq!(config.resolvers.len(), 3);
+        assert_eq!(
+            config.resolvers[0],
+            Resolver {
+                transport: ResolverTransport::Doh {
+                    url: "https://dns.corp.example/dns-query".into(),
+                    bootstrap_resolution: bootstrap,
+                },
+                use_with_exit_node: true,
+            }
+        );
+        assert_eq!(config.resolvers[0].udp_addr(), None);
+        assert_eq!(
+            config.resolvers[1].transport,
+            ResolverTransport::Http("http://100.64.0.2:1234/dns-query".into())
+        );
+        assert_eq!(
+            config.resolvers[2].transport,
+            ResolverTransport::Dot {
+                url: "tls://dns.quad9.net:853".into(),
+                bootstrap_resolution: Vec::new(),
+            }
         );
     }
 }
