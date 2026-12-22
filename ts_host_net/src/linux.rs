@@ -540,9 +540,10 @@ mod imp {
     /// Go v1.106.0 router_linux.go:1512-1523,1581-1635 assumes a single
     /// owner. Two runtimes would each delete the other's rules and replace
     /// the shared MagicDNS route (ipn/ipnlocal/local.go:7005-7007).
+    #[derive(Clone)]
     pub(super) struct PolicyLease {
         #[cfg(target_os = "linux")]
-        _socket: std::os::unix::net::UnixDatagram,
+        _socket: std::sync::Arc<std::os::unix::net::UnixDatagram>,
     }
 
     #[cfg(test)]
@@ -550,7 +551,7 @@ mod imp {
         pub(super) fn fake() -> Self {
             Self {
                 #[cfg(target_os = "linux")]
-                _socket: std::os::unix::net::UnixDatagram::unbound().unwrap(),
+                _socket: std::os::unix::net::UnixDatagram::unbound().unwrap().into(),
             }
         }
     }
@@ -571,7 +572,9 @@ mod imp {
                     "cannot claim TUN policy routing in this network namespace: {e}"
                 ))
             })?;
-            Ok(Self { _socket: socket })
+            Ok(Self {
+                _socket: socket.into(),
+            })
         }
     }
 
@@ -635,6 +638,8 @@ mod imp {
         rules_installed: [[bool; 4]; 2],
         /// Held through rollback and until the last route is removed.
         policy_lease: Option<PolicyLease>,
+        /// Families whose table 52 was inspected under `policy_lease`.
+        inspected: Vec<Family>,
         /// Interface a `resolvectl` DNS config was applied to, if any.
         dns_if: Option<String>,
     }
@@ -655,6 +660,7 @@ mod imp {
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
                 policy_lease: None,
+                inspected: Vec::new(),
                 dns_if: None,
             }
         }
@@ -681,28 +687,14 @@ mod imp {
                     .all(|f| self.rules_installed[f.index()].iter().all(|&r| r))
         }
 
-        /// Install `routes`, and on the first call the policy rules.
-        ///
-        /// `ops.policy_routing` answers whether the kernel has policy routing (Go runs
-        /// `ip rule`, `wgengine/router/osrouter/router_linux.go:157-158`). It
-        /// runs once; the answer fixes the route table for this instance. On
-        /// the first install the rules are deleted and then added, so rules a
-        /// crashed run left behind are replaced, not duplicated (Go `addIPRules`,
-        /// `wgengine/router/osrouter/router_linux.go:1512-1525`). Go adds the
-        /// rules in `Up` before any route (lines 375-389); so do we.
-        ///
-        /// IPv6 rules are added with the IPv4 ones when `v6_usable` (IPv6 is enabled on the
-        /// TUN) and the kernel has IPv6 policy routing, as Go adds rules for every family in
-        /// `addrFamilies` (lines 1502-1507,1666-1698). IPv6 routes then go in table 52 too.
-        /// They are never installed with policy routing but without the IPv6 rules: in table 52
-        /// they would do nothing, and in `main` they would capture the marked IPv6 underlay
-        /// sockets the rules exist to exempt.
-        pub(super) fn apply_routes_with(
+        /// Check `routes` and claim this network namespace, before anything in it changes. Returns
+        /// whether the kernel has policy routing. Without it nothing is claimed here.
+        pub(super) fn claim_with(
             &mut self,
             routes: &HostRoutes,
             v6_usable: bool,
             ops: &impl IpOps,
-        ) -> Result<(), HostNetError> {
+        ) -> Result<bool, HostNetError> {
             // Reject bad input before touching namespace-wide state.
             if !valid_if_name(&routes.if_name) {
                 return Err(HostNetError::Route(format!(
@@ -730,7 +722,6 @@ mod imp {
                 available
             });
 
-            let mut added_rules = false;
             if policy_routing && !self.rules_complete() {
                 if !self.any_rule_installed() {
                     self.families = vec![Family::V4];
@@ -747,7 +738,69 @@ mod imp {
                         ops.throw_del(net)?;
                     }
                     self.policy_lease = Some(lease);
+                    self.inspected = self.families.clone();
                 }
+                // IPv6 can come up between a failed apply, which keeps the lease, and the next one.
+                for &family in &self.families {
+                    if !self.inspected.contains(&family) {
+                        for net in &ops.inspect(family)? {
+                            ops.throw_del(net)?;
+                        }
+                        self.inspected.push(family);
+                    }
+                }
+            }
+            Ok(policy_routing)
+        }
+
+        /// Claim this network namespace for the firewall, which takes over every ts-* chain in it.
+        /// A live router must keep its chains, so without the claim there is no firewall change:
+        /// an error if `routes` asks for rules, else `false`.
+        pub(super) fn claim_firewall_with(
+            &mut self,
+            routes: &HostRoutes,
+            v6_usable: bool,
+            ops: &impl IpOps,
+        ) -> Result<bool, HostNetError> {
+            self.claim_with(routes, v6_usable, ops)?;
+            if self.policy_lease.is_none() {
+                // No policy routing, so there is no table 52 to inspect.
+                match ops.claim(&[]) {
+                    Ok((lease, _)) => self.policy_lease = Some(lease),
+                    Err(_) if routes.netfilter.mode == crate::NetfilterMode::Off => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(true)
+        }
+
+        /// Install `routes`, and on the first call the policy rules.
+        ///
+        /// `ops.policy_routing` answers whether the kernel has policy routing (Go runs
+        /// `ip rule`, `wgengine/router/osrouter/router_linux.go:157-158`). It
+        /// runs once; the answer fixes the route table for this instance. On
+        /// the first install the rules are deleted and then added, so rules a
+        /// crashed run left behind are replaced, not duplicated (Go `addIPRules`,
+        /// `wgengine/router/osrouter/router_linux.go:1512-1525`). Go adds the
+        /// rules in `Up` before any route (lines 375-389); so do we.
+        ///
+        /// IPv6 rules are added with the IPv4 ones when `v6_usable` (IPv6 is enabled on the
+        /// TUN) and the kernel has IPv6 policy routing, as Go adds rules for every family in
+        /// `addrFamilies` (lines 1502-1507,1666-1698). IPv6 routes then go in table 52 too.
+        /// They are never installed with policy routing but without the IPv6 rules: in table 52
+        /// they would do nothing, and in `main` they would capture the marked IPv6 underlay
+        /// sockets the rules exist to exempt.
+        pub(super) fn apply_routes_with(
+            &mut self,
+            routes: &HostRoutes,
+            v6_usable: bool,
+            ops: &impl IpOps,
+        ) -> Result<(), HostNetError> {
+            let policy_routing = self.claim_with(routes, v6_usable, ops)?;
+            let mut added_rules = false;
+            if policy_routing && !self.rules_complete() {
                 for family in self.families.clone() {
                     for (idx, argv) in policy_rules_del_argvs(family).iter().enumerate() {
                         ops.rule_del(argv)?;
@@ -1536,7 +1589,9 @@ mod imp {
             #[cfg(target_os = "linux")]
             let previous = self.firewall.clone();
             #[cfg(target_os = "linux")]
-            if let Err(error) = self.firewall.apply(routes, v6) {
+            if self.claim_firewall_with(routes, v6, &SystemIp)?
+                && let Err(error) = self.firewall.apply(routes, v6)
+            {
                 self.firewall.restore(&previous);
                 return Err(error);
             }
@@ -1553,9 +1608,18 @@ mod imp {
         }
 
         fn teardown(&mut self) {
+            // Keep the namespace claimed until our rules are out, so that a new router cannot
+            // put its own under the same names in between.
+            #[cfg(target_os = "linux")]
+            let lease = self.policy_lease.clone();
             self.teardown_routes_with(&SystemIp);
             #[cfg(target_os = "linux")]
-            self.firewall.restore(&Default::default());
+            {
+                self.firewall.restore(&Default::default());
+                if !self.firewall.is_empty() {
+                    self.policy_lease = lease;
+                }
+            }
 
             if let Err(e) = self.clear_dns(run_resolvectl) {
                 tracing::debug!(error = %e, "ignoring resolvectl revert failure");
@@ -2719,6 +2783,72 @@ mod tests {
         assert!(claim().is_err());
         drop(first);
         assert!(claim().is_ok());
+    }
+
+    // The firewall takes over every ts-* chain, so the namespace is claimed before it runs, also
+    // on a kernel without policy routing. A router that is alive keeps its chains.
+    #[test]
+    fn the_firewall_waits_for_the_namespace_claim() {
+        use crate::NetfilterMode;
+
+        for policy in [true, false] {
+            let fake = FakeIp::default();
+            fake.policy.set(policy);
+            let mut host = LinuxHostNet::new();
+            let desired = routes(vec!["192.0.2.0/24".parse().unwrap()]);
+            assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+            assert_eq!(fake.take(), ["probe", "claim"], "policy routing {policy}");
+            assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+            fake.apply(&mut host, &desired, false).unwrap();
+            assert!(!fake.take().contains(&"claim".to_owned()), "claimed twice");
+        }
+
+        let busy = FakeIp {
+            policy: true.into(),
+            table_dump: b"default dev tailscale0",
+            ..FakeIp::default()
+        };
+        for mode in [NetfilterMode::Off, NetfilterMode::On] {
+            let mut desired = routes(vec![]);
+            desired.netfilter.mode = mode;
+            let mut host = LinuxHostNet::new();
+            assert!(host.claim_firewall_with(&desired, false, &busy).is_err());
+        }
+    }
+
+    // A first apply that fails after the claim installs no rule. If IPv6 is usable on the next one,
+    // its table 52 is inspected before anything goes in it.
+    #[test]
+    fn ipv6_that_comes_up_after_a_failed_apply_is_inspected() {
+        let desired = routes(vec!["192.0.2.0/24".parse().unwrap()]);
+        let mut host = LinuxHostNet::new();
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+
+        let stale = FakeIp {
+            policy: true.into(),
+            policy_v6: true,
+            table_dump: b"throw 2001:db8::/32 proto 82 metric 1024\n",
+            ..FakeIp::default()
+        };
+        assert!(host.claim_firewall_with(&desired, true, &stale).unwrap());
+        let log = stale.take();
+        assert!(log.contains(&"inspect -6".into()), "{log:?}");
+        assert!(!log.contains(&"claim".into()), "claimed twice: {log:?}");
+        assert!(log.iter().any(|l| l.contains("2001:db8::/32")), "{log:?}");
+        assert!(host.claim_firewall_with(&desired, true, &stale).unwrap());
+        assert!(!stale.take().contains(&"inspect -6".into()), "only once");
+
+        let busy = FakeIp {
+            policy: true.into(),
+            policy_v6: true,
+            table_dump: b"default dev tailscale0",
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+        assert!(host.claim_firewall_with(&desired, true, &busy).is_err());
     }
 
     #[test]
