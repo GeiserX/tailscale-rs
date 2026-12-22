@@ -2412,8 +2412,7 @@ async fn serve(
 pub struct MagicDnsActor {
     /// Keeps the socket-serving task alive for the lifetime of the actor.
     _joinset: JoinSet<()>,
-    /// The [`Query`]s under way, at most [`MAX_INFLIGHT_FORWARDS`]. They end with the actor.
-    queries: JoinSet<()>,
+    queries: Queries,
     /// The latest view, shared with the answer loop.
     view_tx: watch::Sender<Arc<DnsView>>,
     /// The runtime [`Env`], retained so each view rebuild (the `StateUpdate` / `PeerState` handlers)
@@ -2710,7 +2709,7 @@ impl kameo::Actor for MagicDnsActor {
 
         Ok(Self {
             _joinset: joinset,
-            queries: JoinSet::new(),
+            queries: Queries::default(),
             view_tx,
             env,
             channel: channel.into(),
@@ -2734,12 +2733,30 @@ fn servfail_response() -> Vec<u8> {
 impl Message<Query> for MagicDnsActor {
     type Reply = DelegatedReply<DnsQueryResult>;
 
-    /// The exchange runs beside the mailbox, so that a netmap that arrives meanwhile reaches the view
-    /// and can end it.
     async fn handle(&mut self, query: Query, ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.queries
+            .answer(query, self.view_tx.subscribe(), self.channel.clone(), ctx)
+    }
+}
+
+/// The [`Query`]s under way of an actor that keeps a view, at most [`MAX_INFLIGHT_FORWARDS`]. They
+/// end with the actor.
+#[derive(Default)]
+pub(crate) struct Queries(JoinSet<()>);
+
+impl Queries {
+    /// Answer `query` from `views` and through `channel`. The exchange runs beside the mailbox, so
+    /// that a netmap that arrives meanwhile reaches the view and can end it.
+    pub(crate) fn answer<A: kameo::Actor>(
+        &mut self,
+        query: Query,
+        views: watch::Receiver<Arc<DnsView>>,
+        channel: OverlayDialer,
+        ctx: &mut Context<A, DelegatedReply<DnsQueryResult>>,
+    ) -> DelegatedReply<DnsQueryResult> {
         let (reply, sender) = ctx.reply_sender();
-        while self.queries.try_join_next().is_some() {}
-        if self.queries.len() >= MAX_INFLIGHT_FORWARDS {
+        while self.0.try_join_next().is_some() {}
+        if self.0.len() >= MAX_INFLIGHT_FORWARDS {
             tracing::warn!(
                 max = MAX_INFLIGHT_FORWARDS,
                 "magic dns: at max in-flight programmatic queries"
@@ -2753,8 +2770,8 @@ impl Message<Query> for MagicDnsActor {
             }
             return reply;
         }
-        let answer = query.answer(self.view_tx.subscribe(), self.channel.clone());
-        self.queries.spawn(async move {
+        let answer = query.answer(views, channel);
+        self.0.spawn(async move {
             let answer = answer.await;
             if let Some(sender) = sender {
                 sender.send(answer);
