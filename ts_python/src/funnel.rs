@@ -1,6 +1,9 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
-use pyo3::{exceptions::PyStopIteration, prelude::*};
+use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf},
@@ -9,7 +12,12 @@ use tokio::{
 
 use ts_runtime::{funnel::FunnelAccepted, serve::AsyncReadWrite};
 
-use crate::{PyFut, py_value_err};
+use crate::{
+    PyFut,
+    awaitable::{Awaitable, Source},
+    py_value_err,
+    recv::Reader,
+};
 
 /// The most bytes one [`FunnelStream::recv`] returns.
 const RECV_CHUNK: usize = 16 * 1024;
@@ -122,11 +130,8 @@ impl FunnelListener {
     /// Blocks indefinitely until a connection is ready to be accepted. Raises `ValueError` once the
     /// listener is closed, or replaced by a new `listen_funnel` call. Cancelling it loses no
     /// connection: the next `accept` gets it.
-    pub fn accept(&self) -> Accept {
-        Accept {
-            queue: Arc::clone(&self.queue),
-            waiting: None,
-        }
+    pub fn accept(&self) -> Awaitable {
+        Awaitable::new(self.queue.clone())
     }
 
     /// Stop listening. Accepted streams stay open; a connection that was not accepted yet is
@@ -141,53 +146,19 @@ impl FunnelListener {
     }
 }
 
-/// What `FunnelListener.accept` returns, to be awaited.
-///
-/// Not a future of [`future_into_py`]: when Python cancels one of those while its result is on the
-/// way, the result is dropped. This takes the connection on the event loop, in the same step that
-/// hands it to the caller.
-#[pyclass(module = "_internal")]
-pub struct Accept {
-    queue: Arc<Queue<FunnelAccepted>>,
-    /// The iterator of the Python future that waits for [`Queue::ready`].
-    waiting: Option<Py<PyAny>>,
-}
-
-#[pymethods]
-impl Accept {
-    fn __await__(this: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        this
-    }
-
-    fn __iter__(this: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        this
-    }
-
-    /// One step of the await: the future to wait for, or `StopIteration` with the connection.
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        loop {
-            if let Some(waiting) = &self.waiting {
-                match waiting.call_method0(py, "__next__") {
-                    Err(e) if e.is_instance_of::<PyStopIteration>(py) => self.waiting = None,
-                    step => return step,
-                }
+impl Source for Queue<FunnelAccepted> {
+    fn take(&self, py: Python<'_>) -> Option<PyResult<Py<PyAny>>> {
+        match self.take() {
+            Taken::Item(accepted) => {
+                Some(Py::new(py, FunnelStream::new(accepted)).map(|stream| stream.into_any()))
             }
-            match self.queue.take() {
-                Taken::Item(accepted) => {
-                    let stream = Py::new(py, FunnelStream::new(accepted))?;
-                    return Err(PyStopIteration::new_err((stream,)));
-                }
-                Taken::Closed => return Err(py_value_err("the funnel listener is closed")),
-                Taken::Empty => {
-                    let queue = Arc::clone(&self.queue);
-                    let ready = future_into_py(py, async move {
-                        queue.ready().await;
-                        Ok(())
-                    })?;
-                    self.waiting = Some(ready.call_method0("__await__")?.unbind());
-                }
-            }
+            Taken::Closed => Some(Err(py_value_err("the funnel listener is closed"))),
+            Taken::Empty => None,
         }
+    }
+
+    fn ready(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move { Queue::ready(&self).await })
     }
 }
 
@@ -235,14 +206,24 @@ pub struct FunnelStream {
     #[pyo3(get)]
     src: String,
     stream: Arc<Stream<Box<dyn AsyncReadWrite>>>,
+    reader: Arc<Reader>,
 }
 
 impl FunnelStream {
-    fn new(accepted: FunnelAccepted) -> Self {
+    pub(crate) fn new(accepted: FunnelAccepted) -> Self {
+        let stream = Arc::new(Stream::new(accepted.stream));
+        let reader = Reader::new({
+            let stream = Arc::clone(&stream);
+            move || {
+                let stream = Arc::clone(&stream);
+                async move { stream.recv().await.map_err(|e| e.to_string()) }
+            }
+        });
         Self {
             target: accepted.target,
             src: accepted.src,
-            stream: Arc::new(Stream::new(accepted.stream)),
+            stream,
+            reader,
         }
     }
 }
@@ -261,10 +242,10 @@ impl FunnelStream {
     }
 
     /// Receive bytes from the stream. Returns no bytes once the client has finished sending.
-    pub fn recv<'p>(&self, py: Python<'p>) -> PyFut<'p> {
-        let stream = Arc::clone(&self.stream);
-
-        future_into_py(py, async move { stream.recv().await.map_err(py_value_err) })
+    ///
+    /// Cancelling it loses no bytes: the next `recv` gets them.
+    pub fn recv(&self) -> Awaitable {
+        Awaitable::new(self.reader.clone())
     }
 
     /// Finish sending, so the client sees the end of the stream. `recv` still works.
