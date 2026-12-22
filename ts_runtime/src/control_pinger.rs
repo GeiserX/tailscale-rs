@@ -18,6 +18,7 @@ use crate::{
     control_runner::{self, ControlRunner},
     dataplane::{self, DataplaneActor},
     direct::{self, DirectManager},
+    multiderp::{self, Multiderp},
     netstack_actor::{self, NetstackActor},
     peer_tracker::{self, PeerTracker},
 };
@@ -36,6 +37,7 @@ pub(crate) struct ControlPinger {
     pub(crate) peer_tracker: WeakActorRef<PeerTracker>,
     pub(crate) dataplane: WeakActorRef<DataplaneActor>,
     pub(crate) direct: WeakActorRef<DirectManager>,
+    pub(crate) multiderp: WeakActorRef<Multiderp>,
     /// `None` in TUN mode, which has no application netstack.
     pub(crate) netstack: Option<WeakActorRef<NetstackActor>>,
     /// The control runner, set once it is spawned (it is spawned with this pinger in its config).
@@ -102,10 +104,17 @@ impl ControlPinger {
             .get()
             .and_then(WeakActorRef::upgrade)
             .ok_or("control runner gone")?;
-        control
-            .ask(control_runner::SelfNode)
+        // Use `WatchSelfNode` (a synchronous subscribe with no spawned waiter) so dropping this
+        // future on caller timeout immediately cancels any wait for the first self node.
+        let mut rx = control
+            .ask(control_runner::WatchSelfNode)
             .await
-            .map_err(|e| format!("self node: {e}"))
+            .map_err(|e| format!("self node: {e}"))?;
+        Ok(rx
+            .wait_for(|n| n.is_some())
+            .await
+            .ok()
+            .and_then(|n| n.clone()))
     }
 
     /// Look up the peer that directly owns Tailscale IP `ip` (Go `NodeByAddr`,
@@ -137,12 +146,27 @@ impl ControlPinger {
         resolve_ping_target(own.as_ref(), &peer_tracker, &self.dataplane, ip).await
     }
 
+    pub(crate) async fn ping_with_timeout(
+        &self,
+        ip: IpAddr,
+        ping_type: PingType,
+        timeout: Duration,
+    ) -> Result<PingResult, String> {
+        // The caller's timeout covers the entire ping operation, including waiting for self
+        // node and peer/route lookup.
+        tokio::time::timeout(timeout, async {
+            if ping_type == PingType::PeerApi {
+                return self.ping_peer_api(ip, timeout).await;
+            }
+            let target = self.target(ip).await?;
+            self.ping_target(ip, ping_type, target, timeout).await
+        })
+        .await
+        .map_err(|_| "ping timed out".to_string())?
+    }
+
     async fn ping(&self, ip: IpAddr, ping_type: PingType) -> Result<PingResult, String> {
-        if ping_type == PingType::PeerApi {
-            return self.ping_peer_api(ip).await;
-        }
-        let target = self.target(ip).await?;
-        self.ping_target(ip, ping_type, target).await
+        self.ping_with_timeout(ip, ping_type, PING_TIMEOUT).await
     }
 
     /// Go `userspaceEngine.Ping` (`wgengine/userspace.go:1282-1308`) once the target is known.
@@ -151,6 +175,7 @@ impl ControlPinger {
         ip: IpAddr,
         ping_type: PingType,
         target: Target,
+        timeout: Duration,
     ) -> Result<PingResult, String> {
         let mut res = PingResult {
             ip: ip.to_string(),
@@ -169,21 +194,31 @@ impl ControlPinger {
             Target::Peer(peer) => peer,
         };
         match ping_type {
-            PingType::Disco => self.ping_disco(&peer, res).await,
-            PingType::Icmp => self.ping_icmp(ip, &peer, res).await,
+            PingType::Disco => self.ping_disco(&peer, res, timeout).await,
+            PingType::Icmp => self.ping_icmp(ip, &peer, res, timeout).await,
             PingType::Tsmp => Err("TSMP ping is not supported yet".into()),
             other => Err(format!("unsupported ping type {other:?}")),
         }
     }
 
-    /// Go `magicsock.Conn.Ping` (`wgengine/magicsock/magicsock.go:1201-1241`). Only the direct
-    /// path is pinged: a peer with no candidate direct path gets no answer here, where Go would
-    /// also report a DERP round trip.
-    async fn ping_disco(&self, peer: &Node, mut res: PingResult) -> Result<PingResult, String> {
+    /// Go `magicsock.Conn.Ping` + `endpoint.discoPing` (`wgengine/magicsock/magicsock.go:1201-1241`,
+    /// `wgengine/magicsock/endpoint.go:1049-1102`): when the peer has a trusted direct path, ping
+    /// that path only; otherwise ping direct candidates (if any) and DERP in parallel and report
+    /// whichever answers first.
+    async fn ping_disco(
+        &self,
+        peer: &Node,
+        mut res: PingResult,
+        timeout: Duration,
+    ) -> Result<PingResult, String> {
         if let Some(first) = peer.addresses.first() {
             res.node_ip = first.addr().to_string();
         }
         res.node_name = peer.hostname.clone();
+        if peer.expired {
+            res.err = "peer's node key has expired".into();
+            return Ok(res);
+        }
         let Some(disco) = peer.disco_key else {
             res.err = "unknown peer".into();
             return Ok(res);
@@ -194,14 +229,140 @@ impl ControlPinger {
             .await
             .map_err(|e| format!("magicsock: {e}"))?
             .ok_or("local tailscaled stopped")?;
-        let (endpoint, rtt) = sock
-            .ping_now(&disco, PING_TIMEOUT)
-            .await
-            .map_err(|e| format!("disco ping: {e}"))?
-            .ok_or("no disco pong on a direct path")?;
-        res.latency_seconds = rtt.as_secs_f64();
-        res.endpoint = endpoint.to_string();
-        Ok(res)
+
+        // Trusted direct path or trusted peer relay: ping via `ping_udp_now` without DERP
+        // (Go `endpoint.go:1073-1102`: trusted direct pings only that path; trusted peer relay
+        // pings the relay AND all candidate direct paths).
+        if sock.best_addr(&disco).is_some() || sock.has_trusted_peer_relay(&disco) {
+            let pong = sock
+                .ping_udp_now(&disco, timeout)
+                .await
+                .map_err(|e| format!("disco ping: {e}"))?
+                .ok_or("no disco pong on direct or peer-relay path")?;
+            match pong {
+                ts_magicsock::DiscoUdpPong::Direct { endpoint, latency } => {
+                    res.latency_seconds = latency.as_secs_f64();
+                    res.endpoint = endpoint.to_string();
+                }
+                ts_magicsock::DiscoUdpPong::PeerRelay {
+                    endpoint,
+                    vni,
+                    latency,
+                } => {
+                    res.latency_seconds = latency.as_secs_f64();
+                    res.peer_relay = format!("{endpoint}:vni:{vni}");
+                }
+            }
+            return Ok(res);
+        }
+
+        // Neither direct nor peer relay is trusted: start DERP disco ping (if a region is known)
+        // and race with all direct candidates via `ping_udp_now`. Go `endpoint.go:1067-1102`.
+        let multiderp = self.multiderp.upgrade();
+        let derp_region = match peer.derp_region {
+            Some(r) => Some(r),
+            None => match &multiderp {
+                Some(md) => md
+                    .ask(multiderp::RegionForNode {
+                        node: peer.node_key,
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            },
+        };
+
+        let derp_waiter = if let (Some(region), Some(md)) = (derp_region, &multiderp) {
+            let (wire, waiter) = sock
+                .start_derp_ping(&disco, region.0.get())
+                .map_err(|e| format!("disco DERP ping: {e}"))?;
+            drop(
+                md.tell(multiderp::SendDisco {
+                    peer: peer.node_key,
+                    region,
+                    frame: wire,
+                })
+                .await,
+            );
+            Some((region, waiter))
+        } else {
+            None
+        };
+
+        let has_direct_candidates = !sock.candidate_addrs(&disco).is_empty();
+
+        enum DiscoOutcome {
+            Udp(ts_magicsock::DiscoUdpPong),
+            Derp(ts_derp::RegionId, Duration),
+        }
+
+        let outcome = match (has_direct_candidates, derp_waiter) {
+            (true, Some((region, waiter))) => {
+                let direct_fut = async {
+                    match sock.ping_udp_now(&disco, timeout).await {
+                        Ok(Some(pong)) => Some(DiscoOutcome::Udp(pong)),
+                        _ => None,
+                    }
+                };
+                let derp_fut = async {
+                    waiter
+                        .wait(timeout)
+                        .await
+                        .map(|rtt| DiscoOutcome::Derp(region, rtt))
+                };
+                tokio::pin!(direct_fut);
+                tokio::pin!(derp_fut);
+                tokio::select! {
+                    d = &mut direct_fut => match d {
+                        Some(win) => Some(win),
+                        None => derp_fut.await,
+                    },
+                    r = &mut derp_fut => match r {
+                        Some(win) => Some(win),
+                        None => direct_fut.await,
+                    },
+                }
+            }
+            (true, None) => sock
+                .ping_udp_now(&disco, timeout)
+                .await
+                .map_err(|e| format!("disco ping: {e}"))?
+                .map(DiscoOutcome::Udp),
+            (false, Some((region, waiter))) => waiter
+                .wait(timeout)
+                .await
+                .map(|rtt| DiscoOutcome::Derp(region, rtt)),
+            (false, None) => None,
+        };
+
+        match outcome {
+            Some(DiscoOutcome::Udp(ts_magicsock::DiscoUdpPong::Direct { endpoint, latency })) => {
+                res.latency_seconds = latency.as_secs_f64();
+                res.endpoint = endpoint.to_string();
+                Ok(res)
+            }
+            Some(DiscoOutcome::Udp(ts_magicsock::DiscoUdpPong::PeerRelay {
+                endpoint,
+                vni,
+                latency,
+            })) => {
+                res.latency_seconds = latency.as_secs_f64();
+                res.peer_relay = format!("{endpoint}:vni:{vni}");
+                Ok(res)
+            }
+            Some(DiscoOutcome::Derp(region, rtt)) => {
+                res.latency_seconds = rtt.as_secs_f64();
+                res.derp_region_id = region.0.get();
+                if let Some(md) = &multiderp
+                    && let Ok(Some(code)) = md.ask(multiderp::RegionCode { id: region }).await
+                {
+                    res.derp_region_code = code;
+                }
+                Ok(res)
+            }
+            None => Err("no disco pong on direct or DERP path".into()),
+        }
     }
 
     /// Go `userspaceEngine.sendICMPEchoRequest` (`wgengine/userspace.go:1330-1376`): an echo from
@@ -211,6 +372,7 @@ impl ControlPinger {
         ip: IpAddr,
         peer: &Node,
         mut res: PingResult,
+        timeout: Duration,
     ) -> Result<PingResult, String> {
         let netstack = self
             .netstack
@@ -222,7 +384,7 @@ impl ControlPinger {
             .await
             .map_err(|e| format!("netstack: {e}"))?;
         let src = self.self_ipv4().await?;
-        let rtt = netstack::ping(&channel, src, ip, PING_TIMEOUT)
+        let rtt = netstack::ping(&channel, src, ip, timeout)
             .await
             .map_err(|e| format!("ICMP ping: {e:?}"))?;
         res.latency_seconds = rtt.as_secs_f64();
@@ -247,9 +409,9 @@ impl ControlPinger {
     /// Go `LocalBackend.Ping` for PeerAPI (`ipn/ipnlocal/local.go:5047-5067,5083-5118`): a `HEAD`
     /// to the peer's PeerAPI base over the tailnet. A failure is reported in the result's `err`,
     /// with the time it took, so control sees it.
-    async fn ping_peer_api(&self, ip: IpAddr) -> Result<PingResult, String> {
+    async fn ping_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<PingResult, String> {
         let start = tokio::time::Instant::now();
-        let outcome = self.head_peer_api(ip).await;
+        let outcome = self.head_peer_api(ip, timeout).await;
         let mut res = PingResult {
             ip: ip.to_string(),
             node_ip: ip.to_string(),
@@ -263,7 +425,7 @@ impl ControlPinger {
         Ok(res)
     }
 
-    async fn head_peer_api(&self, ip: IpAddr) -> Result<Node, String> {
+    async fn head_peer_api(&self, ip: IpAddr, timeout: Duration) -> Result<Node, String> {
         let peer = self
             .peer_by_tailnet_ip(ip)
             .await?
@@ -287,7 +449,7 @@ impl ControlPinger {
             .map_err(|e| e.to_string())?;
         let local = core::net::SocketAddr::new(self.self_ipv4().await?.into(), 0);
         let dst = core::net::SocketAddr::new(peer_v4.into(), port);
-        let status = tokio::time::timeout(PING_TIMEOUT, async {
+        let status = tokio::time::timeout(timeout, async {
             let mut stream = channel
                 .tcp_connect(local, dst)
                 .await
@@ -398,11 +560,12 @@ mod tests {
         let (_home_tx, home_rx) = watch::channel(None);
         let multiderp =
             crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
-        let direct = DirectManager::spawn((env, dataplane.clone(), multiderp));
+        let direct = DirectManager::spawn((env, dataplane.clone(), multiderp.clone()));
         let pinger = ControlPinger {
             peer_tracker: tracker.downgrade(),
             dataplane: dataplane.downgrade(),
             direct: direct.downgrade(),
+            multiderp: multiderp.downgrade(),
             netstack: None,
             control: Arc::new(OnceLock::new()),
         };
@@ -421,7 +584,7 @@ mod tests {
         let ip: IpAddr = "100.64.0.1".parse().unwrap();
         for ping_type in [PingType::Disco, PingType::Tsmp, PingType::Icmp] {
             let own = pinger
-                .ping_target(ip, ping_type, Target::SelfNode)
+                .ping_target(ip, ping_type, Target::SelfNode, PING_TIMEOUT)
                 .await
                 .unwrap();
             assert_eq!(
@@ -435,7 +598,7 @@ mod tests {
                 "{ping_type:?}"
             );
             let none = pinger
-                .ping_target(ip, ping_type, Target::None)
+                .ping_target(ip, ping_type, Target::None, PING_TIMEOUT)
                 .await
                 .unwrap();
             assert_eq!(none.err, "no matching peer", "{ping_type:?}");
@@ -461,7 +624,12 @@ mod tests {
         let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
         let ip: IpAddr = PEER_IP.parse().unwrap();
         let res = pinger
-            .ping_target(ip, PingType::Disco, Target::Peer(Box::new(peer())))
+            .ping_target(
+                ip,
+                PingType::Disco,
+                Target::Peer(Box::new(peer())),
+                PING_TIMEOUT,
+            )
             .await
             .unwrap();
         assert_eq!(res.err, "unknown peer");
@@ -469,20 +637,59 @@ mod tests {
         assert_eq!(res.node_name, "peer");
     }
 
-    /// A disco ping to a peer with a disco key but no candidate direct path gets no pong, so it is
-    /// a pinger error and nothing is posted, as Go posts nothing when its ping times out.
+    /// A disco ping to a peer with a disco key, no candidate direct path, and no DERP region gets
+    /// no pong, so it is a pinger error and nothing is posted, as Go posts nothing when its ping
+    /// times out.
     #[tokio::test]
-    async fn disco_ping_without_a_direct_path_is_an_error() {
-        let (pinger, _tracker, _dp, _direct) = pinger_with(vec![]).await;
+    async fn disco_ping_without_direct_or_derp_path_is_an_error() {
+        let (pinger, _tracker, _dp, direct) = pinger_with(vec![]).await;
         let mut peer = peer();
         peer.disco_key = Some([9; 32].into());
+        peer.derp_region = None;
         let ip: IpAddr = PEER_IP.parse().unwrap();
         assert!(
             pinger
-                .ping_target(ip, PingType::Disco, Target::Peer(Box::new(peer)))
+                .ping_target(
+                    ip,
+                    PingType::Disco,
+                    Target::Peer(Box::new(peer.clone())),
+                    Duration::from_millis(50),
+                )
                 .await
                 .is_err()
         );
+
+        // With a DERP region set and no direct path, timing out still frees the DERP waiter.
+        peer.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap()));
+        assert!(
+            pinger
+                .ping_target(
+                    ip,
+                    PingType::Disco,
+                    Target::Peer(Box::new(peer.clone())),
+                    Duration::from_millis(50),
+                )
+                .await
+                .is_err()
+        );
+        let sock = direct.ask(direct::SockHandle).await.unwrap().unwrap();
+        assert!(
+            sock.derp_ping_waiters_is_empty(),
+            "timed-out DERP disco ping must free its waiter"
+        );
+
+        // An expired peer answers like Go `endpoint.discoPing` (`endpoint.go:1053-1057`).
+        peer.expired = true;
+        let expired = pinger
+            .ping_target(
+                ip,
+                PingType::Disco,
+                Target::Peer(Box::new(peer)),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.err, "peer's node key has expired");
     }
 
     /// No TSMP path exists yet, so a TSMP ping is a pinger error: control is not told anything
@@ -493,7 +700,12 @@ mod tests {
         let ip: IpAddr = PEER_IP.parse().unwrap();
         assert!(
             pinger
-                .ping_target(ip, PingType::Tsmp, Target::Peer(Box::new(peer())))
+                .ping_target(
+                    ip,
+                    PingType::Tsmp,
+                    Target::Peer(Box::new(peer())),
+                    PING_TIMEOUT,
+                )
                 .await
                 .is_err()
         );
@@ -749,5 +961,44 @@ mod tests {
             Some(wg_only.id),
             "wireguard-only router must still resolve for subnet pings"
         );
+    }
+
+    /// `ping_with_timeout` bounds the entire ping call, including waiting for a peer tracker
+    /// that has not received its first netmap yet.
+    #[tokio::test]
+    async fn ping_with_timeout_bounds_entire_call_including_lookup() {
+        let env = test_env();
+        // Fresh PeerTracker with NO netmap delivered yet: `PeerByTailnetIp` queues indefinitely.
+        let tracker = PeerTracker::spawn((
+            env.clone(),
+            watch::channel(None).1,
+            watch::channel(None).1,
+            no_logout(),
+        ));
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = watch::channel(None);
+        let multiderp =
+            crate::multiderp::Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env, dataplane.clone(), multiderp.clone()));
+        let pinger = ControlPinger {
+            peer_tracker: tracker.downgrade(),
+            dataplane: dataplane.downgrade(),
+            direct: direct.downgrade(),
+            multiderp: multiderp.downgrade(),
+            netstack: None,
+            control: Arc::new(OnceLock::new()),
+        };
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            pinger.ping_with_timeout(
+                PEER_IP.parse().unwrap(),
+                PingType::PeerApi,
+                Duration::from_millis(30),
+            ),
+        )
+        .await
+        .expect("caller timeout must bound lookup wait");
+        assert!(res.is_err());
     }
 }

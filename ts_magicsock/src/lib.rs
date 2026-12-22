@@ -59,6 +59,6 @@ pub use receive_batch::{Snapshot as ReceiveBatchSnapshot, snapshot as receive_ba
 pub use relay::RelayServerEndpoint;
 pub use relay_manager::RelayServer;
 pub use sock::{
-    BindingVerifier, DerpSource, DirectTransport, MagicSock, PeerCapVersionLookup, RebindRequest,
-    ReceivedData, RelayedDisco,
+    BindingVerifier, DerpPingWaiter, DerpSource, DirectTransport, DiscoUdpPong, MagicSock,
+    PeerCapVersionLookup, RebindRequest, ReceivedData, RelayedDisco,
 };

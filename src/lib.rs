@@ -206,6 +206,7 @@ pub use ts_control::{
 };
 pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
 #[doc(inline)]
+pub use ts_control::{PingResult, PingType};
 pub use ts_netstack_smoltcp::PingError;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 #[doc(inline)]
@@ -2281,6 +2282,21 @@ impl Device {
     /// data plane actually uses, distinguishing a direct connection from a relayed one.
     pub async fn direct_path(&self, dst: IpAddr) -> Result<Option<(SocketAddr, Duration)>, Error> {
         self.runtime.direct_path(dst).await.map_err(Into::into)
+    }
+
+    /// Ping `dst` with `ping_type` (`Disco`, `Tsmp`, `Icmp`, or `PeerApi`), returning the full
+    /// Go-parity [`PingResult`] (`ipn/ipnlocal/local.go:5046-5081`).
+    ///
+    /// For `PingType::Disco`, a peer without a trusted direct path is pinged over DERP as well as
+    /// any direct candidates, reporting [`PingResult::derp_region_id`] and
+    /// [`PingResult::derp_region_code`] when DERP answers first.
+    pub async fn ping_typed(
+        &self,
+        dst: IpAddr,
+        ping_type: PingType,
+        timeout: Duration,
+    ) -> Result<PingResult, String> {
+        self.runtime.ping(dst, ping_type, timeout).await
     }
 
     /// Send a disco ping to the peer at tailnet IP `dst` **now** and await the pong — a fresh,
