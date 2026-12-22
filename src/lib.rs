@@ -2383,6 +2383,8 @@ impl Device {
     ///   The runner keeps retrying. Watch for a new map via [`watch_state`](Self::watch_state).
     /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient**: the runtime
     ///   keeps registering with backoff and reaches `Running` once control can be reached.
+    /// - [`Control`](RegistrationError::Control): control answered with an error, for example an
+    ///   HTTP 500. **Transient** like the one above.
     /// - [`KeyExpired`](RegistrationError::KeyExpired): control says that the start-up key is no
     ///   good; **permanent**.
     /// - [`LoggedOut`](RegistrationError::LoggedOut): [`logout`](Self::logout) was called before

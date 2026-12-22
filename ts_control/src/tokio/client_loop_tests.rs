@@ -4554,6 +4554,34 @@ async fn the_first_registration_retries_until_control_authorizes_it() {
     );
 }
 
+/// An HTTP error is reported with its status, as a failure and not as a rejection, and the next
+/// attempt succeeds (Go `control/controlclient/auto.go:356-375`).
+#[tokio::test(start_paused = true)]
+async fn the_first_registration_retries_after_an_http_error() {
+    let refusals = AtomicUsize::new(0);
+    let refuse = Arc::new(move || refusals.fetch_add(1, Ordering::SeqCst) == 0);
+    let (mut client, _) = unregistered(move |_| {
+        let refuse = refuse.clone();
+        rejecting(move |path, _| {
+            (path == "/machine/register" && refuse())
+                .then(|| slow_down(500, "30"))
+                .flatten()
+        })
+    });
+    let failed = next_auth(&mut client).await;
+    let AuthKind::Failed(failure) = failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(
+        *failure.error,
+        Error::Internal(
+            crate::InternalErrorKind::HttpStatus(500),
+            crate::Operation::Registration
+        )
+    );
+    assert!(matches!(next_auth(&mut client).await, AuthKind::Succeeded));
+}
+
 /// A rate limit is waited out for as long as control asked.
 #[tokio::test(start_paused = true)]
 async fn the_first_registration_waits_out_a_rate_limit() {

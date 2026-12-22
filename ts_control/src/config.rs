@@ -900,6 +900,9 @@ pub trait LocalApi: Send + Sync {
 impl Config {
     /// Validate this configuration before connecting to control.
     ///
+    /// Rejects a [`server_url`](Self::server_url) that is not `http` or `https` with
+    /// [`ConfigError::ControlUrlUnsupported`]: no retry could reach it.
+    ///
     /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
     /// [`ConfigError::AppConnectorUnsupported`]. Go distinguishes live connector state from
     /// requested preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
@@ -918,6 +921,10 @@ impl Config {
     }
 
     fn validate_on(&self, windows: bool) -> Result<(), ConfigError> {
+        // An `http` or `https` URL always has a host.
+        if !matches!(self.server_url.scheme(), "http" | "https") {
+            return Err(ConfigError::ControlUrlUnsupported);
+        }
         if self.advertise_app_connector {
             return Err(ConfigError::AppConnectorUnsupported);
         }
@@ -1180,6 +1187,11 @@ impl Default for Config {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum ConfigError {
+    /// The control server's URL has another scheme than `http` or `https`. The message leaves the
+    /// URL out, since it can hold a password.
+    #[error("the control server URL must start with http:// or https://")]
+    ControlUrlUnsupported,
+
     /// `advertise_app_connector = true` was configured, but this engine does not implement an
     /// app connector (classic or conn25) and refuses to advertise a connector it cannot serve.
     #[error(
@@ -1285,6 +1297,33 @@ mod tests {
             assert_eq!(serde_json::to_value(prefs).unwrap()["mode"], name);
         }
         assert!(serde_json::from_str::<LinuxNetfilter>(r#"{"mode":"auto"}"#).is_err());
+    }
+
+    /// Only `http` and `https` reach control, and the message does not repeat the URL.
+    #[test]
+    fn validate_rejects_a_control_url_with_another_scheme() {
+        for (url, valid) in [
+            ("https://control.example/", true),
+            ("http://127.0.0.1:8080/path", true),
+            ("ftp://user:secret@control.example/", false),
+            ("control:secret", false),
+        ] {
+            let cfg = Config {
+                server_url: url.parse().unwrap(),
+                ..Default::default()
+            };
+            let want = if valid {
+                Ok(())
+            } else {
+                Err(ConfigError::ControlUrlUnsupported)
+            };
+            assert_eq!(cfg.validate(), want, "{url}");
+        }
+        assert!(
+            !ConfigError::ControlUrlUnsupported
+                .to_string()
+                .contains("secret")
+        );
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub enum InternalErrorKind {
     SerDe,
     Utf8,
     Http,
+    /// Control answered with this HTTP status.
+    HttpStatus(u16),
     NodeKeyExpired,
     Tka,
 }
@@ -57,6 +59,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::HttpStatus(status) => write!(f, "HTTP status {status}"),
             InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
             InternalErrorKind::Tka => write!(f, "tailnet-lock signature error"),
         }
@@ -138,6 +141,7 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
             InternalErrorKind::SerDe => crate::InternalErrorKind::SerDe,
             InternalErrorKind::Utf8 => crate::InternalErrorKind::Utf8,
             InternalErrorKind::Http => crate::InternalErrorKind::Http,
+            InternalErrorKind::HttpStatus(status) => crate::InternalErrorKind::HttpStatus(status),
             InternalErrorKind::NodeKeyExpired => crate::InternalErrorKind::NodeKeyExpired,
             InternalErrorKind::Tka => crate::InternalErrorKind::TailnetLock,
         }
@@ -533,24 +537,17 @@ async fn register_with<T>(
     }
 
     if !status.is_success() {
-        // Attempt to collect the body to log the error, truncating to prevent spamming the logs.
-        let mut body = response
-            .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-            .await
-            .unwrap_or_default();
-        body.truncate(512);
-        let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
+        // The status decides, so the error does not wait for a body that may never end. The body
+        // is not logged: it can quote the auth key.
         if followup.is_some() && status.as_u16() == 410 {
-            tracing::info!(
-                %body,
-                %status,
-                "follow-up auth path gone (approved or expired); clearing URL to retry"
-            );
+            tracing::info!("follow-up auth path gone (approved or expired); clearing URL to retry");
             return Err(RegistrationError::FollowupGone);
         }
-        tracing::error!(%body, %status, "registration failed");
+        tracing::error!(%status, "registration failed");
 
-        return Err(RegistrationError::Internal(InternalErrorKind::Http));
+        return Err(RegistrationError::Internal(InternalErrorKind::HttpStatus(
+            status.as_u16(),
+        )));
     }
 
     let body = response
@@ -709,7 +706,7 @@ mod tests {
                 }
                 None => assert_eq!(
                     err,
-                    RegistrationError::Internal(InternalErrorKind::Http),
+                    RegistrationError::Internal(InternalErrorKind::HttpStatus(status)),
                     "{name}"
                 ),
             }
@@ -1117,6 +1114,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The status of a failed registration is known from its headers: a body that never ends does
+    /// not hold it back, for a follow-up either.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_registration_does_not_wait_for_the_body() {
+        use futures_util::{FutureExt as _, StreamExt as _};
+        use http_body_util::StreamBody;
+        use hyper::body::{Frame, Incoming};
+
+        let url: Url = "https://login.example/a".parse().unwrap();
+        let control: Url = "http://127.0.0.1/".parse().unwrap();
+        let (config, carried) = (crate::Config::default(), CarriedNodeState::default());
+        let keys = ts_keys::NodeState::generate();
+        for (status, followup, want) in [
+            (
+                500,
+                None,
+                RegistrationError::Internal(InternalErrorKind::HttpStatus(500)),
+            ),
+            (410, Some(&url), RegistrationError::FollowupGone),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let service = hyper::service::service_fn(move |_: hyper::Request<Incoming>| {
+                let start = Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from("wait")));
+                let endless =
+                    futures_util::stream::iter([start]).chain(futures_util::stream::pending());
+                std::future::ready(
+                    hyper::Response::builder()
+                        .status(status)
+                        .body(StreamBody::new(endless.boxed())),
+                )
+            });
+            let server =
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(hyper_util::rt::TokioIo::new(server_io), service);
+            let server = tokio::spawn(server.map(drop));
+            let conn = ts_http_util::http2::connect(client_io).await.unwrap();
+            let answer = register(
+                &config,
+                &carried,
+                &control,
+                None,
+                followup,
+                &keys,
+                &[],
+                &conn,
+            );
+            let answer = tokio::time::timeout(core::time::Duration::from_secs(1), answer).await;
+            assert_eq!(answer.expect("the headers are enough"), Err(want));
+            server.abort();
         }
     }
 
