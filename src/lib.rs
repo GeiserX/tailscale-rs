@@ -226,12 +226,12 @@ pub use ts_runtime::routecheck::{ReachableRouter, RouteCheckReport};
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    BackendState, BindParseError, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget,
-    FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location, NetcheckReport,
-    NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch, PortMapFacets,
-    PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, Severity,
-    Status, StatusNode, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
-    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
+    BackendState, BindParseError, DeviceState, DnsQueryResult, EngineStatus, ExitNodeSuggestion,
+    FileTarget, FullNetcheckReport, HealthState, IpnBusResumeHandle, IpnBusWatcher, Location,
+    NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
+    PeerTraffic, PortMapFacets, PortMapProbeResult, PortMapStatus, ProbeBindConfig, RegionLatency,
+    RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry, TkaWriteError,
+    UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
 };
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
@@ -1814,6 +1814,16 @@ impl Device {
     /// registry is process-global, so the output covers every `Device` in the process.
     pub fn metrics(&self) -> String {
         ts_metrics::write_prometheus()
+    }
+
+    /// What the WireGuard engine counts: bytes each way, the peers a handshake completed with, and
+    /// the live DERP connections (Go `ipn.EngineStatus`, `ipn/backend.go:64-70`).
+    ///
+    /// A snapshot. For Go's `NotifyWatchEngineUpdates` feed, call it every 2 s for as long as
+    /// someone watches, as Go does (`ipn/ipnlocal/local.go:4239-4252`). [`status`](Self::status) has
+    /// the same counts per peer.
+    pub async fn engine_status(&self) -> Result<EngineStatus, Error> {
+        self.runtime.engine_status().await.map_err(Into::into)
     }
 
     /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).

@@ -508,6 +508,17 @@ impl DataplaneActor {
         }
     }
 
+    /// The byte counts and last handshake of every active tunnel peer
+    /// ([`ts_tunnel::Endpoint::peer_stats`]).
+    #[message]
+    pub async fn engine_peers(&self) -> crate::status::EngineTraffic {
+        let dp = self.dataplane.inner().await;
+        dp.wireguard
+            .peer_stats()
+            .map(|(id, key, stats)| (PeerId(id.0), (key, stats.into())))
+            .collect()
+    }
+
     /// Decrypt WireGuard data that arrived from a source no peer owns, deliver what it produces,
     /// and return the peers it authenticated as (Go `lazyEndpoint`,
     /// [`ts_dataplane::DataPlane::process_unattributed`]).

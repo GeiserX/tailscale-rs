@@ -11,7 +11,10 @@
 use core::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -195,6 +198,11 @@ struct RegionEntry {
     /// DERP client, keyed by the destination peer's node public key. Bounded; a dropped frame
     /// is retried on the next CallMeMaybe cadence.
     disco_tx: mpsc::Sender<(NodePublicKey, Vec<u8>)>,
+    /// Whether the region has a connection as Go counts one (`activeDerp`,
+    /// wgengine/magicsock/derp.go:391-437): from the moment one is wanted until it closes for lack
+    /// of traffic. An attempt that failed and its backoff are part of it
+    /// (wgengine/magicsock/derp.go:562-599), so only a task that waits for traffic clears this.
+    connected: Arc<AtomicBool>,
 }
 
 impl Multiderp {
@@ -252,6 +260,8 @@ impl Multiderp {
         let peer_db = self.peer_db.clone();
         let direct_sock = self.direct_sock.clone();
         let observed_routes = self.observed_routes.clone();
+        let connected = Arc::new(AtomicBool::new(false));
+        let task_connected = connected.clone();
         let recv_error_env = Some(self.env.clone());
         let dial_env = self.env.clone();
         let rebind_check = self.rebind_check.subscribe();
@@ -286,6 +296,7 @@ impl Multiderp {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &task_connected,
                     || dial_env.prefer_ipv6(),
                 )
                 .await
@@ -299,6 +310,7 @@ impl Multiderp {
                 config: config_tx,
                 home_derp: home_derp_tx,
                 disco_tx,
+                connected,
             },
         );
         false
@@ -693,6 +705,17 @@ impl Multiderp {
         self.regions.get(&id).map(|reg| reg.info.code.clone())
     }
 
+    /// How many DERP connections there are (Go `Conn.DERPs`, wgengine/magicsock/derp.go:1043-1049):
+    /// the home region's and every other region's from its dial until it closes, also between two
+    /// attempts to reach them.
+    #[message]
+    pub fn live_connections(&self) -> usize {
+        self.derps
+            .values()
+            .filter(|entry| *entry.home_derp.borrow() || entry.connected.load(Ordering::Relaxed))
+            .count()
+    }
+
     /// v4 STUN server addresses from the current derp map, for leak-safe single-socket STUN.
     /// Only FixedAddr v4 STUN nodes are returned; UseDns nodes are skipped (resolving them
     /// would be a second egress / DNS-leak path). May be empty (then we fall back to pong-harvest).
@@ -980,6 +1003,7 @@ async fn run_derp_once(
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
+    connected: &AtomicBool,
     mut prefer_ipv6: impl FnMut() -> bool,
 ) -> Result<(), ts_derp::Error> {
     run_derp_once_with(
@@ -993,6 +1017,7 @@ async fn run_derp_once(
         peer_db,
         direct_sock,
         observed_routes,
+        connected,
         // Evaluate `prefer_ipv6` freshly on every dial attempt, matching Go v1.106.0
         // `derpAddrFamSelector.PreferIPv6` (wgengine/magicsock/derp.go:424,1070-1075,
         // derp/derphttp/derphttp_client.go:855).
@@ -1067,6 +1092,7 @@ async fn run_derp_once_with<C, Fut>(
     peer_db: &RwLock<Option<Arc<PeerDb>>>,
     direct_sock: &RwLock<Option<Arc<MagicSock>>>,
     observed_routes: &RwLock<HashMap<PeerId, RegionId>>,
+    connected: &AtomicBool,
     mut dial: impl FnMut() -> Fut,
 ) -> Result<(), ts_derp::Error>
 where
@@ -1080,6 +1106,21 @@ where
     // distinguishable on-wire teardown cadence vs a stock client that holds for 60s. The home region
     // is never subject to this (the timeout is only armed when `!home_derp`).
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
+
+    // The wait below, which also keeps `connected`: only while nothing wants the region is there no
+    // connection.
+    let wait_to_dial = async |home: &mut _, up: &mut _, disco: &mut _| {
+        let mut wait = std::pin::pin!(wait_to_dial(home, up, disco));
+        let wanted = match futures::FutureExt::now_or_never(wait.as_mut()) {
+            Some(wanted) => wanted,
+            None => {
+                connected.store(false, Ordering::Relaxed);
+                wait.await
+            }
+        };
+        connected.store(true, Ordering::Relaxed);
+        wanted
+    };
 
     loop {
         let (pending, pending_disco) = wait_to_dial(home_derp_rx, from_dataplane, disco_rx).await;
@@ -3395,6 +3436,7 @@ mod tests {
                     config,
                     home_derp: home_tx,
                     disco_tx,
+                    connected: Arc::default(),
                 },
                 worker: Box::pin(worker),
             })
@@ -3645,6 +3687,7 @@ mod tests {
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
+                        &AtomicBool::new(false),
                         move || {
                             let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                             let _ = dial_tx.send(n);
@@ -3716,6 +3759,7 @@ mod tests {
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
+                        &AtomicBool::new(false),
                         move || {
                             let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                             let _ = dial_tx.send(n);
@@ -3750,6 +3794,129 @@ mod tests {
         assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(dial_rx.try_recv().is_err());
         task.abort();
+    }
+
+    /// Go's `Conn.DERPs` (wgengine/magicsock/derp.go:1043-1049) counts a region from the start of
+    /// its dial until its connection closes, also while it backs off after an attempt that failed
+    /// (wgengine/magicsock/derp.go:562-599), and always the home region.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_counts_from_its_dial_until_it_closes() {
+        use kameo::actor::Spawn as _;
+
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        let (_no_home_tx, no_home) = watch::channel(None);
+        let multiderp = Multiderp::spawn((env, dataplane.clone(), no_home));
+        let (transport_id, _up, _down) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (up, route) = UnderlayFromDataplane::for_test(activity.clone());
+        let (down, _received) = UnderlayToDataplane::for_test(activity);
+        let (home_tx, home_rx) = watch::channel(false);
+        let (disco_tx, disco_rx) = mpsc::channel(8);
+        let config = watch::Sender::new(RegionConfig {
+            region: Some(region_on(1, "a.example")),
+            withdrawals: 0,
+            keys: Arc::new(NodeKeyPair::new()),
+        });
+        let shutdown = watch::Sender::new(false);
+        let queues = RegionQueues {
+            config: config.subscribe(),
+            spawned_after: 0,
+            shutdown: shutdown.subscribe(),
+            up,
+            down,
+            home_derp: home_rx,
+            disco: disco_rx,
+            recv_error_env: None,
+            rebind_check: watch::channel(RebindSignal::default()).1,
+            network_up: watch::channel(true).1,
+            ever_connected: false,
+        };
+        let connected = Arc::new(AtomicBool::new(false));
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+        // Each dial waits here for its result: whether it connects.
+        let (accept, accepts) = mpsc::unbounded_channel::<bool>();
+        let accepts = Arc::new(tokio::sync::Mutex::new(accepts));
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (task_connected, task_closed) = (connected.clone(), closed.clone());
+        let worker = region_worker(
+            region_id(1),
+            queues,
+            async move |_region: &DerpRegion, _keys: &NodeKeyPair, queues: &mut RegionQueues| {
+                run_derp_once_with(
+                    region_id(1),
+                    &queues.down,
+                    &mut queues.up,
+                    &mut queues.home_derp,
+                    &mut queues.disco,
+                    &mut queues.rebind_check,
+                    &mut queues.ever_connected,
+                    &RwLock::new(None),
+                    &RwLock::new(None),
+                    &RwLock::new(HashMap::new()),
+                    &task_connected,
+                    || {
+                        dial_tx.send("dialing").unwrap();
+                        let (accepts, dial_tx) = (accepts.clone(), dial_tx.clone());
+                        let closed = task_closed.clone();
+                        async move {
+                            if accepts.lock().await.recv().await != Some(true) {
+                                dial_tx.send("failed").unwrap();
+                                return Err(std::io::Error::other("dial failed").into());
+                            }
+                            Ok(FakeDerpSession {
+                                local_addr: None,
+                                ping: FakePing::Answer,
+                                pings: Arc::default(),
+                                closed,
+                            })
+                        }
+                    },
+                )
+                .await
+            },
+        );
+        let entry = RegionEntry {
+            transport_id,
+            config,
+            home_derp: home_tx.clone(),
+            disco_tx,
+            connected,
+        };
+        let install = test_support::Install {
+            id: region_id(1),
+            entry,
+            worker: Box::pin(worker),
+        };
+        multiderp.tell(install).await.unwrap();
+        let live = async || multiderp.ask(LiveConnections).await.unwrap();
+        assert_eq!(live().await, 0, "nothing to send: no connection");
+
+        let send = || {
+            route
+                .send((PeerId(1), vec![ts_packet::PacketMut::from(&[0u8; 4][..])]))
+                .unwrap();
+        };
+        send();
+        assert_eq!(dial_rx.recv().await, Some("dialing"));
+        assert_eq!(live().await, 1, "dialing");
+        // The clock is paused, so the backoff cannot end while this test has work to do.
+        accept.send(false).unwrap();
+        assert_eq!(dial_rx.recv().await, Some("failed"));
+        assert_eq!(live().await, 1, "waiting to dial again");
+        send();
+        assert_eq!(dial_rx.recv().await, Some("dialing"));
+        accept.send(true).unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(live().await, 1, "connected");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(live().await, 0, "closed after 60 s with no traffic");
+
+        // The home region counts, connected or between two attempts.
+        home_tx.send_replace(true);
+        assert_eq!(live().await, 1);
     }
 
     /// When a connection's local IP is still on the default-route interface (or `local_ips` is
@@ -3792,6 +3959,7 @@ mod tests {
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
+                            &AtomicBool::new(false),
                             move || {
                                 let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                                 let _ = dial_tx.send(n);
@@ -3859,6 +4027,7 @@ mod tests {
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
+                            &AtomicBool::new(false),
                             move || {
                                 let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                                 let _ = dial_tx.send(n);
@@ -3951,6 +4120,7 @@ mod tests {
                             &peer_db,
                             &direct_sock,
                             &observed_routes,
+                            &AtomicBool::new(false),
                             move || {
                                 let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                                 let _ = dial_tx.send(n);
@@ -4020,6 +4190,7 @@ mod tests {
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
+                        &AtomicBool::new(false),
                         move || {
                             dials += 1;
                             let _ = dial_tx.send(dials);
@@ -4132,6 +4303,7 @@ mod tests {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &AtomicBool::new(false),
                     move || {
                         let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let _ = dial_tx.send(n);
@@ -4271,6 +4443,7 @@ mod tests {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &AtomicBool::new(false),
                     move || {
                         let pref_tx = pref_tx.clone();
                         let rx = ev_rx.take().expect("single dial");
@@ -4340,6 +4513,7 @@ mod tests {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &AtomicBool::new(false),
                     move || {
                         let pref_tx = pref_tx.clone();
                         let rx = ev_rx.take().expect("single dial");
@@ -4426,6 +4600,7 @@ mod tests {
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
+                        &AtomicBool::new(false),
                         move || {
                             let pref_tx = pref_tx.clone();
                             let rx = ev_rx.take().expect("single dial");
@@ -4554,6 +4729,7 @@ mod tests {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &AtomicBool::new(false),
                     move || {
                         let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let _ = dial_tx.send((n, tokio::time::Instant::now()));
@@ -4784,6 +4960,7 @@ mod tests {
                     &peer_db,
                     &direct_sock,
                     &observed_routes,
+                    &AtomicBool::new(false),
                     move || {
                         let n = dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let _ = dial_tx.send(n);
@@ -4926,6 +5103,7 @@ mod tests {
                         &peer_db,
                         &direct_sock,
                         &observed_routes,
+                        &AtomicBool::new(false),
                         move || {
                             let pref_tx = pref_tx.clone();
                             let rx = ev_rx.lock().unwrap().take();

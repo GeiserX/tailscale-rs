@@ -66,6 +66,63 @@ struct FutureEvent<E> {
     what: E,
 }
 
+/// What a [`Scheduler`] and its [`Handle`]s share.
+#[derive(Debug)]
+struct Queue<E> {
+    /// The events, sorted by descending start (see [`Scheduler::queue`]).
+    events: Vec<Arc<FutureEvent<E>>>,
+    /// The next dispatch range, kept until an event that can change it is added or removed, so that
+    /// a caller which asks after every packet does not walk overlapping events each time.
+    next: Option<TimeRange>,
+    /// How often the range was computed.
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl<E> Default for Queue<E> {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            next: None,
+            #[cfg(test)]
+            scans: 0,
+        }
+    }
+}
+
+impl<E> Queue<E> {
+    /// An event with this start is added or removed. The next range covers exactly the events that
+    /// start by its end, so a later event does not change it.
+    fn changed(&mut self, start: Instant) {
+        if self.next.is_some_and(|next| start <= next.end) {
+            self.next = None;
+        }
+    }
+
+    /// The range [`Scheduler::next_dispatch_range`] returns.
+    fn next(&mut self) -> Option<TimeRange> {
+        if self.next.is_none() {
+            self.next = self.scan();
+            #[cfg(test)]
+            {
+                self.scans += 1;
+            }
+        }
+        self.next
+    }
+
+    fn scan(&self) -> Option<TimeRange> {
+        let TimeRange { start, mut end } = self.events.last()?.when;
+        for e in self.events.iter().rev().skip(1) {
+            if e.when.start > end {
+                break;
+            }
+            end = min(end, e.when.end);
+        }
+        Some(TimeRange::new(start, end))
+    }
+}
+
 /// A scheduler for future events.
 ///
 /// The scheduler does not dispatch events itself, rather it provides the facilities needed for the
@@ -87,13 +144,13 @@ pub struct Scheduler<E> {
     // `dispatch` unwraps the events it takes out before unlocking, and a Handle upgrades its Weak
     // only under the lock. A Handle on another thread therefore never holds a strong reference
     // while `dispatch` unwraps.
-    events: Arc<Mutex<Vec<Arc<FutureEvent<E>>>>>,
+    queue: Arc<Mutex<Queue<E>>>,
 }
 
 impl<E> Default for Scheduler<E> {
     fn default() -> Self {
         Self {
-            events: Default::default(),
+            queue: Default::default(),
         }
     }
 }
@@ -127,18 +184,21 @@ impl<E> Scheduler<E> {
     pub fn add(&mut self, when: TimeRange, what: E) -> Handle<E> {
         let event = Arc::new(FutureEvent { when, what });
         let weak_event = Arc::downgrade(&event);
-        let mut events = self.events.lock().unwrap();
-        let idx = Scheduler::partition_point(&events, when.start);
-        events.insert(idx, event);
+        let mut queue = self.queue.lock().unwrap();
+        let idx = Scheduler::partition_point(&queue.events, when.start);
+        queue.events.insert(idx, event);
+        queue.changed(when.start);
         Handle {
-            events: Arc::downgrade(&self.events),
+            queue: Arc::downgrade(&self.queue),
             event: weak_event,
         }
     }
 
     /// Cancel all pending events, leaving the scheduler idle.
     pub fn clear(&mut self) {
-        self.events.lock().unwrap().clear();
+        let mut queue = self.queue.lock().unwrap();
+        queue.next = None;
+        queue.events.clear();
     }
 
     /// Removes events that are due to happen at or before `now` from the scheduler's queue,
@@ -174,7 +234,7 @@ impl<E> Scheduler<E> {
     /// unwrapped by `unwrap` while the lock is held.
     ///
     /// `unwrap` receives the queue's reference, which is the only strong reference to the event:
-    /// see the invariant on `events`. A Handle upgrades its Weak only while holding the lock,
+    /// see the invariant on `queue`. A Handle upgrades its Weak only while holding the lock,
     /// which we hold, so that Arc doesn't exist, and a Weak (the Handle's, or one `unwrap` makes)
     /// does not block `Arc::into_inner`. Thus, into_inner always succeeds. It runs before the
     /// lock is released: a Handle on another thread that upgraded after the unlock would
@@ -184,9 +244,12 @@ impl<E> Scheduler<E> {
         now: Instant,
         unwrap: impl FnMut(Arc<FutureEvent<E>>) -> T,
     ) -> Vec<T> {
-        let mut events = self.events.lock().unwrap();
-        let idx = Scheduler::partition_point(&events, now);
-        events.drain(idx..).rev().map(unwrap).collect()
+        let mut queue = self.queue.lock().unwrap();
+        let idx = Scheduler::partition_point(&queue.events, now);
+        if idx < queue.events.len() {
+            queue.next = None;
+        }
+        queue.events.drain(idx..).rev().map(unwrap).collect()
     }
 
     /// Returns the next time range in which [`Scheduler::dispatch`] should next be called to
@@ -205,18 +268,7 @@ impl<E> Scheduler<E> {
     /// This method is intended to be used to plumb this Scheduler's event dispatch into another
     /// Scheduler.
     pub fn next_dispatch_range(&self) -> Option<TimeRange> {
-        let events = self.events.lock().unwrap();
-        let start = events.last()?.when.start;
-        let mut end = events.last()?.when.end;
-
-        for e in events.iter().rev().skip(1) {
-            if e.when.start > end {
-                break;
-            }
-            end = min(end, e.when.end);
-        }
-
-        Some(TimeRange::new(start, end))
+        self.queue.lock().unwrap().next()
     }
 
     /// Returns the next time at which [`Scheduler::dispatch`] should next be called to dispatch
@@ -244,12 +296,13 @@ impl<E> Scheduler<E> {
     /// If the scheduler's internal invariants are violated.
     #[cfg(test)]
     fn assert_consistent(&self) {
+        let mut queue = self.queue.lock().unwrap();
         assert!(
-            self.events
-                .lock()
-                .unwrap()
+            queue
+                .events
                 .is_sorted_by(|a, b| a.when.start >= b.when.start)
         );
+        assert_eq!(queue.next(), queue.scan(), "the kept range is current");
     }
 }
 
@@ -272,7 +325,7 @@ impl<E> std::fmt::Debug for EventId<E> {
 /// Handles that aren't needed for cancellation or rescheduling can be dropped without impacting
 /// the related event.
 pub struct Handle<E> {
-    events: Weak<Mutex<Vec<Arc<FutureEvent<E>>>>>,
+    queue: Weak<Mutex<Queue<E>>>,
     event: Weak<FutureEvent<E>>,
 }
 
@@ -299,19 +352,20 @@ impl<E> Handle<E> {
         if self.event.strong_count() == 0 {
             return;
         }
-        let Some(events) = self.events.upgrade() else {
+        let Some(queue) = self.queue.upgrade() else {
             return;
         };
         let what = {
-            // Upgrade only under the lock (see the invariant on [`Scheduler::events`]).
-            let mut events = events.lock().unwrap();
+            // Upgrade only under the lock (see the invariant on [`Scheduler::queue`]).
+            let mut queue = queue.lock().unwrap();
             let Some(event) = self.event.upgrade() else {
                 return;
             };
-            let Some(idx) = Scheduler::find(&events, &event) else {
+            let Some(idx) = Scheduler::find(&queue.events, &event) else {
                 return;
             };
-            let removed = events.remove(idx);
+            let removed = queue.events.remove(idx);
+            queue.changed(removed.when.start);
             drop(event);
             // Invariant: `removed` is now the event's only strong reference, so this succeeds.
             Arc::into_inner(removed).unwrap().what
@@ -326,24 +380,26 @@ impl<E> Handle<E> {
     /// Returns an updated Handle if rescheduling succeeds, or None if the event has already
     /// been dispatched.
     pub fn reschedule(self, when: TimeRange) -> Option<Handle<E>> {
-        let events = self.events.upgrade()?;
-        let mut events = events.lock().unwrap();
+        let queue = self.queue.upgrade()?;
+        let mut queue = queue.lock().unwrap();
         let mut event = self.event.upgrade()?;
         drop(self.event);
-        let idx = Scheduler::find(&events, &event)?;
-        drop(events.remove(idx));
+        let idx = Scheduler::find(&queue.events, &event)?;
+        drop(queue.events.remove(idx));
+        queue.changed(event.when.start);
         // Invariant: At most 3 refs to the event exist (see doc on SchedulerInner struct).
         // We dropped the Handle's Weak and events's Arc above, leaving `event` as the sole Arc
         // for this event. Thus, get_mut always succeeds.
         Arc::get_mut(&mut event).unwrap().when = when;
         let weak = Arc::downgrade(&event);
 
-        let idx = Scheduler::partition_point(&events, when.start);
-        events.insert(idx, event);
-        drop(events);
+        let idx = Scheduler::partition_point(&queue.events, when.start);
+        queue.events.insert(idx, event);
+        queue.changed(when.start);
+        drop(queue);
 
         Some(Handle {
-            events: self.events,
+            queue: self.queue,
             event: weak,
         })
     }
@@ -385,6 +441,37 @@ mod tests {
     fn check_empty<E>(sched: &mut Scheduler<E>) {
         assert_eq!(sched.next_dispatch(), None);
         assert_eq!(sched.next_dispatch_range(), None);
+    }
+
+    /// Asking for the next range walks the overlapping events once, and again only after a change
+    /// that can move it: many idle timers that end together cost nothing for each packet.
+    #[test]
+    fn the_next_range_is_computed_only_when_it_can_move() {
+        let datum = Instant::now();
+        let at = |ms: u64| datum + Duration::from_millis(ms);
+        let mut sched = Scheduler::default();
+        for i in 0..1000 {
+            sched.add(TimeRange::new(at(i), at(i + 1000)), i);
+        }
+        let scans = |sched: &Scheduler<u64>| sched.queue.lock().unwrap().scans;
+        let idle = Some(TimeRange::new(at(0), at(1000)));
+        for _ in 0..100 {
+            assert_eq!(sched.next_dispatch_range(), idle);
+            // Nothing is due, and a timer after the range comes, moves and goes.
+            assert_eq!(sched.dispatch(datum - Duration::from_secs(1)).count(), 0);
+            let later = sched.add(TimeRange::new(at(1001), at(1002)), 0);
+            let later = later.reschedule(TimeRange::new(at(2000), at(2001)));
+            later.unwrap().cancel();
+        }
+        assert_eq!(scans(&sched), 1);
+
+        // A timer that is inside the range moves it when it comes and when it goes.
+        let inside = sched.add(TimeRange::new(at(5), at(10)), 0);
+        let moved = Some(TimeRange::new(at(0), at(10)));
+        assert_eq!(sched.next_dispatch_range(), moved);
+        inside.cancel();
+        assert_eq!(sched.next_dispatch_range(), idle);
+        assert_eq!(scans(&sched), 3);
     }
 
     /// Cancels each handle from another thread as soon as the dispatching thread hands it over,

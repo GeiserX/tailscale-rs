@@ -78,6 +78,7 @@ func main() {
 		Online: true, ExitNode: true, ExitNodeOption: true, Active: true,
 		PeerAPIURL:   []string{"http://100.64.0.2:4242"},
 		CapMap:       tailcfg.NodeCapMap{"cap": nil},
+		RxBytes: 4096, TxBytes: 1 << 40, LastHandshake: at("2026-02-03T04:05:06.789Z"), InEngine: true,
 		SSH_HostKeys: []string{"ssh-ed25519 AAAA"}, ShareeNode: true, InNetworkMap: true,
 		Location: &tailcfg.Location{
 			Country: "Canada", CountryCode: "CA", City: "A & B", Latitude: 49.7, Priority: 100,
