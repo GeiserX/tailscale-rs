@@ -1135,10 +1135,14 @@ async fn run_pinger(
     // If a tick is missed (e.g. send_pings ran long under load), space the next tick a full period
     // out rather than firing a burst of catch-up ticks back-to-back.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A UDP lifetime probe measures an exact silence, so it does not wait for a tick.
+    let mut lifetime_due: Option<std::time::Instant> = None;
 
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
+            _ = tokio::time::sleep_until(lifetime_due.unwrap_or_else(discovery_now).into()),
+                if lifetime_due.is_some() => {}
             _ = interval.tick() => {
                 match sock.send_pings_and_report(discovery_now()).await {
                     Ok((_, peers)) => queue_call_me_maybe(&discovering, peers),
@@ -1146,6 +1150,13 @@ async fn run_pinger(
                 }
             }
         }
+        lifetime_due = match sock.send_lifetime_pings(discovery_now()).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::trace!(error = %e, "sending UDP lifetime probes");
+                None
+            }
+        };
     }
 }
 
@@ -2238,6 +2249,7 @@ fn apply_self_node_knobs(
 
     if let Some(sock) = sock {
         sock.set_only_tcp_443(self_node.only_tcp_443());
+        sock.set_probe_udp_lifetime(self_node.probe_udp_lifetime());
         // Live, like Go: `relayClientEnabled` is recomputed on every netmap and gates incoming
         // `CallMeMaybeVia` offers as well as allocation (`magicsock.go:2473-2479`, `3164-3166`).
         sock.set_relay_client_enabled(relay_client::relay_client_enabled(self_node));
@@ -3902,6 +3914,35 @@ mod tests {
             !sock.only_tcp_443(),
             "control restating the self node without the attribute restores UDP, with no restart"
         );
+    }
+
+    /// `probe-udp-lifetime` turns lifetime probing on and off live (Go `updateNodes` applies it on
+    /// every netmap).
+    #[tokio::test]
+    async fn probe_udp_lifetime_rides_the_self_node_to_the_underlay_socket() {
+        let sock = MagicSock::bind(
+            BIND_ADDR.parse().unwrap(),
+            DiscoPrivateKey::random(),
+            NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let force = AtomicBool::new(false);
+        let mut self_node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(!sock.probe_udp_lifetime(), "off by default");
+        self_node
+            .cap_map
+            .insert("probe-udp-lifetime".to_string(), Vec::new());
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(sock.probe_udp_lifetime());
+        self_node.cap_map.remove("probe-udp-lifetime");
+        apply_self_node_knobs(Some(&self_node), &force, Some(&sock));
+        assert!(!sock.probe_udp_lifetime());
     }
 
     /// `disable-relay-client` turns the socket's peer-relay client off live and back on, with no

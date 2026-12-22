@@ -115,6 +115,54 @@ pub(crate) struct MagicsockMetrics {
     pub recv_data_peer_relay: &'static Metric,
     /// Bytes received over a peer-relay path (`magicsock_recv_data_peer_relay_bytes`).
     pub recv_data_peer_relay_bytes: &'static Metric,
+    /// UDP path lifetime probing.
+    pub udp_lifetime: UdpLifetimeMetrics,
+}
+
+/// The counters of [`crate::udp_lifetime`], Go's `metricUDPLifetime*`
+/// (`wgengine/magicsock/magicsock.go:4584-4598`). Their names end in the probing configuration, as
+/// Go's `newUDPLifetimeCounter` builds them.
+pub(crate) struct UdpLifetimeMetrics {
+    /// Probes scheduled at the end of a session or after an answered one.
+    pub cliffs_scheduled: &'static Metric,
+    /// Probes answered, timed out or not sent.
+    pub cliffs_completed: &'static Metric,
+    /// Probes whose time had passed when they came up.
+    pub cliffs_missed: &'static Metric,
+    /// Probes put off because the path was used meanwhile.
+    pub cliffs_rescheduled: &'static Metric,
+    /// Cycles that ended.
+    pub cycles_completed: &'static Metric,
+    /// Those cycles by the cliffs the path outlived: none, 10 s, 30 s, 60 s.
+    pub cycle_complete_at: [&'static Metric; 4],
+}
+
+impl UdpLifetimeMetrics {
+    fn new(new_counter: impl Fn(&'static str) -> &'static Metric) -> Self {
+        Self {
+            cliffs_scheduled: new_counter(
+                "magicsock_udp_lifetime_cliffs_scheduled_10s30s60s_86400s",
+            ),
+            cliffs_completed: new_counter(
+                "magicsock_udp_lifetime_cliffs_completed_10s30s60s_86400s",
+            ),
+            cliffs_missed: new_counter("magicsock_udp_lifetime_cliffs_missed_10s30s60s_86400s"),
+            cliffs_rescheduled: new_counter(
+                "magicsock_udp_lifetime_cliffs_rescheduled_10s30s60s_86400s",
+            ),
+            cycles_completed: new_counter(
+                "magicsock_udp_lifetime_cycles_completed_10s30s60s_86400s",
+            ),
+            cycle_complete_at: [
+                new_counter(
+                    "magicsock_udp_lifetime_cycle_complete_no_cliff_reached_10s30s60s_86400s",
+                ),
+                new_counter("magicsock_udp_lifetime_cycle_complete_at_10s_cliff_10s30s60s_86400s"),
+                new_counter("magicsock_udp_lifetime_cycle_complete_at_30s_cliff_10s30s60s_86400s"),
+                new_counter("magicsock_udp_lifetime_cycle_complete_at_60s_cliff_10s30s60s_86400s"),
+            ],
+        }
+    }
 }
 
 /// Access the global magicsock counter set, registering it on first use.
@@ -175,6 +223,7 @@ fn new_metrics(new_counter: impl Fn(&'static str) -> &'static Metric) -> Magicso
         send_peer_relay_bytes: new_counter("magicsock_send_peer_relay_bytes"),
         recv_data_peer_relay: new_counter("magicsock_recv_data_peer_relay"),
         recv_data_peer_relay_bytes: new_counter("magicsock_recv_data_peer_relay_bytes"),
+        udp_lifetime: UdpLifetimeMetrics::new(&new_counter),
     }
 }
 
