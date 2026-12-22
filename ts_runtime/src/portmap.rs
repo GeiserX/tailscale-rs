@@ -366,12 +366,91 @@ pub(crate) mod tests {
         (router, client, lookup, clock)
     }
 
+    /// What the driver has done so far, so a test waits for the driver and not for time to pass.
+    #[derive(Default)]
+    struct Calls {
+        /// Reads of the schedule: one per pass of the driver's loop.
+        passes: AtomicUsize,
+        /// Finished polls of the network and the clocks.
+        polls: AtomicUsize,
+        /// Reads of the ReSTUN gate: one per ReSTUN tick.
+        gate_reads: AtomicUsize,
+        /// The budget of the last close, in milliseconds.
+        close_budget_ms: AtomicUsize,
+    }
+
+    /// A [`PortMapper`] that counts the driver's calls.
+    struct Counting {
+        inner: Arc<dyn PortMapper>,
+        calls: Arc<Calls>,
+    }
+
+    impl PortMapper for Counting {
+        fn subscribe(&self) -> watch::Receiver<PortmapState> {
+            self.inner.subscribe()
+        }
+        fn set_local_port(&self, port: u16) -> Result<(), ts_portmapper::client::Error> {
+            self.inner.set_local_port(port)
+        }
+        fn note_rebind(&self, port: Option<u16>) {
+            self.inner.note_rebind(port);
+        }
+        fn note_network_down(&self) {
+            self.inner.note_network_down();
+        }
+        fn check_network(&self) -> BoxFuture<'_, ts_portmapper::NetCheck> {
+            self.inner.check_network()
+        }
+        fn check_clock(&self) -> bool {
+            // The driver's last step of a poll.
+            self.calls.polls.fetch_add(1, Ordering::SeqCst);
+            self.inner.check_clock()
+        }
+        fn disable(&self, why: DisableReason) {
+            self.inner.disable(why);
+        }
+        fn enable(&self) {
+            self.inner.enable();
+        }
+        fn expire_if_due(&self) -> bool {
+            self.inner.expire_if_due()
+        }
+        fn schedule(&self) -> ts_portmapper::ScheduleSnapshot {
+            self.calls.passes.fetch_add(1, Ordering::SeqCst);
+            self.inner.schedule()
+        }
+        fn to_real(&self, t: Instant) -> Instant {
+            self.inner.to_real(t)
+        }
+        fn tick(&self) -> BoxFuture<'_, Option<core::net::SocketAddrV4>> {
+            self.inner.tick()
+        }
+        fn cleanup(&self) -> BoxFuture<'_, usize> {
+            self.inner.cleanup()
+        }
+        fn close(&self, budget: Duration) -> BoxFuture<'_, ()> {
+            self.calls
+                .close_budget_ms
+                .store(budget.as_millis() as usize, Ordering::SeqCst);
+            self.inner.close(budget)
+        }
+        fn release_blocking_best_effort(&self) {
+            self.inner.release_blocking_best_effort();
+        }
+        fn reap(&self) -> usize {
+            self.inner.reap()
+        }
+    }
+
+    type BoxFuture<'a, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'a>>;
+
     struct Driver {
         handle: PortmapHandle,
         sock: Arc<MagicSock>,
         peers: Arc<AtomicBool>,
         restun: Arc<AtomicBool>,
         facets: watch::Receiver<Option<PortMapFacets>>,
+        calls: Arc<Calls>,
         shutdown: watch::Sender<bool>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -401,17 +480,24 @@ pub(crate) mod tests {
             .await
             .unwrap(),
         );
-        let handle = PortmapHandle::new(client);
+        let calls = Arc::new(Calls::default());
+        let handle = PortmapHandle::new(Arc::new(Counting {
+            inner: client,
+            calls: calls.clone(),
+        }));
         let peers = Arc::new(AtomicBool::new(true));
         let restun = Arc::new(AtomicBool::new(false));
         let (port_map_tx, facets) = watch::channel(None);
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let (p, r) = (peers.clone(), restun.clone());
+        let (p, r, c) = (peers.clone(), restun.clone(), calls.clone());
         let task = tokio::spawn(run_driver(DriverArgs {
             handle: handle.clone(),
             sock: sock.clone(),
             has_peers: Arc::new(move || p.load(Ordering::SeqCst)),
-            restun_gate: Arc::new(move || r.load(Ordering::SeqCst)),
+            restun_gate: Arc::new(move || {
+                c.gate_reads.fetch_add(1, Ordering::SeqCst);
+                r.load(Ordering::SeqCst)
+            }),
             port_map_tx,
             renew_while_idle,
             restun_delay,
@@ -424,6 +510,7 @@ pub(crate) mod tests {
             peers,
             restun,
             facets,
+            calls,
             shutdown,
             task,
         }
@@ -438,6 +525,17 @@ pub(crate) mod tests {
     }
 
     impl Driver {
+        /// Wait until the driver has gone round its loop three more times. Anything that was due
+        /// at the call has then been started: a pass reads the schedule, and the next one runs
+        /// what is due.
+        async fn settle(&self) {
+            let from = self.calls.passes.load(Ordering::SeqCst);
+            until("three more driver passes", || {
+                self.calls.passes.load(Ordering::SeqCst) >= from + 3
+            })
+            .await;
+        }
+
         async fn stop(self) {
             self.shutdown.send_replace(true);
             self.task.await.unwrap();
@@ -533,7 +631,14 @@ pub(crate) mod tests {
             until("mapped", || client.have_mapping()).await;
             // Past the renewal point (1 h for a 2 h grant), well before expiry.
             clock.advance(Duration::from_secs(3601));
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            if want_renewal {
+                until("renewed while idle", || {
+                    router.counters().num_pmp_map_recv > 1
+                })
+                .await;
+            } else {
+                d.settle().await;
+            }
             let maps = router.counters().num_pmp_map_recv;
             assert_eq!(
                 maps > 1,
@@ -554,7 +659,11 @@ pub(crate) mod tests {
         let d = driver(Arc::new(client.clone()), false, fast_restun).await;
         until("mapped", || client.have_mapping()).await;
         clock.advance(Duration::from_secs(3601));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ticks = d.calls.gate_reads.load(Ordering::SeqCst);
+        until("two ReSTUN ticks with the gate closed", || {
+            d.calls.gate_reads.load(Ordering::SeqCst) >= ticks + 2
+        })
+        .await;
         assert_eq!(
             router.counters().num_pmp_map_recv,
             1,
@@ -571,16 +680,25 @@ pub(crate) mod tests {
     }
 
     /// The network identity changes while idle (no ReSTUN, no kick): the poll detects it
-    /// within one interval and the mapping is withdrawn, with no release on network-down.
+    /// within one poll and the mapping is withdrawn, with no release on network-down.
     #[tokio::test]
     async fn poll_detects_a_network_change_while_idle() {
         let (router, client, lookup, _clock) = harness_client(RouterOptions::default(), true).await;
-        let d = driver(Arc::new(client.clone()), false, never_restun).await;
-        until("mapped", || client.have_mapping()).await;
+        let mut d = driver(Arc::new(client.clone()), false, never_restun).await;
+        until("mapped", || d.sock.portmapped().is_some()).await;
         lookup.set_no_route();
-        let t = std::time::Instant::now();
-        until("withdrawn", || d.sock.portmapped().is_none()).await;
-        assert!(t.elapsed() <= POLL + Duration::from_millis(500));
+        let polls = d.calls.polls.load(Ordering::SeqCst);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            d.facets.wait_for(|f| f.is_some_and(|f| !f.have_port_map)),
+        )
+        .await
+        .expect("withdrawn")
+        .unwrap();
+        assert!(d.sock.portmapped().is_none());
+        // Two, because a poll that had already read the old route may finish first.
+        let took = d.calls.polls.load(Ordering::SeqCst) - polls;
+        assert!(took <= 2, "withdrawn only after {took} polls");
         assert_eq!(
             router.counters().num_deletes,
             0,
@@ -598,7 +716,8 @@ pub(crate) mod tests {
         let (router, client, _lookup, clock) = harness_client(RouterOptions::default(), true).await;
         let d = driver(Arc::new(client.clone()), false, never_restun).await;
         until("mapped", || client.have_mapping()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The first poll takes the clock reading that the resume is measured from.
+        until("first poll", || d.calls.polls.load(Ordering::SeqCst) > 0).await;
         let mappings = || {
             router
                 .requests()
@@ -611,7 +730,7 @@ pub(crate) mod tests {
         };
         clock.suspend(Duration::from_secs(4 * 3600));
         until("renewed after resume", || mappings() == 2).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        d.settle().await;
         assert_eq!(
             mappings(),
             2,
@@ -639,7 +758,7 @@ pub(crate) mod tests {
         .await;
         let total = router.counters().num_total_recv;
         d.handle.kick();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        d.settle().await;
         assert_eq!(router.counters().num_total_recv, total, "silent");
         clock.advance(Duration::from_secs(3));
         d.handle.set_only_tcp_443(false);
@@ -690,7 +809,7 @@ pub(crate) mod tests {
         let (router, client, lookup, _clock) = harness_client(RouterOptions::default(), true).await;
         lookup.set_no_route();
         let d = driver(Arc::new(client.clone()), true, never_restun).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until("first poll", || d.calls.polls.load(Ordering::SeqCst) > 0).await;
         assert!(!client.has_network());
         lookup.set(gateway());
         until("mapped after the poll found the network", || {
@@ -702,76 +821,16 @@ pub(crate) mod tests {
         router.shutdown().await;
     }
 
-    /// A [`PortMapper`] that counts how often the driver reads the schedule (once per loop).
-    struct Counting {
-        inner: Arc<dyn PortMapper>,
-        schedules: Arc<AtomicUsize>,
-    }
-
-    impl PortMapper for Counting {
-        fn subscribe(&self) -> watch::Receiver<PortmapState> {
-            self.inner.subscribe()
-        }
-        fn set_local_port(&self, port: u16) -> Result<(), ts_portmapper::client::Error> {
-            self.inner.set_local_port(port)
-        }
-        fn note_rebind(&self, port: Option<u16>) {
-            self.inner.note_rebind(port);
-        }
-        fn note_network_down(&self) {
-            self.inner.note_network_down();
-        }
-        fn check_network(&self) -> BoxFuture<'_, ts_portmapper::NetCheck> {
-            self.inner.check_network()
-        }
-        fn check_clock(&self) -> bool {
-            self.inner.check_clock()
-        }
-        fn disable(&self, why: DisableReason) {
-            self.inner.disable(why);
-        }
-        fn enable(&self) {
-            self.inner.enable();
-        }
-        fn expire_if_due(&self) -> bool {
-            self.inner.expire_if_due()
-        }
-        fn schedule(&self) -> ts_portmapper::ScheduleSnapshot {
-            self.schedules.fetch_add(1, Ordering::SeqCst);
-            self.inner.schedule()
-        }
-        fn to_real(&self, t: Instant) -> Instant {
-            self.inner.to_real(t)
-        }
-        fn tick(&self) -> BoxFuture<'_, Option<core::net::SocketAddrV4>> {
-            self.inner.tick()
-        }
-        fn cleanup(&self) -> BoxFuture<'_, usize> {
-            self.inner.cleanup()
-        }
-        fn close(&self, budget: Duration) -> BoxFuture<'_, ()> {
-            self.inner.close(budget)
-        }
-        fn release_blocking_best_effort(&self) {
-            self.inner.release_blocking_best_effort();
-        }
-        fn reap(&self) -> usize {
-            self.inner.reap()
-        }
-    }
-
-    type BoxFuture<'a, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + Send + 'a>>;
-
     /// A retry request left over when `only-tcp-443` turns mapping off does not wake the driver
     /// every second: no attempt could start, so none is scheduled.
     #[tokio::test]
     async fn no_wakeups_while_only_tcp_443() {
         let (router, client, _lookup, _clock) =
             harness_client(RouterOptions::default(), true).await;
-        let schedules = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Calls::default());
         let mapper: Arc<dyn PortMapper> = Arc::new(Counting {
             inner: Arc::new(client.clone()),
-            schedules: schedules.clone(),
+            calls: calls.clone(),
         });
         let sock = Arc::new(
             MagicSock::bind(
@@ -804,9 +863,9 @@ pub(crate) mod tests {
         assert!(client.schedule().retry_at.is_some());
         handle.set_only_tcp_443(true);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let before = schedules.load(Ordering::SeqCst);
+        let before = calls.passes.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = schedules.load(Ordering::SeqCst) - before;
+        let n = calls.passes.load(Ordering::SeqCst) - before;
         shutdown.send_replace(true);
         task.await.unwrap();
         client.close(Duration::from_secs(1)).await;
@@ -1075,14 +1134,18 @@ pub(crate) mod tests {
         client.tick().await;
         until("mapped", || client.have_mapping()).await;
         router.drop_next(1000);
-        let mapper: Arc<dyn PortMapper> = Arc::new(client);
-        let t = std::time::Instant::now();
-        crate::close_portmap(Some(&mapper), Some(Duration::from_millis(300))).await;
-        assert!(
-            t.elapsed() < Duration::from_millis(450),
-            "{:?}",
-            t.elapsed()
-        );
+        let calls = Arc::new(Calls::default());
+        let mapper: Arc<dyn PortMapper> = Arc::new(Counting {
+            inner: Arc::new(client),
+            calls: calls.clone(),
+        });
+        // Every reply is dropped, so the close can only end by its budget. The outer limit is far
+        // above that, for a busy machine.
+        let close = crate::close_portmap(Some(&mapper), Some(Duration::from_millis(300)));
+        tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .expect("the close ends by its budget");
+        assert_eq!(calls.close_budget_ms.load(Ordering::SeqCst), 300);
         router.shutdown().await;
     }
 }

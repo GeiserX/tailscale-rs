@@ -1237,9 +1237,17 @@ mod tests {
     /// answer is what the asking peer gets.
     #[tokio::test]
     async fn a_truncated_host_answer_is_retried_over_tcp() {
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // One port number for both. The kernel picks a port that is free for TCP, and another
+        // socket may already use the same number for UDP: then take another one.
+        let (tcp, udp) = loop {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            match tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                Ok(udp) => break (tcp, udp),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("{e}"),
+            }
+        };
         let host = tcp.local_addr().unwrap();
-        let udp = tokio::net::UdpSocket::bind(host).await.unwrap();
         let served = tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();

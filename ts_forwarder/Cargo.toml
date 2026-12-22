@@ -29,4 +29,5 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "io-util"] }
 
 [dev-dependencies]
+ts_test_util.workspace = true
 tokio = { workspace = true, features = ["full"] }

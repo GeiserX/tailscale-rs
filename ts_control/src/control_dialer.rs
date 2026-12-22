@@ -1228,9 +1228,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_connect_next_classifies_tcp_refusal_as_network_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (_held, addr) = ts_test_util::refusing_port().await;
 
         let url = Url::parse(&format!("http://{addr}")).unwrap();
         let machine_keys = ts_keys::MachineKeyPair::new();

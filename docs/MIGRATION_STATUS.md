@@ -148,8 +148,7 @@ peerapi gaps, `tsr-dsjq` full netcheck, `tsr-x72n` peer online/last_seen, `tsr-p
 `tsr-reh3` tsnet API knobs, `tsr-am9.11` Funnel relay leg, `tsr-i2w` exit-node DNS, `tsr-rl3n` responder
 cookie, `tsr-ohp` conntrack, `tsr-4obf` IPv6 frag, `tsr-qc3o` demand-ping,
 `tsr-qn2` MTU padding, `tsr-u5x` host-FIB re-steer, `tsr-iyv` UDP-flows config, `tsr-84mh`/`tsr-cbw4`/
-`tsr-ajyc` control parity polish, `tsr-3l78`, `tsr-1rs`/`tsr-51o6` flaky-test
-hardening, `tsr-j5z4` docs reconciliation. On 2026-10-14 `tsr-x72n`, `tsr-ohp`, `tsr-4obf` and
+`tsr-ajyc` control parity polish, `tsr-3l78`, `tsr-j5z4` docs reconciliation. On 2026-10-14 `tsr-x72n`, `tsr-ohp`, `tsr-4obf` and
 `tsr-re6d8674` were closed in the tree but still open as beads.
 
 > For the authoritative, always-current list: `bd list --status open` (and `bd show <id>` for the full

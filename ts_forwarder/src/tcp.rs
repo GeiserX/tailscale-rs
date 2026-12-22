@@ -202,7 +202,7 @@ pub(crate) async fn splice(mut overlay: OverlayTcpStream, mut real: tokio::net::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -346,7 +346,7 @@ mod tests {
 
     /// A peer netstack wired to an any-IP forwarder netstack. Returns the peer's IP and both
     /// command channels.
-    async fn linked_stacks() -> (Ipv4Addr, Channel, Channel) {
+    pub(crate) async fn linked_stacks() -> (Ipv4Addr, Channel, Channel) {
         let peer_ip = Ipv4Addr::new(100, 64, 0, 1);
         let (peer_pipe, mut from_peer) = WakingPipe::unbounded();
         let (fwd_pipe, mut to_fwd) = WakingPipe::unbounded();

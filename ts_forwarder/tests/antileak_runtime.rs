@@ -38,8 +38,8 @@
 //!    the origin IP, so proxy UDP egress is refused outright.
 //!
 //! All `RealDialer` methods are `async`, hence `#[tokio::test]`. No case performs real outbound
-//! network I/O: exit refusals happen before a socket is opened, and the one connect that does run
-//! targets a just-freed loopback port that is guaranteed to refuse.
+//! network I/O: exit refusals happen before a socket is opened, and the connects that do run target
+//! a loopback port the test holds and that refuses every connect.
 
 use std::net::SocketAddr;
 
@@ -100,17 +100,13 @@ async fn direct_dialer_refuses_exit_dns_udp_no_special_case() {
 /// Case 1b — non-exit (`Subnet`) flows are NOT caught by the exit refusal.
 ///
 /// A `Subnet`-class dial takes the legitimate egress path (it is a routed subnet, not the open
-/// internet). To keep the test hermetic, we point it at a just-freed loopback port that is
-/// guaranteed to refuse the connection: the dial therefore fails with a transport-level
+/// internet). To keep the test hermetic, we point it at a loopback port that refuses the
+/// connection (see `ts_test_util::refusing_port`): the dial therefore fails with a transport-level
 /// [`DialError::Io`] error, NOT [`DialError::ExitEgressRefused`]. This proves the type system
 /// does not blanket-refuse every flow — only `ExitNode` egress is structurally forbidden.
 #[tokio::test]
 async fn direct_dialer_does_not_refuse_subnet_flow() {
-    // Bind then immediately drop to obtain a port that is reserved-then-closed, so connecting to
-    // it is refused locally without ever touching the network.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dst = listener.local_addr().unwrap();
-    drop(listener);
+    let (_held, dst) = ts_test_util::refusing_port().await;
 
     let result = DirectDialer.dial_tcp(FlowClass::Subnet, dst).await;
     assert!(
@@ -126,7 +122,7 @@ async fn direct_dialer_does_not_refuse_subnet_flow() {
 
 /// Case 2 — `ProxyExitDialer` fails closed when the upstream proxy is unreachable.
 ///
-/// We point the dialer at a loopback port that was reserved then freed, so the connect to the
+/// We point the dialer at a loopback port that nothing listens on, so the connect to the
 /// proxy is refused. The dial must surface `Err` — it must NOT fall back to a direct host-IP dial
 /// to `dst` (which would leak the origin IP). The destination here (`1.1.1.1:443`) is a legitimate
 /// public exit target, so the SSRF guard does not short-circuit; the error we observe is purely the
@@ -135,9 +131,7 @@ async fn direct_dialer_does_not_refuse_subnet_flow() {
 /// through to, so a surfaced `Err` is the only possible fail-closed outcome.
 #[tokio::test]
 async fn proxy_dialer_fails_closed_on_dead_proxy() {
-    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_proxy = reserved.local_addr().unwrap();
-    drop(reserved); // free the port so the proxy connect is refused
+    let (_held, dead_proxy) = ts_test_util::refusing_port().await;
 
     let dialer = ProxyExitDialer::new(ProxyConfig {
         addr: dead_proxy,

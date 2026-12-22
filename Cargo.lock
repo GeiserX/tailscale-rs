@@ -1990,6 +1990,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-test",
+ "ts_test_util",
  "url",
  "zerocopy",
  "zrip",
@@ -2152,6 +2153,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ts_test_util",
 ]
 
 [[package]]
@@ -6593,6 +6595,9 @@ dependencies = [
 [[package]]
 name = "ts_test_util"
 version = "0.68.0"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "tun-rs"

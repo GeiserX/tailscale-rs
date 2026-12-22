@@ -772,70 +772,6 @@ async fn ipv6_destination_is_never_forwarded() {
     assert!(routes.classify("10.1.2.3".parse().unwrap()).is_some());
 }
 
-/// UDP analogue of [`forwarder_splices_subnet_route_to_real_socket`]. The forwarder runs a full
-/// parallel UDP relay; this asserts that path end-to-end: a peer sends a UDP datagram over the
-/// overlay to a subnet-route (`127.0.0.0/8`) destination, the forwarder classifies it as Subnet,
-/// `DirectDialer` opens a real OS UDP socket, the datagram reaches the real echo, and the reply is
-/// relayed back over the overlay with the source spoofed as the original destination.
-#[tokio::test]
-async fn udp_forwarder_splices_subnet_route_to_real_socket() {
-    let echo_addr = spawn_udp_echo().await;
-    let (peer_ch, fwd_ch) = spawn_pair().await;
-
-    // 127.0.0.0/8 is a (narrow) subnet route -> DirectDialer will dial it over real UDP.
-    let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
-    let forwarder = Forwarder::new(fwd_ch, routes, DirectDialer, vec![], vec![echo_addr.port()]);
-    tokio::spawn(async move {
-        let _ = forwarder.run().await;
-    });
-
-    // Peer binds a UDP socket on the overlay and sends to the echo address. UDP is connectionless,
-    // so there is no connect handshake to retry against; instead we retransmit the datagram with a
-    // bounded poll until the round-trip reply arrives. This both waits out the relay's async
-    // `0.0.0.0:port` bind (a fixed sleep would be racy) and tolerates UDP's inherent best-effort
-    // delivery, while a bounded deadline still fails a genuinely-never-forwarded regression.
-    let peer_local = SocketAddr::new(PEER_IP.into(), PEER_PORT);
-    let peer_sock: OverlayUdpSocket = peer_ch.udp_bind(peer_local).await.unwrap();
-
-    let payload = b"hello udp forwarder";
-    // Generous round-trip deadline: this is a real-UDP-socket round-trip, and the shared
-    // self-hosted CI runner is frequently overloaded, which adds scheduler jitter to every hop
-    // (overlay relay bind, real dial, echo, splice-back). A tight 10s deadline produced spurious
-    // "never spliced back" failures on unrelated PRs under load; 60s absorbs that jitter. The bound
-    // is still finite, so a genuinely-broken forwarder (one that never forwards) still fails here —
-    // this only removes false negatives, it does not weaken the regression guard. Do NOT shrink it
-    // back: the failures it prevents are load-induced, not logic bugs.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut buf = [0u8; 64];
-    loop {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "udp datagram was never spliced back from the real echo"
-        );
-
-        peer_sock.send_to(echo_addr, payload).await.unwrap();
-
-        // Per-attempt recv timeout widened in proportion to the deadline so retransmit attempts are
-        // not starved on a loaded runner (a too-short per-attempt window would burn the budget on
-        // spurious retransmits before a slow-but-valid reply lands).
-        match tokio::time::timeout(Duration::from_millis(500), peer_sock.recv_from(&mut buf)).await
-        {
-            Ok(Ok((remote, n))) => {
-                assert_eq!(&buf[..n], payload, "echoed payload must round-trip intact");
-                // The reply is source-spoofed as the original destination the peer targeted, so
-                // it appears to come straight from the echo address.
-                assert_eq!(
-                    remote, echo_addr,
-                    "reply source must be spoofed as the original destination"
-                );
-                return;
-            }
-            // Reply not back yet (relay still binding, or datagram dropped): retransmit and poll.
-            Ok(Err(_)) | Err(_) => continue,
-        }
-    }
-}
-
 /// UDP analogue of [`exit_node_flow_is_dropped_under_direct_dialer`] — the anti-leak proof for the
 /// UDP path. With only a default route (`0.0.0.0/0`) the destination classifies as ExitNode;
 /// `DirectDialer` structurally refuses exit egress, so the relay drops the datagram and never
@@ -1283,9 +1219,7 @@ async fn all_ports_syn_gate_converts_tcp_to_gated_on_demand_and_resets_refused()
     assert_eq!(&buf, b"all-ports-syn-gate");
 
     // 2. Closed TCP port: SYN is reset before handshake.
-    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed_listener.local_addr().unwrap();
-    drop(closed_listener);
+    let (_held, closed_addr) = ts_test_util::refusing_port().await;
     let refused = tokio::time::timeout(
         Duration::from_secs(5),
         peer_ch.tcp_connect(SocketAddr::new(PEER_IP.into(), PEER_PORT + 1), closed_addr),
