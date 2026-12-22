@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ts_control_serde = { workspace = true }
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 
 [lib]

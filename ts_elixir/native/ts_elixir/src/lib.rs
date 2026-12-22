@@ -15,6 +15,7 @@ use rustler::{Encoder, NifResult, ResourceArc, Term};
 mod config;
 mod device;
 mod funnel;
+mod ipn;
 mod serve;
 mod server;
 mod status;
@@ -24,9 +25,11 @@ mod wait;
 
 use device::LoopbackHandleResource;
 use funnel::{FunnelListener, FunnelStream};
+use ipn::{ClientVersionWatcherResource, IpnBusOpening, IpnBusWatcherResource};
 use server::{LocalClientResource, ServerResource};
 use tcp::{TcpListener, TcpStream};
 use udp::UdpSocket;
+use wait::Wait;
 
 use crate::config::Keystate;
 
@@ -34,12 +37,18 @@ mod atoms {
     rustler::atoms! {
         ok,
         error,
+        timeout,
+        closed,
+        ready,
+        wait,
 
         ip4,
         ip6,
 
-        ready,
-        wait,
+        disco,
+        tsmp,
+        icmp,
+        peerapi,
     }
 }
 
@@ -424,6 +433,29 @@ fn ping(env: rustler::Env, dev: ResourceArc<Device>, addr: Term, timeout_ms: u64
     }
 }
 
+#[rustler::nif(schedule = "DirtyIo")]
+fn ping_typed(
+    env: rustler::Env<'_>,
+    dev: ResourceArc<Device>,
+    addr: Term,
+    ping_type: Term,
+    timeout_ms: u64,
+) -> impl Encoder {
+    let dev = dev.inner.clone();
+    let Some(ip) = ip_from_erl(addr) else {
+        return env.error_tuple("invalid ip");
+    };
+    let Some(ping_type) = ipn::parse_ping_type(ping_type) else {
+        return env.error_tuple("unknown ping type");
+    };
+    let timeout = Duration::from_millis(timeout_ms);
+
+    match TOKIO_RUNTIME.block_on(async move { dev.ping_typed(ip, ping_type, timeout).await }) {
+        Ok(res) => (atoms::ok(), status::PingResult::from(res)).encode(env),
+        Err(e) => (atoms::error(), e.to_string()).encode(env),
+    }
+}
+
 fn load(env: rustler::Env, _term: Term) -> bool {
     let ret = env.register::<UdpSocket>().is_ok()
         && env.register::<Device>().is_ok()
@@ -433,7 +465,11 @@ fn load(env: rustler::Env, _term: Term) -> bool {
         && env.register::<FunnelStream>().is_ok()
         && env.register::<LoopbackHandleResource>().is_ok()
         && env.register::<ServerResource>().is_ok()
-        && env.register::<LocalClientResource>().is_ok();
+        && env.register::<LocalClientResource>().is_ok()
+        && env.register::<IpnBusWatcherResource>().is_ok()
+        && env.register::<ClientVersionWatcherResource>().is_ok()
+        && env.register::<IpnBusOpening>().is_ok()
+        && env.register::<Wait>().is_ok();
     if ret {
         tracing::debug!("loaded tailscale nifs");
     }
