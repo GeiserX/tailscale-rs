@@ -55,6 +55,8 @@ pub struct Node {
     ipv6: Option<Ipv6Addr>,
     /// The prefixes it routes for others.
     routes: Vec<String>,
+    /// Whether it may not open connections to its peers.
+    jailed: bool,
 }
 
 impl Node {
@@ -93,6 +95,7 @@ impl Node {
             "Created": "2026-01-01T00:00:00Z",
             "MachineAuthorized": true,
             "Online": true,
+            "IsJailed": self.jailed,
         })
     }
 }
@@ -107,6 +110,8 @@ struct State {
     /// DNS settings besides the names of the nodes: `Resolvers` and `Routes`.
     dns: Value,
     without_services: bool,
+    /// Whether a map names the peers as changed ones and not as the full list.
+    deltas: bool,
     /// Why control refuses every login, if it does.
     refusal: String,
     /// Tasks of the open connections.
@@ -276,6 +281,13 @@ impl Control {
         });
     }
 
+    /// Jail the node `name`, or free it. The nodes learn it from a full list of peers, or with
+    /// `delta` from a list of changed ones.
+    pub fn set_jailed(&self, name: &str, jailed: bool, delta: bool) {
+        self.inner.lock().deltas = delta;
+        self.inner.change_node(name, |n| n.jailed = jailed);
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -319,6 +331,7 @@ impl State {
                 user: 1,
                 tags: Vec::new(),
                 routes: Vec::new(),
+                jailed: false,
             });
     }
 }
@@ -533,12 +546,13 @@ impl Inner {
         for (key, value) in s.dns.as_object().into_iter().flatten() {
             dns[key] = value.clone();
         }
+        let peers_field = if s.deltas { "PeersChanged" } else { "Peers" };
         json!({
             "Node": s.nodes[machine].to_json(true),
             "DERPMap": s.derp_map,
             "Domain": "example.com",
             "DNSConfig": dns,
-            "Peers": peers,
+            peers_field: peers,
             "PacketFilter": [{
                 "SrcIPs": ["*"],
                 "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],

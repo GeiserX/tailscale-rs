@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Instant,
 };
@@ -1826,6 +1826,14 @@ pub type CaptureHook = std::sync::Arc<dyn Fn(CapturePath, &[u8]) + Send + Sync>;
 /// comes 5 seconds later.
 const COPIED_RETRIES: usize = 4;
 
+/// The filter for [`DataPlane::jailed_peers`]: shields up, and no rule that admits anything (Go
+/// `filter.NewShieldsUpFilter`, `wgengine/filter/filter.go:208-216`).
+const JAILED_FILTER: ts_packetfilter::ShieldsUpFilter<ts_packetfilter::DropAllFilter> =
+    ts_packetfilter::ShieldsUpFilter {
+        inner: ts_packetfilter::DropAllFilter,
+        self_addrs: Vec::new(),
+    };
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     /// Wireguard encryption/decryption.
@@ -1863,6 +1871,12 @@ pub struct DataPlane {
     /// The packet filter.
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
+    /// The peers that may not open connections to this node or through it (Go `Node.IsJailed`).
+    ///
+    /// Their packets skip [`packet_filter`](Self::packet_filter) and meet a filter without rules
+    /// (Go `tstun.Wrapper.jailedFilter`): only the replies to what this node sent them get in.
+    pub jailed_peers: HashSet<PeerId>,
+
     /// Events queued for future processing.
     pub events: Scheduler<Subsystem>,
 
@@ -1882,6 +1896,10 @@ pub struct DataPlane {
     /// inbound filter; bounded at Go's `lruMax`. Private because it is derived datapath state, not
     /// configuration — nothing outside this crate has anything to set it to.
     flows: flowtrack::FlowCache,
+
+    /// The same for the flows to [`jailed_peers`](Self::jailed_peers). Go's jailed filter keeps its
+    /// own state too.
+    jailed_flows: flowtrack::FlowCache,
 
     /// Netmap snapshot for the TSMP disco-key advertisement this node sends on session
     /// establishment (Go capability version 144). `None` (the default) advertises nothing at all,
@@ -1941,10 +1959,12 @@ impl DataPlane {
             or_in: Default::default(),
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            jailed_peers: HashSet::new(),
             wg_next: None,
             wg_next_at: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
+            jailed_flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
             peerapi_port: None,
             peerapi_addrs: Vec::new(),
@@ -1998,7 +2018,19 @@ impl DataPlane {
         // before `or_out.route` consumes the batch.
         for p in &packets {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
-                self.flows.record_outbound(proto, src, dst);
+                // Go `outboundPacketIsJailed` (`net/tstun/wrap.go:674-681`): the filter that will
+                // judge the reply has to know the flow.
+                let jailed = !self.jailed_peers.is_empty()
+                    && self
+                        .or_out
+                        .lookup_peer(dst.ip())
+                        .is_some_and(|peer| self.jailed_peers.contains(&peer));
+                let flows = if jailed {
+                    &mut self.jailed_flows
+                } else {
+                    &mut self.flows
+                };
+                flows.record_outbound(proto, src, dst);
             }
         }
 
@@ -2181,9 +2213,16 @@ impl DataPlane {
                     .map_or(self.icmp_echo_response_hook.is_some(), |c| {
                         c.load(std::sync::atomic::Ordering::Relaxed) > 0
                     });
+                // Go `filterPacketInboundFromWireGuard` (`net/tstun/wrap.go:1206-1211`).
+                let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) =
+                    if self.jailed_peers.contains(&peer_id) {
+                        (&JAILED_FILTER, &mut self.jailed_flows)
+                    } else {
+                        (self.packet_filter.as_ref(), &mut self.flows)
+                    };
                 filter_inbound_from_peer_with_router(
-                    self.packet_filter.as_ref(),
-                    &mut self.flows,
+                    filter,
+                    flows,
                     Some(&self.or_in),
                     &self.peerapi_addrs,
                     self.tsmp_pong_hook.as_ref(),
@@ -2456,6 +2495,8 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    mod jailed;
 
     /// Records `(path, bytes)` for each capture-hook invocation in a test.
     type CaptureLog = Arc<Mutex<Vec<(CapturePath, Vec<u8>)>>>;

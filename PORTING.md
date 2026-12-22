@@ -1309,43 +1309,22 @@ revision does not re-derive them.
   match independently. See `cap_sourced_rule_admits_signed_peer_and_drops_unsigned_or_missing`,
   `prefix_and_cap_rule_matches_either` and `shared_address_withholds_capabilities_until_unambiguous`.
 
-- **A jailed peer gets the ordinary ACL instead of the shields-up filter**
-  (`net/routemanager/routemanager.go`: `PeerRoute.Jailed`; `net/tstun/wrap.go`:
-  `inboundPacketIsJailed`/`outboundPacketIsJailed`; `ipn/ipnlocal/local.go`: `SetJailedFilter`;
-  capability version 81) — **needs port**, and it is the one of the previous revision's rows where
-  the missing behaviour
-  removes a restriction rather than adding one.
-  Control marks a peer `IsJailed` when that peer "should not be allowed to initiate connections" to
-  us — upstream's canonical case is a Mullvad-style exit node, a peer this node dials out through
-  and which has no business dialling back in. Upstream implements it as a *second, separate filter*.
-  `LocalBackend.updateFilterLocked` builds it unconditionally, on every netmap, as
-  `filter.NewShieldsUpFilter(localNets, logNets, oldJailedFilter, b.logf)` — a filter with no rules
-  at all, sharing flow state with its predecessor — and installs it with `e.SetJailedFilter`. Then
-  `tstun.Wrapper` *chooses* between the two per packet: `filterPacketInboundFromWireGuard` uses the
-  jailed filter when `pc.inboundPacketIsJailed(p)`, and `filterPacketOutboundToWireGuard` uses it
-  when `pc.outboundPacketIsJailed(p)`. Because a shields-up filter has no rules, nothing a jailed
-  peer *initiates* is admitted, while the reply-admission carve-outs (TCP non-SYN, ICMP responses,
-  the UDP/SCTP reverse-flow cache) still run against the jailed filter's own state — so a connection
-  *we* opened to that peer keeps working in both directions. That is the whole point: one-way, not
-  no-way. Capver 81 (2024-05-06) declares the client understands `Node.IsJailed`, and this node
-  declares 152.
-  Here, `is_jailed` is decoded and dropped. `ts_control_serde::Node::is_jailed` exists with Go's own
-  doc comment on it; the string appears nowhere else in the tree; `ts_control::Node` does not carry
-  it; and `ts_dataplane::filter_inbound_from_peer` takes exactly one `filter` for every peer in the
-  batch. So a jailed exit node can open a TCP connection to any port this node's ACL happens to
-  leave open — which, for a node that has *selected* that peer as its exit node, is precisely the
-  peer with the most reach and the least reason to have it.
-  The mechanism is already here, which is what makes the port tractable: `ts_packetfilter`'s
-  `ShieldsUpFilter` (`ts_runtime::packetfilter`) is this fork's `NewShieldsUpFilter`, built today
-  from the *local* `Env::block_incoming` knob rather than per peer. The port is to build the second
-  filter alongside the first and select between them per source peer, the way Go selects per packet,
-  plus carrying `is_jailed` onto `ts_control::Node`. The negative cases are what make it safe:
-  a reply to a flow *this* node opened to the jailed peer must still be admitted (or selecting a
-  jailed exit node breaks the exit node), an unjailed peer must be unaffected, and a peer that
-  becomes unjailed in a later netmap must stop being filtered — the jailed flag is per netmap, not
-  sticky. Worth reading alongside the shields-up reason on the TSMP reject path, which already
-  distinguishes a shields-up deny from an ACL deny; a jailed peer's refusal should carry the same
-  reason a Go node's does.
+- **A jailed peer may answer this node, and may not open anything to it or through it**
+  (`net/routemanager/routemanager.go`: `PeerRoute.Jailed`; `net/tstun/wrap.go:661-681`:
+  `inboundPacketIsJailed`/`outboundPacketIsJailed`; `ipn/ipnlocal/local.go:3730-3732`:
+  `SetJailedFilter`; capability version 81) — **ported**, *changed from "needs port"*.
+  Control marks a peer `IsJailed` when that peer must not open connections to this node. Upstream
+  gives such peers a second filter without rules (`NewShieldsUpFilter`), which has its own flow
+  state. `DataPlane::jailed_peers` ([`ts_dataplane`](ts_dataplane/src/lib.rs)) does the same for
+  every packet, in netstack and TUN mode. The answers to what this node opened still arrive, also
+  through a jailed exit node. The runtime rebuilds the set from every peer snapshot, so the mark
+  follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
+  change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
+  has sent one on that flow since the change. A refused SYN gets the shields-up reason.
+  One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
+  a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
+  `ts_dataplane/src/tests/jailed.rs` and
+  `a_jailed_peer_opens_nothing_until_control_frees_it` (`tests/e2e/jailed.rs`).
 
 - **Per-peer masquerade addresses are decoded and never applied**
   (`net/routemanager/routemanager.go`: `PeerRoute.MasqAddr4`/`MasqAddr6`; `net/tstun/wrap.go`:

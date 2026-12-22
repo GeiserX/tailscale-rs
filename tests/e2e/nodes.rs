@@ -71,7 +71,7 @@ pub async fn sees_peer(device: &Device, f: impl Fn(&tailscale::StatusNode) -> bo
 }
 
 /// Connect `from` to a listener on `to`; both ends of the connection.
-async fn connect(from: &Device, to: &Device, port: u16) -> (TcpStream, TcpStream) {
+pub async fn connect(from: &Device, to: &Device, port: u16) -> (TcpStream, TcpStream) {
     let addr = SocketAddr::new(to.ipv4_addr().await.unwrap().into(), port);
     let listener = to.tcp_listen(addr).await.unwrap();
     within("the TCP connection", async {

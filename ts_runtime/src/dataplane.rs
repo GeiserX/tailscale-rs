@@ -1007,9 +1007,11 @@ impl DataplaneActor {
         } else {
             contested_rows(&msg.peers)
         };
+        let jailed = jailed_rows(&msg.peers);
         // Before the tunnel has the peers: a handshake can start as soon as it does.
         self.peer_states.name(&msg);
         let mut dp = self.dataplane.inner().await;
+        dp.jailed_peers = jailed;
         dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
         let offset = self.clock_offset.clone();
         apply_snapshot(
@@ -1201,6 +1203,12 @@ pub(crate) fn apply_peer_state(
 pub(crate) struct Withheld {
     contested: HashSet<PeerId>,
     refused: HashSet<PeerId>,
+}
+
+/// The rows of `peers` that control marks as jailed (Go `Node.IsJailed`).
+fn jailed_rows(peers: &crate::peer_tracker::PeerDb) -> HashSet<PeerId> {
+    let jailed = peers.peers().iter().filter(|(_, n)| n.extra.is_jailed);
+    jailed.map(|(&id, _)| id).collect()
 }
 
 /// The live rows of `peers` that lose their node key to another live row: for each key that more
