@@ -496,11 +496,9 @@ last one.
   (`Error::NoPath`) drops its packets and raises `Env::send_path_lost`, and the route updater rebuilds
   at once. Only the packets sent between the lapse and that rebuild's publication (actor scheduling
   and publication time) are dropped, where Go sends to the untrusted address and DERP at once
-  (`endpoint.go:649-651`). The same holds for a direct-only peer. On a disco-key rotation the old key's relay path is dropped with the
-  old key (`retain_peers`), where Go keeps its `bestAddr`, relay or not, untrusted until a new pong
-  (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). The rotated peer needs a new relay
-  confirmation, which costs nothing a send could use: an untrusted path carries no data here, and
-  the relay path was keyed by the old disco key, which sends no longer look up.
+  (`endpoint.go:649-651`). The same holds for a direct-only peer. On a disco-key rotation the relay path moves to the new
+  key and stays untrusted until a new relayed pong (`RelayPaths::rekey`), as Go keeps its
+  `bestAddr`, relay or not (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`).
 
 - **A disco ping that arrives over DERP is thrown away, so a Go peer's `tailscale ping` to this node
   gets no pong while the two are on DERP** (`wgengine/magicsock/magicsock.go:2512` `handlePingLocked`;

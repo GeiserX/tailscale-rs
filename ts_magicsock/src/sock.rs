@@ -2080,6 +2080,11 @@ impl MagicSock {
     /// The `addr -> disco` attribution map moves with it, so inbound data on those addresses is
     /// still attributed to this peer under its new key.
     ///
+    /// A peer-relay path moves too, whether or not there was direct path state. Go's `bestAddr` may
+    /// be a relay address, and it stays, untrusted, while the relay work under the old key stops
+    /// (`invalidateDiscoPathLocked`, `endpoint.go:2322-2338`). Until a relayed pong confirms it
+    /// again, packets go to it and over DERP.
+    ///
     /// No-ops when the key did not really change, or when the peer had no path state under the old
     /// key. If path state already exists under `current` the old entry is dropped instead of moved:
     /// that only happens when the peer already reached us under its new key (an inbound ping or
@@ -2112,7 +2117,11 @@ impl MagicSock {
         }
 
         let _owners = lock(&self.endpoint_owners);
-        // Locked disjointly, never nested (as in `rebind`).
+        // Locked disjointly, never nested (as in `rebind`). The relay path loses its trust before
+        // the direct one, so where both were trusted the direct one, which sends used, is the one
+        // trusted last: `untrusted_addr` keeps it, as Go keeps `bestAddr`.
+        lock(&self.relay_manager).stop_work(previous);
+        lock(&self.relay_paths).rekey(previous, current, Instant::now());
         let (moved, needs_probe) = {
             let mut paths = lock(&self.paths);
             match paths.remove(previous) {
@@ -2760,7 +2769,7 @@ impl MagicSock {
         let now = Instant::now();
         let direct = lock(&self.paths)
             .get_mut(peer)
-            .and_then(|p| Some((p.untrusted_best_addr(now)?, p.trust_until())));
+            .and_then(|p| Some((p.untrusted_best_addr(now)?, p.last_trusted())));
         let relay = lock(&self.relay_paths).last_addr(peer, now);
         match (direct, relay) {
             (Some((addr, until)), Some(r)) if until.is_some_and(|u| u >= r.trust_until) => {
@@ -13139,6 +13148,70 @@ mod tests {
                 "nothing was carried over, so the old key's attribution is not rewritten onto the \
                  new key; `retain_peers` drops it with the netmap update"
             );
+        }
+    }
+
+    /// A peer reached through a relay keeps that address across a disco key change, even with no
+    /// direct candidate and after the netmap update that forgets the old key.
+    #[tokio::test]
+    async fn changed_active_disco_keeps_the_relay_path_untrusted() {
+        let sock = plain_sock().await;
+        let old = DiscoPrivateKey::random().public_key();
+        let new = DiscoPrivateKey::random().public_key();
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        sock.confirm_relay_path_for_test(old, relay, 7);
+        assert_eq!(sock.relay_path(&old), Some((relay, 7)));
+
+        sock.changed_active_disco(&old, &new);
+        sock.retain_peers(&std::collections::HashSet::from([new]));
+
+        assert_eq!(sock.relay_path(&new), None, "trust ends with the old key");
+        assert_eq!(
+            sock.untrusted_addr(&new),
+            Some((relay, Some(7))),
+            "but packets are still copied to the relay until a pong confirms it"
+        );
+        assert_eq!(
+            lock(&sock.relay_paths).peer_for_addr(relay, 7, Instant::now()),
+            Some(new),
+            "and data from the relay is still the peer's"
+        );
+    }
+
+    /// With both a relay and a direct path confirmed, the one that carried the packets before the
+    /// disco key change gets the copies after it: Go keeps its single `bestAddr`, and never prefers
+    /// a relay address to a direct one it trusts (`endpoint.go:1717-1724,2106-2113`).
+    #[tokio::test]
+    async fn changed_active_disco_keeps_the_path_that_was_selected() {
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let direct: SocketAddr = "192.0.2.20:41641".parse().unwrap();
+        for direct_lapsed in [false, true] {
+            for relay_first in [false, true] {
+                let sock = plain_sock().await;
+                let key = || DiscoPrivateKey::random().public_key();
+                let (old, new, newer) = (key(), key(), key());
+                if relay_first {
+                    sock.confirm_relay_path_for_test(old, relay, 7);
+                }
+                sock.confirm_direct_path_for_test(old, direct);
+                if !relay_first {
+                    sock.confirm_relay_path_for_test(old, relay, 7);
+                }
+                if direct_lapsed {
+                    sock.lapse_direct_trust_for_test(&old);
+                }
+
+                let selected = if direct_lapsed {
+                    (relay, Some(7))
+                } else {
+                    (direct, None)
+                };
+                sock.changed_active_disco(&old, &new);
+                assert!(!sock.has_send_path(&new));
+                assert_eq!(sock.untrusted_addr(&new), Some(selected));
+                sock.changed_active_disco(&new, &newer);
+                assert_eq!(sock.untrusted_addr(&newer), Some(selected), "once more");
+            }
         }
     }
 

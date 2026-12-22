@@ -268,6 +268,8 @@ pub struct PeerPaths {
     in_flight: HashMap<TxId, InFlight>,
     best: Option<SocketAddr>,
     trust_until: Option<Instant>,
+    /// When `best` stopped being trusted, if a disco key change ended or erased its trust.
+    trusted_before_rekey: Option<Instant>,
     /// When we last full-pinged *every* candidate (the discovery sweep), if ever. Gates the
     /// `UPGRADE_UDP_DIRECT_INTERVAL` periodic re-probe that overrides the `GOOD_ENOUGH_LATENCY`
     /// quiet-down (Go magicsock's `lastFullPing` feeding `wantFullPingLocked`).
@@ -577,6 +579,8 @@ impl PeerPaths {
     /// Contrast [`invalidate_best`](Self::invalidate_best), the rebind case: there the *local* NAT
     /// mapping changed, so the best address is stale as an address and is cleared outright.
     pub fn invalidate_disco_path(&mut self) {
+        let now = Instant::now();
+        self.trusted_before_rekey = self.last_trusted().map(|until| until.min(now));
         self.trust_until = None;
         self.in_flight.clear();
         self.last_full_ping = None;
@@ -867,10 +871,10 @@ impl PeerPaths {
         }
     }
 
-    /// When the best address stops, or stopped, being trusted. `None` if it never was or its trust
-    /// was dropped.
-    pub(crate) fn trust_until(&self) -> Option<Instant> {
-        self.trust_until
+    /// When the best address stops, or stopped, being trusted, a disco key change included. `None`
+    /// if it never was.
+    pub(crate) fn last_trusted(&self) -> Option<Instant> {
+        self.trust_until.or(self.trusted_before_rekey)
     }
 
     /// Drop the pings whose [`PING_TIMEOUT`] has passed by `now`, as Go's per-ping timer does
