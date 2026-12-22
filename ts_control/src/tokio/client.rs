@@ -25,7 +25,8 @@ use crate::{
     tokio::{
         fold::MapSessionFold,
         map_stream::{
-            MapStreamError, StateUpdate, for_trace, map_stream_with_watchdog, send_map_request,
+            MapFrame, MapStreamError, StateUpdate, for_trace, map_stream_with_watchdog,
+            send_map_request,
         },
         map_watchdog::{MapPollState, MapPollWatchdog, PollPhase, set_connected},
         netmap_cache::NetmapCache,
@@ -1219,8 +1220,7 @@ impl AuthMachine {
 enum AttemptEvent {
     Registered(Result<(), RegistrationError>),
     Streaming(Http2<BytesBody>),
-    /// One decompressed frame, the `MapResponse` JSON.
-    Frame(Vec<u8>),
+    Frame(MapFrame),
     Ended(Result<(), Error>),
 }
 
@@ -2137,7 +2137,7 @@ impl ClientLoop {
                 // sends the same non-streaming update once the map poll is up).
                 self.m.lite.pending = true;
             }
-            AttemptEvent::Frame(frame) => self.on_frame(&frame),
+            AttemptEvent::Frame(frame) => self.on_frame(&frame.json, frame.received_at),
             // A frame control sent that is not a frame this client accepts (an oversized length,
             // a corrupt zstd frame): rejected like an undecodable one, so the next poll resumes
             // nothing (design §2b.2). Go then opens a new map session (`direct.go:1293-1297`):
@@ -2156,7 +2156,7 @@ impl ClientLoop {
 
     /// One frame: decode it, decide the session, hand the out-of-band values on, start a c2n
     /// answer, fold it and queue the map status, with no await in between.
-    fn on_frame(&mut self, frame: &[u8]) {
+    fn on_frame(&mut self, frame: &[u8], received_at: chrono::DateTime<chrono::Utc>) {
         let resp: MapResponse = match serde_json::from_slice(frame) {
             Ok(resp) => resp,
             Err(e) => {
@@ -2221,7 +2221,7 @@ impl ClientLoop {
             self.control_time.send_replace(Some(ControlTimeSample {
                 epoch: self.epoch,
                 control,
-                local_at_receive: now,
+                local_at_receive: received_at,
             }));
         }
         let consent_url = resp.pop_browser_url.as_deref().and_then(|u| {
@@ -2423,7 +2423,7 @@ fn attempt_events(
     enum Step {
         Connect,
         Request(Option<Http2<BytesBody>>),
-        Frames(BoxStream<'static, Result<Vec<u8>, Error>>),
+        Frames(BoxStream<'static, Result<MapFrame, Error>>),
         Fail(Error),
         Done,
     }
