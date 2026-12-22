@@ -399,16 +399,16 @@ impl CapabilityVersion {
     /// not read the IPv4-only override or select an IPv6-only resolver for an
     /// IPv6-only self node.
     ///
-    ///
-    /// As in Go builds that omit the corresponding handlers, the c2n debug endpoints for
-    /// netmap, health, Tailnet Lock logs and rejected connections (127, 128, 138 and 146)
-    /// answer 400. We do not collect reject buffers. Like Go tsnet, this client lacks
+    /// The runtime answers the c2n debug endpoints for the netmap and health (127 and 128). A
+    /// control client used without a c2n state answers 400 there. The endpoints for Tailnet Lock
+    /// logs and rejected connections (138 and 146) always answer 400, as in Go tsnet, which does
+    /// not register them. We do not collect reject buffers. Like Go tsnet, this client lacks
     /// conn25 (150) and cannot reach apps through connectors in magicip mode.
     ///
     /// # Peer relay
     ///
-    /// The client supports receiving relay offers (120 and 121). It neither serves as a
-    /// relay nor originates allocation requests. Avoid granting it relay-server duties.
+    /// The client accepts relay offers, asks relay servers for endpoints and can itself be a
+    /// relay server, which is off by default (120 and 121).
     /// Dropping below [the relay floor](Self::is_relay_capable) would also stop Go peers
     /// offering relay paths to this client.
     pub const CURRENT: Self = Self::V152;
@@ -426,14 +426,13 @@ impl CapabilityVersion {
     /// - the inbound `CallMeMaybeVia` path in `Conn.handleDiscoMessage` — a `CallMeMaybeVia`
     ///   *from* a peer below the floor is ignored ("is not known to be relay capable").
     ///
-    /// So this is the floor [`Self::CURRENT`] must stay at or above for this tree's ported
-    /// peer-relay client half to be reachable at all by a real Tailscale peer; see that constant
-    /// for why the tree sits above the floor despite not implementing all of 120/121.
+    /// So this is the floor [`Self::CURRENT`] must stay at or above for a real Tailscale peer to
+    /// use a peer relay with this node.
     ///
-    /// The second of the two gates is applied here too: `ts_magicsock`'s inbound `CallMeMaybeVia`
-    /// handler runs this over the sending peer's netmap `Node.Cap` (supplied by the runtime, which
-    /// owns the netmap) and drops the message when it does not clear the floor. The first gate has
-    /// no counterpart yet — this tree never originates UDP relay path discovery.
+    /// Both gates apply here too. The runtime starts relay path discovery only toward a peer whose
+    /// netmap `Node.Cap` clears the floor. `ts_magicsock`'s inbound `CallMeMaybeVia` handler checks
+    /// the sending peer's `Node.Cap`, which the runtime supplies, and drops the message when it does
+    /// not clear the floor.
     #[must_use]
     pub const fn is_relay_capable(self) -> bool {
         self.0 >= Self::V121.0
