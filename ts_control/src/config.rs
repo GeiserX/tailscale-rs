@@ -630,9 +630,9 @@ pub struct Config {
     #[serde(default)]
     pub auto_update_apply: Option<bool>,
 
-    /// Whether to tell the user about the version control offers (Go `Prefs.AutoUpdate.Check`). Not
-    /// read inside `ts_control` and never sent to control: the runtime reads it for its status and
-    /// its health warnings. Defaults to `false`; Go's default is `true`.
+    /// Whether to tell the user about the version control offers (Go `Prefs.AutoUpdate.Check`). The
+    /// runtime starts its live preference from it, for its status and its health warnings. The host
+    /// info does not carry it; control can read the live value over c2n `/debug/prefs`. Defaults to `false`; Go's default is `true`.
     #[serde(default)]
     pub auto_update_check: bool,
 

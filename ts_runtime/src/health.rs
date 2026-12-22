@@ -490,7 +490,7 @@ fn update_text(what: &str, args: &Args) -> String {
 }
 
 /// Control offers a newer version (Go `health/warnings.go:26-40`). Set only while
-/// `Config::auto_update_check` is on and `Config::auto_update_apply` is not.
+/// the update-check preference is on and `Config::auto_update_apply` is not.
 pub static UPDATE_AVAILABLE: Warnable = Warnable {
     code: codes::UPDATE_AVAILABLE,
     title: "Update available",
@@ -502,7 +502,7 @@ pub static UPDATE_AVAILABLE: Warnable = Warnable {
 };
 
 /// Control offers a newer version and this one misses an important security fix (Go
-/// `health/warnings.go:42-59`). Set only while `Config::auto_update_check` is on.
+/// `health/warnings.go:42-59`). Set only while the update-check preference is on.
 pub static SECURITY_UPDATE_AVAILABLE: Warnable = Warnable {
     code: codes::SECURITY_UPDATE_AVAILABLE,
     title: "Security update available",
@@ -636,8 +636,10 @@ struct TrackerInner {
     dns_health_rx: Option<FailureRx>,
     /// Optional watch receiver mirroring the host-router apply error.
     router_health_rx: Option<FailureRx>,
-    /// The version control offers, attached only while update checks are on.
+    /// The version control offers.
     client_version_rx: Option<watch::Receiver<Option<ts_control::ClientVersion>>>,
+    /// Whether to warn about that version (Go `AutoUpdatePrefs.Check`), live.
+    auto_update_check_rx: Option<watch::Receiver<bool>>,
     /// Whether updates are installed without the user (Go `AutoUpdatePrefs.Apply`).
     auto_update_apply: bool,
 }
@@ -656,6 +658,7 @@ impl TrackerInner {
             dns_health_rx: None,
             router_health_rx: None,
             client_version_rx: None,
+            auto_update_check_rx: None,
             auto_update_apply: false,
         }
     }
@@ -890,7 +893,14 @@ impl TrackerInner {
         }
 
         if let Some(rx) = &self.client_version_rx {
-            let offer = rx.borrow().as_ref().and_then(UpdateOffer::new);
+            // Go `health/health.go:1271-1274`: no warning while update checks are off.
+            let check = self
+                .auto_update_check_rx
+                .as_ref()
+                .is_some_and(|on| *on.borrow());
+            let offer = check
+                .then(|| rx.borrow().as_ref().and_then(UpdateOffer::new))
+                .flatten();
             self.apply_client_version(offer, now_mono, now_wall);
         }
 
@@ -1285,18 +1295,21 @@ impl HealthTracker {
         self.publisher.wake();
     }
 
-    /// Warn about the version control offers, sampled on reads and followed on change like
-    /// [`attach_invalid_filter`](Self::attach_invalid_filter). Call it only while update checks are
-    /// on; `apply` says updates are installed without the user (Go `SetLatestVersion` and
-    /// `SetAutoUpdatePrefs`, `health/health.go:930-957`).
+    /// Warn about the version control offers while `check` is on, both sampled on reads and
+    /// followed on change like [`attach_invalid_filter`](Self::attach_invalid_filter). `apply` says
+    /// updates are installed without the user (Go `SetLatestVersion` and `SetAutoUpdatePrefs`,
+    /// `health/health.go:930-957`).
     pub(crate) fn attach_client_version(
         &self,
         rx: watch::Receiver<Option<ts_control::ClientVersion>>,
+        check: watch::Receiver<bool>,
         apply: bool,
     ) {
         self.follow(rx.clone());
+        self.follow(check.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.client_version_rx = Some(rx);
+        inner.auto_update_check_rx = Some(check);
         inner.auto_update_apply = apply;
         inner.sync_inputs();
         self.publisher.wake();
@@ -1472,7 +1485,7 @@ mod tests {
         ] {
             let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
             let cell = watch::Sender::new(version);
-            tracker.attach_client_version(cell.subscribe(), apply);
+            tracker.attach_client_version(cell.subscribe(), watch::channel(true).1, apply);
             let raised: Vec<_> = tracker.current_state().warnings.into_keys().collect();
             assert_eq!(raised, Vec::from_iter(want), "{name}");
         }
@@ -1480,7 +1493,8 @@ mod tests {
         // One tracker through several versions: each replaces what the one before it raised.
         let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
         let cell = watch::Sender::new(Some(regular));
-        tracker.attach_client_version(cell.subscribe(), false);
+        let check = watch::Sender::new(true);
+        tracker.attach_client_version(cell.subscribe(), check.subscribe(), false);
         assert_eq!(
             tracker.strings(),
             ["An update from version 1.106.0 to 1.110.0 is available."]
@@ -1490,6 +1504,11 @@ mod tests {
             tracker.strings(),
             ["A security update from version 1.106.0 to 1.110.0 is available."]
         );
+        // The preference decides while the node runs, in both directions.
+        check.send_replace(false);
+        assert!(tracker.strings().is_empty());
+        check.send_replace(true);
+        assert_eq!(tracker.strings().len(), 1);
         cell.send_replace(Some(offer(r#"{"RunningLatest": true}"#)));
         assert!(tracker.strings().is_empty());
     }
@@ -1511,7 +1530,7 @@ mod tests {
             let mut version = ts_control::ClientVersion::default();
             version.latest_version = latest_version;
             let cell = watch::Sender::new(Some(version));
-            tracker.attach_client_version(cell.subscribe(), false);
+            tracker.attach_client_version(cell.subscribe(), watch::channel(true).1, false);
             assert_eq!(
                 tracker.strings(),
                 [format!(

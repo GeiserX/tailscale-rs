@@ -79,8 +79,8 @@ pub struct Status {
     /// [`StatusNode::sharer`] name (Go `Status.User`).
     pub users: BTreeMap<UserId, UserProfile>,
     /// The version control offers this node (Go `Status.ClientVersion`). `None` until control sends
-    /// one, and always while [`Config::auto_update_check`](ts_control::Config::auto_update_check)
-    /// is off, as in Go (`ipn/ipnlocal/local.go:1566-1568`).
+    /// one, and always while the update-check preference
+    /// ([`Runtime::set_auto_update_check`](crate::Runtime::set_auto_update_check)) is off, as in Go (`ipn/ipnlocal/local.go:1566-1568`).
     pub client_version: Option<ts_control::ClientVersion>,
 }
 

@@ -186,6 +186,8 @@ pub struct Runtime {
     hosted_services: Arc<ts_control::HostedServices>,
     /// Shared live SSH-server registry, cloned from `ts_control::Config::ssh_servers`.
     ssh_servers: Arc<ts_control::SshServers>,
+    /// Live `Config::auto_update_check`, changed by [`Runtime::set_auto_update_check`].
+    auto_update_check: watch::Sender<bool>,
     shutdown: watch::Sender<bool>,
     _security: security::SecurityGuard,
     /// Sender side of the exit-node selector `watch` cell. Held privately here (not on the cloned
@@ -244,8 +246,6 @@ pub struct Runtime {
     health: health::HealthTracker,
     /// The last client version control sent. Read by [`Runtime::watch_client_version`].
     client_version_rx: watch::Receiver<Option<ts_control::ClientVersion>>,
-    /// `Config::auto_update_check`: whether [`Runtime::status`] reports the client version.
-    auto_update_check: bool,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -440,6 +440,7 @@ impl Runtime {
         // Environment knobs are read once, here (Go caches its `envknob`s too).
         let hosted_services = config.hosted_services.clone();
         let ssh_servers = config.ssh_servers.clone();
+        let auto_update_check = watch::Sender::new(config.auto_update_check);
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
@@ -753,13 +754,11 @@ impl Runtime {
         // while update checks are on (`ipn/ipnlocal/local.go:1566-1568`,
         // `health/health.go:1271-1274`).
         let (client_version_tx, client_version_rx) = watch::channel(None);
-        let auto_update_check = config.auto_update_check;
-        if auto_update_check {
-            health.attach_client_version(
-                client_version_rx.clone(),
-                config.auto_update_apply == Some(true),
-            );
-        }
+        health.attach_client_version(
+            client_version_rx.clone(),
+            auto_update_check.subscribe(),
+            config.auto_update_apply == Some(true),
+        );
 
         // Control's disco, ICMP and PeerAPI pings run against this runtime (Go passes
         // `LocalBackend` as `controlclient.Options.Pinger`, `ipn/ipnlocal/local.go:3464`). An
@@ -801,6 +800,7 @@ impl Runtime {
                 state_rx.clone(),
                 health.clone(),
                 snapshot,
+                auto_update_check.subscribe(),
             )));
         }
 
@@ -906,6 +906,7 @@ impl Runtime {
             env,
             hosted_services,
             ssh_servers,
+            auto_update_check,
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
@@ -922,7 +923,6 @@ impl Runtime {
             invalid_filter_rx,
             health,
             client_version_rx,
-            auto_update_check,
             advertise,
             hostname_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
@@ -1049,6 +1049,17 @@ impl Runtime {
     /// `Device::serve_ssh` registers its host keys here while it listens, so control has them.
     pub fn ssh_servers(&self) -> Arc<ts_control::SshServers> {
         Arc::clone(&self.ssh_servers)
+    }
+
+    /// Turn the update-check preference on or off (Go `EditPrefs` with `AutoUpdate.Check`). The
+    /// status and the health warnings follow it. Control reads it over c2n `/debug/prefs`.
+    pub fn set_auto_update_check(&self, check: bool) {
+        self.auto_update_check.send_replace(check);
+    }
+
+    /// The update-check preference, `Config::auto_update_check` until it is changed.
+    pub fn auto_update_check(&self) -> bool {
+        *self.auto_update_check.borrow()
     }
 
     /// Get a channel to send commands to the netstack.
@@ -2590,8 +2601,9 @@ impl Runtime {
     /// The client version for a [`Status`], which Go fills only while update checks are on
     /// (`ipn/ipnlocal/local.go:1566-1568`).
     fn status_client_version(&self) -> Option<ts_control::ClientVersion> {
-        let version = self.client_version_rx.borrow();
-        self.auto_update_check.then(|| version.clone()).flatten()
+        self.auto_update_check()
+            .then(|| self.client_version_rx.borrow().clone())
+            .flatten()
     }
 
     /// The profile of user `id` from the current netmap (Go `LocalBackend.UserProfile`,
@@ -3273,7 +3285,6 @@ mod c2n_state {
         advertise_services: Vec<String>,
         operator_user: Option<String>,
         profile_name: Option<String>,
-        auto_update_check: bool,
         auto_update_apply: Option<bool>,
         posture_checking: bool,
         run_web_client: bool,
@@ -3286,6 +3297,7 @@ mod c2n_state {
         static_prefs: StaticPrefs,
         hosted_services: Arc<ts_control::HostedServices>,
         ssh_servers: Arc<ts_control::SshServers>,
+        auto_update_check_rx: watch::Receiver<bool>,
         advertise: Arc<Mutex<AdvertiseState>>,
         accept_routes_rx: watch::Receiver<bool>,
         accept_dns_rx: watch::Receiver<bool>,
@@ -3311,6 +3323,7 @@ mod c2n_state {
             state_rx: watch::Receiver<DeviceState>,
             health: HealthTracker,
             snapshot: Arc<Mutex<C2nNetmapSnapshot>>,
+            auto_update_check_rx: watch::Receiver<bool>,
         ) -> Self {
             Self {
                 static_prefs: StaticPrefs {
@@ -3320,7 +3333,6 @@ mod c2n_state {
                     advertise_services: config.advertise_services.clone(),
                     operator_user: config.operator_user.clone(),
                     profile_name: config.node_nickname.clone(),
-                    auto_update_check: config.auto_update_check,
                     auto_update_apply: config.auto_update_apply,
                     posture_checking: config.posture_checking,
                     run_web_client: config.run_web_client,
@@ -3328,6 +3340,7 @@ mod c2n_state {
                 },
                 hosted_services,
                 ssh_servers: config.ssh_servers.clone(),
+                auto_update_check_rx,
                 advertise,
                 accept_routes_rx: env.accept_routes_rx.clone(),
                 accept_dns_rx: env.accept_dns_rx.clone(),
@@ -3508,7 +3521,7 @@ mod c2n_state {
             map.insert(
                 "AutoUpdate".into(),
                 serde_json::json!({
-                    "Check": self.static_prefs.auto_update_check,
+                    "Check": *self.auto_update_check_rx.borrow(),
                     "Apply": auto_update_apply,
                 }),
             );
@@ -5256,6 +5269,7 @@ mod tests {
             c2n_state::C2nNetmapSnapshot::default(),
         ));
 
+        let auto_update_check = watch::Sender::new(config.auto_update_check);
         let c2n = c2n_state::RuntimeC2nState::new(
             &config,
             &env,
@@ -5265,6 +5279,7 @@ mod tests {
             state_rx,
             health.clone(),
             Arc::clone(&snapshot),
+            auto_update_check.subscribe(),
         );
 
         // Prefs reflect live watch cells and never contain private keys.
@@ -5298,6 +5313,10 @@ mod tests {
         assert_eq!(prefs_after["Hostname"], "renamed");
         assert_eq!(prefs_after["RouteAll"], true);
         assert_eq!(prefs_after["CorpDNS"], false);
+
+        assert_eq!(prefs_after["AutoUpdate"]["Check"], false);
+        auto_update_check.send_replace(true);
+        assert_eq!(c2n.prefs_json()["AutoUpdate"]["Check"], true);
 
         // `RunSSH` follows the running SSH servers.
         assert_eq!(prefs_after["RunSSH"], false);

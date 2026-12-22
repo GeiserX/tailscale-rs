@@ -382,8 +382,11 @@ pub struct Config {
     ///
     /// When `true`, [`Status::client_version`](crate::Status::client_version) has the version control
     /// offers, and [`Device::health`](crate::Device::health) warns when it is newer than this one,
-    /// as in Go (`ipn/ipnlocal/local.go:1566-1568`, `health/health.go:1271-1289`). It is never sent
-    /// to control, and nothing here installs an update. Go's default is `true`.
+    /// as in Go (`ipn/ipnlocal/local.go:1566-1568`, `health/health.go:1271-1289`). Nothing here
+    /// installs an update. The host info does not carry it, but control can read it with the node's
+    /// other preferences (c2n `/debug/prefs`).
+    /// [`Device::set_auto_update_check`](crate::Device::set_auto_update_check) changes it on a
+    /// running device; each start takes this value again. Go's default is `true`.
     pub auto_update_check: bool,
 
     /// The OS username permitted to operate this node over a local management API
