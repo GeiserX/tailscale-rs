@@ -102,8 +102,8 @@ pub use ipn_bus::{
 };
 pub use proxymap::WhoIsProto;
 pub use status::{
-    BackendState, FileTarget, Location, NetcheckReport, RegionLatency, Status, StatusNode,
-    TailnetStatus, WhoIs,
+    BackendState, EngineStatus, FileTarget, Location, NetcheckReport, PeerTraffic, RegionLatency,
+    Status, StatusNode, TailnetStatus, WhoIs,
 };
 pub use tka_sync::{TkaLogEntry, TkaWriteError};
 pub use ts_control::{PortMapFacets, StunFacts};
@@ -1197,16 +1197,18 @@ impl Runtime {
             message_ty: None,
         })?;
         let status::StatusSnapshot {
-            peers: peers_with_ids,
+            mut peers,
             facts,
             usable,
         } = tracker.ask(peer_tracker::GetStatus).await?;
 
+        let counted = self.dataplane.ask(dataplane::EnginePeers).await;
+        status::join_traffic(&mut peers, &counted.unwrap_or_default());
         let peers = peer_path_state(
             &self.direct,
             &self.multiderp,
             &self.env.peer_activity,
-            peers_with_ids,
+            peers,
         )
         .await;
 
@@ -1225,6 +1227,17 @@ impl Runtime {
                 facts,
             )
         })
+    }
+
+    /// The WireGuard engine's byte counts, peers with a handshake and DERP connections (Go
+    /// `ipn.EngineStatus`, from `userspaceEngine.getStatus`, `wgengine/userspace.go:1042-1089`).
+    ///
+    /// A snapshot, answered in every [`DeviceState`]. Go sends one to each
+    /// `NotifyWatchEngineUpdates` watcher every 2 s (`ipn/ipnlocal/local.go:4239-4252`).
+    pub async fn engine_status(&self) -> Result<EngineStatus, Error> {
+        let peers = self.dataplane.ask(dataplane::EnginePeers).await?;
+        let live_derps = self.multiderp.ask(multiderp::LiveConnections).await?;
+        Ok(EngineStatus::new(peers.into_values(), live_derps))
     }
 
     /// Suggest a reasonably good exit node to use, from the current netmap + recent DERP latency

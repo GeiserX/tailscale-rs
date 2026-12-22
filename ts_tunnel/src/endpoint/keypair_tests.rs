@@ -817,9 +817,8 @@ fn an_expired_next_is_not_promoted() {
 }
 
 /// Rows 5 and 8 (D4): keypairs that can no longer receive are retired when a send finds no
-/// keypair that may send, and at give-up: the Rust stand-in for Go's `zeroKeyMaterial`
-/// (`device/timers.go:135-146`), which also only ever finds expired keypairs. A young `next` is
-/// kept.
+/// keypair that may send, and at give-up, before Go's `zeroKeyMaterial` timer
+/// (`device/timers.go:135-146`) would drop them. A young `next` is kept.
 #[test]
 fn expired_keypairs_are_retired_when_nothing_can_send() {
     // An expired current with a young next.

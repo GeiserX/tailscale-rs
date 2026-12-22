@@ -2,9 +2,9 @@
 //! `/status`, so a Go client can read it.
 //!
 //! The structs here have Go's field names, order and `omitempty` rules. What this node does not
-//! know is left at Go's zero value: extra DNS records, byte counts, handshake
-//! and last-write times, endpoint candidates, Taildrop eligibility, profile pictures and the
-//! magicsock and engine flags. Capabilities have their names and never their values.
+//! know is left at Go's zero value: extra DNS records, last-write times, endpoint candidates,
+//! Taildrop eligibility, profile pictures and the magicsock flag. Capabilities have their names and
+//! never their values.
 
 use std::collections::BTreeMap;
 
@@ -272,6 +272,10 @@ impl<'a> GoPeer<'a> {
             tags: &n.tags,
             primary_routes: strings(&n.primary_routes),
             cur_addr: n.cur_addr.map(|a| a.to_string()).unwrap_or_default(),
+            rx_bytes: n.rx_bytes.try_into().unwrap_or(i64::MAX),
+            tx_bytes: n.tx_bytes.try_into().unwrap_or(i64::MAX),
+            last_handshake: go_time(n.last_handshake),
+            in_engine: n.in_engine,
             relay: n.relay.as_deref().unwrap_or_default(),
             peer_relay: n.peer_relay.as_deref().unwrap_or_default(),
             created: go_time(n.created),
@@ -303,6 +307,21 @@ impl<'a> GoPeer<'a> {
         }
         entry
     }
+}
+
+/// One peer per node key, since Go's map has room for one. Of several rows with one key it is the
+/// row that has the tunnel: the highest node ID among the rows that did not expire (Go
+/// `nodeBackend.updateNodeByKeyLocked`, `ipn/ipnlocal/node_backend.go:781-787`).
+fn key_owners(peers: &[StatusNode]) -> impl Iterator<Item = &StatusNode> {
+    let rank = |n: &StatusNode| (!n.expired, n.node_id);
+    let mut owners = BTreeMap::new();
+    for n in peers {
+        let owner = owners.entry(n.node_key).or_insert(n);
+        if rank(n) > rank(owner) {
+            *owner = n;
+        }
+    }
+    owners.into_values()
 }
 
 /// Serialize a [`Status`] snapshot into the LocalAPI `/status` body: Go's `ipnstate.Status` JSON.
@@ -344,11 +363,7 @@ pub(super) fn status_json(s: &Status) -> Vec<u8> {
         cert_domains: nil_if_empty(s.cert_domains.clone()),
         extra_records: None,
         peer: (!s.peers.is_empty()).then(|| {
-            // Two nodes with one key, while control replaces one with the other: the newer one stays.
-            let mut peers: Vec<_> = s.peers.iter().collect();
-            peers.sort_by_key(|n| n.node_id);
-            peers
-                .into_iter()
+            key_owners(&s.peers)
                 .map(|n| (n.node_key.to_string(), GoPeer::new(n)))
                 .collect()
         }),
@@ -400,25 +415,30 @@ mod tests {
         StatusNode::from_node(&update.node.expect("a node"))
     }
 
-    /// Two peers with one node key are one entry, the newer node's, in whatever order they come.
+    /// Two live rows with one node key: the body has the row that has the tunnel, whichever comes
+    /// first, and an expired row never takes its place.
     #[test]
-    fn a_node_key_that_two_peers_share_names_the_newer_one() {
-        let peer = |id: u32| {
-            entry(&format!(
-                r#"{{"ID": {id}, "StableID": "n{id}", "Name": "n{id}.example.ts.net.", "User": 10,
+    fn the_peer_map_has_the_row_that_owns_the_key() {
+        let row = |id: i64, expired: bool| {
+            let mut n = entry(&format!(
+                r#"{{"ID": {id}, "StableID": "n{id}", "Name": "n{id}.example.ts.net.",
                 "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202",
-                "Addresses": ["100.64.0.{id}/32"], "AllowedIPs": ["100.64.0.{id}/32"]}}"#
-            ))
+                "Addresses": ["100.64.0.{id}/32"]}}"#
+            ));
+            n.expired = expired;
+            n
         };
-        for ids in [[2, 3], [3, 2]] {
+        let mut peers = vec![row(2, false), row(3, false), row(4, true)];
+        for _ in 0..peers.len() {
+            peers.rotate_left(1);
             let status = Status {
-                peers: ids.map(peer).to_vec(),
-                ..Status::default()
+                peers: peers.clone(),
+                ..Default::default()
             };
-            let json = our_json(&status);
-            let peers = json["Peer"].as_object().unwrap();
-            assert_eq!(peers.len(), 1);
-            assert_eq!(peers.values().next().unwrap()["ID"], "n3");
+            let body: Value = serde_json::from_slice(&status_json(&status)).unwrap();
+            let map = body["Peer"].as_object().unwrap();
+            let ids: Vec<_> = map.values().map(|p| p["ID"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["n3"]);
         }
     }
 
@@ -454,6 +474,10 @@ mod tests {
         );
         exit.exit_node = true;
         exit.active = true;
+        exit.rx_bytes = 4096;
+        exit.tx_bytes = 1 << 40;
+        exit.last_handshake = Some("2026-02-03T04:05:06.789Z".parse().unwrap());
+        exit.in_engine = true;
         exit.cur_addr = Some("[2001:db8::2]:41641".parse().unwrap());
         let mut bare = entry(
             r#"{

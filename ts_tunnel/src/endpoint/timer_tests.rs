@@ -7,7 +7,7 @@
 
 use super::*;
 
-const ID: PeerId = PeerId(7);
+pub(super) const ID: PeerId = PeerId(7);
 /// Far enough ahead that every timer armed so far is due.
 const ALL_DUE: Duration = Duration::from_secs(60);
 const INITIATION_LEN: usize = 148;
@@ -18,6 +18,11 @@ type Due = (EventId<Event>, Event);
 
 fn detach(ep: &mut Endpoint, now: Instant) -> Vec<Due> {
     ep.state.scheduler.dispatch_with_ids(now).collect()
+}
+
+/// Whether nothing but the end of the idle peer, minutes away, is armed.
+fn quiet(ep: &mut Endpoint) -> bool {
+    detach(ep, Instant::now() + ALL_DUE).is_empty()
 }
 
 fn fire(ep: &mut Endpoint, due: &Due) -> EventResult {
@@ -34,7 +39,7 @@ fn pending(ep: &Endpoint, kind: TimerKind) -> bool {
     ep.peers[&ID].timers.is_pending(kind)
 }
 
-fn packets(mut to_peers: HashMap<PeerId, Vec<PacketMut>>) -> Vec<PacketMut> {
+pub(super) fn packets(mut to_peers: HashMap<PeerId, Vec<PacketMut>>) -> Vec<PacketMut> {
     to_peers.remove(&ID).unwrap_or_default()
 }
 
@@ -46,10 +51,10 @@ fn lens(out: &EventResult) -> Vec<usize> {
 }
 
 /// Two endpoints that know each other as [`ID`]; A may have a persistent keepalive.
-struct Pair {
-    a: Endpoint,
-    b: Endpoint,
-    keys: [NodePublicKey; 2],
+pub(super) struct Pair {
+    pub(super) a: Endpoint,
+    pub(super) b: Endpoint,
+    pub(super) keys: [NodePublicKey; 2],
     psk: crate::config::Psk,
     a_keepalive: Option<Duration>,
     /// Handshakes delivered to B so far; each initiation reaches B a `REKEY_TIMEOUT` after the
@@ -58,7 +63,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(a_keepalive: Option<Duration>) -> Self {
+    pub(super) fn new(a_keepalive: Option<Duration>) -> Self {
         let (a_key, b_key) = (NodeKeyPair::new(), NodeKeyPair::new());
         let mut pair = Self {
             keys: [a_key.public, b_key.public],
@@ -84,7 +89,7 @@ impl Pair {
         self.b.upsert_peer(ID, config(self.keys[0], None));
     }
 
-    fn a_sends(&mut self) -> Vec<PacketMut> {
+    pub(super) fn a_sends(&mut self) -> Vec<PacketMut> {
         packets(
             self.a
                 .send([(ID, vec![PacketMut::from(&b"from a"[..])])])
@@ -92,7 +97,7 @@ impl Pair {
         )
     }
 
-    fn b_sends(&mut self) -> Vec<PacketMut> {
+    pub(super) fn b_sends(&mut self) -> Vec<PacketMut> {
         packets(
             self.b
                 .send([(ID, vec![PacketMut::from(&b"from b"[..])])])
@@ -101,7 +106,7 @@ impl Pair {
     }
 
     /// A initiates, B responds and A's first transport packet confirms the session at B.
-    fn handshake(&mut self) {
+    pub(super) fn handshake(&mut self) {
         let init = self.a_sends();
         let at = Instant::now() + REKEY_TIMEOUT * self.handshakes;
         self.handshakes += 1;
@@ -111,7 +116,7 @@ impl Pair {
     }
 
     /// Remove the peer on both sides and add it back under the same id.
-    fn replace_peers(&mut self) {
+    pub(super) fn replace_peers(&mut self) {
         assert!(self.a.remove_peer(ID) && self.b.remove_peer(ID));
         self.add_peers();
     }
@@ -129,7 +134,7 @@ impl Pair {
                 assert!(!self.a.recv(data).to_local.is_empty());
             }
             // Armed when the session became active.
-            TimerKind::PersistentKeepalive => {}
+            TimerKind::PersistentKeepalive | TimerKind::ZeroKeyMaterial => {}
             TimerKind::NewHandshake => {
                 assert!(!self.a_sends().is_empty());
             }
@@ -169,7 +174,7 @@ fn give_up_disowns_a_new_handshake_due_in_the_same_batch() {
         "give-up must not be followed by an initiation: {out:?}"
     );
     assert!(!p.a.peers[&ID].handshake.is_active());
-    assert!(p.a.next_event().is_none(), "no timer may be left armed");
+    assert!(quiet(&mut p.a), "no timer may be left armed");
 }
 
 /// A reactive keepalive that finds no session to send on still gives up its slot, so the next
@@ -297,6 +302,7 @@ fn removing_a_peer_unqueues_its_timers() {
             TimerKind::PersistentKeepalive,
             TimerKind::NewHandshake,
             TimerKind::Retransmit,
+            TimerKind::ZeroKeyMaterial,
         ],
         &[
             TimerKind::PersistentKeepalive,
@@ -456,7 +462,7 @@ fn persistent_keepalive_stays_off_on_received_data_and_reactive_reply() {
         assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
         let reply = p.a.dispatch_events(Instant::now() + ALL_DUE);
         assert_eq!(lens(&reply), [KEEPALIVE_LEN]);
-        assert!(p.a.next_event().is_none());
+        assert!(quiet(&mut p.a));
     }
 }
 
@@ -723,7 +729,7 @@ fn a_persistent_keepalive_turned_off_does_not_run() {
     assert!(!pending(&p.a, TimerKind::PersistentKeepalive));
     let out = fire(&mut p.a, &due);
     assert!(out.to_peers.is_empty(), "{out:?}");
-    assert!(p.a.next_event().is_none());
+    assert!(quiet(&mut p.a));
 }
 
 /// A new-handshake timer cancelled by an authenticated packet after its event was taken out

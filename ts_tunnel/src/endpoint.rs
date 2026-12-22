@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::{
     cmp::min,
     collections::{HashMap, VecDeque, vec_deque},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use itertools::Itertools;
@@ -18,15 +18,18 @@ use crate::{
     messages::{
         CookieReply, Initiation, MIN_MESSAGE_SIZE, Message, Response, SessionId, set_retry,
     },
+    session::REJECT_AFTER_TIME,
     time::TAI64NClock,
 };
 
 mod key_change;
 mod keypairs;
+mod stats;
 
 use key_change::Identity;
 pub use key_change::KeyChanged;
 use keypairs::Keypairs;
+pub use stats::PeerStats;
 
 const MAX_QUEUED_PER_PEER: usize = 32;
 
@@ -185,6 +188,9 @@ struct Peer {
     /// Once it exceeds [`MAX_TIMER_HANDSHAKES`] the peer gives up retransmitting (see
     /// [`Peer::handshake_timeout`]) rather than re-initiating every `REKEY_TIMEOUT` forever.
     handshake_attempts: u32,
+    /// Bytes each way and the last handshake, from when the peer last became active
+    /// ([`Endpoint::peer_stats`]).
+    stats: PeerStats,
 }
 
 impl Peer {
@@ -203,7 +209,53 @@ impl Peer {
             send_another_keepalive: false,
             retry_owed: false,
             handshake_attempts: 0,
+            stats: PeerStats::default(),
         }
+    }
+
+    /// Queue `packets` for the peer and count them.
+    fn queue(&mut self, out: &mut impl QueueToPeer, packets: &mut Vec<PacketMut>) {
+        self.stats.sent(packets);
+        out.queue_to_peer(self.id).append(packets);
+    }
+
+    /// Queue one packet for the peer and count it.
+    fn queue_one(&mut self, out: &mut impl QueueToPeer, packet: PacketMut) {
+        self.stats.sent(core::slice::from_ref(&packet));
+        out.queue_to_peer(self.id).push(packet);
+    }
+
+    /// Arm the timer that zeroes the peer [`ZERO_KEY_MATERIAL_TIME`] from now. wireguard-go arms
+    /// it when it creates a peer and again for every keypair it derives (`device/peer.go:356-357`,
+    /// `device/timers.go:215-226`).
+    fn arm_zero_key_material(&mut self, scheduler: &mut Scheduler<Event>) {
+        let target = Instant::now() + ZERO_KEY_MATERIAL_TIME;
+        let tr = TimeRange::new(target, target + Duration::from_secs(1));
+        self.timers
+            .arm(scheduler, self.id, TimerKind::ZeroKeyMaterial, tr);
+    }
+
+    /// No keypair was derived for [`ZERO_KEY_MATERIAL_TIME`] (wireguard-go
+    /// `expiredZeroKeyMaterial`, `device/timers.go:134-146`). Under Tailscale that removes the peer
+    /// until its next packet, so everything goes: the keypairs, all expired by now, an initiation
+    /// in flight, the staged packets, the timers and the counts.
+    ///
+    /// Two things stay. The persistent keepalive is a setting of the caller's and keeps trying,
+    /// where Go's stops with the peer. The replay guard stays because it only ever refuses an
+    /// initiation older than one already accepted.
+    fn zero_key_material(&mut self, endpoint: &mut EndpointState) {
+        self.keypairs.clear(&mut endpoint.ids);
+        self.abandon_initiation(&mut endpoint.ids);
+        self.staged = Queue::default();
+        for kind in TimerKind::ALL {
+            if kind != TimerKind::PersistentKeepalive {
+                self.timers.cancel(kind);
+            }
+        }
+        self.send_another_keepalive = false;
+        self.retry_owed = false;
+        self.handshake_attempts = 0;
+        self.stats = PeerStats::default();
     }
 
     /// Arm the "stopped hearing back" timer (wireguard-go `timersDataSent`): after an authenticated
@@ -315,7 +367,7 @@ impl Peer {
                 self.cancel_keepalive();
                 self.arm_new_handshake(&mut endpoint.scheduler);
             }
-            out.queue_to_peer(self.id).append(&mut packets);
+            self.queue(out, &mut packets);
         } else {
             // Send expiry (wireguard-go `SendStagedPackets`, `device/send.go:573-578`): keep the
             // packets staged and start a handshake below. The keypairs stay: only those that can
@@ -352,7 +404,7 @@ impl Peer {
                 let data_sent = packets.iter().any(|packet| !packet.as_ref().is_empty());
                 current.send.encrypt(&mut packets);
                 self.cancel_keepalive();
-                out.queue_to_peer(self.id).append(&mut packets);
+                self.queue(out, &mut packets);
                 data_sent
             }
             None => {
@@ -425,7 +477,7 @@ impl Peer {
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.cancel_keepalive();
         self.arm_new_handshake(&mut endpoint.scheduler);
-        out.queue_to_peer(self.id).push(packet);
+        self.queue_one(out, packet);
         true
     }
 
@@ -449,7 +501,8 @@ impl Peer {
             }
             Ok(Message::TransportDataHeader(_)) => true,
             Ok(Message::HandshakeResponse(resp)) => {
-                data_sent |= self.recv_handshake_response(endpoint, resp, out);
+                let len = packet.len();
+                data_sent |= self.recv_handshake_response(endpoint, resp, len, out);
                 false
             }
             Ok(Message::CookieReply(resp)) => {
@@ -486,6 +539,8 @@ impl Peer {
 
     /// Complete our initiation with the peer's response and send what is staged.
     ///
+    /// `len` is the size of the response's datagram.
+    ///
     /// Returns whether it sent staged data, not just the empty packet that confirms the session.
     /// That data goes out when the caller transmits the result, so [`Endpoint::recv_from_at`] arms
     /// the "stopped hearing back" timer for it after the batch, as for a promotion (wireguard-go
@@ -495,6 +550,7 @@ impl Peer {
         &mut self,
         endpoint: &mut EndpointState,
         packet: Response<'_>,
+        len: usize,
         out: &mut RecvResult,
     ) -> bool {
         let now = Instant::now();
@@ -514,6 +570,9 @@ impl Peer {
             );
             return false;
         };
+        self.stats.received_handshake(len);
+        self.stats.last_handshake = Some(SystemTime::now());
+        self.arm_zero_key_material(&mut endpoint.scheduler);
         // The initiation's session id is now the keypair's receive id (Go `SwapIndexForKeypair`).
         // `next`, if any, moves to `previous` and can no longer be promoted.
         self.initiation_superseded = false;
@@ -570,6 +629,7 @@ impl Peer {
         if packets.is_empty() {
             return false;
         }
+        self.stats.received(&packets);
 
         // Any authenticated packet (data OR keepalive — both decrypt non-empty here, a keepalive's
         // empty *payload* still arrives as a verified, header-stripped packet) proves the peer is
@@ -601,6 +661,7 @@ impl Peer {
 
         let mut data_sent = false;
         if promoted {
+            self.stats.last_handshake = Some(SystemTime::now());
             // The peer's first packet on the keypair we derived as responder confirmed it, and it
             // is now current (wireguard-go `ReceivedWithKeypair`). The handshake is complete, as
             // in Go's `timersHandshakeComplete` (`device/timers.go:205-212`). If the initiation
@@ -655,10 +716,12 @@ impl Peer {
         data_sent
     }
 
+    /// Answer the peer's initiation, a datagram of `len` bytes, unless it is refused.
     fn respond_to_handshake(
         &mut self,
         endpoint: &mut EndpointState,
         handshake: ReceivedHandshake,
+        len: usize,
         now: Instant,
         out: &mut RecvResult,
     ) {
@@ -699,6 +762,8 @@ impl Peer {
         self.handshake.record_timestamp(handshake.timestamp);
         // Past the guard `now` is later than `last`, so the time only moves forward.
         self.last_initiation_consumption = Some(now);
+        self.stats.received_handshake(len);
+        self.arm_zero_key_material(&mut endpoint.scheduler);
 
         // An authenticated handshake INITIATION from the peer is "hearing back" too (Go
         // `timersAnyAuthenticatedPacketReceived` fires on a verified initiation, not only data /
@@ -718,7 +783,7 @@ impl Peer {
         // The accepted initiation and our response share one timer reset.
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.cancel_keepalive();
-        out.queue_to_peer(self.id).push(packet);
+        self.queue_one(out, packet);
     }
 
     /// Expiry of the "stopped hearing back" timer (wireguard-go `expiredNewHandshake`): we sent data
@@ -761,11 +826,8 @@ impl Peer {
         // reactive keepalive and drop the staged packets (a peer with no reachable path shouldn't
         // accumulate a queue indefinitely; Go's `FlushStagedPackets`), and keep the keypairs: one
         // that is still young may still receive, and send. Keypairs that can no longer receive
-        // are retired now. Go also arms its `zeroKeyMaterial` timer here
-        // (`device/timers.go:100-105`); we have no such timer (D4), so a keypair kept here is
-        // retired after it expires by a send that finds no `current` that may send, a handshake
-        // that rotates it out, or peer removal. Until then it refuses every packet, as any
-        // expired keypair does. We do NOT re-arm: the next outbound packet that needs a handshake
+        // are retired now (D4). The `zeroKeyMaterial` timer is already armed: the first
+        // initiation arms it. We do NOT re-arm: the next outbound packet that needs a handshake
         // starts a fresh one, which resets the counter.
         if self.handshake_attempts > MAX_TIMER_HANDSHAKES {
             tracing::debug!(
@@ -818,7 +880,7 @@ impl Peer {
     fn keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) -> bool {
         if let Some(packet) = self.encrypt_keepalive() {
             self.arm_persistent_keepalive(&mut endpoint.scheduler);
-            out.queue_to_peer(self.id).push(packet);
+            self.queue_one(out, packet);
             return true;
         }
         if self.staged.0.is_empty() {
@@ -937,7 +999,12 @@ impl Peer {
 
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.cancel_keepalive();
-        out.queue_to_peer(self.id).push(packet);
+        // The first initiation makes an idle peer active. Later ones do not extend its time: only
+        // a new keypair does.
+        if !self.timers.is_pending(TimerKind::ZeroKeyMaterial) {
+            self.arm_zero_key_material(&mut endpoint.scheduler);
+        }
+        self.queue_one(out, packet);
         // Arm the retransmit timer at REKEY_TIMEOUT + upward jitter (wireguard-go
         // `timersHandshakeInitiated`). The range is anchored at the jittered target and only extends
         // *forward* (a small coalescing tail), so the timer never fires before Go's 5s floor — a
@@ -1339,7 +1406,7 @@ impl Endpoint {
             return;
         };
 
-        peer.respond_to_handshake(&mut self.state, handshake, now, out)
+        peer.respond_to_handshake(&mut self.state, handshake, packet.len(), now, out)
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go
@@ -1375,7 +1442,11 @@ impl Endpoint {
     /// harmless to call it more frequently than specified by [`Endpoint::next_event`].
     pub fn dispatch_events(&mut self, now: Instant) -> EventResult {
         let mut out = EventResult::default();
-        for (id, event) in self.state.scheduler.dispatch_with_ids(now) {
+        let mut due: Vec<_> = self.state.scheduler.dispatch_with_ids(now).collect();
+        // The end of a peer comes before its other timers of the batch, so the gate refuses those: a
+        // handshake retry must not go out for a handshake that is dropped right after it.
+        due.sort_by_key(|(_, event)| event.target().1 != TimerKind::ZeroKeyMaterial);
+        for (id, event) in due {
             self.fire(&id, event, &mut out);
         }
         #[cfg(test)]
@@ -1408,6 +1479,7 @@ impl Endpoint {
             TimerKind::Keepalive => peer.send_keepalive(&mut self.state, out),
             TimerKind::PersistentKeepalive => peer.send_persistent_keepalive(&mut self.state, out),
             TimerKind::NewHandshake => peer.new_handshake_timeout(&mut self.state, out),
+            TimerKind::ZeroKeyMaterial => peer.zero_key_material(&mut self.state),
         }
     }
 
@@ -1538,6 +1610,7 @@ impl QueueToPeer for EventResult {
 
 /// An event that Endpoint needs to know about.
 #[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Copy, Clone)]
+#[non_exhaustive]
 pub enum Event {
     /// Didn't receive a response to a handshake initiation.
     HandshakeTimeout(PeerId),
@@ -1549,6 +1622,9 @@ pub enum Event {
     /// We sent data but heard nothing authenticated back within `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`;
     /// re-initiate the handshake (wireguard-go `newHandshake` / `expiredNewHandshake`).
     NewHandshakeTimeout(PeerId),
+    /// No keypair was derived for 540 s: drop everything the peer holds (wireguard-go
+    /// `zeroKeyMaterial` / `expiredZeroKeyMaterial`).
+    ZeroKeyMaterial(PeerId),
 }
 
 impl Event {
@@ -1558,6 +1634,7 @@ impl Event {
             TimerKind::Keepalive => Event::MaybeSendKeepalive(peer),
             TimerKind::PersistentKeepalive => Event::PersistentKeepalive(peer),
             TimerKind::NewHandshake => Event::NewHandshakeTimeout(peer),
+            TimerKind::ZeroKeyMaterial => Event::ZeroKeyMaterial(peer),
         }
     }
 
@@ -1568,6 +1645,7 @@ impl Event {
             Event::MaybeSendKeepalive(peer) => (peer, TimerKind::Keepalive),
             Event::PersistentKeepalive(peer) => (peer, TimerKind::PersistentKeepalive),
             Event::NewHandshakeTimeout(peer) => (peer, TimerKind::NewHandshake),
+            Event::ZeroKeyMaterial(peer) => (peer, TimerKind::ZeroKeyMaterial),
         }
     }
 }
@@ -1584,14 +1662,18 @@ enum TimerKind {
     PersistentKeepalive,
     /// "Stopped hearing back" re-initiation (`newHandshake`); see [`new_handshake_delay`].
     NewHandshake,
+    /// The end of an idle peer (`zeroKeyMaterial`); see [`ZERO_KEY_MATERIAL_TIME`]. Pending exactly
+    /// while the peer is active ([`Endpoint::peer_stats`]).
+    ZeroKeyMaterial,
 }
 
 impl TimerKind {
-    const ALL: [TimerKind; 4] = [
+    const ALL: [TimerKind; 5] = [
         TimerKind::Retransmit,
         TimerKind::Keepalive,
         TimerKind::PersistentKeepalive,
         TimerKind::NewHandshake,
+        TimerKind::ZeroKeyMaterial,
     ];
 }
 
@@ -1609,7 +1691,7 @@ impl TimerKind {
 /// pending flag is per timer; the identity here is per arm, so an expiry that was already on its
 /// way when the timer was re-armed is refused instead of standing in for the new arm.
 #[derive(Default)]
-struct PeerTimers([Option<Handle<Event>>; 4]);
+struct PeerTimers([Option<Handle<Event>>; TimerKind::ALL.len()]);
 
 impl PeerTimers {
     fn slot(&mut self, kind: TimerKind) -> &mut Option<Handle<Event>> {
@@ -1671,6 +1753,10 @@ impl PeerTimers {
 /// overhead and encapsulating network protocol headers"; the one message this fork sends — a TSMP
 /// disco-key advertisement — is 53 bytes over IPv4 and 73 over IPv6, comfortably inside it.
 pub const MAX_PRIORITY_MESSAGE_CONTENT_SIZE: usize = 512;
+
+/// How long a peer keeps its state after its last keypair was derived, or after it became active if
+/// none was: wireguard-go's `RejectAfterTime * 3` (`device/timers.go:134-146,215-226`).
+const ZERO_KEY_MATERIAL_TIME: Duration = REJECT_AFTER_TIME.saturating_mul(3);
 
 /// Base interval between handshake-initiation retransmits, `REKEY_TIMEOUT` from wireguard-go
 /// `device/constants.go` (`RekeyTimeout = 5s`). The actual scheduled delay adds upward jitter — see
@@ -1797,6 +1883,9 @@ const MAX_TIMER_HANDSHAKES: u32 = 18;
 
 #[cfg(test)]
 mod timer_tests;
+
+#[cfg(test)]
+mod stats_tests;
 
 #[cfg(test)]
 mod keypair_tests;

@@ -6,7 +6,7 @@ use ts_bart::RoutingTable;
 use ts_overlay_router as or;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
-use ts_time::{Handle, Scheduler};
+use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::{Endpoint, NodeKeyPair};
 use ts_underlay_router as ur;
@@ -1771,6 +1771,8 @@ pub struct DataPlane {
 
     /// Next event for the wireguard subsystem.
     pub wg_next: Option<Handle<Subsystem>>,
+    /// When [`wg_next`](Self::wg_next) is due, while it is queued.
+    wg_next_at: Option<TimeRange>,
 
     /// Optional debug packet-capture hook (Go `tstun.Wrapper` capture hook). `None` (the default)
     /// means no capture and zero datapath overhead. Installed/cleared at runtime by the dataplane
@@ -1842,6 +1844,7 @@ impl DataPlane {
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             wg_next: None,
+            wg_next_at: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
             disco_advertisement: None,
@@ -1918,13 +1921,7 @@ impl DataPlane {
         let to_peers =
             self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
 
-        if let Some(next) = self.wireguard.next_event()
-            && let Some(prev) = self
-                .wg_next
-                .replace(self.events.add(next, Subsystem::Wireguard))
-        {
-            prev.cancel();
-        }
+        self.schedule_wireguard();
 
         OutboundResult { to_peers, loopback }
     }
@@ -1950,13 +1947,7 @@ impl DataPlane {
         let to_peers =
             self.route_mirroring_retries(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
 
-        if let Some(next) = self.wireguard.next_event()
-            && let Some(prev) = self
-                .wg_next
-                .replace(self.events.add(next, Subsystem::Wireguard))
-        {
-            prev.cancel();
-        }
+        self.schedule_wireguard();
 
         OutboundResult { to_peers, loopback }
     }
@@ -2198,13 +2189,7 @@ impl DataPlane {
         // Echoed retries: a hybrid response to a retried initiation carries the retry bit.
         let to_peers = self.route_mirroring_retries(to_peers);
 
-        if let Some(next) = self.wireguard.next_event()
-            && let Some(prev) = self
-                .wg_next
-                .replace(self.events.add(next, Subsystem::Wireguard))
-        {
-            prev.cancel();
-        }
+        self.schedule_wireguard();
 
         (
             InboundResult {
@@ -2253,6 +2238,22 @@ impl DataPlane {
         routed
     }
 
+    /// Queue the WireGuard endpoint's next event, in place of the one queued before. An unchanged
+    /// time keeps the event that is queued: an active peer always has a timer, and most packets do
+    /// not move the earliest one.
+    fn schedule_wireguard(&mut self) {
+        let Some(next) = self.wireguard.next_event() else {
+            return;
+        };
+        if self.wg_next_at.replace(next) == Some(next) {
+            return;
+        }
+        let handle = self.events.add(next, Subsystem::Wireguard);
+        if let Some(prev) = self.wg_next.replace(handle) {
+            prev.cancel();
+        }
+    }
+
     /// Return the next time at which [`DataPlane::process_events`] must be called.
     ///
     /// [`DataPlane::process_outbound`], [`DataPlane::process_inbound`] and
@@ -2277,6 +2278,7 @@ impl DataPlane {
         for event in self.events.dispatch(now) {
             match event {
                 Subsystem::Wireguard => {
+                    self.wg_next_at = None;
                     let res = self.wireguard.dispatch_events(now);
                     to_peers.extend(
                         res.to_peers
@@ -2289,13 +2291,7 @@ impl DataPlane {
         // Retries come from the retransmit timer.
         let to_peers = self.route_mirroring_retries(to_peers);
 
-        if let Some(next) = self.wireguard.next_event()
-            && let Some(prev) = self
-                .wg_next
-                .replace(self.events.add(next, Subsystem::Wireguard))
-        {
-            prev.cancel();
-        }
+        self.schedule_wireguard();
 
         EventResult { to_peers }
     }
@@ -6289,6 +6285,43 @@ mod tests {
         );
         a.or_out.swap(routes);
         (a, b, b_addr)
+    }
+
+    /// The queued event is always the endpoint's next one, and a packet that does not move that time
+    /// leaves the event alone.
+    #[test]
+    fn the_wireguard_deadline_is_queued_again_only_when_it_moves() {
+        let in_step = |dp: &DataPlane| {
+            assert!(dp.wireguard.next_event().is_some());
+            assert_eq!(dp.events.next_dispatch_range(), dp.wireguard.next_event());
+        };
+        let (mut a, mut b, b_addr) = mirrored_pair(false);
+        let init = a.process_outbound(vec![mirror_test_datagram(b_addr)]);
+        in_step(&a);
+        let queued = a.wg_next.take().expect("a deadline");
+        a.process_outbound(vec![mirror_test_datagram(b_addr)]);
+        a.inject_outbound(mirror_test_datagram(b_addr));
+        assert!(a.wg_next.is_none(), "the retry is still next");
+        in_step(&a);
+        a.wg_next = Some(queued);
+
+        let direct = |out: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>| {
+            let direct = out.into_iter().filter(|((t, _), _)| *t == DIRECT);
+            direct.flat_map(|(_, p)| p).collect::<Vec<_>>()
+        };
+        let resp = b.process_inbound(direct(init.to_peers)).to_peers;
+        in_step(&b);
+        let data = a.process_inbound(direct(resp)).to_peers;
+        in_step(&a);
+        b.process_inbound(direct(data));
+        in_step(&b);
+        // Each batch of events ends with the next one queued.
+        let mut now = Instant::now();
+        for _ in 0..4 {
+            now += core::time::Duration::from_secs(20);
+            b.process_events_at(now);
+            in_step(&b);
+        }
     }
 
     /// Record what `dp` decrypts from its peer, before any filtering.

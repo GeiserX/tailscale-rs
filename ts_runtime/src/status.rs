@@ -342,6 +342,19 @@ pub struct StatusNode {
     /// peers; always `false` for the self node, a whois lookup and the
     /// [`watch_netmap`](crate::Runtime::watch_netmap) view.
     pub active: bool,
+    /// Bytes received from the peer (Go `ipnstate.PeerStatus.RxBytes`). See
+    /// [`PeerTraffic::rx_bytes`]. Filled, like the next three fields, by
+    /// [`Runtime::status`](crate::Runtime::status) for a peer that is
+    /// [`in_engine`](Self::in_engine).
+    pub rx_bytes: u64,
+    /// Bytes sent to the peer (Go `ipnstate.PeerStatus.TxBytes`). See [`PeerTraffic::tx_bytes`].
+    pub tx_bytes: u64,
+    /// When the last WireGuard handshake with the peer completed (Go
+    /// `ipnstate.PeerStatus.LastHandshake`).
+    pub last_handshake: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether the WireGuard engine holds state for the peer (Go `ipnstate.PeerStatus.InEngine`):
+    /// from its first handshake message until 540 s pass with no new keys.
+    pub in_engine: bool,
     /// The node's numeric id (Go `ipnstate.PeerStatus.NodeID`).
     pub node_id: NodeId,
     /// The node's public key (Go `ipnstate.PeerStatus.PublicKey`).
@@ -415,6 +428,94 @@ pub(crate) fn join_path_state(
             node
         })
         .collect()
+}
+
+/// What the WireGuard engine counted for each active peer, with the node key it has the peer under.
+pub(crate) type EngineTraffic =
+    HashMap<ts_transport::PeerId, (ts_keys::NodePublicKey, PeerTraffic)>;
+
+/// Fill the WireGuard engine's part of each peer's status (Go `userspaceEngine.UpdateStatus`,
+/// `wgengine/userspace.go:1262-1280`).
+///
+/// Of several rows with one node key the engine has only one, so a row is found by its id. Its key
+/// must match too: the engine may still have the row under its previous key.
+pub(crate) fn join_traffic(
+    peers: &mut [(ts_transport::PeerId, StatusNode)],
+    traffic: &EngineTraffic,
+) {
+    for (id, peer) in peers {
+        let Some((_, counted)) = traffic.get(id).filter(|(key, _)| *key == peer.node_key) else {
+            continue;
+        };
+        peer.rx_bytes = counted.rx_bytes;
+        peer.tx_bytes = counted.tx_bytes;
+        peer.last_handshake = counted.last_handshake;
+        peer.in_engine = true;
+    }
+}
+
+/// What the WireGuard engine counted for one peer (Go `ipnstate.PeerStatusLite`).
+///
+/// The counts start at zero when the peer becomes active, which is its first handshake message. They
+/// start again after the peer was removed, changed its node key, or had no new keys for 540 s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerTraffic {
+    /// Bytes received: WireGuard messages that were accepted, keepalives and handshakes included,
+    /// without IP and UDP headers.
+    pub rx_bytes: u64,
+    /// Bytes sent: WireGuard messages, keepalives and handshakes included, without IP and UDP
+    /// headers. As in Go, each message counts 8 bytes more than its size.
+    pub tx_bytes: u64,
+    /// When the last handshake completed. `None` when none has.
+    pub last_handshake: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<ts_tunnel::PeerStats> for PeerTraffic {
+    fn from(stats: ts_tunnel::PeerStats) -> Self {
+        Self {
+            rx_bytes: stats.rx_bytes,
+            tx_bytes: stats.tx_bytes,
+            last_handshake: stats.last_handshake.map(Into::into),
+        }
+    }
+}
+
+/// The state of the WireGuard engine (Go `ipn.EngineStatus`, `ipn/backend.go:64-70`), from
+/// [`Runtime::engine_status`](crate::Runtime::engine_status).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EngineStatus {
+    /// Bytes received from every active peer (Go `RBytes`). It goes down when a peer stops being
+    /// active, as in Go.
+    pub rx_bytes: u64,
+    /// Bytes sent to every active peer (Go `WBytes`), with the same caveat.
+    pub tx_bytes: u64,
+    /// How many DERP connections there are (Go `LiveDERPs`).
+    pub live_derps: usize,
+    /// The active peers a handshake completed with, by node key (Go `LivePeers`). Their number is
+    /// Go's `NumLive`.
+    pub live_peers: HashMap<ts_keys::NodePublicKey, PeerTraffic>,
+}
+
+impl EngineStatus {
+    /// Go `parseWgStatusLocked` (`ipn/ipnlocal/local.go:5121-5150`): the totals count every active
+    /// peer, the list only the peers with a handshake.
+    pub(crate) fn new(
+        peers: impl IntoIterator<Item = (ts_keys::NodePublicKey, PeerTraffic)>,
+        live_derps: usize,
+    ) -> Self {
+        let mut peers: HashMap<_, _> = peers.into_iter().collect();
+        let rx_bytes = peers.values().map(|peer| peer.rx_bytes).sum();
+        let tx_bytes = peers.values().map(|peer| peer.tx_bytes).sum();
+        peers.retain(|_, peer| peer.last_handshake.is_some());
+        Self {
+            rx_bytes,
+            tx_bytes,
+            live_derps,
+            live_peers: peers,
+        }
+    }
 }
 
 /// Whether `prefix` covers exactly one address (a `/32` or a `/128`) — Go `netip.Prefix.IsSingleIP`.
@@ -495,6 +596,10 @@ impl StatusNode {
             location: host.location.clone(),
             // Traffic is runtime state a bare `Node` does not carry; `status` fills it for peers.
             active: false,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            last_handshake: None,
+            in_engine: false,
             node_id: node.id,
             node_key: node.node_key,
             host_name: host.hostname.clone(),
@@ -1312,6 +1417,58 @@ pub(crate) mod tests {
         assert_eq!(out[1].relay.as_deref(), Some("fra"));
         assert_eq!(out[2].peer_relay, None);
         assert_eq!(out[2].relay.as_deref(), Some("sea"));
+    }
+
+    /// The engine's counts land on the row the engine has: not on another row with the same node
+    /// key, and not on a row whose key changed since.
+    #[test]
+    fn join_traffic_fills_the_rows_the_engine_has() {
+        use ts_transport::PeerId;
+
+        let entry = |id: u32, key: u8| {
+            let node = node("n", "host", None, "100.64.0.7");
+            let node = StatusNode {
+                node_key: [key; 32].into(),
+                ..StatusNode::from_node(&node)
+            };
+            (PeerId(id), node)
+        };
+        let mut peers = [entry(1, 1), entry(2, 1), entry(3, 3), entry(4, 4)];
+        let counted = PeerTraffic {
+            rx_bytes: 5,
+            tx_bytes: 6,
+            last_handshake: Some(chrono::DateTime::UNIX_EPOCH),
+        };
+        join_traffic(
+            &mut peers,
+            &HashMap::from([
+                (PeerId(2), ([1; 32].into(), counted)),
+                (PeerId(3), ([9; 32].into(), counted)),
+            ]),
+        );
+        let got = peers
+            .each_ref()
+            .map(|(_, p)| (p.rx_bytes, p.tx_bytes, p.last_handshake, p.in_engine));
+        let none = (0, 0, None, false);
+        let some = (5, 6, counted.last_handshake, true);
+        assert_eq!(got, [none, some, none, none]);
+    }
+
+    /// Go `parseWgStatusLocked` (`ipn/ipnlocal/local.go:5121-5150`): a peer with no handshake is in
+    /// the totals and not in the list.
+    #[test]
+    fn engine_status_totals_every_peer_and_lists_those_with_a_handshake() {
+        let peer = |rx_bytes, tx_bytes, last_handshake| PeerTraffic {
+            rx_bytes,
+            tx_bytes,
+            last_handshake,
+        };
+        let live = peer(10, 20, Some(chrono::DateTime::UNIX_EPOCH));
+        let peers = [([1; 32].into(), live), ([2; 32].into(), peer(0, 156, None))];
+        let status = EngineStatus::new(peers, 2);
+        assert_eq!((status.rx_bytes, status.tx_bytes), (10, 176));
+        assert_eq!(status.live_derps, 2);
+        assert_eq!(status.live_peers, HashMap::from([([1; 32].into(), live)]));
     }
 
     /// The identity fields come from the node as control sent it, and a capability's value, which

@@ -32,11 +32,11 @@
 //!   (`device/noise-protocol.go:589-601`).
 //! - **D3.** An initiation sent after that answer keeps its retransmit at promotion. Go's
 //!   `timersHandshakeComplete` cancels it; here the D1 guard would then strand the initiation.
-//! - **D4.** Only keypairs past `REJECT_AFTER_TIME` are retired (on send expiry, staged send and
-//!   give-up), in place of the `zeroKeyMaterial` timer (`device/timers.go:135-146`). No timer
-//!   runs: an expired keypair stays, refusing every packet, until a send finds no `current` that
-//!   may send, a handshake rotates it out, or the peer is removed. While `current` can still send,
-//!   a send leaves an expired `previous` in place.
+//! - **D4.** Keypairs past `REJECT_AFTER_TIME` are also retired before the `zeroKeyMaterial` timer
+//!   (`device/timers.go:135-146`, `Peer::zero_key_material`) drops all three: on send expiry,
+//!   staged send and give-up. Until one of these, a rotation or the peer's removal, an expired
+//!   keypair stays and refuses every packet. While `current` can still send, a send leaves an
+//!   expired `previous` in place.
 //! - **D5.** Give-up drops the initiation in flight. Otherwise the D1 guard would refuse every
 //!   later one.
 
@@ -151,10 +151,9 @@ impl Keypairs {
 
     /// Retire every keypair that can no longer receive (older than `REJECT_AFTER_TIME`).
     ///
-    /// Rust stand-in for wireguard-go's `zeroKeyMaterial` timer (`device/timers.go:135-146`),
-    /// which runs `RejectAfterTime * 3` after the last derivation and so also only finds expired
-    /// keypairs. Called where a send finds no keypair that may send, and at give-up. No packet
-    /// that would have been accepted is refused.
+    /// Earlier than wireguard-go, whose `zeroKeyMaterial` timer (`device/timers.go:135-146`) drops
+    /// them `RejectAfterTime * 3` after the last derivation (D4). Called where a send finds no
+    /// keypair that may send, and at give-up. No packet that would have been accepted is refused.
     pub(super) fn retire_expired(&mut self, ids: &mut IdMap, now: Instant) {
         for slot in [&mut self.current, &mut self.previous, &mut self.next] {
             if slot
