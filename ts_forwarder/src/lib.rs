@@ -2,7 +2,7 @@
 //!
 //! This crate implements the tsnet-style inbound forwarder: it accepts flows arriving over the
 //! Tailscale overlay that are addressed to destinations this node advertised (subnet prefixes,
-//! or `0.0.0.0/0` for an exit node) and splices them to real OS sockets — mirroring gVisor's
+//! or `0.0.0.0/0` and `::/0` for an exit node) and splices them to real OS sockets — mirroring gVisor's
 //! TCP/UDP forwarders in Go `tsnet`. Like `tsnet`, it does not perform IP routing; it accepts
 //! netstack flows and dials corresponding real sockets.
 //!
@@ -12,12 +12,12 @@
 //!
 //! # Anti-leak posture
 //!
-//! Every overlay flow becomes a real OS socket in exactly one place — the [`RealDialer`] trait.
-//! The default [`DirectDialer`] dials real sockets bound to `0.0.0.0:0` (never `::`; IPv6 is
-//! disabled everywhere) for subnet routes and **structurally refuses** exit-node egress. There
-//! is no flag that turns exit egress on in `DirectDialer`; egressing a peer's traffic via our
-//! real IP requires substituting a different, explicitly-wired dialer. This makes "the real
-//! origin IP never silently leaks" a type-level fact.
+//! Every overlay flow becomes a real OS socket in exactly one place — the [`RealDialer`] trait. The
+//! default [`DirectDialer`] dials real IPv4 and IPv6 sockets for subnet routes and **structurally
+//! refuses** exit-node egress. There is no flag that turns exit egress on in `DirectDialer`;
+//! egressing a peer's traffic via our real IP requires substituting a different, explicitly-wired
+//! dialer. This makes "the real origin IP never silently leaks" a type-level fact, for both
+//! families: an IPv6 flow gets the same answer as an IPv4 one.
 //!
 //! # All-port forwarding and the smoltcp-0.13.1 constraint
 //!

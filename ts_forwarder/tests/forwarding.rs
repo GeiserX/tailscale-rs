@@ -745,14 +745,10 @@ async fn all_ports_resets_exit_node_flow_under_direct_dialer() {
     );
 }
 
-/// Requirement (4): IPv6 inbound is never forwarded. The route table the forwarder consults is
-/// v4-only (IPv6-off posture: `Config::advertised_routes` drops every v6 prefix), so any IPv6
-/// destination classifies as `None` and the per-port loop drops it before any dial. This guards
-/// the forwarder's actual drop gate (`RouteTable::classify`) against an IPv6 destination.
+/// A node that advertises IPv4 only forwards no IPv6. The IPv4 default route does not cover it, so
+/// it classifies as `None` and is refused before any dial.
 #[tokio::test]
-async fn ipv6_destination_is_never_forwarded() {
-    // A realistic advertised set: a v4 subnet plus the v4 exit default route. No v6 ever reaches
-    // here because advertised_routes() strips it upstream; we assert the gate drops v6 regardless.
+async fn ipv6_is_not_forwarded_without_an_ipv6_route() {
     let routes = RouteTable::new(["10.0.0.0/8".parse().unwrap(), "0.0.0.0/0".parse().unwrap()]);
 
     let v6_dsts = [
@@ -764,7 +760,7 @@ async fn ipv6_destination_is_never_forwarded() {
         assert_eq!(
             routes.classify(dst),
             None,
-            "IPv6 destination {dst} must never be forwarded (IPv6-off posture)"
+            "IPv6 destination {dst} must not be forwarded"
         );
     }
 

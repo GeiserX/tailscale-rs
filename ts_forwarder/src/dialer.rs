@@ -1,11 +1,11 @@
 //! The single anti-leak chokepoint: where overlay flows become real OS sockets.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
-use ipnet::Ipv4Net;
+use ipnet::IpNet;
 use tokio::sync::watch;
 
 use crate::class::FlowClass;
@@ -32,9 +32,11 @@ pub enum DialError {
     #[error("destination not advertised")]
     NotAdvertised,
 
-    /// An exit-node flow targeted a non-internet destination (loopback, private, link-local,
-    /// CGNAT, multicast, ...), which exit egress never reaches.
-    #[error("exit destination forbidden: {0}")]
+    /// A destination that no peer may reach through this node. For an exit-node flow that is
+    /// everything but the internet (loopback, private, link-local, CGNAT, multicast, ...). For a
+    /// subnet flow it is a short list of IPv6 addresses, and the IPv4 targets that a 4via6 address
+    /// may not name.
+    #[error("destination forbidden: {0}")]
     ForbiddenDestination(SocketAddr),
 
     /// UDP egress was requested through an upstream proxy that cannot tunnel UDP (anti-leak).
@@ -61,7 +63,7 @@ pub enum DialError {
 /// A real-OS UDP socket connected to the flow's destination, plus the source address that
 /// reply datagrams must be spoofed from.
 pub struct DialedUdp {
-    /// A real UDP socket, bound to `0.0.0.0:0` and connected to the destination.
+    /// A real UDP socket, bound to the wildcard address and connected to the destination.
     pub sock: tokio::net::UdpSocket,
     /// The source address to spoof on replies: the original overlay destination the peer
     /// expected to talk to.
@@ -100,7 +102,8 @@ pub trait RealDialer: Send + Sync + 'static {
     }
 }
 
-/// Dials real OS sockets bound to `0.0.0.0:0` for subnet routes; refuses exit-node egress.
+/// Dials real OS sockets for subnet routes, of the family of the destination; refuses exit-node
+/// egress.
 ///
 /// The exit-node refusal is structural, not a runtime flag: there is no field, constructor
 /// argument, or setter that can enable exit egress here. Egressing a peer's traffic via our
@@ -117,27 +120,17 @@ impl RealDialer for DirectDialer {
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
         match class {
-            FlowClass::Subnet => {
-                // Explicit IPv4 bind to 0.0.0.0:0 (never ::, IPv6 is disabled everywhere).
-                let sock = tokio::net::TcpSocket::new_v4()?;
-                sock.set_nodelay(true)?;
-                sock.bind(unspecified_v4())?;
-                Ok(sock.connect(dst).await?)
-            }
+            FlowClass::Subnet => Ok(connect_tcp(dial_target(dst)?).await?),
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
         }
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
         match class {
-            FlowClass::Subnet => {
-                let sock = tokio::net::UdpSocket::bind(unspecified_v4()).await?;
-                sock.connect(dst).await?;
-                Ok(DialedUdp {
-                    sock,
-                    spoof_src: dst.ip(),
-                })
-            }
+            FlowClass::Subnet => Ok(DialedUdp {
+                sock: connect_udp(dial_target(dst)?).await?,
+                spoof_src: dst.ip(),
+            }),
             FlowClass::ExitNode => Err(DialError::ExitEgressRefused),
         }
     }
@@ -148,13 +141,14 @@ impl RealDialer for DirectDialer {
     }
 }
 
-/// Dials real OS sockets bound to `0.0.0.0:0` for **both** subnet routes and exit-node egress.
+/// Dials real OS sockets for **both** subnet routes and exit-node egress, of the family of the
+/// destination.
 ///
 /// # Leak surface — read before using
 ///
-/// Unlike [`DirectDialer`], this dialer egresses exit-node (`0.0.0.0/0`) flows: a peer's
-/// internet-bound traffic leaves through **this host's real origin IP**. That is the entire point
-/// of being an exit node, and it is exactly the behavior the anti-leak posture forbids by default.
+/// Unlike [`DirectDialer`], this dialer egresses exit-node (`0.0.0.0/0`, `::/0`) flows: a peer's
+/// internet-bound traffic leaves through **this host's real origin IP**, IPv4 or IPv6. That is the
+/// entire point of being an exit node, and it is exactly the behavior the anti-leak posture forbids by default.
 /// Using this type is therefore an explicit, auditable opt-in: only wire it on a node whose real IP
 /// *is* the intended egress (e.g. a residential exit), never on a node whose host IP must stay
 /// hidden (e.g. a cloud VPS). It does not route through any proxy; egress follows the host's own
@@ -180,21 +174,16 @@ impl RealDialer for HostExitDialer {
         class: FlowClass,
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
-        // Both Subnet and ExitNode egress via the host's IPv4 socket; the *decision* to permit exit
+        // Both Subnet and ExitNode egress via the host's socket; the *decision* to permit exit
         // egress was made by choosing this dialer. Exit flows are still confined to the internet.
         refuse_forbidden_exit_dst(class, dst)?;
-        let sock = tokio::net::TcpSocket::new_v4()?;
-        sock.set_nodelay(true)?;
-        sock.bind(unspecified_v4())?;
-        Ok(sock.connect(dst).await?)
+        Ok(connect_tcp(dial_target(dst)?).await?)
     }
 
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
         refuse_forbidden_exit_dst(class, dst)?;
-        let sock = tokio::net::UdpSocket::bind(unspecified_v4()).await?;
-        sock.connect(dst).await?;
         Ok(DialedUdp {
-            sock,
+            sock: connect_udp(dial_target(dst)?).await?,
             spoof_src: dst.ip(),
         })
     }
@@ -321,12 +310,14 @@ fn refuse_exit_dst_with(
         tracing::debug!(%dst, "exit dial refused: forbidden exit destination");
         return Err(DialError::ForbiddenDestination(dst));
     }
-    // `exit_dst_is_forbidden` refuses every IPv6 destination, so this is always IPv4.
-    let IpAddr::V4(ip) = dst.ip() else {
-        return Err(DialError::ForbiddenDestination(dst));
+    let ip = dst.ip();
+    // A translator on the way delivers to the IPv4 address inside, which may be on this LAN.
+    let inner = match ip {
+        IpAddr::V6(v6) => embedded_v4(v6).map(IpAddr::from),
+        IpAddr::V4(_) => None,
     };
     match attached() {
-        Ok(attached) if attached.forbids(ip) => {
+        Ok(attached) if attached.forbids(ip) || inner.is_some_and(|ip| attached.forbids(ip)) => {
             tracing::debug!(%dst, "exit dial refused: on a subnet this host is attached to");
             Err(DialError::ForbiddenDestination(dst))
         }
@@ -341,18 +332,18 @@ fn refuse_exit_dst_with(
 /// The subnets this host is attached to, which exit-node flows must not reach.
 ///
 /// Ports Go's exit-node default route (`interfaceRoutes` and `shrinkDefaultRoute` in
-/// `ipn/ipnlocal/local.go`): the exit route is `0.0.0.0/0` minus every interface prefix, plus the
-/// host's own addresses, minus the fixed non-internet ranges. So an exit user gets the internet and
+/// `ipn/ipnlocal/local.go`): the exit route is the default route minus every interface prefix, plus
+/// the host's own addresses, minus the fixed non-internet ranges. So an exit user gets the internet and
 /// may reach the exit host's own public address, but not the rest of the LAN it sits on, even when
 /// that LAN is a public range. A LAN peers should reach is advertised as a subnet route. Like Go,
 /// every interface counts whatever its state, and Tailscale addresses and single-address prefixes
-/// (`/32`) are skipped. Only IPv4 is kept: exit egress is IPv4-only.
+/// (`/32`, `/128`) are skipped.
 #[derive(Debug, Default)]
 struct AttachedSubnets {
     /// Each attached prefix, truncated to its network.
-    nets: Vec<Ipv4Net>,
+    nets: Vec<IpNet>,
     /// This host's own address on each of those prefixes; exit flows may still reach these.
-    host_ips: Vec<Ipv4Addr>,
+    host_ips: Vec<IpAddr>,
 }
 
 impl AttachedSubnets {
@@ -365,23 +356,26 @@ impl AttachedSubnets {
     fn from_interfaces(ifaces: &[if_addrs::Interface]) -> Self {
         let mut out = Self::default();
         for iface in ifaces {
-            let if_addrs::IfAddr::V4(v4) = &iface.addr else {
+            let (ip, prefixlen) = match &iface.addr {
+                if_addrs::IfAddr::V4(v4) if is_tailscale_v4(v4.ip) => continue,
+                if_addrs::IfAddr::V6(v6) if is_tailscale_v6(v6.ip) => continue,
+                if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+                if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+            };
+            let Ok(net) = IpNet::new(ip, prefixlen) else {
                 continue;
             };
-            if is_tailscale_v4(v4.ip) || v4.prefixlen >= 32 {
+            if net.prefix_len() == net.max_prefix_len() {
                 continue;
             }
-            let Ok(net) = Ipv4Net::new(v4.ip, v4.prefixlen) else {
-                continue;
-            };
             out.nets.push(net.trunc());
-            out.host_ips.push(v4.ip);
+            out.host_ips.push(ip);
         }
         out
     }
 
     /// Whether `ip` lies on an attached subnet without being one of this host's own addresses.
-    fn forbids(&self, ip: Ipv4Addr) -> bool {
+    fn forbids(&self, ip: IpAddr) -> bool {
         self.nets.iter().any(|net| net.contains(&ip)) && !self.host_ips.contains(&ip)
     }
 }
@@ -393,6 +387,92 @@ pub(crate) fn is_tailscale_v4(ip: Ipv4Addr) -> bool {
     let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 0x40;
     let is_chromeos_vm = o[0] == 100 && o[1] == 115 && (o[2] & 0xfe) == 92;
     is_cgnat && !is_chromeos_vm
+}
+
+/// Go `tsaddr.TailscaleULARange`: `fd7a:115c:a1e0::/48`, which holds the 4via6 range too.
+fn is_tailscale_v6(ip: Ipv6Addr) -> bool {
+    ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
+}
+
+/// The IPv4 address that a 4via6 address (`fd7a:115c:a1e0:b1a::/64`) stands for (Go
+/// `net/tsaddr/tsaddr.go:94-100`, `:302-308`). The bits between name the site and are not looked at.
+fn unmap_via(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    (is_tailscale_v6(ip) && o[6..8] == [0x0b, 0x1a])
+        .then(|| Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+}
+
+/// The IPv4 address to which a translator or a tunnel on the way takes a packet for `ip`: NAT64
+/// with the well-known prefix (`64:ff9b::/96`, RFC 6052) and 6to4 (`2002::/16`, RFC 3056).
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    match ip.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(Ipv4Addr::new(o[12], o[13], o[14], o[15])),
+        [0x2002, ..] => Some(Ipv4Addr::new(o[2], o[3], o[4], o[5])),
+        _ => None,
+    }
+}
+
+/// The address to dial for a flow to `dst` that its class allows. Every dialer asks here.
+///
+/// IPv4 is dialed as it is. A 4via6 address stands for the IPv4 address inside it. The packet
+/// filter saw only the outer address, so this is the only check of the inner one: the ranges of
+/// Go's `routelimits.IsDisallowed` (`net/routelimits/routelimits.go:96-114`, by way of
+/// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused.
+///
+/// Refused whatever the operator advertises:
+/// - the rest of the tailnet's own range. A wide route such as `fd00::/8` covers it, and a peer
+///   could then reach other nodes of the tailnet in the name of this one;
+/// - link-local and multicast, which the packet filter drops too;
+/// - the unspecified address and the forms that hold an IPv4 address (`::ffff:0:0/96`, `::/96`).
+///   The OS connects to that IPv4 address, for which no route was checked.
+pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
+    let IpAddr::V6(ip) = dst.ip() else {
+        return Ok(dst);
+    };
+    if let Some(v4) = unmap_via(ip) {
+        // The other metadata addresses of `IsDisallowed` are link-local or Tailscale ones.
+        let forbidden = v4.is_loopback()
+            || v4.is_multicast()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_link_local()
+            || is_tailscale_v4(v4);
+        return if forbidden {
+            tracing::debug!(%dst, target = %v4, "dial refused: forbidden 4via6 target");
+            Err(DialError::ForbiddenDestination(dst))
+        } else {
+            Ok(SocketAddr::new(v4.into(), dst.port()))
+        };
+    }
+    let holds_v4 = matches!(ip.segments(), [0, 0, 0, 0, 0, 0 | 0xffff, ..]) && !ip.is_loopback();
+    let is_link_local = ip.segments()[0] & 0xffc0 == 0xfe80;
+    if is_tailscale_v6(ip) || is_link_local || ip.is_multicast() || holds_v4 {
+        tracing::debug!(%dst, "dial refused: forbidden IPv6 destination");
+        return Err(DialError::ForbiddenDestination(dst));
+    }
+    Ok(dst)
+}
+
+/// Connect a socket of the family of `dst`. This and [`connect_udp`] make every socket through
+/// which a peer's traffic leaves this host, apart from the connection to an upstream proxy.
+///
+/// On a host without IPv6 an IPv6 connect fails at once, so the peer gets its refusal at once.
+async fn connect_tcp(dst: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+    let sock = match dst {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    sock.set_nodelay(true)?;
+    sock.bind(unspecified(dst))?;
+    sock.connect(dst).await
+}
+
+/// [`connect_tcp`] for UDP.
+async fn connect_udp(dst: SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let sock = tokio::net::UdpSocket::bind(unspecified(dst)).await?;
+    sock.connect(dst).await?;
+    Ok(sock)
 }
 
 /// Which upstream proxy wire protocol to speak during the handshake.
@@ -453,6 +533,9 @@ impl core::fmt::Debug for ProxyConfig {
 /// peer could have it connect into this host's LAN, or into the proxy's own LAN when the proxy runs
 /// on that same network. Subnet flows are tunnelled unchanged.
 ///
+/// IPv6 destinations are refused: the proxy may have no IPv6, and there is no other way out that
+/// hides this host. A 4via6 address stands for an IPv4 address and goes through the proxy.
+///
 /// The handshake to the proxy is plaintext and needs no TLS, so this type adds no native-TLS
 /// dependency.
 #[derive(Clone, Debug)]
@@ -471,6 +554,15 @@ impl ProxyExitDialer {
         }
     }
 
+    /// Where the proxy is to connect for this flow, if the flow is allowed.
+    fn target(&self, class: FlowClass, dst: SocketAddr) -> Result<SocketAddr, DialError> {
+        refuse_exit_dst_with(class, dst, self.attached)?;
+        match dial_target(dst)? {
+            target @ SocketAddr::V4(_) => Ok(target),
+            SocketAddr::V6(_) => Err(DialError::ForbiddenDestination(dst)),
+        }
+    }
+
     /// Connect to the upstream proxy and tunnel to `dst`, returning the established stream.
     ///
     /// The whole handshake is bounded by [`PROXY_HANDSHAKE_TIMEOUT`] so a slow/malicious proxy
@@ -480,10 +572,10 @@ impl ProxyExitDialer {
         dst: SocketAddr,
     ) -> Result<tokio::net::TcpStream, DialError> {
         let handshake = async {
-            // Connect to the proxy from an explicit IPv4 socket (never ::, IPv6 is disabled).
+            // The proxy is reached over IPv4 only.
             let proxy_sock = tokio::net::TcpSocket::new_v4()?;
             proxy_sock.set_nodelay(true)?;
-            proxy_sock.bind(unspecified_v4())?;
+            proxy_sock.bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
             let mut stream = proxy_sock.connect(self.config.addr).await?;
 
             match self.config.scheme {
@@ -510,7 +602,7 @@ impl ProxyExitDialer {
 /// otherwise drive this node to CONNECT the upstream proxy to loopback, link-local (incl. cloud
 /// metadata `169.254.169.254`), or RFC1918 hosts on the proxy's side. Subnet routes legitimately
 /// target private ranges (that *is* the subnet being routed), so this guard applies only to
-/// exit-node flows. IPv6 is rejected wholesale elsewhere (IPv6-off posture).
+/// exit-node flows.
 ///
 /// In addition to loopback/private/link-local/unspecified, this also rejects:
 /// - **CGNAT / shared `100.64.0.0/10` (RFC 6598)** — this is the Tailscale address range itself.
@@ -519,6 +611,13 @@ impl ProxyExitDialer {
 /// - **Broadcast `255.255.255.255`** — never a legitimate egress target.
 /// - **"This network" `0.0.0.0/8` (RFC 791)** — covers `0.0.0.0/8`, of which `0.0.0.0` (the
 ///   unspecified address) is one; the explicit `is_unspecified` check above is kept for clarity.
+///
+/// IPv6 is the other way round: only `2000::/3` is the internet (the IANA registry has no other
+/// global unicast space), so everything else is refused. That covers `::1`, unique local addresses
+/// (`fc00::/7`, with the tailnet and the metadata services of the clouds), link-local, multicast
+/// and the forms that hold an IPv4 address. Where a packet ends up at an IPv4 address on the way
+/// ([`embedded_v4`]), that address must be allowed. This is stricter than Go, which removes only
+/// link-local, multicast and the tailnet (`ipn/ipnlocal/local.go:3788-3805`).
 fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
     match dst.ip() {
         IpAddr::V4(v4) => {
@@ -542,8 +641,10 @@ fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
                 || is_this_network
                 || is_class_e
         }
-        // Exit egress is IPv4-only; any v6 dst is forbidden (and refused again in the handshake).
-        IpAddr::V6(_) => true,
+        IpAddr::V6(v6) => match embedded_v4(v6) {
+            Some(v4) => exit_dst_is_forbidden(SocketAddr::new(v4.into(), dst.port())),
+            None => v6.segments()[0] & 0xe000 != 0x2000,
+        },
     }
 }
 
@@ -557,9 +658,9 @@ impl RealDialer for ProxyExitDialer {
         // is the explicit decision to route all egress via the proxy's IP. SSRF guard: an
         // exit-node flow gets the same internet-only confinement as `HostExitDialer`, checked
         // before the proxy is contacted.
-        refuse_exit_dst_with(class, dst, self.attached)?;
+        let target = self.target(class, dst)?;
 
-        match self.connect_through_proxy(dst).await {
+        match self.connect_through_proxy(target).await {
             Ok(stream) => {
                 // No auth/credentials in the log line — only the scheme and destination.
                 tracing::debug!(%dst, scheme = ?self.config.scheme, "proxy tunnel established");
@@ -575,7 +676,7 @@ impl RealDialer for ProxyExitDialer {
     async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
         // A forbidden exit destination is refused as such, as in `HostExitDialer`, so the guard
         // already holds should UDP tunnelling ever be added below.
-        refuse_exit_dst_with(class, dst, self.attached)?;
+        self.target(class, dst)?;
         // Fail closed: no UDP tunnelling is implemented, and a direct UDP dial would leak the
         // real origin IP. See [`DialError::ProxyUdpUnsupported`].
         tracing::debug!(%dst, "proxy UDP dial refused (anti-leak): no UDP tunnel, no direct fallback");
@@ -636,12 +737,12 @@ async fn socks5_handshake(
         }
     }
 
-    // CONNECT request. dst is always IPv4 here (IPv6 is disabled everywhere).
+    // CONNECT request. `ProxyExitDialer::target` lets only IPv4 through.
     let ip = match dst.ip() {
         IpAddr::V4(v4) => v4,
         IpAddr::V6(_) => {
             return Err(DialError::ProxyHandshake(
-                "socks5: IPv6 destination refused (IPv6 disabled)".to_owned(),
+                "socks5: IPv6 destination refused".to_owned(),
             ));
         }
     };
@@ -667,7 +768,7 @@ async fn socks5_handshake(
             head[1]
         )));
     }
-    // We only ever CONNECT to IPv4 destinations (IPv6-off), so the only bound-address type we
+    // We only ever CONNECT to IPv4 destinations, so the only bound-address type we
     // expect back is IPv4. Reject anything else as a protocol violation rather than carrying dead
     // IPv6/domain parsing branches that this egress path can never legitimately produce.
     if head[3] != 0x01 {
@@ -798,9 +899,12 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// `0.0.0.0:0` — the IPv4 wildcard bind address. Never `::`, IPv6 is disabled everywhere.
-fn unspecified_v4() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+/// The wildcard address to bind a socket to that connects to `dst`.
+fn unspecified(dst: SocketAddr) -> SocketAddr {
+    match dst {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    }
 }
 
 #[cfg(test)]
@@ -1018,7 +1122,7 @@ mod tests {
                 name: name.to_owned(),
                 addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
                     ip,
-                    netmask: Ipv4Net::new(ip, prefixlen).unwrap().netmask(),
+                    netmask: ipnet::Ipv4Net::new(ip, prefixlen).unwrap().netmask(),
                     prefixlen,
                     broadcast: None,
                 }),
@@ -1036,7 +1140,19 @@ mod tests {
             prefixlen: 64,
             broadcast: None,
         });
+        let with_v6 = |ip: &str, prefixlen| {
+            let mut iface = v6.clone();
+            iface.addr = if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                ip: ip.parse().unwrap(),
+                netmask: Ipv6Addr::UNSPECIFIED,
+                prefixlen,
+                broadcast: None,
+            });
+            iface
+        };
         AttachedSubnets::from_interfaces(&[
+            with_v6("fd7a:115c:a1e0::5", 48),
+            with_v6("2001:db8:9::9", 128),
             v4("lo0", "127.0.0.1", 8),
             v4("en0", "198.51.100.5", 24),
             v4("tailscale0", "100.101.102.103", 10),
@@ -1052,8 +1168,9 @@ mod tests {
         assert_eq!(
             host.nets,
             [
-                "127.0.0.0/8".parse::<Ipv4Net>().unwrap(),
-                "198.51.100.0/24".parse().unwrap()
+                "127.0.0.0/8".parse::<IpNet>().unwrap(),
+                "198.51.100.0/24".parse().unwrap(),
+                "2001:db8::/64".parse().unwrap(),
             ]
         );
         assert!(host.forbids("198.51.100.7".parse().unwrap()));
@@ -1070,6 +1187,10 @@ mod tests {
             !host.forbids("100.64.0.1".parse().unwrap()),
             "Tailscale prefix"
         );
+        assert!(host.forbids("2001:db8::7".parse().unwrap()));
+        assert!(!host.forbids("2001:db8::5".parse().unwrap()), "own address");
+        assert!(!host.forbids("2001:db8:9::9".parse().unwrap()));
+        assert!(!host.forbids("2001:db8:1::7".parse().unwrap()));
         assert!(!host.forbids("8.8.8.8".parse().unwrap()));
     }
 
@@ -1089,6 +1210,185 @@ mod tests {
         assert!(check(FlowClass::ExitNode, "198.51.100.5:443").is_ok());
         assert!(check(FlowClass::ExitNode, "8.8.8.8:443").is_ok());
         assert!(check(FlowClass::Subnet, "198.51.100.7:443").is_ok());
+
+        // The same over IPv6, and for the IPv4 neighbour behind a NAT64 or 6to4 address.
+        for dst in [
+            "[2001:db8::7]:443",
+            "[64:ff9b::198.51.100.7]:443",
+            "[2002:c633:6407::1]:443",
+        ] {
+            assert!(
+                matches!(
+                    check(FlowClass::ExitNode, dst),
+                    Err(DialError::ForbiddenDestination(_))
+                ),
+                "{dst}"
+            );
+        }
+        assert!(check(FlowClass::ExitNode, "[2001:db8::5]:443").is_ok());
+        assert!(check(FlowClass::ExitNode, "[2606:4700::1111]:443").is_ok());
+        assert!(check(FlowClass::Subnet, "[2001:db8::7]:443").is_ok());
+    }
+
+    /// Without the list of interfaces the attached subnets are unknown, so nothing is dialed.
+    #[test]
+    fn ipv6_exit_flow_is_refused_when_the_interfaces_cannot_be_read() {
+        let dst: SocketAddr = "[2606:4700::1111]:443".parse().unwrap();
+        let unreadable = || Err(std::io::Error::other("no interface list"));
+        assert!(refuse_exit_dst_with(FlowClass::ExitNode, dst, unreadable).is_err());
+        assert!(refuse_exit_dst_with(FlowClass::Subnet, dst, unreadable).is_ok());
+    }
+
+    #[test]
+    fn ipv6_exit_reaches_only_the_internet() {
+        for ip in [
+            "2606:4700:4700::1111",
+            "2a00:1450::1",
+            "3fff:ffff::1",
+            "64:ff9b::8.8.8.8",
+            "2002:808:808::1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!exit_dst_is_forbidden(SocketAddr::new(ip, 443)), "{ip}");
+        }
+        for ip in [
+            "::",
+            "::1",
+            "::8.8.8.8",
+            "::ffff:8.8.8.8",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::808:808",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::1",
+            "2002:6440:1::1",
+            "1fff::1",
+            "4000::1",
+            "fc00::1",
+            "fd00:ec2::254",
+            "fd7a:115c:a1e0::53",
+            "fd7a:115c:a1e0:b1a::7:808:808",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "ff0e::1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(exit_dst_is_forbidden(SocketAddr::new(ip, 443)), "{ip}");
+        }
+    }
+
+    #[test]
+    fn subnet_routes_never_reach_these_ipv6_addresses() {
+        for ip in [
+            "::",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "febf::1",
+            "ff02::1",
+            "ff0e::1",
+            "fd7a:115c:a1e0::53",
+            "fd7a:115c:a1e0:ab12::1",
+        ] {
+            let dst = SocketAddr::new(ip.parse().unwrap(), 80);
+            assert!(
+                matches!(dial_target(dst), Err(DialError::ForbiddenDestination(d)) if d == dst),
+                "{ip}"
+            );
+        }
+        for dst in [
+            "[2001:db8::1]:80",
+            "[fd00:1::1]:80",
+            "[fd7a:115c:a1e1::1]:80",
+            "[::1]:80",
+            "127.0.0.1:80",
+            "169.254.1.1:80",
+        ] {
+            let dst = dst.parse().unwrap();
+            assert_eq!(dial_target(dst).unwrap(), dst);
+        }
+    }
+
+    #[test]
+    fn a_4via6_address_is_dialed_as_its_ipv4_target() {
+        for site in ["0:7", "0:ffff", "1234:7"] {
+            let dst = format!("[fd7a:115c:a1e0:b1a:{site}:a01:203]:8080");
+            assert_eq!(
+                dial_target(dst.parse().unwrap()).unwrap(),
+                "10.1.2.3:8080".parse().unwrap(),
+                "{site}"
+            );
+        }
+        // The list of Go's `routelimits.IsDisallowed`.
+        for target in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "169.254.169.254",
+            "169.254.1.1",
+            "100.100.100.100",
+            "100.64.0.1",
+        ] {
+            let v4: Ipv4Addr = target.parse().unwrap();
+            let [a, b, c, d] = v4.octets();
+            let dst = format!("[fd7a:115c:a1e0:b1a:0:7:{a:02x}{b:02x}:{c:02x}{d:02x}]:80");
+            assert!(
+                matches!(
+                    dial_target(dst.parse().unwrap()),
+                    Err(DialError::ForbiddenDestination(_))
+                ),
+                "{target}"
+            );
+        }
+    }
+
+    /// The reply must carry the 4via6 address that the peer sent to, not the IPv4 target.
+    #[tokio::test]
+    async fn a_4via6_udp_reply_comes_from_the_4via6_address() {
+        let dst: SocketAddr = "[fd7a:115c:a1e0:b1a:0:7:c000:201]:9".parse().unwrap();
+        for dialed in [
+            DirectDialer.dial_udp(FlowClass::Subnet, dst).await,
+            HostExitDialer.dial_udp(FlowClass::Subnet, dst).await,
+        ] {
+            let dialed = dialed.unwrap();
+            assert_eq!(dialed.spoof_src, dst.ip());
+            assert_eq!(
+                dialed.sock.peer_addr().unwrap(),
+                "192.0.2.1:9".parse().unwrap()
+            );
+        }
+    }
+
+    /// Both dialers reach an IPv6 service behind a subnet route, over TCP and UDP.
+    #[tokio::test]
+    async fn subnet_dialers_reach_an_ipv6_service() {
+        let tcp = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let dst = tcp.local_addr().unwrap();
+        let conn = DirectDialer.dial_tcp(FlowClass::Subnet, dst).await.unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), dst);
+        let conn = HostExitDialer
+            .dial_tcp(FlowClass::Subnet, dst)
+            .await
+            .unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), dst);
+
+        let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let dst = udp.local_addr().unwrap();
+        for dialed in [
+            DirectDialer.dial_udp(FlowClass::Subnet, dst).await,
+            HostExitDialer.dial_udp(FlowClass::Subnet, dst).await,
+        ] {
+            let dialed = dialed.unwrap();
+            assert_eq!(dialed.spoof_src, dst.ip());
+            dialed.sock.send(b"hi").await.unwrap();
+            let mut buf = [0; 8];
+            assert_eq!(udp.recv(&mut buf).await.unwrap(), 2);
+        }
     }
 
     /// Not knowing the host's subnets refuses the exit flow instead of dialing it; subnet flows and
