@@ -39,6 +39,8 @@ tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 [dev-dependencies]
 # Prefixes for the source-attribution table an end-to-end inbound test has to populate.
 ipnet.workspace = true
+# `tokio::time::advance`, so a queue test can age what is queued.
+tokio = { workspace = true, features = ["test-util"] }
 # Captures emitted tracing events so a test can assert which *level* a peer-driven message lands
 # on, not just that it happened.
 tracing-test.workspace = true

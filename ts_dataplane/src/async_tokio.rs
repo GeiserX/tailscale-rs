@@ -17,7 +17,7 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{EventResult, InboundResult, OutboundResult};
+use crate::{EventResult, InboundResult, OutboundResult, drop_oldest};
 
 /// Depth of the bounded overlay-to-dataplane input queue: one queued batch, matching Go's
 /// single-slot injection queue (`net/tstun/wrap.go:313`).
@@ -164,6 +164,30 @@ pub struct DataPlane {
     next_waiter_token: AtomicU64,
 }
 
+/// The queue towards one underlay transport.
+enum UnderlayQueue {
+    Unbounded(DataplaneToUnderlay),
+    DropOldest(drop_oldest::Sender<PeerId, PacketMut>),
+}
+
+impl UnderlayQueue {
+    /// Queue a batch. Returns whether the transport is still there.
+    fn send(&self, batch: (PeerId, Vec<PacketMut>)) -> bool {
+        match self {
+            Self::Unbounded(tx) => tx.send(batch).is_ok(),
+            Self::DropOldest(tx) => match tx.send(batch) {
+                Ok(dropped) => {
+                    if dropped > 0 {
+                        tracing::trace!(dropped, "underlay queue full, dropped its oldest packets");
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
+        }
+    }
+}
+
 struct CoreState {
     /// The synchronous core of the data plane.
     sync: crate::DataPlane,
@@ -171,7 +195,7 @@ struct CoreState {
     /// Queues to write packets to overlay transports.
     overlay_transports: HashMap<OverlayTransportId, DataplaneToOverlay>,
     /// Queues to write packets to underlay transports.
-    underlay_transports: HashMap<UnderlayTransportId, DataplaneToUnderlay>,
+    underlay_transports: HashMap<UnderlayTransportId, UnderlayQueue>,
 
     /// Where TSMP-learned peer disco keys go, if anyone is listening. `None` (the default) simply
     /// discards them: parsing still happens and the advertisement packets are still dropped, so an
@@ -282,21 +306,43 @@ impl DataPlane {
         DataplaneFromUnderlay,
         DataplaneToUnderlay,
     ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self
+            .register_underlay_transport(UnderlayQueue::Unbounded(tx))
+            .await;
+        (id, rx, self.underlay_down.clone())
+    }
+
+    /// Allocate a new underlay transport whose queue keeps only the newest `limit` packets while
+    /// the transport is not taking them. For a transport that can be unable to send for a long
+    /// time, such as a DERP region that is being dialed.
+    pub async fn new_drop_oldest_underlay_transport(
+        &self,
+        limit: usize,
+    ) -> (
+        UnderlayTransportId,
+        drop_oldest::Receiver<PeerId, PacketMut>,
+        DataplaneToUnderlay,
+    ) {
+        let (tx, rx) = drop_oldest::channel(limit);
+        let id = self
+            .register_underlay_transport(UnderlayQueue::DropOldest(tx))
+            .await;
+        (id, rx, self.underlay_down.clone())
+    }
+
+    async fn register_underlay_transport(&self, queue: UnderlayQueue) -> UnderlayTransportId {
         let id = self
             .next_underlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
-
-        let (tx, rx) = mpsc::unbounded_channel();
-
-        {
-            let mut rest = self.core_state.lock().await;
-            rest.underlay_transports.insert(id, tx);
-        }
-
+        self.core_state
+            .lock()
+            .await
+            .underlay_transports
+            .insert(id, queue);
         self.transports_changed.notify_waiters();
-
-        (id, rx, self.underlay_down.clone())
+        id
     }
 
     async fn register_overlay_transport(&self) -> (OverlayTransportId, DataplaneFromOverlay) {
@@ -669,7 +715,7 @@ async fn write_to_underlay(
         // only its own batch; the other destinations still get theirs. A retried handshake copied
         // to DERP and its routed original are independent sends.
         if let Some(queue) = slf.underlay_transports.get(&tid)
-            && queue.send((peer_id, packets)).is_err()
+            && !queue.send((peer_id, packets))
         {
             tracing::debug!(underlay_id = ?tid, %peer_id, "underlay transport closed, dropping its batch");
         }
@@ -839,7 +885,10 @@ mod tests {
                 let core = CoreState {
                     sync: crate::DataPlane::new(NodeKeyPair::new()),
                     overlay_transports: Default::default(),
-                    underlay_transports: HashMap::from([(direct, tx_direct), (derp, tx_derp)]),
+                    underlay_transports: HashMap::from([
+                        (direct, UnderlayQueue::Unbounded(tx_direct)),
+                        (derp, UnderlayQueue::Unbounded(tx_derp)),
+                    ]),
                     disco_key_sink: None,
                 };
                 let mut receivers = HashMap::from([(direct, rx_direct), (derp, rx_derp)]);
@@ -861,6 +910,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A transport with a drop-oldest queue that does not take its packets, such as a DERP region
+    /// that cannot be dialed, holds the newest ones only.
+    #[tokio::test]
+    async fn a_stalled_drop_oldest_transport_keeps_the_newest_packets() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (derp, mut rx, _down) = dp.new_drop_oldest_underlay_transport(32).await;
+        let peer = PeerId(1);
+        dp.inner().await.derp_routes.insert(peer, derp);
+        for n in 0..1000u32 {
+            let packet = PacketMut::from(&n.to_be_bytes()[..]);
+            assert!(dp.send_via_derp(peer, vec![packet]).await);
+        }
+        drop(dp);
+        for n in 1000 - 32..1000u32 {
+            let packet = PacketMut::from(&n.to_be_bytes()[..]);
+            assert_eq!(rx.recv().await, Some((peer, vec![packet])));
+        }
+        assert_eq!(rx.recv().await, None);
     }
 
     /// The same holds towards the overlay: an overlay transport whose receiver is gone (a netstack or
