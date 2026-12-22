@@ -2107,6 +2107,9 @@ pub struct Query {
     pub name: String,
     /// The DNS query type (`1`=A, `28`=AAAA, `12`=PTR, or any other RFC 1035 TYPE).
     pub qtype: u16,
+    /// Whether UDP datagram size limits apply (`Udp` for `query_dns`, `Tcp` for truncation-aware
+    /// internal dial lookups).
+    pub(crate) transport: ClientTransport,
 }
 
 /// The outcome of a `Query`: the raw DNS response bytes, the RCODE, and which upstream resolvers
@@ -2130,10 +2133,21 @@ pub struct DnsQueryResult {
 }
 
 impl DnsQueryResult {
-    /// First usable IN address in a complete A or AAAA answer for this question.
-    /// Go v1.106.0 `tsnet/dns_lookup.go:268-343` ignores other types, including CNAME,
-    /// and IPv4-mapped AAAA records. Check all answers before trusting the first one.
+    /// Whether MagicDNS answered this query locally without forwarding and without a structural
+    /// inability to forward (i.e. not SERVFAIL from having no upstream). Used by dial search
+    /// expansion so a name MagicDNS kept local is never retried under a search suffix.
+    pub fn kept_local(&self) -> bool {
+        self.resolvers_consulted.is_empty() && self.rcode != RCODE_SERVFAIL
+    }
+
+    /// First usable IN address in a complete A or AAAA answer for this question, owned by the
+    /// question name or by a valid CNAME chain from it.
+    /// Go v1.106.0 `tsnet/dns_lookup.go:268-343` ignores other types and IPv4-mapped AAAA
+    /// records. Check all answers before trusting the first one.
     pub fn first_address(&self, name: &str, qtype: u16) -> Option<IpAddr> {
+        const TYPE_CNAME: u16 = 5;
+        const MAX_CNAME_HOPS: usize = 16;
+
         let packet = &self.response;
         let question = ts_dns_wire::decode_first_question(packet)?;
         if self.rcode != 0
@@ -2148,18 +2162,40 @@ impl DnsQueryResult {
             return None;
         }
 
+        type DnsLabels = Vec<Vec<u8>>;
+        let question_labels: DnsLabels = question
+            .name
+            .0
+            .iter()
+            .map(|label| label.as_bytes().to_ascii_lowercase())
+            .collect();
+
         let mut pos = after_dns_name(packet, DNS_HEADER_LEN)? + 4;
-        let mut first = None;
+        let mut cnames: Vec<(DnsLabels, DnsLabels)> = Vec::new();
+        let mut addrs: Vec<(DnsLabels, IpAddr)> = Vec::new();
         for _ in 0..u16::from_be_bytes([packet[6], packet[7]]) {
-            pos = after_dns_name(packet, pos)?;
+            let (owner, next_pos) = decode_dns_name(packet, pos)?;
+            pos = next_pos;
             let header = packet.get(pos..pos + 10)?;
             let kind = u16::from_be_bytes([header[0], header[1]]);
             let class = u16::from_be_bytes([header[2], header[3]]);
             let len = usize::from(u16::from_be_bytes([header[8], header[9]]));
             pos += 10;
+            let rdata_start = pos;
             let data = packet.get(pos..pos + len)?;
             pos += len;
-            if class != 1 || kind != qtype {
+            if class != 1 {
+                continue;
+            }
+            if kind == TYPE_CNAME {
+                let (target, target_end) = decode_dns_name(packet, rdata_start)?;
+                if target_end != pos {
+                    return None;
+                }
+                cnames.push((owner, target));
+                continue;
+            }
+            if kind != qtype {
                 continue;
             }
             let ip = match kind {
@@ -2168,10 +2204,65 @@ impl DnsQueryResult {
                 _ => unreachable!(),
             };
             if !ip.is_unspecified() && ip == ip.to_canonical() {
-                first.get_or_insert(ip);
+                addrs.push((owner, ip));
             }
         }
-        first
+
+        let mut valid_owners = Vec::with_capacity(cnames.len() + 1);
+        let mut current = question_labels;
+        valid_owners.push(current.clone());
+        for _ in 0..MAX_CNAME_HOPS {
+            let Some((_, target)) = cnames.iter().find(|(owner, _)| owner == &current) else {
+                break;
+            };
+            if valid_owners.contains(target) {
+                break;
+            }
+            current = target.clone();
+            valid_owners.push(current.clone());
+        }
+
+        addrs
+            .into_iter()
+            .find(|(owner, _)| valid_owners.contains(owner))
+            .map(|(_, ip)| ip)
+    }
+}
+
+/// Decode a wire DNS name into lowercased labels and return the offset just past the encoded name.
+/// Compression pointers end the encoded name, and their targets must be valid, backward, bounded
+/// names without embedded dots (RFC 1035 §4.1.4).
+fn decode_dns_name(packet: &[u8], mut pos: usize) -> Option<(Vec<Vec<u8>>, usize)> {
+    let mut labels = Vec::new();
+    let mut end = None;
+    let mut remaining = 254usize; // reserve one byte for the root
+    let mut jumps = 0;
+    loop {
+        let byte = *packet.get(pos)?;
+        match byte {
+            0 => return Some((labels, end.unwrap_or(pos + 1))),
+            1..=63 => {
+                let label_len = usize::from(byte);
+                let wire_len = label_len + 1;
+                remaining = remaining.checked_sub(wire_len)?;
+                let label = packet.get(pos + 1..pos + wire_len)?;
+                if label.contains(&b'.') {
+                    return None;
+                }
+                labels.push(label.to_ascii_lowercase());
+                pos += wire_len;
+            }
+            0xc0..=0xff => {
+                let target = usize::from(u16::from_be_bytes([byte & 0x3f, *packet.get(pos + 1)?]));
+                jumps += 1;
+                if target < DNS_HEADER_LEN || target >= pos || jumps > 10 {
+                    return None;
+                }
+                end.get_or_insert(pos + 2);
+                pos = target;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -2357,12 +2448,12 @@ impl Message<Query> for MagicDnsActor {
             // definite, honest error instead.
             None => (servfail_response(), Vec::new()),
             Some(Decision::Reply(resp)) => (
-                check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp),
+                check_response_size_and_set_tc(&buf, resp, query.transport),
                 Vec::new(),
             ),
             Some(Decision::Forward {
                 upstreams,
-                query,
+                query: wire_query,
                 servfail,
                 recursive,
             }) => {
@@ -2372,9 +2463,9 @@ impl Message<Query> for MagicDnsActor {
                         let resp = forward_query(
                             &self.channel,
                             &upstreams,
-                            &query,
+                            &wire_query,
                             servfail,
-                            ClientTransport::Udp,
+                            query.transport,
                             view.upstream_tcp_retry(),
                         )
                         .await;
@@ -2384,9 +2475,9 @@ impl Message<Query> for MagicDnsActor {
                         let resp = crate::peerapi_doh::forward_doh(
                             &self.channel,
                             doh_addr,
-                            &query,
+                            &wire_query,
                             servfail,
-                            ClientTransport::Udp,
+                            query.transport,
                         )
                         .await;
                         // The query egressed via the exit node's DoH endpoint, not a local UDP
@@ -2677,6 +2768,121 @@ mod tests {
             dns_result(reply).first_address("db.corp.test", 1),
             Some(addr)
         );
+    }
+
+    #[test]
+    fn dial_address_binds_answer_to_question_or_cname_chain() {
+        let mut buf = build_query(0, &["db", "test"], 1, 1);
+        buf[2] = 0x80;
+        buf[7] = 3; // 3 answers: unrelated A first, then CNAME db.test -> sql.test, then sql.test A
+        // Unrelated owner: evil.test IN A 192.0.2.99
+        buf.extend_from_slice(&[
+            4, b'e', b'v', b'i', b'l', 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4,
+            192, 0, 2, 99,
+        ]);
+        // CNAME: db.test (ptr 12) -> sql.test (3, "sql", ptr 15)
+        let cname_rdata_pos = buf.len() + 12;
+        buf.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 5, 0, 6, 3, b's', b'q', b'l', 0xc0, 15,
+        ]);
+        // Target A: sql.test (ptr cname_rdata_pos) IN A 192.0.2.42
+        buf.extend_from_slice(&[
+            0xc0,
+            cname_rdata_pos as u8,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            5,
+            0,
+            4,
+            192,
+            0,
+            2,
+            42,
+        ]);
+        assert_eq!(
+            dns_result(buf).first_address("db.test", 1),
+            Some("192.0.2.42".parse().unwrap())
+        );
+
+        // Response with only an unrelated A record must be rejected.
+        let mut unrelated_only = build_query(0, &["db", "test"], 1, 1);
+        unrelated_only[2] = 0x80;
+        unrelated_only[7] = 1;
+        unrelated_only.extend_from_slice(&[
+            4, b'e', b'v', b'i', b'l', 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4,
+            192, 0, 2, 99,
+        ]);
+        assert_eq!(dns_result(unrelated_only).first_address("db.test", 1), None);
+
+        // Malformed CNAME RDATA with trailing byte must be rejected.
+        let mut bad_cname = build_query(0, &["db", "test"], 1, 1);
+        bad_cname[2] = 0x80;
+        bad_cname[7] = 1;
+        bad_cname.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 5, 0, 7, 3, b's', b'q', b'l', 0xc0, 15, 0x00,
+        ]);
+        assert_eq!(dns_result(bad_cname).first_address("db.test", 1), None);
+    }
+
+    #[test]
+    fn dial_tcp_transport_avoids_512_byte_truncation_for_long_local_name() {
+        let label = "a".repeat(60);
+        let long_name = format!("{label}.{label}.{label}.{label}.test");
+        assert!(long_name.len() <= 253);
+        let addr: IpAddr = "192.0.2.55".parse().unwrap();
+        let mut view = view_with_peer();
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: long_name.clone(),
+            addr,
+        });
+        let labels: Vec<&str> = long_name.split('.').collect();
+        let query = build_query(0, &labels, 1, 1);
+        let raw = answer(&view, &query).unwrap();
+        assert!(raw.len() > NO_EDNS_UDP_LIMIT);
+
+        let udp = check_response_size_and_set_tc(&query, raw.clone(), ClientTransport::Udp);
+        assert_ne!(udp[2] & 0x02, 0, "UDP response >512 bytes must set TC");
+        assert_eq!(dns_result(udp).first_address(&long_name, 1), None);
+
+        let tcp = check_response_size_and_set_tc(&query, raw, ClientTransport::Tcp);
+        assert_eq!(tcp[2] & 0x02, 0, "TCP response must not set TC");
+        assert_eq!(dns_result(tcp).first_address(&long_name, 1), Some(addr));
+    }
+
+    #[test]
+    fn kept_local_distinguishes_local_decisions_from_servfail_and_forwards() {
+        let local_nxdomain = DnsQueryResult {
+            response: Vec::new(),
+            rcode: 3,
+            resolvers_consulted: Vec::new(),
+        };
+        assert!(local_nxdomain.kept_local());
+
+        let local_nodata = DnsQueryResult {
+            response: Vec::new(),
+            rcode: 0,
+            resolvers_consulted: Vec::new(),
+        };
+        assert!(local_nodata.kept_local());
+
+        let no_upstream_servfail = DnsQueryResult {
+            response: Vec::new(),
+            rcode: RCODE_SERVFAIL,
+            resolvers_consulted: Vec::new(),
+        };
+        assert!(!no_upstream_servfail.kept_local());
+
+        let forwarded_nxdomain = DnsQueryResult {
+            response: Vec::new(),
+            rcode: 3,
+            resolvers_consulted: vec!["1.1.1.1:53".parse().unwrap()],
+        };
+        assert!(!forwarded_nxdomain.kept_local());
     }
 
     /// `build_query` plus an EDNS(0) OPT record in the additional section advertising `udp_size` as

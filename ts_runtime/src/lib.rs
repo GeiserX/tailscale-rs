@@ -854,6 +854,28 @@ impl Runtime {
         name: &str,
         qtype: u16,
     ) -> Result<magic_dns::DnsQueryResult, Error> {
+        self.query_dns_with_transport(name, qtype, magic_dns::ClientTransport::Udp)
+            .await
+    }
+
+    /// Run an internal DNS query without UDP datagram truncation limits, for dial-by-name
+    /// resolution where large local or upstream answers (including 253-byte search-expanded names)
+    /// must not be truncated at 512 bytes.
+    pub async fn query_dns_tcp(
+        &self,
+        name: &str,
+        qtype: u16,
+    ) -> Result<magic_dns::DnsQueryResult, Error> {
+        self.query_dns_with_transport(name, qtype, magic_dns::ClientTransport::Tcp)
+            .await
+    }
+
+    async fn query_dns_with_transport(
+        &self,
+        name: &str,
+        qtype: u16,
+        transport: magic_dns::ClientTransport,
+    ) -> Result<magic_dns::DnsQueryResult, Error> {
         let result = self
             .magic_dns
             .as_ref()
@@ -865,6 +887,7 @@ impl Runtime {
             .ask(magic_dns::Query {
                 name: name.to_owned(),
                 qtype,
+                transport,
             })
             .await?;
 

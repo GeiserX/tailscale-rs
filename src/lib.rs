@@ -699,17 +699,25 @@ impl Device {
                     return Ok(None);
                 };
                 let me = self.self_node().await?;
+                let (dns_family, dns_enable_ipv6) = dns_lookup_family(
+                    network.family,
+                    tailscale_ips_from_node(&me, self.enable_ipv6),
+                );
                 dial::lookup_dns(
                     host,
-                    network.family,
-                    self.enable_ipv6,
+                    dns_family,
+                    dns_enable_ipv6,
                     &cfg,
                     me.tailnet.as_deref(),
                     async |name, qtype| {
-                        Ok(self
-                            .query_dns(name, qtype)
-                            .await?
-                            .first_address(name, qtype))
+                        let res = self.runtime.query_dns_tcp(name, qtype).await?;
+                        if let Some(ip) = res.first_address(name, qtype) {
+                            Ok(dial::DnsLookupOutcome::Address(ip))
+                        } else if res.kept_local() {
+                            Ok(dial::DnsLookupOutcome::LocalNoForward)
+                        } else {
+                            Ok(dial::DnsLookupOutcome::Miss)
+                        }
                     },
                 )
                 .await
@@ -2497,6 +2505,22 @@ fn select_connect_ip(peer: &NodeInfo, ips: (Ipv4Addr, Option<Ipv6Addr>)) -> Resu
         .ok_or(Error::Internal(InternalErrorKind::BadRequest))
 }
 
+/// Select the DNS lookup family and IPv6 availability from the requested dial family and this
+/// node's local tailnet addresses. For `Family::Any` on an IPv6-only node, request IPv6 so a
+/// dual-stack DNS name does not return an unusable IPv4 address; preserve explicit `Family::V4`
+/// (`tcp4`/`udp4`) so connecting without a local IPv4 source still fails as requested.
+fn dns_lookup_family(
+    family: dial::Family,
+    ips: (Ipv4Addr, Option<Ipv6Addr>),
+) -> (dial::Family, bool) {
+    let dns_family = if family == dial::Family::Any && ips.0.is_unspecified() {
+        dial::Family::V6
+    } else {
+        family
+    };
+    (dns_family, ips.1.is_some())
+}
+
 /// Select this node's local source IP for a destination or unspecified bind of the requested
 /// family, mirroring Go v1.106.0 `tsnet/tsnet.go:976-977,988-989` (`s.TailscaleIPs()`).
 ///
@@ -2952,6 +2976,64 @@ mod tests {
             Ok(dual.tailnet_address.ipv6.addr().into())
         );
         assert!(select_connect_ip(&v4_only_peer(), only_v6).is_err());
+    }
+
+    #[tokio::test]
+    async fn dns_lookup_family_uses_ipv6_for_any_on_ipv6_only_node() {
+        let dual = dual_stack_peer();
+        let v6 = v6_only_peer();
+        let v4_only = v4_only_peer();
+
+        let only_v6 = tailscale_ips_from_node(&v6, true);
+        assert_eq!(
+            dns_lookup_family(dial::Family::Any, only_v6),
+            (dial::Family::V6, true)
+        );
+        // Explicit tcp4/udp4 stays V4 so the missing local IPv4 source is still rejected.
+        assert_eq!(
+            dns_lookup_family(dial::Family::V4, only_v6),
+            (dial::Family::V4, true)
+        );
+        assert_eq!(
+            dns_lookup_family(dial::Family::V6, only_v6),
+            (dial::Family::V6, true)
+        );
+
+        let dual_ips = tailscale_ips_from_node(&dual, true);
+        assert_eq!(
+            dns_lookup_family(dial::Family::Any, dual_ips),
+            (dial::Family::Any, true)
+        );
+
+        let v4_ips = tailscale_ips_from_node(&v4_only, true);
+        assert_eq!(
+            dns_lookup_family(dial::Family::Any, v4_ips),
+            (dial::Family::Any, false)
+        );
+
+        // End-to-end with lookup_dns on a dual-stack extra record: an IPv6-only node with
+        // Family::Any must select the AAAA record instead of the unusable A record.
+        let rec_v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let rec_v6: IpAddr = "2001:db8::7".parse().unwrap();
+        let cfg = DnsConfig {
+            extra_records: vec![
+                ExtraRecord {
+                    name: "svc.test".into(),
+                    addr: rec_v4,
+                },
+                ExtraRecord {
+                    name: "svc.test".into(),
+                    addr: rec_v6,
+                },
+            ],
+            ..Default::default()
+        };
+        let (family, enable_ipv6) = dns_lookup_family(dial::Family::Any, only_v6);
+        let picked = dial::lookup_dns("svc.test", family, enable_ipv6, &cfg, None, async |_, _| {
+            panic!("exact extra record must not query upstream")
+        })
+        .await;
+        assert_eq!(picked, Ok(Some(rec_v6)));
     }
 
     #[tokio::test]
