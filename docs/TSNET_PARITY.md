@@ -85,7 +85,7 @@ construction). The internal (unexported) Go fields are listed after, for complet
 | `RunWebClient` :293 | `bool` | `run_web_client` :371 | **PARTIAL** | Pref is **carried through `Config`/`ts_control::Config` only — never sent to control** (config.rs:363–371), and no embedded web client runs (port 5252). Behaviorally absent. `tsr-reh3`. |
 | `Port` :298 | `uint16` | `wireguard_listen_port` :254 | **PRESENT** | WireGuard/p2p UDP port pin. (Go treats `Port` as a pin; parity nuance tracked under `tsr-reh3`.) |
 | `AdvertiseTags` :304 | `[]string` | `requested_tags` :50 | **PRESENT** | |
-| `Tun` :309 | `tun.Device` | `Config::use_tun(name, mtu)` :455 → `transport_mode` :265 | **PRESENT** (different shape) | Rust selects TUN by name/MTU via `TransportMode` rather than accepting a caller `tun.Device` object. Userspace-only seams (`tcp_connect`/`loopback`) are `UnsupportedInTunMode` by design. |
+| `Tun` :309 | `tun.Device` | `Config::use_tun(name, mtu)` :455 → `transport_mode` :265 | **PRESENT** (different shape) | Rust selects TUN by name/MTU via `TransportMode` rather than accepting a caller `tun.Device` object. Listeners and dials of the program work in TUN mode, as in Go (`wgengine/netstack/netstack.go:1375-1413`). `listen_service`, `register_fallback_tcp_handler` and the peerAPI return `UnsupportedInTunMode`. |
 
 ### 2b. Internal runtime fields (Go unexported) — for completeness
 

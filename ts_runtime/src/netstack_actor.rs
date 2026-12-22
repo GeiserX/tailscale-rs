@@ -7,6 +7,9 @@
 //!
 //! IPv6-off by default: the node's IPv6 overlay address (and any v6 VIP) is assigned only when
 //! [`Env::enable_ipv6`] is set, keeping the default posture byte-for-byte the IPv4-only path.
+//!
+//! In TUN mode it carries only the sockets of this process, on the node's own addresses, and gets
+//! only the packets that [`TunEndpoints`] picks for it. The kernel has the rest.
 
 use core::net::IpAddr;
 use std::sync::{Arc, OnceLock};
@@ -26,6 +29,7 @@ use crate::{
     Error,
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
     env::Env,
+    tun_endpoints::TunEndpoints,
 };
 
 mod drops;
@@ -35,7 +39,10 @@ pub struct NetstackActor {
     _joinset: JoinSet<()>,
     channel: Channel,
 
-    /// Whether IPv6 is enabled on the tailnet overlay (captured from [`Env::enable_ipv6`] at
+    /// In TUN mode, what the kernel leaves to this netstack.
+    tun: Option<TunEndpoints>,
+
+    /// Whether IPv6 is enabled on the tailnet overlay (captured from [`Env::tailnet_ipv6`] at
     /// spawn). Gates whether the node's IPv6 overlay address is assigned to the netstack. When
     /// `false` (the default IPv4-only posture) the netstack is handed no IPv6 overlay address, so
     /// behavior is byte-for-byte the historical IPv4-only path.
@@ -394,18 +401,20 @@ impl kameo::Actor for NetstackActor {
         netstack::netcore::Config,
         OverlayToDataplane,
         OverlayFromDataplane,
+        // `Some` in TUN mode.
+        Option<TunEndpoints>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, config, netstack_up, netstack_down): Self::Args,
+        (env, config, netstack_up, netstack_down, tun): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
         // Capture the gate up-front: the netstack is handed an IPv6 overlay address only when
         // IPv6 is enabled on the tailnet overlay (default `false`, IPv4-only).
-        let enable_ipv6 = env.enable_ipv6;
+        let enable_ipv6 = env.tailnet_ipv6;
         let (drop_addresses, addresses) = tokio::sync::watch::channel(drops::Addresses::default());
 
         let max_batch_bytes = EGRESS_BATCH.saturating_mul(config.mtu);
@@ -416,6 +425,9 @@ impl kameo::Actor for NetstackActor {
                 tx: netstack_down_tx,
             },
         ) = piped_with_addresses(config, Some(addresses.clone()));
+        if let Some(endpoints) = tun.clone() {
+            netstack.observe_endpoints(move |endpoint, change| endpoints.change(endpoint, change));
+        }
         let channel = netstack.command_channel();
 
         let mut joinset = JoinSet::new();
@@ -462,6 +474,7 @@ impl kameo::Actor for NetstackActor {
             drop_addresses,
             _joinset: joinset,
             channel,
+            tun,
             enable_ipv6,
         })
     }
@@ -489,8 +502,12 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address, self.enable_ipv6);
 
-        let ips = overlay_addresses(self_node, self.enable_ipv6);
         let dial_sources = node_dial_sources(self_node, self.enable_ipv6);
+        let ips = if self.tun.is_some() {
+            dial_sources.clone()
+        } else {
+            overlay_addresses(self_node, self.enable_ipv6)
+        };
         self.drop_addresses.send_replace(drops::Addresses {
             local: dial_sources.clone(),
             vip: self_node.service_addresses(),
@@ -498,10 +515,14 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         if let Err(e) = self
             .channel
-            .set_ips_with_dial_sources(ips, dial_sources)
+            .set_ips_with_dial_sources(ips, dial_sources.clone())
             .await
         {
             tracing::error!(error = %e, "setting netstack ips");
+            return;
+        }
+        if let Some(endpoints) = &self.tun {
+            endpoints.set_addresses(dial_sources);
         }
     }
 }
@@ -746,6 +767,109 @@ mod tests {
         drop(udp);
         drop(ch);
         driver.abort();
+    }
+
+    /// The way of a peer's packet in TUN mode, from the TUN pump to a listener and back to the
+    /// dataplane. The actor has the node's own addresses and nothing else, and IPv6 although the
+    /// underlay has none.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn in_tun_mode_a_listener_gets_the_packets_of_peers_and_answers_them() {
+        use kameo::actor::Spawn;
+        use netstack::CreateSocket;
+
+        use crate::{
+            dataplane::OverlayToDataplane,
+            tun_endpoints::{ToNetstack, TunEndpoints},
+        };
+
+        let mut env = crate::peer_tracker::tka_tests::test_env();
+        env.tailnet_ipv6 = true;
+        assert!(!env.enable_ipv6);
+        let endpoints = TunEndpoints::default();
+        let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
+        let (up, mut to_peers) = OverlayToDataplane::for_test(env.datapath_activity.clone());
+        let config = netstack::netcore::Config::default();
+        let args = (env.clone(), config, up, from_tun, Some(endpoints.clone()));
+        let actor = super::NetstackActor::spawn(args);
+        actor.wait_for_startup().await;
+        let vip = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
+        let update = ts_control::StateUpdate {
+            session_handle: None,
+            seq: 0,
+            keep_alive: false,
+            derp: None,
+            node: Some(self_node(vec![vip])),
+            peer_update: None,
+            peer_patches: Vec::new(),
+            user_profiles: Vec::new(),
+            ping: None,
+            packetfilter: None,
+            cap_grants: None,
+            pop_browser_url: None,
+            dial_plan: None,
+            dns_config: None,
+            ssh_policy: None,
+            tka: None,
+            online_change: Default::default(),
+            peer_seen_change: Default::default(),
+            control_time: None,
+            netmap_cache: None,
+        };
+        actor.ask(std::sync::Arc::new(update)).await.unwrap();
+        let (channel,) = actor.ask(super::GetChannel).await.unwrap();
+        let pump = ToNetstack { endpoints, queue };
+
+        let syn = |src: &str, dst: &str| {
+            let (src, dst): (IpAddr, IpAddr) = (src.parse().unwrap(), dst.parse().unwrap());
+            let builder = match (src, dst) {
+                (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                    etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+                }
+                (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                    etherparse::PacketBuilder::ipv6(src.octets(), dst.octets(), 64)
+                }
+                _ => panic!("one family"),
+            };
+            let mut packet = Vec::new();
+            let tcp = builder.tcp(4000, 80, 1, 1024).syn();
+            tcp.write(&mut packet, &[]).unwrap();
+            vec![ts_packet::PacketMut::from(&packet[..])]
+        };
+        let own = "100.64.0.1";
+        let peer = "100.64.0.2";
+        assert_eq!(pump.divert(syn(peer, own)).len(), 1, "nobody listens");
+
+        let listener = channel.tcp_listen("0.0.0.0:80".parse().unwrap()).await;
+        let listener = listener.unwrap();
+        for dst in ["100.100.100.100", "100.65.32.1"] {
+            assert_eq!(
+                pump.divert(syn(peer, dst)).len(),
+                1,
+                "{dst} is not the node's"
+            );
+        }
+        for (src, dst) in [(peer, own), ("fd7a:115c:a1e0::2", "fd7a:115c:a1e0::1")] {
+            assert!(pump.divert(syn(src, dst)).is_empty());
+            let sent = tokio::time::timeout(core::time::Duration::from_secs(5), to_peers.recv());
+            let sent = sent.await.expect("an answer").unwrap();
+            let answer = etherparse::SlicedPacket::from_ip(sent[0].as_ref()).unwrap();
+            let Some(etherparse::TransportSlice::Tcp(tcp)) = answer.transport else {
+                panic!("not TCP");
+            };
+            assert!(tcp.syn() && tcp.ack() && !tcp.rst());
+            assert_eq!((tcp.source_port(), tcp.destination_port()), (80, 4000));
+        }
+
+        drop(listener);
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            // Not the peer of the half-open connections: those stay until they are closed.
+            while pump.divert(syn("100.64.0.3", own)).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the port goes back to the kernel");
     }
 
     /// A dataplane feeding a netstack that is not draining: the pump keeps the ring's worth and

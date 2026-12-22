@@ -285,10 +285,9 @@ pub struct Device {
     /// Authority allowed in an SSH check URL.
     #[cfg(feature = "ssh")]
     control_server_url: url::Url,
-    /// Command channel to the application netstack. `None` in TUN transport mode, where there is
-    /// no userspace application netstack; the channel-driven socket APIs ([`Device::udp_bind`],
-    /// [`Device::tcp_listen`], [`Device::tcp_connect`], [`Device::ping`]) are unsupported there.
-    channel: Option<Channel>,
+    /// Command channel to the netstack with the sockets of this process. In TUN transport mode it
+    /// shares the node's addresses with the kernel.
+    channel: Channel,
     /// Whether the node uses its tailnet IPv6 address (`Config::enable_ipv6`, and always in TUN
     /// mode). Captured at construction; used by [`Device::listen_service`] to decide whether an
     /// IPv6 VIP-service address is bindable (the netstack only accepts IPv6 overlay addresses when
@@ -487,16 +486,12 @@ impl Device {
 
         let rt =
             ts_runtime::Runtime::spawn(config.into(), auth_key, (&config.key_state).into()).await?;
-        // In TUN transport mode there is no application netstack, so the runtime has no command
-        // channel: that surfaces as `UnsupportedInTunMode`, which we map to a `None` channel rather
-        // than an error (the device is still usable for control-plane and peer-lookup APIs).
-        // If `channel()` fails with any other error, or if `Device::new` is cancelled while
+        // If `channel()` fails, or if `Device::new` is cancelled while
         // awaiting `channel()`, shut the runtime down explicitly so any registration control
         // accepted in that window is not abandoned without a clean shutdown.
         let (rt, channel) = finish_runtime_channel(
             rt,
             async |rt: &ts_runtime::Runtime| rt.channel().await,
-            |e| e.kind == ts_runtime::ErrorKind::UnsupportedInTunMode,
             async |rt: ts_runtime::Runtime| {
                 rt.graceful_shutdown(Some(Duration::from_secs(5))).await;
             },
@@ -557,14 +552,6 @@ impl Device {
         Self::new(config, plain).await
     }
 
-    /// The application netstack command channel, or an error in TUN transport mode (no application
-    /// netstack exists).
-    fn channel(&self) -> Result<&Channel, Error> {
-        self.channel
-            .as_ref()
-            .ok_or(Error::Internal(InternalErrorKind::UnsupportedInTunMode))
-    }
-
     /// Get this [`Device`]'s IPv4 tailnet address.
     ///
     /// Waits for the first netmap while the node comes up. Fails with [`Error::NotConnected`] when
@@ -607,22 +594,29 @@ impl Device {
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
     ///
-    /// Returns an error in TUN transport mode (there is no application netstack to bind on).
+    /// In TUN transport mode the socket shares the node's addresses with the kernel, as
+    /// [`tcp_listen`](Self::tcp_listen) describes. A datagram that is larger than the tunnel's MTU
+    /// arrives in fragments, and those go to the kernel.
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
-        let channel = self.channel()?;
-        self.until_stop(async { Ok(channel.udp_bind(socket_addr).await?) })
+        self.until_stop(async { Ok(self.channel.udp_bind(socket_addr).await?) })
             .await
     }
 
     /// Bind a TCP listener to the specified [`SocketAddr`].
     ///
-    /// Returns an error in TUN transport mode (there is no application netstack to listen on).
+    /// It listens on the tailnet only, and never opens a socket of the host. An unspecified address
+    /// means all tailnet addresses of this node.
+    ///
+    /// In TUN transport mode the kernel has the node's addresses too. While the listener is open,
+    /// connections from peers to its port come here, even when a program on the host listens on the
+    /// same port. All other ports stay with the kernel (Go v1.106.0
+    /// `wgengine/netstack/netstack.go:1375-1413`). Programs on this host cannot connect to the
+    /// listener: the kernel keeps their connections to the node's own addresses.
     pub async fn tcp_listen(
         &self,
         socket_addr: SocketAddr,
     ) -> Result<netstack::TcpListener, Error> {
-        let channel = self.channel()?;
-        self.until_stop(async { Ok(channel.tcp_listen(socket_addr).await?) })
+        self.until_stop(async { Ok(self.channel.tcp_listen(socket_addr).await?) })
             .await
     }
 
@@ -641,7 +635,8 @@ impl Device {
     /// Handlers serve flows over the overlay netstack only — never a host socket — and a flow no
     /// handler claims is closed (fail-closed), never direct-dialed.
     ///
-    /// Returns an error in TUN transport mode (there is no application netstack to attach to).
+    /// Returns an error in TUN transport mode, where the kernel gets every flow that no listener
+    /// matches.
     pub fn register_fallback_tcp_handler<F>(&self, cb: F) -> Result<FallbackTcpHandle, Error>
     where
         F: Fn(SocketAddr, SocketAddr) -> FallbackDecision + Send + Sync + 'static,
@@ -794,10 +789,9 @@ impl Device {
     /// Bind an ephemeral local UDP socket on this node's tailnet address of the same family as
     /// `remote` and wrap it as a [`ConnectedUdpSocket`] (Go `tsnet/tsnet.go:984-995`).
     async fn udp_connect(&self, remote: SocketAddr) -> Result<ConnectedUdpSocket, Error> {
-        let channel = self.channel()?;
         let local_ip = self.local_ip_for_family(remote.is_ipv6()).await?;
         let sock = self
-            .until_stop(async { Ok(channel.udp_bind((local_ip, 0).into()).await?) })
+            .until_stop(async { Ok(self.channel.udp_bind((local_ip, 0).into()).await?) })
             .await?;
         Ok(ConnectedUdpSocket::new(sock, remote))
     }
@@ -861,8 +855,8 @@ impl Device {
     /// resolved remote (a v4 local socket cannot send to a v6 peer).
     ///
     /// # Errors
-    /// As [`Device::dial`] for the `"udp"` network (name resolution, the IPv4-only / `enable_ipv6`
-    /// family invariant, or TUN transport mode having no application netstack to bind on).
+    /// As [`Device::dial`] for the `"udp"` network (name resolution, or the IPv4-only /
+    /// `enable_ipv6` family invariant).
     pub async fn dial_udp(&self, addr: &str) -> Result<ConnectedUdpSocket, Error> {
         let remote = self
             .resolve_dial_addr(
@@ -901,16 +895,12 @@ impl Device {
     }
 
     /// Connect to a TCP socket at the remote address.
-    ///
-    /// Returns an error in TUN transport mode (there is no application netstack to dial from).
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
-        let channel = self.channel()?;
-
         // As in Go v1.106.0 tsnet/tsnet.go:972-982, pick this node's source IP via
         // `tailscale_ips()` (enforcing `enable_ipv6` and rejecting unspecified placeholders) and
         // let the stack reserve an available source port.
         let ip = self.local_ip_for_family(remote.is_ipv6()).await?;
-        self.until_stop(async { Ok(channel.tcp_connect((ip, 0).into(), remote).await?) })
+        self.until_stop(async { Ok(self.channel.tcp_connect((ip, 0).into(), remote).await?) })
             .await
     }
 
@@ -928,8 +918,6 @@ impl Device {
     /// host socket — the host's real origin IP is never used to reach the destination. Unlike Go, the
     /// LocalAPI HTTP surface is not served (this fork exposes status/whois/id-token natively on
     /// `Device`); only the SOCKS5 proxy is provided.
-    ///
-    /// Returns an error in TUN transport mode (no application netstack to dial from).
     pub async fn loopback(&self) -> Result<(std::net::SocketAddr, String, LoopbackHandle), Error> {
         loopback::start(self.overlay_dialer().await?).await
     }
@@ -937,7 +925,7 @@ impl Device {
     /// Give SOCKS5 and HTTP a live view of local addresses without borrowing the device.
     /// Go v1.106.0 `tsnet/tsnet.go:454-459,553-558,972-978`.
     async fn overlay_dialer(&self) -> Result<loopback::OverlayDialer, Error> {
-        let channel = self.channel()?.clone();
+        let channel = self.channel.clone();
         let me = self
             .runtime
             .control
@@ -981,8 +969,7 @@ impl Device {
     /// Available only with the **`hyper`** crate feature.
     ///
     /// # Errors
-    /// Fails for the same reasons as [`Device::loopback`]'s setup: TUN transport mode (no application
-    /// netstack) or the self node not yet being available.
+    /// Fails for the same reason as [`Device::loopback`]'s setup: the self node is not available yet.
     #[cfg(feature = "hyper")]
     pub async fn http_connector(&self) -> Result<crate::http::TailnetConnector, Error> {
         Ok(crate::http::TailnetConnector::new(
@@ -1355,8 +1342,6 @@ impl Device {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
-        let channel = self.channel()?;
-
         // Re-read the peer before anything is decided from it. `peer` is whatever the caller kept
         // from an earlier lookup, and a node's key expiry can pass with no netmap in between — the
         // peer tracker's own timer flags it. Deciding on the snapshot would miss that entirely and
@@ -1384,7 +1369,7 @@ impl Device {
 
         self.until_stop(async {
             ts_runtime::taildrop_send::send_file(
-                channel,
+                &self.channel,
                 self_ip,
                 dst,
                 name,
@@ -2649,8 +2634,10 @@ impl Device {
     /// Go's reverse-proxy to `127.0.0.1`), intentionally NOT routed through the exit-egress
     /// forwarder. A backend dial failure drops that connection; it never falls back.
     ///
-    /// Returns an error in TUN transport mode (there is no application netstack to bind on). The
-    /// previous config's accept loops stop when this returns. The returned
+    /// In TUN transport mode peers reach the served ports, but programs on this host do not (see
+    /// [`tcp_listen`](Self::tcp_listen)). Go serves them too.
+    ///
+    /// The previous config's accept loops stop when this returns. The returned
     /// [`ServeAcceptedReceiver`](ts_runtime::serve::ServeAcceptedReceiver) is the runtime's
     /// in-process hand-back channel; Go's config has no hand-back handler, so for a config set here
     /// it never yields a connection — use [`Device::listen_tls`] to accept TLS streams yourself.
@@ -2700,7 +2687,7 @@ impl Device {
 
         // The manager binds the OVERLAY netstack on this node's own tailnet IPv4.
         let self_ipv4 = self.ipv4_addr().await?;
-        let channel = self.channel()?.clone();
+        let channel = self.channel.clone();
 
         let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
         // Another `set_serve_config` may have stored a config while certificates were being
@@ -2758,8 +2745,9 @@ impl Device {
     /// [`target`](ts_runtime::funnel::FunnelAccepted::target) is the local overlay address and
     /// [`src`](ts_runtime::funnel::FunnelAccepted::src) the peer's (Go `ListenFunnel` listens with
     /// `listenOnBoth` unless `FunnelOnly`). A port already bound by another listener fails with
-    /// [`ts_control::FunnelError::Listen`]. In TUN transport mode the host stack owns tailnet
-    /// sockets, so only public ingress is served.
+    /// [`ts_control::FunnelError::Listen`]. In TUN transport mode only these
+    /// connections arrive: public ones need the PeerAPI, which TUN mode does not have. There
+    /// `opts.funnel_only` fails with [`ts_control::FunnelError::Listen`].
     ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
     /// When the pump observes the close it removes the port's `/v0/ingress` route, clears
@@ -2808,6 +2796,13 @@ impl Device {
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
         // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
         cfg.validate()?;
+        if opts.funnel_only && self.runtime.tun_mode() {
+            return Err(ts_control::FunnelError::Listen {
+                port: cfg.port,
+                detail: "public connections need the PeerAPI, which TUN mode does not have"
+                    .to_owned(),
+            });
+        }
         ts_control::funnel_access(me, cfg.port)?;
 
         // Before the certificate: a refused call orders none.
@@ -2833,8 +2828,7 @@ impl Device {
         // `tsnet/tsnet.go:1605-1615`), bound on the wildcard as `listen` does for a bare
         // `":port"`. A port held by anything else fails like Go's `listener already open`
         // (`tsnet/tsnet.go:2239-2242`).
-        // In TUN mode the host stack owns tailnet sockets, so only the public leg is served here.
-        let tailnet = (!opts.funnel_only && self.channel.is_some()).then(|| {
+        let tailnet = (!opts.funnel_only).then(|| {
             let port = cfg.port;
             async move || {
                 let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
@@ -2891,18 +2885,19 @@ impl Device {
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
-    /// transport mode (there is no application netstack to bind on), before anything is
-    /// advertised and without waiting for a VIP.
+    /// transport mode, before anything is advertised and without waiting for a VIP (Go
+    /// v1.106.0 has the same gap, `tsnet/tsnet.go:1970`).
     pub async fn listen_service(
         &self,
         name: &str,
         mode: ts_control::ServiceMode,
     ) -> Result<netstack::TcpListener, ts_control::ServiceError> {
-        // TUN transport mode has no application netstack to bind on: fail before advertising the
+        // In TUN mode nothing brings packets for a VIP to the netstack: fail before advertising the
         // service, so the call neither publishes a port it can never serve nor waits for a VIP.
-        let channel = self
-            .channel()
-            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+        if self.runtime.tun_mode() {
+            let error = Error::Internal(InternalErrorKind::UnsupportedInTunMode);
+            return Err(ts_control::ServiceError::Listen(error.to_string()));
+        }
         let mut self_node = self
             .runtime
             .control
@@ -2918,7 +2913,7 @@ impl Device {
         )
         .await?;
         let listener = self
-            .until_stop(async { Ok(channel.tcp_listen(listen_addr).await?) })
+            .until_stop(async { Ok(self.channel.tcp_listen(listen_addr).await?) })
             .await
             .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
         Ok(listener.with_on_drop(move || drop(guard)))
@@ -2998,17 +2993,15 @@ where
 }
 
 /// Complete `rt.channel()` after `Runtime::spawn`, shutting the runtime down explicitly both when
-/// `channel()` returns an unexpected error and when the future is cancelled while pending.
-async fn finish_runtime_channel<R, C, E, SF, S, IsUnsupported>(
+/// `channel()` returns an error and when the future is cancelled while pending.
+async fn finish_runtime_channel<R, C, E, SF, S>(
     rt: R,
     channel: impl AsyncFnOnce(&R) -> Result<C, E>,
-    is_unsupported: IsUnsupported,
     shutdown: S,
-) -> Result<(R, Option<C>), E>
+) -> Result<(R, C), E>
 where
     SF: std::future::Future<Output = ()> + Send + 'static,
     S: FnOnce(R) -> SF,
-    IsUnsupported: FnOnce(&E) -> bool,
 {
     let mut guard = ShutdownOnDrop {
         state: Some((rt, shutdown)),
@@ -3023,11 +3016,7 @@ where
     match res {
         Ok(c) => {
             let (rt, _) = guard.state.take().expect("runtime present before handoff");
-            Ok((rt, Some(c)))
-        }
-        Err(e) if is_unsupported(&e) => {
-            let (rt, _) = guard.state.take().expect("runtime present before handoff");
-            Ok((rt, None))
+            Ok((rt, c))
         }
         Err(e) => {
             if let Some((rt, shutdown)) = guard.state.take() {
@@ -4157,10 +4146,10 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        // Unexpected channel error shuts down explicitly before returning Err.
+        // A channel error shuts down explicitly before returning Err.
         let shutdowns = Arc::new(AtomicUsize::new(0));
-        let res: Result<((), Option<()>), &'static str> =
-            finish_runtime_channel((), async |_: &()| Err("channel boom"), |_| false, {
+        let res: Result<((), ()), &'static str> =
+            finish_runtime_channel((), async |_: &()| Err("channel boom"), {
                 let shutdowns = shutdowns.clone();
                 async move |()| {
                     shutdowns.fetch_add(1, Ordering::SeqCst);
@@ -4168,18 +4157,6 @@ mod tests {
             })
             .await;
         assert_eq!(res, Err("channel boom"));
-        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
-
-        // UnsupportedInTunMode maps to None without shutting down.
-        let res: Result<((), Option<()>), &'static str> =
-            finish_runtime_channel((), async |_: &()| Err("tun"), |e| *e == "tun", {
-                let shutdowns = shutdowns.clone();
-                async move |()| {
-                    shutdowns.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-            .await;
-        assert_eq!(res, Ok(((), None)));
         assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
 
         // Cancellation between Runtime::spawn and rt.channel() triggers graceful shutdown via Drop.
@@ -4192,7 +4169,6 @@ mod tests {
                     let _ = entered_tx.send(());
                     std::future::pending::<Result<(), &'static str>>().await
                 },
-                |_| false,
                 async move |()| {
                     let _ = done_tx.send(());
                 },

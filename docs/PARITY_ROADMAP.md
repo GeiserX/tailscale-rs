@@ -532,8 +532,7 @@ sense, while keeping the anti-leak/egress posture (see `AGENTS.md`).
 
 A handful of **partial-by-design** items are NOT backlog (they are as-complete-as-they-can-be for our
 deployment): client-side ACME is shipped but a self-hosted control plane 501s on `set-dns` (external,
-old #10); TUN mode is shipped but userspace-only seams (`tcp_connect`/loopback) are `UnsupportedInTunMode`
-by design (old #14); `listen_funnel` client leg is shipped but the public relay leg is Tailscale-operated
+old #10); `listen_funnel` client leg is shipped but the public relay leg is Tailscale-operated
 and external-blocked (old #16). These are environment limits, not engine work.
 
 ### Closed (shipped — verified in-tree at v0.8.1)
