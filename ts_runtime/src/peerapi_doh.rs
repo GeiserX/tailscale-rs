@@ -2159,6 +2159,22 @@ mod tests {
             }
         }
 
+        /// The HTTP response of the server at `addr` to `src` for the A record of `app.example.com`.
+        async fn post(&self, src: Ipv4Addr, addr: SocketAddr) -> Vec<u8> {
+            let query = query_for(0x77, &["app", "example", "com"]);
+            let connect = self.client.tcp_connect((src, 0).into(), addr);
+            let mut stream = connect.await.unwrap();
+            let head = format!(
+                "POST /dns-query HTTP/1.1\r\nHost: peer\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                query.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&query).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            response
+        }
+
         /// The HTTP response to `src` for the A record of `app.example.com`. `forward_exit_egress`
         /// is off, and `resolver` is the resolver of this host.
         async fn ask(
@@ -2167,23 +2183,7 @@ mod tests {
             resolver: SocketAddr,
             connector: Option<&crate::app_connector::AppConnector>,
         ) -> Vec<u8> {
-            let query = query_for(0x77, &["app", "example", "com"]);
-            let ask = async {
-                let mut stream = self
-                    .client
-                    .tcp_connect((src, 0).into(), DOH_ADDR.parse().unwrap())
-                    .await
-                    .unwrap();
-                let head = format!(
-                    "POST /dns-query HTTP/1.1\r\nHost: {DOH_ADDR}\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
-                    query.len()
-                );
-                stream.write_all(head.as_bytes()).await.unwrap();
-                stream.write_all(&query).await.unwrap();
-                let mut response = Vec::new();
-                stream.read_to_end(&mut response).await.unwrap();
-                response
-            };
+            let ask = self.post(src, DOH_ADDR.parse().unwrap());
             let serve = async {
                 let mut stream = self.listener.accept().await.unwrap();
                 let mut seed = Vec::new();
@@ -2280,6 +2280,63 @@ mod tests {
 
         let response = dns.ask(DOH_PEER, resolver, None).await;
         assert_eq!(doh_rcode(&response), 5, "REFUSED");
+    }
+
+    /// In TUN mode the questions of peers go out through the interface, not through the netstack that
+    /// serves them: that one gets no replies. Without the interface they go nowhere.
+    #[cfg(all(feature = "tun", any(target_os = "macos", target_os = "linux")))]
+    #[tokio::test]
+    async fn in_tun_mode_a_peers_question_goes_out_through_the_interface() {
+        let dns = PeerDns::start().await;
+        let (server, _task) = host_resolver(|| {}).await;
+        let addr: SocketAddr = "100.64.0.2:4242".parse().unwrap();
+        let config = ts_control::Config {
+            forward_exit_egress: true,
+            ..Default::default()
+        };
+        let peerapi = crate::peerapi::Server {
+            port: addr.port(),
+            channel: dns.server.clone(),
+            filter_rx: dns.filter.clone(),
+            cap_grants_rx: watch::channel(Default::default()).1,
+            app_connector: None,
+        };
+        let to_netstack = crate::tun_endpoints::ToNetstack {
+            endpoints: Default::default(),
+            queue: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        let (guard, actor, env) =
+            crate::peerapi::tests::spawn_tun(&config, Some(peerapi), to_netstack);
+        guard.ready(&actor).await.unwrap();
+
+        let mut map = netmap_with(vec![]);
+        // On the loopback interface, which stands for the TUN device.
+        let resolver = ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(server),
+            use_with_exit_node: false,
+        };
+        Arc::get_mut(&mut map).unwrap().dns_config = Some(DnsConfig {
+            resolvers: vec![resolver],
+            ..Default::default()
+        });
+        let state = crate::peer_tracker::PeerState {
+            peers: view_with_peer().peers.unwrap(),
+            upserts: Default::default(),
+            deletions: Default::default(),
+            silent_disco: false,
+            withdrawn: false,
+            self_key: None,
+            map: Some(map),
+        };
+        actor.ask(Arc::new(state)).await.unwrap();
+
+        let ask = || timeout(Duration::from_secs(10), dns.post(DOH_PEER, addr));
+        assert_eq!(doh_rcode(&ask().await.unwrap()), 2, "SERVFAIL");
+        let iface = crate::overlay_dialer::tests::loopback(0);
+        env.tun_iface.send_replace(Some(iface));
+        let response = ask().await.unwrap();
+        assert_eq!(doh_rcode(&response), 0);
+        assert!(response.ends_with(&[192, 0, 2, 77]));
     }
 
     /// The resolver of this host gets nothing more once the tunnel is withdrawn: neither the retry
