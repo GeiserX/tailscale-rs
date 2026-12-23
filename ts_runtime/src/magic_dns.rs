@@ -481,7 +481,9 @@ impl DnsView {
             || upstreams.iter().any(|r| r.use_with_exit_node)
     }
 
-    /// Find the node (peer or self) that owns the tailnet IP `ip`.
+    /// Find the node (peer or self) that owns the IP `ip`: one of the node's two tailnet addresses,
+    /// or any further single address that control gave it. A peer comes before self, and the peer
+    /// with the highest ID before others, as in Go (`ipn/ipnlocal/node_backend.go:749-771`).
     fn node_by_ip(&self, ip: IpAddr) -> Option<Node> {
         // The placeholder for a family that a node has no address in.
         if ip.is_unspecified() {
@@ -495,12 +497,17 @@ impl DnsView {
             return Some(node);
         }
 
-        self.self_node
-            .as_ref()
-            .filter(|n| {
-                IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
-                    || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
-            })
+        let has_ip = |n: &&Node| {
+            IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
+                || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
+                || n.addresses.contains(&ip.into())
+        };
+        let peers = self.peers.as_ref();
+        let peers = peers.into_iter().flat_map(|p| p.peers().values());
+        peers
+            .filter(has_ip)
+            .max_by_key(|n| n.id)
+            .or_else(|| self.self_node.as_ref().filter(has_ip))
             .cloned()
     }
 
@@ -4163,6 +4170,53 @@ mod tests {
         // The placeholder of a node without an IPv6 address is nobody's address.
         let resp = answer(&view, &reverse_query(&ip6_arpa("::"), 12, 1)).expect("answers");
         assert_eq!(parse_header(&resp).1, 2, "forwarded, and no upstream");
+    }
+
+    /// Control can give a node more than one address of a family. Go has the name for each of them
+    /// (v1.106.0 `ipn/ipnlocal/node_backend.go:749-771`), but not for the addresses of a range.
+    #[test]
+    fn ptr_for_a_further_address_of_a_node_answers_its_name() {
+        let node = |id: i64, name: &str, further: &[&str]| {
+            let mut node = test_node();
+            node.id = id;
+            node.stable_id = StableNodeId(name.to_owned());
+            node.node_key = [id as u8; 32].into();
+            node.hostname = name.to_owned();
+            node.tailnet_address.ipv4 = format!("100.64.0.{id}/32").parse().unwrap();
+            node.tailnet_address.ipv6 = format!("fd7a:115c:a1e0::{id}/128").parse().unwrap();
+            node.addresses = further.iter().map(|ip| ip.parse().unwrap()).collect();
+            node
+        };
+        let mut db = PeerDb::default();
+        for (id, name) in [(9, "last"), (8, "first")] {
+            let own = format!("100.64.1.{id}/32");
+            db.upsert(&node(id, name, &[&own, "100.64.1.1/32", "100.64.2.0/24"]));
+        }
+        db.upsert(&node(6, "six", &["fd7a:115c:a1e0::66/128"]));
+        let mut view = view_with_peer();
+        view.peers = Some(Arc::new(db));
+        view.self_node = Some(node(7, "me", &["100.64.1.7/32", "100.64.1.1/32"]));
+
+        for (ip, name) in [
+            ("100.64.1.8", Some("first.user.ts.net")),
+            ("100.64.1.9", Some("last.user.ts.net")),
+            ("100.64.1.7", Some("me.user.ts.net")),
+            ("fd7a:115c:a1e0::66", Some("six.user.ts.net")),
+            (
+                "fd7a:115c:a1e0:ab12:4843:cd96:6240:108",
+                Some("first.user.ts.net"),
+            ),
+            // The node that Go writes to its table last.
+            ("100.64.1.1", Some("last.user.ts.net")),
+            ("100.64.2.0", None),
+            ("100.64.2.1", None),
+        ] {
+            assert_eq!(
+                view.ptr_target(ip.parse().unwrap()).as_deref(),
+                name,
+                "{ip}"
+            );
+        }
     }
 
     /// Go fills its reverse table from control's records and asks it before the nodes (v1.106.0

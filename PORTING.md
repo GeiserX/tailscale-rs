@@ -1198,7 +1198,8 @@ revision does not re-derive them.
   because a node here always has an IPv4 address. One local gate stays: in netstack mode without
   `Config::enable_ipv6` there is no IPv6 address to dial from, so the answer is `NODATA`. In TUN mode
   the host has one, and no flag is needed. A `PTR` query for a tailnet IPv6 address gets the name of
-  its node, as in Go (`net/dns/resolver/tsdns.go:933`-`:988`), and an address no node has is
+  its node, as in Go (`net/dns/resolver/tsdns.go:933`-`:988`), any further single address of a node
+  included (`ptr_for_a_further_address_of_a_node_answers_its_name`), and an address no node has is
   `NXDOMAIN` and never forwarded (`ptr_for_a_tailnet_ipv6_address_answers_the_name`,
   `an_unknown_tailnet_reverse_name_is_never_forwarded`).
 
