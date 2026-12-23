@@ -184,6 +184,10 @@ async fn endpoints(
     enable_ipv6: bool,
     resolve: &Resolver,
 ) -> Result<(SocketAddr, SocketAddr), Error> {
+    // The resolver waits for the first netmap, however long that takes.
+    if me.borrow().is_none() {
+        return Err(Error::NotConnected);
+    }
     let peer = match target {
         Target::Domain(name, _) => resolve(name.clone()).await?,
         Target::Ip(_) => None,
@@ -527,11 +531,24 @@ mod tests {
                 .ip(),
             dst.ip()
         );
+        // Without an address of this node a lookup does not start.
+        let none = tokio::sync::watch::channel(None).1;
+        let never: Resolver = Arc::new(|_| panic!("a lookup that waits for the netmap"));
+        let target = Target::from_host("v6only", 443);
+        let early = endpoints(&target, &none, true, &never).await;
+        assert_eq!(early, Err(Error::NotConnected));
         assert!(
             endpoints(&Target::from_host("192.0.2.1", 443), &me, true, &resolve)
                 .await
                 .is_err()
         );
+        // One that ends without it fails too.
+        let resolve: Resolver = Arc::new(move |_| {
+            tx.send_replace(None);
+            Box::pin(async { Ok(Some(crate::tests::v6_only_peer())) })
+        });
+        let late = endpoints(&target, &me, true, &resolve).await;
+        assert_eq!(late, Err(Error::NotConnected));
     }
 
     #[test]

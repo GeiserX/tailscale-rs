@@ -4,6 +4,7 @@
 
 use std::{
     convert::Infallible,
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -461,6 +462,62 @@ async fn online_without_a_netmap(answer: &watch::Sender<Answer>) {
     ends(calls).await;
 }
 
+/// The reply code of the SOCKS5 proxy at `addr` to a connection to `host`, port 80.
+async fn socks_reply(addr: SocketAddr, cred: &str, host: &str) -> u8 {
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let mut request = vec![5, 1, 2, 1, 5];
+    request.extend(b"tsnet");
+    request.push(cred.len() as u8);
+    request.extend(cred.as_bytes());
+    request.extend([5, 1, 0]);
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            request.push(1);
+            request.extend(ip.octets());
+        }
+        Err(_) => {
+            request.extend([3, host.len() as u8]);
+            request.extend(host.as_bytes());
+        }
+    }
+    request.extend(80u16.to_be_bytes());
+    conn.write_all(&request).await.unwrap();
+    // The method, the login, and the start of the reply.
+    let mut answer = [0; 6];
+    conn.read_exact(&mut answer).await.unwrap();
+    assert_eq!(answer[..5], [5, 2, 1, 0, 5]);
+    answer[5]
+}
+
+/// Before the first netmap a connection through the loopback proxy or the HTTP connector fails at
+/// once, to a name as to an address. A name has to wait for no netmap.
+async fn dials_without_a_netmap(answer: &watch::Sender<Answer>) {
+    let (server, calls) = listen(answer).await;
+    let proxy = server.loopback().await.unwrap();
+    for host in ["100.64.0.2", "peer.tail.ts.net"] {
+        let reply = socks_reply(proxy.address, &proxy.proxy_cred, host);
+        let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
+        assert_ne!(reply.expect("the proxy answers at once"), 0, "{host}");
+
+        #[cfg(feature = "hyper")]
+        {
+            use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+            let connector = server.device().await.unwrap().http_connector();
+            let client = Client::builder(TokioExecutor::new())
+                .build::<_, http_body_util::Empty<Bytes>>(connector.await.unwrap());
+            let request = client.get(format!("http://{host}/").parse().unwrap());
+            let failed = tokio::time::timeout(Duration::from_secs(5), request).await;
+            let failed = failed.expect("the connector answers at once").unwrap_err();
+            let cause = std::error::Error::source(&failed).unwrap();
+            let cause = cause.downcast_ref::<tailscale::Error>();
+            assert_eq!(cause, Some(&tailscale::Error::NotConnected), "{host}");
+        }
+    }
+    server.device().await.unwrap().stop();
+    ends(calls).await;
+}
+
 #[test]
 fn listen_calls_wait_until_the_node_is_up() {
     // SAFETY: this is the only test of this program, and no other thread runs yet.
@@ -530,6 +587,7 @@ fn listen_calls_wait_until_the_node_is_up() {
         assert_eq!(registration(error), refused);
 
         stored_key(&answer).await;
+        dials_without_a_netmap(&answer).await;
         online_without_a_netmap(&answer).await;
 
         // The device stops.
