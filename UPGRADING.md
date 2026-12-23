@@ -16,3 +16,9 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - `Device::suggest_exit_node` suggests a node only if it offers both `0.0.0.0/0` and `::/0`. A node
   that offers only `0.0.0.0/0` is no longer suggested. You can still select it with
   `Device::set_exit_node`.
+
+### Serve and Funnel on one port
+
+- `Device::set_serve_config` returns an error for a port on which `Device::listen_funnel` listens in
+  the tailnet, and the other way round. Use another port, or set `funnel_only` for the Funnel
+  listener. A listener with `funnel_only` can share the port with Serve.

@@ -1,0 +1,1 @@
+* **funnel:** `Device::listen_funnel` (without `funnel_only`) and `Device::set_serve_config` now refuse a port already held by the other in both orders (re-checked after certificate issuance) so neither listener silently receives nothing. `funnel_only` continues to serve public ingress alongside Serve.

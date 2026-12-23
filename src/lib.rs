@@ -2655,6 +2655,19 @@ impl Device {
         &self,
         state: ts_control::ServeState,
     ) -> Result<ts_runtime::serve::ServeAcceptedReceiver, Error> {
+        self.set_serve_config_inner(state, std::future::ready(()), None)
+            .await
+    }
+
+    /// Inner implementation of [`set_serve_config`](Self::set_serve_config). `after_precheck` runs
+    /// between the pre-certificate Funnel conflict check and the certificate/bind phase (a no-op
+    /// in production; used by tests to exercise the post-certificate re-check window).
+    pub(crate) async fn set_serve_config_inner(
+        &self,
+        state: ts_control::ServeState,
+        after_precheck: impl std::future::Future<Output = ()>,
+        self_ipv4_override: Option<Ipv4Addr>,
+    ) -> Result<ts_runtime::serve::ServeAcceptedReceiver, Error> {
         fn refuse(e: ts_control::ServeConfigError) -> Error {
             tracing::warn!(error = %e, "refusing serve config");
             Error::Internal(InternalErrorKind::BadRequest)
@@ -2665,6 +2678,17 @@ impl Device {
         ts_control::validate_serve_config_update(&self.get_serve_config(), &state)
             .map_err(refuse)?;
         let plan = state.serve_plan().map_err(refuse)?;
+
+        // Refuse ports already held on the tailnet by a non-`funnel_only` Funnel listener, and the
+        // other way round in `listen_funnel`, so that neither listener silently receives nothing.
+        for &port in plan.keys() {
+            if self.funnel.has_tailnet_port(port) {
+                tracing::warn!(port, "refusing serve config: port already held by Funnel");
+                return Err(Error::Internal(InternalErrorKind::BadRequest));
+            }
+        }
+
+        after_precheck.await;
 
         // Fail-closed: build every TLS-terminating port's acceptor up-front via the ACME-aware cert
         // path. If any cert can't be issued, return before binding anything (no plaintext downgrade).
@@ -2696,19 +2720,47 @@ impl Device {
         }
 
         // The manager binds the OVERLAY netstack on this node's own tailnet IPv4.
-        let self_ipv4 = self.ipv4_addr().await?;
+        let self_ipv4 = match self_ipv4_override {
+            Some(ip) => ip,
+            None => self.ipv4_addr().await?,
+        };
         let channel = self.channel.clone();
+        let ports: Vec<u16> = resolved.keys().copied().collect();
 
-        let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
-        // Another `set_serve_config` may have stored a config while certificates were being
-        // issued; Go holds its lock across the whole update, so re-check against what is stored
-        // now, under the lock that the store happens under.
-        let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
-        ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
-        let mgr = slot.get_or_insert_with(|| {
-            ts_runtime::serve::ServeManager::new(channel, self_ipv4).with_whois(&self.runtime)
-        });
-        Ok(mgr.set(state, resolved))
+        loop {
+            let newly_closed = {
+                let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+                // Another `set_serve_config` may have stored a config while certificates were being
+                // issued; Go holds its lock across the whole update, so re-check against what is
+                // stored now, under the lock that the store happens under.
+                let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
+                ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
+                // Re-check after certificate issuance in case a Funnel listener claimed the port in
+                // the meantime.
+                for &port in &ports {
+                    if self.funnel.has_tailnet_port(port) {
+                        tracing::warn!(port, "refusing serve config: port already held by Funnel");
+                        return Err(Error::Internal(InternalErrorKind::BadRequest));
+                    }
+                }
+                // Drain any closed Funnel listeners on the target ports and await their tailnet
+                // socket teardown outside the lock before binding Serve so a just-dropped Funnel
+                // receiver cannot leave an overlay socket open long enough for Serve's bind to
+                // fail.
+                let newly_closed = self.funnel.take_closed(&ports);
+                if newly_closed.is_empty() {
+                    let mgr = slot.get_or_insert_with(|| {
+                        ts_runtime::serve::ServeManager::new(channel, self_ipv4)
+                            .with_whois(&self.runtime)
+                    });
+                    return Ok(mgr.set(state, resolved));
+                }
+                newly_closed
+            };
+            for closed in newly_closed {
+                closed.shutdown().await;
+            }
+        }
     }
 
     /// Expose a tailnet TLS service to the public internet via Tailscale Funnel (like `tsnet`'s
@@ -2806,6 +2858,21 @@ impl Device {
         opts: ts_control::FunnelOptions,
         acceptor: Option<TlsAcceptor>,
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        self.listen_funnel_on_inner(me, cfg, opts, acceptor, std::future::ready(()))
+            .await
+    }
+
+    /// Inner implementation of [`listen_funnel_on`](Self::listen_funnel_on). `after_reserve` runs
+    /// between reserving the Funnel port and binding the tailnet socket (a no-op in production;
+    /// used by tests to exercise the post-certificate Serve conflict re-check).
+    pub(crate) async fn listen_funnel_on_inner(
+        &self,
+        me: &NodeInfo,
+        cfg: &ts_control::ServeConfig,
+        opts: ts_control::FunnelOptions,
+        acceptor: Option<TlsAcceptor>,
+        after_reserve: impl std::future::Future<Output = ()>,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
         // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
         cfg.validate()?;
         if opts.funnel_only && self.runtime.tun_mode() && !self.runtime.serves_peerapi() {
@@ -2816,13 +2883,25 @@ impl Device {
         }
         ts_control::funnel_access(me, cfg.port)?;
 
+        // Refuse a port already configured in the stored Serve config when serving the tailnet
+        // (`!opts.funnel_only`), so that neither listener silently receives nothing. `funnel_only`
+        // serves only public ingress and does not bind the tailnet port.
+        if !opts.funnel_only && self.get_serve_config().has_tcp_port(cfg.port) {
+            return Err(ts_control::FunnelError::Listen {
+                port: cfg.port,
+                detail: "port already used by serve config".to_owned(),
+            });
+        }
+
         // Before the certificate: a refused call orders none.
-        let Some(reservation) = self.funnel.reserve(cfg.port) else {
+        let Some(reservation) = self.funnel.reserve_tailnet(cfg.port, !opts.funnel_only) else {
             return Err(ts_control::FunnelError::Listen {
                 port: cfg.port,
                 detail: "listener already open".to_owned(),
             });
         };
+
+        after_reserve.await;
 
         // Gate 2 (fail-closed): unless the caller brought an acceptor, obtain the node's `*.ts.net`
         // cert via the ACME-aware path and build a dynamically-renewing one. A cert failure surfaces
@@ -2842,6 +2921,14 @@ impl Device {
         let tailnet = (!opts.funnel_only).then(|| {
             let port = cfg.port;
             async move || {
+                // Re-check after certificate issuance in case a Serve config claimed the port
+                // while the certificate was being fetched.
+                if self.get_serve_config().has_tcp_port(port) {
+                    return Err(ts_control::FunnelError::Listen {
+                        port,
+                        detail: "port already used by serve config".to_owned(),
+                    });
+                }
                 let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
                 self.tcp_listen(any)
                     .await

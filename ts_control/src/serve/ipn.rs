@@ -360,6 +360,11 @@ impl ServeState {
         )
     }
 
+    /// Whether `port` is already configured by a background or foreground TCP serve handler.
+    pub fn has_tcp_port(&self, port: u16) -> bool {
+        self.find_tcp(port).is_some()
+    }
+
     /// The handler for `port`, preferring a foreground one (Go `ServeConfigView.FindTCP`).
     fn find_tcp(&self, port: u16) -> Option<&TcpPortHandler> {
         self.find_foreground_tcp(port)
