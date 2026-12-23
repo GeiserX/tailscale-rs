@@ -48,7 +48,7 @@ These are features that are currently implemented:
       `tcp_connect`, `dial`, `query_dns`, the loopback proxy, SSH and Serve. They share the tailnet
       addresses with the kernel, see [caveats](caveats.md)
     - The PeerAPI in TUN mode, with `peerapi_port` set: Taildrop, DNS for peers that use the node as
-      their exit node, and public Funnel connections
+      their exit node, public Funnel connections and the app connector
     - Tailscale Serve: `Proxy`, `Text`, `TcpForward`, plus HTTP `Path` (path-prefix mux) and
       `Redirect` (HTTP 3xx) handlers; all TLS-terminating targets are validated and dispatched
       fail-closed (unmatched path → 404, backend dial failure → drop)

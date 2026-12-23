@@ -124,7 +124,7 @@ cut with its eyes open. Items already tracked in
   `Config::relay_server_port`, off by default).
 - `feature/debugportmapper` — the debug CLI.
 - `feature/conn25` — conn25 app connectors *(roadmap)*. Of `appc` and `types/appctype`, the subnet-mode app
-  connector is ported for netstack mode (`ts_runtime/src/app_connector.rs`).
+  connector is ported (`ts_runtime/src/app_connector.rs`).
 - `drive`, `feature/drive` — Taildrive.
 - `ipn/ipnserver`, `cmd/tailscaled`, `cmd/tailscale` — the daemon and its CLI. This is an embedded
   library; status/WhoIs/id-token are typed methods on `Device` instead.

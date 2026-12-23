@@ -57,6 +57,8 @@ pub struct Node {
     routes: Vec<String>,
     /// Whether it may not open connections to its peers.
     jailed: bool,
+    /// The prefixes it offers to route, once it has told control.
+    offered: Vec<String>,
     /// What control lets it do, besides the defaults.
     caps: Value,
 }
@@ -67,6 +69,11 @@ impl Node {
         let prefix = format!("{ip}:");
         let mut all = self.endpoints.as_array().into_iter().flatten();
         all.any(|e| e.as_str().unwrap().starts_with(&prefix))
+    }
+
+    /// Whether the node offered to route `prefix` for others.
+    pub fn offers(&self, prefix: &str) -> bool {
+        self.offered.iter().any(|route| route == prefix)
     }
 
     pub fn ip(&self) -> Ipv4Addr {
@@ -367,6 +374,7 @@ impl State {
                 services: Value::Null,
                 home_derp: 0,
                 ipv6: Some(ipv6(id)),
+                offered: Vec::new(),
                 user: 1,
                 tags: Vec::new(),
                 routes: Vec::new(),
@@ -537,6 +545,10 @@ impl Inner {
             }
             if req["Hostinfo"]["Services"].is_array() {
                 node.services = req["Hostinfo"]["Services"].clone();
+            }
+            if let Some(offered) = req["Hostinfo"]["RoutableIPs"].as_array() {
+                let offered = offered.iter().map(|p| p.as_str().unwrap().to_owned());
+                node.offered = offered.collect();
             }
             if let Some(region) = req["Hostinfo"]["NetInfo"]["PreferredDERP"].as_u64() {
                 node.home_derp = region;
