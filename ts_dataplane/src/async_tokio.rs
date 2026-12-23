@@ -649,7 +649,7 @@ impl DataPlane {
             return false;
         };
         let copied = core.sync.copied_retries.get(&peer);
-        packets.retain(|p| Some(p) != copied);
+        packets.retain(|p| !copied.is_some_and(|c| c.contains(p)));
         if !packets.is_empty() {
             write_to_underlay(&core, [((derp, peer), packets)]).await;
         }
@@ -969,6 +969,20 @@ mod tests {
         assert_eq!(derp_rx.try_recv().unwrap(), (peer, vec![data]));
         assert!(dp.send_via_derp(peer, vec![retry(2)]).await);
         assert!(derp_rx.try_recv().is_err(), "an empty batch is not sent");
+
+        // Two on the way before the first comes back.
+        for n in 3..=4 {
+            assert_eq!(route(retry(n)).await.len(), 2);
+        }
+        for n in 3..=4 {
+            assert!(dp.send_via_derp(peer, vec![retry(n)]).await);
+        }
+        assert!(derp_rx.try_recv().is_err(), "both were copied");
+        for n in 5..20 {
+            route(retry(n)).await;
+        }
+        let kept = dp.inner().await.copied_retries[&peer].len();
+        assert_eq!(kept, crate::COPIED_RETRIES);
     }
 
     /// The dataplane keeps the last copied retry of a peer only while that peer has a DERP
