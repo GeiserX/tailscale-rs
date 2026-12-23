@@ -273,7 +273,8 @@ pub struct Config {
     /// keep today's behavior). If `p` is already taken at startup the bind **falls back to an
     /// ephemeral port** rather than failing bring-up (mirroring magicsock's rebind fallback): a port
     /// collision must not take the node down. A later [`Device::rebind`](crate::Device::rebind)
-    /// re-prefers whatever port is currently bound, so a successful pin carries across rebinds.
+    /// tries `p` first and then the port that is currently bound, so a successful pin carries across
+    /// rebinds, and a node that had to use another port gets `p` once it is free.
     /// While control's `randomize-client-port` attribute is on, the node uses a random port instead,
     /// as in Go.
     ///

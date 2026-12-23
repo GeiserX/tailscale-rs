@@ -59,17 +59,24 @@ pub fn rerun_with_env(name: &str, key: &str, value: &str) {
 
 /// A free UDP port below the ones that systems pick for port 0. A test can leave it and come back:
 /// no other program gets it in between.
+///
+/// # Panics
+///
+/// If no such port is free, or a socket cannot be opened.
 pub fn quiet_udp_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    loop {
+    for _ in 0..10_000 {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Another process of the same tests starts at another port.
         let port =
             20_000 + (std::process::id().wrapping_mul(97).wrapping_add(next) % 10_000) as u16;
-        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
-            return port;
+        match std::net::UdpSocket::bind(("0.0.0.0", port)) {
+            Ok(_) => return port,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("cannot bind UDP port {port}: {e}"),
         }
     }
+    panic!("no free UDP port")
 }
 
 /// A loopback address that refuses every TCP connect for as long as the returned guard lives.

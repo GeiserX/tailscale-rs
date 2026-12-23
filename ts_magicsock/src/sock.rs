@@ -278,30 +278,26 @@ async fn rebind_socket(
     want_v6: bool,
     reuse_port: bool,
 ) -> std::io::Result<UdpSocket> {
-    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-    let bind = |a| bind_underlay(a, reuse_port);
-
-    // IPv4-only default — byte-for-byte the historical family.
-    if !want_v6 {
-        let v4 = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-        for port in ports.into_iter().filter(|port| *port != 0) {
-            if let Ok(s) = bind(v4(port)).await {
-                return Ok(s);
-            }
-        }
-        // The ports are taken (or otherwise unbindable): fall back to an ephemeral port.
-        return bind(v4(0)).await;
-    }
-
-    // Dual-stack: try `[::]` on `ports`, then `[::]:0`, then the inert IPv4 fallback (a host with
-    // IPv6 disabled at the kernel) — mirroring `direct.rs::bind_underlay_addr`'s posture.
-    let v6 = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-    for port in ports.into_iter().filter(|port| *port != 0).chain([0]) {
-        if let Ok(s) = bind(v6(port)).await {
-            return Ok(s);
+    let mut last = std::io::ErrorKind::AddrNotAvailable.into();
+    for addr in rebind_addrs(ports, want_v6) {
+        match bind_underlay(addr, reuse_port).await {
+            Ok(socket) => return Ok(socket),
+            Err(e) => last = e,
         }
     }
-    bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await
+    Err(last)
+}
+
+/// What [`rebind_socket`] tries, in order. IPv4 comes after IPv6 for a host with IPv6 disabled in the
+/// kernel, with the same ports, as at the start.
+fn rebind_addrs(ports: [u16; 2], want_v6: bool) -> impl Iterator<Item = SocketAddr> {
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v6 = want_v6.then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    let families = v6.into_iter().chain([Ipv4Addr::UNSPECIFIED.into()]);
+    families.flat_map(move |ip| {
+        let wanted = ports.into_iter().filter(|port| *port != 0);
+        wanted.chain([0]).map(move |port| (ip, port).into())
+    })
 }
 
 /// Bind an underlay socket; with `reuse_port` (connected sockets enabled) it is created
@@ -14548,6 +14544,25 @@ mod tests {
     /// Go `SetPreferredPort`: the socket moves to the port asked for, `0` drops the current port,
     /// and a later rebind keeps what it finds. Also with connected sockets, where the old socket is
     /// still open while the new one binds.
+    /// A host without IPv6 gets the wanted port too, and IPv6 is never tried unless it is asked for.
+    #[test]
+    fn a_rebind_tries_the_ports_in_each_family() {
+        let addrs = |ports, v6| -> Vec<String> {
+            let addrs = super::rebind_addrs(ports, v6);
+            addrs.map(|addr| addr.to_string()).collect()
+        };
+        assert_eq!(addrs([7, 0], false), ["0.0.0.0:7", "0.0.0.0:0"]);
+        let both = [
+            "[::]:7",
+            "[::]:8",
+            "[::]:0",
+            "0.0.0.0:7",
+            "0.0.0.0:8",
+            "0.0.0.0:0",
+        ];
+        assert_eq!(addrs([7, 8], true), both);
+    }
+
     #[tokio::test]
     async fn rebind_to_port_moves_the_socket() {
         for connected_sockets in [false, cfg!(unix)] {

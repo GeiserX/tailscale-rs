@@ -118,6 +118,16 @@ impl PortmapHandle {
         }
     }
 
+    /// Both knobs of one netmap. A UPnP mapping is withdrawn with a request on the LAN, so a stop of
+    /// all requests comes before, and the end of such a stop after.
+    pub(crate) fn set_knobs(&self, upnp_disabled: bool, only_tcp_443: bool) {
+        if only_tcp_443 {
+            self.set_only_tcp_443(true);
+        }
+        self.set_upnp_disabled(upnp_disabled);
+        self.set_only_tcp_443(only_tcp_443);
+    }
+
     /// Control's `debug-disable-upnp`: on, a UPnP mapping is withdrawn and UPnP is no longer
     /// tried; off again, it is. Either way a new round looks for a mapping with what is left. Go
     /// reads the knob live, on each probe and create (`net/portmapper/portmapper.go:943`,
@@ -393,6 +403,8 @@ pub(crate) mod tests {
         close_budget_ms: AtomicUsize,
         /// What UPnP was set to, in order.
         upnp: std::sync::Mutex<Vec<bool>>,
+        /// The calls that switch something on or off, in order.
+        switches: std::sync::Mutex<Vec<&'static str>>,
     }
 
     /// A [`PortMapper`] that counts the driver's calls.
@@ -436,13 +448,16 @@ pub(crate) mod tests {
             self.inner.check_clock()
         }
         fn disable(&self, why: DisableReason) {
+            self.calls.switches.lock().unwrap().push("disable");
             self.inner.disable(why);
         }
         fn enable(&self) {
+            self.calls.switches.lock().unwrap().push("enable");
             self.inner.enable();
         }
         fn set_upnp_enabled(&self, enabled: bool) {
             self.calls.upnp.lock().unwrap().push(enabled);
+            self.calls.switches.lock().unwrap().push("upnp");
             self.inner.set_upnp_enabled(enabled);
         }
         fn expire_if_due(&self) -> bool {
@@ -769,6 +784,22 @@ pub(crate) mod tests {
             2,
             "exactly one replacement, excluding cleanup deletes"
         );
+        d.stop().await;
+        client.close(Duration::from_secs(1)).await;
+        router.shutdown().await;
+    }
+
+    /// Switching UPnP off can send a delete, so it comes after a stop of all requests in the same
+    /// netmap, and before the end of one.
+    #[tokio::test]
+    async fn a_stop_of_all_requests_comes_before_the_upnp_knob() {
+        let (router, client, ..) = harness_client(RouterOptions::default(), true).await;
+        let d = driver(Arc::new(client.clone()), false, never_restun).await;
+        let switches = || std::mem::take(&mut *d.calls.switches.lock().unwrap());
+        d.handle.set_knobs(true, true);
+        assert_eq!(switches(), ["disable", "upnp"]);
+        d.handle.set_knobs(false, false);
+        assert_eq!(switches(), ["upnp", "enable"]);
         d.stop().await;
         client.close(Duration::from_secs(1)).await;
         router.shutdown().await;
