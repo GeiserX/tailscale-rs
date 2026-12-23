@@ -47,6 +47,11 @@ impl TunEndpoints {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn addresses(&self) -> Vec<IpAddr> {
+        self.0.read().unwrap().addresses.clone()
+    }
+
     pub(crate) fn change(&self, endpoint: Endpoint, change: EndpointChange) {
         let open = &mut self.0.write().unwrap_or_else(PoisonError::into_inner).open;
         match change {

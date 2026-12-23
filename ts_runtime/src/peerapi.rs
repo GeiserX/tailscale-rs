@@ -145,6 +145,7 @@ impl Server {
             env.taildrop_store.clone(),
             env.funnel_ingress.clone(),
             self.app_connector,
+            env.peerapi_only_sources.clone(),
         );
         let actor = actor.downgrade();
         let shutdown = env.shutdown.clone();
@@ -208,10 +209,23 @@ async fn serve(
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: FunnelIngressSlot,
     app_connector: Option<Arc<crate::app_connector::AppConnector>>,
+    peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
 ) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
+    // An address stays for two of these, so for longer than a request can take. After a time in which
+    // the program stood still, only one tick is late.
+    let mut forget = tokio::time::interval(REQUEST_TIMEOUT);
+    forget.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let sources = peerapi_only_sources.clone();
+    let mut with_server = tokio::task::JoinSet::new();
+    with_server.spawn(async move {
+        loop {
+            forget.tick().await;
+            sources.forget_oldest();
+        }
+    });
 
     loop {
         let stream = match listener.accept().await {
@@ -239,6 +253,8 @@ async fn serve(
         let taildrop = taildrop.clone();
         let funnel_ingress = funnel_ingress.clone();
         let app_connector = app_connector.clone();
+        let peerapi_only_sources = peerapi_only_sources.clone();
+        let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(e) = timeout(
@@ -254,6 +270,8 @@ async fn serve(
                     taildrop,
                     &funnel_ingress,
                     app_connector.as_deref(),
+                    outside_lock,
+                    &peerapi_only_sources,
                 ),
             )
             .await
@@ -279,6 +297,8 @@ async fn route_conn(
     taildrop: Option<Arc<TaildropStore>>,
     funnel_ingress: &FunnelIngressSlot,
     app_connector: Option<&crate::app_connector::AppConnector>,
+    outside_lock: bool,
+    peerapi_only_sources: &ts_dataplane::PeerApiOnlySources,
 ) -> std::io::Result<()> {
     let (seed, header_end) = match read_headers(&mut stream).await? {
         Some(v) => v,
@@ -315,7 +335,23 @@ async fn route_conn(
     let method = req.method.unwrap_or("");
     let full_path = req.path.unwrap_or("");
 
-    match classify_route(method, full_path) {
+    let route = classify_route(method, full_path);
+
+    // A peer outside tailnet lock gets the greeting and, with the capability, Funnel ingress. Go
+    // refuses it Taildrop by its address (`feature/taildrop/peerapi.go:28-31`), and DNS unless it is
+    // of the same user (`ipn/ipnlocal/peerapi.go:757-765`). Which peer has an address can change
+    // under an open connection. So it is enough that such a peer had it when the connection was
+    // accepted, or that one has sent from it since.
+    let outside_lock = outside_lock || peerapi_only_sources.contains(stream.remote_addr().ip());
+    let open_to_all = matches!(
+        route,
+        Route::Root | Route::Ingress | Route::IngressMethodNotAllowed
+    );
+    if outside_lock && !open_to_all {
+        return write_status(&mut stream, "403 Forbidden").await;
+    }
+
+    match route {
         Route::TaildropGet { encoded_name } => {
             let src = stream.remote_addr();
             handle_taildrop_get(
@@ -2703,6 +2739,159 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(20), all)
             .await
             .expect("every hand-off is answered");
+    }
+
+    /// A connection from a peer outside tailnet lock gets the greeting and Funnel ingress, also when
+    /// the netmap here still gives its address to a peer that may do everything.
+    #[tokio::test]
+    async fn a_connection_from_outside_the_lock_gets_only_the_greeting_and_ingress() {
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        let (node, peer) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer]).await.unwrap();
+
+        let (root, store) = tmp_store();
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let grants = vec![cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            INGRESS_PEER_CAP,
+        )];
+        let filter =
+            crate::packetfilter::PacketFilterState(Arc::new(crate::key_handoff::tests::AllowAll));
+        let sources = ts_dataplane::PeerApiOnlySources::default();
+        let slot = FunnelIngressSlot::default();
+        let (sink, _on_443) = tokio::sync::mpsc::channel(10);
+        slot.lock()
+            .unwrap()
+            .insert("node.example:443".to_owned(), sink);
+        tasks.spawn(serve(
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(Arc::new(view)).1,
+            watch::channel(Some(filter)).1,
+            watch::channel(Arc::new(grants)).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            slot,
+            None,
+            sources.clone(),
+        ));
+
+        let connect = async |port| {
+            let (from, to) = (SocketAddr::new(peer, port), SocketAddr::new(node, 8080));
+            cli.tcp_connect(from, to).await.unwrap()
+        };
+        let ask = async |conn: &mut TcpStream, request: &str| {
+            let head = "Host: peer\r\nTailscale-Ingress-Target: node.example:443";
+            let request = format!("{request} HTTP/1.1\r\n{head}\r\nContent-Length: 0\r\n\r\n");
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let mut status = [0; 12];
+            conn.read_exact(&mut status).await.unwrap();
+            String::from_utf8(status[9..].to_vec()).unwrap()
+        };
+        let all = async {
+            let requests = [
+                ("GET /", "200", "200"),
+                ("POST /v0/ingress", "101", "101"),
+                ("GET /v0/ingress", "405", "405"),
+                ("PUT /v0/put/file", "200", "403"),
+                ("GET /v0/put/", "200", "403"),
+                ("POST /v0/put/file", "405", "403"),
+                ("GET /dns-query", "400", "403"),
+                ("GET /other", "404", "403"),
+            ];
+            let mut ports = 40000..;
+            // The server accepts in turn. Once it has answered a later connection, it has accepted all
+            // earlier ones.
+            let accepted = async |ports: &mut core::ops::RangeFrom<u16>| {
+                let mut later = connect(ports.next().unwrap()).await;
+                assert_eq!(ask(&mut later, "GET /").await, "200");
+            };
+            for (request, answer, _) in requests {
+                let mut conn = connect(ports.next().unwrap()).await;
+                assert_eq!(ask(&mut conn, request).await, answer, "{request}");
+            }
+
+            // The peer gets the address of a connection that is open already.
+            let mut taken_over = connect(ports.next().unwrap()).await;
+            accepted(&mut ports).await;
+            sources.add(peer);
+            assert_eq!(ask(&mut taken_over, "PUT /v0/put/file").await, "403");
+
+            for (request, _, answer) in requests {
+                let mut conn = connect(ports.next().unwrap()).await;
+                let got = ask(&mut conn, request).await;
+                assert_eq!(got, answer, "{request} from outside the lock");
+            }
+
+            // The peer opens a connection, and the address goes to another one before it asks.
+            let mut left_behind = connect(ports.next().unwrap()).await;
+            accepted(&mut ports).await;
+            for _ in 0..3 {
+                sources.forget_oldest();
+            }
+            assert_eq!(ask(&mut left_behind, "PUT /v0/put/file").await, "403");
+            let mut conn = connect(ports.next().unwrap()).await;
+            assert_eq!(ask(&mut conn, "PUT /v0/put/file").await, "200");
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The server lets the addresses be forgotten, but none before a request of that peer has timed
+    /// out. When the program stood still, for instance because the machine slept, that counts once.
+    #[tokio::test(start_paused = true)]
+    async fn the_server_forgets_an_address_only_after_every_request_from_it() {
+        use netstack::HasChannel;
+
+        let (mut stack, _pipe) = netstack::piped(Default::default());
+        let channel = stack.command_channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = stack.run_tokio().await;
+        });
+        let sources = ts_dataplane::PeerApiOnlySources::default();
+        let filter =
+            crate::packetfilter::PacketFilterState(Arc::new(ts_packetfilter::DropAllFilter));
+        tasks.spawn(serve(
+            channel.clone().into(),
+            bind(&channel, 8080).await.unwrap(),
+            watch::channel(Arc::new(view_with(true, &[]))).1,
+            watch::channel(Some(filter)).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            sources.clone(),
+        ));
+        let (asleep, peer) = (src("100.64.0.8").ip(), src("100.64.0.9").ip());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        sources.add(asleep);
+        tokio::time::advance(REQUEST_TIMEOUT * 10).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sources.add(peer);
+        tokio::time::sleep(REQUEST_TIMEOUT).await;
+        assert!(sources.contains(asleep));
+        tokio::time::sleep(REQUEST_TIMEOUT).await;
+        assert!(!sources.contains(asleep));
+        assert!(sources.contains(peer));
+        tokio::time::sleep(REQUEST_TIMEOUT).await;
+        assert!(!sources.contains(peer));
     }
 
     #[test]

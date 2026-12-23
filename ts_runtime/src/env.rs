@@ -493,6 +493,10 @@ pub struct Env {
     /// it; the IPN bus has it send the states to the watchers that ask.
     pub(crate) peer_states: crate::peer_state::PeerStates,
 
+    /// The addresses of peers outside tailnet lock that use the PeerAPI. The dataplane adds to it,
+    /// and the PeerAPI server reads it and lets it forget.
+    pub(crate) peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
+
     /// Raised by the direct underlay when a send to a peer it carries finds no trusted path: the
     /// peer's direct or peer-relay trust lapsed since the last route rebuild. The route updater
     /// rebuilds at once instead of at its next periodic tick, so the peer moves back to DERP
@@ -749,6 +753,7 @@ impl Env {
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
             peer_states: crate::peer_state::PeerStates::spawn(),
+            peerapi_only_sources: Default::default(),
             send_path_changed: Arc::default(),
             installed_routes: Arc::new(watch::Sender::default()),
             tracker_inputs: Arc::default(),
