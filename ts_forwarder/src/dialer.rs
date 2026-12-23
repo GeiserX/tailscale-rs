@@ -617,8 +617,10 @@ impl ProxyExitDialer {
 /// global unicast space), so everything else is refused. That covers `::1`, unique local addresses
 /// (`fc00::/7`, with the tailnet and the metadata services of the clouds), link-local, multicast
 /// and the forms that hold an IPv4 address. Where a packet ends up at an IPv4 address on the way
-/// ([`embedded_v4`]), that address must be allowed. This is stricter than Go, which removes only
-/// link-local, multicast and the tailnet (`ipn/ipnlocal/local.go:3788-3805`).
+/// ([`embedded_v4`]), that address must be allowed. Teredo (`2001::/32`, RFC 4380) is refused as a
+/// whole: it holds the IPv4 addresses of a server and of a client, and nothing uses it any more. This
+/// is stricter than Go, which removes only link-local, multicast and the tailnet
+/// (`ipn/ipnlocal/local.go:3788-3805`).
 fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
     match dst.ip() {
         IpAddr::V4(v4) => {
@@ -644,7 +646,10 @@ fn exit_dst_is_forbidden(dst: SocketAddr) -> bool {
         }
         IpAddr::V6(v6) => match embedded_v4(v6) {
             Some(v4) => exit_dst_is_forbidden(SocketAddr::new(v4.into(), dst.port())),
-            None => v6.segments()[0] & 0xe000 != 0x2000,
+            None => {
+                let is_teredo = v6.segments()[..2] == [0x2001, 0];
+                v6.segments()[0] & 0xe000 != 0x2000 || is_teredo
+            }
         },
     }
 }
@@ -1245,6 +1250,8 @@ mod tests {
         for ip in [
             "2606:4700:4700::1111",
             "2a00:1450::1",
+            "2001:1::1",
+            "2001:4860:4860::8888",
             "3fff:ffff::1",
             "64:ff9b::8.8.8.8",
             "2002:808:808::1",
@@ -1264,6 +1271,9 @@ mod tests {
             "2002:7f00:1::1",
             "2002:c0a8:101::1",
             "2002:6440:1::1",
+            // Teredo, with 127.0.0.1 and with 8.8.8.8 inside (each bit is inverted).
+            "2001:0:4136:e378:8000:63bf:80ff:fffe",
+            "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
             "1fff::1",
             "4000::1",
             "fc00::1",
