@@ -916,29 +916,13 @@ impl Config {
     /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
     /// [`ConfigError::AppConnectorUnsupported`] when [`peerapi_port`](Self::peerapi_port) is `None`:
     /// the App Connector learns from the DNS questions that peers send to the PeerAPI.
-    ///
-    /// On Windows, rejects an [`exit_node`](Self::exit_node) and
-    /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]: exit nodes and accepted
-    /// subnet routes are not supported in TUN mode on Windows yet.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.validate_on(cfg!(windows))
-    }
-
-    fn validate_on(&self, windows: bool) -> Result<(), ConfigError> {
         // An `http` or `https` URL always has a host.
         if !matches!(self.server_url.scheme(), "http" | "https") {
             return Err(ConfigError::ControlUrlUnsupported);
         }
         if self.advertise_app_connector && self.peerapi_port.is_none() {
             return Err(ConfigError::AppConnectorUnsupported);
-        }
-        if windows && matches!(self.transport_mode, TransportMode::Tun(_)) {
-            if self.exit_node.is_some() {
-                return Err(ConfigError::ExitNodeUnsupported);
-            }
-            if self.accept_routes {
-                return Err(ConfigError::AcceptRoutesUnsupported);
-            }
         }
         Ok(())
     }
@@ -1202,13 +1186,14 @@ pub enum ConfigError {
     )]
     AppConnectorUnsupported,
 
-    /// An exit node was selected for a TUN node on Windows, where exit nodes are not supported yet.
-    #[error("an exit node is not supported in TUN mode on Windows yet")]
+    /// Retained for API compatibility; Windows TUN mode now binds underlay sockets to the
+    /// default interface and allows exit nodes.
+    #[error("exit node is not supported in this configuration")]
     ExitNodeUnsupported,
 
-    /// `accept_routes = true` was set for a TUN node on Windows, where accepted subnet routes are
-    /// not supported yet.
-    #[error("accept_routes = true is not supported in TUN mode on Windows yet")]
+    /// Retained for API compatibility; Windows TUN mode now binds underlay sockets to the
+    /// default interface and allows `accept_routes = true`.
+    #[error("accept_routes = true is not supported in this configuration")]
     AcceptRoutesUnsupported,
 }
 
@@ -1910,34 +1895,19 @@ mod tests {
         }
     }
 
-    // Exit nodes and subnet routes are not supported in TUN mode on Windows yet. A start checks
-    // this before it turns a client secret into an auth key.
+    // Underlay sockets bind to the default interface on Windows (`ts_netns`), so exit nodes and
+    // subnet routes are allowed in TUN mode on all platforms.
     #[test]
-    fn validate_refuses_an_exit_node_and_subnet_routes_in_tun_mode_on_windows() {
+    fn validate_allows_exit_node_and_subnet_routes_in_tun_mode() {
         let tun = Config {
             transport_mode: TransportMode::Tun(TunConfig {
                 name: None,
                 mtu: None,
             }),
+            exit_node: Some("100.64.0.9".parse().unwrap()),
+            accept_routes: true,
             ..Default::default()
         };
-        let exit = |config: &Config| Config {
-            exit_node: Some("100.64.0.9".parse().unwrap()),
-            ..config.clone()
-        };
-        let subnets = |config: &Config| Config {
-            accept_routes: true,
-            ..config.clone()
-        };
-        assert_eq!(tun.validate_on(true), Ok(()));
-        let result = exit(&tun).validate_on(true);
-        assert_eq!(result, Err(ConfigError::ExitNodeUnsupported));
-        let result = subnets(&tun).validate_on(true);
-        assert_eq!(result, Err(ConfigError::AcceptRoutesUnsupported));
-        // Neither a netstack node nor another system has the limit.
-        let netstack = Config::default();
-        assert_eq!(subnets(&exit(&netstack)).validate_on(true), Ok(()));
-        assert_eq!(subnets(&exit(&tun)).validate_on(false), Ok(()));
-        assert_eq!(subnets(&tun).validate().is_err(), cfg!(windows));
+        assert_eq!(tun.validate(), Ok(()));
     }
 }
