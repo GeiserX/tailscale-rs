@@ -320,6 +320,7 @@ impl Rig {
                 dataplane: dataplane.clone(),
                 registered: Some((registered.0, registered.1, registered.2, setup.hold)),
                 key_tx: watch::Sender::new(ts_keys::PersistState::from(&*env.keys)),
+                key_held: watch::Sender::new(None),
                 health: health.clone(),
             },
             kameo::mailbox::unbounded(),

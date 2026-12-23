@@ -305,13 +305,10 @@ pub struct Device {
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
     /// ingress sink stay alive until the receiver closes or the `Device` drops. Empty until the first `listen_funnel`.
     funnel: ts_runtime::funnel::FunnelSlot,
-    /// Whether the node key was stored before this device started. The engine itself
+    /// Whether an earlier run stored the node key after control accepted it. The engine itself
     /// always has a key, so only [`tsnet::Server`], which loads it, can tell.
     #[cfg(feature = "tsnet")]
     stored_node_key: bool,
-    /// Whether control took a [`Device::logout`].
-    #[cfg(feature = "tsnet")]
-    logged_out: std::sync::atomic::AtomicBool,
 }
 
 /// Map a [`ts_runtime::taildrop::TaildropError`] to the device-facing [`Error`]. `Error` is a
@@ -518,8 +515,6 @@ impl Device {
             funnel: Default::default(),
             #[cfg(feature = "tsnet")]
             stored_node_key: false,
-            #[cfg(feature = "tsnet")]
-            logged_out: Default::default(),
         })
     }
 
@@ -1871,13 +1866,7 @@ impl Device {
     /// rotate the on-disk node key — re-registering with the same key (a fresh
     /// [`Device::new`]) is the re-login path.
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
-        self.runtime.logout().await?;
-        // Go deletes the profile, and the key with it, once control took the logout
-        // (`ipn/ipnlocal/local.go:7531-7540`).
-        #[cfg(feature = "tsnet")]
-        self.logged_out
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
+        self.runtime.logout().await
     }
 
     /// Snapshot this node's client metrics in Prometheus text exposition format.

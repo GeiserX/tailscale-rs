@@ -206,6 +206,10 @@ pub struct Params {
     /// never written, so every sender is runner-owned and the cell closes with the runner.
     pub(crate) key_tx: watch::Sender<ts_keys::PersistState>,
 
+    /// Sender for the cell that says whether this node has a node key, as Go counts one
+    /// ([`Runtime::watch_node_key_held`](crate::Runtime::watch_node_key_held)).
+    pub(crate) key_held: watch::Sender<Option<NodeKeyHeld>>,
+
     /// Sender for the TKA enforcement-authority cell the peer tracker reads (Go
     /// `tkaFilterNetmapLocked`). Created in [`Runtime::spawn`](crate::Runtime) and threaded into BOTH
     /// the peer tracker (the `Receiver`) and this runner (the `Sender`), so the runner is the sole
@@ -1749,7 +1753,15 @@ mod msg_impl {
                 {
                     LogoutStep::Submitted(done) => {
                         self.enter_epoch().await;
-                        tokio::spawn(async move { replier.send(done.await) });
+                        let (held, epoch) = (self.params.key_held.clone(), self.backend.epoch());
+                        // The caller may stop waiting; the logout goes on without it.
+                        tokio::spawn(async move {
+                            let result = done.await;
+                            if result.is_ok() {
+                                NodeKeyHeld::deleted(&held, epoch);
+                            }
+                            replier.send(result);
+                        });
                     }
                     LogoutStep::Busy => {
                         // Nothing changed; the caller may try again.
@@ -1767,8 +1779,13 @@ mod msg_impl {
                         self.enter_epoch().await;
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
+                        let (held, epoch) = (self.params.key_held.clone(), self.backend.epoch());
                         self.spawn_until_shutdown(async move {
-                            replier.send(ts_control::logout(&config, &keys).await);
+                            let result = ts_control::logout(&config, &keys).await;
+                            if result.is_ok() {
+                                NodeKeyHeld::deleted(&held, epoch);
+                            }
+                            replier.send(result);
                         });
                     }
                 }
@@ -3063,6 +3080,40 @@ fn forward_control_time(
     });
 }
 
+/// What control last said about this node's key: a netmap for a logged-in node stores it (Go
+/// `Status.Persist`, `control/controlclient/auto.go:730-744`, `ipn/ipnlocal/local.go:2039-2044`),
+/// and an acknowledged logout deletes it with its profile (`local.go:7531-7540`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeKeyHeld {
+    epoch: Epoch,
+    held: bool,
+}
+
+impl NodeKeyHeld {
+    /// Whether the node has the key.
+    pub fn held(self) -> bool {
+        self.held
+    }
+
+    /// Control sent a netmap for the key in `epoch`.
+    fn stored(cell: &watch::Sender<Option<Self>>, epoch: Epoch) {
+        let now = Some(Self { epoch, held: true });
+        cell.send_if_modified(|last| std::mem::replace(last, now) != now);
+    }
+
+    /// Control acknowledged the logout that began `epoch`. A login after that logout may have
+    /// stored a key before this is written, and that key stays.
+    fn deleted(cell: &watch::Sender<Option<Self>>, epoch: Epoch) {
+        cell.send_if_modified(|last| {
+            let newer = last.is_some_and(|last| last.epoch >= epoch);
+            if !newer {
+                *last = Some(Self { epoch, held: false });
+            }
+            !newer
+        });
+    }
+}
+
 impl ControlRunner {
     /// Go `Logout`'s effect here, after [`Backend::logout`] moved to a new epoch with no login
     /// goal: every status, sideband value and TKA sync the client started before it is dropped on
@@ -3399,6 +3450,9 @@ impl Message<Status> for ControlRunner {
         // Sample map-poll liveness and backpressure solely from the live `ControlHandle` so a
         // queued `Status` from an earlier disconnect can never overwrite a resumed map poll.
         self.params.health.sync_control();
+        if st.persist.is_some() {
+            NodeKeyHeld::stored(&self.params.key_held, self.backend.epoch());
+        }
         if let Some(auth) = &st.auth {
             if self.backend.registering() {
                 self.on_first_auth(auth.kind.clone()).await;
@@ -4345,6 +4399,30 @@ mod publish_authority_change_tests {
         assert!(enforced.borrow().is_some(), "the chain is enforced");
         publish_authority_change(None, &cell, AuthorityChange::Disable).await;
         assert!(enforced.borrow().is_none(), "the lock is off");
+    }
+}
+
+#[cfg(test)]
+mod node_key_held_tests {
+    use super::*;
+
+    /// A logout is acknowledged on a task of its own, so a login after it can store a key first.
+    /// The late answer must not delete that key; the next logout's does.
+    #[test]
+    fn a_late_logout_answer_leaves_the_key_of_the_next_login() {
+        let cell = watch::Sender::new(None);
+        let held = || cell.borrow().map(NodeKeyHeld::held);
+        let first = Epoch::initial();
+        let (second, third) = (first.next(), first.next().next());
+        NodeKeyHeld::stored(&cell, first);
+        assert_eq!(held(), Some(true));
+        NodeKeyHeld::deleted(&cell, second);
+        assert_eq!(held(), Some(false));
+        NodeKeyHeld::stored(&cell, second);
+        NodeKeyHeld::deleted(&cell, second);
+        assert_eq!(held(), Some(true), "the key of the next login");
+        NodeKeyHeld::deleted(&cell, third);
+        assert_eq!(held(), Some(false));
     }
 }
 
@@ -8263,6 +8341,7 @@ pub(crate) mod status_handoff_tests {
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
@@ -8367,6 +8446,7 @@ pub(crate) mod status_handoff_tests {
                 multiderp: stack.multiderp.clone(),
                 dataplane: stack.dataplane.clone(),
                 health: health.clone(),
+                key_held: watch::Sender::new(None),
                 registered: None,
             },
             kameo::mailbox::unbounded(),
@@ -8441,6 +8521,7 @@ pub(crate) mod status_handoff_tests {
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),
@@ -8504,6 +8585,7 @@ pub(crate) mod status_handoff_tests {
                 env: stack.env.clone(),
                 state_tx,
                 key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
                 tka_authority: watch::Sender::new(None),
                 home_region: watch::Sender::new(None),
                 control_time: watch::Sender::new(None),

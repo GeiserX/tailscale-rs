@@ -99,7 +99,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak, atomic::Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -108,6 +108,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
 use ts_keys::PersistState;
+use ts_runtime::control_runner::NodeKeyHeld;
 
 use crate::config::Config;
 use crate::netstack;
@@ -932,17 +933,56 @@ impl KeyDest {
         .map_err(Error::Store)
     }
 
-    /// Write `state` in the format the boot path reads from this destination.
-    async fn write(&self, state: PersistState) -> Result<(), Error> {
+    /// Whether the identity stored here is one control accepted and no logout deleted. An identity
+    /// file exists from the first start on, so its existence does not say so. One that an earlier
+    /// version wrote does not say either way: it counts from its next netmap on.
+    fn node_key_held(&self) -> Result<bool, Error> {
+        /// Beside the keys, in both formats of [`KeyDest::write`].
+        #[derive(serde::Deserialize)]
+        struct Held {
+            #[serde(default)]
+            node_key_held: bool,
+        }
+        let bytes = match self {
+            KeyDest::File(path, _) => match std::fs::read(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                read => read.map(Some),
+            },
+            KeyDest::Store(store, _) => store.read_state(STATE_KEY),
+        }
+        .map_err(Error::Store)?;
+        // The load of the keys judges a file that does not parse.
+        Ok(bytes
+            .and_then(|bytes| serde_json::from_slice::<Held>(&bytes).ok())
+            .is_some_and(|held| held.node_key_held))
+    }
+
+    /// Write `state` in the format the boot path reads from this destination, with whether the node
+    /// key counts as held. The keys stay after a logout, to log in again with.
+    async fn write(&self, state: PersistState, node_key_held: bool) -> Result<(), Error> {
         match self {
             KeyDest::File(path, lease) => {
                 lease
                     .clone()
-                    .file_io(crate::config::save_key_file(path.clone(), state))
+                    .file_io(crate::config::save_key_file_held(
+                        path.clone(),
+                        state,
+                        node_key_held,
+                    ))
                     .await
             }
             KeyDest::Store(store, lease) => {
-                let bytes = serde_json::to_vec(&state).map_err(Error::State)?;
+                #[derive(serde::Serialize)]
+                struct Blob {
+                    #[serde(flatten)]
+                    keys: PersistState,
+                    node_key_held: bool,
+                }
+                let blob = Blob {
+                    keys: state,
+                    node_key_held,
+                };
+                let bytes = serde_json::to_vec(&blob).map_err(Error::State)?;
                 let store = store.clone();
                 let lease = lease.clone();
                 tokio::task::spawn_blocking(move || {
@@ -957,17 +997,45 @@ impl KeyDest {
         }
     }
 
-    /// Commit each value of `keys` until its sender is gone, then the last unseen one. One task, so
-    /// an older value never lands after a newer one; a failed write is logged and the next value
-    /// retries, as Go only logs a failed `SetPrefs`.
+    /// Commit each value of `keys` and of `held` until their senders are gone, then the last unseen
+    /// ones. `stored` is what the destination says until `held` has a value. One task, so an older
+    /// value never lands after a newer one; a failed write is logged and the next value retries, as
+    /// Go only logs a failed `SetPrefs`.
     fn spawn_writer(
         self,
         mut keys: tokio::sync::watch::Receiver<PersistState>,
+        mut held: tokio::sync::watch::Receiver<Option<NodeKeyHeld>>,
+        mut stored: bool,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            while keys.changed().await.is_ok() {
+            let (mut keys_open, mut held_open) = (true, true);
+            let mut unsaved = false;
+            while keys_open || held_open {
+                let open = tokio::select! {
+                    changed = keys.changed(), if keys_open => {
+                        keys_open = changed.is_ok();
+                        unsaved |= keys_open;
+                        keys_open
+                    }
+                    changed = held.changed(), if held_open => {
+                        held_open = changed.is_ok();
+                        held_open
+                    }
+                };
+                if !open {
+                    continue;
+                }
+                let now = held.borrow_and_update().map_or(stored, NodeKeyHeld::held);
+                if !unsaved && now == stored {
+                    continue;
+                }
                 let state = keys.borrow_and_update().clone();
-                if let Err(e) = self.write(state).await {
+                let written = self.write(state, now).await;
+                unsaved = written.is_err();
+                if written.is_ok() {
+                    stored = now;
+                }
+                if let Err(e) = written {
                     // The kind only: a custom store's error text is its own and could carry the value.
                     let kind = if let Error::Store(io) = &e {
                         Some(io.kind())
@@ -1271,6 +1339,7 @@ impl Server {
         }
         let dest = self.key_dest_in(root.as_deref())?;
         let stored = dest.as_ref().map(KeyDest::holds_identity).transpose()? == Some(true);
+        let held = dest.as_ref().map(KeyDest::node_key_held).transpose()? == Some(true);
         let (mut config, dest) = self
             .build_config_at_with_env(dest, root.as_deref(), crate::config::non_empty_env)
             .await?;
@@ -1286,7 +1355,8 @@ impl Server {
         config.c2n_local_api = Some(c2n_local_api.clone());
 
         let mut device = Device::new(&config, self.device_auth_key()).await?;
-        device.stored_node_key = stored;
+        // A hook that replaced the identity left the stored one, and what it says, behind.
+        device.stored_node_key = held && dest.is_some();
         let device = Arc::new(device);
         c2n_local_api.attach(&device);
         if let Some(dest) = dest {
@@ -1295,7 +1365,11 @@ impl Server {
                 *self.forced_login.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ForcedLogin::spawn(&device));
             }
-            let writer = dest.spawn_writer(device.watch_key_state());
+            let writer = dest.spawn_writer(
+                device.watch_key_state(),
+                device.runtime.watch_node_key_held(),
+                held,
+            );
             *self.key_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         }
         Ok(device)
@@ -1796,7 +1870,8 @@ impl Server {
     /// shut down and the writer handled the latest identity the device published: intermediate
     /// rotations may have been coalesced, and a write that failed was only logged. On `false` a write
     /// still pending may finish later. The writer keeps the identity reserved until it drains
-    /// (see [`Server::start`]). Logout publishes no key, but an earlier write can still finish.
+    /// (see [`Server::start`]). A logout keeps the
+    /// stored keys and only marks the node key as no longer held.
     pub async fn close(self, timeout: Option<Duration>) -> bool {
         // Abort the SOCKS5 + LocalAPI accept loops (and drop their `Weak` device refs) before
         // reclaiming the device by value.
@@ -2047,7 +2122,11 @@ fn device_status_fn(weak: Weak<Device>) -> localapi::StatusFn {
                     .status()
                     .await
                     .map(|s| {
-                        ipnstate::status_json(&s, dev.stored_node_key, dev.logged_out.load(Relaxed))
+                        let held = *dev.runtime.watch_node_key_held().borrow();
+                        ipnstate::status_json(
+                            &s,
+                            held.map_or(dev.stored_node_key, NodeKeyHeld::held),
+                        )
                     })
                     .map_err(|e| e.to_string()),
                 None => Err("device has shut down".to_string()),
@@ -4179,6 +4258,45 @@ mod key_commit_tests {
         state
     }
 
+    /// A run in which control said nothing about the node key.
+    fn unheld() -> watch::Receiver<Option<NodeKeyHeld>> {
+        watch::channel(None).1
+    }
+
+    /// An identity is stored from the first start on, so what says that control accepted its key is
+    /// kept beside it, in the file and in a custom store alike. A write of other keys keeps it, and
+    /// the keys load as before.
+    #[tokio::test]
+    async fn the_stored_identity_says_whether_its_node_key_is_held() {
+        let dir = scratch("held");
+        let mut in_dir = Server::new();
+        in_dir.dir = Some(dir.clone());
+        let in_store = server_on(&Arc::new(RecordingStore::default()));
+        for srv in [in_dir, in_store] {
+            let boot = srv.build_config().await.unwrap().key_state;
+            let held = || srv.key_dest().unwrap().unwrap().node_key_held().unwrap();
+            assert!(!held(), "a new identity");
+            for now in [true, false] {
+                let dest = srv.key_dest().unwrap().unwrap();
+                dest.write(boot.clone(), now).await.unwrap();
+                drop(dest);
+                assert_eq!(held(), now);
+
+                let k2 = NodeKeyPair::new();
+                let (tx, rx) = watch::channel(boot.clone());
+                let dest = srv.key_dest().unwrap().unwrap();
+                let writer = dest.spawn_writer(rx, unheld(), now);
+                tx.send_replace(rotated(&boot, &k2));
+                drop(tx);
+                writer.await.unwrap();
+                assert_eq!(held(), now, "after a rotation");
+                let again = srv.build_config().await.unwrap().key_state;
+                assert_eq!(again.node_key.public_key(), k2.public);
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn server_on(store: &Arc<RecordingStore>) -> Server {
         let mut srv = Server::new();
         let store: Arc<dyn StateStore> = store.clone();
@@ -4243,7 +4361,11 @@ mod key_commit_tests {
         );
 
         let (tx, rx) = watch::channel(boot);
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         drop(tx);
         writer.await.unwrap();
         assert_eq!(store.attempts().len(), 1, "nothing was published");
@@ -4261,11 +4383,11 @@ mod key_commit_tests {
 
         let (tx, untouched) = watch::channel(boot.clone());
         tx.send_replace(rotated(&boot, &k2));
-        let writer = srv
-            .key_dest()
-            .unwrap()
-            .unwrap()
-            .spawn_writer(untouched.clone());
+        let writer =
+            srv.key_dest()
+                .unwrap()
+                .unwrap()
+                .spawn_writer(untouched.clone(), unheld(), false);
         drop(tx);
         writer.await.unwrap();
 
@@ -4292,7 +4414,11 @@ mod key_commit_tests {
         let k2 = NodeKeyPair::new();
 
         let (tx, rx) = watch::channel(boot.clone());
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         tx.send_replace(rotated(&boot, &k2));
         drop(tx);
         writer.await.unwrap();
@@ -4340,7 +4466,11 @@ mod key_commit_tests {
         let (tx, rx) = watch::channel(boot.clone());
         tx.send_replace(rotated(&boot, &k2));
         tx.send_replace(rotated(&boot, &k3));
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         drop(tx);
         writer.await.unwrap();
         assert_eq!(store.attempts()[1..], [k3.public]);
@@ -4356,7 +4486,11 @@ mod key_commit_tests {
         let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
         store.fail.store(1, Ordering::SeqCst);
         let (tx, rx) = watch::channel(boot.clone());
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         tx.send_replace(rotated(&boot, &k2));
         until("the failed K2 attempt", || store.attempts().len() == 2).await;
         let saved = store.read_state(STATE_KEY).unwrap().unwrap();
@@ -4398,7 +4532,11 @@ mod key_commit_tests {
     /// A server with no device and a writer on `rx`, as `build_and_start` leaves one.
     fn closing(store: &Arc<RecordingStore>, rx: watch::Receiver<PersistState>) -> Server {
         let srv = server_on(store);
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         *srv.key_writer.lock().unwrap() = Some(writer);
         srv
     }
@@ -4491,7 +4629,11 @@ mod key_commit_tests {
         let restart = replacement.build_config().await.unwrap().key_state;
         assert_eq!(restart.node_key.public_key(), k2.public);
         let (tx, rx) = watch::channel(restart.clone());
-        let writer = replacement.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = replacement
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         tx.send_replace(rotated(&restart, &k3));
         drop(tx);
         writer.await.unwrap();
@@ -4507,7 +4649,11 @@ mod key_commit_tests {
         let (release, gate) = std::sync::mpsc::channel();
         *store.gate.lock().unwrap() = Some(gate);
         let (tx, rx) = watch::channel(boot.clone());
-        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(rx, unheld(), false);
         tx.send_replace(rotated(&boot, &NodeKeyPair::new()));
         until("the blocked write", || {
             store.entered.load(Ordering::SeqCst) == 2
@@ -5178,7 +5324,11 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             );
             let boot = cfg.key_state;
             let (tx, rx) = watch::channel(boot.clone());
-            let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+            let writer = srv
+                .key_dest()
+                .unwrap()
+                .unwrap()
+                .spawn_writer(rx, unheld(), false);
             std::env::set_current_dir(&later).unwrap();
             let k2 = NodeKeyPair::new();
             tx.send_replace(rotated(&boot, &k2));

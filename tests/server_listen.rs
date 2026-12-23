@@ -337,9 +337,10 @@ fn registration(error: Error) -> RegistrationError {
     }
 }
 
-/// `HaveNodeKey` of the LocalAPI status: a node that starts on a stored key has it before control
-/// answers, a new node once control accepts it, and no node after a logout (Go
-/// `ipn/ipnlocal/local.go:1570,7230-7235`).
+/// `HaveNodeKey` of the LocalAPI status: a node has a key once control has sent it a netmap, also
+/// after a restart and before control answers then, and has none after a logout, also after a
+/// restart (Go `ipn/ipnlocal/local.go:1570,2039-2044,7230-7235,7531-7540`). The identity file is
+/// there from the first start on and says nothing about it.
 async fn stored_key(answer: &watch::Sender<Answer>) {
     let dir = std::env::temp_dir().join(format!("ts-rs-have-key-{}", std::process::id()));
     let start = async |now: Answer| {
@@ -363,16 +364,62 @@ async fn stored_key(answer: &watch::Sender<Answer>) {
     assert!(!has_key(&server).await, "a new node");
     server.close(None).await;
 
+    let log_in = async |server: &Server| {
+        answer.send_replace(Answer::Accept);
+        let ips = tokio::time::timeout(Duration::from_secs(10), server.tailscale_ips()).await;
+        ips.expect("a netmap comes").unwrap();
+        assert!(has_key(server).await, "a netmap came");
+    };
+
     let server = start(Answer::LoginUrl).await;
     reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
-    assert!(has_key(&server).await, "a stored key, before the login");
-    answer.send_replace(Answer::Accept);
+    assert!(!has_key(&server).await, "no login so far");
+    answer.send_replace(Answer::Login);
     reaches(&server, |state| *state == DeviceState::Running).await;
-    let ips = tokio::time::timeout(Duration::from_secs(10), server.tailscale_ips()).await;
-    ips.expect("a netmap comes").unwrap();
-    assert!(has_key(&server).await);
+    assert!(!has_key(&server).await, "no netmap so far");
+    log_in(&server).await;
+    server.close(None).await;
+
+    let server = start(Answer::Silence).await;
+    assert!(has_key(&server).await, "the key of the last run");
+    log_in(&server).await;
     server.logout().await.expect("control takes the logout");
     assert!(!has_key(&server).await, "after the logout");
+    server.close(None).await;
+
+    let server = start(Answer::Silence).await;
+    assert!(!has_key(&server).await, "the last run logged out");
+    log_in(&server).await;
+    // The caller gives up before control answers; the logout goes on.
+    answer.send_replace(Answer::Silence);
+    let gave_up = tokio::time::timeout(Duration::from_millis(200), server.logout()).await;
+    assert!(gave_up.is_err(), "control does not answer");
+    assert!(has_key(&server).await, "control did not take the logout");
+    answer.send_replace(Answer::Accept);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while has_key(&server).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("control took the logout");
+    server.close(None).await;
+
+    let server = start(Answer::Silence).await;
+    assert!(!has_key(&server).await, "the last run logged out");
+    server.close(None).await;
+
+    // Another identity from the hook: what the file says is about the one it replaced.
+    let server = start(Answer::Silence).await;
+    log_in(&server).await;
+    server.close(None).await;
+    let mut server = start(Answer::Silence).await;
+    server.configure(|config| {
+        config.allow_http_key_fetch = true;
+        config.disable_port_mapper = true;
+        config.key_state = Default::default();
+    });
+    assert!(!has_key(&server).await, "a key that was never stored");
     server.close(None).await;
     std::fs::remove_dir_all(dir).unwrap();
 }

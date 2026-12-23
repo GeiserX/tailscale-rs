@@ -710,6 +710,7 @@ async fn load_key_file_guarded(
             #[allow(deprecated)]
             KeyFile::Old(old) => Some(KeyFile::New(KeyFileNew {
                 key_state: PersistState::from(&old.key_state),
+                node_key_held: false,
             })),
             _ => None,
         },
@@ -751,6 +752,7 @@ impl serde::Serialize for KeyFile {
     {
         KeyFileNew {
             key_state: self.key_state(),
+            node_key_held: false,
         }
         .serialize(serializer)
     }
@@ -759,6 +761,8 @@ impl serde::Serialize for KeyFile {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 struct KeyFileNew {
     key_state: PersistState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    node_key_held: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -1381,7 +1385,21 @@ pub async fn save_key_file(
     path: impl AsRef<Path>,
     key_state: PersistState,
 ) -> Result<(), crate::Error> {
-    try_write(path, &KeyFileNew { key_state }).await
+    save_key_file_held(path, key_state, false).await
+}
+
+/// [`save_key_file`], with whether control accepted the node key and no logout deleted it since.
+/// `tsnet::Server` reads that back; whoever writes the file without it makes no claim.
+pub(crate) async fn save_key_file_held(
+    path: impl AsRef<Path>,
+    key_state: PersistState,
+    node_key_held: bool,
+) -> Result<(), crate::Error> {
+    let file = KeyFileNew {
+        key_state,
+        node_key_held,
+    };
+    try_write(path, &file).await
 }
 
 async fn try_write(
@@ -1498,7 +1516,10 @@ impl KeyFileLease {
     pub async fn save(&self, key_state: PersistState) -> Result<(), crate::Error> {
         try_write_guarded(
             &self.guard.path,
-            &KeyFileNew { key_state },
+            &KeyFileNew {
+                key_state,
+                node_key_held: false,
+            },
             Some(self.guard.clone()),
         )
         .await
