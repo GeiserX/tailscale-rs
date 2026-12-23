@@ -41,6 +41,22 @@ pub fn auth_key() -> Option<String> {
     std::env::var("TS_RS_TEST_AUTHKEY").ok()
 }
 
+/// Run the test `name` of this binary again in a process that has the environment variable `key`, and
+/// panic unless it passes there. The variables of this process belong to all its tests.
+pub fn rerun_with_env(name: &str, key: &str, value: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(key, value)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A name that matches no test passes too.
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "with {key}={value}:\n{text}"
+    );
+}
+
 /// A free UDP port below the ones that systems pick for port 0. A test can leave it and come back:
 /// no other program gets it in between.
 pub fn quiet_udp_port() -> u16 {
