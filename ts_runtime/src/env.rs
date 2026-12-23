@@ -349,6 +349,10 @@ pub struct Env {
     /// while the mutation capability stays narrowed to the runtime. See [`ForwarderConfig::exit_node`].
     pub exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
 
+    /// Counts how often an exit node was selected while none was. All selections up to the next
+    /// clear share one number. It changes before `exit_node_rx` does, so read it after that cell.
+    pub(crate) exit_node_run: Arc<core::sync::atomic::AtomicU64>,
+
     /// Whether local LAN subnets remain accessible directly when an exit node is configured
     /// (`ExitNodeAllowLANAccess`, Go `ipn/ipnlocal/local.go:6978-6997`). Re-read live by
     /// `TunActor` on every host-route apply.
@@ -722,6 +726,7 @@ impl Env {
             accept_routes_rx,
             accept_dns_rx,
             exit_node_rx,
+            exit_node_run: Default::default(),
             exit_node_allow_lan_access_rx,
             linux_netfilter_rx,
             forward_routes: Arc::new(forward_routes),

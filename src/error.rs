@@ -124,6 +124,8 @@ pub enum InternalErrorKind {
     AlreadyExists,
     /// An underlying I/O error (e.g. a Taildrop filesystem operation failed).
     Io,
+    /// Host routes could not be installed on the TUN interface.
+    HostRoutesFailed,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -154,6 +156,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::NotFound => write!(f, "resource not found"),
             InternalErrorKind::AlreadyExists => write!(f, "resource already exists"),
             InternalErrorKind::Io => write!(f, "I/O error"),
+            InternalErrorKind::HostRoutesFailed => write!(f, "host routes could not be installed"),
         }
     }
 }
@@ -204,6 +207,9 @@ impl From<ts_runtime::Error> for Error {
             }
             ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
             ts_runtime::ErrorKind::InvalidConfig(err) => Error::InvalidConfig(err),
+            ts_runtime::ErrorKind::HostRoutesFailed => {
+                Error::Internal(InternalErrorKind::HostRoutesFailed)
+            }
         }
     }
 }
