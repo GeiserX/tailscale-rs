@@ -438,6 +438,10 @@ impl kameo::Actor for ControlRunner {
         let tasks = vec![
             spawn_status_pump(statuses, slf.downgrade()),
             watch_unlock(params.tka_authority.subscribe(), slf.downgrade()),
+            report_firewall_mode(
+                params.env.firewall_mode.subscribe(),
+                client.handle().clone(),
+            ),
             spawn_sideband_reader(
                 sideband,
                 epoch_rx,
@@ -3608,6 +3612,9 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
 
     async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
         let measurements = msg.measurement.as_ref().clone();
+        if let Some(ipv6) = msg.ipv6 {
+            self.client.handle().set_ipv6(ipv6);
+        }
 
         // Record this cycle into the rolling history and evict reports older than the smoothing
         // window, then compute each region's `bestRecent` (5-min min). `Instant::now()` is the
@@ -3799,6 +3806,23 @@ pub(crate) fn wire_endpoints(eps: &[ts_magicsock::SelfEndpoint]) -> Vec<Endpoint
             },
         })
         .collect()
+}
+
+/// Tell control which firewall this node uses, now and when it changes. Go reads it into each
+/// NetInfo (`wgengine/magicsock/magicsock.go:1097`), and builds one with every netcheck report; here
+/// a report comes only with a new DERP map or network, and the first can be older than the firewall.
+fn report_firewall_mode(
+    mut mode: watch::Receiver<&'static str>,
+    client: ts_control::ControlHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            client.set_firewall_mode(*mode.borrow_and_update());
+            if mode.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// Subscribe the runner to the bus messages it acts on. Both start-up paths call this, once the

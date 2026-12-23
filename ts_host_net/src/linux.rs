@@ -1768,6 +1768,11 @@ mod imp {
             self.dns_in_reach(dns)
         }
 
+        #[cfg(target_os = "linux")]
+        fn firewall_mode(&self) -> &'static str {
+            self.firewall.mode()
+        }
+
         fn teardown(&mut self) {
             // Keep the namespace claimed until our rules are out, so that a new router cannot
             // put its own under the same names in between.

@@ -93,7 +93,7 @@ pub use expiry::{
     flag_expired_peers_epoch,
 };
 pub use hostinfo::{HostInfoData, PACKAGE_TSNET, TAILSCALE_VERSION};
-pub use net_facets::{PortMapFacets, StunFacts};
+pub use net_facets::{Ipv6Facts, PortMapFacets, StunFacts};
 pub use node::{
     ExitNodeSelector, HostFacts, Id as NodeId, Location, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES,
     NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, NodeExtra, PeerChange, StableId as StableNodeId,

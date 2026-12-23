@@ -283,6 +283,13 @@ pub trait HostNet: Send + Sync {
         dns.clone()
     }
 
+    /// Which firewall the routes use and why, as `nft-inuse` or `ipt-default` (Go
+    /// `NetInfo.FirewallMode`). Empty before an apply chose one, and on a host where this crate
+    /// manages no firewall.
+    fn firewall_mode(&self) -> &'static str {
+        ""
+    }
+
     /// Reverse everything previously installed via `apply_*`.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so

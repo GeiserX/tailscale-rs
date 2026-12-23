@@ -87,6 +87,12 @@ pub(super) struct CarriedNodeState {
     /// `SetEndpoints` when the runtime runs a port mapper. `None` (no port mapper) sends none of
     /// them, like Go without a portmapper.
     port_map: Option<crate::PortMapFacets>,
+    /// What the last netcheck report said about IPv6 (Go `NetInfo.WorkingIPv6`/`OSHasIPv6`), set by
+    /// `set_ipv6`.
+    ipv6: Option<crate::Ipv6Facts>,
+    /// Which Linux firewall the node uses and why (Go `NetInfo.FirewallMode`), set by
+    /// `set_firewall_mode`. Empty (nothing sent) until the node manages one.
+    firewall_mode: &'static str,
     /// The endpoints from the last `SetEndpoints` (Go `MapRequest.Endpoints`/`EndpointTypes`),
     /// empty until the first one. Control treats a map request with `OmitPeers`, without `Stream`
     /// and without `ReadOnly` as an endpoint update (tailcfg `MapRequest.OmitPeers`), so such a
@@ -264,6 +270,15 @@ impl CarriedNodeState {
             if pm.have_port_map {
                 builder = builder.have_port_map(true);
             }
+        }
+        if let Some(ipv6) = self.ipv6 {
+            builder = builder.os_has_ipv6(ipv6.os_has);
+            if let Some(v) = ipv6.working {
+                builder = builder.working_ipv6(v);
+            }
+        }
+        if !self.firewall_mode.is_empty() {
+            builder = builder.firewall_mode(self.firewall_mode);
         }
         builder.endpoints(self.endpoints.iter().copied())
     }
@@ -624,6 +639,14 @@ impl AsyncControlClient {
         self.handle.carried.borrow().routes.clone()
     }
 
+    /// The `Hostinfo.NetInfo` that every later request carries, as JSON. For other crates' tests.
+    /// Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn net_info_for_test(&self) -> serde_json::Value {
+        serde_json::to_value(self.handle.carried.borrow().net_info()).expect("NetInfo serializes")
+    }
+
     /// Construct the URL that should be used to fetch the netmap.
     pub fn map_url(&self) -> Url {
         self.base_url
@@ -874,6 +897,21 @@ impl ControlHandle {
     ) {
         self.carried
             .send_if_modified(|carried| carried.set_endpoints(endpoints, stun, port_map));
+    }
+
+    /// Set what the last netcheck report said about IPv6 (Go `NetInfo.WorkingIPv6`/`OSHasIPv6`,
+    /// `wgengine/magicsock/magicsock.go:1092-1093`).
+    pub fn set_ipv6(&self, facts: crate::Ipv6Facts) {
+        self.carried
+            .send_if_modified(|carried| carried.ipv6.replace(facts) != Some(facts));
+    }
+
+    /// Set which Linux firewall this node uses and why (Go `NetInfo.FirewallMode`,
+    /// `wgengine/magicsock/magicsock.go:1097`).
+    pub fn set_firewall_mode(&self, mode: &'static str) {
+        self.carried.send_if_modified(|carried| {
+            std::mem::replace(&mut carried.firewall_mode, mode) != mode
+        });
     }
 
     /// Set this node's routable IP prefixes (`Hostinfo.RoutableIPs`).
@@ -3819,6 +3857,33 @@ mod tests {
         assert_eq!(net_info["WorkingUDP"], true, "{json}");
         assert_eq!(net_info["MappingVariesByDestIP"], false, "{json}");
         assert_eq!(net_info["DERPLatency"]["7-v4"], 0.012, "{json}");
+        for (ipv6, firewall_mode) in [
+            (None, ""),
+            (
+                Some(crate::Ipv6Facts {
+                    working: Some(false),
+                    os_has: true,
+                }),
+                "nft-inuse",
+            ),
+            (
+                Some(crate::Ipv6Facts {
+                    working: None,
+                    os_has: false,
+                }),
+                "",
+            ),
+        ] {
+            carried.ipv6 = ipv6;
+            carried.firewall_mode = firewall_mode;
+            let json = register(&carried).await;
+            let sent = &json["Hostinfo"]["NetInfo"];
+            let text = |key| sent[key].as_str().unwrap_or_default();
+            assert_eq!(sent["OSHasIPv6"].as_bool(), ipv6.map(|f| f.os_has));
+            assert_eq!(sent["WorkingIPv6"].as_bool(), ipv6.and_then(|f| f.working));
+            assert_eq!(text("FirewallMode"), firewall_mode);
+        }
+        (carried.ipv6, carried.firewall_mode) = (None, "");
         // The same NetInfo a map request built from `carried` sends.
         let map_request = carried.apply(MapRequestBuilder::new(&node_keys)).build();
         assert_eq!(

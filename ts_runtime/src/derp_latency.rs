@@ -24,6 +24,8 @@ use crate::{Error, env::Env};
 #[derive(Clone)]
 pub struct DerpLatencyMeasurement {
     pub measurement: Arc<Vec<RegionResult>>,
+    /// What the report says about IPv6. `None` when there is no report.
+    pub ipv6: Option<ts_control::Ipv6Facts>,
 }
 
 /// When each DERP region last sent a frame (Go `health.Tracker.GetDERPRegionReceivedTime`, which
@@ -211,15 +213,20 @@ impl DerpLatencyMeasurer {
         let mut config = ReportConfig::default();
         self.limit(&mut config);
 
-        let latencies = match self.client.get_report(derp_map, &config).await {
+        let (latencies, ipv6) = match self.client.get_report(derp_map, &config).await {
             Ok(report) => {
                 let latencies = report.to_region_results(derp_map);
+                let ipv6 = ts_control::Ipv6Facts {
+                    working: config.enable_ipv6.then_some(report.ipv6),
+                    os_has: report.os_has_ipv6,
+                };
                 self.env.set_last_netcheck_report(Arc::new(report));
-                latencies
+                (latencies, Some(ipv6))
             }
             Err(e) => {
                 tracing::warn!(error = %e, "full netcheck failed; falling back to HTTPS latency probe");
-                ts_netcheck::measure_derp_map(derp_map, &Default::default()).await
+                let latencies = ts_netcheck::measure_derp_map(derp_map, &Default::default()).await;
+                (latencies, None)
             }
         };
 
@@ -229,6 +236,7 @@ impl DerpLatencyMeasurer {
             .env
             .publish(DerpLatencyMeasurement {
                 measurement: Arc::new(latencies),
+                ipv6,
             })
             .await
         {
@@ -427,6 +435,52 @@ mod tests {
         // and publish a second measurement.
         env.publish(MeasureNow).await.unwrap();
         wait_until(&counter, 2, "second measurement (MeasureNow re-measure)").await;
+    }
+
+    /// Keeps the IPv6 facts of each measurement.
+    struct Ipv6Tap(tokio::sync::mpsc::UnboundedSender<Option<ts_control::Ipv6Facts>>);
+
+    impl kameo::Actor for Ipv6Tap {
+        type Args = Self;
+        type Error = Error;
+        async fn on_start(tap: Self, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(tap)
+        }
+    }
+
+    impl Message<DerpLatencyMeasurement> for Ipv6Tap {
+        type Reply = ();
+        async fn handle(&mut self, msg: DerpLatencyMeasurement, _: &mut Context<Self, ()>) {
+            self.0.send(msg.ipv6).ok();
+        }
+    }
+
+    /// A node that uses no IPv6 sends no IPv6 probe, so it does not say that IPv6 is broken. What
+    /// the host can do is known without a probe.
+    #[tokio::test]
+    async fn a_measurement_says_what_the_report_found_about_ipv6() {
+        for enable_ipv6 in [false, true] {
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let env = Env::new(
+                ts_keys::NodeState::generate(),
+                shutdown_rx,
+                forwarder_cfg(enable_ipv6),
+            );
+            let (tx, mut facts) = tokio::sync::mpsc::unbounded_channel();
+            let tap = Ipv6Tap::spawn(Ipv6Tap(tx));
+            env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
+            let measurer = DerpLatencyMeasurer::spawn((env, None));
+            // No region, so no answer.
+            measurer.tell(derp_update()).await.unwrap();
+            let facts = tokio::time::timeout(Duration::from_secs(5), facts.recv()).await;
+            assert_eq!(
+                facts.expect("a measurement").unwrap(),
+                Some(ts_control::Ipv6Facts {
+                    working: enable_ipv6.then_some(false),
+                    os_has: ts_netcheck::check_os_has_ipv6(),
+                })
+            );
+        }
     }
 
     /// `MeasureNow` with no derp map ever seen is a no-op: no measurement is published.
