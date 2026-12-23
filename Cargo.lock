@@ -2184,9 +2184,12 @@ dependencies = [
  "ipnet",
  "libc",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "ts_test_util",
+ "tun-rs",
  "windows-registry",
  "windows-sys 0.61.2",
 ]
