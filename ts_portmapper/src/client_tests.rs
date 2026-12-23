@@ -5260,3 +5260,20 @@ async fn parked_upnp_rule_survives_a_fresh_refusal() {
     st.map_finished(id, ctx.rule_id, now);
     assert!(st.owned.get(ctx.rule_id).is_some_and(|e| e.is_permanent()));
 }
+
+/// `TS_DISABLE_UPNP` keeps UPnP off also when the runtime turns it on, as it does when control
+/// withdraws `debug-disable-upnp` (Go reads both, `net/portmapper/upnp.go:473`). The environment
+/// belongs to the whole process, so the test runs itself again in one that has the variable.
+#[tokio::test]
+async fn ts_disable_upnp_wins_over_set_upnp_enabled() {
+    const NAME: &str = "client::tests::ts_disable_upnp_wins_over_set_upnp_enabled";
+    let env_off = ts_disable_upnp_env();
+    let r = rig().await;
+    r.client.set_upnp_enabled(false);
+    r.client.set_upnp_enabled(true);
+    assert_eq!(r.client.state().upnp_enabled, !env_off);
+    if env_off {
+        return;
+    }
+    ts_test_util::rerun_with_env(NAME, "TS_DISABLE_UPNP", "1");
+}

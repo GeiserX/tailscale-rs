@@ -2437,6 +2437,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-test",
+ "ts_test_util",
 ]
 
 [[package]]
