@@ -241,10 +241,13 @@ async fn speaks_only_for_others(node: &Device, own: (Ipv4Addr, Ipv6Addr), peer: 
             .unwrap();
         assert_eq!((from, &data[..]), (clients[0], &b"as another"[..]));
 
-        // What the node itself sends to its address stays here.
-        tokio::time::timeout(Duration::from_millis(200), node.tcp_connect(at))
+        // What the node itself sends to its address stays here, and arrives.
+        let itself = node.udp_bind(SocketAddr::new(own, 81)).await.unwrap();
+        itself.send_to(at, b"to itself").await.unwrap();
+        let (from, data) = within("a datagram to itself", socket.recv_from_bytes())
             .await
-            .ok();
+            .unwrap();
+        assert_eq!((from, &data[..]), (itself.local_addr(), &b"to itself"[..]));
         within("one more connection", peer.connect(clients[2], at, b"x")).await;
         assert!(!peer.got_packet_to(own), "a packet to {own} left the node");
     }

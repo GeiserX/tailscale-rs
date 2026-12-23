@@ -103,23 +103,52 @@ pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
 /// sheds overflow instead of growing memory without limit. Aborting the task on shutdown cancels
 /// the wait immediately without leaking permits or closing the shared dataplane receiver.
 pub(crate) async fn pump_egress(
+    from_netstack: netstack::WakingPipeReceiver,
+    to_dataplane: OverlayToDataplane,
+    max_batch_bytes: usize,
+    netstack_name: &'static str,
+) {
+    let none = |_: &[u8]| false;
+    pump_egress_except(
+        from_netstack,
+        none,
+        to_dataplane,
+        max_batch_bytes,
+        netstack_name,
+    )
+    .await;
+}
+
+/// [`pump_egress`] without the packets that `take` takes: it returns whether it took the packet,
+/// and it must not wait.
+async fn pump_egress_except(
     mut from_netstack: netstack::WakingPipeReceiver,
+    mut take: impl FnMut(&[u8]) -> bool,
     to_dataplane: OverlayToDataplane,
     max_batch_bytes: usize,
     netstack_name: &'static str,
 ) {
     while let Some(first) = from_netstack.recv_async().await {
+        if take(&first) {
+            tokio::task::consume_budget().await;
+            continue;
+        }
         // Hand the dataplane whatever is already queued as one batch, so encryption and the
         // underlay send can work per batch rather than per packet.
         let mut batch = Vec::with_capacity(EGRESS_BATCH);
         let mut batch_bytes = first.len();
         batch.push(into_packet(first));
-        while batch.len() < EGRESS_BATCH
-            && batch_bytes < max_batch_bytes
-            && let Some(more) = from_netstack.try_recv()
-        {
-            batch_bytes = batch_bytes.saturating_add(more.len());
-            batch.push(into_packet(more));
+        for _ in 1..EGRESS_BATCH {
+            if batch_bytes >= max_batch_bytes {
+                break;
+            }
+            let Some(more) = from_netstack.try_recv() else {
+                break;
+            };
+            if !take(&more) {
+                batch_bytes = batch_bytes.saturating_add(more.len());
+                batch.push(into_packet(more));
+            }
         }
         if to_dataplane.send_async(batch).await.is_err() {
             break;
@@ -127,6 +156,27 @@ pub(crate) async fn pump_egress(
     }
 
     tracing::warn!(netstack = netstack_name, "netstack downlink shut down!");
+}
+
+/// Give a netstack's packets for this node's own addresses back to it, as Go does
+/// (`wgengine/netstack/netstack.go:1063-1085,1166-1184`): no peer has them, and only the netstack
+/// has a socket for them. They pass neither the packet filter nor the tunnel. `to_netstack` drops
+/// what it has no room for.
+fn loopback(
+    mut addresses: tokio::sync::watch::Receiver<drops::Addresses>,
+    to_netstack: netstack::WakingPipeSender,
+) -> impl FnMut(&[u8]) -> bool {
+    let mut current = addresses.borrow_and_update().clone();
+    move |packet| {
+        if addresses.has_changed().unwrap_or(false) {
+            current = addresses.borrow_and_update().clone();
+        }
+        let own = current.queue_for(packet) == Some(drops::Queue::Loopback);
+        if own {
+            to_netstack.try_send(packet);
+        }
+        own
+    }
 }
 
 /// Build a netstack whose ingress queue holds at most [`INGRESS_QUEUE_PACKETS`] packets and that
@@ -365,7 +415,7 @@ impl kameo::Actor for NetstackActor {
                 rx: netstack_down_rx,
                 tx: netstack_down_tx,
             },
-        ) = piped_with_addresses(config, Some(addresses));
+        ) = piped_with_addresses(config, Some(addresses.clone()));
         let channel = netstack.command_channel();
 
         let mut joinset = JoinSet::new();
@@ -374,8 +424,9 @@ impl kameo::Actor for NetstackActor {
             netstack.run_tokio().await;
         });
 
-        joinset.spawn(pump_egress(
+        joinset.spawn(pump_egress_except(
             netstack_down_rx,
+            loopback(addresses, netstack_down_tx.clone()),
             netstack_up,
             max_batch_bytes,
             "application",
