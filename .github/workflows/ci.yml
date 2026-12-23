@@ -430,7 +430,7 @@ jobs:
           components: ""
           # Isolate the target/ cache PER musl target. The action keys its target cache on
           # `builder-triple` (x86_64 here for both matrix entries) + Cargo.lock only -- NOT on the
-          # cross target -- so without this both musl jobs (and hosted_test) would share one cache.
+          # cross target -- so without this both musl jobs would share one cache.
           # `cross` runs each target in its own container image (different glibc); a build-script
           # binary (e.g. libc's) compiled for one image then restored into the other fails with
           # `GLIBC_2.XX not found` (cargo doesn't invalidate build-script fingerprints across
