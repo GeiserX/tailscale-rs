@@ -222,7 +222,8 @@ mod sys {
             Foundation::NO_ERROR,
             NetworkManagement::{
                 IpHelper::{
-                    FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
+                    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, FreeMibTable,
+                    GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
                     InitializeIpInterfaceEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
                     MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
                 },
@@ -353,8 +354,7 @@ mod sys {
         ))
     }
 
-    fn setsockopt_i32(sock: &SockRef<'_>, level: i32, optname: i32, val: i32) -> io::Result<()> {
-        let raw = sock.as_raw_socket() as SOCKET;
+    fn setsockopt_raw_i32(raw: SOCKET, level: i32, optname: i32, val: i32) -> io::Result<()> {
         // SAFETY: `raw` is a live Winsock handle and `val` is a live 4-byte integer.
         let rc = unsafe {
             setsockopt(
@@ -370,6 +370,54 @@ mod sys {
             Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
         } else {
             Ok(())
+        }
+    }
+
+    fn setsockopt_i32(sock: &SockRef<'_>, level: i32, optname: i32, val: i32) -> io::Result<()> {
+        setsockopt_raw_i32(sock.as_raw_socket() as SOCKET, level, optname, val)
+    }
+
+    /// Resolve a Windows network interface alias (for example `"Tailscale"`) to its interface
+    /// index via `ConvertInterfaceAliasToLuid` + `ConvertInterfaceLuidToIndex`.
+    pub fn interface_index_by_name(name: &str) -> Option<core::num::NonZeroU32> {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut luid = NET_LUID_LH::default();
+        // SAFETY: `wide` is NUL-terminated and both pointers are valid for the call.
+        if unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) } != NO_ERROR {
+            return None;
+        }
+        let mut index: u32 = 0;
+        // SAFETY: both pointers are valid for the call.
+        if unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } != NO_ERROR {
+            return None;
+        }
+        core::num::NonZeroU32::new(index)
+    }
+
+    /// Bind a Windows socket to a specific interface index via `IP_UNICAST_IF` (big-endian, IPv4)
+    /// or `IPV6_UNICAST_IF` (host order, IPv6), matching Go v1.106.0
+    /// `net/netns/netns_windows.go:165-200`.
+    pub fn bind_to_interface_index(
+        socket: &impl std::os::windows::io::AsRawSocket,
+        if_index: core::num::NonZeroU32,
+        ipv6: bool,
+    ) -> io::Result<()> {
+        let raw = socket.as_raw_socket() as SOCKET;
+        let idx = if_index.get();
+        if ipv6 {
+            setsockopt_raw_i32(
+                raw,
+                IPPROTO_IPV6,
+                SOCKOPT_UNICAST_IF,
+                ipv6_unicast_if_value(idx),
+            )
+        } else {
+            setsockopt_raw_i32(
+                raw,
+                IPPROTO_IP,
+                SOCKOPT_UNICAST_IF,
+                ipv4_unicast_if_value(idx),
+            )
         }
     }
 
@@ -411,6 +459,8 @@ mod sys {
 
 #[cfg(windows)]
 pub(crate) use sys::bind_to_default_interface;
+#[cfg(windows)]
+pub use sys::{bind_to_interface_index, interface_index_by_name};
 
 #[cfg(test)]
 mod tests {

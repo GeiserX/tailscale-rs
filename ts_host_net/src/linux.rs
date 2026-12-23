@@ -490,7 +490,7 @@ impl InstalledRoutes {
     }
 
     /// The interface these routes belong to (empty until the first apply).
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn if_name(&self) -> &str {
         &self.if_name
     }
@@ -744,6 +744,28 @@ mod imp {
                 |iface, net| ops.addr_del(iface, net),
             );
             result.and(address.map_err(|e| HostNetError::Address(e.to_string())))
+        }
+
+        /// See [`HostNet::has_exit_routes`]. IPv6 counts where its routes go into the TUN.
+        pub(super) fn has_exit_routes_with(&self, v6_usable: bool) -> bool {
+            let routes = self.installed_routes.installed();
+            crate::has_v4_exit_routes(routes)
+                && (!self.v6_routed(v6_usable) || crate::has_v6_exit_routes(routes))
+        }
+
+        /// See [`HostNet::restore_exit_routes`]. `route replace` changes nothing for a route that is
+        /// still there.
+        pub(super) fn restore_exit_routes_with(&mut self, ops: &impl IpOps) {
+            let (iface, table) = (self.installed_routes.if_name(), self.route_table());
+            let mut lost = self.installed_routes.installed().to_vec();
+            lost.retain(|net| {
+                crate::is_exit_route(net)
+                    && ops
+                        .route_add(iface, net, table)
+                        .inspect_err(|e| tracing::warn!(%net, error = %e, "exit route is missing"))
+                        .is_err()
+            });
+            self.installed_routes.forget(&lost);
         }
 
         /// The kernel drops every IPv6 address when IPv6 goes off on an interface. This comes before
@@ -1771,6 +1793,14 @@ mod imp {
         #[cfg(target_os = "linux")]
         fn firewall_mode(&self) -> &'static str {
             self.firewall.mode()
+        }
+
+        fn has_exit_routes(&self) -> bool {
+            self.has_exit_routes_with(super::interface_v6_usable(self.installed_routes.if_name()))
+        }
+
+        fn restore_exit_routes(&mut self) {
+            self.restore_exit_routes_with(&SystemIp);
         }
 
         fn teardown(&mut self) {
@@ -3299,6 +3329,47 @@ mod tests {
             routed_v6: vec!["::/0".parse().unwrap()],
             ..HostRoutes::default()
         }
+    }
+
+    /// An apply skips a route that it takes for installed. A selected exit node needs its routes, so
+    /// they go in again, and both families count.
+    #[test]
+    fn exit_routes_that_another_program_deleted_go_in_again() {
+        let mut fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut wanted = exit_routes();
+        wanted.routed.push("192.0.2.0/24".parse().unwrap());
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(host.has_exit_routes_with(true));
+        fake.take();
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(fake.take().is_empty(), "nothing changed");
+
+        let again = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]
+            .map(|net| format!("route-add tun0 {net} table 52"));
+        host.restore_exit_routes_with(&fake);
+        assert_eq!(fake.take(), again);
+        assert!(host.has_exit_routes_with(true));
+
+        // One that cannot go back is missing, and the next apply tries it.
+        fake.fail_route = Some("::/1");
+        host.restore_exit_routes_with(&fake);
+        assert_eq!(fake.take(), again);
+        assert!(!host.has_exit_routes_with(true));
+        assert!(fake.apply(&mut host, &wanted, true).is_err());
+        fake.fail_route = None;
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(host.has_exit_routes_with(true));
+
+        // Without IPv6 on the interface its routes are not needed.
+        let mut host = LinuxHostNet::new();
+        fake.v6_usable = false;
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(host.has_exit_routes_with(false));
     }
 
     /// Go v1.106.0 router_linux.go:1502-1507,1666-1728 installs the policy rules once per

@@ -17,16 +17,20 @@ use ipnet::IpNet;
 use windows_registry::LOCAL_MACHINE;
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND, NO_ERROR},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+            NO_ERROR,
+        },
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
                 CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, DeleteUnicastIpAddressEntry,
-                FreeMibTable, GetIpForwardEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
-                GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
-                InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-                MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
-                SetIpInterfaceEntry, SetUnicastIpAddressEntry,
+                FreeMibTable, GetIfTable2, GetIpForwardEntry2, GetIpForwardTable2,
+                GetIpInterfaceEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry,
+                InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, MIB_IF_ROW2,
+                MIB_IF_TABLE2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+                MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE, SetIpInterfaceEntry,
+                SetUnicastIpAddressEntry,
             },
             Ndis::NET_LUID_LH,
         },
@@ -47,7 +51,7 @@ use windows_sys::{
 
 use super::{
     Adapter, DnsSettings, Families, Interface, OwnRoutes, Registry, RouteRow, Value, apply_dns,
-    apply_routes, next_hop, reachable_dns,
+    apply_routes, is_public_ipv6_route, next_hop, reachable_dns,
 };
 use crate::{HostDns, HostNet, HostNetError, HostRoutes};
 
@@ -96,11 +100,29 @@ impl HostNet for WindowsHostNet {
             guid: guid_of(luid).map_err(failed)?,
             have,
         });
-        if have.v6 {
-            set_ipv6_options(luid)
+        let wants_v4_default = routes.routed.iter().any(|net| net.prefix_len() == 0);
+        let wants_v6_default = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+        if have.v4 {
+            set_ipv4_options(luid, wants_v4_default)
                 .map_err(|e| HostNetError::Route(format!("interface options: {e}")))?;
         }
-        apply_routes(&Tun(luid), have, routes, &mut self.routes)
+        if have.v6 {
+            set_ipv6_options(luid, wants_v6_default)
+                .map_err(|e| HostNetError::Route(format!("interface options: {e}")))?;
+        }
+        let other_has_public_v6 = if !have.v6 && wants_v6_default {
+            has_external_public_ipv6_route(luid)
+                .map_err(|e| HostNetError::Route(format!("route table: {e}")))?
+        } else {
+            false
+        };
+        apply_routes(
+            &Tun(luid),
+            have,
+            other_has_public_v6,
+            routes,
+            &mut self.routes,
+        )
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -136,6 +158,13 @@ impl HostNet for WindowsHostNet {
             (Some(adapter), Ok(luid)) => reachable_dns(&Tun(luid), adapter.have, dns, has_v6),
             _ => dns.reachable(has_v6),
         }
+    }
+
+    fn has_exit_routes(&self) -> bool {
+        let Ok(luid) = luid_of(self.routes.installed.if_name()) else {
+            return false;
+        };
+        families(luid).is_ok_and(|have| OwnRoutes::live_has_exit_routes(&Tun(luid), have))
     }
 
     fn teardown(&mut self) {
@@ -244,16 +273,100 @@ fn families(luid: NET_LUID_LH) -> io::Result<Families> {
     })
 }
 
+/// Go `ifconfig_windows.go:469-472`: set interface metric to 0 when routing a default route so
+/// equal-prefix ties prefer the TUN interface, and restore automatic metric otherwise.
+fn set_ipv4_options(luid: NET_LUID_LH, zero_metric: bool) -> io::Result<()> {
+    let Some(mut row) = ip_interface(luid, AF_INET)? else {
+        return Ok(());
+    };
+    // For IPv4 the setter takes only 0, and the getter can return something else.
+    row.SitePrefixLength = 0;
+    row.UseAutomaticMetric = !zero_metric;
+    if zero_metric {
+        row.Metric = 0;
+    }
+    // SAFETY: the pointer is valid for the call.
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
 /// Go `ifconfig_windows.go:475-497`: no duplicate address detection, which would hold the address
-/// back, and no router discovery. The MTU is set when the TUN is created.
-fn set_ipv6_options(luid: NET_LUID_LH) -> io::Result<()> {
+/// back, no router discovery, and metric 0 when routing a default route. The MTU is set when the
+/// TUN is created.
+fn set_ipv6_options(luid: NET_LUID_LH, zero_metric: bool) -> io::Result<()> {
     let Some(mut row) = ip_interface(luid, AF_INET6)? else {
         return Ok(());
     };
     row.DadTransmits = 0;
     row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+    row.UseAutomaticMetric = !zero_metric;
+    if zero_metric {
+        row.Metric = 0;
+    }
     // SAFETY: the pointer is valid for the call.
     check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+/// Whether any non-TUN adapter currently has a route for public IPv6.
+fn has_external_public_ipv6_route(exclude_luid: NET_LUID_LH) -> io::Result<bool> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+    // SAFETY: `table` is a valid out-pointer freed with `FreeMibTable` on success.
+    match unsafe { GetIpForwardTable2(AF_INET6, &mut table) } {
+        ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED => return Ok(false),
+        code => check(code)?,
+    }
+    // SAFETY: on success `table` points to `NumEntries` rows, of which the type declares only the
+    // first, and it is ours until `FreeMibTable`.
+    let found = unsafe {
+        let first = (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>();
+        let rows = core::slice::from_raw_parts(first, (*table).NumEntries as usize);
+        let found = rows.iter().any(|row| {
+            row.InterfaceLuid.Value != exclude_luid.Value
+                && prefix(
+                    &row.DestinationPrefix.Prefix,
+                    row.DestinationPrefix.PrefixLength,
+                )
+                .is_some_and(is_public_ipv6_route)
+        });
+        FreeMibTable(table.cast::<c_void>());
+        found
+    };
+    Ok(found)
+}
+
+/// Return both alias and GUID strings for every Hyper-V / WSL2 virtual adapter (MAC prefix
+/// `00:15:5d`, Go `ipn/ipnlocal/local.go`), so `external_lan_subnets` keeps those subnets local.
+pub(crate) fn hyperv_interface_names() -> Vec<String> {
+    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+    // SAFETY: `table` is a valid out-pointer freed with `FreeMibTable` on success.
+    if unsafe { GetIfTable2(&mut table) } != NO_ERROR || table.is_null() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    // SAFETY: on success `table` points to `NumEntries` rows, of which the type declares only the
+    // first, and it is ours until `FreeMibTable`.
+    unsafe {
+        let first = (&raw const (*table).Table).cast::<MIB_IF_ROW2>();
+        let rows = core::slice::from_raw_parts(first, (*table).NumEntries as usize);
+        for row in rows {
+            let len = (row.PhysicalAddressLength as usize).min(row.PhysicalAddress.len());
+            if crate::is_hyperv_mac(&row.PhysicalAddress[..len]) {
+                names.push(guid_string(&row.InterfaceGuid));
+                let nul = row
+                    .Alias
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Alias.len());
+                if nul > 0 {
+                    let alias = std::ffi::OsString::from_wide(&row.Alias[..nul]);
+                    if let Some(s) = alias.to_str() {
+                        names.push(s.to_owned());
+                    }
+                }
+            }
+        }
+        FreeMibTable(table.cast::<c_void>());
+    }
+    names
 }
 
 fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
