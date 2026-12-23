@@ -384,6 +384,12 @@ struct AuditLoggerState {
     /// Serializes flush runs (background worker, `flush_once`, and `flush_and_stop`) so two
     /// callers can never transmit the same pending record concurrently.
     flush_lock: tokio::sync::Mutex<()>,
+    /// Serializes each load-and-save of `store`. Never taken with `inner` held, so a stalled disk
+    /// does not hold `inner`.
+    store_lock: Mutex<()>,
+    /// Event ids that need no more sends and may still be in `store`: their removal is running, or
+    /// it failed. Locked after `store_lock`.
+    finished: Mutex<HashSet<String>>,
     inner: Mutex<LoggerInner>,
 }
 
@@ -402,6 +408,8 @@ impl AuditLogger {
                 flusher: Notify::new(),
                 stop_tx,
                 flush_lock: tokio::sync::Mutex::new(()),
+                store_lock: Mutex::new(()),
+                finished: Mutex::new(HashSet::new()),
                 inner: Mutex::new(LoggerInner {
                     profile_id: String::new(),
                     transport: None,
@@ -423,6 +431,9 @@ impl AuditLogger {
             return Err(AuditLoggerError::ProfileIdImmutable);
         }
         inner.profile_id = profile_id;
+        drop(inner);
+        // A worker that started without a profile has not looked at this one's records yet.
+        self.state.flusher.notify_one();
         Ok(())
     }
 
@@ -433,19 +444,31 @@ impl AuditLogger {
     ///
     /// If unsent records already exist on disk for this profile, an immediate flush is scheduled.
     pub fn start(&self, transport: Arc<dyn AuditLogTransport>) -> Result<(), AuditLoggerError> {
-        let mut inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.transport.is_some() {
-            return Err(AuditLoggerError::AlreadyStarted);
-        }
-        let pending = if !inner.profile_id.is_empty() {
+        let profile_id = {
+            let inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.transport.is_some() {
+                return Err(AuditLoggerError::AlreadyStarted);
+            }
+            inner.profile_id.clone()
+        };
+        let pending = if !profile_id.is_empty() {
+            let _store = self
+                .state
+                .store_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             self.state
                 .store
-                .load(&inner.profile_id)
+                .load(&profile_id)
                 .map_err(|e| AuditLoggerError::StorageFailure(e.to_string()))?
                 .len()
         } else {
             0
         };
+        let mut inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.transport.is_some() {
+            return Err(AuditLoggerError::AlreadyStarted);
+        }
         inner.transport = Some(transport);
 
         let worker_state = self.state.clone();
@@ -482,15 +505,21 @@ impl AuditLogger {
             details: details.into(),
             timestamp: now,
         };
-        let started = {
+        let profile_id = {
             let inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
-            append_to_store(&*self.state.store, &inner.profile_id, vec![txn])
-                .map_err(|e| AuditLoggerError::StorageFailure(e.to_string()))?;
-            inner.transport.is_some()
+            inner.profile_id.clone()
         };
-        if started {
-            self.state.flusher.notify_one();
+        {
+            let _store = self
+                .state
+                .store_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            append_to_store(&*self.state.store, &profile_id, vec![txn])
+                .map_err(|e| AuditLoggerError::StorageFailure(e.to_string()))?;
         }
+        // Before `start` this leaves a permit that the worker finds.
+        self.state.flusher.notify_one();
         Ok(())
     }
 
@@ -506,9 +535,13 @@ impl AuditLogger {
     /// Go `auditlog.go:308-320`) and perform one final synchronous flush bounded by `timeout`
     /// (Go `extension.go:135-140`), persisting any remaining unsent records to the store.
     ///
+    /// `timeout` covers the whole call. A store that stalls longer keeps its records for the next
+    /// start.
+    ///
     /// Calling `flush_and_stop` before [`start`](Self::start) is a no-op (matching Go
     /// `auditlog.go:313-317`).
     pub async fn flush_and_stop(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
         let handle = {
             let mut inner = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             let handle = inner.worker.take();
@@ -521,8 +554,11 @@ impl AuditLogger {
             return;
         };
         let _ = self.state.stop_tx.send(true);
-        drop(handle.await);
-        let _ = tokio::time::timeout(timeout, flush_once_inner(&self.state, true)).await;
+        let stop = async {
+            drop(handle.await);
+            flush_once_inner(&self.state, true).await
+        };
+        let _ = tokio::time::timeout_at(deadline, stop).await;
     }
 }
 
@@ -565,43 +601,78 @@ fn append_to_store(
     if profile_id.is_empty() {
         return Err(AuditStorageError::EmptyProfileId);
     }
-    let persisted = match store.load(profile_id) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, "auditlog: append failed to restore logs");
-            Vec::new()
-        }
-    };
+    // Stricter than Go (`auditlog.go:339-344`), which logs a failed load and saves only the new
+    // records: that save would erase every queued record the load could not read.
+    let persisted = store.load(profile_id)?;
     // Newest transactions first so dedup retains updated retry counts (Go `auditlog.go:346-350`).
     txns.extend(persisted);
     let merged = deduplicate_and_sort(txns);
     store.save(profile_id, &merged)
 }
 
-fn mark_transactions_done(store: &dyn AuditLogStore, profile_id: &str, done: &[AuditTransaction]) {
-    if done.is_empty() || profile_id.is_empty() {
-        return;
-    }
-    let ids: HashSet<&str> = done.iter().map(|t| t.event_id.as_str()).collect();
-    let persisted = match store.load(profile_id) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, "auditlog: mark_done failed to restore logs");
-            return;
-        }
-    };
-    let remaining: Vec<AuditTransaction> = persisted
+/// Run `f` on the blocking pool with [`AuditLoggerState::store_lock`] held, so a slow disk stalls
+/// neither an async worker nor the deadline of [`AuditLogger::flush_and_stop`]. Once started, `f`
+/// runs to its end even when the caller stops waiting.
+async fn with_store<T: Send + 'static>(
+    state: &Arc<AuditLoggerState>,
+    f: impl FnOnce(&AuditLoggerState) -> Result<T, AuditStorageError> + Send + 'static,
+) -> Result<T, AuditStorageError> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _store = state.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        f(&state)
+    })
+    .await
+    .unwrap_or_else(|e| Err(AuditStorageError::Io(io::Error::other(e))))
+}
+
+/// Load the records still to be sent. Removes from the store each record that is
+/// [`finished`](AuditLoggerState::finished) but whose removal failed or was cancelled, and returns
+/// how many of those are still there.
+fn load_pending(
+    state: &AuditLoggerState,
+    profile_id: &str,
+) -> Result<(Vec<AuditTransaction>, usize), AuditStorageError> {
+    let persisted = state.store.load(profile_id)?;
+    let mut finished = state.finished.lock().unwrap_or_else(|p| p.into_inner());
+    let (done, pending): (Vec<_>, Vec<_>) = persisted
         .into_iter()
-        .filter(|t| !ids.contains(t.event_id.as_str()))
-        .collect();
-    if let Err(e) = store.save(profile_id, &remaining) {
-        tracing::warn!(error = %e, "auditlog: mark_done failed to save logs");
+        .partition(|t| finished.contains(&t.event_id));
+    if !done.is_empty() {
+        if let Err(e) = state.store.save(profile_id, &pending) {
+            tracing::warn!(error = %e, "auditlog: failed to remove finished logs");
+            return Ok((pending, done.len()));
+        }
+        for txn in &done {
+            finished.remove(&txn.event_id);
+        }
+    }
+    Ok((pending, 0))
+}
+
+/// Remove a delivered or permanently failed record from the store. Returns whether it is gone. If
+/// not, it stays in [`AuditLoggerState::finished`] and no later flush sends it again.
+async fn finish(state: &Arc<AuditLoggerState>, profile_id: &str, txn: AuditTransaction) -> bool {
+    {
+        let mut finished = state.finished.lock().unwrap_or_else(|p| p.into_inner());
+        finished.insert(txn.event_id);
+    }
+    let profile_id = profile_id.to_owned();
+    match with_store(state, move |state| load_pending(state, &profile_id)).await {
+        Ok((_, left)) => left == 0,
+        Err(e) => {
+            tracing::warn!(error = %e, "auditlog: failed to restore logs to remove a finished one");
+            false
+        }
     }
 }
 
-async fn flush_once_inner(state: &AuditLoggerState, allow_when_stopped: bool) -> Result<(), usize> {
+async fn flush_once_inner(
+    state: &Arc<AuditLoggerState>,
+    allow_when_stopped: bool,
+) -> Result<(), usize> {
     let _flush_guard = state.flush_lock.lock().await;
-    let (profile_id, transport, pending) = {
+    let (profile_id, transport) = {
         let inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.stopped && !allow_when_stopped {
             return Err(0);
@@ -612,21 +683,19 @@ async fn flush_once_inner(state: &AuditLoggerState, allow_when_stopped: bool) ->
         if inner.profile_id.is_empty() {
             return Err(0);
         }
-        let pending = match state.store.load(&inner.profile_id) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, "auditlog: failed to restore pending logs");
-                return Err(1);
-            }
-        };
-        (inner.profile_id.clone(), transport, pending)
+        (inner.profile_id.clone(), transport)
+    };
+    let id = profile_id.clone();
+    let (pending, left) = match with_store(state, move |state| load_pending(state, &id)).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "auditlog: failed to restore pending logs");
+            return Err(1);
+        }
     };
 
-    if pending.is_empty() {
-        return Ok(());
-    }
-
     let mut unsent = Vec::new();
+    let mut all_removed = left == 0;
 
     // Commit each accepted or permanently dropped record immediately so a cancelled or timed-out
     // flush never re-sends already-accepted records on restart (Go `auditlog.go:252-257, 283-288`),
@@ -638,10 +707,7 @@ async fn flush_once_inner(state: &AuditLoggerState, allow_when_stopped: bool) ->
             timestamp: txn.timestamp,
         };
         match transport.send_audit_log(entry).await {
-            Ok(()) => {
-                let _inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
-                mark_transactions_done(&*state.store, &profile_id, &[txn]);
-            }
+            Ok(()) => all_removed = finish(state, &profile_id, txn).await,
             Err(err) if err.is_retryable() && txn.retries + 1 < state.retry_limit => {
                 txn.retries += 1;
                 unsent.push(txn);
@@ -664,21 +730,25 @@ async fn flush_once_inner(state: &AuditLoggerState, allow_when_stopped: bool) ->
                         );
                     }
                 }
-                let _inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
-                mark_transactions_done(&*state.store, &profile_id, &[txn]);
+                all_removed = finish(state, &profile_id, txn).await;
             }
         }
     }
 
+    // A record the store could not remove counts as remaining, so the worker tries again later.
+    let remaining = unsent.len() + usize::from(!all_removed);
     if !unsent.is_empty() {
-        let unsent_count = unsent.len();
-        let _inner = state.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = append_to_store(&*state.store, &profile_id, unsent) {
+        let append =
+            move |state: &AuditLoggerState| append_to_store(&*state.store, &profile_id, unsent);
+        if let Err(e) = with_store(state, append).await {
             tracing::warn!(error = %e, "auditlog: failed to persist retry counts");
         }
-        return Err(unsent_count);
     }
-    Ok(())
+    if remaining == 0 {
+        Ok(())
+    } else {
+        Err(remaining)
+    }
 }
 
 async fn flush_worker(state: Arc<AuditLoggerState>, stop_rx: &mut watch::Receiver<bool>) {
@@ -698,6 +768,12 @@ async fn flush_worker(state: Arc<AuditLoggerState>, stop_rx: &mut watch::Receive
                 }
             }
             _ = notified => {
+                // A new record waits for the retry in progress. Go flushes at once
+                // (`auditlog.go:212-227`), so a burst of new records uses up the retry limit of the
+                // older ones while control cannot be reached.
+                if retry_deadline.is_some_and(|d| d > tokio::time::Instant::now()) {
+                    continue;
+                }
                 // Cancel an in-flight background flush immediately when stop is requested
                 // (Go `auditlog.go:308-320`). Already-accepted records were committed per record.
                 let flush_res = tokio::select! {
@@ -810,7 +886,7 @@ pub fn check_disconnect_policy(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -1517,5 +1593,167 @@ mod tests {
         let remaining = store.load("p-batch-fail").unwrap();
         assert_eq!(remaining.len(), 20);
         assert!(remaining.iter().all(|t| t.retries == 1));
+    }
+
+    /// A store over [`MemoryAuditLogStore`] whose loads or saves can be made to fail or stall.
+    #[derive(Default)]
+    struct FaultyStore {
+        inner: MemoryAuditLogStore,
+        fail_load: AtomicBool,
+        fail_save: AtomicBool,
+        stall_save: AtomicBool,
+        saving: Notify,
+    }
+
+    impl AuditLogStore for FaultyStore {
+        fn load(&self, profile_id: &str) -> Result<Vec<AuditTransaction>, AuditStorageError> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(AuditStorageError::Io(io::Error::other("load")));
+            }
+            self.inner.load(profile_id)
+        }
+
+        fn save(
+            &self,
+            profile_id: &str,
+            txns: &[AuditTransaction],
+        ) -> Result<(), AuditStorageError> {
+            self.saving.notify_one();
+            // Bounded, so a regression fails the test and does not hang it.
+            for _ in 0..300 {
+                if !self.stall_save.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if self.fail_save.load(Ordering::SeqCst) {
+                return Err(AuditStorageError::Io(io::Error::other("save")));
+            }
+            self.inner.save(profile_id, txns)
+        }
+    }
+
+    fn counting(
+        result: fn(usize) -> Result<(), AuditLogError>,
+    ) -> (Arc<AtomicUsize>, Arc<MockTransport>) {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let n = sends.clone();
+        let transport = MockTransport::new(move |_| result(n.fetch_add(1, Ordering::SeqCst)));
+        (sends, transport)
+    }
+
+    #[test]
+    fn enqueue_with_an_unreadable_queue_keeps_the_queue() {
+        let store = Arc::new(FaultyStore::default());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "old")
+            .unwrap();
+
+        store.fail_load.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            logger.enqueue(ClientAuditAction::node_disconnect(), "new"),
+            Err(AuditLoggerError::StorageFailure(_))
+        ));
+        let queued = store.inner.load("p").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].details, "old");
+    }
+
+    #[tokio::test]
+    async fn flush_and_stop_is_bounded_when_the_store_stalls() {
+        let store = Arc::new(FaultyStore::default());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "r")
+            .unwrap();
+        store.saving.notified().await;
+
+        store.stall_save.store(true, Ordering::SeqCst);
+        let (sends, transport) = counting(|_| Ok(()));
+        logger.start(transport).unwrap();
+        store.saving.notified().await;
+        let started = std::time::Instant::now();
+        logger.flush_and_stop(Duration::from_millis(50)).await;
+        let took = started.elapsed();
+        store.stall_save.store(false, Ordering::SeqCst);
+        assert!(took < Duration::from_secs(2), "stop took {took:?}");
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_record_the_store_kept_is_not_sent_again() {
+        let store = Arc::new(FaultyStore::default());
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        logger.set_profile_id("p").unwrap();
+        let (sends, transport) = counting(|_| Ok(()));
+        logger.attach_transport_without_worker(transport);
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "once")
+            .unwrap();
+
+        store.fail_save.store(true, Ordering::SeqCst);
+        assert_eq!(logger.flush_once().await, Err(1));
+        assert_eq!(logger.flush_once().await, Err(1));
+        store.fail_save.store(false, Ordering::SeqCst);
+        assert_eq!(logger.flush_once().await, Ok(()));
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert!(store.inner.load("p").unwrap().is_empty());
+        assert!(logger.state.finished.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_record_does_not_cut_the_backoff_short() {
+        let store = Arc::new(MemoryAuditLogStore::new());
+        let mut opts = AuditLoggerOpts::with_store(store.clone());
+        opts.backoff_min = Duration::from_secs(60);
+        opts.backoff_max = Duration::from_secs(60);
+        let logger = AuditLogger::new(opts);
+        logger.set_profile_id("p").unwrap();
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "first")
+            .unwrap();
+        let (sends, transport) = counting(|_| Err(AuditLogError::NoNoiseClient));
+        logger.start(transport).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.load("p").unwrap()[0].retries == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first attempt fails and is recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        logger
+            .enqueue(ClientAuditAction::node_disconnect(), "second")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load("p").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_profile_set_after_start_gets_its_records_sent() {
+        let store = Arc::new(MemoryAuditLogStore::new());
+        let before = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        before.set_profile_id("p").unwrap();
+        before
+            .enqueue(ClientAuditAction::node_disconnect(), "from-last-run")
+            .unwrap();
+
+        let logger = AuditLogger::new(AuditLoggerOpts::with_store(store.clone()));
+        let (_, transport) = counting(|_| Ok(()));
+        logger.start(transport).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        logger.set_profile_id("p").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !store.load("p").unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the record from the last run is sent");
     }
 }

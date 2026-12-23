@@ -24,7 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
@@ -413,17 +413,18 @@ fn open_partial_safe(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result
     Ok(f)
 }
 
+/// The partial file's name for an already-validated `(client_id, base)`.
+fn partial_name_for(client_id: &str, base: &str) -> String {
+    format!("{base}{}", partial_suffix_for_client(client_id))
+}
+
 /// A Taildrop file store rooted at a fixed directory. All operations are confined to this root by
 /// joining only [`validate_base_name`]-validated names.
 #[derive(Debug, Clone)]
 pub struct TaildropStore {
     root: PathBuf,
-    /// `(client_id, base_name)` keys with a transfer currently in flight (Go `incomingFileKey`,
-    /// `feature/taildrop/send.go:18-21`). A `put_file_for_client` claims its key here for the whole
-    /// receive (both a fresh `offset == 0` transfer and a resumed `offset > 0` one), so two
-    /// concurrent PUTs for the same peer and name cannot interleave `set_len`/`seek`/`write_all`
-    /// and corrupt the shared `.partial`. Shared (`Arc`) so it survives `TaildropStore::clone()`.
-    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    /// `root` with links resolved, so every store on one directory uses the same [`IN_FLIGHT`] keys.
+    canonical_root: PathBuf,
     /// Active partial-file hash streams per `client_id`, enforcing
     /// [`MAX_CONCURRENT_HASHES_PER_PEER`] and [`MAX_CONCURRENT_HASHES_TOTAL`].
     active_hashes: Arc<Mutex<HashMap<String, usize>>>,
@@ -435,20 +436,24 @@ pub struct TaildropStore {
     arrivals: Arc<tokio::sync::Notify>,
 }
 
-/// RAII claim on an in-flight transfer key; releasing it (on drop) frees the key for the next
-/// transfer. Holds the shared guard set so the entry is removed even on an early return / error /
-/// panic in `put_file_for_client`.
-struct InFlightGuard {
-    set: Arc<Mutex<HashSet<(String, String)>>>,
-    key: (String, String),
+/// The partial files that a put is writing, in this process (Go `incomingFileKey`,
+/// `feature/taildrop/send.go:18-21`). A put holds its entry for the whole receive, so two puts never
+/// interleave `set_len`/`seek`/`write_all` in one file. The key is the path, not the client and the
+/// name: two stores can share a directory, and `doc.nA` without a client is the same file as `doc`
+/// from client `nA`.
+static IN_FLIGHT: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+fn in_flight() -> MutexGuard<'static, HashSet<PathBuf>> {
+    IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner())
 }
+
+/// RAII claim on an [`IN_FLIGHT`] partial file, released on drop: also on an early return, an error
+/// or a panic in `put_file_for_client`.
+struct InFlightGuard(PathBuf);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        // A poisoned lock still lets us recover the set and remove our entry — leaving a stale key
-        // claimed would wedge all future transfers of that name behind a phantom conflict.
-        let mut set = self.set.lock().unwrap_or_else(|p| p.into_inner());
-        set.remove(&self.key);
+        in_flight().remove(&self.0);
     }
 }
 
@@ -458,8 +463,8 @@ impl TaildropStore {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         Ok(Self {
+            canonical_root: root.canonicalize()?,
             root,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
             active_hashes: Arc::new(Mutex::new(HashMap::new())),
             arrivals: Arc::new(tokio::sync::Notify::new()),
         })
@@ -480,23 +485,19 @@ impl TaildropStore {
         })
     }
 
-    /// Claim `(client_id, base)` as in-flight, returning an RAII guard that frees it on drop.
-    /// Returns [`TaildropError::FileExists`] if another transfer already holds the key (Go
+    /// Claim the partial file of `(client_id, base)`, returning an RAII guard that frees it on drop.
+    /// Returns [`TaildropError::FileExists`] if another transfer already holds it (Go
     /// `feature/taildrop/send.go:106-123`).
     fn claim_in_flight_for(
         &self,
         client_id: &str,
         base: &str,
     ) -> Result<InFlightGuard, TaildropError> {
-        let key = (client_id.to_string(), base.to_string());
-        let mut set = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(key.clone()) {
+        let key = self.canonical_root.join(partial_name_for(client_id, base));
+        if !in_flight().insert(key.clone()) {
             return Err(TaildropError::FileExists);
         }
-        Ok(InFlightGuard {
-            set: self.in_flight.clone(),
-            key,
-        })
+        Ok(InFlightGuard(key))
     }
 
     #[cfg(test)]
@@ -506,8 +507,7 @@ impl TaildropStore {
 
     /// The partial-file path for an already-validated `(client_id, base)`.
     fn partial_path_for(&self, client_id: &str, base: &str) -> PathBuf {
-        self.root
-            .join(format!("{base}{}", partial_suffix_for_client(client_id)))
+        self.root.join(partial_name_for(client_id, base))
     }
 
     /// List partial filenames in the store root belonging to `client_id`, sorted by name (Go
@@ -612,28 +612,6 @@ impl TaildropStore {
                 return 0;
             }
         };
-        // Snapshot the in-flight keys once; an active transfer must never have its partial reaped.
-        let in_flight: HashSet<(String, String)> = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let is_in_flight = |set: &HashSet<(String, String)>, stripped: &str| -> bool {
-            // Unscoped `<base>.partial`
-            if set.contains(&(String::new(), stripped.to_owned())) {
-                return true;
-            }
-            // Per-client `<base>.<client_id>.partial` (Go `feature/taildrop/delete.go:88-96`)
-            if let Some((base, client_id)) = stripped.rsplit_once('.')
-                && !base.is_empty()
-                && set.contains(&(client_id.to_owned(), base.to_owned()))
-            {
-                return true;
-            }
-            false
-        };
-
         let mut deleted = 0usize;
         for entry in entries.flatten() {
             // `metadata()` here is lstat-based (does not follow symlinks); a symlink is never a
@@ -651,32 +629,30 @@ impl TaildropStore {
             if is_partial.is_none() && is_deleted_marker.is_none() {
                 continue;
             }
-            if let Some(stripped) = is_partial
-                && is_in_flight(&in_flight, stripped)
-            {
-                continue; // an active transfer owns this partial — never reap it (Go "no active put")
-            }
-            // Age check: keep anything modified within `delete_delay` of `now`. An unreadable or
-            // future mtime is treated as fresh (kept) — fail-safe toward not deleting a live file.
-            let age_ok = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= delete_delay);
-            if !age_ok {
-                continue;
-            }
-            // Hold `in_flight` across the final check and `remove_file` for aged partials so a
-            // newly-starting PUT cannot claim this key and have its partial unlinked concurrently.
-            let _in_flight_guard = if let Some(stripped) = is_partial {
-                let guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-                if is_in_flight(&guard, stripped) {
+            // Hold `IN_FLIGHT` from the check to `remove_file`, so a starting put cannot claim this
+            // partial and have it unlinked. An active transfer owns its partial: never reap it (Go
+            // "no active put", `feature/taildrop/delete.go:88-96`).
+            let _in_flight_guard = if is_partial.is_some() {
+                let guard = in_flight();
+                if guard.contains(&self.canonical_root.join(&name)) {
                     continue;
                 }
                 Some(guard)
             } else {
                 None
             };
+            // Age check: keep anything modified within `delete_delay` of `now`. Read the time here,
+            // with the claim excluded: a put may have written and ended since the listing. An
+            // unreadable or future mtime is treated as fresh (kept) — fail-safe toward not deleting
+            // a live file.
+            let age_ok = std::fs::symlink_metadata(entry.path())
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= delete_delay);
+            if !age_ok {
+                continue;
+            }
             // For `.deleted` tombstones (Go `feature/taildrop/delete.go:152-163`), remove the
             // target file first (refusing symlinks) before removing the tombstone itself.
             if let Some(target_name) = is_deleted_marker
@@ -1671,6 +1647,32 @@ mod tests {
 
     /// An in-flight transfer's partial is NEVER reaped, even when aged (Go's "no active put" check):
     /// while a base name is claimed, the reaper skips its partial regardless of mtime.
+    /// The claim follows the file on disk, not the store or the way its name is made.
+    #[test]
+    fn one_partial_file_has_one_writer() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let second = TaildropStore::new(root.join("sub/..")).unwrap();
+
+        let claim = store.claim_in_flight_for("nA", "doc").unwrap();
+        for (other, client, name) in [(&second, "nA", "doc"), (&store, "", "doc.nA")] {
+            assert!(matches!(
+                other.claim_in_flight_for(client, name),
+                Err(TaildropError::FileExists)
+            ));
+        }
+        assert!(second.claim_in_flight_for("nB", "doc").is_ok());
+
+        std::fs::write(root.join("doc.nA.partial"), b"in progress").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(48 * 3600);
+        assert_eq!(second.reap_abandoned_partials(later, DELETE_DELAY), 0);
+        drop(claim);
+        assert_eq!(second.reap_abandoned_partials(later, DELETE_DELAY), 1);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[tokio::test]
     async fn reaper_spares_in_flight_partial() {
         let root = tmp_root();

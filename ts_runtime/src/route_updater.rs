@@ -201,9 +201,9 @@ pub struct SelfRouteUpdate {
 /// selector here rather than re-resolving it in the responder keeps a single deterministic answer.
 ///
 /// `node` is `None` when no exit node is configured, the selector matches no peer, or the matched
-/// peer advertises no default route. In those `None` cases DNS has no active exit node and still
-/// uses the host network (unlike an expired or unreachable exit node that advertises `/0`, where
-/// `node` stays `Some` so DNS fails closed).
+/// peer advertises no default route. In those `None` cases DNS has no active exit node, and plain
+/// DNS still uses the host network. Encrypted DNS does so only when no exit node is configured. An
+/// expired or unreachable exit node that advertises `/0` stays `Some`, so all DNS fails closed.
 #[derive(Clone)]
 pub struct ActiveExitNode {
     pub node: Option<Arc<ts_control::Node>>,
@@ -494,8 +494,8 @@ impl RouteUpdater {
         // installed routes). For an expired or unreachable exit node, keeping `ActiveExitNode`
         // populated ensures `MagicDnsActor` retains `exit_node_id` so DNS fails closed rather than
         // dialing public resolvers over the host network. (When the selected exit node advertises
-        // no `/0`, is absent from the netmap, or matches no peer, `ActiveExitNode` is `None` and
-        // DNS still uses the host network.)
+        // no `/0`, is absent from the netmap, or matches no peer, `ActiveExitNode` is `None`: plain
+        // DNS still uses the host network, encrypted DNS does not.)
         let active_exit_id = resolved_exit_advertises_default
             .then(|| exit_node_id.clone())
             .flatten();
@@ -1540,7 +1540,7 @@ mod tests {
         route_tap.wait_for_startup().await;
         env.subscribe::<PeerRouteUpdate>(&route_tap).await.unwrap();
 
-        let (exit_tx, exit_rx) = watch::channel(None);
+        let (exit_tx, mut exit_rx) = watch::channel(None);
         let exit_tap = ActiveExitTap::spawn(exit_tx);
         exit_tap.wait_for_startup().await;
         env.subscribe::<ActiveExitNode>(&exit_tap).await.unwrap();
@@ -1582,7 +1582,17 @@ mod tests {
             "RouteUpdater must publish PeerRouteUpdate"
         );
 
-        let published = exit_rx.borrow().clone();
+        // The two updates reach their subscribers separately.
+        let published = tokio::time::timeout(
+            Duration::from_secs(2),
+            exit_rx.wait_for(|a: &Option<ActiveExitNode>| {
+                a.as_ref().is_some_and(|a| a.node.is_some())
+            }),
+        )
+        .await
+        .expect("RouteUpdater must publish ActiveExitNode even when the exit peer's /0 is not installed")
+        .unwrap()
+        .clone();
         let active_node = published.as_ref().and_then(|a| a.node.as_ref());
         assert_eq!(
             active_node.map(|n| &n.stable_id),

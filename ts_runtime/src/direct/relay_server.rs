@@ -20,7 +20,14 @@ use crate::{packetfilter::CapGrants, peer_tracker::PeerDb};
 
 /// The node attribute that prevents this node from acting as a peer relay server (Go
 /// `nodecap.DisableRelayServer`, `tailcfg/nodecap/nodecap.go:310`).
-pub(super) const NODE_ATTR_DISABLE_RELAY_SERVER: &str = "disable-relay-server";
+const NODE_ATTR_DISABLE_RELAY_SERVER: &str = "disable-relay-server";
+
+/// Whether control's attributes on the self node keep the relay server off. Go looks at
+/// `disable-relay-server` only. `only-tcp-443` says that this network allows no UDP, and the relay
+/// server has UDP sockets of its own, so it stops too.
+pub(super) fn disabled_by_control(self_node: &Node) -> bool {
+    self_node.has_node_attr(NODE_ATTR_DISABLE_RELAY_SERVER) || self_node.only_tcp_443()
+}
 
 /// The peer capability that grants a peer permission to allocate endpoints on this relay server
 /// (Go `peercap.Relay`, `tailcfg/peercap/peercap.go:59`; `ts_peercapability::Name::RELAY`).
@@ -316,7 +323,7 @@ pub(super) fn make_alloc_handler(
             let grants_rx = grants_rx.clone();
             Box::pin(async move {
                 let self_node = self_rx.borrow().clone()?;
-                if self_node.has_node_attr(NODE_ATTR_DISABLE_RELAY_SERVER) {
+                if disabled_by_control(&self_node) {
                     return None;
                 }
                 let grants = grants_rx.borrow().clone();
@@ -888,38 +895,24 @@ mod tests {
             other => panic!("unexpected disco response: {other:?}"),
         }
 
-        // 3. `disable-relay-server` in StateUpdate stops the relay server; clearing it restarts it.
-        let mut disabled_self = node(
-            "100.64.0.1/32",
-            121,
-            &[NODE_ATTR_DISABLE_RELAY_SERVER],
-            false,
-        );
-        disabled_self.node_key = self_node.node_key;
-        disabled_self.disco_key = self_node.disco_key;
-        direct
-            .ask(Arc::new(ts_control::StateUpdate {
-                node: Some(disabled_self),
-                ..empty_state_update()
-            }))
-            .await
-            .unwrap();
-        assert_eq!(
-            direct.ask(PeerRelayServerStatus).await.unwrap().udp_port,
-            None
-        );
-
-        direct
-            .ask(Arc::new(ts_control::StateUpdate {
-                node: Some(self_node),
-                ..empty_state_update()
-            }))
-            .await
-            .unwrap();
-        assert_eq!(
-            direct.ask(PeerRelayServerStatus).await.unwrap().udp_port,
-            Some(0)
-        );
+        // 3. `disable-relay-server` or `only-tcp-443` in StateUpdate stops the relay server;
+        // clearing it restarts it.
+        for attr in [NODE_ATTR_DISABLE_RELAY_SERVER, "only-tcp-443"] {
+            let mut disabled_self = node("100.64.0.1/32", 121, &[attr], false);
+            disabled_self.node_key = self_node.node_key;
+            disabled_self.disco_key = self_node.disco_key;
+            for (self_node, udp_port) in [(disabled_self, None), (self_node.clone(), Some(0))] {
+                direct
+                    .ask(Arc::new(ts_control::StateUpdate {
+                        node: Some(self_node),
+                        ..empty_state_update()
+                    }))
+                    .await
+                    .unwrap();
+                let status = direct.ask(PeerRelayServerStatus).await.unwrap();
+                assert_eq!(status.udp_port, udp_port, "{attr}");
+            }
+        }
 
         // 4. A DERP map update with `node: None` refreshes STUN servers on the relay server.
         let fake_stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
