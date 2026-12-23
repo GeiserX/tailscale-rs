@@ -41,6 +41,21 @@ pub fn auth_key() -> Option<String> {
     std::env::var("TS_RS_TEST_AUTHKEY").ok()
 }
 
+/// A free UDP port below the ones that systems pick for port 0. A test can leave it and come back:
+/// no other program gets it in between.
+pub fn quiet_udp_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Another process of the same tests starts at another port.
+        let port =
+            20_000 + (std::process::id().wrapping_mul(97).wrapping_add(next) % 10_000) as u16;
+        if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// A loopback address that refuses every TCP connect for as long as the returned guard lives.
 ///
 /// Its port belongs to a connected socket. So nothing listens there, and no other socket can take
