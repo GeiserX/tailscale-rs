@@ -49,7 +49,18 @@ defmodule Tailscale.Native do
   """
   @opaque loopback_handle :: reference()
 
+  @typedoc """
+  A native wait that sends a message to the process that started it. It ends when it is GC'd.
+  """
+  @opaque wait :: reference()
+
   defp err, do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  End a wait. No message comes after this. Idempotent.
+  """
+  @spec wait_cancel(wait()) :: :ok
+  def wait_cancel(_wait), do: err()
 
   @doc """
   Open a new tailnet connection.
@@ -86,11 +97,17 @@ defmodule Tailscale.Native do
   def udp_send(_sock, _ip, _port, _msg), do: err()
 
   @doc """
-  Receive an incoming UDP packet on the given socket.
+  Take the next UDP packet of the socket, or `:wait` when there is none yet. Non-blocking.
   """
-  @spec udp_recv(udp_socket()) ::
-          {:ok, :inet.ip_address(), :inet.port_number(), binary()} | {:error, any()}
-  def udp_recv(_sock), do: err()
+  @spec udp_recv_take(udp_socket()) ::
+          {:ok, :inet.ip_address(), :inet.port_number(), binary()} | :wait | {:error, any()}
+  def udp_recv_take(_sock), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `udp_recv_take/1` should be called again.
+  """
+  @spec udp_recv_wait(udp_socket(), reference()) :: wait()
+  def udp_recv_wait(_sock, _ref), do: err()
 
   @doc """
   Get the local address to which the given UDP socket is bound.
@@ -126,10 +143,17 @@ defmodule Tailscale.Native do
   def tcp_connect(_dev, _addr, _port), do: err()
 
   @doc """
-  Accept an incoming TCP connection. Blocks until one is available.
+  Take the next connection of the listener, or `:wait` when there is none yet. Non-blocking.
   """
-  @spec tcp_accept(tcp_listener()) :: {:ok, tcp_stream()} | {:error, any()}
-  def tcp_accept(_listener), do: err()
+  @spec tcp_accept_take(tcp_listener()) ::
+          {:ok, tcp_stream()} | :wait | {:error, any()}
+  def tcp_accept_take(_listener), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `tcp_accept_take/1` should be called again.
+  """
+  @spec tcp_accept_wait(tcp_listener(), reference()) :: wait()
+  def tcp_accept_wait(_listener, _ref), do: err()
 
   @doc """
   Send a message to the remote peer on the given tcp socket, blocking until at least one byte can be
@@ -141,10 +165,17 @@ defmodule Tailscale.Native do
   def tcp_send(_stream, _msg), do: err()
 
   @doc """
-  Receive incoming data from the tcp socket, blocking until at least one byte can be received.
+  Take the next data of the stream, or `:wait` when there is none yet. Non-blocking.
   """
-  @spec tcp_recv(tcp_stream()) :: {:ok, binary()} | {:error, any()}
-  def tcp_recv(_stream), do: err()
+  @spec tcp_recv_take(tcp_stream()) ::
+          {:ok, binary()} | :wait | {:error, any()}
+  def tcp_recv_take(_stream), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `tcp_recv_take/1` should be called again.
+  """
+  @spec tcp_recv_wait(tcp_stream(), reference()) :: wait()
+  def tcp_recv_wait(_stream, _ref), do: err()
 
   @doc """
   Get the local address to which the given TCP stream is bound.
@@ -276,13 +307,20 @@ defmodule Tailscale.Native do
   def listen_funnel(_dev, _config, _funnel_only), do: err()
 
   @doc """
-  Accept a connection from a Funnel listener, blocking until there is one.
+  Take the next connection of the Funnel listener, or `:wait` when there is none yet. Non-blocking.
   """
-  @spec funnel_accept(funnel_listener()) :: {:ok, funnel_stream()} | {:error, any()}
-  def funnel_accept(_listener), do: err()
+  @spec funnel_accept_take(funnel_listener()) ::
+          {:ok, funnel_stream()} | :wait | {:error, any()}
+  def funnel_accept_take(_listener), do: err()
 
   @doc """
-  Stop a Funnel listener. A waiting `funnel_accept/1` returns an error.
+  Send `{ref, :ready}` to the caller when `funnel_accept_take/1` should be called again.
+  """
+  @spec funnel_accept_wait(funnel_listener(), reference()) :: wait()
+  def funnel_accept_wait(_listener, _ref), do: err()
+
+  @doc """
+  Stop a Funnel listener. A waiting `accept` returns an error.
   """
   @spec funnel_close_listener(funnel_listener()) :: :ok
   def funnel_close_listener(_listener), do: err()
@@ -294,10 +332,18 @@ defmodule Tailscale.Native do
   def funnel_send(_stream, _msg), do: err()
 
   @doc """
-  Receive bytes from a Funnel stream. An empty binary means that the client finished sending.
+  Take the next data of the Funnel stream, or `:wait` when there is none yet. Non-blocking. An
+  empty binary means that the client finished sending.
   """
-  @spec funnel_recv(funnel_stream()) :: {:ok, binary()} | {:error, any()}
-  def funnel_recv(_stream), do: err()
+  @spec funnel_recv_take(funnel_stream()) ::
+          {:ok, binary()} | :wait | {:error, any()}
+  def funnel_recv_take(_stream), do: err()
+
+  @doc """
+  Send `{ref, :ready}` to the caller when `funnel_recv_take/1` should be called again.
+  """
+  @spec funnel_recv_wait(funnel_stream(), reference()) :: wait()
+  def funnel_recv_wait(_stream, _ref), do: err()
 
   @doc """
   Finish sending on a Funnel stream.

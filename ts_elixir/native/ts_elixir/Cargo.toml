@@ -20,6 +20,9 @@ ts_runtime = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 
+[dev-dependencies]
+ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
+
 [lib]
 # Rustler looks for a library with the name of the package.
 name = "geiserx_ts_elixir"

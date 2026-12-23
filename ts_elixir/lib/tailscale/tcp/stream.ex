@@ -3,6 +3,8 @@ defmodule Tailscale.Tcp.Stream do
   Tailscale TCP sockets (connected).
   """
 
+  alias Tailscale.{Native, Wait}
+
   @typedoc """
   A handle to a TCP stream (connected socket).
   """
@@ -32,12 +34,20 @@ defmodule Tailscale.Tcp.Stream do
     end
   end
 
-  @spec recv(t()) :: {:ok, binary()} | {:error, any()}
+  @spec recv(t(), timeout()) :: {:ok, binary()} | {:error, any()}
   @doc """
-  Receive data from the TCP socket, blocking until at least one byte can be received.
+  Receive data from the TCP socket, blocking until at least one byte can be received, or until
+  `timeout` milliseconds have passed: then it returns `{:error, :timeout}`.
+
+  A process that times out or is killed while it waits loses no data: the next call returns it. A call
+  holds no thread of the VM while it waits.
   """
-  def recv(res) do
-    Tailscale.Native.tcp_recv(res)
+  def recv(stream, timeout \\ :infinity) do
+    Wait.receive_from(
+      fn -> Native.tcp_recv_take(stream) end,
+      fn ref -> Native.tcp_recv_wait(stream, ref) end,
+      timeout
+    )
   end
 
   @spec local_addr(t()) :: {:inet.ip_address(), :inet.port_number()}

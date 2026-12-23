@@ -1,13 +1,39 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use rustler::{Binary, Encoder, ResourceArc, Term};
 
 use crate::{
-    Device, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ip_to_erl, ok_arc,
+    Bytes, Device, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ip_to_erl,
+    ok_arc,
+    wait::{Inbound, Wait, received_to_erl},
 };
 
 pub struct UdpSocket {
     inner: Arc<tailscale::netstack::UdpSocket>,
+    received: Inbound<(SocketAddr, Bytes)>,
+}
+
+impl UdpSocket {
+    fn new(inner: tailscale::netstack::UdpSocket) -> Self {
+        let inner = Arc::new(inner);
+        Self {
+            received: receiving(&inner),
+            inner,
+        }
+    }
+}
+
+pub(crate) fn receiving(
+    sock: &Arc<tailscale::netstack::UdpSocket>,
+) -> Inbound<(SocketAddr, Bytes)> {
+    let sock = Arc::clone(sock);
+    Inbound::reading(move || {
+        let sock = Arc::clone(&sock);
+        async move {
+            let (who, msg) = sock.recv_from_bytes().await?;
+            Ok((who, Bytes(msg.to_vec())))
+        }
+    })
 }
 
 #[rustler::resource_impl]
@@ -22,9 +48,7 @@ fn udp_bind(env: rustler::Env, dev: ResourceArc<Device>, ip: Term, port: u16) ->
         let addr = ip.ok_or("invalid ip addr")?.resolve(&dev).await?;
         let sock = dev.udp_bind((addr, port).into()).await?;
 
-        ok_arc(UdpSocket {
-            inner: Arc::new(sock),
-        })
+        ok_arc(UdpSocket::new(sock))
     });
 
     erl_result(env, sock)
@@ -54,20 +78,20 @@ fn udp_send<'env>(
     }
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn udp_recv(env: rustler::Env, sock: ResourceArc<UdpSocket>) -> Term {
-    let (who, msg) = match sock.inner.recv_from_bytes_blocking() {
-        Ok((who, msg)) => (who, msg),
-        Err(e) => return erl_result(env, Result::<()>::Err(e.into())),
-    };
+#[rustler::nif]
+fn udp_recv_take(env: rustler::Env<'_>, sock: ResourceArc<UdpSocket>) -> Term<'_> {
+    received_to_erl(env, sock.received.receive(), |(who, msg)| {
+        (atoms::ok(), ip_to_erl(env, who.ip()), who.port(), msg).encode(env)
+    })
+}
 
-    (
-        atoms::ok(),
-        ip_to_erl(env, who.ip()),
-        who.port(),
-        crate::Bytes(msg.to_vec()),
-    )
-        .encode(env)
+#[rustler::nif]
+fn udp_recv_wait(
+    env: rustler::Env<'_>,
+    sock: ResourceArc<UdpSocket>,
+    reference: Term<'_>,
+) -> ResourceArc<Wait> {
+    ResourceArc::new(Wait::start(env, reference, sock.received.ready()))
 }
 
 #[rustler::nif]

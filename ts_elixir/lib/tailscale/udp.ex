@@ -3,6 +3,8 @@ defmodule Tailscale.Udp do
   Tailscale UDP sockets.
   """
 
+  alias Tailscale.{Native, Wait}
+
   @typedoc """
   A handle to a tailscale UDP socket.
   """
@@ -40,12 +42,21 @@ defmodule Tailscale.Udp do
     Tailscale.Native.udp_send(sock, remote, port, payload)
   end
 
-  @spec recv(t()) :: {:ok, Tailscale.ip_addr(), :inet.port_number(), binary()} | {:error, any()}
+  @spec recv(t(), timeout()) ::
+          {:ok, Tailscale.ip_addr(), :inet.port_number(), binary()} | {:error, any()}
   @doc """
-  Receive a packet from the socket, blocking until one is ready.
+  Receive a packet from the socket, blocking until one is ready, or until `timeout` milliseconds have
+  passed: then it returns `{:error, :timeout}`.
+
+  A process that times out or is killed while it waits loses no packet: the next call returns it. A
+  call holds no thread of the VM while it waits.
   """
-  def recv(sock) do
-    Tailscale.Native.udp_recv(sock)
+  def recv(sock, timeout \\ :infinity) do
+    Wait.receive_from(
+      fn -> Native.udp_recv_take(sock) end,
+      fn ref -> Native.udp_recv_wait(sock, ref) end,
+      timeout
+    )
   end
 
   @doc """
