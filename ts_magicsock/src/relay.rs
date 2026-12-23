@@ -449,6 +449,11 @@ impl RelayPath {
         (c.trust_until > now).then_some((c.addr, self.endpoint.vni))
     }
 
+    /// Retain the last trust deadline even when the address no longer gets copies.
+    pub(crate) fn last_trusted(&self) -> Option<Instant> {
+        Some(self.confirmed?.trust_until)
+    }
+
     /// The confirmed relay address once its trust has lapsed, until Go would have cleared it.
     ///
     /// Go's `bestAddr` can be a relay address, and while it is untrusted each packet goes to it
