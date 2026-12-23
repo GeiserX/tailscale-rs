@@ -302,6 +302,13 @@ pub struct Device {
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
     /// ingress sink stay alive until the receiver closes or the `Device` drops. Empty until the first `listen_funnel`.
     funnel: ts_runtime::funnel::FunnelSlot,
+    /// Whether the node key was stored before this device started. The engine itself
+    /// always has a key, so only [`tsnet::Server`], which loads it, can tell.
+    #[cfg(feature = "tsnet")]
+    stored_node_key: bool,
+    /// Whether control took a [`Device::logout`].
+    #[cfg(feature = "tsnet")]
+    logged_out: std::sync::atomic::AtomicBool,
 }
 
 /// Map a [`ts_runtime::taildrop::TaildropError`] to the device-facing [`Error`]. `Error` is a
@@ -506,6 +513,10 @@ impl Device {
             channel,
             serve: std::sync::Mutex::new(None),
             funnel: Default::default(),
+            #[cfg(feature = "tsnet")]
+            stored_node_key: false,
+            #[cfg(feature = "tsnet")]
+            logged_out: Default::default(),
         })
     }
 
@@ -917,6 +928,8 @@ impl Device {
     /// host socket — the host's real origin IP is never used to reach the destination. Unlike Go, the
     /// LocalAPI HTTP surface is not served (this fork exposes status/whois/id-token natively on
     /// `Device`); only the SOCKS5 proxy is provided.
+    ///
+    /// It starts before the first netmap too, and every connection fails until the node has one.
     pub async fn loopback(&self) -> Result<(std::net::SocketAddr, String, LoopbackHandle), Error> {
         loopback::start(self.overlay_dialer().await?).await
     }
@@ -931,9 +944,6 @@ impl Device {
             .ask(ts_runtime::control_runner::WatchSelfNode)
             .await
             .map_err(ts_runtime::Error::from)?;
-        if me.borrow().is_none() {
-            return Err(Error::NotConnected);
-        }
         let peer_tracker = self.runtime.peer_tracker.clone();
         let resolve: loopback::Resolver = std::sync::Arc::new(move |name: String| {
             let peer_tracker = peer_tracker.clone();
@@ -968,7 +978,7 @@ impl Device {
     /// Available only with the **`hyper`** crate feature.
     ///
     /// # Errors
-    /// Fails for the same reason as [`Device::loopback`]'s setup: the self node is not available yet.
+    /// Fails if the runtime has shut down.
     #[cfg(feature = "hyper")]
     pub async fn http_connector(&self) -> Result<crate::http::TailnetConnector, Error> {
         Ok(crate::http::TailnetConnector::new(
@@ -1858,7 +1868,13 @@ impl Device {
     /// rotate the on-disk node key — re-registering with the same key (a fresh
     /// [`Device::new`]) is the re-login path.
     pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
-        self.runtime.logout().await
+        self.runtime.logout().await?;
+        // Go deletes the profile, and the key with it, once control took the logout
+        // (`ipn/ipnlocal/local.go:7531-7540`).
+        #[cfg(feature = "tsnet")]
+        self.logged_out
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Snapshot this node's client metrics in Prometheus text exposition format.
