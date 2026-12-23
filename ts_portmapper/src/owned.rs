@@ -174,6 +174,9 @@ enum MapGrant {
     Pending {
         evidence: Arc<SendEvidence>,
         existed: bool,
+        // A reply can settle only this MAP. Save earlier ambiguous
+        // creates, including their lease kind and absence evidence.
+        prior_upnp: Vec<UpnpTarget>,
     },
     Settled,
 }
@@ -482,6 +485,12 @@ impl OwnedRules {
             MapGrant::Pending {
                 evidence: evidence.clone(),
                 existed,
+                prior_upnp: e
+                    .upnp_targets
+                    .iter()
+                    .filter(|t| matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
+                    .cloned()
+                    .collect(),
             },
         );
         #[cfg(test)]
@@ -496,7 +505,12 @@ impl OwnedRules {
         let Some(i) = self.find(id) else {
             return;
         };
-        let Ownership::Map(_, MapGrant::Pending { evidence, existed }) = &self.entries[i].ownership
+        let Ownership::Map(
+            _,
+            MapGrant::Pending {
+                evidence, existed, ..
+            },
+        ) = &self.entries[i].ownership
         else {
             return;
         };
@@ -702,8 +716,9 @@ impl OwnedRules {
         );
     }
 
-    /// Remove an `Unconfirmed` UPnP target after a definitive SOAP refusal or once the create
-    /// confirmed. Confirmed targets are untouched.
+    /// Undo this attempt's provisional target after a definitive SOAP refusal
+    /// or confirmation. An earlier unanswered create can still need a delete,
+    /// even when both requests used the same service and external port.
     pub(crate) fn remove_upnp_unconfirmed(
         &mut self,
         id: RuleId,
@@ -711,11 +726,22 @@ impl OwnedRules {
         external_port: std::num::NonZeroU16,
     ) {
         if let Some(i) = self.find(id) {
-            self.entries[i].upnp_targets.retain(|t| {
-                !(t.service == *service
+            let entry = &mut self.entries[i];
+            let same = |t: &UpnpTarget| {
+                t.service == *service
                     && t.external_port == external_port
-                    && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
-            });
+                    && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. })
+            };
+            let Some(pos) = entry.upnp_targets.iter().position(same) else {
+                return;
+            };
+            if let Ownership::Map(_, MapGrant::Pending { prior_upnp, .. }) = &entry.ownership
+                && let Some(previous) = prior_upnp.iter().find(|t| same(t))
+            {
+                entry.upnp_targets[pos].kind = previous.kind.clone();
+            } else {
+                entry.upnp_targets.remove(pos);
+            }
         }
     }
 
@@ -1247,6 +1273,49 @@ mod tests {
     fn pmp(port: u16) -> Rule {
         Rule::Pmp {
             internal: NonZeroU16::new(port).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_refused_retry_keeps_an_earlier_unanswered_upnp_create() {
+        let now = Instant::now();
+        let port = NonZeroU16::new(41641).unwrap();
+        let service = crate::upnp::ServiceEndpoint {
+            kind: crate::upnp::ServiceKind::WanIp1,
+            port: 1900,
+            control_path: "/ctl".to_owned(),
+        };
+        for permanent in [true, false] {
+            let mut rules = OwnedRules::default();
+            let id = rules
+                .add_pending(Rule::Upnp { internal: port }, NetGen(1), gw(), now)
+                .unwrap();
+            let first = rules.claim_map(id, now, false).unwrap();
+            rules.record_upnp_unconfirmed(id, service.clone(), port, permanent);
+            first.enter(0);
+            rules.finish_map(id, now); // No reply.
+
+            let retry = rules.claim_map(id, now, true).unwrap();
+            rules.record_upnp_unconfirmed(id, service.clone(), port, false);
+            if !permanent {
+                // The opposite order: a refused permanent fallback cannot
+                // extend the earlier timed lease either.
+                rules.record_upnp_unconfirmed(id, service.clone(), port, true);
+            }
+            retry.enter(0);
+            rules.remove_upnp_unconfirmed(id, &service, port);
+            rules.finish_map(id, now);
+            assert_eq!(rules.get(id).unwrap().is_permanent(), permanent);
+            let later = now + Duration::from_secs(86400);
+            rules.drop_expired(later);
+            let cleanup = rules.claim_for_close(later, Some(&gw()));
+            assert_eq!(cleanup.len(), usize::from(permanent));
+            if permanent {
+                let targets = cleanup[0].ordered_upnp_targets(later);
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].service, service);
+                assert_eq!(targets[0].external_port, port);
+            }
         }
     }
 

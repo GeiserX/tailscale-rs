@@ -679,7 +679,6 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
         let existing = adopted
             .map(|(id, _)| id)
             .or_else(|| self.data.owned.live_for(&rule, net_gen));
-        let existed = existing.is_some();
         let rule_id = match existing {
             Some(id) => id,
             None => match self
@@ -699,6 +698,14 @@ impl<T: PxpTransport + 'static> Lifecycle<T> {
                 }
             },
         };
+        // A fresh id may have inherited parked UPnP targets. A refused
+        // or unsent MAP cannot retire those earlier creates either.
+        let existed = existing.is_some()
+            || self
+                .data
+                .owned
+                .get(rule_id)
+                .is_some_and(|e| !e.upnp_targets.is_empty());
         let ids: HashSet<_> = self
             .data
             .owned
