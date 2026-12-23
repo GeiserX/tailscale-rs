@@ -1,1 +1,0 @@
-- **host-net (Windows)**: keep the IPv6 MagicDNS nameserver (`fd7a:115c:a1e0::53`) in NRPT rules and the IPv6 adapter `NameServer` registry value when the TUN adapter has a tailnet IPv6 address, matching Go `net/dns/manager_windows.go`. Not yet run on a Windows host.

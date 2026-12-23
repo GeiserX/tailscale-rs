@@ -1,1 +1,0 @@
-* **tailscale:** Fix four dial-by-name DNS edge cases: select IPv6 for `Family::Any` on IPv6-only nodes, use a truncation-aware internal DNS query so >512-byte replies do not fail with `TC`, stop search expansion when MagicDNS keeps the original name local, and bind extracted A/AAAA records to the question name or its CNAME chain.

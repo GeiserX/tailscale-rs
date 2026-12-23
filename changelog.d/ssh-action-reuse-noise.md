@@ -1,1 +1,0 @@
-* **control,ssh:** Add `ts_control::SshActionClient` and `tailscale::ssh::SshActionHold` so a Tailscale SSH `holdAndDelegate` check reuses one Noise HTTP/2 connection across retries and chained hops, dropping and redialing only after a transport error.

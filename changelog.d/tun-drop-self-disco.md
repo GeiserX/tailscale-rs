@@ -1,1 +1,0 @@
-- **tun**: drop this node's own disco packets if they appear on the TUN device (outbound or inbound), matching Go `net/tstun/wrap.go` (`isSelfDisco`) so an unbound socket family cannot confirm a direct path through the tunnel.
