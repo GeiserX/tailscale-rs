@@ -3452,22 +3452,36 @@ fn control_health(map: &FoldedMap, server: &url::Url) -> BTreeMap<String, Displa
         if let Some((_, label)) = &mut msg.primary_action {
             *label = plain_text(label);
         }
-        (plain_text(&id), msg)
+        (plain_id(&id), msg)
     });
     shown.collect()
 }
 
-/// `text` with a space for each character that a terminal acts on: the control characters, and those
-/// that change the direction of the text.
+/// `text` with a space for each character that a terminal acts on.
 fn plain_text(text: &str) -> String {
-    text.replace(
-        |c: char| {
-            c.is_control()
-                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        },
-        " ",
-    )
+    text.replace(acts_on_terminal, " ")
+}
+
+/// `id` with an escape for each character that a terminal acts on, and for the backslash, so that two
+/// IDs never become one.
+fn plain_id(id: &str) -> String {
+    let mut plain = String::with_capacity(id.len());
+    for c in id.chars() {
+        if c == '\\' || acts_on_terminal(c) {
+            plain.extend(c.escape_unicode());
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// Whether a terminal acts on `c`: the control characters, and those that change the direction of the
+/// text.
+fn acts_on_terminal(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Whether the control server at `server` may send `url` for the user to open (Go
@@ -4490,11 +4504,17 @@ mod valid_pop_browser_url_tests {
             ..Default::default()
         };
         let map = ts_control::FoldedMap {
-            display_messages: std::sync::Arc::new([(RAW.to_owned(), message(RAW))].into()),
+            display_messages: std::sync::Arc::new(
+                ["a b", "a\u{202e}b", "a\x1bb", r"a\u{1b}b"]
+                    .map(|id| (id.to_owned(), message(RAW)))
+                    .into(),
+            ),
             ..Default::default()
         };
         let got = super::control_health(&map, &ts_control::DEFAULT_CONTROL_SERVER);
-        assert_eq!(got, [(PLAIN.to_owned(), message(PLAIN))].into());
+        // No two IDs become one.
+        let ids = ["a b", r"a\u{202e}b", r"a\u{1b}b", r"a\u{5c}u{1b}b"];
+        assert_eq!(got, ids.map(|id| (id.to_owned(), message(PLAIN))).into());
     }
 
     /// Go's `TestDisplayMessagesURLFilter` (`ipn/ipnlocal/local_test.go:9162-9201`): the message

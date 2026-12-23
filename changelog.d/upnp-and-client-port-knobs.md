@@ -5,3 +5,5 @@
   next link change. New: `MagicSock::rebind_to_port` and
   `PortMapper::set_upnp_enabled`. `Client::set_upnp_enabled(true)` no longer overrides
   `TS_DISABLE_UPNP`.
+* **magicsock:** With `enable_ipv6` on a host without IPv6, a rebind now keeps the UDP port. It took a
+  random one.

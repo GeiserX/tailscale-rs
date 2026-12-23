@@ -2311,8 +2311,10 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         // it on Close.
         #[cfg(feature = "portmapper")]
         if let (Some(node), Some(pm)) = (msg.node.as_ref(), &self.portmap) {
-            pm.set_upnp_disabled(node.has_node_attr(NODE_ATTR_DISABLE_UPNP));
-            pm.set_only_tcp_443(node.only_tcp_443());
+            pm.set_knobs(
+                node.has_node_attr(NODE_ATTR_DISABLE_UPNP),
+                node.only_tcp_443(),
+            );
         }
         if let Some(node) = msg.node.as_ref() {
             self.follow_client_port(node).await;
