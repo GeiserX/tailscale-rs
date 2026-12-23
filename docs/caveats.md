@@ -126,7 +126,7 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   the tailnet's records, routes and DNS servers. They never ask the resolver of the host. With
   `accept_dns` off, `dial` finds only the names of nodes. On Windows, DNS servers in the tailnet do
   not answer yet.
-- **Not available:** `listen_service`, `register_fallback_tcp_handler` and the app connector.
+- **Not available:** `listen_service` and `register_fallback_tcp_handler`.
 
 ### macOS: one node in TUN mode
 
