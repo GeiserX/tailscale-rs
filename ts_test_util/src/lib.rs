@@ -1,8 +1,8 @@
 #![doc = include_str!("../README.md")]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 /// Check whether an environment variable is truthy (case-insensitive: `1`, `on`, `true`,
 /// `yes`).
@@ -98,6 +98,26 @@ pub async fn refusing_port() -> (impl Sized, SocketAddr) {
     let addr = socket.local_addr().unwrap();
     let stream = socket.connect(peer.local_addr().unwrap()).await.unwrap();
     ((peer, stream), addr)
+}
+
+/// A TCP listener and a UDP socket on `ip` with one port number, as a DNS server has.
+///
+/// The kernel picks a port that is free for TCP. Another socket can already use the same number for
+/// UDP, so then this takes another port.
+///
+/// # Panics
+///
+/// If sockets cannot be opened on `ip`.
+pub async fn tcp_and_udp(ip: impl Into<IpAddr>) -> (TcpListener, UdpSocket) {
+    let any = SocketAddr::from((ip.into(), 0));
+    loop {
+        let tcp = TcpListener::bind(any).await.unwrap();
+        match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            Ok(udp) => return (tcp, udp),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 /// Run the ignored test `name` again in a network namespace of its own, which needs root.

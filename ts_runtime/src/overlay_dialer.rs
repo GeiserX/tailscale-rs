@@ -293,7 +293,6 @@ pub(crate) mod tests {
 
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::TcpListener,
         time::timeout,
     };
 
@@ -336,9 +335,8 @@ pub(crate) mod tests {
 
     /// Servers on `ip` that send back what they get, over UDP and TCP.
     async fn echo(ip: IpAddr) -> SocketAddr {
-        let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+        let (tcp, udp) = ts_test_util::tcp_and_udp(ip).await;
         let addr = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).await.unwrap();
         tokio::spawn(async move {
             let mut buf = [0; 100];
             loop {

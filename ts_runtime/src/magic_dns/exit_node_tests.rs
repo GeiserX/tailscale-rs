@@ -358,9 +358,8 @@ async fn a_resolver_on_the_local_network_is_reached_by_the_longest_prefix() {
 /// Plain DNS takes the same decision as DoH, for the datagram and for the retry over TCP.
 #[tokio::test]
 async fn plain_dns_to_the_local_network_leaves_from_the_host_with_its_tcp_retry() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, socket) = ts_test_util::tcp_and_udp(Ipv4Addr::LOCALHOST).await;
     let addr = listener.local_addr().unwrap();
-    let socket = UdpSocket::bind(addr).await.unwrap();
     let rig = Rig::new(selector("exit"), vec![udp(&addr.to_string())]);
     let ask = query("example.com");
 
@@ -794,9 +793,8 @@ async fn a_resolver_that_the_dns_settings_drop_is_not_asked() {
     let ask = query("host.corp.example");
     for dropped in ["unmarked", "removed", "replaced by a route", "not accepted"] {
         for sent in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (listener, socket) = ts_test_util::tcp_and_udp(Ipv4Addr::LOCALHOST).await;
             let addr = listener.local_addr().unwrap();
-            let socket = UdpSocket::bind(addr).await.unwrap();
             let mut marked = udp(&addr.to_string());
             marked.use_with_exit_node = true;
             let mut rig = Rig::new(selector("exit"), vec![marked.clone()]);
@@ -901,9 +899,8 @@ fn programmatic(name: &str) -> Query {
 /// once and ends it.
 #[tokio::test]
 async fn a_withdrawal_reaches_the_actor_while_a_programmatic_query_waits() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listener, socket) = ts_test_util::tcp_and_udp(Ipv4Addr::LOCALHOST).await;
     let addr = listener.local_addr().unwrap();
-    let socket = UdpSocket::bind(addr).await.unwrap();
     let mut rig = Rig::new(selector("gone"), vec![udp(&addr.to_string())]);
     rig.tun = false;
     // The actor binds its socket on start, which fails at once on a netstack that is gone.
