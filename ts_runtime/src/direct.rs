@@ -271,8 +271,7 @@ async fn bind_unspecified_with_fallback(
 ///   (e.g. a host with `net.ipv6.conf.all.disable_ipv6=1`), warn and fall back to the IPv4 bind so
 ///   the node still comes up — protective if the gate is mis-flagged on a hardened box.
 ///
-/// A successful pinned port carries across a later [`MagicSock::rebind`], which re-prefers the
-/// socket's current local port.
+/// A successful pinned port carries across a later [`MagicSock::rebind`], which tries it first.
 ///
 /// NOTE (dep gap reported to the architect): [`MagicSock::bind`] takes only a [`SocketAddr`] and
 /// constructs the `tokio::net::UdpSocket` itself, so this site cannot set `IPV6_V6ONLY` explicitly
@@ -546,7 +545,7 @@ impl DirectManager {
     /// Move the underlay socket to the port that the self node's `randomize-client-port` calls for,
     /// if it is another than now (Go `userspaceEngine.Reconfig`, `wgengine/userspace.go:840-843,
     /// 891`, and `SetPreferredPort`, `wgengine/magicsock/magicsock.go:2862-2873`). As in Go, a port
-    /// that cannot be bound is not tried again by the next map.
+    /// that cannot be bound is not tried again by the next map, but by the next rebind.
     async fn follow_client_port(&mut self, self_node: &ts_control::Node) {
         let port = if self_node.has_node_attr(NODE_ATTR_RANDOMIZE_CLIENT_PORT) {
             0
@@ -4991,7 +4990,7 @@ mod tests {
     async fn randomize_client_port_moves_the_socket_off_the_fixed_port_and_back() {
         use kameo::actor::Spawn as _;
         let (mut env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
-        let fixed = ping_sink().local_addr().unwrap().port();
+        let fixed = ts_test_util::quiet_udp_port();
         env.wireguard_listen_port = Some(fixed);
         let dataplane = DataplaneActor::spawn(env.clone());
         let (_home, home_rx) = tokio::sync::watch::channel(None);
@@ -5023,6 +5022,34 @@ mod tests {
 
         direct.ask(self_update(Some(&plain))).await.unwrap();
         assert_eq!(port(), fixed);
+    }
+
+    /// A node on a new port learns at once what address it has now: the change runs the checks of
+    /// [`rebind_and_reprobe`](DirectManager::rebind_and_reprobe), and the STUN request comes from
+    /// the new port.
+    #[tokio::test]
+    async fn a_changed_client_port_is_looked_up_at_once() {
+        let (mut env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        env.wireguard_listen_port = Some(ts_test_util::quiet_udp_port());
+        let stun = ping_sink();
+        let (direct, _multiderp) = manager_with_peer(&env, &stun, 1).await;
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        let mut node = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "self",
+        );
+        node.cap_map
+            .insert("randomize-client-port".to_string(), Vec::new());
+        direct.ask(self_update(Some(&node))).await.unwrap();
+
+        let moved = sock.local_addr().unwrap().port();
+        assert_ne!(Some(moved), env.wireguard_listen_port);
+        // The requests have been sent by now. The first periodic one comes after 20 s.
+        stun.set_nonblocking(false).unwrap();
+        stun.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        while stun.recv_from(&mut [0; 2048]).unwrap().1.port() != moved {}
     }
 
     /// Without a configured port the socket is on a random one already.
