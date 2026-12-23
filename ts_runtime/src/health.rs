@@ -1255,6 +1255,14 @@ impl HealthTracker {
         self.publisher.wake();
     }
 
+    /// Whether the map poll is open and has had a map (Go `health.Tracker.GetInPollNetMap`,
+    /// `health/health.go:738-747`).
+    pub(crate) fn in_map_poll(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sync_inputs();
+        inner.in_map_poll
+    }
+
     /// Set or clear [`CONTROL_STATUS_BEHIND`].
     pub fn set_control_status_behind(&self, behind: bool) {
         if behind {

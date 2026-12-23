@@ -220,6 +220,26 @@ async fn nodes_come_back_after_control_drops_them() {
     round_trip(&mut client, &mut server, b"after control came back").await;
 }
 
+/// Whether this node is online is what it knows itself: whether its map poll is open. The last netmap
+/// still says that control saw it online (Go v1.106.0 `ipn/ipnlocal/local.go:1618`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_control_is_not_online() {
+    let net = Net::start().await;
+    let device = net.join("a").await;
+    let online = async |wanted: bool| {
+        let seen = async || {
+            let me = device.status().await.unwrap().self_node;
+            me.and_then(|me| me.online)
+        };
+        while seen().await != Some(wanted) {
+            tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+        }
+    };
+    within("online", online(true)).await;
+    net.control.go_away();
+    within("offline", online(false)).await;
+}
+
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
 /// Wait until the node `a` tells control the public address that the STUN server reports. It has to
