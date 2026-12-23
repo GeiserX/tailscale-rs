@@ -33,6 +33,7 @@ fn routes(routed: &[&str]) -> HostRoutes {
         local_routes: vec![],
         local_routes_v6: vec![],
         netfilter: LinuxNetfilter::default(),
+        new_exit_node: false,
     }
 }
 
@@ -82,6 +83,15 @@ fn root_routes_steer_packets_until_teardown() {
     assert_eq!(device("203.0.113.9", "0"), "ts0");
     assert_eq!(device("192.0.2.9", "0"), "lan0");
     assert_eq!(device("203.0.113.9", "0x80000"), "lan0");
+
+    // Another program deletes a rule and a route of it.
+    let complete = state();
+    sh("ip rule del pref 5270");
+    sh("ip route del 0.0.0.0/1 table 52");
+    assert_eq!(device("9.9.9.9", "0"), "lan0");
+    host.restore_exit_routes();
+    host.apply_routes(&exit).unwrap();
+    assert_eq!(state(), complete);
 
     host.apply_routes(&routes(&["100.64.0.0/10"])).unwrap();
     assert_eq!(device("203.0.113.9", "0"), "lan0");
