@@ -4380,10 +4380,7 @@ impl MagicSock {
     /// on the same schedule: a confirmed relay path is refreshed once it is within
     /// [`RELAY_REFRESH_LEAD`] of expiry, comfortably inside [`TRUST_DURATION`][crate::TRUST_DURATION].
     async fn send_relay_pings(&self) -> Result<usize, Error> {
-        let due = {
-            let relay = lock(&self.relay_paths);
-            relay.wanting_ping(Instant::now(), RELAY_REFRESH_LEAD)
-        };
+        let due = lock(&self.relay_paths).wanting_ping(Instant::now(), RELAY_REFRESH_LEAD);
         let mut sent = 0;
         for (peer, key, addr) in due {
             match self.send_relay_ping(peer, key, addr).await {
