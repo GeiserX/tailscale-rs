@@ -120,6 +120,7 @@ pub async fn send_audit_log(
     timestamp: Option<DateTime<Utc>>,
 ) -> Result<(), AuditLogError> {
     let control_url = &config.server_url;
+    let deadline = tokio::time::Instant::now() + AUDIT_LOG_TIMEOUT;
     let rpc = async {
         let http2_conn = crate::tokio::connect(
             control_url,
@@ -134,11 +135,12 @@ pub async fn send_audit_log(
             details,
             timestamp,
             &http2_conn,
+            deadline,
         )
         .await
     };
 
-    match tokio::time::timeout(AUDIT_LOG_TIMEOUT, rpc).await {
+    match tokio::time::timeout_at(deadline, rpc).await {
         Ok(res) => res,
         Err(_) => {
             tracing::warn!(timeout = ?AUDIT_LOG_TIMEOUT, "audit-log request timed out");
@@ -160,35 +162,16 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// Mirrors Go's wire shape: sends `Content-Type: application/json`, leaves `Timestamp` out of
 /// the wire request (`direct.go:1941-1946`), and judges HTTP `200 OK` by status before reading
-/// any response body (`direct.go:1956-1961`).
+/// any response body (`direct.go:1956-1961`). An error body is not read past `deadline`, so a caller
+/// that gives up at `deadline` still gets a status that came just before it.
 pub(crate) async fn send_audit_log_with(
-    control_url: &Url,
-    node_keystate: &ts_keys::NodeState,
-    action: ClientAuditAction,
-    details: String,
-    timestamp: Option<DateTime<Utc>>,
-    http2_conn: &Http2<BytesBody>,
-) -> Result<(), AuditLogError> {
-    send_audit_log_with_body_timeout(
-        control_url,
-        node_keystate,
-        action,
-        details,
-        timestamp,
-        http2_conn,
-        ERROR_BODY_TIMEOUT,
-    )
-    .await
-}
-
-async fn send_audit_log_with_body_timeout(
     control_url: &Url,
     node_keystate: &ts_keys::NodeState,
     action: ClientAuditAction,
     details: String,
     _timestamp: Option<DateTime<Utc>>,
     http2_conn: &Http2<BytesBody>,
-    error_body_timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(), AuditLogError> {
     let node_public_key = node_keystate.node_keys.public;
     let req = AuditLogRequest {
@@ -225,8 +208,9 @@ async fn send_audit_log_with_body_timeout(
     if status == StatusCode::OK {
         return Ok(());
     }
-    let resp_body = match tokio::time::timeout(
-        error_body_timeout,
+    let body_deadline = deadline.min(tokio::time::Instant::now() + ERROR_BODY_TIMEOUT);
+    let resp_body = match tokio::time::timeout_at(
+        body_deadline,
         resp.collect_bytes_limited(MAX_ERROR_BODY_BYTES),
     )
     .await
@@ -329,6 +313,7 @@ mod tests {
             "maintenance".to_string(),
             DateTime::from_timestamp(1_700_000_000, 0),
             &conn,
+            tokio::time::Instant::now() + AUDIT_LOG_TIMEOUT,
         )
         .await
         .unwrap();
@@ -381,6 +366,7 @@ mod tests {
                 "reason".to_string(),
                 None,
                 &conn,
+                tokio::time::Instant::now() + AUDIT_LOG_TIMEOUT,
             )
             .await;
             if expect_ok {
@@ -430,16 +416,20 @@ mod tests {
         let conn = ts_http_util::http2::connect(client_io).await.unwrap();
         let control = Url::parse("https://controlplane.example.com/").unwrap();
         let keys = ts_keys::NodeState::generate();
-        let res = send_audit_log_with_body_timeout(
+        // As in `send_audit_log`: the caller stops at the same deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let send = send_audit_log_with(
             &control,
             &keys,
             ClientAuditAction::node_disconnect(),
             "reason".to_string(),
             None,
             &conn,
-            Duration::from_millis(50),
-        )
-        .await;
+            deadline,
+        );
+        let res = tokio::time::timeout_at(deadline, send)
+            .await
+            .expect("the status comes before the deadline");
         assert!(
             matches!(res, Err(AuditLogError::BadHttpResponse { status: 400, .. })),
             "400 whose body never arrives must stay BadHttpResponse(400), got {res:?}"

@@ -2162,6 +2162,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
     ///   the socket must stop emitting UDP altogether and every peer rides DERP. Pushed onto the
     ///   [`MagicSock`] here because that is the chokepoint the refusal lives at; when the underlay
     ///   bind failed (`sock == None`) the node is already DERP-only and there is nothing to silence.
+    ///   It stops the peer relay server as well ([`relay_server::disabled_by_control`]).
     ///
     /// A response that carries no self node leaves both flags alone rather than clearing them:
     /// control sends field-level and peer-only updates on the same stream, and reading "this
@@ -2181,7 +2182,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DirectManager {
         );
         if let Some(node) = msg.node.as_ref() {
             self.relay_self.send_replace(Some(Arc::new(node.clone())));
-            let disabled = node.has_node_attr(relay_server::NODE_ATTR_DISABLE_RELAY_SERVER);
+            let disabled = relay_server::disabled_by_control(node);
             self.relay_server
                 .lock()
                 .await

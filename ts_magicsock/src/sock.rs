@@ -2555,39 +2555,46 @@ impl MagicSock {
         }
         drop(tx);
 
-        let mut sent_any = false;
-        for (tx_id, addr) in direct_targets {
-            let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
-            match self.send_udp(&wire, addr).await {
-                Ok(true) => {
-                    crate::metrics::metrics().disco_ping_sent.inc();
-                    sent_any = true;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::debug!(%addr, error = %e, "ping_udp_now direct candidate send failed");
-                }
-            }
-        }
-        if let Some((tx_id, addr, vni)) = relay_target {
-            let ping = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
-            let wire = disco::geneve_encap_disco(vni, false, &ping);
-            match self.send_relay_datagram(&wire, addr).await {
-                Ok(true) => {
-                    crate::metrics::metrics().disco_ping_sent.inc();
-                    sent_any = true;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::debug!(%addr, vni, error = %e, "ping_udp_now peer-relay send failed");
+        // A send waits while no socket is bound, so the deadline covers the sends too.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let send = async {
+            let mut sent_any = false;
+            for (tx_id, addr) in direct_targets {
+                let wire = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
+                match self.send_udp(&wire, addr).await {
+                    Ok(true) => {
+                        crate::metrics::metrics().disco_ping_sent.inc();
+                        sent_any = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!(%addr, error = %e, "ping_udp_now direct candidate send failed");
+                    }
                 }
             }
-        }
-        if !sent_any {
+            if let Some((tx_id, addr, vni)) = relay_target {
+                let ping = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
+                let wire = disco::geneve_encap_disco(vni, false, &ping);
+                match self.send_relay_datagram(&wire, addr).await {
+                    Ok(true) => {
+                        crate::metrics::metrics().disco_ping_sent.inc();
+                        sent_any = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!(%addr, vni, error = %e, "ping_udp_now peer-relay send failed");
+                    }
+                }
+            }
+            Ok::<bool, Error>(sent_any)
+        };
+        if let Ok(sent_any) = tokio::time::timeout_at(deadline, send).await
+            && !sent_any?
+        {
             return Ok(None);
         }
 
-        match tokio::time::timeout(timeout, rx.recv()).await {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(pong)) => Ok(Some(pong)),
             _ => Ok(None),
         }
@@ -12022,6 +12029,26 @@ mod tests {
             waiter.wait(Duration::from_millis(30)).await.is_none(),
             "DERP pong without binding verifier must fail closed"
         );
+    }
+
+    /// With no socket bound (a failed rebind) a send waits, and the ping still ends at its deadline.
+    #[tokio::test]
+    async fn ping_udp_now_ends_at_its_deadline_without_a_socket() {
+        let node = ts_keys::NodePrivateKey::random().public_key();
+        let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node)
+            .await
+            .unwrap();
+        let peer = DiscoPrivateKey::random().public_key();
+        sock.add_peer_endpoints_unfiltered(peer, ["127.0.0.1:9".parse().unwrap()]);
+        sock.sock.send_replace(None);
+
+        let ping = sock.ping_udp_now(&peer, Duration::from_millis(50));
+        let got = tokio::time::timeout(Duration::from_secs(2), ping)
+            .await
+            .expect("the ping ends by itself")
+            .unwrap();
+        assert!(got.is_none());
+        assert_eq!(sock.udp_ping_waiter_count.load(Ordering::Relaxed), 0);
     }
 
     /// `ping_udp_now` pings ALL direct candidates when no path is trusted (so a dead first

@@ -1578,6 +1578,16 @@ async fn endpoint_gc_loop(
     }
 }
 
+/// The STUN servers of one discovery cycle: at most 8, starting at `next`, which moves on so that
+/// later cycles reach the servers after the first 8.
+fn next_stun_servers(all: &[SocketAddr], next: &mut usize) -> Vec<SocketAddr> {
+    let v4: Vec<SocketAddr> = all.iter().copied().filter(SocketAddr::is_ipv4).collect();
+    let count = v4.len().min(MAX_IN_FLIGHT_STUN.min(8));
+    let start = *next % v4.len().max(1);
+    *next = start + count;
+    v4.iter().cycle().skip(start).take(count).copied().collect()
+}
+
 /// Periodically refresh dynamic candidate addresses (local interface addresses + STUN reflexive
 /// addresses from our own bound UDP socket, mirroring Go `Server.addrDiscoveryLoop`,
 /// `net/udprelay/server.go:460-532`).
@@ -1597,15 +1607,12 @@ async fn addr_discovery_loop(
     discovery_cycles_tx: watch::Sender<usize>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut next_server = 0usize;
     while !*shutdown.borrow() {
-        let servers: Vec<SocketAddr> = stun_servers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|a| a.is_ipv4())
-            .take(MAX_IN_FLIGHT_STUN.min(8))
-            .collect();
+        let servers = next_stun_servers(
+            &stun_servers.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut next_server,
+        );
 
         let mut v4_stun_addrs = Vec::new();
         if !servers.is_empty() {
@@ -2831,6 +2838,21 @@ mod tests {
 
     /// With one STUN server that drops the first two probes, staggered retransmission within the
     /// 2 s window still learns the public address in the same cycle.
+    #[test]
+    fn discovery_cycles_take_turns_through_all_stun_servers() {
+        let all: Vec<SocketAddr> = (1..=10)
+            .map(|n| SocketAddr::from(([192, 0, 2, n], 3478)))
+            .chain(["[2001:db8::1]:3478".parse().unwrap()])
+            .collect();
+        let mut next = 0;
+        assert_eq!(next_stun_servers(&all, &mut next), all[..8]);
+        let second = next_stun_servers(&all, &mut next);
+        assert_eq!(second[..2], all[8..10]);
+        assert_eq!(second[2..], all[..6]);
+        assert_eq!(next_stun_servers(&all[..3], &mut next).len(), 3);
+        assert!(next_stun_servers(&all[10..], &mut next).is_empty());
+    }
+
     #[tokio::test]
     async fn stun_discovery_retransmits_when_first_probe_is_lost() {
         let server = UdpRelayServer::bind(RelayServerConfig {

@@ -28,7 +28,9 @@
 //! peerAPI destinations are supported when the caller binds the matching local tailnet IP.
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
@@ -70,7 +72,8 @@ pub enum TaildropSendError {
     InvalidName,
     /// The receiver returned `403` — this sender lacks the file-send capability.
     Forbidden,
-    /// The receiver returned `409` — a transfer for this name is already in progress.
+    /// The receiver returned `409`, or this process is sending the same name to the same peer — a
+    /// transfer for this name is already in progress.
     Conflict,
     /// The receiver returned an HTTP status we do not handle. Carries the status code.
     UnexpectedStatus(u16),
@@ -91,7 +94,7 @@ impl core::fmt::Display for TaildropSendError {
                 )
             }
             TaildropSendError::Conflict => {
-                write!(f, "a transfer for this file is already in progress (409)")
+                write!(f, "a transfer for this file is already in progress")
             }
             TaildropSendError::UnexpectedStatus(code) => {
                 write!(f, "peer returned unexpected status {code}")
@@ -601,6 +604,35 @@ where
     }
 }
 
+/// The sends in progress in this process: own address, peer and file name.
+static SENDING: LazyLock<Mutex<HashSet<SendKey>>> = LazyLock::new(Mutex::default);
+
+type SendKey = (IpAddr, SocketAddr, String);
+
+/// The claim of one send on its [`SENDING`] entry.
+struct SendClaim(SendKey);
+
+impl SendClaim {
+    /// The receiver refuses a second transfer of a name only during the `PUT`. The offset comes from
+    /// a probe before it, and another send in between makes that offset wrong: the file would mix
+    /// both sources. So one claim covers the probe and the `PUT`.
+    fn new(self_ip: IpAddr, dst: SocketAddr, name: &str) -> Result<Self, TaildropSendError> {
+        let key = (self_ip, dst, name.to_owned());
+        let mut sending = SENDING.lock().unwrap_or_else(|p| p.into_inner());
+        if !sending.insert(key.clone()) {
+            return Err(TaildropSendError::Conflict);
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for SendClaim {
+    fn drop(&mut self) {
+        let mut sending = SENDING.lock().unwrap_or_else(|p| p.into_inner());
+        sending.remove(&self.0);
+    }
+}
+
 /// Send the contents of `reader` (`content_length` bytes) to peer `dst` as a Taildrop
 /// `PUT /v0/put/<name>` over the overlay netstack `channel`, binding locally to `self_ip`.
 ///
@@ -609,6 +641,9 @@ where
 /// Before the `PUT`, we probe `GET /v0/put/<name>` for partial-file block checksums and skip any
 /// matching prefix (Go `feature/taildrop/localapi.go:332-383`, `resume.go:105-149`), sending
 /// `Range: bytes=<offset>-` and the remaining bytes.
+///
+/// A second send of the same name to the same peer fails with [`TaildropSendError::Conflict`] while
+/// the first one runs.
 ///
 /// Anti-leak: all connections are dialed over `channel`, so they ride the encrypted overlay —
 /// never a host socket.
@@ -625,6 +660,8 @@ where
 {
     // Fail fast on an unsafe name: the receiver validates it identically and would reject the PUT.
     crate::taildrop::validate_base_name(name).ok_or(TaildropSendError::InvalidName)?;
+
+    let _claim = SendClaim::new(self_ip, dst, name)?;
 
     let escaped = path_escape(name);
     let local = SocketAddr::new(self_ip, 0);
@@ -736,6 +773,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_sent_to_a_peer_once_at_a_time() {
+        let own: IpAddr = "100.64.0.1".parse().unwrap();
+        let peer: SocketAddr = "100.64.0.99:1234".parse().unwrap();
+        let other: SocketAddr = "100.64.0.98:1234".parse().unwrap();
+        let first = SendClaim::new(own, peer, "claim.txt").unwrap();
+        assert!(matches!(
+            SendClaim::new(own, peer, "claim.txt"),
+            Err(TaildropSendError::Conflict)
+        ));
+        assert!(SendClaim::new(own, peer, "other.txt").is_ok());
+        assert!(SendClaim::new(own, other, "claim.txt").is_ok());
+        drop(first);
+        assert!(SendClaim::new(own, peer, "claim.txt").is_ok());
+    }
 
     #[test]
     fn path_escape_leaves_unreserved_verbatim() {

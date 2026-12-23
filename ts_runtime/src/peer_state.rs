@@ -187,7 +187,8 @@ impl Worker {
     fn follow(&mut self, watcher: BusSink, snapshot: Option<Notify>, resume: bool) -> bool {
         self.watchers
             .retain(|other| !other.is_over() && !other.same_watcher(&watcher));
-        let snapshot = if self.states.is_empty() {
+        // A resume always has the map, so a watcher that missed the end of a session sees it empty.
+        let snapshot = if self.states.is_empty() && !resume {
             snapshot
         } else {
             Some(Notify {
@@ -479,6 +480,26 @@ mod tests {
         assert_eq!(state(&next(&mut watcher).await), Expired);
         states.note(id, Established);
         assert_eq!(state(&next(&mut watcher).await), Established);
+    }
+
+    /// A session that ends while the watcher is behind is gone from the replay, also when it was the
+    /// only one.
+    #[tokio::test]
+    async fn a_resume_with_no_sessions_says_so() {
+        let states = PeerStates::spawn();
+        let (comes, id, _) = peer_comes_and_goes();
+        states.name(&comes);
+        let mask = NotifyWatchOpt::PEER_WIREGUARD_STATE | NotifyWatchOpt::SUSPEND_WHEN_BEHIND;
+        let (_state_tx, mut watcher) = bus(mask, &states);
+        for i in 0..=NOTIFY_BUFFER {
+            states.note(id, if i % 2 == 0 { Handshake } else { Established });
+        }
+        until(|| watcher.backlog() == (1, true)).await;
+        assert!(next(&mut watcher).await.suspended);
+
+        states.note(id, NONE);
+        watcher.resume().unwrap();
+        assert_eq!(next(&mut watcher).await.peer_state, Some(HashMap::new()));
     }
 
     /// A change that comes between a resume and its replay does not overflow the full queue that the
