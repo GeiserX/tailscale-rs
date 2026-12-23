@@ -1221,7 +1221,7 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use kameo::actor::Spawn;
@@ -1259,36 +1259,49 @@ mod tests {
         config: &ts_control::Config,
         channel: Channel,
     ) -> (SecurityGuard, ActorRef<crate::tun_actor::TunActor>, Env) {
+        let server = config.peerapi_port.map(|port| Server {
+            port,
+            channel,
+            filter_rx: watch::channel(None).1,
+            cap_grants_rx: watch::channel(Default::default()).1,
+            app_connector: None,
+        });
+        let to_netstack = crate::tun_endpoints::ToNetstack {
+            endpoints: Default::default(),
+            queue: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        spawn_tun(config, server, to_netstack)
+    }
+
+    /// The actor of TUN mode, with a device that no platform can build.
+    #[cfg(feature = "tun")]
+    pub(crate) fn spawn_tun(
+        config: &ts_control::Config,
+        server: Option<Server>,
+        to_netstack: crate::tun_endpoints::ToNetstack,
+    ) -> (SecurityGuard, ActorRef<crate::tun_actor::TunActor>, Env) {
         let (shutdown, rx) = watch::channel(false);
-        let env = Env::new(
+        let mut env = Env::new(
             ts_keys::NodeState::generate(),
             rx,
             ForwarderConfig::from_control_config(config),
         );
+        env.tailnet_ipv6 = true;
         let mut guard = SecurityGuard::new(shutdown);
         guard.watch(&env.bus);
         let (up, _) = crate::dataplane::OverlayToDataplane::for_test(env.datapath_activity.clone());
         let actor = crate::tun_actor::TunActor::spawn((
             env.clone(),
             ts_control::TunConfig {
-                name: None,
+                name: Some("a name that is too long for an interface".to_owned()),
                 mtu: None,
             },
             up,
             tokio::sync::mpsc::unbounded_channel().1,
             watch::channel(None).0,
             watch::channel(None).0,
-            crate::tun_endpoints::ToNetstack {
-                endpoints: Default::default(),
-                queue: tokio::sync::mpsc::unbounded_channel().0,
-            },
-            config.peerapi_port.map(|port| Server {
-                port,
-                channel,
-                filter_rx: watch::channel(None).1,
-                cap_grants_rx: watch::channel(Default::default()).1,
-                app_connector: None,
-            }),
+            to_netstack,
+            server,
         ));
         guard.watch(&actor);
         (guard, actor, env)
