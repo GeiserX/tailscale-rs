@@ -339,8 +339,9 @@ fn key_owners(peers: &[StatusNode]) -> impl Iterator<Item = &StatusNode> {
 /// Serialize a [`Status`] snapshot into the LocalAPI `/status` body: Go's `ipnstate.Status` JSON.
 ///
 /// `have_node_key` is whether the node has a key control accepted and no logout deleted
-/// (Go `hasNodeKeyLocked`, `ipn/ipnlocal/local.go:1570,7230-7235`).
-pub(super) fn status_json(s: &Status, have_node_key: bool) -> Vec<u8> {
+/// (Go `hasNodeKeyLocked`, `ipn/ipnlocal/local.go:1570,7230-7235`). `in_map_poll` is whether this node
+/// is online while there is no netmap to name it.
+pub(super) fn status_json(s: &Status, have_node_key: bool, in_map_poll: bool) -> Vec<u8> {
     let suffix = s.magic_dns_suffix.as_deref().unwrap_or_default();
     let exit_node = s.peers.iter().find(|p| p.exit_node);
     let body = GoStatus {
@@ -353,11 +354,15 @@ pub(super) fn status_json(s: &Status, have_node_key: bool) -> Vec<u8> {
             .self_node
             .as_ref()
             .and_then(|n| nil_if_empty(strings(&n.tailscale_ips))),
-        // Go always has an entry here, so a client may read it without a check.
-        self_node: s
-            .self_node
-            .as_ref()
-            .map_or_else(GoPeer::unknown, GoPeer::new_self),
+        // Go always has an entry here, so a client may read it without a check, and says whether the
+        // node is online in it (`ipn/ipnlocal/local.go:1616-1620`).
+        self_node: match &s.self_node {
+            Some(me) => GoPeer::new_self(me),
+            None => GoPeer {
+                online: in_map_poll,
+                ..GoPeer::unknown()
+            },
+        },
         exit_node_status: exit_node.map(|n| GoExitNode {
             id: &n.stable_id.0,
             online: n.online.unwrap_or_default(),
@@ -427,7 +432,7 @@ mod tests {
     /// Our JSON for `status`, with the version, which cannot match Go's, set to the fixture's.
     fn our_json(status: &Status) -> Value {
         let have_node_key = status.self_node.is_some();
-        let body = status_json(status, have_node_key);
+        let body = status_json(status, have_node_key, false);
         let mut json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["Version"], env!("CARGO_PKG_VERSION"));
         json["Version"] = "test".into();
@@ -462,7 +467,7 @@ mod tests {
                 peers: peers.clone(),
                 ..Default::default()
             };
-            let body: Value = serde_json::from_slice(&status_json(&status, false)).unwrap();
+            let body: Value = serde_json::from_slice(&status_json(&status, false, false)).unwrap();
             let map = body["Peer"].as_object().unwrap();
             let ids: Vec<_> = map.values().map(|p| p["ID"].as_str().unwrap()).collect();
             assert_eq!(ids, ["n3"]);
@@ -590,7 +595,7 @@ mod tests {
             self_node: Some(node),
             ..Default::default()
         };
-        let json = String::from_utf8(status_json(&status, false)).expect("UTF-8 JSON");
+        let json = String::from_utf8(status_json(&status, false, false)).expect("UTF-8 JSON");
         assert!(json.contains("nself") && json.contains(r#""other":null"#));
         assert!(!json.contains("secret-"));
     }
