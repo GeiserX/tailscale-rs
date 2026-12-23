@@ -205,6 +205,10 @@ pub enum ErrorKind {
 
     /// The caller supplied an invalid or unsupported configuration.
     InvalidConfig(ts_control::ConfigError),
+
+    /// Host route programming failed in TUN mode; previous routes were kept and details were
+    /// recorded in router health.
+    HostRoutesFailed,
 }
 
 impl core::fmt::Display for ErrorKind {
@@ -228,6 +232,9 @@ impl core::fmt::Display for ErrorKind {
             Self::RegistrationRefused => write!(f, "control refused to register this node"),
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
             Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
+            Self::HostRoutesFailed => {
+                write!(f, "host route programming failed; see device health")
+            }
         }
     }
 }
