@@ -282,6 +282,26 @@ async fn serve(
     }
 }
 
+/// Run `answer`, and end it when the address of its connection goes to a peer outside tailnet lock.
+///
+/// The dataplane notes such a sender before it passes the packet on. So this sees it before the
+/// answer can go on with what that peer sent, or send it more.
+async fn while_inside_lock(
+    outside: &ts_dataplane::PeerApiOnlySources,
+    peer: std::net::IpAddr,
+    answer: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    let mut answer = std::pin::pin!(answer);
+    core::future::poll_fn(|cx| {
+        if outside.contains(peer) {
+            tracing::debug!(%peer, "peerapi: a peer outside tailnet lock has the address now");
+            return core::task::Poll::Ready(Ok(()));
+        }
+        answer.as_mut().poll(cx)
+    })
+    .await
+}
+
 /// Read one request's headers off `stream`, classify the route, and dispatch. Reads only up to the
 /// `\r\n\r\n` terminator here; each handler consumes its own body from the already-read `seed` plus
 /// the remaining stream.
@@ -342,7 +362,8 @@ async fn route_conn(
     // of the same user (`ipn/ipnlocal/peerapi.go:757-765`). Which peer has an address can change
     // under an open connection. So it is enough that such a peer had it when the connection was
     // accepted, or that one has sent from it since.
-    let outside_lock = outside_lock || peerapi_only_sources.contains(stream.remote_addr().ip());
+    let peer = stream.remote_addr().ip();
+    let outside_lock = outside_lock || peerapi_only_sources.contains(peer);
     let open_to_all = matches!(
         route,
         Route::Root | Route::Ingress | Route::IngressMethodNotAllowed
@@ -354,7 +375,7 @@ async fn route_conn(
     match route {
         Route::TaildropGet { encoded_name } => {
             let src = stream.remote_addr();
-            handle_taildrop_get(
+            let answer = handle_taildrop_get(
                 stream,
                 encoded_name,
                 src,
@@ -362,8 +383,8 @@ async fn route_conn(
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
-            )
-            .await
+            );
+            while_inside_lock(peerapi_only_sources, peer, answer).await
         }
         Route::TaildropPut { encoded_name } => {
             // Extract everything we need from the borrowed `req` into owned values *before* moving
@@ -374,7 +395,7 @@ async fn route_conn(
             let src = stream.remote_addr();
             // `req` (which borrows `seed`) is not used past here, so NLL ends the borrow and `seed`
             // can be moved into the handler below.
-            handle_taildrop_put(
+            let answer = handle_taildrop_put(
                 stream,
                 seed,
                 header_end,
@@ -386,8 +407,8 @@ async fn route_conn(
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
-            )
-            .await
+            );
+            while_inside_lock(peerapi_only_sources, peer, answer).await
         }
         // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
         // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
@@ -439,7 +460,7 @@ async fn route_conn(
         // Everything else is handed to the DoH handler (which itself returns 404 for a path that
         // is not `/dns-query`).
         Route::DohOrOther => {
-            crate::peerapi_doh::handle_conn(
+            let answer = crate::peerapi_doh::handle_conn(
                 stream,
                 seed,
                 header_end,
@@ -449,9 +470,8 @@ async fn route_conn(
                 forward_exit_egress,
                 host_resolver,
                 app_connector,
-                peerapi_only_sources,
-            )
-            .await
+            );
+            while_inside_lock(peerapi_only_sources, peer, answer).await
         }
     }
 }
@@ -2827,7 +2847,10 @@ pub(crate) mod tests {
 
             // The peer gets the address of a connection that is open already.
             let mut taken_over = connect(ports.next().unwrap()).await;
-            // A DNS request that is let in is checked again when its body is there.
+            // A request that is let in ends when its address goes to such a peer.
+            let mut upload = connect(ports.next().unwrap()).await;
+            let start = "PUT /v0/put/moved HTTP/1.1\r\nHost: peer\r\nContent-Length: 4\r\n\r\nab";
+            upload.write_all(start.as_bytes()).await.unwrap();
             let head = "POST /dns-query HTTP/1.1\r\nHost: peer\r\n\
                         Content-Type: application/dns-message\r\nContent-Length: 1\r\n\r\n";
             let mut dns = [
@@ -2838,15 +2861,24 @@ pub(crate) mod tests {
                 conn.write_all(head.as_bytes()).await.unwrap();
             }
             accepted(&mut ports).await;
-            let dns_answer = async |conn: &mut TcpStream| {
-                conn.write_all(&[0]).await.unwrap();
-                let mut status = [0; 12];
-                conn.read_exact(&mut status).await.unwrap();
-                String::from_utf8(status[9..].to_vec()).unwrap()
+            let rest_answer = async |conn: &mut TcpStream, rest: &[u8]| {
+                conn.write_all(rest).await.unwrap();
+                let mut answer = Vec::new();
+                let _reset = conn.read_to_end(&mut answer).await;
+                String::from_utf8_lossy(&answer)
+                    .chars()
+                    .skip(9)
+                    .take(3)
+                    .collect::<String>()
             };
-            assert_eq!(dns_answer(&mut dns[0]).await, "200");
+            assert_eq!(rest_answer(&mut dns[0], &[0]).await, "200");
             sources.add(peer);
-            assert_eq!(dns_answer(&mut dns[1]).await, "403");
+            assert_eq!(rest_answer(&mut dns[1], &[0]).await, "");
+            assert_eq!(rest_answer(&mut upload, b"cd").await, "");
+            assert!(
+                !root.join("moved").exists(),
+                "no file from outside the lock"
+            );
             assert_eq!(ask(&mut taken_over, "PUT /v0/put/file").await, "403");
 
             for (request, _, answer) in requests {
