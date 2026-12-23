@@ -133,6 +133,34 @@ impl Derp {
     }
 }
 
+impl Derp {
+    /// Connect a client that lives in the test: the packets that come for `key`.
+    pub fn attach(&self, key: [u8; 32]) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (outbox, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
+        self.state.lock().unwrap().clients.insert(key, outbox);
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Ends when this server or the test drops its end.
+        tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                // The type (1), the length (4) and the sender's key (32) come first.
+                if tx.send(frame[37..].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    /// Send a packet from such a client.
+    pub fn send(&self, src: &[u8; 32], dst: &[u8; 32], packet: &[u8]) {
+        relay(
+            &mut self.state.lock().unwrap(),
+            src,
+            &[&dst[..], packet].concat(),
+        );
+    }
+}
+
 /// Serve one client: the HTTP upgrade, the key exchange, then relay its packets.
 async fn serve(
     mut conn: impl AsyncRead + AsyncWrite + Unpin,

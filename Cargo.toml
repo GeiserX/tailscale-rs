@@ -376,6 +376,9 @@ sha2.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-util = { workspace = true, features = ["codec", "io", "io-util"] }
 ts_control_noise.workspace = true
+# The exit node of `tests/e2e/exit_node.rs`, whose packets the test writes itself.
+etherparse = "0.19"
+ts_tunnel.workspace = true
 zeroize.workspace = true
 
 [lints]

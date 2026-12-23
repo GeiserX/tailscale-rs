@@ -16,6 +16,7 @@
 )]
 mod control;
 mod derp;
+mod exit_node;
 mod jailed;
 mod nodes;
 #[cfg(feature = "ssh")]
