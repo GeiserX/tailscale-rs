@@ -268,13 +268,13 @@ pub(crate) fn socket_destination(ipv6_socket: bool, to: SocketAddr) -> SocketAdd
     }
 }
 
-/// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `prefer_port` (so the
-/// advertised endpoint stays stable across a link change) and falling back to an ephemeral port if
-/// it's taken. Honors the same family rule as the original bind: IPv4-only `0.0.0.0` by default
-/// (the sacred privacy-proxy invariant), or dual-stack `[::]` with an inert IPv4 fallback when
-/// `want_v6`. Never widens past what the original bind would have chosen.
+/// Bind a fresh underlay UDP socket for [`MagicSock::rebind`], preferring `ports` in their order (so
+/// the advertised endpoint stays stable across a link change; `0` is none) and falling back to an
+/// ephemeral port if they are taken. Honors the same family rule as the original bind: IPv4-only
+/// `0.0.0.0` by default (the sacred privacy-proxy invariant), or dual-stack `[::]` with an inert
+/// IPv4 fallback when `want_v6`. Never widens past what the original bind would have chosen.
 async fn rebind_socket(
-    prefer_port: u16,
+    ports: [u16; 2],
     want_v6: bool,
     reuse_port: bool,
 ) -> std::io::Result<UdpSocket> {
@@ -284,22 +284,22 @@ async fn rebind_socket(
     // IPv4-only default — byte-for-byte the historical family.
     if !want_v6 {
         let v4 = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-        return match bind(v4(prefer_port)).await {
-            Ok(s) => Ok(s),
-            // Same port taken (or otherwise unbindable): fall back to an ephemeral port.
-            Err(_) if prefer_port != 0 => bind(v4(0)).await,
-            Err(e) => Err(e),
-        };
+        for port in ports.into_iter().filter(|port| *port != 0) {
+            if let Ok(s) = bind(v4(port)).await {
+                return Ok(s);
+            }
+        }
+        // The ports are taken (or otherwise unbindable): fall back to an ephemeral port.
+        return bind(v4(0)).await;
     }
 
-    // Dual-stack: try `[::]:prefer_port`, then `[::]:0`, then the inert IPv4 fallback (a host with
+    // Dual-stack: try `[::]` on `ports`, then `[::]:0`, then the inert IPv4 fallback (a host with
     // IPv6 disabled at the kernel) — mirroring `direct.rs::bind_underlay_addr`'s posture.
     let v6 = |port| SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-    if let Ok(s) = bind(v6(prefer_port)).await {
-        return Ok(s);
-    }
-    if let Ok(s) = bind(v6(0)).await {
-        return Ok(s);
+    for port in ports.into_iter().filter(|port| *port != 0).chain([0]) {
+        if let Ok(s) = bind(v6(port)).await {
+            return Ok(s);
+        }
     }
     bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await
 }
@@ -606,6 +606,10 @@ pub struct MagicSock {
     /// [`sends_ipv6`](Self::sends_ipv6) answer without waiting out a rebind's gap (Go caches the
     /// port the same way, `RebindingUDPConn.port`). Updated by every publish of `sock`.
     bound_addr: Mutex<SocketAddr>,
+    /// The ports that the next [`rebind`](Self::rebind) tries, in this order, before one that the OS
+    /// picks; `0` is none. First the port that was asked for, then the one in use (Go `bindSocket`,
+    /// `wgengine/magicsock/magicsock.go:3989-4003`).
+    rebind_ports: Mutex<[u16; 2]>,
     /// Serialises [`rebind`](Self::rebind): two link changes close together must not interleave
     /// their close-then-bind phases on the same port.
     rebinding: tokio::sync::Mutex<Rebinding>,
@@ -922,6 +926,7 @@ impl MagicSock {
             sock_gen: std::sync::atomic::AtomicU64::new(1),
             rebind_wanted: tokio::sync::watch::Sender::new(None),
             bound_addr: Mutex::new(bound_addr),
+            rebind_ports: Mutex::new([bind_addr.port(), bound_addr.port()]),
             rebinding: tokio::sync::Mutex::new(Rebinding::Allowed),
             connected: Mutex::new(connected),
             connected_sockets: settings.connected_sockets,
@@ -1240,8 +1245,9 @@ impl MagicSock {
     }
 
     /// [`rebind`](Self::rebind) on `port`, not on the current one; `0` is a port that the OS picks
-    /// (Go `SetPreferredPort`, `wgengine/magicsock/magicsock.go:2862-2873`). A later `rebind` keeps
-    /// the port that this one got.
+    /// (Go `SetPreferredPort`, `wgengine/magicsock/magicsock.go:2862-2873`). A later `rebind` tries
+    /// `port` first, also when it could not be bound now. For `0` it keeps the port that the OS
+    /// picked.
     pub async fn rebind_to_port(&self, port: u16) -> Result<(), Error> {
         self.rebind_on(Some(port)).await
     }
@@ -1252,15 +1258,22 @@ impl MagicSock {
             return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
         }
         // Re-bind the same local port, unless another is asked for, so our advertised endpoint stays
-        // stable; fall back to an ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
-        // family choice `bind` uses.
-        let prefer_port = port.unwrap_or_else(|| lock(&self.bound_addr).port());
+        // stable; fall back to an ephemeral port if it can't be. Honor the IPv4-only-by-default
+        // invariant via the same family choice `bind` uses. A port that is asked for is remembered
+        // before the bind, and the one in use forgotten, so that a failure does not bring it back.
+        let ports = {
+            let mut ports = lock(&self.rebind_ports);
+            if let Some(port) = port {
+                *ports = [port, 0];
+            }
+            *ports
+        };
         let want_v6 = self.enable_ipv6;
         let reuse_port = lock(&self.connected).enabled();
         let new_sock = if reuse_port {
             // `SO_REUSEPORT`: the same port binds beside the old socket, so the swap needs no gap
             // and the old socket keeps serving until the new one is published.
-            match rebind_socket(prefer_port, want_v6, true).await {
+            match rebind_socket(ports, want_v6, true).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(error = %e, "rebind: re-bind failed, keeping existing socket");
@@ -1282,7 +1295,7 @@ impl MagicSock {
             if self.bind_fails.load(Ordering::Relaxed) {
                 return Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into());
             }
-            match rebind_socket(prefer_port, want_v6, false).await {
+            match rebind_socket(ports, want_v6, false).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(
@@ -1301,6 +1314,7 @@ impl MagicSock {
         // the old socket, which closes once its last clone is released.
         if let Ok(addr) = new_sock.local_addr() {
             *lock(&self.bound_addr) = addr;
+            lock(&self.rebind_ports)[1] = addr.port();
         }
         let ipv6 = self.sends_ipv6();
         let next_gen = self.sock_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -14542,7 +14556,7 @@ mod tests {
                 ..Default::default()
             };
             let sock = MagicSock::bind_with(
-                localhost(),
+                (Ipv4Addr::LOCALHOST, ts_test_util::quiet_udp_port()).into(),
                 DiscoPrivateKey::random(),
                 ts_keys::NodePrivateKey::random().public_key(),
                 settings,
@@ -14560,6 +14574,74 @@ mod tests {
             sock.rebind_to_port(first).await.unwrap();
             assert_eq!(port(), first);
         }
+    }
+
+    /// A move to another port that fails is not forgotten: the next rebind goes to the port that was
+    /// asked for, and not back to the old one (Go keeps it in `Conn.port`,
+    /// `wgengine/magicsock/magicsock.go:2866,3989-4003`).
+    #[tokio::test]
+    async fn a_rebind_after_a_failed_move_goes_to_the_port_asked_for() {
+        let sock = plain_sock().await;
+        let port = || sock.local_addr().unwrap().port();
+        let first = ts_test_util::quiet_udp_port();
+        sock.rebind_to_port(first).await.unwrap();
+        let failed_move = async |to| {
+            sock.bind_fails.store(true, Ordering::Relaxed);
+            assert!(sock.rebind_to_port(to).await.is_err());
+            sock.bind_fails.store(false, Ordering::Relaxed);
+        };
+
+        failed_move(0).await;
+        sock.rebind().await.unwrap();
+        assert_ne!(port(), first);
+        failed_move(first).await;
+        sock.rebind().await.unwrap();
+        assert_eq!(port(), first);
+    }
+
+    /// While another program has the port that was asked for, the node keeps the one it got instead.
+    /// It takes the right one at the first rebind that can have it.
+    #[tokio::test]
+    async fn a_rebind_takes_the_port_asked_for_once_it_is_free() {
+        let sock = plain_sock().await;
+        let port = || sock.local_addr().unwrap().port();
+        let wanted = ts_test_util::quiet_udp_port();
+        let other = UdpSocket::bind(("0.0.0.0", wanted)).await.unwrap();
+
+        sock.rebind_to_port(wanted).await.unwrap();
+        let instead = port();
+        assert_ne!(instead, wanted);
+        sock.rebind().await.unwrap();
+        assert_eq!(port(), instead);
+        drop(other);
+        sock.rebind().await.unwrap();
+        assert_eq!(port(), wanted);
+    }
+
+    /// The port of the start counts as asked for, also when the first rebind cannot have it.
+    #[tokio::test]
+    async fn a_rebind_goes_back_to_the_port_of_the_start() {
+        let wanted = ts_test_util::quiet_udp_port();
+        let sock = MagicSock::bind(
+            SocketAddr::from(([127, 0, 0, 1], wanted)),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap();
+        let port = || sock.local_addr().unwrap().port();
+        assert_eq!(port(), wanted);
+
+        // Nothing is bound after the failure, so another program can take the port.
+        sock.bind_fails.store(true, Ordering::Relaxed);
+        assert!(sock.rebind().await.is_err());
+        sock.bind_fails.store(false, Ordering::Relaxed);
+        let other = UdpSocket::bind(("0.0.0.0", wanted)).await.unwrap();
+        sock.rebind().await.unwrap();
+        assert_ne!(port(), wanted);
+        drop(other);
+        sock.rebind().await.unwrap();
+        assert_eq!(port(), wanted);
     }
 
     /// A close frees the port while a receive is parked and other callers hold the socket, and
