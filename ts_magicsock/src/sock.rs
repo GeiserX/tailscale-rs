@@ -7909,6 +7909,41 @@ mod tests {
             .await;
     }
 
+    // A bind is only a candidate until its first pong (endpoint.go:113-137).
+    #[tokio::test]
+    async fn a_new_bind_keeps_the_lapsed_relays_refresh_ping() {
+        let old = RelayFixture::new(7);
+        let other = other_server(&old, 7, 41642);
+        for next in [&other, &old] {
+            let us = DiscoPrivateKey::random();
+            let (sock, mut sends) = relay_client(&us).await;
+            confirm_relay_path(&sock, &old, &us, &mut sends).await;
+            let peer = old.peer.public_key();
+            sock.lapse_relay_trust_for_test(&peer);
+            let tx = [42; 12];
+            assert!(
+                lock(&sock.relay_paths)
+                    .get_mut(&peer)
+                    .unwrap()
+                    .note_ping_sent(tx, old.addr, Instant::now(),)
+            );
+            let generation = offer_endpoint(&sock, next, &us, &mut sends, 8).await;
+            assert_eq!(sock.untrusted_addr(&peer), Some((old.addr, Some(old.vni))));
+            let mut pong = disco::seal_pong(&old.peer, &us.public_key(), tx, old.addr).unwrap();
+            sock.handle_relay_disco(&mut pong, old.addr, old.vni, false)
+                .await;
+            assert_eq!(sock.relay_path(&peer), Some((old.addr, old.vni)));
+
+            sock.lapse_relay_trust_for_test(&peer);
+            finish_handshake(&sock, next, &us, &mut sends, generation).await;
+            assert_eq!(sock.relay_path(&peer), Some((next.addr, next.vni)));
+            assert_eq!(
+                lock(&sock.relay_paths).get(&peer).unwrap().generation,
+                generation
+            );
+        }
+    }
+
     /// Re-measure the path in use (`fx`'s) at `latency`.
     fn measure_relay(a: &MagicSock, fx: &RelayFixture, tx: u8, latency: Duration) {
         let now = Instant::now();
@@ -8996,7 +9031,7 @@ mod tests {
 
         // A refresh ping through the confirmed address...
         assert!(
-            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni, 1), fx.addr)
                 .await
                 .unwrap(),
             "the refresh ping must go out"
@@ -9255,7 +9290,7 @@ mod tests {
             // A refresh ping through the confirmed address, answered from a fresh source port.
             let observed: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             assert!(
-                a.send_relay_ping(peer, (fx.server.public_key(), fx.vni), fx.addr)
+                a.send_relay_ping(peer, (fx.server.public_key(), fx.vni, 1), fx.addr)
                     .await
                     .unwrap(),
                 "the refresh ping must go out"
@@ -9845,7 +9880,7 @@ mod tests {
         // the observed source is attributed separately.
         let incumbent_src: SocketAddr = "127.0.0.1:50001".parse().unwrap();
         assert!(
-            a.send_relay_ping(peer, (fx.server.public_key(), fx.vni), fx.addr)
+            a.send_relay_ping(peer, (fx.server.public_key(), fx.vni, 1), fx.addr)
                 .await
                 .unwrap(),
             "the refresh ping must go out"
@@ -15580,7 +15615,7 @@ mod tests {
         let (to, _) = sends.try_recv().expect("the relay path must carry data");
         assert_eq!(to, fx.addr, "data goes through the relay server");
         assert!(
-            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+            a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni, 1), fx.addr)
                 .await
                 .unwrap(),
             "precondition: the relay refresh ping goes out with no attribute set"
@@ -15598,7 +15633,7 @@ mod tests {
         );
 
         assert!(
-            !a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni), fx.addr)
+            !a.send_relay_ping(peer_pub, (fx.server.public_key(), fx.vni, 1), fx.addr)
                 .await
                 .unwrap(),
             "and the relay refresh ping reports 'not sent' rather than erroring or counting itself"
@@ -15822,7 +15857,7 @@ mod tests {
         assert!(
             a.send_relay_ping(
                 fx.peer.public_key(),
-                (fx.server.public_key(), fx.vni),
+                (fx.server.public_key(), fx.vni, 1),
                 fx.addr
             )
             .await
