@@ -582,14 +582,15 @@ pub(crate) struct RelayPaths {
     /// installs the result once a pong proves it works (`relaymanager.go:747-872`,
     /// `endpoint.go:113-137`); keeping candidates apart from the path in use is what stops an
     /// endpoint that never answers from evicting one that works. At most
-    /// [`MAX_RELAY_CANDIDATES`] per peer.
+    /// [`MAX_RUNNING_BINDS`] per peer, counting a running bind in `by_peer` too.
     candidates: HashMap<DiscoPublicKey, Vec<RelayPath>>,
 }
 
-/// Maximum candidate handshakes per peer (see [`RelayPaths::candidates`]), and also the most
-/// receive-only relay paths kept per peer. One per relay server is what Go runs; a tailnet has a
-/// handful of relay servers at most.
-pub(crate) const MAX_RELAY_CANDIDATES: usize = 4;
+// Go limits concurrent binds by server (relaymanager.go:777-791). Keep this
+// fork's bound of one main bind plus four others even when the main slot
+// holds a previously confirmed path instead of a handshake.
+const MAX_RUNNING_BINDS: usize = 5;
+const MAX_RECEIVE_ONLY: usize = 4;
 
 /// What [`RelayPaths::promote`] did with a confirmed candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -676,7 +677,7 @@ impl RelayPaths {
         match self.by_peer.get(&peer) {
             Some(cur) if cur.confirmed.is_some() || cur.bind_running(now) || cur.bind_done => {
                 let cands = self.candidates.entry(peer).or_default();
-                if cands.len() >= MAX_RELAY_CANDIDATES {
+                if cands.len() + usize::from(cur.bind_running(now)) >= MAX_RUNNING_BINDS {
                     return false;
                 }
                 cands.push(path);
@@ -1059,7 +1060,7 @@ impl RelayPaths {
     /// never drop one: growth for a single peer, driven from the wire, with nothing to stop it
     /// short of the path being replaced or removed. Only the addresses currently in use on each
     /// relay server can carry data, so only those are kept, and at most
-    /// [`MAX_RELAY_CANDIDATES`] receive-only servers per peer.
+    /// [`MAX_RECEIVE_ONLY`] receive-only servers per peer.
     pub(crate) fn set_confirmed_addrs(
         &mut self,
         peer: DiscoPublicKey,
@@ -1133,7 +1134,7 @@ impl RelayPaths {
         }
     }
 
-    /// Keep at most [`MAX_RELAY_CANDIDATES`] receive-only relay servers for `peer`, dropping the
+    /// Keep at most [`MAX_RECEIVE_ONLY`] receive-only relay servers for `peer`, dropping the
     /// ones nearest to expiry first.
     fn cap_receive_only(&mut self, peer: &DiscoPublicKey) {
         let now = Instant::now();
@@ -1148,11 +1149,11 @@ impl RelayPaths {
                 servers.push((r.until, a.server));
             }
         }
-        if servers.len() <= MAX_RELAY_CANDIDATES {
+        if servers.len() <= MAX_RECEIVE_ONLY {
             return;
         }
         servers.sort_by_key(|(until, _)| *until);
-        let drop: Vec<_> = servers[..servers.len() - MAX_RELAY_CANDIDATES]
+        let drop: Vec<_> = servers[..servers.len() - MAX_RECEIVE_ONLY]
             .iter()
             .map(|(_, s)| *s)
             .collect();
@@ -1997,6 +1998,21 @@ mod tests {
         assert_eq!(paths.pong_owner(&peer, &tx, addr, 7), Some(old));
     }
 
+    #[test]
+    fn a_lapsed_relay_leaves_room_for_five_running_binds() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        let addr = "192.0.2.10:41641";
+        assert!(paths.insert(peer, endpoint(1, 7, addr), 1));
+        confirm(&mut paths, peer, (key(9), 7, 1), 1, Duration::ZERO);
+        paths.get_mut(&peer).unwrap().lapse_trust_for_test();
+        for server in 10..15 {
+            assert!(paths.insert(peer, endpoint_on(server, 1, 7, addr), u32::from(server)));
+        }
+        assert!(!paths.insert(peer, endpoint_on(15, 1, 7, addr), 15));
+        assert!(paths.last_addr(&peer, Instant::now()).is_some());
+    }
+
     /// Go compares Lamport IDs per relay server and VNI across every endpoint first
     /// (`relaymanager.go:759-775`): another peer's running bind on the same server and VNI wins
     /// unless the new endpoint is newer, and then it is cancelled.
@@ -2104,7 +2120,7 @@ mod tests {
     /// A confirmed relay path this node does not send through still attributes inbound data while
     /// the peer is verifiably active on it. A lookup alone never extends it; [`RelayPaths::renew`]
     /// does, for that peer on that exact address and VNI. It goes after its idle lifetime, on a
-    /// rebind, and with the peer, and at most [`MAX_RELAY_CANDIDATES`] relay servers are kept per
+    /// rebind, and with the peer, and at most [`MAX_RECEIVE_ONLY`] relay servers are kept per
     /// peer.
     #[test]
     fn receive_only_attribution_lives_while_the_peer_is_active() {
@@ -2145,7 +2161,7 @@ mod tests {
             "renewing a lapsed entry drops it"
         );
 
-        for s in 0..=MAX_RELAY_CANDIDATES as u8 {
+        for s in 0..=MAX_RECEIVE_ONLY as u8 {
             let a = SocketAddr::from(([192, 0, 2, 20 + s], 41641));
             let later = now + Duration::from_secs(u64::from(s));
             paths.attribute(
@@ -2156,11 +2172,7 @@ mod tests {
                 Some(ReceiveOnly::new(later, idle)),
             );
         }
-        assert_eq!(
-            paths.by_addr_vni.len(),
-            MAX_RELAY_CANDIDATES,
-            "capped per peer"
-        );
+        assert_eq!(paths.by_addr_vni.len(), MAX_RECEIVE_ONLY, "capped per peer");
         assert_eq!(
             paths.peer_for_addr(SocketAddr::from(([192, 0, 2, 20], 41641)), 8, now),
             None,
