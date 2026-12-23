@@ -536,6 +536,10 @@ pub struct Env {
     /// can read a live prefer-IPv6 hint when dialing DERP servers.
     pub(crate) last_netcheck_report: Arc<watch::Sender<Option<Arc<ts_netcheck::Report>>>>,
 
+    /// Which firewall the TUN's routes use and why ([`ts_host_net::HostNet::firewall_mode`]), empty
+    /// while there is none.
+    pub(crate) firewall_mode: Arc<watch::Sender<&'static str>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -752,6 +756,7 @@ impl Env {
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
             tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
+            firewall_mode: Arc::default(),
         };
 
         (

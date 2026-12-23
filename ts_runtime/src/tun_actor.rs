@@ -2545,10 +2545,12 @@ impl TunActor {
             };
             routes
         };
-        let result = self
-            .host_guard
-            .as_mut()?
-            .apply_routes(&routes, &self.router_health_tx);
+        let guard = self.host_guard.as_mut()?;
+        let result = guard.apply_routes(&routes, &self.router_health_tx);
+        let mode = guard.host.firewall_mode();
+        self.env
+            .firewall_mode
+            .send_if_modified(|held| std::mem::replace(held, mode) != mode);
         if routes_went_in(&result) {
             self.routes_withdrawn = self.withdrawn;
         }
@@ -8139,6 +8141,31 @@ mod tests {
             }
         }
 
+        /// The runtime learns which firewall an apply of the routes chose, also when the apply fails.
+        #[tokio::test]
+        async fn an_apply_of_the_routes_tells_the_firewall_mode() {
+            let (actor, env, _prefs, _health, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            log.lock().unwrap().firewall_mode = "nft-inuse";
+            assert_eq!(*env.firewall_mode.borrow(), "");
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(*env.firewall_mode.borrow(), "nft-inuse");
+            {
+                let mut log = log.lock().unwrap();
+                log.firewall_mode = "ipt-default";
+                log.route_results.push_back(Err("route busy".into()));
+            }
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert_eq!(*env.firewall_mode.borrow(), "ipt-default");
+        }
+
         /// The retry after a refused address brings the IPv6 nameserver along.
         #[tokio::test(start_paused = true)]
         async fn a_retried_ipv6_address_brings_its_nameserver() {
@@ -8176,6 +8203,8 @@ mod tests {
             v6_unaddressed: bool,
             /// The nameservers the host has, after [`HostNet::reachable_dns`].
             dns_registered: Vec<std::net::IpAddr>,
+            /// What [`HostNet::firewall_mode`] answers.
+            firewall_mode: &'static str,
         }
 
         struct FakeHostNet {
@@ -8218,6 +8247,10 @@ mod tests {
                     Some(Err(msg)) => Err(HostNetError::Dns(msg)),
                     _ => Ok(()),
                 }
+            }
+
+            fn firewall_mode(&self) -> &'static str {
+                self.log.lock().unwrap().firewall_mode
             }
 
             fn reachable_dns(&self, dns: &HostDns) -> HostDns {

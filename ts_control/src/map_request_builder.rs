@@ -105,6 +105,27 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Set the [`NetInfo::working_ipv6`] field (Go `NetInfo.WorkingIPv6`): whether the host reaches
+    /// the internet over IPv6.
+    pub fn working_ipv6(mut self, value: bool) -> Self {
+        self.net_info_mut().working_ipv6 = Some(value);
+        self
+    }
+
+    /// Set the [`NetInfo::os_has_ipv6`] field (Go `NetInfo.OSHasIPv6`): whether the host has IPv6 at
+    /// all.
+    pub fn os_has_ipv6(mut self, value: bool) -> Self {
+        self.net_info_mut().os_has_ipv6 = Some(value);
+        self
+    }
+
+    /// Set the [`NetInfo::firewall_mode`] field (Go `NetInfo.FirewallMode`): which Linux firewall the
+    /// node uses and why.
+    pub fn firewall_mode(mut self, value: &'a str) -> Self {
+        self.net_info_mut().firewall_mode = value;
+        self
+    }
+
     /// Set the [`NetInfo::upnp`] field (Go `NetInfo.UPnP`): whether UPnP-IGD is present on the LAN.
     pub fn upnp(mut self, value: bool) -> Self {
         self.net_info_mut().upnp = Some(value);

@@ -29,6 +29,16 @@ impl StunFacts {
     }
 }
 
+/// What a netcheck report says about IPv6 on this host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ipv6Facts {
+    /// Go `NetInfo.WorkingIPv6`: a probe over IPv6 got an answer. `None` when none was sent,
+    /// because the node uses no IPv6.
+    pub working: Option<bool>,
+    /// Go `NetInfo.OSHasIPv6`: the host can bind an IPv6 socket.
+    pub os_has: bool,
+}
+
 /// Port-mapping facets for NetInfo. `None` means "not checked" and is never sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PortMapFacets {
