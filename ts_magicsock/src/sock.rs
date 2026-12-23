@@ -12116,6 +12116,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_the_last_direct_address_does_not_revive_an_older_relay() {
+        let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        lapse_relay(&sock, &fx, 9);
+        sock.set_netmap_endpoints(peer, [direct]);
+        sock.confirm_direct_path_for_test(peer, direct);
+        sock.lapse_direct_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((direct, None)));
+
+        sock.set_netmap_endpoints(peer, []);
+        assert_eq!(sock.untrusted_addr(&peer), None);
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        sock.lapse_relay_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((fx.addr, Some(fx.vni))));
+    }
+
+    #[tokio::test]
     async fn a_late_direct_error_keeps_a_more_recent_lapsed_relay() {
         let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
         let fx = RelayFixture::new(3);
