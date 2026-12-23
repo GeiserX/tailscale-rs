@@ -42,6 +42,9 @@ use status::{ClientVersion, EngineStatus, PingResult, Status, WhoIs};
 #[pymodule]
 pub mod _internal {
     use super::*;
+    #[cfg(feature = "acme")]
+    #[pymodule_export]
+    use crate::CertPair;
     #[pymodule_export]
     use crate::{
         ClientVersionWatcher, Device, IpnBusWatcher, Keystate, LocalClient, LoopbackHandle, Server,
@@ -616,36 +619,83 @@ impl Device {
 
     /// Obtain a TLS certificate for a node's MagicDNS `name` (like `tsnet`'s `GetCertificate`).
     ///
-    /// **Fail-closed.** These bindings are built without the `acme` feature, so this ALWAYS raises
-    /// a Python exception carrying the underlying `CertError`. It NEVER self-signs and NEVER
-    /// returns a placeholder certificate.
+    /// Without the `acme` feature this fails closed with `ValueError`. With `acme`, returns a
+    /// [`CertPair`] carrying `cert_pem` and `key_pem` (whose `repr()` / `str()` redact `key_pem`).
     pub fn get_certificate<'p>(&self, py: Python<'p>, name: String) -> PyFut<'p> {
         let dev = self.dev.clone();
 
         future_into_py(py, async move {
-            // Always Err(CertError::Unimplemented) today; propagate it faithfully, never swallow.
-            dev.get_certificate(&name).await.map_err(py_value_err)?;
-            Ok(())
+            #[cfg(feature = "acme")]
+            {
+                let (cert_pem, key_pem) = dev.cert_pair(&name, None).await.map_err(py_value_err)?;
+                Ok(CertPair { cert_pem, key_pem })
+            }
+            #[cfg(not(feature = "acme"))]
+            {
+                dev.get_certificate(&name).await.map_err(py_value_err)?;
+                Ok(())
+            }
         })
     }
 
-    /// Build a TLS listener config for `serve_config` on the overlay (like `tsnet`'s `ListenTLS`).
+    /// Obtain a TLS certificate chain and private key PEM pair for `name` (Go
+    /// `LocalClient.CertPairWithValidity`).
     ///
-    /// `serve_config` is a mapping `{"name": str, "port": int, "target": <target>}` where `target`
-    /// is `"accept"` or `{"proxy": "host:port"}`.
+    /// `min_validity_secs`, when given and positive, renews synchronously if the cached cert has
+    /// less remaining lifetime. Returns a [`CertPair`] whose `repr()` / `str()` redact `key_pem`.
+    #[cfg(feature = "acme")]
+    #[pyo3(signature = (name, min_validity_secs=None))]
+    pub fn cert_pair<'p>(
+        &self,
+        py: Python<'p>,
+        name: String,
+        min_validity_secs: Option<f64>,
+    ) -> PyFut<'p> {
+        let min_validity = parse_min_validity(min_validity_secs)?;
+        let dev = self.dev.clone();
+
+        future_into_py(py, async move {
+            let (cert_pem, key_pem) = dev
+                .cert_pair(&name, min_validity)
+                .await
+                .map_err(py_value_err)?;
+            Ok(CertPair { cert_pem, key_pem })
+        })
+    }
+
+    /// Listen for TLS connections on the overlay for `serve_config` (like `tsnet`'s `ListenTLS`).
     ///
-    /// **Fail-closed.** Delegates to [`Device::get_certificate`]; because these bindings are built
-    /// without the `acme` feature, this ALWAYS raises the same `CertError` rather than ever serving
-    /// a self-signed cert or downgrading to plaintext. The serve config is validated first, so an
-    /// off-tailnet name / zero port / empty proxy target raises a distinct error.
+    /// `serve_config` is a mapping `{"name": str, "port": int, "target": "accept"}`. Only
+    /// `"accept"` is supported; `"proxy"` is rejected (use `set_serve_config` for proxying).
+    ///
+    /// Without the `acme` feature, this fails closed with `ValueError`. With `acme`, it obtains a
+    /// renewing certificate, binds `0.0.0.0:port` on the overlay netstack with bounded handshake
+    /// concurrency and timeout, and returns a [`FunnelListener`] yielding TLS-terminated streams.
     pub fn listen_tls<'p>(&self, py: Python<'p>, serve_config: ServeConfigArg) -> PyFut<'p> {
         let dev = self.dev.clone();
         let cfg = serve_config.0;
+        if !matches!(cfg.target, ts_control::ServeTarget::Accept) {
+            return Err(PyValueError::new_err(
+                "listen_tls only supports target \"accept\"; use set_serve_config for proxy",
+            ));
+        }
 
         future_into_py(py, async move {
-            // Always Err(CertError) today; propagate it faithfully, never swallow.
-            dev.listen_tls(&cfg).await.map_err(py_value_err)?;
-            Ok(())
+            #[cfg(feature = "acme")]
+            {
+                let acceptor = dev.listen_tls(&cfg).await.map_err(py_value_err)?;
+                let any = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, cfg.port));
+                let listener = dev.tcp_listen(any).await.map_err(py_value_err)?;
+                let rx = ts_runtime::funnel::serve_tls_listener(acceptor, listener);
+                Ok(FunnelListener::new(rx))
+            }
+            #[cfg(not(feature = "acme"))]
+            {
+                dev.listen_tls(&cfg).await.map_err(py_value_err)?;
+                Err::<(), _>(PyValueError::new_err(
+                    "listen_tls requires the acme feature",
+                ))
+            }
         })
     }
 
@@ -1326,5 +1376,103 @@ mod tests {
 
             drop(std::fs::remove_dir_all(&dir));
         });
+    }
+}
+
+/// PEM certificate chain and private key returned by [`Device::cert_pair`] /
+/// [`Device::get_certificate`] when built with the `acme` feature.
+///
+/// `repr()`, `str()`, and Rust `Debug` redact `key_pem` so private keys never appear in logs or
+/// exception tracebacks.
+#[cfg(feature = "acme")]
+#[pyclass(frozen, module = "_internal")]
+pub struct CertPair {
+    #[pyo3(get)]
+    cert_pem: String,
+    #[pyo3(get)]
+    key_pem: String,
+}
+
+#[cfg(feature = "acme")]
+impl std::fmt::Debug for CertPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertPair")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+#[cfg(feature = "acme")]
+#[pymethods]
+impl CertPair {
+    fn __repr__(&self) -> String {
+        format!(
+            "CertPair(cert_pem=<{} bytes>, key_pem=<redacted>)",
+            self.cert_pem.len()
+        )
+    }
+
+    fn __str__(&self) -> String {
+        self.__repr__()
+    }
+}
+
+/// Convert Python's optional `min_validity_secs` float into a `Duration` without panicking on
+/// overflow, negative values, NaN, or infinity.
+#[cfg(feature = "acme")]
+fn parse_min_validity(secs: Option<f64>) -> PyResult<Option<Duration>> {
+    match secs {
+        None => Ok(None),
+        Some(0.0) => Ok(None),
+        Some(s) if s > 0.0 => Duration::try_from_secs_f64(s).map(Some).map_err(|_| {
+            PyValueError::new_err("min_validity_secs must be a non-negative finite duration")
+        }),
+        Some(_) => Err(PyValueError::new_err(
+            "min_validity_secs must be a non-negative finite duration",
+        )),
+    }
+}
+
+#[cfg(all(test, feature = "acme"))]
+mod acme_tests {
+    use super::*;
+
+    #[test]
+    fn cert_pair_redacts_key_in_repr_str_and_debug() {
+        let secret = "PRIVATE-KEY-DO-NOT-LEAK-SENTINEL";
+        let pair = CertPair {
+            cert_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n".into(),
+            key_pem: format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----\n"),
+        };
+        let repr = pair.__repr__();
+        let str_val = pair.__str__();
+        let dbg = format!("{pair:?}");
+        for text in [&repr, &str_val, &dbg] {
+            assert!(
+                !text.contains(secret),
+                "private key must never appear in formatted output: {text}"
+            );
+            assert!(
+                text.contains("redacted"),
+                "expected redaction marker: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_min_validity_rejects_overflow_negative_nan_and_inf() {
+        assert_eq!(parse_min_validity(None).unwrap(), None);
+        assert_eq!(parse_min_validity(Some(0.0)).unwrap(), None);
+        assert_eq!(
+            parse_min_validity(Some(60.5)).unwrap(),
+            Some(Duration::from_millis(60_500))
+        );
+        for bad in [1e300, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                parse_min_validity(Some(bad)).is_err(),
+                "expected Err for {bad}"
+            );
+        }
     }
 }

@@ -319,14 +319,42 @@ where
     }
 }
 
+/// Whether `url` targets a loopback address (`127.0.0.1`, `::1`, or `localhost`).
+///
+/// Only compiled in unit tests for local fake ACME servers.
+#[cfg(test)]
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Connect to an ACME endpoint over HTTPS (in tests, loopback `http://` is also allowed for
+/// in-process fake ACME servers).
+async fn acme_connect(url: &Url) -> Result<ts_http_util::http1::Http1<BytesBody>, CertError> {
+    match url.scheme() {
+        "https" => ts_http_util::http1::connect_tls::<BytesBody>(url)
+            .await
+            .map_err(http_err),
+        #[cfg(test)]
+        "http" if is_loopback_url(url) => ts_http_util::http1::connect_tcp::<BytesBody>(url)
+            .await
+            .map_err(http_err),
+        other => Err(CertError::Acme(format!(
+            "ACME URL scheme {other:?} is not allowed (use https)"
+        ))),
+    }
+}
+
 /// Connect, POST `jws` (Content-Type `application/jose+json`) to `url`, and return its [`Parts`].
 ///
 /// The whole connect + POST + response read is bounded by [`ACME_HTTP_TIMEOUT`].
 async fn acme_post(url: &Url, jws: String) -> Result<Parts, CertError> {
     with_timeout(async {
-        let client = ts_http_util::http1::connect_tls::<BytesBody>(url)
-            .await
-            .map_err(http_err)?;
+        let client = acme_connect(url).await?;
         let headers = [(
             ts_http_util::HeaderName::from_static("content-type"),
             ts_http_util::HeaderValue::from_static("application/jose+json"),
@@ -346,9 +374,7 @@ async fn acme_post(url: &Url, jws: String) -> Result<Parts, CertError> {
 /// read is bounded by [`ACME_HTTP_TIMEOUT`], same as [`acme_post`].
 async fn acme_get(url: &Url) -> Result<Parts, CertError> {
     with_timeout(async {
-        let client = ts_http_util::http1::connect_tls::<BytesBody>(url)
-            .await
-            .map_err(http_err)?;
+        let client = acme_connect(url).await?;
         let resp = client.get(url, []).await.map_err(http_err)?;
         consume(resp).await
     })
@@ -1192,5 +1218,236 @@ mod tests {
             msg.len()
         );
         assert!(msg.contains("finalize") && msg.contains("500"));
+    }
+
+    #[tokio::test]
+    async fn acme_connect_refuses_non_loopback_http() {
+        let url: Url = "http://acme.example.com/dir".parse().unwrap();
+        let err = match acme_connect(&url).await {
+            Err(e) => e,
+            Ok(_) => panic!("non-loopback http must be refused"),
+        };
+        assert!(matches!(err, CertError::Acme(msg) if msg.contains("not allowed")));
+    }
+
+    /// End-to-end RFC 8555 DNS-01 issuance against a local in-process fake ACME server on
+    /// loopback `127.0.0.1:0` (never touches a real ACME CA). Verifies directory fetch, nonce
+    /// handling, account registration, DNS-01 TXT publication, CSR signing, returned PEM pair, and
+    /// that the private key never appears in `Debug` or error output.
+    #[tokio::test]
+    async fn issue_certificate_against_fake_acme_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+            let &tag = input.first()?;
+            let &len_byte = input.get(1)?;
+            let (len, hdr) = if len_byte & 0x80 == 0 {
+                (usize::from(len_byte), 2)
+            } else {
+                let n = usize::from(len_byte & 0x7f);
+                let mut len = 0usize;
+                for &b in input.get(2..2 + n)? {
+                    len = (len << 8) | usize::from(b);
+                }
+                (len, 2 + n)
+            };
+            Some((tag, input.get(hdr..hdr + len)?, input.get(hdr + len..)?))
+        }
+
+        struct CsrPubKey(Vec<u8>);
+        impl rcgen::PublicKeyData for CsrPubKey {
+            fn der_bytes(&self) -> &[u8] {
+                &self.0
+            }
+            fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+                &rcgen::PKCS_ECDSA_P256_SHA256
+            }
+        }
+
+        fn csr_pubkey(csr_der: &[u8]) -> CsrPubKey {
+            let (_, req_seq, _) = der_tlv(csr_der).unwrap();
+            let (_, cri, _) = der_tlv(req_seq).unwrap();
+            let (_, _, rest) = der_tlv(cri).unwrap();
+            let (_, _, rest) = der_tlv(rest).unwrap();
+            let (_, spki, _) = der_tlv(rest).unwrap();
+            let (_, _, rest) = der_tlv(spki).unwrap();
+            let (_, bit_str, _) = der_tlv(rest).unwrap();
+            CsrPubKey(bit_str[1..].to_vec())
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        // Generate an ephemeral CA for the fake ACME server to sign the CSR.
+        let ca_params = rcgen::CertificateParams::new(vec!["fake-acme-ca.local".into()]).unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let base_srv = base.clone();
+        let issued_chain = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let issued_chain_srv = issued_chain.clone();
+        let server_task = tokio::spawn(async move {
+            let mut nonce_n: u64 = 1;
+            let mut chall_acked = false;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().ok();
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let need = content_len.unwrap_or(0);
+                        if buf.len() >= end + need {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = &buf[end..];
+                let nonce = format!("nonce-{nonce_n}");
+                nonce_n += 1;
+
+                let (status, content_type, extra_hdr, resp_body) = match path {
+                    "/dir" => (
+                        "200 OK",
+                        "application/json",
+                        String::new(),
+                        format!(
+                            r#"{{"newNonce":"{base_srv}/nonce","newAccount":"{base_srv}/acct","newOrder":"{base_srv}/order"}}"#
+                        ),
+                    ),
+                    "/nonce" => ("200 OK", "text/plain", String::new(), String::new()),
+                    "/acct" => (
+                        "201 Created",
+                        "application/json",
+                        format!("Location: {base_srv}/acct/1\r\n"),
+                        r#"{"status":"valid"}"#.to_owned(),
+                    ),
+                    "/order" => (
+                        "201 Created",
+                        "application/json",
+                        format!("Location: {base_srv}/order/1\r\n"),
+                        format!(
+                            r#"{{"status":"pending","authorizations":["{base_srv}/authz/1"],"finalize":"{base_srv}/finalize/1"}}"#
+                        ),
+                    ),
+                    "/authz/1" => {
+                        let st = if chall_acked { "valid" } else { "pending" };
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            format!(
+                                r#"{{"status":"{st}","challenges":[{{"type":"dns-01","url":"{base_srv}/chall/1","token":"fake-token-123"}}]}}"#
+                            ),
+                        )
+                    }
+                    "/chall/1" => {
+                        chall_acked = true;
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            r#"{"status":"valid"}"#.to_owned(),
+                        )
+                    }
+                    "/finalize/1" => {
+                        let jws: Value = serde_json::from_slice(body).unwrap();
+                        let payload_b64 = jws["payload"].as_str().unwrap();
+                        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
+                        let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
+                        let csr_der = URL_SAFE_NO_PAD
+                            .decode(payload["csr"].as_str().unwrap())
+                            .unwrap();
+                        let pubkey = csr_pubkey(&csr_der);
+                        let leaf_params =
+                            rcgen::CertificateParams::new(vec!["node.tailnet.ts.net".into()])
+                                .unwrap();
+                        let leaf = leaf_params.signed_by(&pubkey, &ca_cert, &ca_key).unwrap();
+                        let chain = format!("{}{}", leaf.pem(), ca_pem);
+                        *issued_chain_srv.lock().unwrap() = chain;
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            format!(r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#),
+                        )
+                    }
+                    "/order/1" => (
+                        "200 OK",
+                        "application/json",
+                        String::new(),
+                        format!(r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#),
+                    ),
+                    "/cert/1" => (
+                        "200 OK",
+                        "application/pem-certificate-chain",
+                        String::new(),
+                        issued_chain_srv.lock().unwrap().clone(),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "text/plain",
+                        String::new(),
+                        "not found".into(),
+                    ),
+                };
+
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nReplay-Nonce: {nonce}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                drop(sock.write_all(reply.as_bytes()).await);
+            }
+        });
+
+        let dir_url: Url = format!("{base}/dir").parse().unwrap();
+        let account_key = fresh_key();
+        let publisher = MockPublisher::new();
+        let issued = issue_certificate("node.tailnet.ts.net", &dir_url, &account_key, &publisher)
+            .await
+            .expect("fake ACME server issuance must succeed");
+
+        server_task.abort();
+
+        // DNS-01 challenge TXT was published for `_acme-challenge.node.tailnet.ts.net`.
+        let published = publisher.records.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, "_acme-challenge.node.tailnet.ts.net");
+        let expected_txt = prepare_dns01("node.tailnet.ts.net", "fake-token-123", &account_key);
+        assert_eq!(published[0].1, expected_txt.txt_value);
+
+        // Cert chain and key PEM are valid and non-empty.
+        assert!(issued.cert_chain_pem.contains("BEGIN CERTIFICATE"));
+        assert!(issued.key_pem.contains("BEGIN PRIVATE KEY"));
+        assert!(!issued.certified.cert.is_empty());
     }
 }

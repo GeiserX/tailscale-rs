@@ -10,6 +10,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Enable client-side ACME certificate issuance (`CertPair`, `Device.cert_pair`, and ACME-backed
+# `Device.get_certificate`, `Device.listen_tls`, and `Device.listen_funnel`).
+acme = ["tailscale/acme", "ts_control/acme", "ts_runtime/acme"]
+
 [dependencies]
 tailscale = { workspace = true, features = ["tsnet"] }
 ts_control.workspace = true

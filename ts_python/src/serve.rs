@@ -1,10 +1,9 @@
 //! Python marshaling for the TLS/Serve lane (`get_certificate`, `listen_tls`).
 //!
-//! Builds a native [`tailscale::ServeConfig`] from a Python mapping and propagates the
-//! fail-closed [`tailscale::CertError`] faithfully. These bindings are built **without**
-//! the `acme` feature of the `tailscale` crate, so `get_certificate` and `listen_tls` ALWAYS
-//! raise a Python exception carrying the `CertError` display — they never self-sign and never
-//! downgrade to plaintext.
+//! Builds a native [`tailscale::ServeConfig`] from a Python mapping and propagates
+//! [`tailscale::CertError`] faithfully. Without the `acme` feature, `get_certificate` and
+//! `listen_tls` fail closed with `ValueError`; with `acme`, they obtain real ACME certificates
+//! (never self-signing or downgrading to plaintext).
 
 use pyo3::{Borrowed, FromPyObject, PyAny, PyErr, PyResult, types::PyAnyMethods};
 

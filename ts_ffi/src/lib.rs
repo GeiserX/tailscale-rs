@@ -74,6 +74,12 @@ pub use tcp::{
     ts_tcp_connect, ts_tcp_listen, ts_tcp_listener_local_addr, ts_tcp_local_addr, ts_tcp_recv,
     ts_tcp_remote_addr, ts_tcp_send,
 };
+#[cfg(feature = "acme")]
+pub use tls::{
+    cert_pair, funnel_listener, funnel_stream, ts_cert_pair_free, ts_funnel_accept,
+    ts_funnel_close_listener, ts_funnel_stream_close, ts_funnel_stream_read,
+    ts_funnel_stream_write, ts_get_cert_pair, ts_listen_funnel, ts_listen_tls_listener,
+};
 pub use tls::{
     serve_config, serve_target, service_mode, ts_get_certificate, ts_listen_service, ts_listen_tls,
 };
