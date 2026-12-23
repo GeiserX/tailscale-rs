@@ -173,6 +173,9 @@ struct ConfirmedRelay {
     /// Go would have cleared `bestAddr` here, so an untrusted send no longer copies to it (see
     /// [`RelayPath::last_addr`]). Only a pong, which records the address afresh, undoes it.
     failure: Option<RelayFailure>,
+    /// An unreachable refresh is forgotten and cannot time out. When we stop
+    /// retrying, stop sending untrusted copies to the same address too.
+    retry_until: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +185,10 @@ enum RelayFailure {
 }
 
 impl ConfirmedRelay {
+    fn retry_expired(&self, now: Instant) -> bool {
+        self.retry_until.is_some_and(|until| now >= until)
+    }
+
     /// `ping` went unanswered past its deadline. If it was sent to this address and the address was
     /// untrusted by then, the untrusted copies end, as Go's `discoPingTimeout` clears `bestAddr`
     /// (`wgengine/magicsock/endpoint.go:1249-1264`). Later pings still in flight may restore it.
@@ -381,9 +388,19 @@ impl RelayPath {
     /// `forgetDiscoPing`, `wgengine/magicsock/endpoint.go:1267-1273, 1323-1325`). A ping of the
     /// handshake stays recorded: Go counts it toward the handshake's limit whether or not it left
     /// (`relaymanager.go:945-960`).
-    pub(crate) fn forget_ping(&mut self, tx_id: &TxId) {
-        if self.in_flight.get(tx_id).is_some_and(|ping| ping.refresh) {
+    pub(crate) fn forget_ping(&mut self, tx_id: &TxId, unreachable: bool) {
+        if let Some(ping) = self.in_flight.get(tx_id).copied()
+            && ping.refresh
+        {
             self.in_flight.remove(tx_id);
+            // A pong that arrived during the send has already renewed trust.
+            if unreachable
+                && let Some(c) = &mut self.confirmed
+                && c.addr == ping.to
+                && c.trust_until <= ping.sent + TRUST_DURATION
+            {
+                c.retry_until.get_or_insert(ping.deadline);
+            }
         }
     }
 
@@ -440,6 +457,7 @@ impl RelayPath {
                     latency,
                     trust_until: now + TRUST_DURATION,
                     failure: None,
+                    retry_until: None,
                 });
             }
         }
@@ -465,16 +483,19 @@ impl RelayPath {
     /// Go's `bestAddr` can be a relay address, and while it is untrusted each packet goes to it
     /// **and** over DERP (`endpoint.addrForSendLocked`, `wgengine/magicsock/endpoint.go:635-652`).
     /// It stops when a ping to it times out while it is untrusted (`:1249-1264`), on a
-    /// bad-endpoint send error (`:1887-1898`) or on a rebind (`:1903-1912`). `None` while it is
-    /// trusted: [`usable`](Self::usable) answers then.
+    /// bad-endpoint send error (`:1887-1898`) or on a rebind (`:1903-1912`). An unreachable
+    /// refresh also ends copies once its retry window closes. While trusted, [`usable`](Self::usable)
+    /// answers instead.
     fn last_addr(&mut self, now: Instant) -> Option<LastRelay> {
         self.expire_pings(now);
         let c = self.confirmed?;
-        (c.trust_until <= now && c.failure.is_none()).then_some(LastRelay {
-            addr: c.addr,
-            vni: self.endpoint.vni,
-            trust_until: c.trust_until,
-        })
+        (c.trust_until <= now && c.failure.is_none() && !c.retry_expired(now)).then_some(
+            LastRelay {
+                addr: c.addr,
+                vni: self.endpoint.vni,
+                trust_until: c.trust_until,
+            },
+        )
     }
 
     /// Drop the pings past their deadline, each timing out as
@@ -502,6 +523,7 @@ impl RelayPath {
         {
             c.trust_until = c.trust_until.min(now);
             c.failure.get_or_insert(RelayFailure::Unreachable);
+            c.retry_until.get_or_insert(now + RELAY_PING_TIMEOUT);
         }
     }
 
@@ -550,6 +572,7 @@ impl RelayPath {
         match self.confirmed {
             Some(c) => {
                 c.failure != Some(RelayFailure::TimedOut)
+                    && !c.retry_expired(now)
                     && c.trust_until.saturating_duration_since(now) <= refresh_lead
             }
             None => self.state == HandshakeState::AnswerSent && !self.handshake_expired(now),
@@ -1350,12 +1373,12 @@ mod tests {
         let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
         let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
         assert!(path.note_ping_sent([1; 12], relay, now));
-        path.forget_ping(&[1; 12]);
+        path.forget_ping(&[1; 12], false);
         assert!(path.has_ping(&[1; 12]), "counts toward the handshake");
 
         assert!(path.note_pong([1; 12], now).is_some());
         assert!(path.note_ping_sent([2; 12], relay, now));
-        path.forget_ping(&[2; 12]);
+        path.forget_ping(&[2; 12], true);
         assert!(!path.has_ping(&[2; 12]));
     }
 
@@ -1380,6 +1403,85 @@ mod tests {
             None,
             "an unrefreshed relay path must lapse back to DERP"
         );
+    }
+
+    #[test]
+    fn a_pong_reopens_refreshes_after_an_unreachable_send() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let addr = path.endpoint.addr_ports[0];
+        assert!(path.note_ping_sent([1; 12], addr, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+        let sent = now + TRUST_DURATION;
+        assert!(path.note_ping_sent([2; 12], addr, sent));
+        path.forget_ping(&[2; 12], true);
+        let retry = sent + Duration::from_secs(2);
+        assert!(path.note_ping_sent([3; 12], addr, retry));
+
+        let deadline = sent + RELAY_PING_TIMEOUT;
+        assert!(
+            path.last_addr(deadline - Duration::from_millis(1))
+                .is_some()
+        );
+        assert_eq!(path.last_addr(deadline), None);
+        assert!(!path.wants_ping(deadline, Duration::ZERO));
+
+        // The retry's own deadline still allows its pong.
+        assert!(path.note_pong([3; 12], deadline).is_some());
+        let lapsed = deadline + TRUST_DURATION;
+        assert!(path.wants_ping(lapsed, Duration::ZERO));
+        assert_eq!(path.last_addr(lapsed).unwrap().addr, addr);
+    }
+
+    #[test]
+    fn an_unreachable_rival_does_not_stop_refreshes_of_the_confirmed_address() {
+        let now = Instant::now();
+        let mut offer = endpoint(1, 7, "192.0.2.10:41641");
+        let addr = offer.addr_ports[0];
+        let rival = "192.0.2.11:41641".parse().unwrap();
+        offer.addr_ports.push(rival);
+        let mut path = RelayPath::new(offer, 1);
+        assert!(path.note_ping_sent([1; 12], addr, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+        assert!(path.note_ping_sent([2; 12], rival, now));
+        path.forget_ping(&[2; 12], true);
+
+        let lapsed = now + TRUST_DURATION;
+        assert!(path.wants_ping(lapsed, Duration::ZERO));
+        assert_eq!(path.last_addr(lapsed).unwrap().addr, addr);
+    }
+
+    #[test]
+    fn a_refresh_send_error_does_not_silence_a_newer_confirmation() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let addr = path.endpoint.addr_ports[0];
+        assert!(path.note_ping_sent([1; 12], addr, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+        assert!(path.note_ping_sent([2; 12], addr, now));
+        assert!(path.note_ping_sent([3; 12], addr, now));
+        let later = now + Duration::from_secs(1);
+        assert!(path.note_pong([3; 12], later).is_some());
+        path.forget_ping(&[2; 12], true);
+        assert!(path.wants_ping(later + TRUST_DURATION, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_unreachable_relay_has_a_bounded_refresh_window() {
+        let now = Instant::now();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        let addr = path.endpoint.addr_ports[0];
+        assert!(path.note_ping_sent([1; 12], addr, now));
+        assert!(path.note_pong([1; 12], now).is_some());
+        path.note_bad_endpoint(addr, 7, now);
+
+        // A local send error forgets the ping, so it will never time out.
+        let retry = now + Duration::from_secs(2);
+        assert!(path.wants_ping(retry, Duration::ZERO));
+        assert!(path.note_ping_sent([2; 12], addr, retry));
+        path.forget_ping(&[2; 12], true);
+        path.note_bad_endpoint(addr, 7, retry);
+        assert!(!path.wants_ping(now + RELAY_PING_TIMEOUT, Duration::ZERO));
     }
 
     // Go wgengine/magicsock/endpoint.go:1887-1898. Only the relay address and VNI that
