@@ -101,6 +101,8 @@ struct State {
     refusal: String,
     /// Tasks of the open connections.
     conns: JoinSet<()>,
+    /// The server was dropped: a connection accepted just then gets no task.
+    closed: bool,
     /// Map polls opened so far, by node ID.
     polls: BTreeMap<u64, usize>,
 }
@@ -133,14 +135,17 @@ pub struct Control {
     pub url: url::Url,
     inner: Arc<Inner>,
     held: tokio::sync::Mutex<mpsc::UnboundedReceiver<SshHold>>,
-    accept: JoinSet<()>,
+    _accept: JoinSet<()>,
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        // The tasks of the connections hold the state that owns them.
-        self.accept.abort_all();
-        self.drop_connections();
+        // The tasks of the connections hold the state that owns them. A failed test can have
+        // poisoned the lock.
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.closed = true;
+            state.conns.abort_all();
+        }
     }
 }
 
@@ -166,14 +171,18 @@ impl Control {
             loop {
                 let (conn, _) = listener.accept().await.unwrap();
                 let serve = server.clone().serve(conn);
-                server.lock().conns.spawn(serve);
+                let mut state = server.lock();
+                if state.closed {
+                    return;
+                }
+                state.conns.spawn(serve);
             }
         });
         Self {
             url: url.parse().unwrap(),
             inner,
             held: held.into(),
-            accept,
+            _accept: accept,
         }
     }
 
