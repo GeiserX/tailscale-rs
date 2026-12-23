@@ -26,6 +26,7 @@ async fn runner(stack: &Stack) -> (ActorRef<ControlRunner>, ts_control::ControlH
             env: stack.env.clone(),
             state_tx,
             key_tx: stack.key_tx.clone(),
+            key_held: watch::Sender::new(None),
             tka_authority: watch::Sender::new(None),
             home_region: watch::Sender::new(None),
             control_time: watch::Sender::new(None),

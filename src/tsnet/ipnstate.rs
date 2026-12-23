@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
-use crate::{BackendState, ClientVersion, Location, Status, StatusNode};
+use crate::{ClientVersion, Location, Status, StatusNode};
 
 /// Go adds this first entry to `Self.Capabilities` (`ipn/ipnlocal/local.go:1630`).
 const DEPRECATED_CAPS: &str = "HTTPS://TAILSCALE.COM/s/DEPRECATED-NODE-CAPS#see-https://github.com/tailscale/tailscale/issues/11508";
@@ -338,21 +338,16 @@ fn key_owners(peers: &[StatusNode]) -> impl Iterator<Item = &StatusNode> {
 
 /// Serialize a [`Status`] snapshot into the LocalAPI `/status` body: Go's `ipnstate.Status` JSON.
 ///
-/// `stored_key` is whether the node started on a stored node key. Go also counts the key of a login
-/// that control accepted, before an admin approves the machine
-/// (`control/controlclient/direct.go`, `ipn/ipnlocal/local.go:1570,7230-7235`), and has none once
-/// control took a logout: it deletes the profile then (`:7531-7540`).
-pub(super) fn status_json(s: &Status, stored_key: bool, logged_out: bool) -> Vec<u8> {
+/// `have_node_key` is whether the node has a key control accepted and no logout deleted
+/// (Go `hasNodeKeyLocked`, `ipn/ipnlocal/local.go:1570,7230-7235`).
+pub(super) fn status_json(s: &Status, have_node_key: bool) -> Vec<u8> {
     let suffix = s.magic_dns_suffix.as_deref().unwrap_or_default();
     let exit_node = s.peers.iter().find(|p| p.exit_node);
     let body = GoStatus {
         version: env!("CARGO_PKG_VERSION"),
         tun: s.tun,
         backend_state: s.backend_state.as_str(),
-        have_node_key: !logged_out
-            && (stored_key
-                || s.self_node.is_some()
-                || s.backend_state == BackendState::NeedsMachineAuth),
+        have_node_key,
         auth_url: s.state.auth_url().map(|u| u.as_str()).unwrap_or_default(),
         tailscale_ips: s
             .self_node
@@ -421,7 +416,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::{DeviceState, StableNodeId, StableTailnetId, TailnetStatus};
+    use crate::{BackendState, DeviceState, StableNodeId, StableTailnetId, TailnetStatus};
 
     /// What Go v1.106.0 writes for the statuses the tests build; `testdata/ipnstate.go.txt` made it.
     fn go_json(case: &str) -> Value {
@@ -431,7 +426,9 @@ mod tests {
 
     /// Our JSON for `status`, with the version, which cannot match Go's, set to the fixture's.
     fn our_json(status: &Status) -> Value {
-        let mut json: Value = serde_json::from_slice(&status_json(status, false, false)).unwrap();
+        let have_node_key = status.self_node.is_some();
+        let body = status_json(status, have_node_key);
+        let mut json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["Version"], env!("CARGO_PKG_VERSION"));
         json["Version"] = "test".into();
         json
@@ -465,7 +462,7 @@ mod tests {
                 peers: peers.clone(),
                 ..Default::default()
             };
-            let body: Value = serde_json::from_slice(&status_json(&status, false, false)).unwrap();
+            let body: Value = serde_json::from_slice(&status_json(&status, false)).unwrap();
             let map = body["Peer"].as_object().unwrap();
             let ids: Vec<_> = map.values().map(|p| p["ID"].as_str().unwrap()).collect();
             assert_eq!(ids, ["n3"]);
@@ -593,7 +590,7 @@ mod tests {
             self_node: Some(node),
             ..Default::default()
         };
-        let json = String::from_utf8(status_json(&status, false, false)).expect("UTF-8 JSON");
+        let json = String::from_utf8(status_json(&status, false)).expect("UTF-8 JSON");
         assert!(json.contains("nself") && json.contains(r#""other":null"#));
         assert!(!json.contains("secret-"));
     }

@@ -232,6 +232,9 @@ pub struct Runtime {
     /// Receiver for the node's identity, fed by the control runner's key handoff. Read by
     /// [`Runtime::watch_key_state`].
     key_rx: watch::Receiver<ts_keys::PersistState>,
+    /// Receiver for whether this node has a node key, fed by the control runner. Read by
+    /// [`Runtime::watch_node_key_held`].
+    key_held_rx: watch::Receiver<Option<control_runner::NodeKeyHeld>>,
     /// Receiver for the retained peer-capability grants, fed by the packet-filter updater. Read by
     /// [`Runtime::whois`] to resolve the flow-scoped cap map (Go `apitype.WhoIsResponse.CapMap`).
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
@@ -851,6 +854,7 @@ impl Runtime {
         // The identity the node runs under, republished when control accepts another; the runtime
         // keeps this receiver, which has already seen the start-up value.
         let (key_tx, key_rx) = watch::channel(ts_keys::PersistState::from(&*env.keys));
+        let (key_held, key_held_rx) = watch::channel(None);
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
@@ -941,6 +945,7 @@ impl Runtime {
                 env: env.clone(),
                 state_tx,
                 key_tx,
+                key_held,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
@@ -1077,6 +1082,7 @@ impl Runtime {
             active_exit_rx,
             state_rx,
             key_rx,
+            key_held_rx,
             cap_grants_rx,
             invalid_filter_rx,
             health,
@@ -2948,6 +2954,13 @@ impl Runtime {
     /// after the runtime stops, the last value is still delivered.
     pub fn watch_key_state(&self) -> watch::Receiver<ts_keys::PersistState> {
         self.key_rx.clone()
+    }
+
+    /// Watch whether this node has a node key as Go counts one: a netmap stores it, and a logout
+    /// that control acknowledged deletes it. `None` until this run has seen either, so whoever
+    /// loaded the identity knows. A key that a login only proposed does not count.
+    pub fn watch_node_key_held(&self) -> watch::Receiver<Option<control_runner::NodeKeyHeld>> {
+        self.key_held_rx.clone()
     }
 
     /// Wait until the device finishes registering, returning a typed outcome.
