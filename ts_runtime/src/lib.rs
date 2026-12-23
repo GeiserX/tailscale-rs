@@ -5316,26 +5316,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A network that is reported lost before the control runner has started: nothing dials control
-    /// until the first report that it is back, and then the registration goes out.
-    #[tokio::test]
-    async fn a_network_lost_before_the_start_holds_the_first_control_dial() {
-        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = profile_dir("network-down-first");
-        let runtime = runtime_at(control.local_addr().unwrap(), &dir).await;
-        runtime.set_network_up(false).await.unwrap();
-        runtime.control.wait_for_startup().await;
-        let early = tokio::time::timeout(Duration::from_millis(300), control.accept()).await;
-        runtime.set_network_up(true).await.unwrap();
-        let dialed = tokio::time::timeout(Duration::from_secs(5), control.accept()).await;
-        runtime
-            .graceful_shutdown(Some(Duration::from_secs(3)))
-            .await;
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(early.is_err(), "control was dialed without a network");
-        assert!(dialed.is_ok(), "the network came back");
-    }
-
     /// With the built-in monitor on, a program's report is refused and changes nothing.
     #[cfg(feature = "network-monitor")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1322,7 +1322,9 @@ impl MagicSock {
     /// when this returns: it waits for a send in progress to let go of its clone. Receives stay
     /// parked, sends wait, and a later [`rebind`](Self::rebind) fails.
     pub async fn close(&self) {
-        *self.rebinding.lock().await = Rebinding::Closed;
+        // Held until the port is free, so that a second caller waits for that too.
+        let mut rebinding = self.rebinding.lock().await;
+        *rebinding = Rebinding::Closed;
         let shared = self.sock.send_replace(None);
         // After the shared socket is out of the channel, so that no send opens another one.
         let mut open = lock(&self.connected).clear();
@@ -14184,6 +14186,23 @@ mod tests {
             assert!(rebind.is_err());
             assert!(!sock.is_bound());
         }
+    }
+
+    /// A second close waits, as the first does, until the last clone of the socket is gone.
+    #[tokio::test(start_paused = true)]
+    async fn every_close_waits_until_the_port_is_free() {
+        let sock = plain_sock().await;
+        let addr = sock.local_addr().unwrap();
+        let in_use = sock.sock().await;
+        let mut first = std::pin::pin!(sock.close());
+        let mut second = std::pin::pin!(sock.close());
+        for close in [&mut first, &mut second] {
+            let early = tokio::time::timeout(Duration::from_millis(50), close).await;
+            assert!(early.is_err(), "the socket is still in use");
+        }
+        drop(in_use);
+        tokio::join!(first, second);
+        std::net::UdpSocket::bind(addr).expect("the port is free");
     }
 
     /// A receive loop already parked in `recv_data` when `rebind` swaps the socket must carry on

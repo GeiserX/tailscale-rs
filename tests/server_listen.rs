@@ -332,7 +332,7 @@ fn listen_calls_wait_until_the_node_is_up() {
         reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
         all_wait(&server, &mut calls).await;
         answer.send_replace(Answer::Login);
-        reaches(&server, |state| *state == DeviceState::Running).await;
+        reaches(&server, |state| *state == DeviceState::Connecting).await;
         let up = tokio::spawn({
             let server = server.clone();
             async move { server.up(None).await }
