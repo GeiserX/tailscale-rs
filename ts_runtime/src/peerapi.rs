@@ -18,7 +18,7 @@
 //! ## Anti-leak / IPv4-only
 //!
 //! The listener binds the overlay IPv4 only (`0.0.0.0:port` on the netstack — never a host socket),
-//! exactly as the old DoH-only server did. Requests are size-capped; a saturated server drops the
+//! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server drops the
 //! flow (fail-closed, [`MAX_INFLIGHT`]); a slow request is timed out ([`REQUEST_TIMEOUT`]).
 //!
 //! ## Taildrop access gate (fail-closed)
@@ -41,6 +41,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use kameo::actor::ActorRef;
 use netstack::{
     CreateSocket,
     netcore::Channel,
@@ -49,12 +50,16 @@ use netstack::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Semaphore, watch},
+    task::JoinSet,
     time::timeout,
 };
 
 use crate::{
+    Error,
+    env::Env,
     funnel::{FunnelIngressSlot, IngressConn},
     magic_dns::DnsView,
+    overlay_dialer::OverlayDialer,
     packetfilter::{CapGrants, LiveFilterRx},
     peerapi_doh::{find_header_end, write_status},
     taildrop::{TaildropError, TaildropStore},
@@ -90,11 +95,74 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// past this with no header terminator is `400` and the connection closed.
 const MAX_HEADERS: usize = 16 * 1024;
 
+/// The peerAPI server of a node, before its start.
+pub struct Server {
+    pub(crate) port: u16,
+    /// The netstack that listens. In TUN mode too: the kernel has no socket for the peerAPI, so
+    /// only packets that came through the tunnel and the packet filter reach it. Go serves peers
+    /// from its netstack as well (v1.106.0 `wgengine/netstack/netstack.go:1303-1322`). The kernel
+    /// listener that Go has besides (`ipn/ipnlocal/peerapi.go:92-159`) is for programs of the host.
+    pub(crate) channel: Channel,
+    pub(crate) filter_rx: LiveFilterRx,
+    pub(crate) cap_grants_rx: watch::Receiver<CapGrants>,
+    pub(crate) app_connector: Option<Arc<crate::app_connector::AppConnector>>,
+}
+
+impl Server {
+    /// Listen, and then serve in `tasks`. `view_rx` is the view that `actor` keeps, and `dialer`
+    /// brings the DNS questions of peers to servers in the tailnet.
+    ///
+    /// `Runtime::spawn` waits for `actor` before it starts control, so a failed listen cannot leave
+    /// a dead service in Hostinfo. When the server ends later, `actor` ends too, which stops the
+    /// runtime.
+    pub(crate) async fn start<A: kameo::Actor>(
+        self,
+        env: &Env,
+        view_rx: watch::Receiver<Arc<DnsView>>,
+        dialer: OverlayDialer,
+        tasks: &mut JoinSet<()>,
+        actor: &ActorRef<A>,
+    ) -> Result<(), Error> {
+        let port = self.port;
+        let listener = bind(&self.channel, port).await.map_err(|e| {
+            tracing::error!(error = %e, port, "peerapi: overlay TCP listen failed");
+            Error {
+                kind: crate::ErrorKind::ReplyErr,
+                target_actor: Some(actor.into()),
+                message_ty: None,
+            }
+        })?;
+        let server = serve(
+            dialer,
+            listener,
+            view_rx,
+            self.filter_rx,
+            self.cap_grants_rx,
+            env.forward_exit_egress,
+            env.peer_dns_resolver(self.app_connector.is_some()),
+            env.taildrop_store.clone(),
+            env.funnel_ingress.clone(),
+            self.app_connector,
+        );
+        let actor = actor.downgrade();
+        let shutdown = env.shutdown.clone();
+        tasks.spawn(async move {
+            server.await;
+            if !*shutdown.borrow()
+                && let Some(actor) = actor.upgrade()
+            {
+                actor.kill();
+            }
+        });
+        Ok(())
+    }
+}
+
 /// Bind before control can advertise the service. Go v1.106.0 ipn/ipnlocal/peerapi.go:122-150
 /// and local.go:6852-6888,6026-6035 derive the advertised port from a successful listen.
 /// Here control advertises a fixed port, so we cannot substitute an ephemeral one. Binding
 /// the overlay wildcard works before the first netmap assigns our address.
-pub(crate) async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
+async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
     if port == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -127,8 +195,8 @@ pub(crate) async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpLis
 /// hijacked with `101 Switching Protocols`, and pushed to the sink when one is present, else `404`
 /// (fail-closed).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve(
-    channel: Channel,
+async fn serve(
+    dialer: OverlayDialer,
     listener: TcpListener,
     view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
@@ -161,7 +229,7 @@ pub(crate) async fn serve(
             continue;
         };
 
-        let channel = channel.clone();
+        let dialer = dialer.clone();
         let view_rx = view_rx.clone();
         let filter_rx = filter_rx.clone();
         let cap_grants_rx = cap_grants_rx.clone();
@@ -175,7 +243,7 @@ pub(crate) async fn serve(
                 REQUEST_TIMEOUT,
                 route_conn(
                     stream,
-                    &channel,
+                    &dialer,
                     &view_rx,
                     &filter_rx,
                     &cap_grants_rx,
@@ -200,7 +268,7 @@ pub(crate) async fn serve(
 #[allow(clippy::too_many_arguments)]
 async fn route_conn(
     mut stream: TcpStream,
-    channel: &Channel,
+    dialer: &OverlayDialer,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     cap_grants_rx: &watch::Receiver<CapGrants>,
@@ -337,7 +405,7 @@ async fn route_conn(
                 stream,
                 seed,
                 header_end,
-                channel,
+                dialer,
                 view_rx,
                 filter_rx,
                 forward_exit_egress,
@@ -1156,11 +1224,11 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use kameo::actor::{ActorRef, Spawn};
+    use kameo::actor::Spawn;
     use netstack::HasChannel;
 
     use super::*;
-    use crate::{Env, env::ForwarderConfig, magic_dns::MagicDnsActor, security::SecurityGuard};
+    use crate::{env::ForwarderConfig, magic_dns::MagicDnsActor, security::SecurityGuard};
 
     fn start(
         config: &ts_control::Config,
@@ -1185,8 +1253,57 @@ mod tests {
         (guard, actor, env)
     }
 
+    /// [`start`] for the actor of TUN mode.
+    #[cfg(feature = "tun")]
+    fn start_tun(
+        config: &ts_control::Config,
+        channel: Channel,
+    ) -> (SecurityGuard, ActorRef<crate::tun_actor::TunActor>, Env) {
+        let (shutdown, rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            rx,
+            ForwarderConfig::from_control_config(config),
+        );
+        let mut guard = SecurityGuard::new(shutdown);
+        guard.watch(&env.bus);
+        let (up, _) = crate::dataplane::OverlayToDataplane::for_test(env.datapath_activity.clone());
+        let actor = crate::tun_actor::TunActor::spawn((
+            env.clone(),
+            ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            },
+            up,
+            tokio::sync::mpsc::unbounded_channel().1,
+            watch::channel(None).0,
+            watch::channel(None).0,
+            crate::tun_endpoints::ToNetstack {
+                endpoints: Default::default(),
+                queue: tokio::sync::mpsc::unbounded_channel().0,
+            },
+            config.peerapi_port.map(|port| Server {
+                port,
+                channel,
+                filter_rx: watch::channel(None).1,
+                cap_grants_rx: watch::channel(Default::default()).1,
+                app_connector: None,
+            }),
+        ));
+        guard.watch(&actor);
+        (guard, actor, env)
+    }
+
     #[tokio::test]
     async fn startup_waits_for_the_advertised_listener() {
+        waits_for_the_advertised_listener(start).await;
+        #[cfg(feature = "tun")]
+        waits_for_the_advertised_listener(start_tun).await;
+    }
+
+    async fn waits_for_the_advertised_listener<A: kameo::Actor>(
+        start: fn(&ts_control::Config, Channel) -> (SecurityGuard, ActorRef<A>, Env),
+    ) {
         use netstack::netcore::{Command, Request, smoltcp::time::Instant, tcp::listen};
 
         async fn next_tcp(stack: &mut netstack::CoreStack) -> Request {
@@ -1231,6 +1348,14 @@ mod tests {
 
     #[tokio::test]
     async fn startup_rejects_an_occupied_overlay_port() {
+        rejects_an_occupied_overlay_port(start).await;
+        #[cfg(feature = "tun")]
+        rejects_an_occupied_overlay_port(start_tun).await;
+    }
+
+    async fn rejects_an_occupied_overlay_port<A: kameo::Actor>(
+        start: fn(&ts_control::Config, Channel) -> (SecurityGuard, ActorRef<A>, Env),
+    ) {
         let (mut stack, _pipe) = netstack::piped(Default::default());
         let channel = stack.command_channel();
         let task = tokio::spawn(async move { stack.run_tokio().await });

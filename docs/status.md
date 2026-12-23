@@ -47,6 +47,8 @@ These are features that are currently implemented:
     - Listeners and dials of the program itself in TUN mode: `tcp_listen`, `udp_bind`, `listen_tls`,
       `tcp_connect`, `dial`, `query_dns`, the loopback proxy, SSH and Serve. They share the tailnet
       addresses with the kernel, see [caveats](caveats.md)
+    - The PeerAPI in TUN mode, with `peerapi_port` set: Taildrop, DNS for peers that use the node as
+      their exit node, and public Funnel connections
     - Tailscale Serve: `Proxy`, `Text`, `TcpForward`, plus HTTP `Path` (path-prefix mux) and
       `Redirect` (HTTP 3xx) handlers; all TLS-terminating targets are validated and dispatched
       fail-closed (unmatched path → 404, backend dial failure → drop)

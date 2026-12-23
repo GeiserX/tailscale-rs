@@ -38,7 +38,7 @@ enum Over {
 }
 
 /// A query for the IPv4 address of `name`.
-fn query(name: &str) -> Vec<u8> {
+pub fn query(name: &str) -> Vec<u8> {
     let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in name.split('.') {
         query.push(label.len() as u8);
@@ -83,7 +83,7 @@ async fn serve_stream(mut stream: impl AsyncRead + AsyncWrite + Unpin, ip: Ipv4A
 }
 
 /// A name server on a tailnet address of `device`, which has a netstack. It answers `with`.
-async fn serve_on_tailnet(device: &Arc<Device>, ip: IpAddr, with: Ipv4Addr) {
+pub async fn serve_on_tailnet(device: &Arc<Device>, ip: IpAddr, with: Ipv4Addr) {
     let addr = SocketAddr::new(ip, 53);
     let udp = device.udp_bind(addr).await.unwrap();
     tokio::spawn(async move {
@@ -100,7 +100,7 @@ async fn serve_on_tailnet(device: &Arc<Device>, ip: IpAddr, with: Ipv4Addr) {
 }
 
 /// A name server on an address of this machine.
-async fn serve_on_host(addr: SocketAddr, ip: Ipv4Addr) -> SocketAddr {
+pub async fn serve_on_host(addr: SocketAddr, ip: Ipv4Addr) -> SocketAddr {
     let tcp = TcpListener::bind(addr).await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let udp = UdpSocket::bind(addr).await.unwrap();

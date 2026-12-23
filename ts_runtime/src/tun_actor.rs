@@ -2564,6 +2564,8 @@ impl kameo::Actor for TunActor {
         FailureTx,
         // The packets that are for a socket of this process.
         ToNetstack,
+        // The peerAPI, when the node has one.
+        Option<crate::peerapi::Server>,
     );
     type Error = Error;
 
@@ -2576,6 +2578,7 @@ impl kameo::Actor for TunActor {
             dns_health_tx,
             router_health_tx,
             to_netstack,
+            peerapi,
         ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
@@ -2591,7 +2594,7 @@ impl kameo::Actor for TunActor {
 
         let (dns_view, _) = watch::channel(Arc::new(DnsView::new(&env, true)));
 
-        Ok(Self {
+        let mut actor = Self {
             joinset: JoinSet::new(),
             env,
             tun_config,
@@ -2618,7 +2621,15 @@ impl kameo::Actor for TunActor {
             queries: Queries::default(),
             #[cfg(test)]
             lan_subnets_override: None,
-        })
+        };
+        // Here and not in an actor of its own: its access rules read the view that this one keeps.
+        // No peer reaches it before the first map builds the device.
+        if let Some(server) = peerapi {
+            let (views, dialer) = (actor.dns_view.subscribe(), actor.dns_channel());
+            let tasks = &mut actor.joinset;
+            server.start(&actor.env, views, dialer, tasks, &slf).await?;
+        }
+        Ok(actor)
     }
 
     async fn on_stop(
@@ -8213,6 +8224,7 @@ mod tests {
                     endpoints: Default::default(),
                     queue: tokio::sync::mpsc::unbounded_channel().0,
                 },
+                None,
             ));
             // Wait for on_start subscriptions to complete.
             actor.wait_for_startup().await;

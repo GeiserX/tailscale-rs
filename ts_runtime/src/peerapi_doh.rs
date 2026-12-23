@@ -59,7 +59,7 @@
 //!   IP can't leak. A residential node that sets `forward_exit_egress = true` opts into serving
 //!   recursion. That recursion goes to the exit host's own resolver over a host socket when one is
 //!   configured and no exit proxy is (the same egress the node's exit traffic takes), and otherwise
-//!   out over the **overlay** netstack (same as MagicDNS).
+//!   out over the **overlay** (same as MagicDNS).
 //!
 //! ## Two paths for a forwarded client's DNS (tsr-c39)
 //!
@@ -77,15 +77,16 @@
 //! ## Anti-leak / IPv6-off
 //!
 //! The listener binds the overlay IPv4 only. Without a host resolver, recursive forwarding reuses
-//! [`forward_query`], which binds `0.0.0.0:0` on the overlay netstack for both of its hops — the UDP
-//! query and the TCP hop raced against it — never a host socket. With one, the only host socket this
+//! [`forward_query`], which goes through the [`OverlayDialer`] for both of its hops — the UDP query and
+//! the TCP hop raced against it. That is the overlay netstack, or in TUN mode a socket that is bound
+//! to the TUN interface, and never another way out of the host. With a host resolver, the only host socket this
 //! path opens is to that resolver. A saturated server drops the flow (fail-closed).
 //! Requests are size-capped; one request is answered per connection then it is closed.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::Engine;
-use netstack::{netcore::Channel, netsock::TcpStream};
+use netstack::netsock::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::watch,
@@ -327,7 +328,7 @@ pub(crate) async fn handle_conn(
     mut stream: TcpStream,
     seed: Vec<u8>,
     header_end: usize,
-    channel: &Channel,
+    dialer: &OverlayDialer,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     forward_exit_egress: bool,
@@ -379,7 +380,7 @@ pub(crate) async fn handle_conn(
     let plan = LivePlan::replanned_by(view, view_rx.clone(), move |now| {
         server_plan(now, &asked, allow_recursive, host_resolver)
     });
-    let response = resolve(&plan, &query, channel, allow_recursive, host_resolver).await;
+    let response = resolve(&plan, &query, dialer, allow_recursive, host_resolver).await;
     // Go `ipn/ipnlocal/peerapi.go:914-920`: the peer gets the answer also when we cannot read it.
     if let Some((connector, asked)) = learns
         && let Err(e) = connector.observe_dns_response(asked, &response)
@@ -559,7 +560,7 @@ pub(crate) fn dns_source_allowed(
 async fn resolve(
     plan: &LivePlan,
     query: &[u8],
-    channel: &Channel,
+    dialer: &OverlayDialer,
     forward_exit_egress: bool,
     host_resolver: Option<SocketAddr>,
 ) -> Vec<u8> {
@@ -596,7 +597,7 @@ async fn resolve(
             servfail,
         } => {
             let (resp, _) = crate::dns_forward_encrypted::forward_scheduled(
-                &channel.clone().into(),
+                dialer,
                 &scheduled,
                 &upstreams,
                 &query,
@@ -1341,7 +1342,14 @@ mod tests {
         let plan = LivePlan::replanned_by(view.clone(), watch::channel(view).1, move |now| {
             server_plan(now, &asked, true, Some(host))
         });
-        resolve(&plan, query, &netstack.command_channel(), true, Some(host)).await
+        resolve(
+            &plan,
+            query,
+            &netstack.command_channel().into(),
+            true,
+            Some(host),
+        )
+        .await
     }
 
     /// What this node would no longer send to a resolver for a peer, it does not.
@@ -2110,8 +2118,8 @@ mod tests {
     /// filter lets out to the internet, any other source is unknown. The tailnet has no resolvers.
     struct PeerDns {
         listener: netstack::netsock::TcpListener,
-        server: Channel,
-        client: Channel,
+        server: netstack::netcore::Channel,
+        client: netstack::netcore::Channel,
         view_tx: watch::Sender<Arc<DnsView>>,
         filter: LiveFilterRx,
         _filter_tx: watch::Sender<Option<crate::packetfilter::PacketFilterState>>,
@@ -2194,7 +2202,7 @@ mod tests {
                     stream,
                     seed,
                     header_end,
-                    &self.server,
+                    &self.server.clone().into(),
                     &view_rx,
                     &self.filter,
                     false,

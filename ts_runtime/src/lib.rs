@@ -461,26 +461,6 @@ impl Runtime {
     ) -> Result<Self, Error> {
         config.validate()?;
 
-        // PeerAPI runs only on the userspace netstack (`MagicDnsActor`), which TUN mode does not
-        // spawn, yet control advertises `peerapi4` from the config alone. Go advertises only
-        // listeners that bound (`ipn/ipnlocal/local.go:6026-6046,6852-6888`), so refuse the
-        // combination up front: before the profile lease, any actor or any registration. Builds
-        // without the `tun` feature still report `TunUnavailable` from the transport match below.
-        #[cfg(feature = "tun")]
-        if config.peerapi_port.is_some()
-            && matches!(config.transport_mode, ts_control::TransportMode::Tun(_))
-        {
-            tracing::error!(
-                port = config.peerapi_port,
-                "peerapi_port needs the userspace netstack transport; TUN mode has no PeerAPI listener"
-            );
-            return Err(Error {
-                kind: ErrorKind::UnsupportedInTunMode,
-                target_actor: None,
-                message_ty: None,
-            });
-        }
-
         let tailnet_routes_only =
             cfg!(windows) && matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
         let start_netmon = should_start_netmon(
@@ -810,6 +790,16 @@ impl Runtime {
                 security.watch(&sockets);
                 security.ready(&sockets).await?;
                 tun_netstack = Some(sockets.downgrade());
+                let peerapi = match env.peerapi_port {
+                    Some(port) => Some(peerapi::Server {
+                        port,
+                        channel: sockets.ask(netstack_actor::GetChannel).await?.0,
+                        filter_rx: live_filter_rx,
+                        cap_grants_rx: cap_grants_rx.clone(),
+                        app_connector: app_connector.clone(),
+                    }),
+                    None => None,
+                };
                 let actor = tun_actor::TunActor::spawn((
                     env.clone(),
                     tun_cfg.clone(),
@@ -825,6 +815,7 @@ impl Runtime {
                     dns_health_tx,
                     router_health_tx,
                     tun_endpoints::ToNetstack { endpoints, queue },
+                    peerapi,
                 ));
                 security.watch(&actor);
                 security.ready(&actor).await?;
@@ -6114,61 +6105,34 @@ mod tests {
             .await;
     }
 
-    /// TUN mode spawns no `MagicDnsActor` / PeerAPI listener, so setting `peerapi_port` together
-    /// with a TUN transport must fail startup with `UnsupportedInTunMode` before any device open
-    /// or control registration, rather than advertising an unbound `peerapi4` service.
+    /// In TUN mode the PeerAPI listens on the netstack of this process, and is there when the runtime
+    /// is: control must not hear of a port without a listener.
     #[cfg(feature = "tun")]
     #[tokio::test]
-    async fn tun_mode_rejects_peerapi_port() {
-        let config = ts_control::Config {
-            server_url: "http://127.0.0.1:0".parse().unwrap(),
-            disable_port_mapper: true,
-            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
-                name: None,
-                mtu: None,
-            }),
-            peerapi_port: Some(41641),
-            ..Default::default()
-        };
-        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
-            .await
-            .err()
-            .expect("TUN transport with peerapi_port must fail startup");
-        assert_eq!(err.kind, ErrorKind::UnsupportedInTunMode);
-    }
+    async fn tun_mode_serves_the_peerapi() {
+        use netstack::CreateSocket as _;
 
-    /// The refusal is a config check, so it runs before the start takes the profile's
-    /// Tailnet-Lock lease: a refused start leaves no lock entry behind.
-    #[cfg(all(feature = "tun", unix))]
-    #[tokio::test]
-    async fn tun_mode_peerapi_refusal_takes_no_profile_lease() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("ts-rs-tun-peerapi-lease-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let config = ts_control::Config {
-            server_url: "http://127.0.0.1:0".parse().unwrap(),
-            disable_port_mapper: true,
-            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
-                name: None,
-                mtu: None,
-            }),
-            peerapi_port: Some(41641),
-            netmap_cache_dir: Some(dir.clone()),
-            ..Default::default()
-        };
-        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
-            .await
-            .err()
-            .expect("TUN transport with peerapi_port must fail startup");
-        assert_eq!(err.kind, ErrorKind::UnsupportedInTunMode);
-        assert!(
-            !dir.join("tka-chain.lock").exists(),
-            "a refused start must not take the profile lease"
-        );
-        drop(std::fs::remove_dir_all(&dir));
+        for peerapi_port in [None, Some(41641)] {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                    name: None,
+                    mtu: None,
+                }),
+                peerapi_port,
+                ..Default::default()
+            };
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let channel = runtime.channel().await.unwrap();
+            let again = channel.tcp_listen(([0, 0, 0, 0], 41641).into()).await;
+            assert_eq!(again.is_err(), peerapi_port.is_some(), "the port is taken");
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(3)))
+                .await;
+        }
     }
 
     // A selection that is stored but not routed would leave internet traffic outside the tunnel.
