@@ -301,6 +301,10 @@ impl HostGuard {
         result
     }
 
+    fn has_exit_routes(&self) -> bool {
+        self.host.has_exit_routes()
+    }
+
     /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
     /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`), or when the interface got or lost
     /// the IPv6 address that an IPv6 nameserver needs. Passing an empty config withdraws host DNS.
@@ -2488,7 +2492,7 @@ impl TunActor {
         // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list arrives, so
         // traffic blackholes in the overlay router instead of leaking out the host's local network.
         let exit_node_configured = self.env.exit_node().is_some();
-        if let Some(applied) = self.apply_host_routes(exit_node_configured)
+        if let Some(applied) = self.apply_host_routes(exit_node_configured, exit_node_configured)
             && !routes_went_in(&applied)
         {
             return applied;
@@ -2498,9 +2502,12 @@ impl TunActor {
         Ok(())
     }
 
+    ///
+    /// `new_exit_node` is [`ts_host_net::HostRoutes::new_exit_node`].
     fn apply_host_routes(
         &mut self,
         exit_node_configured: bool,
+        new_exit_node: bool,
     ) -> Option<Result<(), ts_host_net::HostNetError>> {
         let (Some(self_node), Some(if_name)) = (self.self_node.clone(), self.if_name.clone())
         else {
@@ -2537,6 +2544,7 @@ impl TunActor {
             // Go v1.106.0 ipn/ipnlocal/local.go:6929-6945,7199-7204.
             // Withdrawal above uses the empty router config, including mode off.
             let prefs = *self.env.linux_netfilter_rx.borrow();
+            routes.new_exit_node = new_exit_node;
             routes.netfilter = ts_host_net::LinuxNetfilter {
                 mode: match prefs.mode {
                     ts_control::NetfilterMode::Off => ts_host_net::NetfilterMode::Off,
@@ -2558,7 +2566,9 @@ impl TunActor {
         if routes_went_in(&result) {
             self.routes_withdrawn = self.withdrawn;
         }
-        self.route_apply_pending = result.is_err();
+        self.route_apply_pending = result
+            .as_ref()
+            .is_err_and(ts_host_net::HostNetError::should_retry);
         Some(result)
     }
 }
@@ -2691,9 +2701,81 @@ fn tun_if_index(name: &str) -> Option<core::num::NonZeroU32> {
     core::num::NonZeroU32::new(idx)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn tun_if_index(name: &str) -> Option<core::num::NonZeroU32> {
+    ts_netns::interface_index_by_name(name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn tun_if_index(_name: &str) -> Option<core::num::NonZeroU32> {
     None
+}
+
+/// Ask [`TunActor`] to apply the current host routes synchronously and report whether the new
+/// routes went into the host (used by `Runtime::set_exit_node` so a caller sees an error if the
+/// host refused the exit routes).
+pub(crate) struct ApplyHostRoutesNow {
+    /// Whether the selected exit node follows none. The host then has no exit node to keep.
+    pub(crate) new_exit_node: bool,
+}
+
+impl Message<ApplyHostRoutesNow> for TunActor {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        ApplyHostRoutesNow { new_exit_node }: ApplyHostRoutesNow,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let exit_node_configured = self.env.exit_node().is_some();
+        if exit_node_configured
+            && !self.withdrawn
+            && let Some(guard) = self.host_guard.as_mut()
+        {
+            // The caller is told that the routes are there, and an apply skips those that it takes
+            // for installed.
+            guard.host.restore_exit_routes();
+        }
+        let result = self.apply_host_routes(exit_node_configured, new_exit_node);
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+        let Some(result) = result else {
+            return Ok(());
+        };
+        // While the tunnel is withdrawn, the selection is only stored. An old route that stays is no
+        // reason to refuse it.
+        if routes_went_in(&result) || self.withdrawn {
+            if let Err(ref e) = result {
+                log_resteer_failure(e);
+            }
+            self.reconcile_host_dns();
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+            Ok(())
+        } else if !new_exit_node
+            && self
+                .host_guard
+                .as_ref()
+                .is_some_and(HostGuard::has_exit_routes)
+        {
+            // Ask the host backend directly whether complete exit routes are still in place (for
+            // example, an unrelated peer subnet route conflicted with a local route while
+            // switching exit nodes, and rollback kept the existing exit routes). If the host lost
+            // its exit routes (such as IPv4 disabled on the Windows TUN adapter), `has_exit_routes`
+            // returns false and we fail closed below.
+            if let Err(ref e) = result {
+                log_resteer_failure(e);
+            }
+            Ok(())
+        } else {
+            if let Err(ref e) = result {
+                log_resteer_failure(e);
+            }
+            Err(Error {
+                kind: crate::ErrorKind::HostRoutesFailed,
+                target_actor: None,
+                message_ty: Some(core::any::type_name::<ApplyHostRoutesNow>()),
+            })
+        }
+    }
 }
 
 impl Message<Arc<PeerState>> for TunActor {
@@ -2785,7 +2867,7 @@ impl TunActor {
         // too, so that it never suppresses a DNS withdrawal or its health warning.
         if self.host_guard.is_some() {
             let exit_node_configured = self.env.exit_node().is_some();
-            let routes = state.and_then(|_| self.apply_host_routes(exit_node_configured));
+            let routes = state.and_then(|_| self.apply_host_routes(exit_node_configured, false));
             self.reconcile_host_dns();
             if let Some(Err(e)) = routes {
                 log_resteer_failure(&e);
@@ -2891,14 +2973,16 @@ impl Message<crate::MajorLinkChange> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
-        // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
-        // and re-apply the routes so the new LAN gets its exception and the old one loses it
-        // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
-        // Also retry failed route recovery from withdrawal, or any incomplete route apply (such
-        // as obsolete-route cleanup), on every link change independent of the LAN rescan gate, so
-        // an unchanged continuing map does not stay stuck with stale routes.
+        // A new network can bring new LAN subnets. While an exit node is configured, re-scan and
+        // re-apply routes on every major link change — both when LAN access is on (to move the
+        // local exception to the new LAN, Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`) and when
+        // LAN access is off (so on platforms without a firewall, like Windows, the new LAN's
+        // on-link prefix is routed into the TUN immediately instead of going direct until the next
+        // peer state). Also retry failed route recovery from withdrawal, or any incomplete route
+        // apply (such as obsolete-route cleanup), on every link change independent of the LAN
+        // rescan gate, so an unchanged continuing map does not stay stuck with stale routes.
         let exit_node_configured = self.env.exit_node().is_some();
-        let rescan_lan = exit_node_configured && self.env.exit_node_allow_lan_access();
+        let rescan_lan = !self.withdrawn && exit_node_configured;
         let retry_recovery = self.routes_withdrawn && !self.withdrawn;
         // The last scan found the old network's subnets. Clear the cache on every major link
         // change (even with LAN access off or no rescan), so a failed scan on the new network
@@ -2907,7 +2991,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
         self.last_lan_subnets.clear();
         let routes_were_withdrawn = self.routes_withdrawn;
         if (rescan_lan || retry_recovery || self.route_apply_pending)
-            && let Some(Err(e)) = self.apply_host_routes(exit_node_configured)
+            && let Some(Err(e)) = self.apply_host_routes(exit_node_configured, false)
         {
             log_resteer_failure(&e);
         }
@@ -2969,6 +3053,10 @@ fn routes_went_in(result: &Result<(), ts_host_net::HostNetError>) -> bool {
 /// has already recorded the error in `Status::health`; the next successful apply clears it. The
 /// build path still tears down, because nothing was routed before it.
 fn log_resteer_failure(error: &ts_host_net::HostNetError) {
+    if matches!(error, ts_host_net::HostNetError::PartialFamily { .. }) {
+        tracing::warn!(%error, "host routes installed for one IP family only");
+        return;
+    }
     if error.routes_in_place() {
         tracing::warn!(%error, "host routes installed with errors, will retry");
         return;
@@ -3028,7 +3116,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
         if self.withdrawn {
             if self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
-                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured, false) {
                     log_resteer_failure(&e);
                 }
             }
@@ -3044,7 +3132,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             // needs. Nothing happens when DNS is up to date.
             if self.routes_withdrawn || self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
-                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured, false) {
                     log_resteer_failure(&e);
                 }
             }
@@ -3141,10 +3229,10 @@ impl TunActor {
 }
 
 #[cfg(test)]
-struct AttachHostForTest {
-    host: Box<dyn ts_host_net::HostNet>,
-    if_name: String,
-    self_node: ts_control::Node,
+pub(crate) struct AttachHostForTest {
+    pub(crate) host: Box<dyn ts_host_net::HostNet>,
+    pub(crate) if_name: String,
+    pub(crate) self_node: ts_control::Node,
 }
 
 #[cfg(test)]
@@ -3255,7 +3343,7 @@ impl Message<FailLanScanForTest> for TunActor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::sync::Arc;
 
@@ -3493,7 +3581,7 @@ mod tests {
     /// A self-node fixture: own host `/32`, an advertised subnet `/24`, and the exit-node default
     /// route `/0` — plus a v6 prefix to prove the v4-only filter drops it. Field set mirrors
     /// `route_updater::tests::split_router_node`.
-    fn fixture_node() -> ts_control::Node {
+    pub(crate) fn fixture_node() -> ts_control::Node {
         use ts_control::{Node, StableNodeId, TailnetAddress};
         Node {
             id: 1,
@@ -8211,6 +8299,8 @@ mod tests {
             dns_registered: Vec<std::net::IpAddr>,
             /// What [`HostNet::firewall_mode`] answers.
             firewall_mode: &'static str,
+            /// Calls of [`HostNet::restore_exit_routes`].
+            restores: usize,
         }
 
         struct FakeHostNet {
@@ -8225,6 +8315,10 @@ mod tests {
         }
 
         impl HostNet for FakeHostNet {
+            fn restore_exit_routes(&mut self) {
+                self.log.lock().unwrap().restores += 1;
+            }
+
             fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
                 let mut log = self.log.lock().unwrap();
                 log.route_calls.push(routes.clone());
@@ -8237,6 +8331,10 @@ mod tests {
                             log.v6_unaddressed = true;
                             Err(HostNetError::Address(e.to_owned()))
                         }
+                        Some(("partial", e)) => Err(HostNetError::PartialFamily {
+                            reason: e.to_owned(),
+                            retry: false,
+                        }),
                         _ => Err(HostNetError::Route(msg)),
                     },
                     _ => Ok(()),
@@ -11699,9 +11797,27 @@ mod tests {
                 assert!(calls[2].routed.contains(&"0.0.0.0/0".parse().unwrap()));
             }
 
+            // With LAN access off, a major link change still rescans so a new network's LAN
+            // subnet is routed into the TUN immediately instead of going direct.
             prefs.exit_node_allow_lan_access.send_replace(false);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
-            assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 4);
+                assert_eq!(calls[3].lan_routes, vec![lan_b]);
+                assert!(calls[3].local_routes.is_empty());
+            }
+
+            // Without an exit node configured, a major link change does not re-apply routes.
+            prefs.exit_node.send_replace(None);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 4);
         }
 
         // A major link change while LAN access is off must still invalidate the cached LAN
@@ -11738,13 +11854,24 @@ mod tests {
                 vec![lan_a]
             );
 
-            // Move to a new network while LAN access is off: no rescan runs, but the cached
-            // subnets from the old network must be invalidated.
+            // Move to a new network while LAN access is off and the scan fails: the rescan must
+            // clear the cached subnets from the old network so lan_a is neither routed nor reused
+            // when LAN access is enabled later.
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
             actor.ask(MajorLinkChange).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .lan_routes
+                    .is_empty(),
+                "a failed scan after MajorLinkChange must not carry lan_a over"
+            );
 
             // Enable LAN access on the new network with a failing scan: must not reuse lan_a.
             prefs.exit_node_allow_lan_access.send_replace(true);
-            actor.ask(super::super::FailLanScanForTest).await.unwrap();
             actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
             assert!(
                 log.lock()
@@ -11805,12 +11932,14 @@ mod tests {
         // old routes alone leaves the new routes in, so the start goes on.
         #[tokio::test]
         async fn failed_first_route_apply_tears_down_and_stops_the_actor() {
-            let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
                 spawn_tun_actor_with_health(true).await;
             actor
                 .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
                 .await
                 .unwrap();
+            let selector = "100.64.0.2".parse().unwrap();
+            prefs.exit_node.send_replace(Some(selector));
             let (host, log) = FakeHostNet::pair();
             log.lock()
                 .unwrap()
@@ -11834,6 +11963,7 @@ mod tests {
             );
             let l = log.lock().unwrap();
             assert_eq!(l.route_calls.len(), 1);
+            assert!(l.route_calls[0].new_exit_node, "no exit node was in use");
             assert_eq!(l.teardowns, 1, "the host state is torn down");
             assert!(l.dns_calls.is_empty(), "no host DNS points at the dead TUN");
         }
@@ -12064,6 +12194,134 @@ mod tests {
                 assert!(cleared.local_routes.is_empty());
                 assert!(cleared.local_routes_v6.is_empty());
             }
+        }
+
+        /// While the tunnel is withdrawn, a selection is only stored: no route goes back, and an old
+        /// one that stays is no reason to refuse it.
+        #[tokio::test]
+        async fn an_exit_node_can_be_selected_while_the_tunnel_is_withdrawn() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let attach = AttachHostForTest {
+                host,
+                if_name: "tun0".into(),
+                self_node: fixture_node(),
+            };
+            actor.ask(attach).await.unwrap();
+            let selector = "100.64.0.2".parse().unwrap();
+            prefs.exit_node.send_replace(Some(selector));
+            for withdrawn in [true, false] {
+                let state = Arc::unwrap_or_clone(peer_state_with(&[]));
+                let state = Arc::new(PeerState { withdrawn, ..state });
+                actor.ask(state).await.unwrap();
+                let refused = Err("no permission".into());
+                log.lock().unwrap().route_results.push_back(refused);
+                let new_exit_node = true;
+                let applied = actor
+                    .ask(crate::tun_actor::ApplyHostRoutesNow { new_exit_node })
+                    .await;
+                assert_eq!(applied.is_ok(), withdrawn);
+                assert_eq!(log.lock().unwrap().restores, usize::from(!withdrawn));
+                assert!(router_health_rx.borrow().is_some());
+            }
+        }
+
+        #[tokio::test]
+        async fn apply_host_routes_now_errors_when_routes_fail_and_succeeds_when_in_place() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["alpha.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let dns_before = log.lock().unwrap().dns_calls.len();
+
+            // A hard Route error when no exit routes are installed -> caller gets HostRoutesFailed.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("IPv4 is disabled on the TUN adapter".into()));
+            let err = actor
+                .ask(crate::tun_actor::ApplyHostRoutesNow {
+                    new_exit_node: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    kameo::error::SendError::HandlerError(ref inner)
+                        if inner.kind == crate::ErrorKind::HostRoutesFailed
+                ),
+                "expected HostRoutesFailed, got {err:?}"
+            );
+            assert!(router_health_rx.borrow().is_some());
+            // The actor tries again by itself.
+            let calls = || log.lock().unwrap().route_calls.len();
+            let before = calls();
+            let retry =
+                tokio::time::timeout(2 * super::super::WITHDRAWAL_CLEANUP_RETRY_INITIAL, async {
+                    while calls() == before {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                });
+            retry.await.expect("no retry after a refused selection");
+
+            // A PartialFamily warning means routes ARE in place and must NOT schedule retries;
+            // health records the plain message directly without "setting the interface address".
+            // Flip accept_dns so desired DNS changes and verify ApplyHostRoutesNow reconciles
+            // host DNS synchronously rather than waiting for the next PeerState.
+            prefs
+                .exit_node
+                .send_replace(Some("100.64.0.2".parse().unwrap()));
+            prefs.accept_dns.send_replace(false);
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("partial: IPv6 disabled while exit node active".into()));
+            actor
+                .ask(crate::tun_actor::ApplyHostRoutesNow {
+                    new_exit_node: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("IPv6 disabled while exit node active")
+            );
+            // Synchronous apply must reconcile host DNS immediately when routes go in.
+            assert!(
+                log.lock().unwrap().dns_calls.len() > dns_before,
+                "ApplyHostRoutesNow must reconcile host DNS synchronously"
+            );
+            // PartialFamily must not arm retries on MajorLinkChange.
+            let routes_after_partial = log.lock().unwrap().route_calls.len();
+            prefs.exit_node.send_replace(None);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                routes_after_partial,
+                "PartialFamily must not leave route_apply_pending set"
+            );
+
+            // Clean apply clears router health and succeeds.
+            actor
+                .ask(crate::tun_actor::ApplyHostRoutesNow {
+                    new_exit_node: false,
+                })
+                .await
+                .unwrap();
+            assert!(router_health_rx.borrow().is_none());
         }
     }
 
