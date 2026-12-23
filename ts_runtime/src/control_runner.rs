@@ -3443,20 +3443,40 @@ impl Message<Status> for ControlRunner {
 /// The messages of `map` that health shows. A message loses its action when its URL is none that
 /// the control server at `server` may send (Go `setNetMapLocked`, `ipn/ipnlocal/local.go:7805-7813`).
 fn control_health(map: &FoldedMap, server: &url::Url) -> BTreeMap<String, DisplayMessage> {
-    let mut messages = map.display_messages_with_health();
-    for msg in messages.values_mut() {
+    let messages = map.display_messages_with_health().into_iter();
+    let shown = messages.map(|(id, mut msg)| {
         msg.primary_action
             .take_if(|(url, _)| !valid_pop_browser_url(url, server));
-    }
-    messages
+        msg.title = plain_text(&msg.title);
+        msg.text = plain_text(&msg.text);
+        if let Some((_, label)) = &mut msg.primary_action {
+            *label = plain_text(label);
+        }
+        (plain_text(&id), msg)
+    });
+    shown.collect()
+}
+
+/// `text` with a space for each character that a terminal acts on: the control characters, and those
+/// that change the direction of the text.
+fn plain_text(text: &str) -> String {
+    text.replace(
+        |c: char| {
+            c.is_control()
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        },
+        " ",
+    )
 }
 
 /// Whether the control server at `server` may send `url` for the user to open (Go
 /// `validPopBrowserURLLocked`, `ipn/ipnlocal/local.go:4694-4722`): Tailscale's own control server
 /// only one of `tailscale.com`, and any server only `https`, or `http` when it uses `http` itself.
 fn valid_pop_browser_url(url: &str, server: &url::Url) -> bool {
-    // The parser drops or keeps these, but health shows `url` as it came.
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    // Health shows `url` as it came, and other programs read it their own way: this parser ends the
+    // host at a backslash, others take what is before the next `@` for a user name.
+    if !url.chars().all(|c| c.is_ascii_graphic() && c != '\\') {
         return false;
     }
     let Ok(url) = url::Url::parse(url) else {
@@ -4448,9 +4468,33 @@ mod valid_pop_browser_url_tests {
             "https://tailscale.com/a\u{9b}31m",
             "\0https://tailscale.com/a",
             " https://tailscale.com/a",
+            "https://tailscale.com/\u{202e}a",
+            // For some programs the host is `evil.example`.
+            r"https://tailscale.com\@evil.example/a",
+            r"https://tailscale.com\a",
         ] {
             assert!(!super::valid_pop_browser_url(url, &server), "{url:?}");
         }
+    }
+
+    /// Health is printed as it is, so no part of a message may carry a terminal sequence.
+    #[test]
+    fn a_message_is_plain_text() {
+        const RAW: &str = "a\x1b]52;c;YQ==\x07\r\n\u{9b}31m\u{202e}\u{2066}é";
+        const PLAIN: &str = "a ]52;c;YQ==    31m  é";
+        let url = "https://login.tailscale.com/a".to_owned();
+        let message = |text: &str| ts_control::DisplayMessage {
+            title: text.to_owned(),
+            text: text.to_owned(),
+            primary_action: Some((url.clone(), text.to_owned())),
+            ..Default::default()
+        };
+        let map = ts_control::FoldedMap {
+            display_messages: std::sync::Arc::new([(RAW.to_owned(), message(RAW))].into()),
+            ..Default::default()
+        };
+        let got = super::control_health(&map, &ts_control::DEFAULT_CONTROL_SERVER);
+        assert_eq!(got, [(PLAIN.to_owned(), message(PLAIN))].into());
     }
 
     /// Go's `TestDisplayMessagesURLFilter` (`ipn/ipnlocal/local_test.go:9162-9201`): the message
