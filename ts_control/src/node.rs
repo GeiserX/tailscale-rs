@@ -442,8 +442,8 @@ pub struct Location {
     /// Longitude in degrees, when the node gave one (Go `Longitude`).
     pub longitude: Option<f64>,
     /// Preference among exit nodes in one location: the highest wins, `0` for none (Go
-    /// `Priority`).
-    pub priority: usize,
+    /// `Priority`). Negative values are valid and rank below `0`.
+    pub priority: i64,
 }
 
 /// Coordinates compare by bit pattern, so `Location` can be [`Eq`] and [`Hash`](core::hash::Hash) like

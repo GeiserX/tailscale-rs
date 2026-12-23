@@ -1,0 +1,3 @@
+* **exit-node:** `Device::suggest_exit_node` supports traffic steering. If control turns it on, exit nodes are ranked by the priority of their location, and a route check can leave out nodes that do not answer.
+  Exit nodes without a home region, such as Mullvad ones, are ranked by distance and priority. A suggestion has the `Location` of the node.
+  **Breaking:** `ExitNodeSuggestion` has a new field `location: Option<Location>`. `Location.priority` is an `i64` and no longer a `usize`, so it can be negative. A node is suggested only if it offers both `0.0.0.0/0` and `::/0`. See `UPGRADING.md`.

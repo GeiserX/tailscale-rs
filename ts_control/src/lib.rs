@@ -127,12 +127,12 @@ pub use tokio::TlsCertInfo;
 /// `STUNPort` and `RegionID`), so a consumer of [`FoldedDerpMap`] can read every field.
 pub use ts_control_serde::{DerpIpUsage, DerpStunPort};
 pub use ts_control_serde::{
-    Endpoint, EndpointType, EnvType, NODE_ATTR_SUGGEST_EXIT_NODE, TkaBootstrapRequest,
-    TkaBootstrapResponse, TkaDisableRequest, TkaDisableResponse, TkaInitBeginRequest,
-    TkaInitBeginResponse, TkaInitFinishRequest, TkaInitFinishResponse, TkaSignInfo,
-    TkaSignaturesUsingKeyRequest, TkaSignaturesUsingKeyResponse, TkaSubmitSignatureRequest,
-    TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
-    TkaSyncSendResponse, UserId, WebClientAuthResponse,
+    Endpoint, EndpointType, EnvType, NODE_ATTR_SUGGEST_EXIT_NODE, NODE_ATTR_TRAFFIC_STEERING,
+    TkaBootstrapRequest, TkaBootstrapResponse, TkaDisableRequest, TkaDisableResponse,
+    TkaInitBeginRequest, TkaInitBeginResponse, TkaInitFinishRequest, TkaInitFinishResponse,
+    TkaSignInfo, TkaSignaturesUsingKeyRequest, TkaSignaturesUsingKeyResponse,
+    TkaSubmitSignatureRequest, TkaSubmitSignatureResponse, TkaSyncOfferRequest,
+    TkaSyncOfferResponse, TkaSyncSendRequest, TkaSyncSendResponse, UserId, WebClientAuthResponse,
 };
 pub use ts_derp::RegionId as DerpRegionId;
 #[cfg(feature = "async_tokio")]

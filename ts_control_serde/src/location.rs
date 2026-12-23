@@ -36,7 +36,8 @@ pub struct Location<'a> {
     /// more than one exit node. The exit node with the highest-priority location wins. Nodes of
     /// equal probability may be selected arbitrarily.
     ///
-    /// A value of 0 means the exit node does not have a priority preference.
+    /// A value of 0 means the exit node does not have a priority preference. Negative values are
+    /// valid and rank below 0 (used by traffic steering).
     #[serde(skip_serializing_if = "crate::util::is_default")]
-    pub priority: usize,
+    pub priority: i64,
 }

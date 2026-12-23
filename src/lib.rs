@@ -1087,37 +1087,26 @@ impl Device {
             .map_err(Into::into)
     }
 
-    /// Suggest a reasonably good exit node to use, based on this node's current netmap and the DERP
-    /// latency it has measured recently — Go `tailscale exit-node suggest` /
+    /// Suggest a reasonably good exit node to use, based on this node's current netmap, recent
+    /// DERP latency, location, or traffic steering scores — Go `tailscale exit-node suggest` /
     /// `LocalBackend.SuggestExitNode`.
     ///
-    /// Returns the suggested exit node's stable id + name as an [`ExitNodeSuggestion`]; engage it by
-    /// passing the id to [`Config::exit_node`](crate::config::Config) /
-    /// [`Device::set_exit_node`](crate::Device::set_exit_node) as a stable-id selector. The
-    /// suggestion uses the classic DERP-region-latency algorithm: among peers control marked
-    /// suggestable (the `suggest-exit-node` capability) that advertise an exit route and are online,
-    /// it prefers the one whose home DERP region this node measured as lowest-latency, and is
-    /// **sticky** — a prior suggestion that is still a good candidate is kept across calls, so
-    /// repeated calls don't flap between equally-good options.
+    /// Returns the suggested exit node's stable id, name, and optional [`Location`] as an
+    /// [`ExitNodeSuggestion`]; engage it by passing the id to
+    /// [`Config::exit_node`](crate::config::Config) /
+    /// [`Device::set_exit_node`](crate::Device::set_exit_node) as a stable-id selector.
     ///
-    /// The ranking reads the *lowest latency seen per region over the recent measurement history*,
-    /// not the newest net-report alone. A single measurement of this node's DERP map ends as soon
-    /// as a few regions have answered, so a candidate homed further away would otherwise have no
-    /// measurement to be ranked on and the suggestion would degrade to a random pick among the
-    /// candidate regions.
+    /// When the tailnet grants the `traffic-steering` capability on this node, eligible exit nodes
+    /// are ranked by `Location.priority` with rendezvous hashing tiebreaks (using the cached
+    /// routecheck report when client-side reachability is enabled). Otherwise, DERP-homed exit
+    /// nodes are ranked by the lowest recent DERP region latency (with stickiness for the previous
+    /// suggestion), and region-less exit nodes (such as Mullvad) are ranked by geographic distance
+    /// from the preferred DERP region (100 km allowance) and highest `Location.priority`.
     ///
     /// Outcomes (mirroring Go):
     /// - `Ok(Some(suggestion))` — a node was suggested.
     /// - `Ok(None)` — no eligible candidate (no suggestion); **not** an error.
-    /// - `Err(`[`Error::NoPreferredDerp`]`)` — no netcheck has completed yet, so no preferred DERP
-    ///   region is known; retry once connectivity has been measured.
-    ///
-    /// ## Scope (Phase 1)
-    /// This ports Go's classic DERP path only. The traffic-steering path and the Mullvad
-    /// geographic-distance ranking (for exit nodes with no DERP home) are not yet implemented, and
-    /// the suggestion does not carry a `Location` (Go's `omitempty` field). The candidate
-    /// exit-route check accepts a peer advertising `0.0.0.0/0` alone, rather than Go's
-    /// both-`0.0.0.0/0`-and-`::/0` requirement.
+    /// - `Err(`[`Error::NoPreferredDerp`]`)` — no netmap, DERP map, or preferred DERP yet.
     pub async fn suggest_exit_node(&self) -> Result<Option<ExitNodeSuggestion>, Error> {
         // The runtime returns the actor-gather outcome (outer) wrapping the algorithm outcome
         // (inner: `Ok(None)` empty, or the `NoPreferredDerp` domain error). Flatten both into the

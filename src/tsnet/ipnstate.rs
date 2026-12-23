@@ -195,7 +195,7 @@ struct GoLocation<'a> {
     #[serde(skip_serializing_if = "is_zero")]
     longitude: f64,
     #[serde(skip_serializing_if = "is_zero")]
-    priority: usize,
+    priority: i64,
 }
 
 impl<'a> From<&'a Location> for GoLocation<'a> {
