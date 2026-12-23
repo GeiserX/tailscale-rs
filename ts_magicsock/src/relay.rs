@@ -306,9 +306,13 @@ impl RelayPath {
         }
     }
 
-    /// The relay server and VNI this path is on.
+    /// The relay server, VNI and bind generation this path is on.
     pub(crate) fn key(&self) -> PathKey {
-        (self.endpoint.server_disco, self.endpoint.vni)
+        (
+            self.endpoint.server_disco,
+            self.endpoint.vni,
+            self.generation,
+        )
     }
 
     /// Whether a ping with `tx_id` sent on this path is still awaiting its pong.
@@ -539,12 +543,10 @@ impl RelayPath {
     }
 }
 
-/// Which relay endpoint a path is: the relay server that allocated it and the VNI it carries.
-///
-/// This is the identity Go keys handshake work by (`serverDiscoVNI`,
-/// `wgengine/magicsock/relaymanager.go:759-775`). Two relay servers can hand out the same VNI
-/// (each numbers its own endpoints), so the VNI alone never names a path.
-pub(crate) type PathKey = (DiscoPublicKey, u32);
+/// The server and VNI identify a relay allocation (Go `relaymanager.go:759-775`).
+/// The bind generation distinguishes a fresh handshake for that same allocation
+/// from the lapsed path still carrying refresh pings.
+pub(crate) type PathKey = (DiscoPublicKey, u32, u32);
 
 /// Who a relayed `(addr, VNI)` belongs to, for attributing inbound relayed WireGuard.
 #[derive(Debug, Clone, Copy)]
@@ -576,16 +578,12 @@ pub(crate) struct RelayPaths {
     /// node keeps only for receiving (see [`Attribution::receive_only`]).
     by_addr_vni: HashMap<(SocketAddr, u32), Attribution>,
     /// Handshakes with other relay endpoints that run while the peer's path in `by_peer` is still
-    /// trusted or still binding. Go runs one handshake per `(endpoint, relay server)` and only
+    /// confirmed or still binding. Go runs one handshake per `(endpoint, relay server)` and only
     /// installs the result once a pong proves it works (`relaymanager.go:747-872`,
     /// `endpoint.go:113-137`); keeping candidates apart from the path in use is what stops an
     /// endpoint that never answers from evicting one that works. At most
     /// [`MAX_RELAY_CANDIDATES`] per peer.
     candidates: HashMap<DiscoPublicKey, Vec<RelayPath>>,
-    /// The last address of an untrusted path that a new bind replaced, and when to stop copying
-    /// to it. Go keeps `bestAddr` until that bind succeeds (`endpoint.go:113-137`) and goes on
-    /// pinging it, so the copies end when such a ping would time out.
-    displaced: HashMap<DiscoPublicKey, (LastRelay, Instant)>,
 }
 
 /// Maximum candidate handshakes per peer (see [`RelayPaths::candidates`]), and also the most
@@ -619,11 +617,8 @@ impl RelayPaths {
     /// - the path in use is trusted and is this very endpoint (same server and VNI): rebinding it
     ///   could only move the relay's binding and drop packets (`:804-819`).
     ///
-    /// An older running bind is cancelled. Otherwise the endpoint gets a fresh bind. It replaces
-    /// the path in use when that path is not trusted and has no bind running, which is how an
-    /// allocation the relay server returns unchanged after a network change gets bound again
-    /// from the new source. When the path in use is still trusted, or is itself mid-handshake,
-    /// the endpoint becomes a candidate that takes over only after a pong proves it (see
+    /// A newer bind cancels an older running bind. A confirmed path, even
+    /// after trust lapses, keeps its pings until a candidate wins (see
     /// [`promote`](Self::promote)).
     pub(crate) fn insert(
         &mut self,
@@ -632,11 +627,13 @@ impl RelayPaths {
         generation: u32,
     ) -> bool {
         let now = Instant::now();
-        let key = (endpoint.server_disco, endpoint.vni);
+        let same_allocation = |p: &RelayPath| {
+            p.endpoint.server_disco == endpoint.server_disco && p.endpoint.vni == endpoint.vni
+        };
         let lamport = endpoint.lamport_id;
 
         // Duplicate work by server + VNI, whichever peer it is for (relaymanager.go:759-775).
-        if let Some((owner, _)) = self.running_bind(now, |p| p.key() == key) {
+        if let Some((owner, key)) = self.running_bind(now, same_allocation) {
             if self
                 .path(&owner, key)
                 .is_some_and(|p| p.endpoint.lamport_id >= lamport)
@@ -670,14 +667,14 @@ impl RelayPaths {
         // The trusted path in use is this endpoint: no new handshake (relaymanager.go:804-819).
         if let Some(cur) = self.by_peer.get(&peer)
             && cur.usable(now).is_some()
-            && cur.key() == key
+            && same_allocation(cur)
         {
             return false;
         }
 
         let path = RelayPath::new(endpoint, generation);
         match self.by_peer.get(&peer) {
-            Some(cur) if cur.usable(now).is_some() || cur.bind_running(now) => {
+            Some(cur) if cur.confirmed.is_some() || cur.bind_running(now) || cur.bind_done => {
                 let cands = self.candidates.entry(peer).or_default();
                 if cands.len() >= MAX_RELAY_CANDIDATES {
                     return false;
@@ -685,26 +682,6 @@ impl RelayPaths {
                 cands.push(path);
             }
             _ => {
-                if let Some(old) = self.by_peer.get_mut(&peer)
-                    && old.confirmed.is_some()
-                {
-                    match old.last_addr(now) {
-                        Some(last) => {
-                            // `last_addr` just dropped every ping past its deadline.
-                            let until = old
-                                .in_flight
-                                .values()
-                                .filter(|p| p.to == last.addr && p.deadline >= last.trust_until)
-                                .map(|p| p.deadline)
-                                .min()
-                                .unwrap_or(now + RELAY_PING_TIMEOUT);
-                            self.displaced.insert(peer, (last, until));
-                        }
-                        None => {
-                            self.displaced.remove(&peer);
-                        }
-                    }
-                }
                 let old = self.by_peer.get(&peer);
                 let old = old.map(|p| (p.endpoint.server_disco, p.endpoint.steady_state_lifetime));
                 if let Some((old_server, idle)) = old {
@@ -917,7 +894,6 @@ impl RelayPaths {
             );
             return Promotion::ReceiveOnly;
         }
-        self.displaced.remove(peer);
         if let Some(old) = self.by_peer.insert(*peer, cand) {
             if old.bind_running(now) && old.endpoint.server_disco != key.0 {
                 self.candidates.entry(*peer).or_default().push(old);
@@ -954,7 +930,6 @@ impl RelayPaths {
         // Go retires this lookup on timeout (relaymanager.go:709-731). Keep the
         // allocation's Lamport ID for ordering, but never answer a late challenge.
         let now = Instant::now();
-        let key = (*server_disco, vni);
         let current = self.by_peer.iter();
         let cands = self
             .candidates
@@ -962,8 +937,12 @@ impl RelayPaths {
             .flat_map(|(peer, c)| c.iter().map(move |p| (peer, p)));
         current
             .chain(cands)
-            .find(|(_, p)| p.key() == key && p.bind_running(now))
-            .map(|(peer, _)| (*peer, key))
+            .find(|(_, p)| {
+                p.endpoint.server_disco == *server_disco
+                    && p.endpoint.vni == vni
+                    && p.bind_running(now)
+            })
+            .map(|(peer, p)| (*peer, p.key()))
     }
 
     /// The peer a Geneve-wrapped datagram from `addr` on `vni` belongs to.
@@ -1026,16 +1005,10 @@ impl RelayPaths {
     }
 
     /// The relay address `peer` was last sent through, while it has no trusted relay path and Go
-    /// would still copy packets to it (see [`RelayPath::last_addr`]). A bind that replaced the
-    /// path does not end the copies until it is confirmed.
+    /// would still copy packets to it (see [`RelayPath::last_addr`]). A new bind
+    /// does not end the copies until it is confirmed.
     pub(crate) fn last_addr(&mut self, peer: &DiscoPublicKey, now: Instant) -> Option<LastRelay> {
-        if let Some(path) = self.by_peer.get_mut(peer)
-            && path.confirmed.is_some()
-        {
-            return path.last_addr(now);
-        }
-        let (last, until) = self.displaced.get(peer)?;
-        (now < *until).then_some(*last)
+        self.by_peer.get_mut(peer)?.last_addr(now)
     }
 
     /// A send to `peer` through `addr` on `vni` failed as unreachable (see
@@ -1050,20 +1023,10 @@ impl RelayPaths {
         if let Some(path) = self.by_peer.get_mut(peer) {
             path.note_bad_endpoint(addr, vni, now);
         }
-        if self
-            .displaced
-            .get(peer)
-            .is_some_and(|(last, _)| last.addr == addr && last.vni == vni)
-        {
-            self.displaced.remove(peer);
-        }
     }
 
     /// Make `addrs` on `vni` — and nothing else of this relay server's — attribute inbound
     /// datagrams to `peer`, for the path in use on `server`.
-    ///
-    /// This also forgets the address of a path the confirmed one replaced (see
-    /// [`last_addr`](Self::last_addr)).
     ///
     /// Called once a relayed pong confirms a path, with the address we send through and the source
     /// the pong actually arrived from (a relay may legitimately answer from a different port than
@@ -1099,7 +1062,6 @@ impl RelayPaths {
         addrs: impl IntoIterator<Item = SocketAddr>,
         vni: u32,
     ) {
-        self.displaced.remove(&peer);
         self.attribute(peer, server, addrs, vni, None);
     }
 
@@ -1199,7 +1161,6 @@ impl RelayPaths {
         self.forget_addrs(peer);
         self.by_peer.remove(peer);
         self.candidates.remove(peer);
-        self.displaced.remove(peer);
     }
 
     /// Move `peer`'s relay state from the disco key `previous` to `current`, as Go keeps it on the
@@ -1221,7 +1182,6 @@ impl RelayPaths {
         now: Instant,
     ) -> bool {
         self.candidates.remove(previous);
-        let displaced = self.displaced.remove(previous);
         let old = self.by_peer.remove(previous);
         let mut moved = false;
         if let Some(cur) = self.by_peer.get(current) {
@@ -1230,23 +1190,18 @@ impl RelayPaths {
                 let idle = old.endpoint.steady_state_lifetime;
                 self.release_addrs(previous, old.endpoint.server_disco, new_server, now, idle);
             }
-        } else {
-            if let Some(mut path) = old {
-                if let Some(c) = &mut path.confirmed {
-                    c.trust_until = c.trust_until.min(now);
-                    path.in_flight.clear();
-                    self.by_peer.insert(*current, path);
-                    moved = true;
-                } else {
-                    let (server, idle) = (
-                        path.endpoint.server_disco,
-                        path.endpoint.steady_state_lifetime,
-                    );
-                    self.keep_for_receiving(previous, server, now, idle);
-                }
-            }
-            if let Some(displaced) = displaced {
-                self.displaced.insert(*current, displaced);
+        } else if let Some(mut path) = old {
+            if let Some(c) = &mut path.confirmed {
+                c.trust_until = c.trust_until.min(now);
+                path.in_flight.clear();
+                self.by_peer.insert(*current, path);
+                moved = true;
+            } else {
+                let (server, idle) = (
+                    path.endpoint.server_disco,
+                    path.endpoint.steady_state_lifetime,
+                );
+                self.keep_for_receiving(previous, server, now, idle);
             }
         }
         for a in self.by_addr_vni.values_mut() {
@@ -1269,7 +1224,6 @@ impl RelayPaths {
             path.invalidate_trust();
         }
         self.by_addr_vni.retain(|_, a| a.receive_only.is_none());
-        self.displaced.clear();
     }
 
     /// Keep only the peers in `live`, dropping the rest's relay paths and `(addr, VNI)`
@@ -1278,7 +1232,6 @@ impl RelayPaths {
         self.by_peer.retain(|peer, _| live.contains(peer));
         self.by_addr_vni.retain(|_, a| live.contains(&a.peer));
         self.candidates.retain(|peer, _| live.contains(peer));
-        self.displaced.retain(|peer, _| live.contains(peer));
     }
 
     /// Every path that currently wants a relayed ping, with the address to ping through.
@@ -2013,10 +1966,10 @@ mod tests {
             !paths.insert(key(3), endpoint_on(9, 5, 7, "192.0.2.10:41641"), 2),
             "an equal Lamport ID on the same server and VNI is a duplicate"
         );
-        assert!(paths.path(&key(2), (key(9), 7)).is_some());
+        assert!(paths.path(&key(2), (key(9), 7, 1)).is_some());
         assert!(paths.insert(key(3), endpoint_on(9, 6, 7, "192.0.2.10:41641"), 3));
         assert!(
-            paths.path(&key(2), (key(9), 7)).is_none(),
+            paths.path(&key(2), (key(9), 7, 1)).is_none(),
             "the older bind is cancelled"
         );
         assert_eq!(paths.peer_for_server(&key(9), 7), Some(key(3)));
@@ -2033,13 +1986,19 @@ mod tests {
         let addr = "192.0.2.10:41641";
         let mut paths = RelayPaths::default();
         assert!(paths.insert(peer, endpoint_on(9, 10, 7, addr), 1));
-        let relay = confirm(&mut paths, peer, (key(9), 7), 1, Duration::from_millis(10));
+        let relay = confirm(
+            &mut paths,
+            peer,
+            (key(9), 7, 1),
+            1,
+            Duration::from_millis(10),
+        );
         paths.attribute(peer, key(9), [relay], 7, None);
 
         assert!(paths.insert(peer, endpoint_on(9, 9, 8, addr), 2));
-        assert!(paths.path(&peer, (key(9), 8)).is_some(), "a candidate");
+        assert!(paths.path(&peer, (key(9), 8, 2)).is_some(), "a candidate");
         assert!(!paths.insert(peer, endpoint_on(9, 10, 7, addr), 3));
-        assert!(paths.path(&peer, (key(9), 8)).is_none(), "cancelled");
+        assert!(paths.path(&peer, (key(9), 8, 2)).is_none(), "cancelled");
         assert_eq!(paths.peer_for_addr(relay, 7, Instant::now()), Some(peer));
     }
 
@@ -2049,7 +2008,7 @@ mod tests {
     #[test]
     fn a_running_bind_survives_another_servers_promotion_in_either_order() {
         let peer = key(2);
-        let (ka, kb) = ((key(9), 7), (key(8), 8));
+        let (ka, kb) = ((key(9), 7, 1), (key(8), 8, 2));
 
         // B finishes first, while A (the path in use) is still binding.
         let mut paths = RelayPaths::default();
@@ -2235,7 +2194,7 @@ mod tests {
         );
         assert_eq!(
             paths.wanting_ping(now, Duration::ZERO),
-            vec![(new, (key(9), 7), relay)],
+            vec![(new, (key(9), 7, 1), relay)],
             "the kept address is pinged again at once"
         );
     }
@@ -2276,7 +2235,7 @@ mod tests {
 
         assert!(!paths.rekey(&old, &new, now));
 
-        assert_eq!(paths.get(&new).unwrap().key(), (key(8), 5));
+        assert_eq!(paths.get(&new).unwrap().key(), (key(8), 5, 2));
         assert!(paths.bind_running(&new, now), "its own bind goes on");
         assert_eq!(
             paths.peer_for_addr(old_relay, 7, now),
@@ -2351,13 +2310,21 @@ mod tests {
             path.lapse_trust_for_test();
             paths
         };
-        // The same address once a new bind has replaced its path.
-        let displaced = || {
+        // The same address while another bind is pending.
+        let binding = || {
             let mut paths = lapsed();
             assert!(paths.insert(peer, endpoint_on(8, 1, 3, "198.51.100.8:41641"), 2));
+            let later = Instant::now() + RELAY_PING_TIMEOUT * 2;
+            assert!(paths.last_addr(&peer, later).is_some(), "no ping timed out");
+            assert!(
+                paths
+                    .wanting_ping(later, Duration::ZERO)
+                    .iter()
+                    .any(|(_, _, addr)| *addr == relay)
+            );
             paths
         };
-        for make in [&lapsed as &dyn Fn() -> RelayPaths, &displaced] {
+        for make in [&lapsed as &dyn Fn() -> RelayPaths, &binding] {
             let mut paths = make();
             let now = Instant::now();
             paths.note_bad_endpoint(&peer, relay, 8, now);
@@ -2380,8 +2347,7 @@ mod tests {
     }
 
     /// Go keeps the untrusted `bestAddr` while a new relay bind runs and replaces it only once
-    /// that bind is confirmed (`endpoint.go:113-137`). The replaced path is no longer pinged here,
-    /// so the copies end when its outstanding ping would time out.
+    /// that bind is confirmed (`endpoint.go:113-137`). Its refresh ping can still time out.
     #[test]
     fn a_new_bind_does_not_end_the_copies_to_the_lapsed_relay() {
         let (old, new): (SocketAddr, SocketAddr) = (
@@ -2413,13 +2379,17 @@ mod tests {
         assert!(paths.last_addr(&peer, just_before).is_some());
         assert_eq!(paths.last_addr(&peer, timeout), None);
 
-        let path = paths.get_mut(&peer).unwrap();
+        let key = (key(8), 4, 3);
+        let path = paths.path_mut(&peer, key).unwrap();
         path.note_answered(new);
         let now = Instant::now();
         assert!(path.note_ping_sent([3; 12], new, now));
         assert!(path.note_pong([3; 12], now).is_some());
+        assert_eq!(
+            paths.promote(&peer, key, [new, new], now),
+            Promotion::Installed
+        );
         assert_eq!(paths.last_addr(&peer, now), None, "the new path is trusted");
-        paths.set_confirmed_addrs(peer, key(8), [new], 4);
-        assert!(paths.displaced.is_empty(), "the old address is forgotten");
+        assert!(paths.is_current(&peer, key));
     }
 }
