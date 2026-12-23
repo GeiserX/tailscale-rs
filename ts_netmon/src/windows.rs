@@ -94,6 +94,20 @@ pub(crate) fn select_default_route_alias<'a>(
     best_alias.map(str::to_owned)
 }
 
+/// Whether `GetIpForwardTable2` gave a route table for the asked IP version, from its Win32 `code`.
+/// There is none when that version has no route, or when the host does not have the version at all:
+/// that must not hide the other version.
+fn has_route_table(code: u32) -> std::io::Result<bool> {
+    const NO_ERROR: u32 = 0;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_NOT_FOUND: u32 = 1168;
+    match code {
+        NO_ERROR => Ok(true),
+        ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED => Ok(false),
+        code => Err(std::io::Error::from_raw_os_error(code.cast_signed())),
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use std::{collections::HashMap, ffi::c_void, future::Future, io, net::IpAddr, ptr};
@@ -118,7 +132,9 @@ mod sys {
         core::GUID,
     };
 
-    use super::{RouteCandidate, excluded_interface_luid, select_default_route_alias};
+    use super::{
+        RouteCandidate, excluded_interface_luid, has_route_table, select_default_route_alias,
+    };
     use crate::NetworkState;
 
     fn win32_error(code: u32) -> io::Error {
@@ -381,10 +397,8 @@ mod sys {
     ) -> io::Result<Option<String>> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
         // SAFETY: `table` is a valid out-pointer.
-        match unsafe { GetIpForwardTable2(family, &mut table) } {
-            ERROR_NOT_FOUND => return Ok(None),
-            NO_ERROR => {}
-            code => return Err(win32_error(code)),
+        if !has_route_table(unsafe { GetIpForwardTable2(family, &mut table) })? {
+            return Ok(None);
         }
 
         let mut metric_cache = HashMap::new();
@@ -442,6 +456,20 @@ pub use sys::{snapshot, subscribe};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_ip_version_is_no_route_and_a_failure_is_an_error() {
+        assert!(has_route_table(0).unwrap());
+        assert!(!has_route_table(1168).unwrap(), "ERROR_NOT_FOUND");
+        assert!(!has_route_table(50).unwrap(), "ERROR_NOT_SUPPORTED");
+        // ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY
+        for code in [5, 8] {
+            assert_eq!(
+                has_route_table(code).unwrap_err().raw_os_error(),
+                Some(code.cast_signed())
+            );
+        }
+    }
 
     #[test]
     fn picks_lowest_metric_non_tailscale_default_alias() {

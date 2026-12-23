@@ -1321,7 +1321,10 @@ revision does not re-derive them.
   follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
   change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
   has sent one on that flow while the peer was jailed. That flow state is kept when the mark goes
-  away, so a flow from an earlier jailed time can still count when the peer is jailed again. A refused SYN gets the shields-up reason.
+  away, so a flow from an earlier jailed time can still count when the peer is jailed again. It is not
+  tied to a peer either: when this node changes from one jailed exit node to another, a datagram from
+  the new one gets in if it matches the addresses and ports of a flow that went out through the old
+  one. A refused SYN gets the shields-up reason.
   One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
   a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
   `ts_dataplane/src/tests/jailed.rs` and
@@ -2078,7 +2081,7 @@ rows were ported in the interval.
   a live target and was ignored. Two have one since: `DisableUPnP` and `RandomizeClientPort`, both
   below. `disable-relay-client`, which upstream
   reads directly in `magicsock` alongside `only-tcp-443`, is read here too. The remaining
-  nineteen have **no target here**:
+  nineteen had **no target here** then:
   - already §A rows, assessed there and not repeated: `DisableHostsFileUpdates` (132),
     `ForceRegisterMagicDNSIPv4Only` (133, *ported since*), `EmitRuntimeMetrics` (139), the four
     GRO/GSO knobs (140), `NeverGSOEqualTail` (141), `ScopeQuad100OnMacOS` (145).
@@ -2094,8 +2097,8 @@ rows were ported in the interval.
     a Go channel discipline this actor-per-concern runtime does not reproduce.
   - `UserDialUseRoutes` — already a row of its own below (`UserDial` happy eyeballs), *not
     applicable* for the same reason: there is no `UserDial` here to route.
-  - `RandomizeClientPort` is the one that needs a sentence rather than a line, because it looks
-    applicable and is not. Upstream's knob makes magicsock bind `:0` *instead of a configured fixed
+  - `RandomizeClientPort` is the one that needs a sentence rather than a line, because it looked
+    applicable and was not. Upstream's knob makes magicsock bind `:0` *instead of a configured fixed
     port* (`wgengine/userspace.go:836`). At this revision this fork had no configured fixed
     port. It has one now, `Config::wireguard_listen_port`, so the knob has a target, and it is not
     ported.
