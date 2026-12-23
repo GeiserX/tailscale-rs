@@ -111,6 +111,9 @@ where
 }
 
 /// Establish an HTTP/1.1 connection to the server at the given `url` over encrypted TLS.
+///
+/// The lookup and dial may take 30 seconds ([`Error::Timeout`]) and the TLS handshake another 10
+/// ([`Error::Io`]), as in Go's default HTTP transport.
 pub async fn connect_tls<B>(url: &url::Url) -> Result<Http1<B>, Error>
 where
     B: Body + Send + 'static,
