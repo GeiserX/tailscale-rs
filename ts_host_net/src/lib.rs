@@ -225,6 +225,9 @@ pub enum HostNetError {
     /// the routes work, and the next apply tries the address again.
     #[error("setting the interface address failed: {0}")]
     Address(String),
+    /// Linux installed the routes but could not configure netfilter. The next apply retries it.
+    #[error("netfilter configuration failed: {0}")]
+    Firewall(String),
     /// A DNS programming command failed.
     #[error("dns program command failed: {0}")]
     Dns(String),
@@ -239,7 +242,10 @@ pub enum HostNetError {
 impl HostNetError {
     /// Whether [`HostNet::apply_routes`] left the new routes in place in spite of this error.
     pub fn routes_in_place(&self) -> bool {
-        matches!(self, Self::RouteCleanup(_) | Self::Address(_))
+        matches!(
+            self,
+            Self::RouteCleanup(_) | Self::Address(_) | Self::Firewall(_)
+        )
     }
 }
 
@@ -252,10 +258,11 @@ pub trait HostNet: Send + Sync {
     ///
     /// On error the implementation MUST roll back any partial state it
     /// installed before returning. The exceptions are the errors for which
-    /// [`HostNetError::routes_in_place`] is true: the new routes stay, and only the deletion of
-    /// old routes or the IPv6 address failed. On macOS a [`HostNetError::Route`] can also mean that
-    /// the host dropped a route with an old address and refused it afterwards. The other new routes
-    /// then stay too, and the next apply adds the missing one.
+    /// [`HostNetError::routes_in_place`] is true: the new routes stay despite an error
+    /// removing old routes, setting the IPv6 address or configuring the firewall. On macOS
+    /// a [`HostNetError::Route`] can also mean that the host dropped a route with an old address
+    /// and refused it afterwards. The other new routes then stay too, and the next apply adds
+    /// the missing one.
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError>;
 
     /// Replace the TUN interface's resolver settings. Empty nameservers or
