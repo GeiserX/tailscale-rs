@@ -1544,27 +1544,15 @@ impl Runtime {
         &self,
         allowed: Option<&std::collections::HashSet<ts_control::StableNodeId>>,
     ) -> Result<Result<Option<ExitNodeSuggestion>, SuggestExitNodeError>, Error> {
-        use ts_control::NODE_ATTR_SUGGEST_EXIT_NODE;
-
-        // The two netcheck inputs Go's `suggestExitNode` takes. First the preferred DERP region from
-        // the latest report (Go `MagicConn().GetLastNetcheckReport().PreferredDERP`): an immediate
-        // borrow of the control runner's published measurement (the value `Device::netcheck`
-        // surfaces), used only as the "have we netchecked at all yet" precondition.
         let report = self.control.ask(control_runner::Netcheck).await?;
-
-        // Then the *ranking* input: the lowest latency seen per region over the retained measurement
-        // history (Go `netcheck.Client.RecentRegionLatency()`). Deliberately NOT the latest report's
-        // own latency list — every measurement this fork makes is partial (`complete_threshold`), so
-        // ranking on one report leaves a distant candidate's region unmeasured and collapses the
-        // suggestion to a uniform random pick. See `exit_node_suggest`'s module docs.
         let region_latency = self
             .control
             .ask(control_runner::RecentRegionLatency)
             .await?;
+        let self_node = self.current_self_node().await?;
+        let derp_map = self.derp_map().await?;
+        let route_check = self.route_check();
 
-        // Every known peer (Go reads the netmap peers via `AppendMatchingPeers`); the domain `Node`
-        // retains the cap map, home DERP region, online state, and accepted routes the predicate
-        // needs.
         let peers = self
             .peer_tracker
             .upgrade()
@@ -1576,43 +1564,17 @@ impl Runtime {
             .ask(peer_tracker::AllPeers)
             .await?;
 
-        // Project each peer into the algorithm's candidate inputs. The eligibility predicate runs
-        // inside the pure function, so every peer is passed (self is naturally absent from the peer
-        // set). `derp_region`/`online`/`cap_map`/`accepted_routes` map straight off the domain node;
-        // the exit-route check is the fork's family-agnostic `prefix_len == 0` (IPv4-only parity —
-        // see `exit_node_suggest::suggest_exit_node_allowed`).
-        let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
-            .iter()
-            .map(|peer| exit_node_suggest::ExitNodeCandidate {
-                stable_id: peer.stable_id.clone(),
-                name: peer
-                    .fqdn_opt(false)
-                    .unwrap_or_else(|| peer.hostname.clone()),
-                derp_region: peer.derp_region,
-                online: peer.online,
-                advertises_exit_route: peer
-                    .accepted_routes
-                    .iter()
-                    .any(|route| route.prefix_len() == 0),
-                has_suggest_cap: peer.has_node_attr(NODE_ATTR_SUGGEST_EXIT_NODE),
-            })
-            .collect();
-
-        // Read the sticky previous suggestion, run the pure algorithm with the production
-        // uniform-random selectors, then update the sticky value to the new result. This mirrors Go
-        // `suggestExitNodeLocked` (`ipn/ipnlocal/local.go`), which assigns `b.lastSuggestedExitNode =
-        // res.ID` on **every** no-error return — INCLUDING the empty/no-candidate result, where it
-        // clears the sticky id to "". So a successful suggestion sets stickiness, an empty result
-        // CLEARS it (a peer that dropped out of candidacy stops being preferred), and only an `Err`
-        // (`NoPreferredDerp` — no netcheck yet) returns before the assignment and leaves it untouched.
         let prev = self.prev_suggestion.lock().unwrap().clone();
-        let outcome = exit_node_suggest::suggest_exit_node_allowed(
+        let force_rc = std::env::var(routecheck::FORCE_ENV).ok();
+        let outcome = suggest_exit_node_from_runtime_state(
             report.preferred_derp,
             &region_latency,
-            &candidates,
+            self_node.as_ref(),
+            &peers,
+            derp_map.as_deref(),
+            route_check.as_deref(),
+            force_rc.as_deref(),
             prev.as_ref(),
-            &exit_node_suggest::random_region,
-            &exit_node_suggest::random_node,
             allowed,
         );
         *self.prev_suggestion.lock().unwrap() = exit_node_suggest::next_sticky(prev, &outcome);
@@ -4454,6 +4416,79 @@ pub(crate) async fn apply_relay_server_port(
         .ask(control_runner::SetPeerRelay(port.is_some()))
         .await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suggest_exit_node_from_runtime_state(
+    preferred_derp: Option<u32>,
+    region_latency: &exit_node_suggest::RegionLatencies,
+    self_node: Option<&ts_control::Node>,
+    peers: &[ts_control::Node],
+    derp_map: Option<&ts_control::FoldedDerpMap>,
+    route_check: Option<&routecheck::RouteCheckReport>,
+    force_rc: Option<&str>,
+    prev: Option<&ts_control::StableNodeId>,
+    allowed: Option<&std::collections::HashSet<ts_control::StableNodeId>>,
+) -> Result<Option<ExitNodeSuggestion>, SuggestExitNodeError> {
+    use ts_control::{NODE_ATTR_SUGGEST_EXIT_NODE, NODE_ATTR_TRAFFIC_STEERING};
+
+    let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
+        .iter()
+        .map(|peer| exit_node_suggest::ExitNodeCandidate {
+            node_id: peer.id,
+            stable_id: peer.stable_id.clone(),
+            name: peer
+                .fqdn_opt(false)
+                .unwrap_or_else(|| peer.hostname.clone()),
+            derp_region: peer.derp_region,
+            online: peer.online,
+            advertises_exit_route: peer
+                .accepted_routes
+                .iter()
+                .any(|route| matches!(route, ipnet::IpNet::V4(v4) if v4.prefix_len() == 0))
+                && peer
+                    .accepted_routes
+                    .iter()
+                    .any(|route| matches!(route, ipnet::IpNet::V6(v6) if v6.prefix_len() == 0)),
+            has_suggest_cap: peer.has_node_attr(NODE_ATTR_SUGGEST_EXIT_NODE),
+            location: peer.extra.host.location.clone(),
+        })
+        .collect();
+
+    let derp_regions: Option<exit_node_suggest::DerpRegionCoords> = derp_map
+        .and_then(|dm| dm.go_regions.as_ref())
+        .map(|regions| {
+            regions
+                .iter()
+                .map(|(&id, region)| (id, (region.latitude, region.longitude)))
+                .collect()
+        });
+
+    let ctx = exit_node_suggest::SuggestContext {
+        has_netmap: self_node.is_some(),
+        self_node_id: self_node.map(|n| n.id),
+        has_traffic_steering: self_node
+            .is_some_and(|n| n.has_node_attr(NODE_ATTR_TRAFFIC_STEERING)),
+        has_client_side_reachability: self_node
+            .is_some_and(|n| n.has_node_attr(routecheck::NODE_ATTR_CLIENT_SIDE_REACHABILITY)),
+        has_client_side_reachability_routecheck: self_node.is_some_and(|n| {
+            n.has_node_attr(routecheck::NODE_ATTR_CLIENT_SIDE_REACHABILITY_ROUTECHECK)
+        }),
+        use_routecheck: routecheck::is_enabled(self_node, force_rc),
+        route_check,
+        derp_regions: derp_regions.as_ref(),
+    };
+
+    exit_node_suggest::suggest_exit_node_full(
+        preferred_derp,
+        region_latency,
+        &ctx,
+        &candidates,
+        prev,
+        &exit_node_suggest::random_region,
+        &exit_node_suggest::random_node,
+        allowed,
+    )
 }
 
 #[cfg(test)]
@@ -7493,5 +7528,311 @@ mod tests {
             .unwrap()
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_suggest_exit_node_production_mapping_and_before_netmap() {
+        use ts_control::{
+            FoldedDerpMap, GoDerpRegion, Location, NODE_ATTR_SUGGEST_EXIT_NODE,
+            NODE_ATTR_TRAFFIC_STEERING, Node, StableNodeId,
+        };
+
+        // 1. Live Runtime before any netmap returns NoPreferredDerp (never NoNetMap).
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("suggest-before-netmap");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let before = runtime.suggest_exit_node_allowed(None).await.unwrap();
+        assert_eq!(before, Err(SuggestExitNodeError::NoPreferredDerp));
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 2. Production mapping (`suggest_exit_node_from_runtime_state`) maps Node.id,
+        //    Node.extra.host.location, FoldedDerpMap.go_regions coordinates, traffic-steering cap,
+        //    and RouteCheckReport faithfully.
+        let blank_node = || {
+            let wire: ts_control_serde::Node<'_> = serde_json::from_str(
+                r#"{"ID":1,"StableID":"s","Name":"n.","Addresses":["100.64.0.1/32"],"Key":"nodekey:0000000000000000000000000000000000000000000000000000000000000000","Machine":"mkey:0000000000000000000000000000000000000000000000000000000000000000","DiscoKey":"discokey:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+            )
+            .unwrap();
+            Node::from_self(&wire)
+        };
+
+        let mut self_node = blank_node();
+        self_node.id = 1;
+        self_node
+            .cap_map
+            .insert(NODE_ATTR_TRAFFIC_STEERING.into(), Vec::new());
+        self_node.cap_map.insert(
+            routecheck::NODE_ATTR_CLIENT_SIDE_REACHABILITY.into(),
+            Vec::new(),
+        );
+        self_node.cap_map.insert(
+            routecheck::NODE_ATTR_CLIENT_SIDE_REACHABILITY_ROUTECHECK.into(),
+            Vec::new(),
+        );
+
+        let make_exit = |id: i64, stable: &str, name: &str, online: bool, loc: Location| {
+            let mut n = blank_node();
+            n.id = id;
+            n.stable_id = StableNodeId(stable.into());
+            n.hostname = name.into();
+            n.online = Some(online);
+            n.accepted_routes = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+            n.cap_map
+                .insert(NODE_ATTR_SUGGEST_EXIT_NODE.into(), Vec::new());
+            n.extra.host.location = Some(loc);
+            n
+        };
+
+        let loc_hi = Location {
+            city: "Fort Worth".into(),
+            latitude: Some(32.756389),
+            longitude: Some(-97.3325),
+            priority: 150,
+            ..Default::default()
+        };
+        let loc_lo = Location {
+            city: "Dallas".into(),
+            latitude: Some(32.779167),
+            longitude: Some(-96.808889),
+            priority: 100,
+            ..Default::default()
+        };
+        let peer_offline_rc = make_exit(7, "stable7", "fw", false, loc_hi.clone());
+        let peer_online = make_exit(5, "stable5", "dal", true, loc_lo.clone());
+        let peers = vec![peer_offline_rc, peer_online];
+
+        let rc = routecheck::RouteCheckReport {
+            done: chrono::Utc::now(),
+            reachable: vec![routecheck::ReachableRouter {
+                node_id: 7,
+                stable_id: StableNodeId("stable7".into()),
+                name: "fw.".into(),
+                addr: "100.64.0.7".parse().unwrap(),
+                routes: vec!["0.0.0.0/0".parse().unwrap()],
+            }],
+        };
+
+        // Traffic steering + RouteCheckReport: peer 7 (offline in control, reachable in rc) wins.
+        let picked = suggest_exit_node_from_runtime_state(
+            None,
+            &exit_node_suggest::RegionLatencies::new(),
+            Some(&self_node),
+            &peers,
+            None,
+            Some(&rc),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("traffic steering picks peer 7 via RouteCheckReport");
+        assert_eq!(picked.id.0, "stable7");
+        assert_eq!(picked.location, Some(loc_hi));
+
+        // DERP + Mullvad geo-distance via FoldedDerpMap.go_regions: strip traffic-steering,
+        // bring peer 7 online, verify FoldedDerpMap coordinates are read and Location is returned.
+        let mut self_derp = blank_node();
+        self_derp.id = 1;
+        let r1 = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+        let mut go_regions = std::collections::BTreeMap::new();
+        go_regions.insert(
+            r1,
+            GoDerpRegion {
+                region_id: r1,
+                region_code: "dfw".into(),
+                region_name: "Dallas".into(),
+                latitude: 32.0,
+                longitude: -97.0,
+                avoid: false,
+                no_measure_no_home: false,
+                nodes: Vec::new(),
+            },
+        );
+        let derp_map = FoldedDerpMap {
+            regions: None,
+            go_regions: Some(Arc::new(go_regions)),
+            omit_default_regions: false,
+            home_params: None,
+        };
+        let mut online_peers = peers;
+        online_peers[0].online = Some(true);
+        let picked_geo = suggest_exit_node_from_runtime_state(
+            Some(1),
+            &exit_node_suggest::RegionLatencies::new(),
+            Some(&self_derp),
+            &online_peers,
+            Some(&derp_map),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("Mullvad geo path picks Fort Worth");
+        assert_eq!(picked_geo.id.0, "stable7");
+        assert_eq!(
+            picked_geo.location.as_ref().map(|l| l.city.as_str()),
+            Some("Fort Worth")
+        );
+
+        // 3. Mapping-fidelity table: verify each field mapped in
+        //    `suggest_exit_node_from_runtime_state` is required and wired in the right order.
+        //    (a) Only 0.0.0.0/0 (missing ::/0) is excluded; (b) only ::/0 (missing 0.0.0.0/0) is
+        //    excluded; (c) missing `suggest-exit-node` capability is excluded.
+        let mut only_v4 = make_exit(20, "v4only", "v4only", true, loc_lo.clone());
+        only_v4.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
+        let mut only_v6 = make_exit(21, "v6only", "v6only", true, loc_lo.clone());
+        only_v6.accepted_routes = vec!["::/0".parse().unwrap()];
+        let mut no_cap = make_exit(22, "nocap", "nocap", true, loc_lo.clone());
+        no_cap.cap_map.remove(NODE_ATTR_SUGGEST_EXIT_NODE);
+        for (label, peer) in [
+            ("v4-only exit", only_v4),
+            ("v6-only exit", only_v6),
+            ("missing suggest-exit-node cap", no_cap),
+        ] {
+            let res = suggest_exit_node_from_runtime_state(
+                Some(1),
+                &exit_node_suggest::RegionLatencies::new(),
+                Some(&self_derp),
+                &[peer],
+                Some(&derp_map),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(res.is_none(), "{label} must not be suggested");
+        }
+
+        //    (d) `use_routecheck` via `force_rc`: on a self node without client-side-reachability
+        //    caps, `force_rc = Some("true")` enables `RouteCheckReport` lookup so offline peer 7
+        //    wins, while `force_rc = Some("false")` disables it so online peer 5 wins.
+        let mut self_ts_only = blank_node();
+        self_ts_only.id = 1;
+        self_ts_only
+            .cap_map
+            .insert(NODE_ATTR_TRAFFIC_STEERING.into(), Vec::new());
+        let mut rc_peers = online_peers.clone();
+        rc_peers[0].online = Some(false);
+        let picked_rc_forced_on = suggest_exit_node_from_runtime_state(
+            None,
+            &exit_node_suggest::RegionLatencies::new(),
+            Some(&self_ts_only),
+            &rc_peers,
+            None,
+            Some(&rc),
+            Some("true"),
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("offline peer 7 wins when routecheck is forced on");
+        assert_eq!(picked_rc_forced_on.id.0, "stable7");
+
+        let picked_rc_forced_off = suggest_exit_node_from_runtime_state(
+            None,
+            &exit_node_suggest::RegionLatencies::new(),
+            Some(&self_ts_only),
+            &rc_peers,
+            None,
+            Some(&rc),
+            Some("false"),
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("online peer 5 wins when routecheck is forced off");
+        assert_eq!(picked_rc_forced_off.id.0, "stable5");
+
+        //    (e) Latitude vs longitude order in FoldedDerpMap.go_regions: region 2 at (50, 10)
+        //    must prefer a peer near (50, 10.2) over a peer near (10, 50.2) (which would be closer
+        //    only if latitude and longitude were swapped).
+        let r2 = ts_derp::RegionId(core::num::NonZeroU32::new(2).unwrap());
+        let mut asym_regions = std::collections::BTreeMap::new();
+        asym_regions.insert(
+            r2,
+            GoDerpRegion {
+                region_id: r2,
+                region_code: "fra".into(),
+                region_name: "Frankfurt".into(),
+                latitude: 50.0,
+                longitude: 10.0,
+                avoid: false,
+                no_measure_no_home: false,
+                nodes: Vec::new(),
+            },
+        );
+        let asym_map = FoldedDerpMap {
+            regions: None,
+            go_regions: Some(Arc::new(asym_regions)),
+            omit_default_regions: false,
+            home_params: None,
+        };
+        let near_real = make_exit(
+            30,
+            "near-real",
+            "near-real",
+            true,
+            Location {
+                latitude: Some(50.0),
+                longitude: Some(10.2),
+                priority: 100,
+                ..Default::default()
+            },
+        );
+        let near_swapped = make_exit(
+            31,
+            "near-swapped",
+            "near-swapped",
+            true,
+            Location {
+                latitude: Some(10.0),
+                longitude: Some(50.2),
+                priority: 100,
+                ..Default::default()
+            },
+        );
+        let picked_asym = suggest_exit_node_from_runtime_state(
+            Some(2),
+            &exit_node_suggest::RegionLatencies::new(),
+            Some(&self_derp),
+            &[near_swapped, near_real],
+            Some(&asym_map),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("unswapped latitude/longitude picks near-real");
+        assert_eq!(picked_asym.id.0, "near-real");
+
+        //    (f) Home DERP region is preserved on candidates: region 1 (10 ms) beats region 2
+        //    (80 ms) when DERP latencies are provided.
+        let mut derp_fast = make_exit(40, "derp-fast", "derp-fast", true, Location::default());
+        derp_fast.derp_region = Some(r1);
+        let mut derp_slow = make_exit(41, "derp-slow", "derp-slow", true, Location::default());
+        derp_slow.derp_region = Some(r2);
+        let mut latencies = exit_node_suggest::RegionLatencies::new();
+        latencies.insert(r1, Duration::from_millis(10));
+        latencies.insert(r2, Duration::from_millis(80));
+        let picked_derp = suggest_exit_node_from_runtime_state(
+            Some(1),
+            &latencies,
+            Some(&self_derp),
+            &[derp_slow, derp_fast],
+            Some(&derp_map),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("DERP-homed candidate in lower-latency region wins");
+        assert_eq!(picked_derp.id.0, "derp-fast");
     }
 }

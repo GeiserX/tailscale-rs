@@ -27,6 +27,12 @@ pub const NODE_ATTR_SERVICE_HOST: &str = "service-host";
 /// deserialize — consumers check key presence via `Node::has_node_attr`.
 pub const NODE_ATTR_SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
 
+/// The node-capability key enabling traffic steering for exit-node suggestion
+/// (`tailcfg/nodecap/nodecap.go`: `TrafficSteering`). When present on the self node, exit-node
+/// suggestion ranks candidates by [`Location::priority`](crate::Location::priority) with
+/// rendezvous hashing tiebreaks instead of DERP latency and geographic distance.
+pub const NODE_ATTR_TRAFFIC_STEERING: &str = "traffic-steering";
+
 /// The `svc:` prefix every [`ServiceName`] carries (`tailcfg` `serviceNamePrefix`).
 pub const SERVICE_NAME_PREFIX: &str = "svc:";
 

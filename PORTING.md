@@ -2130,18 +2130,13 @@ rows were ported in the interval.
 
 - **Traffic-steering exit-node suggestion** (`ipn/ipnlocal/local.go`: `suggestExitNode`,
   `suggestExitNodeUsingTrafficSteering`; `net/traffic`; `tailcfg/nodecap`: `TrafficSteering`) —
-  **not applicable**, and it is the tidier twin of the `net/routecheck` row. Upstream's
-  `suggestExitNode` is a `switch` with two arms: when the self node holds the `traffic-steering`
-  capability it ranks candidates by the priority scores in `net/traffic` (an FNV-based rendezvous
-  hash over peers, memoised per netmap), and its `default` arm is `suggestExitNodeUsingDERP`, the
-  latency-and-region algorithm this tree ports and which the previous revision's #417 finished by
-  adding the per-region latency history. The capability is not implemented here and `net/traffic` has
-  no counterpart, so this node takes Go's own default arm — which is the correct behaviour for a
-  client that does not advertise the capability. Recorded because `net/traffic` is a package upstream added inside the window and
-  a reader doing the new-package check will land on it: it is read by `ipn/ipnlocal`, which *is*
-  mapped, so the check's question ("does anything already swept now read from it?") answers yes and
-  the follow-up question ("and does that reading change a behaviour this tree implements?") answers
-  no, because it is gated behind a capability this node never claims.
+  **ported** in [`ts_runtime/src/exit_node_suggest.rs`](ts_runtime/src/exit_node_suggest.rs). When
+  the self node carries the `traffic-steering` capability, `Device::suggest_exit_node` ranks
+  reachable, permitted exit nodes by `Location.priority` with rendezvous hashing seeded by the self
+  node's ID, and uses the cached `RouteCheckReport` when client-side reachability is enabled.
+  Otherwise it takes Go's default DERP-latency and Mullvad geographic-distance + priority path.
+  Candidate eligibility requires both `0.0.0.0/0` and `::/0` in `accepted_routes` (matching Go's
+  `tsaddr.ContainsExitRoutes`).
 
 #### Not applicable, or already covered, from the commits new at the previous pin
 

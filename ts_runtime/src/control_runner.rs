@@ -4964,12 +4964,14 @@ mod home_region_hysteresis_tests {
 
         fn exit_node(id: u32, derp: u32) -> ExitNodeCandidate {
             ExitNodeCandidate {
+                node_id: i64::from(id),
                 stable_id: StableNodeId(format!("stable{id}")),
                 name: format!("peer{id}"),
                 derp_region: Some(rid(derp)),
                 online: Some(true),
                 advertises_exit_route: true,
                 has_suggest_cap: true,
+                location: None,
             }
         }
         // One exit node in the far-but-measured region 9, one in the never-measured region 7.
