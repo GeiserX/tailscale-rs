@@ -51,6 +51,9 @@ pub struct ReceivedData {
 
 struct ReceiveState {
     connected: mpsc::Receiver<crate::connected::Received>,
+    // fill_receive adds a batch only when pending is empty. Its tail
+    // keeps the same generation even if the receive future is cancelled.
+    pending_generation: u64,
     pending: VecDeque<crate::receive_batch::Datagram>,
     ready: VecDeque<ReceivedData>,
     pending_error: Option<Error>,
@@ -924,6 +927,7 @@ impl MagicSock {
             connected_sockets: settings.connected_sockets,
             connected_rx: tokio::sync::Mutex::new(ReceiveState {
                 connected: connected_rx,
+                pending_generation: 1,
                 pending: VecDeque::new(),
                 ready: VecDeque::new(),
                 pending_error: None,
@@ -1163,13 +1167,10 @@ impl MagicSock {
             return;
         }
         let mut c = lock(&self.connected);
-        let current = self
-            .sock
-            .borrow()
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(&s.udp, sock));
-        if current {
-            c.note_sent(addr, len, sock);
+        if let Some(current) = self.sock.borrow().as_ref()
+            && Arc::ptr_eq(&current.udp, sock)
+        {
+            c.note_sent_on(addr, len, sock, current.generation);
         }
     }
 
@@ -3308,7 +3309,9 @@ impl MagicSock {
             }
             self.fill_receive(&mut state).await?;
             if let Some(datagram) = state.pending.pop_front()
-                && let Some(data) = self.demux_datagram(datagram).await?
+                && let Some(data) = self
+                    .demux_received(datagram, state.pending_generation)
+                    .await?
             {
                 return Ok(Some(data));
             }
@@ -3325,7 +3328,11 @@ impl MagicSock {
             }
             self.fill_receive(&mut state).await?;
         }
-        demux_receive_batch(&mut state, |datagram| self.demux_datagram(datagram)).await
+        let generation = state.pending_generation;
+        demux_receive_batch(&mut state, |datagram| {
+            self.demux_received(datagram, generation)
+        })
+        .await
     }
 
     /// Wait for the next kernel batch (or connected-socket batch) and queue it in `pending`.
@@ -3352,13 +3359,13 @@ impl MagicSock {
         let recv_len = self.recv_len();
         if let Some(receiver) = &mut state.receiver {
             receiver.resize(recv_len);
-            let (batch, shared) = tokio::select! {
+            let (batch, shared, received_on) = tokio::select! {
                 r = receiver.recv(&sock, None) => match r {
                     Ok(mut batch) => {
                         for (_, from) in &mut batch {
                             *from = unmap_socket_addr(*from);
                         }
-                        (crate::receive_batch::Received::Batch(batch), true)
+                        (crate::receive_batch::Received::Batch(batch), true, generation)
                     }
                     Err(e) => {
                         drop(sock);
@@ -3366,22 +3373,23 @@ impl MagicSock {
                         return Err(e.into());
                     }
                 },
-                Some(batch) = state.connected.recv() => (batch, false),
+                Some((batch, gen_id)) = state.connected.recv() => (batch, false, gen_id),
                 _ = rebound.changed() => return Ok(()),
             };
             if shared {
                 self.note_shared_recv(&batch);
             }
             // No await between consuming the kernel/channel batch and saving its tail.
+            state.pending_generation = received_on;
             state.pending.extend(batch);
         } else {
             let buf = &mut state.ordinary_buffer;
             crate::receive_batch::resize(buf, recv_len);
-            let (batch, shared) = tokio::select! {
+            let (batch, shared, received_on) = tokio::select! {
                 r = sock.recv_from(buf) => match r {
                     Ok((n, from)) => {
                         let datagram = (PacketMut::from(&buf[..n]), unmap_socket_addr(from));
-                        (crate::receive_batch::Received::One(datagram), true)
+                        (crate::receive_batch::Received::One(datagram), true, generation)
                     }
                     Err(e) => {
                         drop(sock);
@@ -3389,12 +3397,13 @@ impl MagicSock {
                         return Err(e.into());
                     }
                 },
-                Some(batch) = state.connected.recv() => (batch, false),
+                Some((batch, gen_id)) = state.connected.recv() => (batch, false, gen_id),
                 _ = rebound.changed() => return Ok(()),
             };
             if shared {
                 self.note_shared_recv(&batch);
             }
+            state.pending_generation = received_on;
             state.pending.extend(batch);
         }
         Ok(())
@@ -3424,9 +3433,19 @@ impl MagicSock {
         }
     }
 
+    #[cfg(test)]
     async fn demux_datagram(
         &self,
+        datagram: crate::receive_batch::Datagram,
+    ) -> Result<Option<ReceivedData>, Error> {
+        self.demux_received(datagram, self.socket_generation())
+            .await
+    }
+
+    async fn demux_received(
+        &self,
         (mut buf, from): crate::receive_batch::Datagram,
+        generation: u64,
     ) -> Result<Option<ReceivedData>, Error> {
         buf.truncate(self.recv_len());
         let datagram = &mut buf[..];
@@ -3449,8 +3468,14 @@ impl MagicSock {
         if let Some((vni, kind, offset)) = disco::geneve_prefix(datagram) {
             match kind {
                 GeneveKind::Disco { control } => {
-                    self.handle_relay_disco(&mut datagram[offset..], from, vni, control)
-                        .await;
+                    self.handle_relay_disco_on(
+                        &mut datagram[offset..],
+                        from,
+                        vni,
+                        control,
+                        generation,
+                    )
+                    .await;
                     return Ok(None);
                 }
                 GeneveKind::WireGuard => {
@@ -3921,6 +3946,18 @@ impl MagicSock {
         }
     }
 
+    #[cfg(test)]
+    async fn handle_relay_disco(
+        &self,
+        frame: &mut [u8],
+        from: SocketAddr,
+        vni: u32,
+        control: bool,
+    ) {
+        self.handle_relay_disco_on(frame, from, vni, control, self.socket_generation())
+            .await;
+    }
+
     /// Handle a Geneve-encapsulated disco frame arriving on the underlay socket — the peer-relay
     /// leg.
     ///
@@ -3937,12 +3974,13 @@ impl MagicSock {
     /// Errors are logged and swallowed rather than returned: the reply this handler emits goes to
     /// a *peer-supplied* relay address, so a transient send failure there must not propagate out of
     /// `recv_data` and take the whole receive pump — and with it every peer's direct path — down.
-    async fn handle_relay_disco(
+    async fn handle_relay_disco_on(
         &self,
         frame: &mut [u8],
         from: SocketAddr,
         vni: u32,
         control: bool,
+        generation: u64,
     ) {
         let msg = match disco::open(&self.our_disco, frame) {
             Ok(msg) => msg,
@@ -3974,7 +4012,7 @@ impl MagicSock {
                     .await
             }
             Inbound::Pong { sender, tx_id, .. } if !control => {
-                self.handle_relay_pong(sender, tx_id, from, vni);
+                self.handle_relay_pong(sender, tx_id, from, vni, generation);
                 Ok(())
             }
             other => {
@@ -4189,11 +4227,17 @@ impl MagicSock {
         tx_id: disco::TxId,
         from: SocketAddr,
         vni: u32,
+        generation: u64,
     ) {
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
         let now = Instant::now();
         let mut relay = lock(&self.relay_paths);
+        // Serialize with reset_endpoint_states. A pre-rebind ping still
+        // counts if its reply arrived on the new socket (endpoint.go:1903-1912).
+        if self.socket_generation() != generation {
+            return;
+        }
         // Under the same lock as the update: a path that a rebind ends in between is a gained one.
         let had_path = relay
             .get(&sender)
@@ -10195,6 +10239,109 @@ mod tests {
             .await;
         assert_eq!(a.relay_path(&peer), Some((fx.addr, fx.vni)));
         assert!(a.has_send_path(&peer));
+    }
+
+    // Go keeps sentPing across a rebind (endpoint.go:1903-1912). Only a reply
+    // received on the replacement socket proves that the new binding works.
+    #[tokio::test]
+    async fn a_queued_relay_pong_cannot_restore_trust_after_rebind() {
+        let us = DiscoPrivateKey::random();
+        let (sock, _sends) = relay_client(&us).await;
+        let relay = tokio::net::UdpSocket::bind(localhost()).await.unwrap();
+        let addr = relay.local_addr().unwrap();
+        let peer = DiscoPrivateKey::random();
+        let key = peer.public_key();
+        sock.confirm_relay_path_for_test(key, addr, 7);
+        let tx = [42; 12];
+        assert!(
+            lock(&sock.relay_paths)
+                .get_mut(&key)
+                .unwrap()
+                .note_ping_sent(tx, addr, Instant::now(),)
+        );
+        let pong = disco::seal_pong(&peer, &us.public_key(), tx, addr).unwrap();
+        let wire = disco::geneve_encap_disco(7, false, &pong);
+        relay
+            .send_to(&wire, sock.local_addr().unwrap())
+            .await
+            .unwrap();
+        {
+            let mut state = sock.connected_rx.lock().await;
+            sock.fill_receive(&mut state).await.unwrap();
+            assert_eq!(state.pending.len(), 1);
+        }
+        sock.rebind().await.unwrap();
+        assert!(sock.recv_data_batch().await.unwrap().is_empty());
+        assert_eq!(sock.relay_path(&key), None, "queued on the old socket");
+
+        // The stale reply did not use up the transaction.
+        relay
+            .send_to(&wire, ("127.0.0.1", sock.local_addr().unwrap().port()))
+            .await
+            .unwrap();
+        assert!(sock.recv_data_batch().await.unwrap().is_empty());
+        assert_eq!(sock.relay_path(&key), Some((addr, 7)));
+    }
+
+    // The connected pump can still have data queued after the socket is closed.
+    // A marker behind the pong makes recv_data process it before returning.
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn recv_data_checks_the_connected_pumps_generation() {
+        for batched in [false, true] {
+            let sock = connected_sock().await;
+            sock.connected_rx.lock().await.receiver =
+                batched.then(|| crate::receive_batch::Receiver::new(RECV_BUF));
+            let relay = UdpSocket::bind(localhost()).await.unwrap();
+            let addr = relay.local_addr().unwrap();
+            let peer = DiscoPrivateKey::random();
+            let key = peer.public_key();
+            // Open the pump on a non-initial generation.
+            sock.rebind().await.unwrap();
+            let shared = sock.sock().await;
+            sock.note_shared_sent(
+                addr,
+                crate::connected::CONNECT_AFTER_BYTES as usize,
+                &shared,
+            );
+            assert_eq!(lock(&sock.connected).ready_count(), 1);
+            lock(&sock.addr_to_disco).insert(addr, key);
+            sock.confirm_relay_path_for_test(key, addr, 7);
+            let dest = shared_v4(&sock);
+
+            for stale in [false, true] {
+                let tx = [u8::from(stale); 12];
+                sock.lapse_relay_trust_for_test(&key);
+                assert!(
+                    lock(&sock.relay_paths)
+                        .get_mut(&key)
+                        .unwrap()
+                        .note_ping_sent(tx, addr, Instant::now())
+                );
+                let pong = disco::seal_pong(&peer, &sock.our_disco.public_key(), tx, addr).unwrap();
+                let wire = disco::geneve_encap_disco(7, false, &pong);
+                for (i, packet) in [wire.as_slice(), b"marker"].into_iter().enumerate() {
+                    relay.send_to(packet, dest).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while sock.connected_rx.lock().await.connected.len() <= i {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("pump queued the datagram");
+                }
+                if stale {
+                    sock.rebind().await.unwrap();
+                }
+                let data = tokio::time::timeout(Duration::from_secs(2), sock.recv_data())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(data.data.as_ref(), b"marker");
+                assert_eq!(sock.relay_path(&key), (!stale).then_some((addr, 7)));
+            }
+        }
     }
 
     /// A relay path that is not refreshed lapses back to DERP, and `send_pings` is what refreshes

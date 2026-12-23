@@ -70,8 +70,11 @@ pub(crate) const SILENT_REVERT: Duration = Duration::from_secs(30);
 /// Largest datagram a receive pump reads.
 const PUMP_BUF: usize = 65_535;
 
-/// A datagram received on a connected socket, handed to the shared demux.
-pub(crate) type Received = crate::receive_batch::Received<crate::receive_batch::Datagram>;
+/// A batch and the shared socket generation the pump was opened under.
+pub(crate) type Received = (
+    crate::receive_batch::Received<crate::receive_batch::Datagram>,
+    u64,
+);
 
 /// Settings read from the environment once, at bind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,11 +180,22 @@ impl ConnectedSockets {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_sent(&mut self, addr: SocketAddr, len: usize, shared: &UdpSocket) {
+        self.note_sent_on(addr, len, shared, 1);
+    }
+
     /// The kernel accepted `len` bytes for `addr` on the `shared` socket. Counts them, and opens a
     /// connected socket on `shared`'s local address once `addr` has crossed the threshold. Call it
     /// only after a send succeeded, and only while `shared` is the published socket. Must be
     /// called from within a Tokio runtime.
-    pub(crate) fn note_sent(&mut self, addr: SocketAddr, len: usize, shared: &UdpSocket) {
+    pub(crate) fn note_sent_on(
+        &mut self,
+        addr: SocketAddr,
+        len: usize,
+        shared: &UdpSocket,
+        generation: u64,
+    ) {
         if !self.settings.connected_sockets {
             return;
         }
@@ -208,6 +222,7 @@ impl ConnectedSockets {
                     sock.clone(),
                     addr,
                     self.to_demux.clone(),
+                    generation,
                     received.clone(),
                     // `set_peer_mtu` closes this socket when it changes.
                     crate::receive_batch::buffer_len(self.peer_mtu),
@@ -427,6 +442,7 @@ fn spawn_pump(
     sock: Arc<UdpSocket>,
     remote: SocketAddr,
     to_demux: mpsc::Sender<Received>,
+    generation: u64,
     heard: Arc<AtomicBool>,
     buffer_len: usize,
 ) -> tokio::task::AbortHandle {
@@ -458,7 +474,7 @@ fn spawn_pump(
             match received {
                 Ok(batch) => {
                     heard.store(true, Ordering::Relaxed);
-                    if to_demux.send(batch).await.is_err() {
+                    if to_demux.send((batch, generation)).await.is_err() {
                         return;
                     }
                     turns += 1;
@@ -528,10 +544,11 @@ mod tests {
         );
 
         remote.send_to(b"reply", local).await.unwrap();
-        let batch = tokio::time::timeout(Duration::from_secs(5), demux.recv())
+        let (batch, generation) = tokio::time::timeout(Duration::from_secs(5), demux.recv())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(generation, 1);
         let (data, from) = batch.into_iter().next().unwrap();
         assert_eq!((data.as_ref(), from), (&b"reply"[..], remote_addr));
 
