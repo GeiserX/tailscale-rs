@@ -96,6 +96,10 @@ pub(crate) struct Backend {
     /// Any submitted login can regenerate the key, even on an unflagged request.
     rotated: bool,
     phase: Phase,
+    /// Whether control has sent a network map with this node. Until then a registered node is still
+    /// connecting: Go reports `Starting` and `Running` only with a netmap (`nextStateLocked`,
+    /// `ipn/ipnlocal/local.go:7251-7332`).
+    mapped: bool,
     /// Record the first receipt of each distinct URL (Go ipn/ipnlocal/local.go:4637-4640).
     auth_url: Option<(url::Url, tokio::time::Instant)>,
     /// One sender per explicit goal. Dropping it signals replacement or logout.
@@ -124,6 +128,7 @@ impl Backend {
             current_login: None,
             rotated: false,
             phase: Phase::Registering(None),
+            mapped: false,
             auth_url: None,
             login_events: None,
             node_removed: false,
@@ -150,6 +155,7 @@ impl Backend {
                 (Expiry::Pending(_), _) => DeviceState::Reauthenticating,
                 (_, Some((url, _))) => DeviceState::NeedsLogin(url.clone()),
                 (Expiry::Expired | Expiry::Spent, None) => DeviceState::Expired,
+                (Expiry::Live, None) if !self.mapped => DeviceState::Connecting,
                 (Expiry::Live, None) => DeviceState::Running,
             },
         }
@@ -248,7 +254,8 @@ impl Backend {
         !matches!(self.phase, Phase::Registered)
     }
 
-    /// The first registration succeeded: the node is up until a status says otherwise.
+    /// The first registration succeeded: the node is up with the first map that names it
+    /// ([`on_self_node`](Self::on_self_node)), until a status says otherwise.
     pub(crate) fn on_registered(&mut self) {
         self.phase = Phase::Registered;
         self.publish_replace();
@@ -341,6 +348,7 @@ impl Backend {
     /// Pass the key when expired. Old-key maps during a login cannot replace
     /// that goal or spend another attempt (control/controlclient/direct.go:717-722).
     pub(crate) fn on_self_node(&mut self, expired: Option<ts_keys::NodePublicKey>) {
+        self.mapped = true;
         self.node_removed = false;
         self.health.set_node_removed(false);
         if self.login_events.is_none()
@@ -497,6 +505,7 @@ mod tests {
         let goal = LoginGen::next();
         b.on_started(Epoch::initial(), goal);
         b.on_registered();
+        b.on_self_node(None);
         rx.mark_unchanged();
         erx.mark_unchanged();
         (b, rx, erx, goal)
@@ -643,10 +652,11 @@ mod tests {
         }
     }
 
-    /// The started client publishes `Running` (also after a URL or an approval wait), then
-    /// the epoch, each with a notification; the goal it was started under is the accepted one.
+    /// The first registration publishes `Connecting`, whatever was shown before it, and the first
+    /// map that names this node publishes `Running`. A poll error in between does not. The goal the
+    /// client was started under is the accepted one.
     #[test]
-    fn a_started_client_publishes_running_then_the_epoch() {
+    fn a_registered_node_runs_with_its_first_map() {
         for before in [
             None,
             Some(StartupEvent::Url(url("https://login.example/1"))),
@@ -660,6 +670,12 @@ mod tests {
             let goal = LoginGen::next();
             b.on_started(Epoch::initial(), goal);
             b.on_registered();
+            assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
+            b.on_poll_error(&StatusError::Poll(std::sync::Arc::new(
+                ts_control::Error::NetworkError(ts_control::Operation::MapRequest),
+            )));
+            assert_quiet(&mut rx, &b);
+            b.on_self_node(None);
             assert_eq!(take(&mut rx), (DeviceState::Running, true));
             assert!(erx.has_changed().unwrap(), "the epoch is published");
             assert_eq!(*erx.borrow_and_update(), Epoch::initial());
@@ -940,8 +956,7 @@ mod tests {
         }
     }
 
-    /// The start-up script URL → approval → started client: three notifications, in order, then
-    /// the epoch.
+    /// The start-up script URL → approval → registered → first map: four notifications, in order.
     #[test]
     fn url_then_approval_then_running() {
         let (mut b, mut rx, mut erx) = backend();
@@ -958,11 +973,14 @@ mod tests {
         b.on_started(Epoch::initial(), LoginGen::next());
         b.on_registered();
         seen.push(take(&mut rx));
+        b.on_self_node(None);
+        seen.push(take(&mut rx));
         assert_eq!(
             seen,
             [
                 (DeviceState::NeedsLogin(u), true),
                 (DeviceState::NeedsMachineAuth, true),
+                (DeviceState::Connecting, true),
                 (DeviceState::Running, true),
             ]
         );
@@ -970,19 +988,14 @@ mod tests {
         assert_eq!(*erx.borrow_and_update(), Epoch::initial());
     }
 
-    /// The start of the client publishes with `send_replace`: it notifies even when the cell
-    /// already holds the value (written here behind the backend's back, since no reachable
-    /// sequence repeats it).
+    /// The first registration publishes with `send_replace`: it notifies even when the cell already
+    /// holds the value.
     #[test]
     fn start_notifies_even_when_the_value_is_unchanged() {
-        let (state, mut rx) = watch::channel(DeviceState::Connecting);
-        let (epoch, _) = watch::channel(Epoch::initial());
-        let mut b = Backend::new(state.clone(), epoch, crate::health::HealthTracker::new());
-        state.send_replace(DeviceState::Running);
-        rx.mark_unchanged();
+        let (mut b, mut rx, _erx) = backend();
         b.on_started(Epoch::initial(), LoginGen::next());
         b.on_registered();
-        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+        assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
     }
 
     /// Registration retries after a failure, so the same failure repeats on every attempt while

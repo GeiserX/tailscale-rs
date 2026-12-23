@@ -713,8 +713,9 @@ const FORCE_LOGIN_VAR: &str = "TSNET_FORCE_LOGIN";
 enum ForcedLoginState {
     /// Waiting for start-up, for control or for an admin.
     Pending,
-    /// Control cannot be reached yet. Registration tries again by itself, and the login waits for it.
-    Unreachable,
+    /// Control cannot be reached yet, or its answer says nothing about the login. Registration tries
+    /// again by itself, and the login waits for it.
+    Unanswered(RegistrationError),
     /// Waiting for a person to visit this URL.
     Url(url::Url),
     /// Logged in, or start-up already was the login.
@@ -762,10 +763,10 @@ async fn force_login(
     loop {
         let waiting = match &*device.borrow_and_update() {
             DeviceState::Connecting => ForcedLoginState::Pending,
-            // No answer from control yet, so nothing has logged in.
-            DeviceState::Failed(RegistrationError::NetworkUnreachable) => {
-                ForcedLoginState::Unreachable
-            }
+            // Control has not answered the login yet, so nothing has logged in.
+            DeviceState::Failed(
+                reason @ (RegistrationError::NetworkUnreachable | RegistrationError::Control(_)),
+            ) => ForcedLoginState::Unanswered(reason.clone()),
             DeviceState::Running | DeviceState::Expired | DeviceState::NodeRemoved => {
                 out.send_replace(ForcedLoginState::Pending);
                 break;
@@ -1379,9 +1380,7 @@ impl Server {
             .await
             .map_or(ForcedLoginState::Done, |s| s.clone());
         let result = match state {
-            ForcedLoginState::Unreachable => {
-                return Err(RegistrationError::NetworkUnreachable.into());
-            }
+            ForcedLoginState::Unanswered(reason) => return Err(reason.into()),
             ForcedLoginState::Url(url) => return Err(RegistrationError::NeedsLogin(url).into()),
             ForcedLoginState::Pending | ForcedLoginState::Done => Ok(()),
             ForcedLoginState::NotStarted(error) => Err(Error::ForceLogin(error)),
@@ -2776,30 +2775,33 @@ mod tests {
         }
     }
 
-    /// A start without a network is not a login: the login still comes once control answers. Until
-    /// then `Server::up` says why it cannot finish, as it does without a forced login.
+    /// A start without a network, or with an HTTP error from control, is not a login: the login still
+    /// comes once control answers. Until then `Server::up` says why it cannot finish, as it does
+    /// without a forced login.
     #[tokio::test(start_paused = true)]
-    async fn a_forced_login_survives_a_start_without_a_network() {
-        let (device, mut logins, login) = forced(
-            DeviceState::Failed(RegistrationError::NetworkUnreachable),
-            vec![],
-        );
-        let mut srv = Server::new();
-        srv.forced_login = std::sync::Mutex::new(Some(login));
-        for _ in 0..2 {
-            assert!(matches!(
-                srv.forced_login_result().await,
-                Err(Error::Registration(RegistrationError::NetworkUnreachable))
-            ));
+    async fn a_forced_login_survives_a_start_without_an_answer() {
+        for reason in [
+            RegistrationError::NetworkUnreachable,
+            RegistrationError::Control("HTTP status 500".into()),
+        ] {
+            let (device, mut logins, login) = forced(DeviceState::Failed(reason.clone()), vec![]);
+            let mut srv = Server::new();
+            srv.forced_login = std::sync::Mutex::new(Some(login));
+            for _ in 0..2 {
+                match srv.forced_login_result().await {
+                    Err(Error::Registration(error)) => assert_eq!(error, reason),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(
+                logins.try_recv().is_err(),
+                "no login before control answers"
+            );
+            device.send_replace(DeviceState::Running);
+            let login = logins.recv().await.expect("a login once the device is up");
+            login.send_replace(Some(LoginEvent::Succeeded));
+            srv.forced_login_result().await.unwrap();
         }
-        assert!(
-            logins.try_recv().is_err(),
-            "no login before control answers"
-        );
-        device.send_replace(DeviceState::Running);
-        let login = logins.recv().await.expect("a login once the device is up");
-        login.send_replace(Some(LoginEvent::Succeeded));
-        srv.forced_login_result().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

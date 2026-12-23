@@ -3146,7 +3146,7 @@ impl ControlRunner {
         }
     }
 
-    /// Control authorized this node for the first time: it is up.
+    /// Control authorized this node for the first time: it is up with the first network map.
     async fn on_first_registration(&mut self) {
         // A cached self whose key is due by now is judged first, so the node never shows as running
         // over a withdrawn tunnel.
@@ -8054,6 +8054,51 @@ mod status_handoff_tests {
         );
     }
 
+    /// A network that is reported lost before the control runner has started: nothing dials control
+    /// until the first report that it is back, and then the registration goes out.
+    #[tokio::test]
+    async fn a_network_lost_before_the_start_holds_the_first_control_dial() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stack = Stack::start().await;
+        let health = crate::health::HealthTracker::new();
+        stack.env.report_network(&health, false).await.unwrap();
+        let config = ts_control::Config {
+            server_url: format!("http://{}", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            ..Default::default()
+        };
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx: watch::Sender::new(crate::DeviceState::Connecting),
+                key_tx: stack.key_tx.clone(),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: health.clone(),
+                registered: None,
+            },
+            kameo::mailbox::unbounded(),
+        );
+        runner.wait_for_startup().await;
+        let early = tokio::time::timeout(Duration::from_millis(300), control.accept()).await;
+        assert!(early.is_err(), "control was dialed without a network");
+        stack.env.report_network(&health, true).await.unwrap();
+        let dialed = tokio::time::timeout(Duration::from_secs(5), control.accept()).await;
+        assert!(dialed.is_ok(), "the network came back");
+        runner.kill();
+        runner.wait_for_shutdown().await;
+    }
+
     #[tokio::test]
     async fn only_a_current_removal_changes_state_and_an_unchanged_self_recovers() {
         use crate::DeviceState;
@@ -8226,10 +8271,7 @@ mod status_handoff_tests {
         // cannot override it, and `not-in-map-poll` becomes visible after the 8-minute
         // `TimeToVisible` threshold (`health/health.go:1177-1182`).
         hold_tx.send(true).expect("runner waiting on hold");
-        state_rx
-            .wait_for(|state| *state == crate::DeviceState::Running)
-            .await
-            .unwrap();
+        state_rx.changed().await.unwrap();
         invalid_filter_tx.send_replace(None);
         dns_health_tx.send_replace(None);
 

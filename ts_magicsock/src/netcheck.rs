@@ -145,7 +145,7 @@ mod tests {
         let now = Instant::now();
         let id = |n: usize| {
             let mut id = [0; 12];
-            id[..8].copy_from_slice(&n.to_be_bytes());
+            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
             id
         };
         for n in 0..MAX_PROBES {
