@@ -65,6 +65,7 @@ fi
 # Leaf-first publish order (topologically sorted; facade at #41, bindings last).
 CRATES=(
   geiserx_ts_netns
+  geiserx_ts_netmon
   geiserx_ts_portmapper
   geiserx_ts_bitset
   geiserx_ts_capabilityversion
@@ -104,7 +105,6 @@ CRATES=(
   geiserx_ts_dataplane
   geiserx_ts_control
   geiserx_ts_netcheck
-  geiserx_ts_netmon
   geiserx_ts_runtime
   geiserx_tailscale
   geiserx_ts_elixir
@@ -117,12 +117,24 @@ total=${#CRATES[@]}
 # The list above is hand-ordered, so it drifts when a crate is added: 0.58.0 stopped at crate 40
 # of 44 because the new geiserx_ts_portmapper was missing. Compare it with the workspace's
 # publishable crates before anything is uploaded.
-WANT=$(cargo metadata --no-deps --format-version 1 \
-  | jq -r '.packages[] | select(.publish == null) | .name' | grep '^geiserx_' | sort)
+META=$(cargo metadata --no-deps --format-version 1)
+WANT=$(jq -r '.packages[] | select(.publish == null) | .name' <<<"$META" | grep '^geiserx_' | sort)
 HAVE=$(printf '%s\n' "${CRATES[@]}" | sort)
 if [ "$WANT" != "$HAVE" ]; then
   echo "ERROR: CRATES does not match the workspace's publishable geiserx_* crates:" >&2
   diff <(echo "$HAVE") <(echo "$WANT") >&2 || true
+  exit 1
+fi
+# The order drifts too: 0.69.0 stopped at crate 7 of 46 because geiserx_ts_host_net had a new
+# dependency on geiserx_ts_netmon, which came later. Every kind of dependency counts, also those
+# for one platform only. One without a version ("*") is dropped from the published crate.
+LATE=$(jq -r '($ARGS.positional | to_entries | map({(.value): .key}) | add) as $at
+  | .packages[] | select($at[.name] != null) | .name as $crate | .dependencies[]
+  | select(.req != "*" and $at[.name] != null and $at[.name] >= $at[$crate])
+  | "\($crate) comes before its dependency \(.name)"' --args "${CRATES[@]}" <<<"$META" | sort -u)
+if [ -n "$LATE" ]; then
+  echo "ERROR: CRATES is not in dependency order:" >&2
+  echo "$LATE" >&2
   exit 1
 fi
 i=0
