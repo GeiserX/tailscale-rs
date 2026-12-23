@@ -19,6 +19,7 @@ mod derp;
 mod exit_node;
 mod jailed;
 mod nodes;
+mod self_dial;
 #[cfg(feature = "ssh")]
 mod ssh;
 #[cfg(all(feature = "tun", target_os = "linux"))]
