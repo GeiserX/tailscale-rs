@@ -5202,3 +5202,61 @@ async fn send_evidence_survives_cancellation() {
         }
     }
 }
+
+#[tokio::test]
+async fn parked_upnp_rule_survives_a_fresh_refusal() {
+    let r = rig().await;
+    r.client.set_upnp_enabled(true);
+    r.client.set_local_port(PORT).unwrap();
+    r.client.check_network().await;
+    let port = NonZeroU16::new(PORT).unwrap();
+    let svc = crate::upnp::ServiceEndpoint {
+        kind: crate::upnp::ServiceKind::WanIp1,
+        port: 1900,
+        control_path: "/ctl".to_owned(),
+    };
+    let start = |st: &mut Lifecycle<TestCap>, now| {
+        st.probe.upnp_seen_at = Some(now);
+        st.probe.upnp_metas.push(crate::upnp::DiscoResponse {
+            location: "http://192.0.2.1/root".into(),
+            server: String::new(),
+            usn: String::new(),
+        });
+        let (id, ctx) = st
+            .map_started(&r.client.inner.cfg, r.client.policy(), now)
+            .unwrap();
+        assert_eq!(ctx.rule.proto(), Proto::Upnp);
+        (id, ctx)
+    };
+    let first = {
+        let now = r.clock.now();
+        let mut st = r.client.state();
+        let (id, ctx) = start(&mut st, now);
+        st.owned_record_upnp_unconfirmed(ctx.rule_id, svc.clone(), port, true);
+        ctx.evidence.enter(0);
+        st.map_finished(id, ctx.rule_id, now);
+        st.network_down("test", now);
+        assert_eq!(st.owned.parked_entries().len(), 1);
+        ctx.rule_id
+    };
+    r.clock.advance(Duration::from_secs(5));
+    r.client.check_network().await;
+    let now = r.clock.now();
+    let mut st = r.client.state();
+    let (id, ctx) = start(&mut st, now);
+    assert_ne!(ctx.rule_id, first);
+    st.owned_record_upnp_unconfirmed(ctx.rule_id, svc.clone(), port, false);
+    ctx.evidence.enter(0);
+    st.owned_remove_upnp_unconfirmed(ctx.rule_id, &svc, port);
+    st.map_refused(
+        &ctx,
+        MapError::Upnp(crate::upnp::UpnpError::SoapFault {
+            code: 718,
+            description: String::new(),
+        }),
+        now,
+        now,
+    );
+    st.map_finished(id, ctx.rule_id, now);
+    assert!(st.owned.get(ctx.rule_id).is_some_and(|e| e.is_permanent()));
+}
