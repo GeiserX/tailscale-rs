@@ -728,6 +728,11 @@ mod system {
             if let Err(error) = self.replace(&previous.installed, true) {
                 tracing::warn!(%error, "netfilter cleanup incomplete");
             }
+            // Without rules to remove, the next apply looks for the tools again: they may have
+            // been installed or changed since.
+            if self.installed.is_empty() {
+                self.driver = None;
+            }
         }
     }
 }
@@ -741,6 +746,33 @@ mod tests {
 
     use super::*;
     use crate::LinuxNetfilter;
+
+    /// A process that starts without `nft` and `iptables` can use the one that is installed later,
+    /// but rules that are in need the tool that put them there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backend_is_detected_again_once_no_rules_are_left() {
+        // `swept` and equal tables keep this from running a command.
+        let mut firewall = Firewall {
+            driver: Some(NFT),
+            swept: true,
+            ..Firewall::default()
+        };
+        let mut with_rules = firewall.clone();
+        firewall.restore(&Firewall::default());
+        assert_eq!(firewall.driver, None);
+
+        with_rules.installed = vec![Table {
+            family: Family::V4,
+            name: "filter",
+            chains: vec![],
+            rules: vec![],
+            hooks: vec![],
+        }];
+        let previous = with_rules.clone();
+        with_rules.restore(&previous);
+        assert_eq!(with_rules.driver, Some(NFT));
+    }
 
     const IPT: Driver = Driver {
         backend: Backend::Ipt,
