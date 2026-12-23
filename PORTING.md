@@ -1663,9 +1663,10 @@ revision does not re-derive them.
   model — `ts_control::Node` carries only the node-attribute `cap_map`, and
   `ts_runtime/src/peerapi.rs` still records threading `PeerCapMap` in as an open limitation — and
   `ts_magicsock`'s relay module still accepts a `CallMeMaybeVia` with no capability gate on the peer
-  at all. Admission under an *active* lock remains the separate, deliberate divergence
-  [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md) records: this tree drops unsigned peers
-  outright there, which is stricter than Go.
+  at all. An *active* lock admits such a peer without a signature, as in Go
+  (`ipn/ipnlocal/tailnet-lock.go:202-205`). One difference: Go relies on the packet filter to give it
+  no network access, and `DataPlane::peerapi_only_peers` does not. The packet filter of a map can
+  reach the dataplane after the map's peers do, and the older one can admit the peer's address.
 
 - **MagicDNS negative answers carry an SOA, and positive answers expire in 5 seconds**
   (`net/dns/resolver/tsdns.go`: `0bbe6394d`) — **already covered**, *changed from "needs port"*:

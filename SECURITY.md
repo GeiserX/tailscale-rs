@@ -153,8 +153,8 @@ authority is delivered from the control runner to the peer tracker over an inter
 cannot lock itself out of its own netmap via this path.
 
 **Threat model.** Control is trusted to *enable* the lock. A malicious or compromised control plane
-**cannot** forge a trusted key to admit a specific unauthorized peer: admission still requires a
-signature from a key in the cryptographically verified chain; and it cannot downgrade a verified lock
+**cannot** forge a trusted key to admit a specific unauthorized peer: admission to the
+network still requires a signature from a key in the cryptographically verified chain; and it cannot downgrade a verified lock
 to admit-all. Two caveats remain, tracked as deferred work in
 [`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md):
 
@@ -167,10 +167,12 @@ to admit-all. Two caveats remain, tracked as deferred work in
     rotated away even if the old signature still validates (clone/replay defense). The same filter
     runs here (`ts_runtime/src/peer_tracker/mod.rs:421-453`, `RotationTracker` at `:510`, commit
     `c145ddf`), so this under-enforcement gap is closed.
-  - **No `UnsignedPeerAPIOnly` exemption.** Go admits such peers unsigned; we drop them (*more*
-    restrictive — a connectivity gap, the safe direction). The node model now carries the field and
-    clamps such a peer's accepted routes to its own addresses (matching Go's `upgradeNode`), but the
-    lock-admission exemption itself is still not implemented.
+  - **A peer that control marks `UnsignedPeerAPIOnly` needs no signature.** As in Go, control can add
+    such a peer to a locked tailnet. It can open nothing to this node or through it: the dataplane
+    drops what it sends, whatever the packet filter says, and lets in only the replies to what this
+    node sent it. The mark is installed together with the peer, so no older packet filter ever
+    applies to it. Its routes are its own addresses. The lock does not protect what this node itself
+    sends to such a peer.
 
 ## peerAPI capability checks
 

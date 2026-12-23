@@ -11,31 +11,31 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 
 /// The node under test and, at the index `peer - 1`, its two peers.
-struct Net {
-    node: DataPlane,
-    peers: [DataPlane; 2],
+pub(super) struct Net {
+    pub(super) node: DataPlane,
+    pub(super) peers: [DataPlane; 2],
 }
 
 /// The jailed peer and an ordinary one, as the node knows them.
-const JAILED: PeerId = PeerId(1);
-const ORDINARY: PeerId = PeerId(2);
+pub(super) const JAILED: PeerId = PeerId(1);
+pub(super) const ORDINARY: PeerId = PeerId(2);
 
 /// The IPv4 and the IPv6 address of the node, of each peer, of a host in a subnet that the node
 /// routes, and of a host on the internet.
-fn node_ips() -> [IpAddr; 2] {
+pub(super) fn node_ips() -> [IpAddr; 2] {
     ["100.64.0.10", "fd7a:115c:a1e0::10"].map(|ip| ip.parse().unwrap())
 }
-fn peer_ips(peer: PeerId) -> [IpAddr; 2] {
+pub(super) fn peer_ips(peer: PeerId) -> [IpAddr; 2] {
     [
         format!("100.64.0.{}", peer.0),
         format!("fd7a:115c:a1e0::{}", peer.0),
     ]
     .map(|ip| ip.parse().unwrap())
 }
-fn subnet_ips() -> [IpAddr; 2] {
+pub(super) fn subnet_ips() -> [IpAddr; 2] {
     ["10.77.0.5", "fd00:77::5"].map(|ip| ip.parse().unwrap())
 }
-fn internet_ips() -> [IpAddr; 2] {
+pub(super) fn internet_ips() -> [IpAddr; 2] {
     ["192.0.2.80", "2001:db8::80"].map(|ip| ip.parse().unwrap())
 }
 
@@ -45,7 +45,7 @@ fn any() -> [ipnet::IpNet; 2] {
 
 impl Net {
     /// The node serves as a subnet router and an exit node, and its first peer is jailed.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let keys: [_; 3] = std::array::from_fn(|_| NodeKeyPair::new());
         let [mut node, a, b] = keys.clone().map(DataPlane::new);
         let mut peers = [a, b];
@@ -88,7 +88,7 @@ impl Net {
     }
 
     /// Give the addresses of [`peer_ips`]`(i)` to `owners[i - 1]`, and everything else to `exit`.
-    fn route(&mut self, owners: &[PeerId], exit: Option<PeerId>) {
+    pub(super) fn route(&mut self, owners: &[PeerId], exit: Option<PeerId>) {
         let own = owners
             .iter()
             .zip(1..)
@@ -106,13 +106,13 @@ impl Net {
     }
 
     /// Send `packet` from `peer`: whether the node lets it in.
-    fn peer_sends(&mut self, peer: PeerId, packet: PacketMut) -> bool {
+    pub(super) fn peer_sends(&mut self, peer: PeerId, packet: PacketMut) -> bool {
         let out = self.peers[peer.0 as usize - 1].process_outbound(vec![packet]);
         self.carry(peer, out.to_peers) == 1
     }
 
     /// Send `packet` from the node, which reaches `peer`.
-    fn node_sends(&mut self, peer: PeerId, packet: PacketMut) {
+    pub(super) fn node_sends(&mut self, peer: PeerId, packet: PacketMut) {
         let out = self.node.process_outbound(vec![packet]).to_peers;
         assert!(out.keys().all(|(_, to)| *to == peer) && !out.is_empty());
         let answer = self.peers[peer.0 as usize - 1].process_inbound(sealed(out));
@@ -135,7 +135,7 @@ impl Net {
     }
 
     /// Whether `peer` can open something to `dst`: TCP, UDP and ping, in this order.
-    fn opens(&mut self, peer: PeerId, src: IpAddr, dst: IpAddr, port: u16) -> [bool; 3] {
+    pub(super) fn opens(&mut self, peer: PeerId, src: IpAddr, dst: IpAddr, port: u16) -> [bool; 3] {
         let (src, dst) = (SocketAddr::new(src, port), SocketAddr::new(dst, 80));
         [tcp(src, dst, TCP_SYN), udp(src, dst), ping(src, dst, false)]
             .map(|packet| self.peer_sends(peer, packet))
@@ -167,12 +167,12 @@ fn ip_packet(src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> PacketMut {
     packet.into()
 }
 
-fn tcp(src: SocketAddr, dst: SocketAddr, flags: u8) -> PacketMut {
+pub(super) fn tcp(src: SocketAddr, dst: SocketAddr, flags: u8) -> PacketMut {
     let header = tcp_header(src.port(), dst.port(), flags);
     ip_packet(src.ip(), dst.ip(), TCP, &header)
 }
 
-fn udp(src: SocketAddr, dst: SocketAddr) -> PacketMut {
+pub(super) fn udp(src: SocketAddr, dst: SocketAddr) -> PacketMut {
     let mut datagram = vec![0; 8];
     datagram[..2].copy_from_slice(&src.port().to_be_bytes());
     datagram[2..4].copy_from_slice(&dst.port().to_be_bytes());
@@ -207,7 +207,7 @@ fn a_jailed_peer_opens_nothing_to_the_node_or_through_it() {
 
 /// Send one packet of each kind from the node to `remote`, and return which answers from `peer` it
 /// lets in: the SYN-ACK, later TCP data, the datagram and the ping reply.
-fn answers(net: &mut Net, peer: PeerId, remote: IpAddr, port: u16) -> [bool; 4] {
+pub(super) fn answers(net: &mut Net, peer: PeerId, remote: IpAddr, port: u16) -> [bool; 4] {
     let local = SocketAddr::new(node_ips()[usize::from(remote.is_ipv6())], port);
     let remote = SocketAddr::new(remote, 443);
     for packet in [
@@ -306,18 +306,20 @@ fn the_mark_follows_the_peer_and_not_its_address() {
 fn a_jailed_peer_is_told_that_shields_are_up() {
     let mut net = Net::new();
     net.node.peerapi_port = Some(8080);
+    assert_eq!(refusals(&mut net), [(22, RejectReason::SHIELDS_UP)]);
+}
+
+/// What the node tells its first peer about the ports it refuses, of its PeerAPI port 8080 and 22.
+pub(super) fn refusals(net: &mut Net) -> Vec<(u16, RejectReason)> {
     let log = record_from_peer(&mut net.peers[0]);
     let src = SocketAddr::new(peer_ips(JAILED)[0], 4000);
     for port in [8080, 22] {
         let dst = SocketAddr::new(node_ips()[0], port);
         assert!(!net.peer_sends(JAILED, tcp(src, dst, TCP_SYN)));
     }
-    let told: Vec<_> = log
-        .lock()
-        .unwrap()
-        .iter()
+    let log = log.lock().unwrap();
+    log.iter()
         .filter_map(|(_, packet)| TailscaleRejectedHeader::parse(packet))
         .map(|reject| (reject.dst.port(), reject.reason))
-        .collect();
-    assert_eq!(told, [(22, RejectReason::SHIELDS_UP)]);
+        .collect()
 }

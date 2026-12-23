@@ -1828,7 +1828,7 @@ const COPIED_RETRIES: usize = 4;
 
 /// The filter for [`DataPlane::jailed_peers`]: shields up, and no rule that admits anything (Go
 /// `filter.NewShieldsUpFilter`, `wgengine/filter/filter.go:208-216`).
-const JAILED_FILTER: ts_packetfilter::ShieldsUpFilter<ts_packetfilter::DropAllFilter> =
+static JAILED_FILTER: ts_packetfilter::ShieldsUpFilter<ts_packetfilter::DropAllFilter> =
     ts_packetfilter::ShieldsUpFilter {
         inner: ts_packetfilter::DropAllFilter,
         self_addrs: Vec::new(),
@@ -1879,6 +1879,15 @@ pub struct DataPlane {
     /// Their packets skip [`packet_filter`](Self::packet_filter) and meet a filter without rules
     /// (Go `tstun.Wrapper.jailedFilter`): only the replies to what this node sent them get in.
     pub jailed_peers: HashSet<PeerId>,
+
+    /// The peers outside tailnet lock (Go `Node.UnsignedPeerAPIOnly`), which get no network access.
+    ///
+    /// Their packets skip the rules of [`packet_filter`](Self::packet_filter) too: only the replies
+    /// to what this node sent them get in. In Go the rules decide, and Go refuses a whole filter
+    /// that has a rule for such a peer (`ipn/ipnlocal/local.go:3631-3640`), so the outcome is the
+    /// same. Here it does not depend on which filter is installed: the mark comes with the peer, and
+    /// the filter for the same map can come later.
+    pub peerapi_only_peers: HashSet<PeerId>,
 
     /// Events queued for future processing.
     pub events: Scheduler<Subsystem>,
@@ -1971,6 +1980,7 @@ impl DataPlane {
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             jailed_peers: HashSet::new(),
+            peerapi_only_peers: HashSet::new(),
             wg_next: None,
             wg_next_at: None,
             capture: None,
@@ -2242,6 +2252,15 @@ impl DataPlane {
                 let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) =
                     if self.jailed_peers.contains(&peer_id) {
                         (&JAILED_FILTER, &mut self.jailed_flows)
+                    } else if self.peerapi_only_peers.contains(&peer_id) {
+                        // With shields up, a refused SYN has to say so.
+                        let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
+                            if self.packet_filter.shields_up() {
+                                &JAILED_FILTER
+                            } else {
+                                &ts_packetfilter::DropAllFilter
+                            };
+                        (filter, &mut self.flows)
                     } else {
                         (self.packet_filter.as_ref(), &mut self.flows)
                     };
@@ -2522,6 +2541,7 @@ mod tests {
     use super::*;
 
     mod jailed;
+    mod peerapi_only;
 
     /// Records `(path, bytes)` for each capture-hook invocation in a test.
     type CaptureLog = Arc<Mutex<Vec<(CapturePath, Vec<u8>)>>>;
