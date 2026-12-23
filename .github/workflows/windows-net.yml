@@ -8,12 +8,24 @@ on:
       - 'ts_netns/**'
       - 'ts_netmon/**'
       - 'ts_host_net/**'
+      - 'ts_runtime/src/overlay_dialer.rs'
+      - 'ts_runtime/src/tun_actor.rs'
+      - 'ts_runtime/src/netmon.rs'
+      - 'ts_runtime/src/lib.rs'
+      - 'ts_runtime/src/error.rs'
+      - 'ts_transport_tun/**'
       - '.github/workflows/windows-net.yml'
   pull_request:
     paths:
       - 'ts_netns/**'
       - 'ts_netmon/**'
       - 'ts_host_net/**'
+      - 'ts_runtime/src/overlay_dialer.rs'
+      - 'ts_runtime/src/tun_actor.rs'
+      - 'ts_runtime/src/netmon.rs'
+      - 'ts_runtime/src/lib.rs'
+      - 'ts_runtime/src/error.rs'
+      - 'ts_transport_tun/**'
       - '.github/workflows/windows-net.yml'
   workflow_dispatch:
 
@@ -54,3 +66,152 @@ jobs:
       - name: Run Windows net crate tests
         shell: bash
         run: cargo test -p geiserx_ts_netns -p geiserx_ts_netmon -p geiserx_ts_host_net
+
+  # Runs the 10 live Wintun routing, underlay-bypass, NRPT DNS, and monitor tests on GitHub's
+  # hosted Windows runner. Protected by a saved pre-test network snapshot, a 5-minute SYSTEM
+  # scheduled-task killswitch, documentation prefixes, and an always-run diff check.
+  windows_live_tun:
+    name: windows live TUN tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: '1.95.0'
+          builder-triple: x86_64-pc-windows-msvc
+          components: ''
+          cache-key: windows-net-live
+
+      - name: Download and verify wintun.dll (pinned SHA-256)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun-0.14.1.zip'
+          $expected = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          Invoke-WebRequest -Uri 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "wintun.zip SHA-256 mismatch: expected $expected, got $actual"
+          }
+          $extract = Join-Path $env:RUNNER_TEMP 'wintun'
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $dllDir = Join-Path $extract 'wintun\bin\amd64'
+          Copy-Item (Join-Path $dllDir 'wintun.dll') (Join-Path $pwd 'wintun.dll') -Force
+          $dllDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build live Windows TUN tests (before starting killswitch timer)
+        shell: bash
+        run: cargo test --no-run -p geiserx_ts_host_net --test windows_live
+
+      - name: Save runner network state before tests
+        id: snapshot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'net-before'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          @(Get-NetRoute | ForEach-Object {
+            "$($_.InterfaceAlias)|$($_.DestinationPrefix)|$($_.NextHop)|$([string]$_.AddressFamily)"
+          } | Sort-Object) | Set-Content -Path (Join-Path $dir 'routes.txt') -Encoding utf8
+          @(Get-NetIPInterface | ForEach-Object {
+            "$($_.InterfaceAlias)|$([string]$_.AddressFamily)"
+          } | Sort-Object) | Set-Content -Path (Join-Path $dir 'interfaces.txt') -Encoding utf8
+          # Without a rule nothing reaches Set-Content, and it makes no file.
+          New-Item -ItemType File -Force -Path (Join-Path $dir 'nrpt.txt') | Out-Null
+          @(Get-DnsClientNrptRule | ForEach-Object { [string]$_.Name } | Sort-Object) |
+            Set-Content -Path (Join-Path $dir 'nrpt.txt') -Encoding utf8
+          @(Get-DnsClientServerAddress | ForEach-Object {
+            "$($_.InterfaceAlias)|$([string]$_.AddressFamily)|$(($_.ServerAddresses) -join ',')"
+          } | Sort-Object) | Set-Content -Path (Join-Path $dir 'dns.txt') -Encoding utf8
+
+      - name: Register 5-minute SYSTEM killswitch task
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $killScript = Join-Path $env:RUNNER_TEMP 'ts-live-killswitch.ps1'
+          $nrptBefore = Join-Path $env:RUNNER_TEMP 'net-before\nrpt.txt'
+          @"
+          Get-Process | Where-Object { `$_.ProcessName -like 'windows_live*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          `$saved = `$null
+          try { `$saved = @(Get-Content -Path '$nrptBefore' -ErrorAction Stop) } catch { }
+          if (`$null -ne `$saved) { Get-DnsClientNrptRule | Where-Object { [string]`$_.Name -notin `$saved -and (@(`$_.Namespace) | Where-Object { `$_ -in '.', '.example.test' }) } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue }
+          Get-NetAdapter -Name 'ts-live-*' -ErrorAction SilentlyContinue | Disable-NetAdapter -Confirm:`$false -ErrorAction SilentlyContinue
+          "@ | Set-Content -Path $killScript -Encoding utf8
+          $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5)
+          $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File `"$killScript`""
+          $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+          Register-ScheduledTask -TaskName 'ts-live-killswitch' -Trigger $trigger -Action $action -Principal $principal -Force | Out-Null
+
+      - name: Run 10 live Windows TUN tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          cargo test -p geiserx_ts_host_net --test windows_live -- --ignored --test-threads=1 --nocapture | tee "$out"
+          if ! grep -Eq "test result: ok\. 10 passed; 0 failed; 0 ignored" "$out"; then
+            echo "Expected exactly 10 live tests to run and pass"
+            exit 1
+          fi
+
+      # Without the saved state there is nothing to compare with, and no test has run.
+      - name: Clean up killswitch and verify runner network state unchanged
+        if: always() && steps.snapshot.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Unregister-ScheduledTask -TaskName 'ts-live-killswitch' -Confirm:$false -ErrorAction SilentlyContinue
+          $dir = Join-Path $env:RUNNER_TEMP 'net-before'
+          $failures = [System.Collections.Generic.List[string]]::new()
+
+          # A list that cannot be read would make every rule look like one of the tests.
+          $savedNrpt = @(Get-Content -Path (Join-Path $dir 'nrpt.txt') -ErrorAction Stop)
+          # Only the rules that the tests make.
+          $leftoverNrpt = @(Get-DnsClientNrptRule | Where-Object {
+            [string]$_.Name -notin $savedNrpt -and (@($_.Namespace) | Where-Object { $_ -in '.', '.example.test' })
+          })
+          if ($leftoverNrpt.Count -gt 0) {
+            $failures.Add("Leftover NRPT rules found:`n$($leftoverNrpt | Format-Table Name, Namespace, NameServers | Out-String)")
+            $leftoverNrpt | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+          }
+
+          $beforeRoutes = @(Get-Content -Path (Join-Path $dir 'routes.txt') -ErrorAction SilentlyContinue)
+          $afterRoutes = @(Get-NetRoute | ForEach-Object {
+            "$($_.InterfaceAlias)|$($_.DestinationPrefix)|$($_.NextHop)|$([string]$_.AddressFamily)"
+          } | Sort-Object)
+          $routeDiff = @(Compare-Object -ReferenceObject $beforeRoutes -DifferenceObject $afterRoutes)
+          if ($routeDiff.Count -gt 0) {
+            $failures.Add("Route table changed after tests:`n$($routeDiff | Format-Table SideIndicator, InputObject -AutoSize | Out-String)")
+          }
+
+          $beforeIf = @(Get-Content -Path (Join-Path $dir 'interfaces.txt') -ErrorAction SilentlyContinue)
+          $afterIf = @(Get-NetIPInterface | ForEach-Object {
+            "$($_.InterfaceAlias)|$([string]$_.AddressFamily)"
+          } | Sort-Object)
+          $ifDiff = @(Compare-Object -ReferenceObject $beforeIf -DifferenceObject $afterIf)
+          if ($ifDiff.Count -gt 0) {
+            $failures.Add("IP interfaces changed after tests:`n$($ifDiff | Format-Table SideIndicator, InputObject -AutoSize | Out-String)")
+          }
+
+          $beforeDns = @(Get-Content -Path (Join-Path $dir 'dns.txt') -ErrorAction SilentlyContinue)
+          $afterDns = @(Get-DnsClientServerAddress | ForEach-Object {
+            "$($_.InterfaceAlias)|$([string]$_.AddressFamily)|$(($_.ServerAddresses) -join ',')"
+          } | Sort-Object)
+          $dnsDiff = @(Compare-Object -ReferenceObject $beforeDns -DifferenceObject $afterDns)
+          if ($dnsDiff.Count -gt 0) {
+            $failures.Add("DNS client server addresses changed after tests:`n$($dnsDiff | Format-Table SideIndicator, InputObject -AutoSize | Out-String)")
+          }
+
+          if ($failures.Count -gt 0) {
+            foreach ($msg in $failures) {
+              Write-Host "::error::$msg"
+            }
+            exit 1
+          }
