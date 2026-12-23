@@ -1279,6 +1279,30 @@ mod tests {
     }
 
     #[test]
+    fn a_v1_success_on_another_port_keeps_the_unanswered_create() {
+        let now = Instant::now();
+        let old = NonZeroU16::new(41641).unwrap();
+        let new = NonZeroU16::new(41642).unwrap();
+        let service = crate::upnp::ServiceEndpoint {
+            kind: crate::upnp::ServiceKind::WanIp1,
+            port: 1900,
+            control_path: "/ctl".into(),
+        };
+        let mut rules = OwnedRules::default();
+        let id = rules
+            .add_pending(Rule::Upnp { internal: old }, NetGen(1), gw(), now)
+            .unwrap();
+        rules.record_upnp_unconfirmed(id, service.clone(), old, true);
+        let expiry = now + Duration::from_secs(3600);
+        rules.record_upnp_current(id, service, new, Some(expiry), now);
+
+        let targets = rules.get(id).unwrap().ordered_upnp_targets(expiry);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].external_port, old);
+        assert!(targets[0].is_permanent());
+    }
+
+    #[test]
     fn a_successful_v1_retry_replaces_a_lost_permanent_create() {
         use crate::upnp::{ServiceEndpoint, ServiceKind};
         let now = Instant::now();
