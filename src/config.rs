@@ -353,10 +353,9 @@ pub struct Config {
     /// (`tailscale set --advertise-connector`, Go `Prefs.AppConnector.Advertise`). Defaults to
     /// `false`.
     ///
-    /// Requires [`ts_control::TransportMode::Netstack`] with [`peerapi_port`](Self::peerapi_port)
-    /// set, because the connector learns from the DNS queries that peers send to the PeerAPI. It
-    /// advertises IPv4 only; IPv6 routes and answers are skipped. Setting this to `true` in
-    /// [`ts_control::TransportMode::Tun`] or with `peerapi_port: None` is rejected by [`Config::validate`] and
+    /// Requires [`peerapi_port`](Self::peerapi_port), because the connector learns from the DNS
+    /// queries that peers send to the PeerAPI. It advertises IPv4 only; IPv6 routes and answers are
+    /// skipped. Setting this to `true` with `peerapi_port: None` is rejected by [`Config::validate`] and
     /// [`Device::new`](crate::Device::new) with
     /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`.
     ///
@@ -661,7 +660,7 @@ impl Config {
     /// Validate this configuration before connecting to control.
     ///
     /// Delegates to [`ts_control::Config::validate`], rejecting unsupported combinations (such as
-    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` in TUN mode or without
+    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` without
     /// [`peerapi_port`](Self::peerapi_port)) before any request is sent to control.
     pub fn validate(&self) -> Result<(), ts_control::ConfigError> {
         ts_control::Config::from(self).validate()
@@ -1077,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_app_connector_requires_netstack_and_peerapi_port() {
+    fn validate_app_connector_requires_peerapi_port() {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,

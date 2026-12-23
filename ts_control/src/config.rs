@@ -914,10 +914,8 @@ impl Config {
     /// [`ConfigError::ControlUrlUnsupported`]: no retry could reach it.
     ///
     /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
-    /// [`ConfigError::AppConnectorUnsupported`] when [`transport_mode`](Self::transport_mode) is
-    /// [`TransportMode::Tun`] or [`peerapi_port`](Self::peerapi_port) is `None`, because App
-    /// Connector DNS observation runs on the PeerAPI DoH listener which is only available in
-    /// netstack mode with a configured PeerAPI port.
+    /// [`ConfigError::AppConnectorUnsupported`] when [`peerapi_port`](Self::peerapi_port) is `None`:
+    /// the App Connector learns from the DNS questions that peers send to the PeerAPI.
     ///
     /// On Windows, rejects an [`exit_node`](Self::exit_node) and
     /// [`accept_routes`](Self::accept_routes) in [`TransportMode::Tun`]: exit nodes and accepted
@@ -931,9 +929,7 @@ impl Config {
         if !matches!(self.server_url.scheme(), "http" | "https") {
             return Err(ConfigError::ControlUrlUnsupported);
         }
-        if self.advertise_app_connector
-            && (matches!(self.transport_mode, TransportMode::Tun(_)) || self.peerapi_port.is_none())
-        {
+        if self.advertise_app_connector && self.peerapi_port.is_none() {
             return Err(ConfigError::AppConnectorUnsupported);
         }
         if windows && matches!(self.transport_mode, TransportMode::Tun(_)) {
@@ -1200,10 +1196,9 @@ pub enum ConfigError {
     #[error("the control server URL must start with http:// or https://")]
     ControlUrlUnsupported,
 
-    /// `advertise_app_connector = true` was configured without a usable PeerAPI DoH listener
-    /// (`TransportMode::Tun`, or `TransportMode::Netstack` with `peerapi_port = None`).
+    /// `advertise_app_connector = true` was configured with `peerapi_port = None`.
     #[error(
-        "advertise_app_connector = true requires TransportMode::Netstack with peerapi_port set: PeerAPI DoH is needed to observe client DNS queries and is not yet available in TUN mode"
+        "advertise_app_connector = true requires peerapi_port: the app connector learns from the DNS queries that peers send to the PeerAPI"
     )]
     AppConnectorUnsupported,
 
@@ -1886,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_app_connector_requires_netstack_and_peerapi_port() {
+    fn validate_app_connector_requires_peerapi_port() {
         assert_eq!(Config::default().validate(), Ok(()));
         let explicit_false = Config {
             advertise_app_connector: false,
@@ -1894,39 +1889,25 @@ mod tests {
         };
         assert_eq!(explicit_false.validate(), Ok(()));
 
-        // Netstack without peerapi_port cannot observe PeerAPI DoH queries -> refused.
-        let netstack_no_peerapi = Config {
-            advertise_app_connector: true,
-            peerapi_port: None,
-            ..Default::default()
-        };
-        assert_eq!(
-            netstack_no_peerapi.validate(),
-            Err(ConfigError::AppConnectorUnsupported)
-        );
-
-        // TUN mode has no PeerAPI listener -> refused even when peerapi_port is set.
-        let tun_connector = Config {
-            advertise_app_connector: true,
-            peerapi_port: Some(41234),
-            transport_mode: TransportMode::Tun(TunConfig {
-                name: None,
-                mtu: None,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            tun_connector.validate(),
-            Err(ConfigError::AppConnectorUnsupported)
-        );
-
-        // Netstack with peerapi_port set -> accepted.
-        let enabled = Config {
-            advertise_app_connector: true,
-            peerapi_port: Some(41234),
-            ..Default::default()
-        };
-        assert_eq!(enabled.validate(), Ok(()));
+        // Without a PeerAPI there are no DNS questions of peers to learn from.
+        let tun = TransportMode::Tun(TunConfig {
+            name: None,
+            mtu: None,
+        });
+        for transport_mode in [TransportMode::Netstack, tun] {
+            for (peerapi_port, expected) in [
+                (None, Err(ConfigError::AppConnectorUnsupported)),
+                (Some(41234), Ok(())),
+            ] {
+                let connector = Config {
+                    advertise_app_connector: true,
+                    peerapi_port,
+                    transport_mode: transport_mode.clone(),
+                    ..Default::default()
+                };
+                assert_eq!(connector.validate(), expected);
+            }
+        }
     }
 
     // Exit nodes and subnet routes are not supported in TUN mode on Windows yet. A start checks

@@ -206,7 +206,7 @@ jobs:
         run: |
           cargo test $COMMON_FLAGS --all-features --lib --test e2e --test linux_kernel \
             -- --ignored root_ | tee "$RUNNER_TEMP/root-tests.log"
-          test "$(grep -cE '^test .*root_.* ok$' "$RUNNER_TEMP/root-tests.log")" -eq 11
+          test "$(grep -cE '^test .*root_.* ok$' "$RUNNER_TEMP/root-tests.log")" -eq 12
       # Compile + lint the optional `tun` feature on the lib it gates (ts_runtime's TUN-mode
       # datapath). `COMMON_FLAGS` is default-features-only, so `mod tun_actor`
       # (`#[cfg(feature = "tun")]`) is otherwise NEVER built on a fork — a shape change to a type it

@@ -1,0 +1,1 @@
+- `advertise_app_connector = true` now also works in TUN mode, with `peerapi_port` set.

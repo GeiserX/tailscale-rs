@@ -1,5 +1,5 @@
-//! The PeerAPI of a device on a real TUN interface, and what depends on it: Taildrop, DNS for peers
-//! and Funnel.
+//! The PeerAPI of a device on a real TUN interface, and what depends on it: Taildrop, DNS for peers,
+//! Funnel and the app connector.
 
 use core::{net::Ipv4Addr, time::Duration};
 use std::{
@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 use ts_control::FunnelOptions;
-use ts_test_util::{in_new_netns, sh};
+use ts_test_util::{in_new_netns, sh, try_sh};
 
 use crate::{
     control::read_head,
@@ -37,6 +37,8 @@ const NEIGHBOR: &str = "192.0.2.3";
 /// What the name servers answer for every name: one on a peer, and one on this machine.
 const FROM_PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 const FROM_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
+/// An address on the other network, where the app is.
+const APP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
 /// Another machine on the network of `lan0`: a second network namespace.
 struct Neighbor(Child);
@@ -396,4 +398,79 @@ async fn funnel(net: &Net, tun: &Device, peer: &Device, ip: IpAddr, peer_ip: IpA
     assert_eq!(accepted.src, "203.0.113.9:5555");
     round_trip(client.as_mut().unwrap(), &mut accepted.stream, b"public").await;
     net.control.set_filter(Value::Null);
+}
+
+/// The device learns the address of an app from the DNS question of a peer, offers a route to it
+/// and carries the peer's connection there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_is_an_app_connector() {
+    if !in_new_netns("tun_peerapi::root_a_tun_device_is_an_app_connector") {
+        return;
+    }
+    let _neighbor = isolate().await;
+    sh(&format!("ip addr add {APP}/32 dev lan0"));
+    // The resolver of this host, where the connector asks.
+    serve_on_host((Ipv4Addr::LOCALHOST, 53).into(), APP).await;
+    // In an `/etc` of its own. A mount on the file alone goes away when another process replaces the
+    // file, as systemd-resolved does for a device of another test.
+    sh("mount -t tmpfs tmpfs /mnt");
+    sh("mkdir /mnt/upper /mnt/work");
+    let dirs = "lowerdir=/etc,upperdir=/mnt/upper,workdir=/mnt/work";
+    sh(&format!("mount -t overlay -o {dirs} overlay /etc"));
+    std::fs::remove_file("/etc/resolv.conf").unwrap();
+    std::fs::write("/etc/resolv.conf", "nameserver 127.0.0.1\n").unwrap();
+    let app = TcpListener::bind((APP, 443)).await.unwrap();
+
+    let net = Net::start().await;
+    let peer = Config {
+        accept_routes: true,
+        ..net.config("peer")
+    };
+    let peer = net.join_with(peer).await;
+    let config = Config {
+        peerapi_port: Some(PEERAPI),
+        advertise_app_connector: true,
+        forward_tcp_ports: vec![443],
+        ..tun_config(&net)
+    };
+    let tun = net.join_with(config).await;
+    let ip = IpAddr::from(tun.ipv4_addr().await.unwrap());
+    sees_peer(&peer, |p| p.display_name.starts_with("tun")).await;
+    let route = format!("{APP}/32");
+
+    // Before control names an app, the peer gets an answer and no route follows.
+    until_address(&peer, ip, "app.test", APP).await;
+    assert!(!net.control.node("tun").offers(&route));
+    let apps = json!({ "name": "app", "domains": ["app.test"], "connectors": ["*"] });
+    net.control
+        .set_caps("tun", json!({ "tailscale.com/app-connectors": [apps] }));
+    within("the route to the app", async {
+        while !net.control.node("tun").offers(&route) {
+            until_address(&peer, ip, "app.test", APP).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    net.control.set_routes("tun", &[&route]);
+    sees_peer(&peer, |p| p.display_name.starts_with("tun")).await;
+    let (client, server) = within("a connection to the app", async {
+        loop {
+            let both = async { tokio::join!(peer.tcp_connect((APP, 443).into()), app.accept()) };
+            // Until the peer has the route, its packets go nowhere.
+            if let Ok(both) = timeout(Duration::from_secs(3), both).await {
+                break both;
+            }
+        }
+    })
+    .await;
+    round_trip(
+        &mut client.unwrap(),
+        &mut server.unwrap().0,
+        &[5; 64 * 1024],
+    )
+    .await;
+    assert!(try_sh("ip route show table 52").is_ok_and(|table| !table.contains(&APP.to_string())));
+    assert!(tun.shutdown(None).await);
 }
