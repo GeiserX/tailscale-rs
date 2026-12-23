@@ -41,7 +41,8 @@ defmodule Tailscale.Funnel.Stream do
   @spec close(t()) :: :ok | {:error, any()}
   @doc """
   Finish sending, so that the client sees the end of the stream. `recv/2` still works. This waits for a
-  `send/2` of another process.
+  `send/2` of another process. When the calling process is killed before this returns, the stream can
+  still be open: another process that uses it has to call `close/1` again.
   """
   def close(stream), do: Native.funnel_close(stream)
 

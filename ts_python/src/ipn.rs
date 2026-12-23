@@ -218,7 +218,11 @@ impl<E: Events> EventQueue<E> {
     fn close(&self) {
         self.closed.send_replace(true);
         *self.next_slot() = None;
-        // A wait that holds the lock drops them itself.
+        self.drop_events();
+    }
+
+    /// Drop the source of a closed queue. A wait that holds the lock does it itself.
+    fn drop_events(&self) {
         if let Ok(mut events) = self.events.try_lock() {
             *events = None;
         }
@@ -228,6 +232,8 @@ impl<E: Events> EventQueue<E> {
 impl<E: Events> Source for EventQueue<E> {
     fn take(&self, py: Python<'_>) -> Option<PyResult<Py<PyAny>>> {
         if *self.closed.borrow() {
+            // A wait that was cancelled after the close left it.
+            self.drop_events();
             return Some(Ok(py.None()));
         }
         let outcome = self.next_slot().take()?;
@@ -498,6 +504,15 @@ mod tests {
         wait.await;
         assert!(tx.is_closed(), "the wait dropped the source");
         assert_eq!(take(&*queue), Some(Ok(None)));
+
+        // Cancelled before it saw the close.
+        let (tx, queue) = self::queue();
+        let mut wait = Arc::clone(&queue).ready();
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        queue.close();
+        drop(wait);
+        assert_eq!(take(&*queue), Some(Ok(None)));
+        assert!(tx.is_closed(), "the next call dropped the source");
 
         let (tx, idle) = self::queue();
         idle.close();

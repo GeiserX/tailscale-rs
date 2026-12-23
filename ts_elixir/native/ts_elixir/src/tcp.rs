@@ -157,15 +157,16 @@ fn tcp_accept_wait(
     ResourceArc::new(Wait::start(env, reference, listener.accepted.ready()))
 }
 
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 fn tcp_send_start(
     env: rustler::Env<'_>,
     sock: ResourceArc<TcpStream>,
     msg: Term<'_>,
     reference: Term<'_>,
 ) -> NifResult<ResourceArc<Call>> {
-    let (stream, msg) = (Arc::clone(&sock.inner), outgoing(msg)?);
-    let sent = send(stream, msg);
+    let msg = outgoing(msg)?;
+    // The socket's own resource, because it keeps the device running until the send ends.
+    let sent = async move { send(Arc::clone(&sock.inner), msg).await };
     Ok(Call::start(env, reference, sent, |env, n| n.encode(env)))
 }
 

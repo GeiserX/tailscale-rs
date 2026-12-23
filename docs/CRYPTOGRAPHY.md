@@ -478,7 +478,7 @@ peers. DERP is a separate protocol and still classical.
 URL first tries TLS 1.3 offering `X25519MLKEM768` (`ts_tls_util/src/pq.rs`) and P-384. The server picks, and
 P-384 is classical. Go also offers P-521 and two more hybrid groups.
 If that fails, or still runs after 500 ms, a second attempt with the default groups starts. After
-500 ms both run and the first to finish wins, so an attacker who can block or slow the first
+500 ms both run and the first to succeed wins, so an attacker who can block or slow the first
 connection can still force a classical one. `TS_DISABLE_NOISE_PQ_HTTPS=1` turns
 the first attempt off. An `http` control URL and ACE have no such protection.
 

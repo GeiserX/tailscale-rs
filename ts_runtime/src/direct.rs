@@ -690,6 +690,10 @@ async fn stun_sweep(
     cursor: &Mutex<usize>,
     env: &Env,
 ) {
+    // Best-effort: if multiderp is unavailable just ask no server this round (pong-harvest still
+    // runs), matching how the other loops treat multiderp send errors.
+    let servers = multiderp.ask(multiderp::StunServersV4).await;
+    // Only now: the network can go down while multiderp answers.
     if !env.network_up().await {
         return;
     }
@@ -697,9 +701,7 @@ async fn stun_sweep(
     // (`wgengine/magicsock/magicsock.go:1405`). Skipped sweeps expire nothing, so an idle node
     // keeps advertising its last addresses.
     sock.expire_reflexive();
-    // Best-effort: if multiderp is unavailable just skip this round (pong-harvest still runs),
-    // matching how the other loops treat multiderp send errors.
-    match multiderp.ask(multiderp::StunServersV4).await {
+    match servers {
         Ok((servers,)) => probe_stun_servers_once(sock, &servers, cursor).await,
         Err(e) => tracing::trace!(error = %e, "querying stun servers from multiderp"),
     }
@@ -5011,6 +5013,31 @@ mod tests {
         multiderp.ask(stun_map(&new, 1)).await.unwrap();
         env.report_network(&health, true).await.unwrap();
         asked_at_once(&new).await;
+    }
+
+    /// A sweep that has started asks nobody when the network goes down before it knows the servers.
+    #[tokio::test]
+    async fn a_sweep_stops_when_the_network_goes_down_while_it_looks_up_the_servers() {
+        let (env, _shutdown) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let health = crate::health::HealthTracker::new();
+        let stun = ping_sink();
+        let (direct, multiderp) = manager_with_peer(&env, &stun, 1).await;
+        let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
+        let known: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        sock.note_expiring_reflexive_for_test(known);
+        let cursor = Mutex::default();
+        // The first poll of the sweep comes first, and ends at the question to multiderp.
+        let (reported, ()) = tokio::join!(
+            biased;
+            async {
+                tokio::task::yield_now().await;
+                env.report_network(&health, false).await
+            },
+            stun_sweep(&sock, &multiderp, &cursor, &env),
+        );
+        reported.unwrap();
+        assert_eq!(drain(&stun), 0, "asked without a network");
+        assert!(sock.self_endpoints().iter().any(|e| e.addr == known));
     }
 
     /// The return of the network alone starts a sweep, also when the requests sent just before the

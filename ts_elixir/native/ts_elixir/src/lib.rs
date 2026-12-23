@@ -177,11 +177,12 @@ impl<'a, T: TryFrom<u32> + 'a> rustler::Decoder<'a> for Fits<T> {
     }
 }
 
-/// The most bytes that one send takes: the send buffer of a stream has no room for more. Copying them
-/// is short enough for a normal scheduler.
+/// The most bytes that one send takes: the send buffer of a stream has no room for more.
 const SEND_CHUNK: usize = 256 * 1024;
 
 /// The start of `msg`, as much as one send can take. The caller sends the rest with the next one.
+///
+/// Iodata is made into one binary first, all of it, so a NIF that calls this needs a dirty scheduler.
 fn outgoing(msg: Term<'_>) -> NifResult<Bytes> {
     let msg = rustler::Binary::from_iolist(msg)?;
     Ok(Bytes(msg[..msg.len().min(SEND_CHUNK)].to_vec()))
