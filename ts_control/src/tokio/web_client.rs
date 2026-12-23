@@ -54,7 +54,8 @@ impl fmt::Display for WebClientInternalErrorKind {
 }
 
 /// Errors from a `/machine/webclient/init` or `/machine/webclient/wait` Noise request.
-#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+#[derive(thiserror::Error, Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum WebClientError {
     /// A transient network error; the caller may retry.
     #[error("network error in web client auth request")]
@@ -65,8 +66,9 @@ pub enum WebClientError {
     Timeout,
     /// Control answered with another status than 200 (Go `ipn/ipnlocal/web_client.go:200-202`).
     ///
-    /// `body` is what control wrote. This crate never logs it, because it can name the session.
-    #[error("http error {status}: {body}")]
+    /// `body` is what control wrote. It can name the session, so neither `Display` nor `Debug` has
+    /// it, where Go puts it in the text of the error: read the field to show it.
+    #[error("http error {status}")]
     BadHttpResponse {
         /// HTTP status code returned by control.
         status: u16,
@@ -82,6 +84,23 @@ pub enum WebClientError {
     /// An internal failure (URL/serde/HTTP/UTF-8).
     #[error("error in web client auth request: {0}")]
     Internal(WebClientInternalErrorKind),
+}
+
+impl fmt::Debug for WebClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NetworkError => f.write_str("NetworkError"),
+            Self::Timeout => f.write_str("Timeout"),
+            Self::BadHttpResponse { status, body } => f
+                .debug_struct("BadHttpResponse")
+                .field("status", status)
+                .field("body", &format_args!("<{} bytes>", body.len()))
+                .finish(),
+            Self::NoSelfNode => f.write_str("NoSelfNode"),
+            Self::InvalidId => f.write_str("InvalidId"),
+            Self::Internal(kind) => f.debug_tuple("Internal").field(kind).finish(),
+        }
+    }
 }
 
 impl From<url::ParseError> for WebClientError {
@@ -394,10 +413,11 @@ mod tests {
         let conn = ts_http_util::http2::connect(client).await.unwrap();
 
         let init = web_client_init_with(&control, 1, 2, &conn).await;
-        assert_eq!(
-            init.unwrap_err().to_string(),
-            "http error 403: you may not manage this node"
-        );
+        let refusal = WebClientError::BadHttpResponse {
+            status: 403,
+            body: "you may not manage this node".into(),
+        };
+        assert_eq!(init.unwrap_err(), refusal);
         let wait = web_client_wait_with(&control, 1, 2, "id", &conn).await;
         let refusal = WebClientError::BadHttpResponse {
             status: 201,
@@ -477,7 +497,11 @@ mod tests {
             status: 500,
             body: format!("failed for {SECRET_ID} {SECRET_URL}"),
         };
-        assert_eq!(err, refusal);
+        assert_eq!(err, refusal, "the caller gets the text");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains("500"), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+        }
 
         assert!(!logs_contain(SECRET_ID), "session id/token was logged");
         assert!(!logs_contain(SECRET_URL), "auth URL was logged");
