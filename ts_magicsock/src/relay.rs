@@ -2136,6 +2136,32 @@ mod tests {
     }
 
     #[test]
+    fn the_main_handshake_counts_toward_the_relay_bind_limit() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        let addr = "192.0.2.10:41641";
+        for server in 10..15 {
+            assert!(paths.insert(peer, endpoint_on(server, 1, 7, addr), u32::from(server)));
+        }
+        assert!(!paths.insert(peer, endpoint_on(15, 1, 7, addr), 15));
+    }
+
+    #[test]
+    fn a_late_send_error_cannot_restart_a_timed_out_relay() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(peer, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        let addr = confirm(&mut paths, peer, (key(9), 7, 1), 1, Duration::ZERO);
+        let lapsed = Instant::now() + TRUST_DURATION;
+        let path = paths.get_mut(&peer).unwrap();
+        assert!(path.note_ping_sent([2; 12], addr, lapsed));
+        let timeout = lapsed + RELAY_PING_TIMEOUT;
+        assert!(paths.wanting_ping(timeout, Duration::ZERO).is_empty());
+        paths.note_bad_endpoint(&peer, addr, 7, timeout);
+        assert!(paths.wanting_ping(timeout, Duration::ZERO).is_empty());
+    }
+
+    #[test]
     fn a_lapsed_relay_leaves_room_for_five_running_binds() {
         let peer = key(2);
         let mut paths = RelayPaths::default();

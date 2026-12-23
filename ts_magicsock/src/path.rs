@@ -2541,6 +2541,16 @@ mod tests {
         assert_eq!(paths.stored_latency(old), None);
     }
 
+    #[test]
+    fn rebind_forgets_the_deadline_of_a_failed_direct_path() {
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        let (mut paths, _) = confirmed_best(addr, Instant::now());
+        paths.note_bad_endpoint(addr);
+        assert!(paths.last_trusted().is_some());
+        paths.invalidate_best();
+        assert_eq!(paths.last_trusted(), None);
+    }
+
     /// The rebind invalidation is the stricter sibling and must stay that way: a rebind changed the
     /// *local* mapping, so the best address is stale as an address and is cleared outright, whereas
     /// a disco-key change keeps it.
