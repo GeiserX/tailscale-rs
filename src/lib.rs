@@ -596,7 +596,7 @@ impl Device {
     ///
     /// In TUN transport mode the socket shares the node's addresses with the kernel, as
     /// [`tcp_listen`](Self::tcp_listen) describes. A datagram that is larger than the tunnel's MTU
-    /// arrives in fragments, and those go to the kernel.
+    /// arrives in fragments and is dropped.
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
         self.until_stop(async { Ok(self.channel.udp_bind(socket_addr).await?) })
             .await
