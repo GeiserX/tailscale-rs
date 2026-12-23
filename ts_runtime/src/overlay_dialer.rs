@@ -245,7 +245,7 @@ pub(crate) fn bind_to_interface<S>(_: &S, iface: &TunInterface, _ipv6: bool) -> 
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod tests {
+pub(crate) mod tests {
     use core::{num::NonZeroU32, time::Duration};
 
     use tokio::{
@@ -264,7 +264,7 @@ mod tests {
 
     /// The loopback interface, as the TUN of the test: it leads to servers of the test. `wrong`
     /// gives it the index of another interface.
-    fn loopback(wrong: u32) -> TunInterface {
+    pub(crate) fn loopback(wrong: u32) -> TunInterface {
         let name = std::ffi::CString::new(LOOPBACK).unwrap();
         // SAFETY: `name` is a valid NUL-terminated C string.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
