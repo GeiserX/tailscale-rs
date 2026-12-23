@@ -1217,6 +1217,12 @@ impl Runtime {
         self.netstack.is_none()
     }
 
+    /// Whether the node has a PeerAPI ([`peerapi_port`](ts_control::Config::peerapi_port)), over
+    /// which public Funnel connections come.
+    pub fn serves_peerapi(&self) -> bool {
+        self.env.peerapi_port.is_some()
+    }
+
     /// Get a channel to send commands to the netstack.
     ///
     /// In TUN transport mode this netstack has only the sockets that are opened over the channel.

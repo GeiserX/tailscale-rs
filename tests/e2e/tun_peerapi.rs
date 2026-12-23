@@ -1,5 +1,5 @@
-//! The PeerAPI of a device on a real TUN interface, and what depends on it: Taildrop, and DNS
-//! for peers.
+//! The PeerAPI of a device on a real TUN interface, and what depends on it: Taildrop, DNS for peers
+//! and Funnel.
 
 use core::{net::Ipv4Addr, time::Duration};
 use std::{
@@ -9,15 +9,18 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tailscale::{Config, Device};
+use tailscale::{Config, Device, ServeConfig, ServeTarget, netstack::TcpStream};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpListener,
     time::timeout,
 };
+use tokio_rustls::{TlsConnector, rustls};
+use ts_control::FunnelOptions;
 use ts_test_util::{in_new_netns, sh};
 
 use crate::{
+    control::read_head,
     nodes::{Net, round_trip, sees_peer},
     tun::{NAME, prints, tun_config},
     tun_dns::{query, serve_on_host, serve_on_tailnet},
@@ -166,9 +169,18 @@ async fn until_closed(peer: &Device, ip: IpAddr) {
     .await;
 }
 
-/// Rules that let `ports` through.
-fn filter(ports: Value) -> Value {
-    json!([{ "SrcIPs": ["*"], "DstPorts": [{ "IP": "*", "Ports": ports }] }])
+/// Rules that let `ports` through, and make `peer` a Funnel relay for `node`.
+fn filter(ports: Value, node: IpAddr, peer: IpAddr) -> Value {
+    json!([
+        { "SrcIPs": ["*"], "DstPorts": [{ "IP": "*", "Ports": ports }] },
+        {
+            "SrcIPs": [peer.to_string()],
+            "CapGrant": [{
+                "Dsts": [format!("{node}/32")],
+                "CapMap": { "https://tailscale.com/cap/ingress": null },
+            }],
+        },
+    ])
 }
 
 /// A network namespace with a neighbor on `lan0`, where the settings for the system resolver do not
@@ -208,6 +220,7 @@ async fn root_a_tun_device_serves_its_peerapi_to_peers_only() {
 
     taildrop(&net, &tun, &peer, ip).await;
     dns(&net, &peer, ip).await;
+    funnel(&net, &tun, &peer, ip, peer_ip).await;
 
     // Only the tunnel leads there. The neighbor reaches a program of the host at the same address.
     let host = TcpListener::bind((ip, HOST)).await.unwrap();
@@ -225,7 +238,7 @@ async fn root_a_tun_device_serves_its_peerapi_to_peers_only() {
     // The packet filter comes first, and so do the shields.
     assert!(is_open(&peer, ip).await);
     let others = json!({ "First": 0, "Last": PEERAPI - 1 });
-    net.control.set_filter(filter(others));
+    net.control.set_filter(filter(others, ip, peer_ip));
     until_closed(&peer, ip).await;
     net.control.set_filter(Value::Null);
     within("the PeerAPI to open again", async {
@@ -315,5 +328,72 @@ async fn dns(net: &Net, peer: &Device, ip: IpAddr) {
     }]);
     net.control.set_filter(tailnet);
     until_status(peer, ip, &doh("c.example.org"), " 403 ").await;
+    net.control.set_filter(Value::Null);
+}
+
+/// A public connection arrives by way of a relay, which is a peer with a capability.
+async fn funnel(net: &Net, tun: &Device, peer: &Device, ip: IpAddr, peer_ip: IpAddr) {
+    const PUBLIC: &str = "tun.example.ts.net";
+    let ports = "https://tailscale.com/cap/funnel-ports?ports=443";
+    let caps = json!({ "https": null, "funnel": null, ports: null });
+    net.control.set_caps("tun", caps);
+    let config = ServeConfig {
+        name: PUBLIC.to_owned(),
+        port: 443,
+        target: ServeTarget::Accept,
+    };
+    let cert = rcgen::generate_simple_self_signed([PUBLIC.to_owned()]).unwrap();
+    let (chain, key) = (cert.cert.pem(), cert.key_pair.serialize_pem());
+    let mut listener = within("a listener for public connections", async {
+        loop {
+            let key = ts_control::certified_key_from_pem(chain.as_bytes(), key.as_bytes());
+            let acceptor = ts_control::tls_acceptor(key.unwrap()).unwrap();
+            let public = FunnelOptions { funnel_only: true };
+            match tun.listen_funnel_with_tls(&config, public, acceptor).await {
+                Ok(listener) => break listener,
+                Err(ts_control::FunnelError::NotAllowed) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await;
+
+    let handoff = format!(
+        "POST /v0/ingress HTTP/1.1\r\nHost: peer\r\nTailscale-Ingress-Target: {PUBLIC}:443\r\n\
+         Tailscale-Ingress-Src: 203.0.113.9:5555\r\nContent-Length: 0\r\n\r\n"
+    );
+    until_status(peer, ip, handoff.as_bytes(), " 403 ").await;
+    let all = json!({ "First": 0, "Last": 65535 });
+    net.control.set_filter(filter(all, ip, peer_ip));
+    let relayed = within("the relay to be let in", async {
+        loop {
+            let mut stream: TcpStream = peer.tcp_connect((ip, PEERAPI).into()).await.unwrap();
+            stream.write_all(handoff.as_bytes()).await.unwrap();
+            if read_head(&mut stream).await.unwrap().contains(" 101 ") {
+                break stream;
+            }
+        }
+    })
+    .await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let client = rustls::ClientConfig::builder_with_provider(ring)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = PUBLIC.try_into().unwrap();
+    let (mut client, accepted) = within("a public connection", async {
+        let connector = TlsConnector::from(Arc::new(client));
+        tokio::join!(connector.connect(name, relayed), listener.recv())
+    })
+    .await;
+    let mut accepted = accepted.unwrap();
+    assert_eq!(accepted.src, "203.0.113.9:5555");
+    round_trip(client.as_mut().unwrap(), &mut accepted.stream, b"public").await;
     net.control.set_filter(Value::Null);
 }
