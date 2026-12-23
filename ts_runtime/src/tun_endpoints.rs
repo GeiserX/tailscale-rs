@@ -23,19 +23,28 @@ pub struct TunEndpoints(Arc<RwLock<Table>>);
 
 #[derive(Default)]
 struct Table {
-    /// The node's own addresses. A packet to any other address is never for an endpoint, not even
-    /// for one that is bound to all addresses: it can be for a subnet behind this node.
+    /// The addresses that the node has or had. A packet to any other address is never for an
+    /// endpoint, not even for one that is bound to all addresses: it can be for a subnet behind this
+    /// node.
     addresses: Vec<IpAddr>,
     /// How often each endpoint is open.
     open: BTreeMap<Endpoint, usize>,
 }
 
 impl TunEndpoints {
-    pub(crate) fn set_addresses(&self, addresses: Vec<IpAddr>) {
-        self.0
+    /// Take the packets to these addresses of the node too. An address stays after control assigns
+    /// another: the interface can still have it, and packets to it can still be on their way.
+    pub(crate) fn add_addresses(&self, new: impl IntoIterator<Item = IpAddr>) {
+        let addresses = &mut self
+            .0
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .addresses = addresses;
+            .addresses;
+        for address in new {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
     }
 
     pub(crate) fn change(&self, endpoint: Endpoint, change: EndpointChange) {
@@ -275,7 +284,7 @@ mod tests {
     impl Tun {
         fn new(open: &[Endpoint]) -> Self {
             let endpoints = TunEndpoints::default();
-            endpoints.set_addresses(vec![addr(OWN), addr(OWN_V6)]);
+            endpoints.add_addresses([addr(OWN), addr(OWN_V6)]);
             for &endpoint in open {
                 endpoints.change(endpoint, EndpointChange::Opened);
             }
@@ -348,9 +357,6 @@ mod tests {
             }
             assert!(!tun.takes(&to(PEER_V6, "fd7a:115c:a1e0::53")));
         }
-        // Without an address of its own the node takes nothing.
-        tun.to_netstack.endpoints.set_addresses(vec![]);
-        assert!(!tun.takes(&tcp((OWN, 80))));
     }
 
     /// The replies to a dial come back to the netstack. Another peer that uses the same local port

@@ -39,8 +39,8 @@ pub struct NetstackActor {
     _joinset: JoinSet<()>,
     channel: Channel,
 
-    /// In TUN mode, what the kernel leaves to this netstack.
-    tun: Option<TunEndpoints>,
+    /// Whether the kernel has the node's addresses, and this netstack only its sockets.
+    in_tun_mode: bool,
 
     /// Whether IPv6 is enabled on the tailnet overlay (captured from [`Env::tailnet_ipv6`] at
     /// spawn). Gates whether the node's IPv6 overlay address is assigned to the netstack. When
@@ -425,7 +425,8 @@ impl kameo::Actor for NetstackActor {
                 tx: netstack_down_tx,
             },
         ) = piped_with_addresses(config, Some(addresses.clone()));
-        if let Some(endpoints) = tun.clone() {
+        let in_tun_mode = tun.is_some();
+        if let Some(endpoints) = tun {
             netstack.observe_endpoints(move |endpoint, change| endpoints.change(endpoint, change));
         }
         let channel = netstack.command_channel();
@@ -474,7 +475,7 @@ impl kameo::Actor for NetstackActor {
             drop_addresses,
             _joinset: joinset,
             channel,
-            tun,
+            in_tun_mode,
             enable_ipv6,
         })
     }
@@ -503,7 +504,7 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
         tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address, self.enable_ipv6);
 
         let dial_sources = node_dial_sources(self_node, self.enable_ipv6);
-        let ips = if self.tun.is_some() {
+        let ips = if self.in_tun_mode {
             dial_sources.clone()
         } else {
             overlay_addresses(self_node, self.enable_ipv6)
@@ -515,14 +516,10 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         if let Err(e) = self
             .channel
-            .set_ips_with_dial_sources(ips, dial_sources.clone())
+            .set_ips_with_dial_sources(ips, dial_sources)
             .await
         {
             tracing::error!(error = %e, "setting netstack ips");
-            return;
-        }
-        if let Some(endpoints) = &self.tun {
-            endpoints.set_addresses(dial_sources);
         }
     }
 }
@@ -787,6 +784,7 @@ mod tests {
         env.tailnet_ipv6 = true;
         assert!(!env.enable_ipv6);
         let endpoints = TunEndpoints::default();
+        endpoints.add_addresses(super::node_dial_sources(&self_node(vec![]), true));
         let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
         let (up, mut to_peers) = OverlayToDataplane::for_test(env.datapath_activity.clone());
         let config = netstack::netcore::Config::default();

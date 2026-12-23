@@ -54,9 +54,10 @@ use crate::{
         ClientTransport, Decision, DnsQueryResult, DnsView, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, Queries,
         Query, RecursivePlan, check_response_size_and_set_tc, decide, truncated_response,
     },
+    netstack_actor::node_dial_sources,
     overlay_dialer::{OverlayDialer, TunDialer},
     peer_tracker::{MapInstalled, PeerState},
-    tun_endpoints::ToNetstack,
+    tun_endpoints::{ToNetstack, TunEndpoints},
 };
 
 /// The DNS service port.
@@ -101,6 +102,9 @@ pub struct TunActor {
     /// `Some` until the device is created on the first StateUpdate; `.take()`n into the down-pump
     /// task at that point so the device is built exactly once.
     overlay_from_dataplane: Option<(OverlayFromDataplane, ToNetstack)>,
+
+    /// Where the DOWN pump looks up which packets are for the sockets of this process.
+    endpoints: TunEndpoints,
 
     /// Reverses host route/DNS programming on drop. `Some` once the device is built and the host
     /// has been programmed; shares the actor's lifetime with the pump tasks in `joinset`.
@@ -2599,6 +2603,7 @@ impl kameo::Actor for TunActor {
             env,
             tun_config,
             overlay_to_dataplane: Some(overlay_to_dataplane),
+            endpoints: to_netstack.endpoints.clone(),
             overlay_from_dataplane: Some((overlay_from_dataplane, to_netstack)),
             host_guard: None,
             peers: None,
@@ -2753,6 +2758,10 @@ impl TunActor {
         // Keep self_node live on every update that carries one (e.g. key expiry / renewal).
         let new_self = map.as_ref().and_then(|map| map.node.as_ref());
         if let Some(node) = new_self {
+            // Here, and not where the netstack gets them: the DOWN pump starts below, and until it
+            // knows an address, the packets for it go to the kernel.
+            self.endpoints
+                .add_addresses(node_dial_sources(node, self.env.tailnet_ipv6));
             self.self_node = Some(Arc::new(node.clone()));
             self.arm_self_expiry(ctx.actor_ref().downgrade());
         }
@@ -7787,7 +7796,7 @@ mod tests {
 
         let own = Ipv4Addr::new(100, 64, 0, 1);
         let endpoints = crate::tun_endpoints::TunEndpoints::default();
-        endpoints.set_addresses(vec![own.into()]);
+        endpoints.add_addresses([own.into()]);
         let listener = Endpoint::TcpListener {
             addr: None,
             port: 80,
@@ -7955,7 +7964,7 @@ mod tests {
 
         let owns = ["100.64.0.1", "fd7a:115c:a1e0::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
         let endpoints = crate::tun_endpoints::TunEndpoints::default();
-        endpoints.set_addresses(owns.to_vec());
+        endpoints.add_addresses(owns);
         let socket = Endpoint::Udp {
             addr: None,
             port: 80,
@@ -8061,8 +8070,11 @@ mod tests {
         use ts_host_net::{HostDns, HostNet, HostNetError, HostRoutes};
 
         use super::{
-            super::{AttachHostForTest, ReconcileExplicitDnsForTest, TunActor, desired_host_dns},
-            MAGIC_DNS_IP, fixture_node,
+            super::{
+                AttachHostForTest, ReconcileExplicitDnsForTest, ToNetstack, TunActor, TunEndpoints,
+                desired_host_dns,
+            },
+            Ipv4Addr, Ipv6Addr, MAGIC_DNS_IP, fixture_node,
         };
         use crate::{
             MajorLinkChange,
@@ -8412,6 +8424,73 @@ mod tests {
             );
             assert!(declined.nameservers.is_empty());
             assert!(declined.match_domains.is_empty());
+        }
+
+        /// The sockets have their packets from the moment a map brings an address: when the map
+        /// builds the device, and when it changes the address. The netstack may still wait for it.
+        /// The old address stays, because the interface keeps it too.
+        #[tokio::test]
+        async fn the_sockets_take_an_address_with_the_map_that_brings_it() {
+            use netstack::netcore::{Endpoint, EndpointChange};
+
+            let endpoints = TunEndpoints::default();
+            let listener = Endpoint::TcpListener {
+                addr: None,
+                port: 80,
+            };
+            endpoints.change(listener, EndpointChange::Opened);
+            let (queue, _sockets) = tokio::sync::mpsc::unbounded_channel();
+            let pump = ToNetstack {
+                endpoints: endpoints.clone(),
+                queue: queue.clone(),
+            };
+            let v6 = |last: u8| Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, last.into());
+            let is_kernels = |last: u8| {
+                let mut packets = [Vec::new(), Vec::new()];
+                etherparse::PacketBuilder::ipv4([100, 64, 0, 200], [100, 64, 0, last], 64)
+                    .tcp(4000, 80, 1, 1024)
+                    .write(&mut packets[0], &[])
+                    .unwrap();
+                etherparse::PacketBuilder::ipv6(v6(200).octets(), v6(last).octets(), 64)
+                    .tcp(4000, 80, 1, 1024)
+                    .write(&mut packets[1], &[])
+                    .unwrap();
+                packets.map(|p| !pump.divert(vec![p.into()]).is_empty())
+            };
+            let node = |last: u8| {
+                let mut node = fixture_node();
+                node.tailnet_address.ipv4 = Ipv4Addr::new(100, 64, 0, last).into();
+                node.tailnet_address.ipv6 = v6(last).into();
+                node
+            };
+            let spawn = || {
+                let to_netstack = ToNetstack {
+                    endpoints: endpoints.clone(),
+                    queue: queue.clone(),
+                };
+                crate::peerapi::tests::spawn_tun(&Default::default(), None, to_netstack)
+            };
+
+            assert_eq!(is_kernels(1), [true; 2]);
+            // This device cannot be built, so the first map is the last one of this actor.
+            let (_guard, actor, _env) = spawn();
+            actor.ask(state_update(Some(node(1)), None)).await.unwrap();
+            assert_eq!(is_kernels(1), [false; 2]);
+
+            let (_guard, actor, _env) = spawn();
+            actor
+                .ask(AttachHostForTest {
+                    host: FakeHostNet::pair().0,
+                    if_name: "tun0".into(),
+                    self_node: node(1),
+                })
+                .await
+                .unwrap();
+            assert_eq!(is_kernels(2), [true; 2]);
+            actor.ask(state_update(Some(node(2)), None)).await.unwrap();
+            assert_eq!(is_kernels(2), [false; 2]);
+            assert_eq!(is_kernels(1), [false; 2]);
+            assert_eq!(is_kernels(3), [true; 2]);
         }
 
         // Go v1.106.0 ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,947.
