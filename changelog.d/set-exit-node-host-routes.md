@@ -7,6 +7,6 @@
   family goes around it. A `match` without a wildcard arm needs both. `ts_host_net::HostRoutes` has the
   new field `new_exit_node`. The new methods `HostNet::has_exit_routes` and
   `HostNet::restore_exit_routes` have defaults, so an own `HostNet` still builds.
-* **linux:** A node in TUN mode refuses a new exit node when the TUN interface has IPv6 but the kernel
-  has no IPv6 policy routing, because IPv6 traffic would go around the exit node. Disable IPv6 on the
+* **linux:** A node in TUN mode refuses a new exit node when the TUN interface has IPv6 and the kernel
+  has policy routing for IPv4 but not for IPv6, because IPv6 traffic would go around the exit node. Disable IPv6 on the
   interface to use the exit node for IPv4 only.
