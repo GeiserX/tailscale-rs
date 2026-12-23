@@ -1136,12 +1136,24 @@ impl RelayPaths {
                 .retain(|_, a| !(a.peer == *peer && a.server == old_server));
             return;
         }
+        self.keep_for_receiving(peer, old_server, now, idle);
+        self.cap_receive_only(peer);
+    }
+
+    /// Nothing is sent to `peer` through `server` any more, but the peer may still send through it.
+    /// So keep its attribution as receive-only, until it has been idle for `idle`.
+    fn keep_for_receiving(
+        &mut self,
+        peer: &DiscoPublicKey,
+        server: DiscoPublicKey,
+        now: Instant,
+        idle: Duration,
+    ) {
         for a in self.by_addr_vni.values_mut() {
-            if a.peer == *peer && a.server == old_server && a.receive_only.is_none() {
+            if a.peer == *peer && a.server == server && a.receive_only.is_none() {
                 a.receive_only = Some(ReceiveOnly::new(now, idle));
             }
         }
-        self.cap_receive_only(peer);
     }
 
     /// Keep at most [`MAX_RELAY_CANDIDATES`] receive-only relay servers for `peer`, dropping the
@@ -1209,13 +1221,19 @@ impl RelayPaths {
                 self.release_addrs(previous, old.endpoint.server_disco, new_server, now, idle);
             }
         } else {
-            if let Some(mut path) = old
-                && let Some(c) = &mut path.confirmed
-            {
-                c.trust_until = c.trust_until.min(now);
-                path.in_flight.clear();
-                self.by_peer.insert(*current, path);
-                moved = true;
+            if let Some(mut path) = old {
+                if let Some(c) = &mut path.confirmed {
+                    c.trust_until = c.trust_until.min(now);
+                    path.in_flight.clear();
+                    self.by_peer.insert(*current, path);
+                    moved = true;
+                } else {
+                    let (server, idle) = (
+                        path.endpoint.server_disco,
+                        path.endpoint.steady_state_lifetime,
+                    );
+                    self.keep_for_receiving(previous, server, now, idle);
+                }
             }
             if let Some(displaced) = displaced {
                 self.displaced.insert(*current, displaced);
@@ -2194,6 +2212,30 @@ mod tests {
             paths.wanting_ping(now, Duration::ZERO),
             vec![(new, (key(9), 7), relay)],
             "the kept address is pinged again at once"
+        );
+    }
+
+    /// A rebind ends the confirmation, and the key change then drops the path. Its attribution must
+    /// not stay for ever: no path and no expiry would be left to remove it.
+    #[test]
+    fn a_disco_key_change_bounds_the_attribution_of_an_unconfirmed_relay() {
+        let now = Instant::now();
+        let (old, new) = (key(2), key(3));
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(old, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        paths.set_confirmed_addrs(old, key(9), [relay], 7);
+        paths.invalidate_trust();
+        assert_eq!(paths.peer_for_addr(relay, 7, now), Some(old));
+
+        assert!(!paths.rekey(&old, &new, now));
+
+        assert!(paths.get(&new).is_none());
+        let idle = endpoint(1, 7, "192.0.2.10:41641").steady_state_lifetime;
+        assert_eq!(
+            paths.peer_for_addr(relay, 7, now + idle),
+            None,
+            "it expires"
         );
     }
 

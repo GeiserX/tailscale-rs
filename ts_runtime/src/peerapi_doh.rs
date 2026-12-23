@@ -99,8 +99,10 @@ use ts_dns_wire::{Rcode, decode_query, encode_response_with_query_flags};
 use ts_packetfilter::FilterExt;
 
 use crate::{
+    dns_forward_encrypted::plan_scheduled_upstreams,
     magic_dns::{
-        ClientTransport, Decision, DnsView, cap_doh_response, decide, encode_formerr_header,
+        ClientTransport, Decision, DnsView, cap_doh_response, decide, default_resolvers,
+        encode_formerr_header,
     },
     packetfilter::LiveFilterRx,
 };
@@ -668,9 +670,7 @@ fn server_decide(
             scheduled,
             query,
             servfail,
-            // The exit-node DNS proxy resolves recursively itself; it never re-delegates to its own
-            // exit node, so the client-side recursive flag is irrelevant here.
-            recursive: _,
+            recursive,
         }) => {
             // Recursive resolution to a real upstream. Gated behind the same anti-leak opt-in as
             // the TCP exit path: a node that hasn't opted into exit egress must NOT resolve a
@@ -685,6 +685,15 @@ fn server_decide(
             // host's LAN.
             let (upstreams, scheduled) = match host_resolver {
                 Some(resolver) => (vec![resolver], Vec::new()),
+                // This node's own names go to the DNS proxy of its exit node, so there is no
+                // upstream. This server resolves by itself: it takes the tailnet's resolvers.
+                None if recursive && scheduled.is_empty() => {
+                    let resolvers =
+                        default_resolvers(&view.cfg, false, view.exit_node_is_selected());
+                    let (scheduled, upstreams) =
+                        plan_scheduled_upstreams(Some(view), resolvers.unwrap_or_default());
+                    (upstreams, scheduled)
+                }
                 None => (upstreams, scheduled),
             };
             ServerDecision::Forward {
@@ -1146,6 +1155,30 @@ mod tests {
             ServerDecision::Reply(resp) => assert_eq!(rcode(&resp), 3, "tailnet name: NXDOMAIN"),
             ServerDecision::Forward { .. } => panic!("tailnet name must not forward"),
         }
+    }
+
+    /// A selected exit node that proxies DNS takes this node's own names. A peer that asks this node
+    /// still gets an answer from the tailnet's resolvers.
+    #[test]
+    fn an_exit_node_of_this_node_leaves_a_peer_the_tailnets_resolvers() {
+        let mut v = view(&[]);
+        v.exit_doh = Some("100.64.0.9:8080".parse().unwrap());
+        let q = query_for(0x9, &["example", "com"]);
+        match server_decide(&v, &q, true, None) {
+            ServerDecision::Forward {
+                upstreams,
+                scheduled,
+                ..
+            } => {
+                assert_eq!(upstreams, ["9.9.9.9:53".parse().unwrap()]);
+                assert!(!scheduled.is_empty());
+            }
+            ServerDecision::Reply(resp) => panic!("answered rcode {}", rcode(&resp)),
+        }
+        assert!(matches!(
+            server_decide(&v, &q, false, None),
+            ServerDecision::Reply(resp) if rcode(&resp) == 5
+        ));
     }
 
     /// The host resolver's reply to `query`: the query with QR set, and TC when `truncated`.

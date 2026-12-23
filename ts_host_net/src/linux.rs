@@ -34,7 +34,9 @@ use core::net::Ipv4Addr;
 use ipnet::IpNet;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-use crate::{HostNetError, HostRoutes, expand_all_routes, expand_best_effort, valid_if_name};
+#[cfg(any(target_os = "linux", test))]
+use crate::valid_if_name;
+use crate::{HostNetError, HostRoutes, expand_all_routes, expand_best_effort, valid_route_if_name};
 
 /// Family flag for `ip(8)` (Go v1.106.0 `wgengine/router/osrouter/router_linux.go:1344-1349`).
 fn dash_fam(net: &IpNet) -> &'static str {
@@ -360,7 +362,7 @@ impl InstalledRoutes {
         mut add: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
-        if !valid_if_name(if_name) {
+        if !valid_route_if_name(if_name, cfg!(windows)) {
             return Err(HostNetError::Route(format!(
                 "invalid interface name: {if_name:?}"
             )));

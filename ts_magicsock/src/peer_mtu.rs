@@ -21,9 +21,14 @@ pub(crate) const WIRE_MTUS: [u16; 6] = [1280, SAFE_WIRE_MTU, 1400, 1500, 8000, 9
 /// What a path is taken to carry when an unpadded ping confirmed it (Go `tstun.SafeWireMTU`).
 pub(crate) const SAFE_WIRE_MTU: u16 = 1360;
 
-/// The UDP payload that makes a packet to `to` exactly `mtu` bytes (Go `pktLenToPingSize`).
+/// The UDP payload that makes a packet to `to` exactly `mtu` bytes (Go `pktLenToPingSize`). A packet
+/// to an IPv4-mapped address is IPv4 on the wire.
 pub(crate) fn ping_len(mtu: u16, to: SocketAddr) -> usize {
-    let ip_header = if to.is_ipv6() { 40 } else { 20 };
+    let ip_header = if to.ip().to_canonical().is_ipv6() {
+        40
+    } else {
+        20
+    };
     usize::from(mtu) - ip_header - 8
 }
 
@@ -165,6 +170,19 @@ pub(crate) mod tests {
         assert_eq!(parse("False"), Some(false));
         assert_eq!(parse(""), None);
         assert_eq!(parse("yes"), None);
+    }
+
+    #[test]
+    fn the_header_is_that_of_the_packet_on_the_wire() {
+        for (to, payload) in [
+            ("192.0.2.1:1", 1472),
+            ("[::ffff:192.0.2.1]:1", 1472),
+            ("[2001:db8::1]:1", 1452),
+        ] {
+            let to = to.parse().unwrap();
+            assert_eq!(ping_len(1500, to), payload, "{to}");
+            assert_eq!(wire_len(payload, to), 1500, "{to}");
+        }
     }
 
     /// The kernel accepts the option on both socket kinds this crate binds, and then refuses a

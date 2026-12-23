@@ -1147,7 +1147,13 @@ async fn wait_to_dial(
 ) {
     tracing::trace!("waiting for packet activity or for this to become home derp");
     loop {
-        if network_up.borrow_and_update().up {
+        let link = *network_up.borrow_and_update();
+        if link.up {
+            // The network can be back before this runs. What was queued without it is still refused.
+            if let Some(back_at) = link.back_at {
+                from_dataplane.discard_queued_before(back_at);
+                disco_rx.discard_before(back_at);
+            }
             discard_expired(from_dataplane, disco_rx);
             from_dataplane.note_queued(redial.last_dial);
             if let Some(at) = from_dataplane.newest_queued().max(disco_rx.newest()) {
@@ -1478,6 +1484,7 @@ where
                     }
                     tracing::trace!(parent: &span, peer = %from_net.0, packets = from_net.1.len(), "packets to derp server");
 
+                    from_dataplane.note_sent(from_net.0, &from_net.1);
                     redial.wrote(at);
                     transport.send([from_net]).await?;
                 },
@@ -3899,6 +3906,7 @@ mod tests {
         link: watch::Sender<Link>,
         home: watch::Sender<bool>,
         disco: drop_oldest::Sender<NodePublicKey, Vec<u8>>,
+        activity: crate::dataplane::PeerActivity,
         _shutdown: watch::Sender<bool>,
         _tasks: JoinSet<()>,
     }
@@ -3946,7 +3954,7 @@ mod tests {
         let (link, link_rx) = watch::channel(Link::UP);
         let activity = crate::dataplane::PeerActivity::default();
         let (up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
-        let (down, received) = UnderlayToDataplane::for_test(activity);
+        let (down, received) = UnderlayToDataplane::for_test(activity.clone());
         let (disco, disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
         let (dial_tx, dials) = mpsc::unbounded_channel();
         let (closed, closes) = mpsc::unbounded_channel();
@@ -4030,6 +4038,7 @@ mod tests {
             link,
             home,
             disco,
+            activity,
             _shutdown: shutdown,
             _tasks: tasks,
         }
@@ -4215,6 +4224,31 @@ mod tests {
         }
     }
 
+    /// A packet that expired before it could be sent is not traffic with its peer. One that is sent
+    /// is.
+    #[tokio::test(start_paused = true)]
+    async fn only_what_is_sent_counts_as_traffic() {
+        let soon = Duration::from_secs(1);
+        let data = |region: &RedialRegion| {
+            let packet = PacketMut::from(&[4u8; 40][..]);
+            region.route.send((region.peer, vec![packet])).unwrap();
+        };
+        let region = redial_region(Dial::Slow(Duration::from_secs(90)));
+        data(&region);
+        let queued = tokio::time::timeout(soon, region.activity.next()).await;
+        assert_eq!(queued.unwrap(), [region.peer], "a peer that is dialed for");
+        let expired = tokio::time::timeout(Duration::from_secs(120), region.activity.next()).await;
+        assert!(expired.is_err(), "{expired:?}");
+
+        let region = redial_region(Dial::StaysUp);
+        for _ in 0..2 {
+            data(&region);
+            let sent = tokio::time::timeout(soon, region.activity.next()).await;
+            assert_eq!(sent.unwrap(), [region.peer]);
+            tokio::time::sleep(2 * soon).await;
+        }
+    }
+
     /// The same for a connection whose writes are stuck.
     #[tokio::test(start_paused = true)]
     async fn a_stuck_connection_does_not_send_what_expired_meanwhile() {
@@ -4251,6 +4285,16 @@ mod tests {
             region.queue(what(2));
             assert_eq!(region.dials_within(Duration::from_secs(1)).await.len(), 1);
             assert_eq!(region.sent(), [what(2)]);
+
+            // Also when the network is back before the task sees what was queued.
+            let mut region = redial_region(Dial::StaysUp);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            region.link.send_modify(|link| assert!(link.update(false)));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            region.queue(what(1));
+            region.link.send_modify(|link| assert!(link.update(true)));
+            let dials = region.dials_within(Duration::from_secs(30)).await;
+            assert!(dials.is_empty(), "{:?}: {} dials", what(1), dials.len());
 
             // Home is dialed as soon as the network is back.
             let mut region = redial_region(Dial::StaysUp);

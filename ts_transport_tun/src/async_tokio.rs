@@ -72,6 +72,10 @@ impl AsyncTunTransport {
     }
 }
 
+/// The smallest MTU a link with IPv6 can have (RFC 8200, section 5).
+#[cfg(windows)]
+const MIN_IPV6_MTU: u16 = 1280;
+
 /// Set the MTU and the address for the IP versions the adapter has. The user or a policy can turn
 /// each one off, and the builder of `tun-rs` fails then (Go v1.106.0
 /// `wgengine/router/osrouter/ifconfig_windows.go:301-319`).
@@ -82,7 +86,8 @@ fn configure(device: &AsyncDevice, mtu: u16, prefix: ipnet::IpNet) -> io::Result
     if v4 {
         device.set_mtu(mtu)?;
     }
-    if v6 {
+    // Windows refuses less for IPv6, which has no smaller link. IPv4 can still use the device.
+    if v6 && mtu >= MIN_IPV6_MTU {
         device.set_mtu_v6(mtu)?;
     }
     match prefix {

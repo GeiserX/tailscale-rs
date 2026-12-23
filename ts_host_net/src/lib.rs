@@ -555,6 +555,18 @@ pub(crate) fn valid_if_name(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Whether routes can be put on the interface `s`. Windows addresses the adapter by its LUID, so its
+/// name reaches no command line and can be any alias, such as `My Tailscale`. Elsewhere it is
+/// [`valid_if_name`].
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+pub(crate) fn valid_route_if_name(s: &str, windows: bool) -> bool {
+    if windows {
+        !s.is_empty()
+    } else {
+        valid_if_name(s)
+    }
+}
+
 /// Remove the host DNS settings that an earlier process of this crate left behind, for example
 /// after a crash. Call it before the new process uses DNS, as Go's tailscaled does (v1.106.0
 /// `cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager.go:834-855`).
@@ -964,6 +976,13 @@ mod tests {
         assert!(!valid_if_name("-i")); // option injection
         assert!(!valid_if_name("eth 0")); // space splits argv
         assert!(!valid_if_name("0123456789abcdef")); // 16 > IFNAMSIZ-1
+
+        for alias in ["My Tailscale", "tailscale-rs", "0123456789abcdef"] {
+            assert!(valid_route_if_name(alias, true), "{alias}");
+            assert!(!valid_route_if_name(alias, false), "{alias}");
+        }
+        assert!(!valid_route_if_name("", true));
+        assert!(valid_route_if_name("utun9", false));
     }
 
     #[test]
