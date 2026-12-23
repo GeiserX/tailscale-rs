@@ -261,7 +261,7 @@ async fn control_approves_or_rejects_a_held_login() {
     // Approved, after control sent the node on to a second question.
     let mut ssh = fixture.connect().await;
     let login = tokio::spawn(async move { (ssh.authenticate_none("visitor").await.unwrap(), ssh) });
-    let hold = within("the check", control.ssh_hold()).await;
+    let hold = within("the check", control.hold()).await;
     assert_eq!(
         hold.target,
         format!(
@@ -270,11 +270,11 @@ async fn control_approves_or_rejects_a_held_login() {
             from.id, to.id
         )
     );
-    assert_eq!(hold.node_key, to.key);
+    assert_eq!(hold.node_key, Some(to.key));
     assert!(!login.is_finished(), "let in before control decided");
     let next = json!({ "holdAndDelegate": "https://unused.example.com/machine/ssh/action/second" });
     hold.answer.send(next).unwrap();
-    let hold = within("the second check", control.ssh_hold()).await;
+    let hold = within("the second check", control.hold()).await;
     assert_eq!(hold.target, "/machine/ssh/action/second");
     assert!(!login.is_finished(), "let in before control decided");
     hold.answer.send(json!({ "accept": true })).unwrap();
@@ -285,7 +285,7 @@ async fn control_approves_or_rejects_a_held_login() {
     // Rejected.
     let mut ssh = fixture.connect().await;
     let login = tokio::spawn(async move { ssh.authenticate_none("visitor").await });
-    let hold = within("the check", control.ssh_hold()).await;
+    let hold = within("the check", control.hold()).await;
     hold.answer.send(json!({ "reject": true })).unwrap();
     let result = within("the refusal", login).await.unwrap();
     assert!(
@@ -322,7 +322,7 @@ async fn a_held_login_shows_the_message_first() {
         let result = ssh.authenticate_keyboard_interactive_respond(vec![]).await;
         (result.unwrap(), ssh)
     });
-    let hold = within("the check", control.ssh_hold()).await;
+    let hold = within("the check", control.hold()).await;
     assert!(!login.is_finished(), "let in before control decided");
     hold.answer.send(json!({ "accept": true })).unwrap();
     let (result, ssh) = within("the login", login).await.unwrap();
@@ -339,7 +339,7 @@ async fn a_client_that_leaves_ends_its_check() {
     let mut ssh = fixture.connect().await;
     let mut login = JoinSet::new();
     login.spawn(async move { ssh.authenticate_none("visitor").await });
-    let hold = within("the check", control.ssh_hold()).await;
+    let hold = within("the check", control.hold()).await;
     // Ends the client's connection with it.
     login.shutdown().await;
     let gone: Result<Infallible, _> = within("the end of the request", hold.dropped).await;
@@ -349,7 +349,7 @@ async fn a_client_that_leaves_ends_its_check() {
     // The server still serves the next client.
     let mut ssh = fixture.connect().await;
     let login = tokio::spawn(async move { ssh.authenticate_none("visitor").await });
-    let hold = within("the next check", control.ssh_hold()).await;
+    let hold = within("the next check", control.hold()).await;
     hold.answer.send(json!({ "accept": true })).unwrap();
     let result = within("the login", login).await.unwrap().unwrap();
     assert!(matches!(result, AuthResult::Success), "{result:?}");
@@ -593,7 +593,7 @@ async fn a_client_revoked_while_it_is_held_does_not_get_in() {
         fixture.set_policy(vec![rule("guest", check)]).await;
         let mut ssh = fixture.connect().await;
         let login = tokio::spawn(async move { ssh.authenticate_none("held").await });
-        let hold = within("the check", fixture.net.control.ssh_hold()).await;
+        let hold = within("the check", fixture.net.control.hold()).await;
         fixture.set_policy(rules).await;
         hold.answer.send(json!({ "accept": true })).unwrap();
         let result = within("the refusal", login).await.unwrap();

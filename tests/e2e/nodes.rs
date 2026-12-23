@@ -3,8 +3,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use serde_json::json;
 use tailscale::{
-    Config, Device, Error, LoginEvent, LoginFlags, RegistrationError, netstack::TcpStream,
+    Config, Device, Error, LoginEvent, LoginFlags, RegistrationError, WebClientError,
+    netstack::TcpStream,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -238,6 +240,41 @@ async fn a_node_without_control_is_not_online() {
     within("online", online(true)).await;
     net.control.go_away();
     within("offline", online(false)).await;
+}
+
+/// A web client request ends at control too, once its time is up or its caller is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_client_request_ends_with_its_caller() {
+    let net = Net::start().await;
+    let device = net.join("a").await;
+    device.self_node().await.unwrap();
+    let id = net.control.node("a").id;
+
+    let (init, (target, node_key)) = within("the login URL", async {
+        tokio::join!(device.web_client_init(7), async {
+            let hold = net.control.hold().await;
+            let answer = json!({ "ID": "s1", "URL": "https://login.example/a" });
+            hold.answer.send(answer).unwrap();
+            (hold.target, hold.node_key)
+        })
+    })
+    .await;
+    assert_eq!(init.unwrap().id, "s1");
+    assert_eq!(target, format!("/machine/webclient/init/7/to/{id}"));
+    assert_eq!(node_key, None);
+
+    let limit = core::time::Duration::from_millis(300);
+    let wait = device.web_client_wait(7, "s1", limit).await;
+    assert_eq!(wait.unwrap_err(), WebClientError::Timeout);
+    let hold = within("the wait", net.control.hold()).await;
+    assert_eq!(hold.target, format!("/machine/webclient/wait/7/to/{id}/s1"));
+    within("its end", hold.dropped).await.unwrap_err();
+
+    let hold = tokio::select! {
+        end = device.web_client_wait(7, "s1", core::time::Duration::ZERO) => panic!("{end:?}"),
+        hold = net.control.hold() => hold,
+    };
+    within("its end", hold.dropped).await.unwrap_err();
 }
 
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);

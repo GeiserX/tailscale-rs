@@ -216,6 +216,9 @@ pub use ts_control::{
 pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_control::{PingResult, PingType};
+/// The answer and the error of [`Device::web_client_init`] and [`Device::web_client_wait`].
+#[doc(inline)]
+pub use ts_control::{WebClientAuthResponse, WebClientError, WebClientInternalErrorKind};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// Persistent per-profile client audit log queue and disconnect policy (Go `ipn/auditlog/`).
 #[doc(inline)]
