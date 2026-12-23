@@ -136,6 +136,19 @@ impl Message<CurrentLogin> for ControlRunner {
     }
 }
 
+/// Reads the `NetInfo` this node sends.
+struct SentNetInfo;
+
+#[derive(kameo::Reply)]
+struct NetInfo(serde_json::Value);
+
+impl Message<SentNetInfo> for ControlRunner {
+    type Reply = NetInfo;
+    async fn handle(&mut self, _: SentNetInfo, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        NetInfo(self.client.net_info_for_test())
+    }
+}
+
 /// Replaces the runner's enforced Tailnet Lock authority for tests.
 struct SetTkaAuthority(Option<Arc<ts_tka::Authority>>);
 
@@ -1291,6 +1304,49 @@ async fn a_removal_during_a_held_map_withdraws_at_once() {
     rig.state(DeviceState::NodeRemoved).await;
     assert!(rig.down("a", 2).await);
     assert_eq!(rig.blocks().await, 1);
+}
+
+/// Control gets what the last netcheck report said about IPv6, also when no region answered, and
+/// which firewall this node uses, also when it was chosen after that report (Go `updateNetInfo`,
+/// `wgengine/magicsock/magicsock.go:1092-1097`).
+#[tokio::test]
+async fn control_gets_the_ipv6_facts_and_the_firewall_mode() {
+    let rig = Rig::start().await;
+    let measured = |ipv6| crate::derp_latency::DerpLatencyMeasurement {
+        measurement: Arc::default(),
+        ipv6,
+    };
+    let sent = async || rig.runner.ask(SentNetInfo).await.unwrap().0;
+    let facts = |working, os_has| Some(ts_control::Ipv6Facts { working, os_has });
+
+    rig.runner
+        .ask(measured(facts(Some(true), true)))
+        .await
+        .unwrap();
+    let info = sent().await;
+    assert_eq!(info["WorkingIPv6"], true);
+    assert_eq!(info["OSHasIPv6"], true);
+    assert_eq!(info["FirewallMode"].as_str().unwrap_or_default(), "");
+
+    // A measurement without a report says nothing new.
+    rig.runner.ask(measured(None)).await.unwrap();
+    assert_eq!(sent().await["WorkingIPv6"], true);
+    rig.runner.ask(measured(facts(None, false))).await.unwrap();
+    let info = sent().await;
+    assert!(info["WorkingIPv6"].is_null());
+    assert_eq!(info["OSHasIPv6"], false);
+
+    for mode in ["ipt-default", "nft-inuse"] {
+        rig.env.firewall_mode.send_replace(mode);
+        let told = async {
+            while sent().await["FirewallMode"] != mode {
+                tokio::task::yield_now().await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        told.unwrap_or_else(|_| panic!("{mode} never reached control"));
+    }
+    assert_eq!(sent().await["OSHasIPv6"], false);
 }
 
 /// Go `setNetMapLocked` gives health the messages of every netmap, and none when a logout drops the

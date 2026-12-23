@@ -17,19 +17,34 @@ enum Backend {
 }
 
 // Go util/linuxfw/detector.go:34-75,106-158. In auto, prefer the only
-// backend with rules, then nft on a tie. None means a failed probe.
-fn choose(mode: &str, missing: bool, ipt: Option<bool>, nft: Option<bool>) -> Backend {
+// backend with rules, then nft on a tie. None means a failed probe. With the backend comes the
+// name that Go gives to the choice and its reason (`hostinfo.SetFirewallMode`).
+fn choose(
+    mode: &str,
+    missing: bool,
+    ipt: Option<bool>,
+    nft: Option<bool>,
+) -> (Backend, &'static str) {
     match mode {
-        "nftables" => Backend::Nft,
-        "" if missing => Backend::Nft,
-        "auto" if nft == Some(true) || (nft.is_some() && ipt != Some(true)) => Backend::Nft,
-        _ => Backend::Ipt,
+        "nftables" => (Backend::Nft, "nft-forced"),
+        "" if missing => (Backend::Nft, "nft-forced"),
+        "iptables" => (Backend::Ipt, "ipt-forced"),
+        "auto" => match (ipt, nft) {
+            (Some(false) | None, Some(true)) => (Backend::Nft, "nft-inuse"),
+            (Some(true), Some(false) | None) => (Backend::Ipt, "ipt-inuse"),
+            (_, Some(_)) => (Backend::Nft, "nft"),
+            (Some(false), None) => (Backend::Ipt, "ipt"),
+            (None, None) => (Backend::Ipt, "ipt-fb"),
+        },
+        _ => (Backend::Ipt, "ipt-default"),
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Driver {
     backend: Backend,
+    /// The choice of `backend` as Go reports it to control.
+    mode: &'static str,
     v6_filter: bool,
     v6_nat: bool,
 }
@@ -451,6 +466,9 @@ fn other_stores(used: Option<Backend>, iptables_is_nft: bool) -> Vec<Backend> {
 pub(crate) struct Firewall {
     #[cfg(target_os = "linux")]
     driver: Option<Driver>,
+    /// The mode of the last `driver`. It outlives one that `restore` forgets.
+    #[cfg(target_os = "linux")]
+    mode: &'static str,
     installed: Vec<Table>,
     /// Whether the rules an earlier process left have been replaced or removed. Until then every
     /// table is visited, not only the ones this process knows.
@@ -458,6 +476,12 @@ pub(crate) struct Firewall {
 }
 
 impl Firewall {
+    /// Which firewall was chosen and why, empty before it was needed (Go `hostinfo.FirewallMode`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mode(&self) -> &'static str {
+        self.mode
+    }
+
     /// Whether none of our rules are left.
     #[cfg(target_os = "linux")]
     pub(crate) fn is_empty(&self) -> bool {
@@ -533,12 +557,17 @@ mod system {
     // Go util/linuxfw/iptables.go:45-82,89-151 and version/distro/distro.go:75-125.
     fn detect() -> Driver {
         let mode = std::env::var("TS_DEBUG_FIREWALL_MODE").unwrap_or_default();
-        let nft_only = Path::new("/gokrazy").is_dir()
-            || (cfg!(target_arch = "arm")
+        let jetkvm = || {
+            cfg!(target_arch = "arm")
                 && std::fs::read_to_string("/sys/firmware/devicetree/base/model")
-                    .is_ok_and(|s| s.trim_matches(['\0', '\r', '\n', '\t', ' ']) == "JetKVM"));
-        let backend = if nft_only || mode == "nftables" {
-            Backend::Nft
+                    .is_ok_and(|s| s.trim_matches(['\0', '\r', '\n', '\t', ' ']) == "JetKVM")
+        };
+        let (backend, mode) = if Path::new("/gokrazy").is_dir() {
+            (Backend::Nft, "nft-gokrazy")
+        } else if jetkvm() {
+            (Backend::Nft, "nft-jetkvm")
+        } else if mode == "nftables" {
+            choose(&mode, false, None, None)
         } else {
             let probe = |bin: &str| Command::new(bin).arg("-S").output();
             let v4 = probe("iptables");
@@ -578,6 +607,7 @@ mod system {
         let v6_filter = available("filter");
         Driver {
             backend,
+            mode,
             v6_filter,
             v6_nat: v6_filter && available("nat"),
         }
@@ -690,6 +720,7 @@ mod system {
                 return Ok(());
             }
             let mut driver = *self.driver.get_or_insert_with(detect);
+            self.mode = driver.mode;
             driver.v6_filter &= v6;
             let tables = driver.tables(routes)?;
             let enabling = routes.netfilter.mode == NetfilterMode::On
@@ -755,12 +786,18 @@ mod tests {
         // `swept` and equal tables keep this from running a command.
         let mut firewall = Firewall {
             driver: Some(NFT),
+            mode: NFT.mode,
             swept: true,
             ..Firewall::default()
         };
         let mut with_rules = firewall.clone();
         firewall.restore(&Firewall::default());
         assert_eq!(firewall.driver, None);
+        assert_eq!(
+            firewall.mode(),
+            NFT.mode,
+            "control still hears the last one"
+        );
 
         with_rules.installed = vec![Table {
             family: Family::V4,
@@ -776,6 +813,7 @@ mod tests {
 
     const IPT: Driver = Driver {
         backend: Backend::Ipt,
+        mode: "ipt-default",
         v6_filter: true,
         v6_nat: true,
     };
@@ -1141,17 +1179,27 @@ mod tests {
     #[test]
     fn detection_matches_go() {
         use Backend::*;
-        assert_eq!(choose("", false, None, None), Ipt);
-        assert_eq!(choose("", true, None, None), Nft);
-        assert_eq!(choose("iptables", true, None, Some(true)), Ipt);
-        assert_eq!(choose("nftables", false, Some(true), None), Nft);
+        assert_eq!(choose("", false, None, None), (Ipt, "ipt-default"));
+        assert_eq!(choose("other", false, None, None), (Ipt, "ipt-default"));
+        assert_eq!(choose("", true, None, None), (Nft, "nft-forced"));
+        assert_eq!(
+            choose("iptables", true, None, Some(true)),
+            (Ipt, "ipt-forced")
+        );
+        assert_eq!(
+            choose("nftables", false, Some(true), None),
+            (Nft, "nft-forced")
+        );
         for (ipt, nft, expected) in [
-            (None, None, Ipt),
-            (Some(true), Some(false), Ipt),
-            (Some(true), Some(true), Nft),
-            (Some(false), Some(false), Nft),
-            (None, Some(true), Nft),
-            (Some(false), None, Ipt),
+            (None, None, (Ipt, "ipt-fb")),
+            (Some(true), None, (Ipt, "ipt-inuse")),
+            (Some(true), Some(false), (Ipt, "ipt-inuse")),
+            (Some(true), Some(true), (Nft, "nft")),
+            (Some(false), Some(false), (Nft, "nft")),
+            (None, Some(false), (Nft, "nft")),
+            (None, Some(true), (Nft, "nft-inuse")),
+            (Some(false), Some(true), (Nft, "nft-inuse")),
+            (Some(false), None, (Ipt, "ipt")),
         ] {
             assert_eq!(choose("auto", false, ipt, nft), expected);
         }
