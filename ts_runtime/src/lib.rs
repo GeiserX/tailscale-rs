@@ -4592,6 +4592,7 @@ mod tests {
                     .parse()
                     .unwrap(),
                 netmap_cache_dir: Some(dir),
+                disable_port_mapper: true,
                 ..Default::default()
             };
             Runtime::spawn(config, None, ts_keys::NodeState::generate())

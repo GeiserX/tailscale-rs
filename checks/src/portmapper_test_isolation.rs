@@ -100,8 +100,7 @@ fn runtime_problems(name: &str, contents: &str) -> Vec<String> {
 
 /// The `cfg(test)` lookup stub must stay in place.
 fn stub_problems(portmap: &str) -> Vec<String> {
-    if portmap.contains("cfg.lookup = Arc::new(tests::NeverLookup)") && portmap.contains("panic!(")
-    {
+    if portmap.contains("cfg.lookup = Arc::new(tests::NeverLookup") && portmap.contains("panic!(") {
         Vec::new()
     } else {
         vec![

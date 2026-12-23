@@ -58,11 +58,11 @@ pub(crate) fn system_client(options: &ts_control::PortMapperOptions) -> Arc<dyn 
     cfg.advertise_nonpublic_external = options.advertise_nonpublic_external;
     #[cfg(test)]
     {
-        cfg.lookup = Arc::new(tests::NeverLookup);
+        let used = tests::USED.with(Clone::clone);
+        used.clients.fetch_add(1, Ordering::SeqCst);
+        cfg.lookup = Arc::new(tests::NeverLookup(used));
     }
     tracing::debug!("port mapper client built");
-    #[cfg(test)]
-    tests::CLIENTS_BUILT.fetch_add(1, Ordering::SeqCst);
     let (client, _rx) = ts_portmapper::Client::new(cfg);
     Arc::new(client)
 }
@@ -337,17 +337,26 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Clients built by [`system_client`] in this test binary.
-    pub(crate) static CLIENTS_BUILT: AtomicUsize = AtomicUsize::new(0);
-    /// Lookups attempted through [`NeverLookup`].
-    pub(crate) static NEVER_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    /// How often a test got as far as the real port mapper.
+    #[derive(Clone, Default)]
+    pub(crate) struct Used {
+        /// Clients built by [`system_client`].
+        pub(crate) clients: Arc<AtomicUsize>,
+        /// Lookups attempted through [`NeverLookup`], on whatever thread.
+        lookups: Arc<AtomicUsize>,
+    }
+
+    thread_local! {
+        /// Each test has a thread of its own, so the clients of the tests beside it do not count.
+        pub(crate) static USED: Used = Used::default();
+    }
 
     /// The lookup `system_client` gets in this crate's tests: counting, then panicking.
-    pub(crate) struct NeverLookup;
+    pub(crate) struct NeverLookup(pub(crate) Used);
 
     impl GatewayLookup for NeverLookup {
         fn lookup(&self) -> Result<Option<Gateway>, LookupError> {
-            NEVER_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            self.0.lookups.fetch_add(1, Ordering::SeqCst);
             panic!("a ts_runtime test reached the real gateway lookup");
         }
     }
@@ -1041,13 +1050,14 @@ pub(crate) mod tests {
     /// harness as a dev-dependency.)
     #[tokio::test]
     async fn shared_test_config_never_builds_a_client() {
-        let built = CLIENTS_BUILT.load(Ordering::SeqCst);
-        let lookups = NEVER_LOOKUPS.load(Ordering::SeqCst);
+        let used = USED.with(Clone::clone);
+        let built = used.clients.load(Ordering::SeqCst);
+        let lookups = used.lookups.load(Ordering::SeqCst);
         let s = stack(None).await;
         assert!(s.direct.ask(PortmapClient).await.unwrap().is_none());
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(CLIENTS_BUILT.load(Ordering::SeqCst), built, "no client");
-        assert_eq!(NEVER_LOOKUPS.load(Ordering::SeqCst), lookups, "no lookup");
+        assert_eq!(used.clients.load(Ordering::SeqCst), built, "no client");
+        assert_eq!(used.lookups.load(Ordering::SeqCst), lookups, "no lookup");
 
         // The library default is on: a config that does not disable it builds the (stubbed)
         // client, whose first lookup hits the panicking stub, never the routing table.
@@ -1058,10 +1068,10 @@ pub(crate) mod tests {
         .await;
         assert!(s.direct.ask(PortmapClient).await.unwrap().is_some());
         until("stub lookup", || {
-            NEVER_LOOKUPS.load(Ordering::SeqCst) > lookups
+            used.lookups.load(Ordering::SeqCst) > lookups
         })
         .await;
-        assert_eq!(CLIENTS_BUILT.load(Ordering::SeqCst), built + 1);
+        assert_eq!(used.clients.load(Ordering::SeqCst), built + 1);
     }
 
     /// `disable_port_mapper` and `TS_DISABLE_PORTMAPPER` (read through
