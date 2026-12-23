@@ -116,11 +116,13 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   local programs. The other way round, the program reaches its own listeners at that address, but
   not a program of the host.
 - **No fragments.** A packet that a peer sends in fragments, such as a UDP datagram that is larger
-  than the MTU, does not arrive at a socket of the program. The node drops it. It does not reach a
-  program of the host on the same port either.
+  than the MTU, does not arrive at a socket of the program. The node drops its first fragment, so a
+  program of the host on the same port does not get the packet either. The exception is a packet
+  whose first fragment arrived before the program opened its socket: the host can still complete it.
 - **The PeerAPI, for peers only.** With `peerapi_port` set, peers reach the node's PeerAPI for
   Taildrop, exit-node DNS and Funnel. It has no socket on the host, so nothing on the physical network
-  reaches it. The packet filter must allow the port, as in netstack mode. A program of the host that
+  reaches it. The node advertises it at its tailnet IPv4 address, and it also answers at the IPv6
+  one. The packet filter must allow the port, as in netstack mode. A program of the host that
   listens on the same port is hidden from peers for as long as the node runs.
 - **Public Funnel connections need the PeerAPI.** Without `peerapi_port`, `listen_funnel` serves only
   the connections of peers, and `funnel_only` returns an error.

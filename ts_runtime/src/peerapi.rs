@@ -15,9 +15,11 @@
 //!   [`crate::funnel`]); `404` when no funnel listener is active.
 //! - anything else → `404`.
 //!
-//! ## Anti-leak / IPv4-only
+//! ## Anti-leak
 //!
-//! The listener binds the overlay IPv4 only (`0.0.0.0:port` on the netstack — never a host socket),
+//! The listener binds `0.0.0.0:port` on the netstack, never a host socket. The netstack takes that
+//! for every address of the node, so its tailnet IPv6 address answers too, although only IPv4 is
+//! advertised. The packet filter and the gates below apply to both families. This holds
 //! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server drops the
 //! flow (fail-closed, [`MAX_INFLIGHT`]); a slow request is timed out ([`REQUEST_TIMEOUT`]).
 //!
@@ -1222,7 +1224,7 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use kameo::actor::Spawn;
     use netstack::HasChannel;
@@ -2580,6 +2582,44 @@ pub(crate) mod tests {
         );
         assert_eq!(gate_ingress(&v, &[], mapped), GateDecision::Deny);
         assert_eq!(gate_ingress(&v, &grants, mapped), GateDecision::Allow);
+    }
+
+    /// The wildcard is one for both families.
+    #[tokio::test]
+    async fn the_listener_answers_at_every_address_of_the_node() {
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = tokio::task::JoinSet::new();
+        stacks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        stacks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        let ips = |last: u8| -> [IpAddr; 2] {
+            [
+                Ipv4Addr::new(100, 64, 0, last).into(),
+                Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, last.into()).into(),
+            ]
+        };
+        srv.set_ips(ips(1)).await.unwrap();
+        cli.set_ips(ips(9)).await.unwrap();
+        let listener = bind(&srv, 4242).await.unwrap();
+        for (from, to) in ips(9).into_iter().zip(ips(1)) {
+            let both = async {
+                tokio::join!(
+                    listener.accept(),
+                    cli.tcp_connect((from, 40000).into(), (to, 4242).into())
+                )
+            };
+            let (accepted, dialed) = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("a connection");
+            assert_eq!(accepted.unwrap().local_addr().ip(), to);
+            dialed.unwrap();
+        }
     }
 
     /// Each hand-off goes to the listener of the port the public client hit. A port without one

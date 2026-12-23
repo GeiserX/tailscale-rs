@@ -197,6 +197,9 @@ pub struct Config {
     /// not reach a program of the host that listens on the same port. Programs on this machine do
     /// not reach the peerAPI at the node's own address.
     ///
+    /// The peerAPI also answers at the node's tailnet IPv6 address, if it has one, but is only
+    /// advertised for IPv4. The packet filter and the checks of each request are the same there.
+    ///
     /// With a port set, the node advertises the `peerapi4` and
     /// `peerapi-dns-proxy` services. Go clients using this node as their exit node then send all
     /// their DNS to its peerAPI DoH endpoint (`/dns-query`); they assume any node of this
