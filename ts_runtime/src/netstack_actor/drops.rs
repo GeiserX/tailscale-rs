@@ -1,6 +1,6 @@
-//! Attribute a full output queue without changing where packets are sent.
-//! Go v1.106.0 routes before admission (wgengine/netstack/netstack.go:1068-1082,
-//! 1190-1218,1258-1275). Our pipes are per stack, so inspect only refused packets.
+//! Where a packet of a netstack goes. Go v1.106.0 routes before admission
+//! (wgengine/netstack/netstack.go:1068-1082,1190-1218,1258-1275). Our pipes are per stack, so a
+//! packet is routed after it, and a refused one only to count it.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -13,10 +13,34 @@ use ts_metrics::Metric;
 const SERVICE_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100));
 const SERVICE_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53));
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Addresses {
     pub local: Vec<IpAddr>,
     pub vip: Vec<IpAddr>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Queue {
+    WireGuard,
+    Host,
+    Loopback,
+}
+
+impl Addresses {
+    /// `None` for what is not an IP packet.
+    pub(super) fn queue_for(&self, packet: &[u8]) -> Option<Queue> {
+        let (src, dst) = endpoints(packet)?;
+        let local = self.local.contains(&dst);
+        Some(
+            if matches!(src, SERVICE_V4 | SERVICE_V6) || (local && self.vip.contains(&src)) {
+                Queue::Host
+            } else if local {
+                Queue::Loopback
+            } else {
+                Queue::WireGuard
+            },
+        )
+    }
 }
 
 pub(super) struct Counters {
@@ -46,17 +70,14 @@ impl Counters {
     // Only WireGuard-bound drops contribute to the user metric (link_endpoint.go:408-419,
     // netstack.go:472-478). An unrecognised frame still counts in the aggregate.
     pub(super) fn record(&self, packet: &[u8], addresses: &Addresses) {
-        let Some((src, dst)) = endpoints(packet) else {
-            return;
-        };
-        let local = addresses.local.contains(&dst);
-        if matches!(src, SERVICE_V4 | SERVICE_V6) || (local && addresses.vip.contains(&src)) {
-            self.host.inc();
-        } else if local {
-            self.loopback.inc();
-        } else {
-            self.wireguard.inc();
-            self.peer_drops.inc();
+        match addresses.queue_for(packet) {
+            None => {}
+            Some(Queue::Host) => self.host.inc(),
+            Some(Queue::Loopback) => self.loopback.inc(),
+            Some(Queue::WireGuard) => {
+                self.wireguard.inc();
+                self.peer_drops.inc();
+            }
         }
     }
 }
