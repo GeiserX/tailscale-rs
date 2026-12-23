@@ -743,7 +743,18 @@ pub(crate) mod tests {
             let mut node =
                 crate::peer_tracker::tka_tests::peer_node("peer", key.to_bytes(), vec![]);
             node.id = octet.into();
-            let peer = db.upsert(&node);
+            self.set_row(old, db, &node, octet).await
+        }
+
+        /// [`set_peer`](Self::set_peer) with the whole row.
+        async fn set_row(
+            &self,
+            old: Option<PeerId>,
+            db: &mut crate::peer_tracker::PeerDb,
+            node: &ts_control::Node,
+            octet: u8,
+        ) -> PeerId {
+            let peer = db.upsert(node);
             let mut deletions = std::collections::HashSet::new();
             deletions.extend(old.filter(|old| *old != peer));
             let state = crate::peer_tracker::PeerState {
@@ -961,6 +972,49 @@ pub(crate) mod tests {
             a.delivered(Duration::from_secs(10)).await.as_deref(),
             Some(&b"the old address"[..])
         );
+    }
+
+    /// A peer outside tailnet lock never meets a filter that lets it in, also when the filter of the
+    /// map that brings it has not come yet: here it never comes, and the old one accepts everything.
+    /// B's datagram is dropped while A's row for it has the mark. Its answer to A gets in.
+    #[tokio::test]
+    async fn a_peer_outside_the_lock_gets_nothing_from_the_filter_before_it() {
+        let a_env = crate::peer_tracker::tka_tests::test_env();
+        let b_env = crate::peer_tracker::tka_tests::test_env();
+        let (a_key, b_key) = (a_env.keys.node_keys.public, b_env.keys.node_keys.public);
+        let mut a = Node::new(DataplaneActor::spawn(a_env.clone())).await;
+        let mut b = Node::new(DataplaneActor::spawn(b_env.clone())).await;
+        a.connect(b.udp.local_addr().unwrap());
+        b.connect(a.udp.local_addr().unwrap());
+        let (mut a_db, mut b_db) = (Default::default(), Default::default());
+        a.accept_to(1).await;
+        b.accept_to(2).await;
+        let mut row = crate::peer_tracker::tka_tests::peer_node("b", b_key.to_bytes(), vec![]);
+        row.id = 2;
+        row.unsigned_peer_api_only = true;
+        a.set_row(None, &mut a_db, &row, 2).await;
+        b.set_peer(None, &mut b_db, a_key, 1).await;
+
+        let wait = Duration::from_secs(10);
+        let (a_ip, b_ip) = ([100, 64, 0, 1], [100, 64, 0, 2]);
+        let ask = vec![udp(a_ip, b_ip, b"question")];
+        a.overlay.send_async(ask).await.unwrap();
+        assert_eq!(b.delivered(wait).await.as_deref(), Some(&b"question"[..]));
+
+        // They arrive in this order.
+        let mut answer = udp(b_ip, a_ip, b"answer");
+        answer[20..24].rotate_left(2);
+        b.overlay
+            .send_async(vec![udp(b_ip, a_ip, b"unasked"), answer])
+            .await
+            .unwrap();
+        assert_eq!(a.delivered(wait).await.as_deref(), Some(&b"answer"[..]));
+
+        row.unsigned_peer_api_only = false;
+        a.set_row(None, &mut a_db, &row, 2).await;
+        let unasked = vec![udp(b_ip, a_ip, b"unasked")];
+        b.overlay.send_async(unasked).await.unwrap();
+        assert_eq!(a.delivered(wait).await.as_deref(), Some(&b"unasked"[..]));
     }
 
     /// A withdrawn tunnel carries nothing in either direction, and recovery restores both. B's
