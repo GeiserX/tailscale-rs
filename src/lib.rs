@@ -1944,8 +1944,14 @@ impl Device {
     ///
     /// # Errors
     ///
-    /// In TUN mode on Windows a selector fails with
-    /// [`ConfigError::ExitNodeUnsupported`].
+    /// In TUN mode, selecting an exit node verifies that exit routes are installed in the host
+    /// before returning `Ok`. If the host refuses to install them (and no exit routes are already
+    /// in place), the previous selection is restored and this returns
+    /// [`InternalErrorKind::HostRoutesFailed`](crate::InternalErrorKind::HostRoutesFailed). While
+    /// the tunnel is withdrawn (for example, after the node key expires), selecting an exit node
+    /// stores the preference and returns `Ok` with no exit routes installed until the tunnel
+    /// recovers. Clearing an exit node (`None`) returns `Ok` even if the host keeps old routes;
+    /// check [`Device::status`](Self::status) health warnings for route cleanup failures.
     pub async fn set_exit_node(&self, exit_node: Option<ExitNodeSelector>) -> Result<(), Error> {
         self.runtime
             .set_exit_node(exit_node)
@@ -2012,10 +2018,6 @@ impl Device {
     /// Only NEW flows are affected; in-flight connections are not torn down. In TUN transport mode the
     /// netstack data path honors the toggle immediately, but the host routing table is not re-steered
     /// until the device is rebuilt.
-    ///
-    /// # Errors
-    ///
-    /// In TUN mode on Windows `true` fails with [`ConfigError::AcceptRoutesUnsupported`].
     pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
         self.runtime
             .set_accept_routes(accept)
