@@ -223,20 +223,20 @@ async fn handle_c2n_remote_api(
         tracing::debug!("refusing c2n remote-config request: pref not enabled by local machine");
         return C2N_REMOTE_CONFIG_DISABLED.to_string();
     }
-    let path = &*c2n::url_path(request).unwrap_or_default();
-    if !path.starts_with(C2N_PREFIX_REMOTE_API) {
+    let path = &*c2n::url_path_bytes(request).unwrap_or_default();
+    if !path.starts_with(C2N_PREFIX_REMOTE_API.as_bytes()) {
         tracing::debug!(
-            c2n_request_path = path,
+            c2n_request_path = request.uri().path(),
             "remote-config path outside the c2n prefix"
         );
         return C2N_REMOTE_API_BAD_PATH.to_string();
     }
     let Some(local_api_path) = path
-        .strip_prefix(C2N_REMOTE_API_STRIP)
-        .filter(|stripped| stripped.starts_with(C2N_LOCAL_API_PREFIX))
+        .strip_prefix(C2N_REMOTE_API_STRIP.as_bytes())
+        .filter(|stripped| stripped.starts_with(C2N_LOCAL_API_PREFIX.as_bytes()))
     else {
         tracing::debug!(
-            c2n_request_path = path,
+            c2n_request_path = request.uri().path(),
             "remote-config path is not a LocalAPI path"
         );
         return C2N_REMOTE_API_BAD_PATH.to_string();
@@ -772,6 +772,7 @@ mod tests {
         for line in [
             "GET /remoteapi/localapi/v0/%73tatus?a=%62",
             "GET /%72emoteapi%2Flocalapi/v0/a+b%3Fc%2541%20%C3%A9",
+            "GET /remoteapi/localapi/v0/files/%FF",
         ] {
             assert!(answer(line).await.starts_with("HTTP/1.1 200 OK"), "{line}");
         }
@@ -781,7 +782,8 @@ mod tests {
             targets,
             [
                 "/localapi/v0/status?a=%62",
-                "/localapi/v0/a+b%3Fc%2541%20%C3%A9"
+                "/localapi/v0/a+b%3Fc%2541%20%C3%A9",
+                "/localapi/v0/files/%FF"
             ],
             "the target stays escaped, so an escaped `?` starts no query"
         );

@@ -607,7 +607,10 @@ fn parse_dns_answers(buf: &[u8]) -> Result<ParsedDnsAnswers, ObserveError> {
         match rtype {
             // CNAME = 5
             5 => {
-                let (target, _) = read_dns_name(buf, rdata_start)?;
+                let (target, end) = read_dns_name(buf, rdata_start)?;
+                if end != rdata_end {
+                    return Err(ObserveError::Malformed);
+                }
                 if !target.is_empty() {
                     cname_chain.insert(target, owner);
                 }
@@ -1147,6 +1150,47 @@ pub(crate) mod tests {
         assert_eq!(ask(&[1, 3, 4], Duration::from_secs(1)), 2);
         assert_eq!(ask(&[1, 5], REFUSED_LOG_PERIOD), 0);
         assert_eq!(ac.routes(&[]), learned(&[1]));
+    }
+
+    /// A CNAME whose name does not fill its record exactly is malformed: read past the end, it would
+    /// take the next record's owner as its target.
+    #[test]
+    fn a_cname_has_to_fill_its_record() {
+        let ac = connector(&["app.example"], &[]);
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let owner = encode_name("app.example").len();
+        let name = encode_name("edge.example").len();
+        let good = build_dns_response(
+            "app.example",
+            &[
+                TestRr::Cname("app.example", "edge.example"),
+                TestRr::A("edge.example", ip),
+            ],
+        );
+        // The header, the question, then the CNAME's owner, type, class and TTL.
+        let len_at = 12 + owner + 4 + owner + 8;
+        assert_eq!(good[len_at..len_at + 2], (name as u16).to_be_bytes());
+        // An empty CNAME: the owner of the A record follows it.
+        let mut empty = good.clone();
+        empty[len_at..len_at + 2].fill(0);
+        empty.drain(len_at + 2..len_at + 2 + name);
+        // One byte more than the name.
+        let mut long = good.clone();
+        long[len_at + 1] += 1;
+        long.insert(len_at + 2 + name, 0);
+        for bad in [&empty, &long] {
+            assert_eq!(
+                ac.observe_dns_response(ac.generation(), bad),
+                Err(ObserveError::Malformed)
+            );
+        }
+        // Compressed, the target is a pointer to the question.
+        let mut pointer = good.clone();
+        pointer[len_at..len_at + 2].copy_from_slice(&2u16.to_be_bytes());
+        pointer.splice(len_at + 2..len_at + 2 + name, [0xc0, 12]);
+        for fine in [&good, &pointer] {
+            assert!(ac.observe_dns_response(ac.generation(), fine).is_ok());
+        }
     }
 
     #[tokio::test]

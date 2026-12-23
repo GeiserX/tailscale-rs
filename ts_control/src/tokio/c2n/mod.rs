@@ -397,6 +397,11 @@ pub(super) fn url_path(request: &Request<String>) -> Option<String> {
     unescape_path(request.uri().path())
 }
 
+/// The same path as its bytes, for a handler that passes it on.
+pub(super) fn url_path_bytes(request: &Request<String>) -> Option<Vec<u8>> {
+    unescape(request.uri().path(), false)
+}
+
 /// Percent-decode the path of a request target once. `None` for a bad escape. Not a stable API.
 pub fn unescape_path(path: &str) -> Option<String> {
     let path = unescape(path, false)?;
@@ -404,9 +409,9 @@ pub fn unescape_path(path: &str) -> Option<String> {
 }
 
 /// Escape a decoded path for use in a request target.
-pub(super) fn escape_path(path: &str) -> String {
+pub(super) fn escape_path(path: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
+    for &b in path {
         if b.is_ascii_graphic() && !b"%?#".contains(&b) {
             out.push(char::from(b));
         } else {

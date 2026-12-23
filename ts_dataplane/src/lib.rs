@@ -1,6 +1,10 @@
 #![doc = include_str!("../README.md")]
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Instant,
+};
 
 use ts_bart::RoutingTable;
 use ts_overlay_router as or;
@@ -1817,6 +1821,11 @@ impl CapturePath {
 /// it.
 pub type CaptureHook = std::sync::Arc<dyn Fn(CapturePath, &[u8]) + Send + Sync>;
 
+/// How many copied retries of a peer are remembered until its direct transport hands them back. A
+/// peer can have a retried initiation and a retried response on the way, and the next initiation
+/// comes 5 seconds later.
+const COPIED_RETRIES: usize = 4;
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     /// Wireguard encryption/decryption.
@@ -1832,10 +1841,10 @@ pub struct DataPlane {
     /// copied here, so it gets through even when that path cannot carry the larger hybrid messages
     /// (Go `Conn.SendTo` with `forceMirror`, tailscale `ee54083f3`). Empty: nothing is copied.
     pub derp_routes: HashMap<PeerId, UnderlayTransportId>,
-    /// The last retried handshake of each peer that was copied to its
+    /// The last [`COPIED_RETRIES`] retried handshakes of each peer that were copied to its
     /// [`derp_routes`](Self::derp_routes) transport. Go sends one packet to DERP once
     /// (`wgengine/magicsock/endpoint.go:638-651,1192-1196`).
-    copied_retries: HashMap<PeerId, PacketMut>,
+    copied_retries: HashMap<PeerId, VecDeque<PacketMut>>,
     /// Peers whose direct or peer-relay path is no longer trusted but still has a last address,
     /// each with the transport that sends to that address.
     ///
@@ -2318,7 +2327,9 @@ impl DataPlane {
                     && derp != transport
                 {
                     copies.push(((derp, peer), packet.clone()));
-                    self.copied_retries.insert(peer, packet.clone());
+                    let copied = self.copied_retries.entry(peer).or_default();
+                    copied.truncate(COPIED_RETRIES - 1);
+                    copied.push_front(packet.clone());
                 }
             }
         }
