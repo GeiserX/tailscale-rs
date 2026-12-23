@@ -6183,48 +6183,6 @@ mod tests {
             .await;
     }
 
-    /// A logout during start-up whose expiry request fails can be sent again on the same runtime, as
-    /// Go's `Logout` can (`control/controlclient/auto.go:856-880`). The registration stays ended.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_logout_that_failed_during_start_up_can_be_sent_again() {
-        // Control hangs up on everybody, and says when somebody came.
-        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = control.local_addr().unwrap();
-        let (came, mut visits) = tokio::sync::mpsc::unbounded_channel();
-        let hang_up = tokio::spawn(async move {
-            while let Ok((conn, _)) = control.accept().await {
-                drop(conn);
-                came.send(()).ok();
-            }
-        });
-        let dir = profile_dir("logout-again");
-        let runtime = runtime_at(addr, &dir).await;
-        let up = runtime.wait_until_running(Some(Duration::from_secs(10)));
-        assert_eq!(up.await, Err(RegistrationError::NetworkUnreachable));
-
-        for attempt in 1..=3 {
-            let logout = tokio::time::timeout(Duration::from_secs(10), runtime.logout()).await;
-            assert_eq!(
-                logout.expect("control hung up"),
-                Err(ts_control::LogoutError::NetworkError)
-            );
-            if attempt > 1 {
-                visits.try_recv().expect("another request to control");
-            }
-            // The first logout ended the registration, so only a logout dials from here on.
-            while visits.try_recv().is_ok() {}
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(visits.try_recv().is_err(), "nothing registers");
-            let state = runtime.device_state();
-            assert_eq!(state, DeviceState::Failed(RegistrationError::LoggedOut));
-        }
-        hang_up.abort();
-        runtime
-            .graceful_shutdown(Some(Duration::from_secs(5)))
-            .await;
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn linux_netfilter_seeds_updates_and_keeps_last_published_preferences() {
         // Accepts and never answers: a refused connection would end the runtime under the test.

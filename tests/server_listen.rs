@@ -6,12 +6,13 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt as _;
 use hyper::{
     Request, Response,
@@ -49,6 +50,17 @@ enum Answer {
     /// Success, and the network map.
     Accept,
 }
+
+/// A registration request as control got it: the node key, and whether it asks to end that key now,
+/// which is a logout.
+#[derive(Clone, Debug, PartialEq)]
+struct Registration {
+    key: String,
+    logout: bool,
+}
+
+/// The registration requests control has got, before it answers each.
+static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 
 /// A response body: `data`, then the end unless the response stays `open`.
 struct Reply {
@@ -195,6 +207,12 @@ async fn respond(
         open: false,
     };
     if path == "/machine/register" {
+        let expiry = body["Expiry"].as_str();
+        let expiry = expiry.map(|at| at.parse::<DateTime<Utc>>().unwrap());
+        REGISTRATIONS.lock().unwrap().push(Registration {
+            key: body["NodeKey"].as_str().unwrap().to_owned(),
+            logout: expiry.is_some_and(|at| at < DateTime::<Utc>::from(SystemTime::now())),
+        });
         let follow_up = body["Followup"].as_str().is_some_and(|url| !url.is_empty());
         let ready = |answer: &Answer| match answer {
             Answer::Silence => false,
@@ -385,7 +403,7 @@ async fn stored_key(answer: &watch::Sender<Answer>) {
     reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
     assert!(!has_key(&server).await, "no login so far");
     answer.send_replace(Answer::Login);
-    reaches(&server, |state| *state == DeviceState::Running).await;
+    reaches(&server, |state| *state == DeviceState::Connecting).await;
     assert!(!has_key(&server).await, "no netmap so far");
     log_in(&server).await;
     server.close(None).await;
@@ -434,6 +452,49 @@ async fn stored_key(answer: &watch::Sender<Answer>) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A logout during the first login that control fails to take can be sent again on the same server,
+/// as Go's can (`control/controlclient/auto.go:856-880`), and nothing registers the node after it.
+async fn logout_again(answer: &watch::Sender<Answer>) {
+    let (server, calls) = listen(answer).await;
+    answer.send_replace(Answer::Failure);
+    reaches(&server, |state| {
+        matches!(state, DeviceState::Failed(RegistrationError::Control(_)))
+    })
+    .await;
+    let mut key = None;
+    for (now, taken) in [
+        (Answer::Failure, false),
+        (Answer::Failure, false),
+        (Answer::Accept, true),
+    ] {
+        // Control keeps each request before it answers, and the logout ends with the answer.
+        REGISTRATIONS.lock().unwrap().clear();
+        answer.send_replace(now);
+        let logout = tokio::time::timeout(Duration::from_secs(10), server.logout()).await;
+        assert_eq!(logout.expect("control answers").is_ok(), taken);
+        let got = std::mem::take(&mut *REGISTRATIONS.lock().unwrap());
+        let (logouts, others): (Vec<_>, Vec<_>) = got.into_iter().partition(|r| r.logout);
+        assert_eq!(logouts.len(), 1, "one request to end the key");
+        // The first logout ends the login, which may have sent one more request before it.
+        if let Some(key) = &key {
+            assert_eq!(logouts[0].key, *key);
+            // The servers of the other cases may still try.
+            let own = others.iter().find(|r| r.key == *key);
+            assert_eq!(own, None, "nothing registers the node");
+        }
+        key = Some(logouts[0].key.clone());
+        let state = server.device().await.unwrap().device_state();
+        assert_eq!(state, DeviceState::Failed(RegistrationError::LoggedOut));
+    }
+    // Longer than the client waits after its first failure.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let late = std::mem::take(&mut *REGISTRATIONS.lock().unwrap());
+    let own = late.iter().find(|r| Some(&r.key) == key.as_ref());
+    assert_eq!(own, None, "nothing registers the node later");
+    server.device().await.unwrap().stop();
+    ends(calls).await;
+}
+
 /// `Self.Online` of the LocalAPI status is whether control answers the map poll, before the first
 /// netmap too: Go always has a `Self`, and a keep-alive opens the poll (`ipn/ipnlocal/local.go:1616-1620`,
 /// `control/controlclient/direct.go:1294-1305`).
@@ -445,8 +506,10 @@ async fn online_without_a_netmap(answer: &watch::Sender<Answer>) {
         assert_eq!(body["TailscaleIPs"], Value::Null, "no netmap");
         body["Self"]["Online"].as_bool().unwrap()
     };
+    answer.send_replace(Answer::LoginUrl);
+    reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
     answer.send_replace(Answer::Login);
-    reaches(&server, |state| *state == DeviceState::Running).await;
+    reaches(&server, |state| *state == DeviceState::Connecting).await;
     assert!(!online().await, "control has not answered the poll");
     answer.send_replace(Answer::KeepAlive);
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -530,9 +593,13 @@ fn listen_calls_wait_until_the_node_is_up() {
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(async {
-        let answer = watch::Sender::new(Answer::Silence);
-
+    let answer = watch::Sender::new(Answer::Silence);
+    // One at a time, and boxed: together they are too much for the stack of a test thread.
+    runtime.block_on(Box::pin(stored_key(&answer)));
+    runtime.block_on(Box::pin(online_without_a_netmap(&answer)));
+    runtime.block_on(Box::pin(dials_without_a_netmap(&answer)));
+    runtime.block_on(Box::pin(logout_again(&answer)));
+    runtime.block_on(Box::pin(async {
         // The node comes up after a login. The errors are then about what the netmap says.
         let (server, mut calls) = listen(&answer).await;
         all_wait(&server, &mut calls).await;
@@ -586,14 +653,10 @@ fn listen_calls_wait_until_the_node_is_up() {
         let refused = RegistrationError::AuthRejected("no such key".into());
         assert_eq!(registration(error), refused);
 
-        stored_key(&answer).await;
-        dials_without_a_netmap(&answer).await;
-        online_without_a_netmap(&answer).await;
-
         // The device stops.
         let (server, mut calls) = listen(&answer).await;
         all_wait(&server, &mut calls).await;
         server.device().await.unwrap().stop();
         ends(calls).await;
-    });
+    }));
 }
