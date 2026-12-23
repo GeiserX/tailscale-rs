@@ -1865,8 +1865,8 @@ pub struct DataPlane {
 
     /// Inbound source filter.
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
-    /// This node's own tailnet addresses. No peer may send from one, whichever route of a peer
-    /// covers it: the default route of an exit node covers them all.
+    /// This node's own tailnet addresses. No peer may send from one, and nothing for one goes to a
+    /// peer, whichever route of a peer covers it: the default route of an exit node covers them all.
     pub self_addrs: Vec<std::net::IpAddr>,
     /// Inbound overlay router.
     pub or_in: or::inbound::Router,
@@ -2048,7 +2048,7 @@ impl DataPlane {
         let or::outbound::Result {
             to_wireguard,
             loopback,
-        } = self.or_out.route(packets);
+        } = self.route_outbound(packets);
 
         let ts_tunnel::SendResult {
             to_peers: encrypted,
@@ -2062,6 +2062,17 @@ impl DataPlane {
         OutboundResult { to_peers, loopback }
     }
 
+    /// Route packets that leave the local device. One for an address of this node has no peer to go
+    /// to, whichever route of a peer covers the address, so it is dropped.
+    fn route_outbound(&self, packets: impl IntoIterator<Item = PacketMut>) -> or::outbound::Result {
+        let is_own = |p: &PacketMut| {
+            p.get_dst_addr()
+                .is_some_and(|d| self.self_addrs.contains(&d))
+        };
+        self.or_out
+            .route(packets.into_iter().filter(|p| !is_own(p)))
+    }
+
     /// Inject an engine-generated outbound IP packet (such as a TSMP ping or ICMP echo request)
     /// directly into WireGuard routing, bypassing `process_outbound`'s host-TSMP drop (Go
     /// `tstun.Wrapper.InjectOutbound`, `net/tstun/wrap.go:1512-1520`, `wgengine/userspace.go:1422`).
@@ -2069,7 +2080,7 @@ impl DataPlane {
         let or::outbound::Result {
             to_wireguard,
             loopback,
-        } = self.or_out.route([packet]);
+        } = self.route_outbound([packet]);
 
         let ts_tunnel::SendResult {
             to_peers: encrypted,
@@ -4521,6 +4532,27 @@ mod tests {
                     sources, want,
                     "A (routes: {a_routes:?}) sending from {name}: delivered must be {delivered}"
                 );
+            }
+
+            // In the other direction, A gets nothing that is for an address of B.
+            let mut out = ts_bart::Table::default();
+            for prefix in a_routes {
+                let to_a = or::outbound::RouteAction::Wireguard(sender);
+                out.insert(prefix.parse().unwrap(), to_a);
+            }
+            b.or_out.swap(out);
+            for (dst, src) in [
+                (b_v4, b_v4),
+                (b_v6, b_v6),
+                (unused_v4, b_v4),
+                (unused_v6, b_v6),
+            ] {
+                let sent = [
+                    b.process_outbound(vec![udp(src, dst)]).to_peers,
+                    b.inject_outbound(udp(src, dst)).to_peers,
+                ];
+                let want = covered && dst != src;
+                assert_eq!(sent.map(|s| !s.is_empty()), [want; 2], "to {dst}");
             }
 
             // B gets other addresses: they are refused now, and the old ones are like any other.
