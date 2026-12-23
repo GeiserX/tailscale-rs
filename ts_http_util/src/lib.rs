@@ -211,6 +211,18 @@ async fn in_dial_time<T>(dial: impl Future<Output = T>) -> Result<T, Error> {
 }
 
 async fn dial_tcp(url: &url::Url, route: Route) -> Result<TcpStream, Error> {
+    dial_tcp_with(url, route, |host, port| TcpStream::connect((host, port))).await
+}
+
+/// [`dial_tcp`], which connects a [`Route::Default`] dial with `connect`.
+async fn dial_tcp_with<C>(
+    url: &url::Url,
+    route: Route,
+    connect: impl FnOnce(String, u16) -> C,
+) -> Result<TcpStream, Error>
+where
+    C: Future<Output = std::io::Result<TcpStream>>,
+{
     let host = url.host_str().ok_or(Error::InvalidInput)?;
     let port = url
         .port_or_known_default()
@@ -220,7 +232,7 @@ async fn dial_tcp(url: &url::Url, route: Route) -> Result<TcpStream, Error> {
         Route::Default => {
             // The URL has an IPv6 address in brackets, which no lookup takes.
             let host = host.trim_start_matches('[').trim_end_matches(']');
-            in_dial_time(TcpStream::connect((host, port))).await?
+            in_dial_time(connect(host.to_owned(), port)).await?
         }
         Route::System => ts_netns::connect_tcp_host(host, port).await,
     }
@@ -319,7 +331,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_dial_without_an_answer_times_out_after_30_seconds() {
         let start = tokio::time::Instant::now();
-        let dial = in_dial_time(std::future::pending::<()>()).await;
+        let url = url("http://[2001:db8::1]:81/");
+        let dial = dial_tcp_with(&url, Route::Default, |host, port| {
+            assert_eq!((host.as_str(), port), ("2001:db8::1", 81));
+            std::future::pending()
+        });
+        let dial = tokio::time::timeout(Duration::from_secs(3600), dial).await;
+        let dial = dial.expect("a dial has a limit").map(drop);
         assert_eq!(dial, Err(Error::Timeout));
         assert_eq!(start.elapsed().as_secs(), 30);
     }
