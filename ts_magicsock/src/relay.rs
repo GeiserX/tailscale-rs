@@ -795,8 +795,13 @@ impl RelayPaths {
         from: SocketAddr,
         vni: u32,
     ) -> Option<PathKey> {
+        let now = Instant::now();
         self.paths_of(peer)
-            .find(|p| p.endpoint.vni == vni && p.binding() == RelayBinding::Handshake(from))
+            .find(|p| {
+                p.endpoint.vni == vni
+                    && p.bind_running(now)
+                    && p.binding() == RelayBinding::Handshake(from)
+            })
             .map(RelayPath::key)
     }
 
@@ -1953,6 +1958,43 @@ mod tests {
         assert!(path.note_ping_sent([tx; 12], relay, now - latency));
         assert!(path.note_pong([tx; 12], now).is_some());
         relay
+    }
+
+    #[test]
+    fn a_reused_allocation_pings_back_from_the_running_bind() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        let offer = endpoint(1, 7, "192.0.2.10:41641");
+        assert!(paths.insert(peer, offer.clone(), 1));
+        let addr = confirm(&mut paths, peer, (key(9), 7, 1), 1, Duration::ZERO);
+        paths.invalidate_trust();
+        paths.get_mut(&peer).unwrap().handshake_started -= offer.bind_lifetime;
+
+        assert!(paths.insert(peer, offer, 2));
+        let fresh = (key(9), 7, 2);
+        paths.path_mut(&peer, fresh).unwrap().note_answered(addr);
+        assert_eq!(paths.handshake_bound_to(&peer, addr, 7), Some(fresh));
+    }
+
+    #[test]
+    fn a_new_bind_after_rebind_keeps_the_old_refresh_transaction() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        let offer = endpoint(1, 7, "192.0.2.10:41641");
+        let old = (key(9), 7, 1);
+        assert!(paths.insert(peer, offer.clone(), 1));
+        let addr = confirm(&mut paths, peer, old, 1, Duration::ZERO);
+        let tx = [2; 12];
+        assert!(
+            paths
+                .get_mut(&peer)
+                .unwrap()
+                .note_ping_sent(tx, addr, Instant::now())
+        );
+        paths.invalidate_trust();
+
+        assert!(paths.insert(peer, offer, 2));
+        assert_eq!(paths.pong_owner(&peer, &tx, addr, 7), Some(old));
     }
 
     /// Go compares Lamport IDs per relay server and VNI across every endpoint first
