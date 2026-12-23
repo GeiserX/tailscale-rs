@@ -80,8 +80,9 @@ IPv6 subnet routes and an exit node over IPv6. This does not need `enable_ipv6`,
 outside the tunnel. On Windows the backend also sets the address, but see the section above.
 
 - **Not an IPv6 router.** This node does not carry IPv6 for others. It does not advertise IPv6
-  subnet routes, and as an exit node it refuses IPv6 connections. A client that also has an IPv4
-  address for the destination falls back to it. A destination with only IPv6 cannot be reached.
+  subnet routes, and as an exit node it refuses IPv6 connections. A client can still reach a
+  destination that also has an IPv4 address, if it tries that one next. A destination with only IPv6
+  cannot be reached.
 - **IPv6 must be on in the kernel.** Linux can turn it off for the whole host or for one interface.
   The node then installs no IPv6 address, route or DNS server on the interface. IPv6 of the host
   then does not go through an exit node, as with Go.

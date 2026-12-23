@@ -264,6 +264,8 @@ pub(crate) struct MacOsHostNet {
     installed_routes: InstalledRoutes,
     /// The node's IPv6 address on the interface, while it is there.
     address: InstalledRoutes,
+    /// Tracked IPv6 routes that may be missing: [`Self::restore_v6_routes`] could not run the command.
+    unsure: Vec<IpNet>,
     /// [`RESOLVER_DIR`], except in tests.
     resolver_dir: PathBuf,
     locks: Locks,
@@ -337,6 +339,7 @@ impl MacOsHostNet {
         Self {
             installed_routes: InstalledRoutes::default(),
             address: InstalledRoutes::default(),
+            unsure: Vec::new(),
             resolver_dir,
             locks: Locks {
                 dir: lock_dir,
@@ -400,6 +403,8 @@ impl MacOsHostNet {
         if address.is_ok() && before.iter().any(|net| !want.contains(net)) {
             address = set_address(&mut self.address, &want, &[]);
             restored = self.restore_v6_routes(iface, &route);
+        } else if !self.unsure.is_empty() {
+            restored = self.restore_v6_routes(iface, &route);
         }
         // A missing route first: the other two errors say that the routes are in place.
         restored.and(result).and(address)
@@ -407,14 +412,16 @@ impl MacOsHostNet {
 
     /// Add every IPv6 route once more after an address came off the interface. One that is still
     /// there answers "File exists". One that the host refuses is not there any more, so it is not
-    /// tracked either, and the next apply adds it. If the command did not run, nothing says that the
-    /// route is gone: it stays tracked, so that the teardown deletes it.
+    /// tracked either, and the next apply adds it. If the command did not run, nothing says whether
+    /// the route is there: it stays tracked, so that the teardown deletes it, and the next apply
+    /// comes here again.
     fn restore_v6_routes(
         &mut self,
         iface: &str,
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
         let mut result = Ok(());
+        self.unsure.clear();
         for net in self.installed_routes.installed().to_vec() {
             if net.addr().is_ipv4() {
                 continue;
@@ -424,6 +431,8 @@ impl MacOsHostNet {
                 Err(e) => {
                     if matches!(e, HostNetError::Route(_)) {
                         self.installed_routes.forget(&[net]);
+                    } else {
+                        self.unsure.push(net);
                     }
                     result = result.and(Err(HostNetError::Route(format!(
                         "{net} was lost with an interface address: {e}"
@@ -493,8 +502,11 @@ impl MacOsHostNet {
     fn dns_in_reach(&self, dns: &HostDns) -> HostDns {
         let routes = self.installed_routes.installed();
         let mut dns = dns.reachable(!self.address.is_empty());
-        dns.nameservers
-            .retain(|ip| ip.is_ipv4() || routes.iter().any(|net| net.contains(ip)));
+        let routed = |ip: &IpAddr| {
+            let mut to = routes.iter().filter(|net| !self.unsure.contains(net));
+            to.any(|net| net.contains(ip))
+        };
+        dns.nameservers.retain(|ip| ip.is_ipv4() || routed(ip));
         dns
     }
 
@@ -1610,7 +1622,8 @@ mod tests {
         assert_eq!(log, ["-n -q add -inet6 8000::/1 -interface utun9"]);
         assert_eq!(in_reach(&host), 2);
 
-        // A command that did not run says nothing about the route, so it stays tracked.
+        // A command that did not run says nothing about the route. It stays tracked, no nameserver
+        // relies on it, and the next apply tries it again.
         let tracked = host.installed_routes.installed().to_vec();
         let no_route = |argv: &[String], _| match argv.contains(&"add".to_owned()) {
             true => Err(HostNetError::Io(io::ErrorKind::WouldBlock.into())),
@@ -1619,6 +1632,18 @@ mod tests {
         host.apply_routes_with(&one, no_route, |_| Ok(()))
             .unwrap_err();
         assert_eq!(host.installed_routes.installed(), tracked);
+        assert_eq!(in_reach(&host), 1);
+        let (log, result) = apply_routes(&mut host, &one, |_| Some("File exists"));
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                "-n -q add -inet6 ::/1 -interface utun9",
+                "-n -q add -inet6 8000::/1 -interface utun9",
+            ]
+        );
+        assert_eq!(in_reach(&host), 2);
+        assert!(apply_routes(&mut host, &one, |_| None).0.is_empty());
         apply_routes(&mut host, &two, |_| None).1.unwrap();
 
         // A missing route also wins over a route that could not be deleted.
