@@ -781,6 +781,11 @@ impl Runtime {
                 // is historical). The TUN actor passes the packets for the sockets of this process
                 // on to their own netstack. No MagicDnsActor is spawned.
                 let endpoints = tun_endpoints::TunEndpoints::default();
+                dataplane
+                    .ask(dataplane::ShareWithNetstack {
+                        endpoints: endpoints.clone(),
+                    })
+                    .await?;
                 let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
                 let sockets = NetstackActor::spawn((
                     env.clone(),

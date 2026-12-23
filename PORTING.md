@@ -1414,9 +1414,12 @@ revision does not re-derive them.
   and upstream's reason for it is that a tailnet ACL is written about *ports and services*, not
   about the daemon's own ephemeral peerAPI port, so requiring the ACL to name that port would make
   Taildrop depend on a rule nobody writes.
-  This tree now has the L7 half and not the packet half. #423 landed the DNS source gate, and
-  `ts_runtime::peerapi`'s `gate_taildrop` is the file-sharing check; but `ts_dataplane` admits a
-  peerAPI SYN only if some ordinary rule covers it. `tsmp_reject_for_drop` documents the seam
+  This tree now has the L7 half and, but for one kind of peer, not the packet half. A peer that
+  control marks `UnsignedPeerAPIOnly` gets both, because it has no other way in: the Funnel ingress
+  nodes are such peers (`DataPlane::peerapi_only_peers`). For every other peer the choice below is
+  open. #423 landed the DNS source gate, and
+  `ts_runtime::peerapi`'s `gate_taildrop` is the file-sharing check; but `ts_dataplane` admits
+  their peerAPI SYN only if some ordinary rule covers it. `tsmp_reject_for_drop` documents the seam
   exactly — it suppresses the TSMP reject for a peerAPI-port SYN "by suppressing the message here
   rather than by admitting the packet", so a peer whose ACL does not cover our peerAPI port is
   dropped *and* told nothing, where Go would have admitted it and then made an L7 decision.

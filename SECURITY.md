@@ -153,26 +153,41 @@ authority is delivered from the control runner to the peer tracker over an inter
 cannot lock itself out of its own netmap via this path.
 
 **Threat model.** Control is trusted to *enable* the lock. A malicious or compromised control plane
-**cannot** forge a trusted key to admit a specific unauthorized peer: admission to the
-network still requires a signature from a key in the cryptographically verified chain; and it cannot downgrade a verified lock
-to admit-all. Two caveats remain, tracked as deferred work in
-[`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md):
+**cannot** forge a trusted key, and it cannot downgrade a verified lock to admit-all. A peer that it
+adds needs a signature from a key in the cryptographically verified chain, with the one exception
+below. Three things to know:
 
 - **A disablement needs control's secret.** A node whose tailnet turned the lock off keeps enforcing
   its last verified chain until control sends a disablement secret that chain verifies. That is the
   fail-closed direction: a connectivity cost, not a trust gap.
-- **Known under-enforcement gaps versus Go** — both make us *more permissive* or are
-  connectivity-only; neither opens a new attack surface, but document them honestly:
-  - **Rotation-obsolete dropping now ships.** Go's `rotationTracker` drops a peer whose key was
-    rotated away even if the old signature still validates (clone/replay defense). The same filter
-    runs here (`ts_runtime/src/peer_tracker/mod.rs:421-453`, `RotationTracker` at `:510`, commit
-    `c145ddf`), so this under-enforcement gap is closed.
-  - **A peer that control marks `UnsignedPeerAPIOnly` needs no signature.** As in Go, control can add
-    such a peer to a locked tailnet. It can open nothing to this node or through it: the dataplane
-    drops what it sends, whatever the packet filter says, and lets in only the replies to what this
-    node sent it. The mark is installed together with the peer, so no older packet filter ever
-    applies to it. Its routes are its own addresses. The lock does not protect what this node itself
-    sends to such a peer.
+- **A rotated key is dropped.** As in Go (`rotationTracker`), a peer whose key was rotated away is
+  dropped even if the old signature still validates (`ts_runtime/src/peer_tracker/mod.rs`,
+  `RotationTracker`). This stops a clone or a replay.
+- **A peer that control marks `UnsignedPeerAPIOnly` needs no signature.** This is how Tailscale's
+  Funnel ingress nodes get in, and Go has the same exception.
+
+With that mark, a malicious control plane **can** do this to a node with the lock on:
+
+- Add a peer of its own to the tailnet of this node, with a name and tailnet addresses that it
+  chooses. That can be the name or the address of a peer that was there before.
+- Let that peer open the peerAPI on this node's IPv4 address, unless shields are up. The peerAPI
+  greets it. If control also grants it `https://tailscale.com/cap/ingress`, it can send connections
+  to the ports on which this node listens for Funnel. They look like connections from the internet.
+- Get what this node itself sends to such a name or address, and answer it. If the address belonged to
+  another peer, the new peer can also go on with TCP connections that are open. The lock does not
+  protect these. Use TLS or SSH, or another protocol that checks who answers.
+
+It **cannot** let the peer open anything else to this node, or through it, whatever the packet filter
+says. As from every other peer, the dataplane still lets in TCP packets that open no connection, and
+answers Tailscale's own ping. The mark is installed in the same step as the peer. The peerAPI refuses
+the peer files and DNS. It does so for each address that the peer used, until up to 15 minutes after
+the last packet from it, so it does not help control to move the address to another peer in the middle
+of a connection.
+
+The peer gets no routes but the addresses that control gives it. This node does not check that these
+are single addresses. If this node accepts subnet routes, control can give the peer a whole
+range, and what this node sends to that range goes to the peer. A default route counts only if the peer
+is the exit node that this node selected.
 
 ## peerAPI capability checks
 

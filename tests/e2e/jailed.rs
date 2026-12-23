@@ -1,4 +1,5 @@
-//! A peer that control marks as jailed: it may answer this node, and may not open anything to it.
+//! A peer that control marks as jailed: it may answer this node, and may not open anything to it. And
+//! one that control marks as outside tailnet lock: it may open the PeerAPI too.
 
 use core::time::Duration;
 use std::net::SocketAddr;
@@ -87,4 +88,50 @@ async fn a_jailed_peer_opens_nothing_until_control_frees_it() {
     let (mut out, mut back) = connect(&node, &peer, 10).await;
     round_trip(&mut out, &mut back, b"with the new key").await;
     assert!(!opens(&peer, at(LISTENER)).await, "still jailed");
+}
+
+/// The status of the answer to `GET path` of the PeerAPI at `to`.
+async fn get(from: &Device, to: SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    within("the PeerAPI", async {
+        let mut conn = from.tcp_connect(to).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: peer\r\n\r\n");
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut status = [0; 12];
+        conn.read_exact(&mut status).await.unwrap();
+        String::from_utf8(status[9..].to_vec()).unwrap()
+    })
+    .await
+}
+
+/// A peer outside tailnet lock reaches the PeerAPI, which greets it and tells it nothing more, and no
+/// other port. What this node opens to it works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_outside_the_lock_opens_only_the_peerapi() {
+    let net = Net::start().await;
+    let config = Config {
+        peerapi_port: Some(PEERAPI),
+        ..net.config("node")
+    };
+    let (node, peer) = tokio::join!(net.join_with(config), net.join("peer"));
+    sees_peer(&node, |p| p.display_name.starts_with("peer")).await;
+    sees_peer(&peer, |p| p.display_name.starts_with("node")).await;
+    let node_ip = node.ipv4_addr().await.unwrap().into();
+    let at = |port| SocketAddr::new(node_ip, port);
+    let _listener = node.tcp_listen(at(LISTENER)).await.unwrap();
+    wait_until_opens(&peer, at(LISTENER), true).await;
+    assert_eq!(get(&peer, at(PEERAPI), "/other").await, "404");
+
+    net.control.set_peerapi_only("peer", true);
+    wait_until_opens(&peer, at(LISTENER), false).await;
+    assert_eq!(get(&peer, at(PEERAPI), "/").await, "200");
+    assert_eq!(get(&peer, at(PEERAPI), "/other").await, "403");
+    assert!(peer.ping(node_ip, SHORT).await.is_err());
+    let (mut out, mut back) = connect(&node, &peer, 8).await;
+    round_trip(&mut out, &mut back, b"opened by the node").await;
+
+    net.control.set_peerapi_only("peer", false);
+    wait_until_opens(&peer, at(LISTENER), true).await;
+    // The PeerAPI goes on refusing the address for a while.
+    assert_eq!(get(&peer, at(PEERAPI), "/other").await, "403");
 }

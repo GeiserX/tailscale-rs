@@ -477,15 +477,16 @@ fn internet_probe_dst(src: std::net::IpAddr) -> std::net::IpAddr {
 /// Upstream needs this check *inside* the handler because peerAPI deliberately bypasses the packet
 /// filter: `net/tstun/wrap.go` flips an ACL-refused inbound SYN back to `Accept` when its
 /// destination is the peerAPI port ("Let peerapi through the filter; its ACLs are handled at L7, not
-/// at the packet level"). This fork has no such packet-level carve-out — a peer only reaches this
-/// port if the ACL already admits it there — but the common tailnet policy is permissive about
+/// at the packet level"). This fork has that packet-level carve-out only for a peer outside tailnet
+/// lock, which is refused before this check — any other peer only reaches this port if the ACL
+/// already admits it there — but the common tailnet policy is permissive about
 /// *ports* and specific about *internet access*, and it is internet access that a DNS proxy hands
 /// out. So the L7 check is still the only thing that asks the right question, and without it any
 /// peer that can open a TCP connection to the peerAPI port gets recursive resolution through this
 /// node's resolvers (on an exit-egress node) and authoritative MagicDNS answers for this node's
 /// tailnet names (on any node).
 ///
-/// Two conditions, both fail-closed:
+/// Two conditions, both fail-closed, for a peer that is not `UnsignedPeerAPIOnly`:
 ///
 /// 1. `src` must resolve to a node in the current netmap — Go's peerAPI listener resolves the
 ///    connection's source to a peer (`WhoIs`) before a handler ever runs and drops the connection
@@ -513,8 +514,12 @@ pub(crate) fn dns_source_allowed(
     filter: Option<&(dyn ts_packetfilter::Filter + Send + Sync)>,
     src: std::net::IpAddr,
 ) -> bool {
-    if view.peers.as_ref().and_then(|p| p.get(&src)).is_none() {
+    let Some((_, peer)) = view.peers.as_ref().and_then(|p| p.get(&src)) else {
         tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
+        return false;
+    };
+    // The rules of a right filter do not name such a peer. The filter here can be older than it.
+    if peer.unsigned_peer_api_only {
         return false;
     }
 
@@ -1588,6 +1593,23 @@ mod tests {
         let mut v = view(&[]);
         v.peers = Some(Arc::new(db));
         v
+    }
+
+    /// A peer outside tailnet lock gets no DNS from this node, also when the filter is older than the
+    /// peer and lets its address out to the internet.
+    #[test]
+    fn a_peer_outside_the_lock_gets_no_dns() {
+        let filter = crate::key_handoff::tests::AllowAll;
+        for marked in [false, true] {
+            let mut peer = peer_node("host", "100.64.0.1/32", "fd7a::1/128");
+            peer.unsigned_peer_api_only = marked;
+            let mut db = crate::peer_tracker::PeerDb::default();
+            db.upsert(&peer);
+            let mut v = view(&[]);
+            v.peers = Some(Arc::new(db));
+            let src = "100.64.0.1".parse().unwrap();
+            assert_eq!(dns_source_allowed(&v, Some(&filter), src), !marked);
+        }
     }
 
     /// What this server does with one `/dns-query` POST. Mirrors `handle_conn`'s sequence at the
