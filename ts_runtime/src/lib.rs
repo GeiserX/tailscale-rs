@@ -4577,23 +4577,19 @@ mod tests {
         let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
             .await
             .expect("the runtime starts");
-        // Every request opens one connection for itself and one to fetch control's key.
+        // A request fetches control's key before it dials for itself, so it has one connection here.
         let accept = async || {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let own = silent.accept().await.unwrap().0;
-                [own, silent.accept().await.unwrap().0]
-            })
-            .await
-            .expect("two connections")
+            tokio::time::timeout(Duration::from_secs(5), silent.accept())
+                .await
+                .expect("a connection")
+                .unwrap()
+                .0
         };
-        let closed = async |conns: [tokio::net::TcpStream; 2]| {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                for mut conn in conns {
-                    drop(conn.read_to_end(&mut Vec::new()).await);
-                }
-            })
-            .await
-            .is_ok()
+        let closed = async |mut conn: tokio::net::TcpStream| {
+            let mut sent = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut sent))
+                .await
+                .is_ok()
         };
         let _registration = accept().await;
 
