@@ -5271,6 +5271,267 @@ mod key_commit_tests {
             assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 
+        /// Verify multi-port Funnel alongside an existing Serve config on one of the ports:
+        /// - Two Funnel ports (443 and 8443) run simultaneously; closing one leaves the other live.
+        /// - When Serve already uses port 443, `listen_funnel` without `funnel_only` fails with
+        ///   `FunnelError::Listen` ("listener already open"), while `funnel_only` succeeds.
+        async fn listen_funnel_respects_serve_config_port_and_runs_multiple_ports(
+            dir: &std::path::Path,
+        ) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let dev = srv.device().await.expect("the device starts offline");
+            let mut me = crate::tests::dual_stack_peer();
+            for cap in [
+                "https",
+                "funnel",
+                "https://tailscale.com/cap/funnel-ports?ports=443,8443",
+            ] {
+                me.cap_map.insert(cap.into(), Vec::new());
+            }
+
+            let listen = async |port: u16, funnel_only: bool| {
+                let cfg = crate::ServeConfig {
+                    port,
+                    ..super::super::tests::dummy_serve_config()
+                };
+                let opts = if funnel_only {
+                    FunnelOptions::funnel_only().with_tls(test_acceptor())
+                } else {
+                    FunnelOptions::default().with_tls(test_acceptor())
+                };
+                tokio::time::timeout(Duration::from_secs(10), opts.listen(dev, &me, &cfg))
+                    .await
+                    .expect("no certificate is requested")
+            };
+
+            // 1. Two Funnel ports live side by side; duplicate on 443 is refused; closing 443
+            //    keeps 8443 advertised and serving.
+            let ln443 = listen(443, true).await.expect("funnel 443");
+            let ln8443 = listen(8443, true).await.expect("funnel 8443");
+            assert!(matches!(
+                listen(443, true).await,
+                Err(ts_control::FunnelError::Listen { port: 443, .. })
+            ));
+            assert!(
+                dev.runtime
+                    .ingress_active_flag()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+
+            drop(ln443);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while dev
+                    .runtime
+                    .funnel_ingress_slot()
+                    .lock()
+                    .unwrap()
+                    .contains_key("node.example.ts.net:443")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("443 withdrawn");
+            assert!(
+                dev.runtime
+                    .funnel_ingress_slot()
+                    .lock()
+                    .unwrap()
+                    .contains_key("node.example.ts.net:8443")
+            );
+            assert!(
+                dev.runtime
+                    .ingress_active_flag()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+            drop(ln8443);
+
+            // 2. Serve config already using port 443:
+            //    - `listen_funnel` with `funnel_only = false` fails with the Serve-conflict detail
+            //      before ordering a certificate or binding.
+            //    - `listen_funnel` with `funnel_only = true` succeeds on port 443.
+            let mut serve_state = ts_control::ServeState::default();
+            serve_state.tcp.insert(
+                443,
+                ts_control::TcpPortHandler {
+                    tcp_forward: "127.0.0.1:8080".into(),
+                    ..Default::default()
+                },
+            );
+            let mgr = ts_runtime::serve::ServeManager::new(
+                dev.channel.clone(),
+                std::net::Ipv4Addr::new(100, 64, 0, 1),
+            );
+            let mut resolved = std::collections::BTreeMap::new();
+            resolved.insert(
+                443,
+                ts_runtime::serve::ResolvedPort {
+                    target: ts_control::ServeTarget::TcpForward {
+                        to: "127.0.0.1:8080".into(),
+                    },
+                    acceptor: None,
+                },
+            );
+            let _serve_rx = mgr.set(serve_state, resolved);
+            *dev.serve.lock().unwrap() = Some(mgr);
+
+            let err = listen(443, false)
+                .await
+                .expect_err("tailnet+funnel must fail when serve owns port 443");
+            assert!(
+                matches!(
+                    &err,
+                    ts_control::FunnelError::Listen { port: 443, detail }
+                        if detail == "port already used by serve config"
+                ),
+                "expected Serve conflict detail, got: {err:?}"
+            );
+
+            let public_only_443 = listen(443, true)
+                .await
+                .expect("funnel_only succeeds alongside serve on port 443");
+
+            // 3. Mirror order: Funnel with `funnel_only = false` holds port 8443 on the tailnet;
+            //    `set_serve_config` targeting 8443 is refused with BadRequest (before waiting for
+            //    netmap/certs), while `funnel_only = true` on 443 does not hold a tailnet port.
+            let tailnet_8443 = listen(8443, false).await.expect("tailnet+funnel 8443");
+            assert!(dev.funnel.has_tailnet_port(8443));
+            assert!(!dev.funnel.has_tailnet_port(443));
+
+            let mut conflict_serve = ts_control::ServeState::default();
+            conflict_serve.tcp.insert(
+                8443,
+                ts_control::TcpPortHandler {
+                    tcp_forward: "127.0.0.1:9090".into(),
+                    ..Default::default()
+                },
+            );
+            let serve_err = dev
+                .set_serve_config(conflict_serve)
+                .await
+                .expect_err("serve config must be refused on port held by tailnet Funnel");
+            assert_eq!(
+                serve_err,
+                crate::Error::Internal(crate::InternalErrorKind::BadRequest)
+            );
+            assert!(
+                !dev.get_serve_config().has_tcp_port(8443),
+                "refused serve config must not be stored"
+            );
+
+            drop(tailnet_8443);
+            assert!(!dev.funnel.has_tailnet_port(8443));
+            drop(public_only_443);
+
+            // 4. Post-certificate re-check in `set_serve_config`: port 8443 is free at the
+            //    pre-cert check, then Funnel claims 8443 during the cert wait. The re-check
+            //    under `self.serve` must refuse the Serve update and leave it unstored.
+            let mut raced_serve = ts_control::ServeState::default();
+            raced_serve.tcp.insert(
+                8443,
+                ts_control::TcpPortHandler {
+                    tcp_forward: "127.0.0.1:9100".into(),
+                    ..Default::default()
+                },
+            );
+            let mut held_reservation = None;
+            let post_cert_serve_err = dev
+                .set_serve_config_inner(
+                    raced_serve,
+                    async {
+                        held_reservation = dev.funnel.reserve_tailnet(8443, true);
+                        assert!(held_reservation.is_some());
+                    },
+                    Some(std::net::Ipv4Addr::new(100, 64, 0, 1)),
+                )
+                .await
+                .expect_err("post-cert re-check must refuse serve config when Funnel claims port");
+            assert_eq!(
+                post_cert_serve_err,
+                crate::Error::Internal(crate::InternalErrorKind::BadRequest)
+            );
+            assert!(
+                !dev.get_serve_config().has_tcp_port(8443),
+                "post-cert refused serve config must not be stored"
+            );
+            drop(held_reservation);
+
+            // 5. Post-certificate re-check in `listen_funnel_on`: port 8443 is free at the
+            //    pre-cert check, then Serve claims 8443 during the cert wait. The re-check
+            //    before tailnet bind must refuse with the Serve-conflict detail.
+            let cfg_8443 = ts_control::ServeConfig {
+                name: "node.example.ts.net".to_owned(),
+                port: 8443,
+                target: ts_control::ServeTarget::Accept,
+            };
+            let post_cert_funnel_err = dev
+                .listen_funnel_on_inner(
+                    &me,
+                    &cfg_8443,
+                    ts_control::FunnelOptions { funnel_only: false },
+                    Some(test_acceptor()),
+                    async {
+                        let mut mid_serve = ts_control::ServeState::default();
+                        mid_serve.tcp.insert(
+                            8443,
+                            ts_control::TcpPortHandler {
+                                tcp_forward: "127.0.0.1:9100".into(),
+                                ..Default::default()
+                            },
+                        );
+                        let slot = dev.serve.lock().unwrap();
+                        let _rx = slot
+                            .as_ref()
+                            .unwrap()
+                            .set(mid_serve, std::collections::BTreeMap::new());
+                    },
+                )
+                .await
+                .expect_err("post-cert re-check must refuse Funnel when Serve claims port");
+            assert!(
+                matches!(
+                    &post_cert_funnel_err,
+                    ts_control::FunnelError::Listen { port: 8443, detail }
+                        if detail == "port already used by serve config"
+                ),
+                "expected post-cert Serve conflict detail, got: {post_cert_funnel_err:?}"
+            );
+
+            // Clear Serve config so subsequent cleanup is tidy.
+            {
+                let slot = dev.serve.lock().unwrap();
+                let _rx = slot.as_ref().unwrap().set(
+                    ts_control::ServeState::default(),
+                    std::collections::BTreeMap::new(),
+                );
+            }
+
+            // 6. Close-then-Serve teardown: dropping a tailnet Funnel listener and immediately
+            //    setting Serve on its port drains the closed manager before binding.
+            let transient_8443 = listen(8443, false).await.expect("tailnet+funnel 8443");
+            drop(transient_8443);
+            let mut takeover_serve = ts_control::ServeState::default();
+            takeover_serve.tcp.insert(
+                8443,
+                ts_control::TcpPortHandler {
+                    tcp_forward: "127.0.0.1:9090".into(),
+                    ..Default::default()
+                },
+            );
+            let _takeover_rx = dev
+                .set_serve_config_inner(
+                    takeover_serve,
+                    std::future::ready(()),
+                    Some(std::net::Ipv4Addr::new(100, 64, 0, 1)),
+                )
+                .await
+                .expect("serve config succeeds immediately after Funnel listener drops");
+            assert!(dev.get_serve_config().has_tcp_port(8443));
+
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
         /// SHA-256 of the DER form of the certificate in [`test_acceptor`].
         const TEST_CERT_SHA256: [u8; 32] = [
             0x5f, 0xab, 0xe2, 0x94, 0xc3, 0xd8, 0x6b, 0xcc, 0x01, 0x76, 0x9a, 0x55, 0xc9, 0xe0,
@@ -5364,6 +5625,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     listen_funnel_uses_the_callers_acceptor(&dir).await;
                     #[cfg(feature = "tun")]
                     listen_funnel_needs_the_peerapi_in_tun_mode(&dir).await;
+                    listen_funnel_respects_serve_config_port_and_runs_multiple_ports(&dir).await;
                     the_update_check_preference_can_change(&dir).await;
                     #[cfg(feature = "ssh")]
                     a_running_ssh_server_advertises_its_host_keys(&dir).await;
