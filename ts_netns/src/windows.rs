@@ -195,6 +195,20 @@ where
     Ok(())
 }
 
+/// Whether `GetIpForwardTable2` gave a route table for the asked IP version, from its Win32 `code`.
+/// There is none when that version has no route, or when the host does not have the version at all:
+/// that must not hide the other version.
+fn has_route_table(code: u32) -> std::io::Result<bool> {
+    const NO_ERROR: u32 = 0;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_NOT_FOUND: u32 = 1168;
+    match code {
+        NO_ERROR => Ok(true),
+        ERROR_NOT_FOUND | ERROR_NOT_SUPPORTED => Ok(false),
+        code => Err(std::io::Error::from_raw_os_error(code.cast_signed())),
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use std::{
@@ -205,7 +219,7 @@ mod sys {
     use socket2::SockRef;
     use windows_sys::{
         Win32::{
-            Foundation::{ERROR_NOT_FOUND, NO_ERROR},
+            Foundation::NO_ERROR,
             NetworkManagement::{
                 IpHelper::{
                     FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
@@ -224,13 +238,9 @@ mod sys {
 
     use super::{
         DefaultRouteCandidate, Family, SOCKOPT_UNICAST_IF, bind_with, decode_utf16_nul,
-        excluded_interface_luid, ipv4_unicast_if_value, ipv6_unicast_if_value,
+        excluded_interface_luid, has_route_table, ipv4_unicast_if_value, ipv6_unicast_if_value,
         select_default_interface_index,
     };
-
-    fn win32_error(code: u32) -> io::Error {
-        io::Error::from_raw_os_error(code.cast_signed())
-    }
 
     fn guid_string(guid: &GUID) -> String {
         let [a, b, c, d, e, f, g, h] = guid.data4;
@@ -273,15 +283,13 @@ mod sys {
 
     /// Return the non-Tailscale default-route interface index for `family` (`AF_INET` or `AF_INET6`).
     ///
-    /// Returns `Ok(None)` when the IP version is not installed (`ERROR_NOT_FOUND`) or no
+    /// Returns `Ok(None)` when the host does not have the IP version (`ERROR_NOT_SUPPORTED`), or no
     /// non-Tailscale default route exists. All other Win32 errors are returned as `Err`.
     pub(crate) fn default_interface_index(family: ADDRESS_FAMILY) -> io::Result<Option<u32>> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
         // SAFETY: `table` is a valid out-pointer.
-        match unsafe { GetIpForwardTable2(family, &mut table) } {
-            NO_ERROR => {}
-            ERROR_NOT_FOUND => return Ok(None),
-            code => return Err(win32_error(code)),
+        if !has_route_table(unsafe { GetIpForwardTable2(family, &mut table) })? {
+            return Ok(None);
         }
 
         struct OwnedCandidate {
@@ -427,6 +435,20 @@ mod tests {
             oper_up: true,
             if_type,
             description,
+        }
+    }
+
+    #[test]
+    fn a_missing_ip_version_is_no_route_and_a_failure_is_an_error() {
+        assert!(has_route_table(0).unwrap());
+        assert!(!has_route_table(1168).unwrap(), "ERROR_NOT_FOUND");
+        assert!(!has_route_table(50).unwrap(), "ERROR_NOT_SUPPORTED");
+        // ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY
+        for code in [5, 8] {
+            assert_eq!(
+                has_route_table(code).unwrap_err().raw_os_error(),
+                Some(code.cast_signed())
+            );
         }
     }
 

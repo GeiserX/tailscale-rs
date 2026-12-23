@@ -358,7 +358,8 @@ fn apply_dns<R: Registry>(
 }
 
 /// The part of `dns` that [`apply_dns`] would give to the host now. A config that it would refuse
-/// stays whole here: the apply itself reports that.
+/// has no nameserver here, so it differs from the config in place and the caller applies again: that
+/// removes the settings and reports the reason.
 fn reachable_dns(
     interface: &impl Interface,
     have: Families,
@@ -366,10 +367,13 @@ fn reachable_dns(
     has_v6: bool,
 ) -> HostDns {
     let mut dns = dns.reachable(has_v6);
-    if !dns.is_withdrawal()
-        && let Ok(kept) = filter_reachable_nameservers(interface, have, &dns.nameservers)
-    {
-        dns.nameservers = kept;
+    if !dns.is_withdrawal() {
+        match filter_reachable_nameservers(interface, have, &dns.nameservers) {
+            Ok(kept) => dns.nameservers = kept,
+            Err(HostNetError::Dns(_)) => dns.nameservers.clear(),
+            // The routes cannot be read now, which says nothing about them.
+            Err(_) => {}
+        }
     }
     dns
 }

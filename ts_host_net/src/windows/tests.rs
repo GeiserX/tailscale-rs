@@ -971,11 +971,11 @@ fn the_reachable_dns_follows_the_routes() {
     };
     assert_eq!(now(v4_only, true), [v4], "IPv6 is off on the adapter");
 
-    // A config that the apply refuses stays whole.
+    // The apply refuses this config, so it must not look like the one in place.
     interface
         .set_route(&net("100.100.100.100/32"), false)
         .unwrap();
-    assert_eq!(now(BOTH, true), [v4, v6]);
+    assert!(now(BOTH, true).is_empty());
 }
 
 // Go net/dns/manager_windows.go:371-455: IPv6 nameservers go to the IPv6 adapter key and NRPT
