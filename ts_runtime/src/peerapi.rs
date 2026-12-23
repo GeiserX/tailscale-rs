@@ -449,6 +449,7 @@ async fn route_conn(
                 forward_exit_egress,
                 host_resolver,
                 app_connector,
+                peerapi_only_sources,
             )
             .await
         }
@@ -2826,8 +2827,26 @@ pub(crate) mod tests {
 
             // The peer gets the address of a connection that is open already.
             let mut taken_over = connect(ports.next().unwrap()).await;
+            // A DNS request that is let in is checked again when its body is there.
+            let head = "POST /dns-query HTTP/1.1\r\nHost: peer\r\n\
+                        Content-Type: application/dns-message\r\nContent-Length: 1\r\n\r\n";
+            let mut dns = [
+                connect(ports.next().unwrap()).await,
+                connect(ports.next().unwrap()).await,
+            ];
+            for conn in &mut dns {
+                conn.write_all(head.as_bytes()).await.unwrap();
+            }
             accepted(&mut ports).await;
+            let dns_answer = async |conn: &mut TcpStream| {
+                conn.write_all(&[0]).await.unwrap();
+                let mut status = [0; 12];
+                conn.read_exact(&mut status).await.unwrap();
+                String::from_utf8(status[9..].to_vec()).unwrap()
+            };
+            assert_eq!(dns_answer(&mut dns[0]).await, "200");
             sources.add(peer);
+            assert_eq!(dns_answer(&mut dns[1]).await, "403");
             assert_eq!(ask(&mut taken_over, "PUT /v0/put/file").await, "403");
 
             for (request, _, answer) in requests {

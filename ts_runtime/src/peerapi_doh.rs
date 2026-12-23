@@ -334,6 +334,7 @@ pub(crate) async fn handle_conn(
     forward_exit_egress: bool,
     host_resolver: &PeerDnsResolver,
     app_connector: Option<&crate::app_connector::AppConnector>,
+    peerapi_only_sources: &ts_dataplane::PeerApiOnlySources,
 ) -> std::io::Result<()> {
     let request = match read_request(&mut stream, seed, header_end).await? {
         Some(r) => r,
@@ -362,7 +363,11 @@ pub(crate) async fn handle_conn(
     // The source gate, run once for this connection *before* anything is resolved — Go's
     // `handleDNSQuery` answering `403` when `isPeerAPIDNSAllowed` says no.
     let src = stream.remote_addr().ip();
-    if !dns_source_allowed(&view, filter.as_ref().map(|f| &*f.0), src) {
+    // A peer outside tailnet lock can have got the address while the body was on its way, and the
+    // view can be older than that.
+    if peerapi_only_sources.contains(src)
+        || !dns_source_allowed(&view, filter.as_ref().map(|f| &*f.0), src)
+    {
         tracing::debug!(
             %src,
             "peerapi doh: 403, the ACL does not grant this peer internet access through us"
@@ -2230,6 +2235,7 @@ mod tests {
                     false,
                     &resolver,
                     connector,
+                    &Default::default(),
                 )
                 .await
                 .unwrap();
