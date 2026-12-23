@@ -51,5 +51,10 @@ windows-sys = { version = "0.61.2", features = [
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ts_test_util.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync"] }
+tun-rs = { version = "2.7", features = ["async"] }
+
 [lints]
 workspace = true
