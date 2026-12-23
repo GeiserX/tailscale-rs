@@ -4399,6 +4399,35 @@ mod tests {
         ));
     }
 
+    /// Without that the kernel would get what a peer outside tailnet lock sends to the peerAPI.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn a_tun_node_tells_its_netstack_the_peerapi_address() {
+        for tun in [false, true] {
+            let mut config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                ..Default::default()
+            };
+            if tun {
+                config.transport_mode = ts_control::TransportMode::Tun(ts_control::TunConfig {
+                    name: None,
+                    mtu: None,
+                });
+            }
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let shares = runtime
+                .dataplane
+                .ask(dataplane::test_support::SharesWithNetstack);
+            assert_eq!(shares.await.unwrap(), tun);
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(5)))
+                .await;
+        }
+    }
+
     #[test]
     fn windows_tun_always_starts_network_monitor() {
         let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
