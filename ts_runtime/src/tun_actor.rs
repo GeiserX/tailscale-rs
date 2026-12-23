@@ -774,6 +774,7 @@ pub(crate) fn host_routes_from_node(
 
     ts_host_net::HostRoutes {
         netfilter: Default::default(),
+        new_exit_node: false,
         if_name,
         self_v4,
         routed,
@@ -801,6 +802,7 @@ fn assigned_v6(node: &ts_control::Node) -> Option<ipnet::Ipv6Net> {
 fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_net::HostRoutes {
     ts_host_net::HostRoutes {
         netfilter: Default::default(),
+        new_exit_node: false,
         if_name,
         self_v4: node.tailnet_address.ipv4,
         self_v6: assigned_v6(node),

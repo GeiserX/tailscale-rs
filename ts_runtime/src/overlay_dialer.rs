@@ -231,9 +231,52 @@ pub(crate) fn bind_to_interface(
     check()
 }
 
-/// Windows has `IP_UNICAST_IF` and `IPV6_UNICAST_IF` for this (Go v1.106.0
-/// `net/netns/netns_windows.go:165-200`). Until they are used here, nothing is sent.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Bind `socket` to `iface` on Windows via `IP_UNICAST_IF` (IPv4, big-endian) or
+/// `IPV6_UNICAST_IF` (IPv6, host order), matching Go v1.106.0
+/// `net/netns/netns_windows.go:165-200`. Checks that the adapter alias still resolves to the
+/// expected interface index before and after binding so a replaced adapter never receives traffic.
+#[cfg(windows)]
+pub(crate) fn bind_to_interface(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    iface: &TunInterface,
+    ipv6: bool,
+) -> io::Result<()> {
+    bind_to_interface_with(iface, ts_netns::interface_index_by_name, |index| {
+        ts_netns::bind_to_interface_index(socket, index, ipv6)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn bind_to_interface_with(
+    iface: &TunInterface,
+    lookup: impl Fn(&str) -> Option<core::num::NonZeroU32>,
+    bind: impl FnOnce(core::num::NonZeroU32) -> io::Result<()>,
+) -> io::Result<()> {
+    let check = || match lookup(&iface.name) {
+        None => Err(io::Error::other(format!(
+            "TUN interface {} not found",
+            iface.name
+        ))),
+        Some(found) if found == iface.index => Ok(()),
+        Some(found) => Err(io::Error::other(format!(
+            "TUN interface {} index mismatch: expected {}, found {found}",
+            iface.name, iface.index
+        ))),
+    };
+    check()?;
+    bind(iface.index).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "bind a socket to {} (ifindex {}): {error}",
+                iface.name, iface.index
+            ),
+        )
+    })?;
+    check()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn bind_to_interface<S>(_: &S, iface: &TunInterface, _ipv6: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -451,5 +494,66 @@ pub(crate) mod tests {
                 assert!(error.contains("its own upstream"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn windows_bind_to_interface_checks_index_before_and_after_bind() {
+        let idx = NonZeroU32::new(7).unwrap();
+        let other = NonZeroU32::new(8).unwrap();
+        let iface = TunInterface {
+            name: "Tailscale".to_owned(),
+            index: idx,
+        };
+
+        // Missing adapter fails before calling bind.
+        let err = bind_to_interface_with(&iface, |_| None, |_| panic!("must not bind"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+
+        // Mismatched index before bind fails before calling bind.
+        let err = bind_to_interface_with(&iface, |_| Some(other), |_| panic!("must not bind"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("index mismatch"), "{err}");
+
+        // Bind failure propagates with adapter name and index.
+        let err = bind_to_interface_with(
+            &iface,
+            |_| Some(idx),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Tailscale (ifindex 7)"), "{err}");
+
+        // Adapter replaced during bind is caught by the post-bind check.
+        let calls = core::cell::Cell::new(0u8);
+        let err = bind_to_interface_with(
+            &iface,
+            |_| {
+                let n = calls.get();
+                calls.set(n + 1);
+                Some(if n == 0 { idx } else { other })
+            },
+            |got| {
+                assert_eq!(got, idx);
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("index mismatch"), "{err}");
+
+        // Matching index before and after succeeds.
+        bind_to_interface_with(
+            &iface,
+            |_| Some(idx),
+            |got| {
+                assert_eq!(got, idx);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

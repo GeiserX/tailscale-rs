@@ -51,19 +51,52 @@ The following platforms and architectures are supported:
 ### Windows: TUN mode
 
 TUN mode on Windows needs administrator rights and `wintun.dll` next to the program. It sets the
-interface addresses, the routes and the DNS rules. This backend is type-checked and its decisions are
-tested, but it has not run on a Windows host yet.
+interface addresses, the routes and the DNS rules. CI tests these parts with a real adapter on a
+hosted Windows Server runner. A whole node with an exit node has not run on a Windows machine yet.
 
-- **No exit node and no subnet routes.** Exit nodes and accepted subnet routes are not supported in
-  TUN mode on Windows yet. A config with `exit_node` or `accept_routes = true` does not start, and
-  `set_exit_node` and `set_accept_routes(true)` return an error and change nothing.
+- **Exit node is routing only (no kill switch).** Do not rely on this exit node to hide your
+  address; it routes traffic but does not block what goes around it. Windows TUN mode installs
+  split-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) and binds underlay sockets
+  to the physical default interface, but it does not install a Windows Filtering Platform firewall.
+  Traffic leaves outside the exit node in all of the following cases:
+  - Programs that bind directly to a physical adapter or its IP address, connections that were
+    already open before the exit node was selected, and incoming connections on a physical adapter.
+  - Broadcast, multicast and link-local traffic (`224.0.0.0/4`, `ff00::/8`, `fe80::/64`), whose
+    routes stay on the physical adapter. Windows can send hostnames and name lookups to the local
+    network this way (LLMNR, mDNS, NetBIOS).
+  - Any route on a physical adapter that is more specific than `/1` (static routes, a company VPN,
+    DHCP option 121 routes), another VPN that installs equal `/1` routes, or another program that
+    deletes our `/1` routes (until the next apply).
+  - Before the first network map arrives, while the node key is expired, and after the node stops,
+    logs out, or crashes. After a crash with an exit node active, the root NRPT rule stays in the
+    registry until the node starts again (or `clean_up_dns` runs); to remove it manually in an
+    elevated PowerShell, list the rules for all names with
+    `Get-DnsClientNrptRule | Where-Object { $_.Namespace -eq '.' }`. The rule of the node has
+    `100.100.100.100` as its name server. Remove only that one, with
+    `Remove-DnsClientNrptRule -Name '<its Name>' -Force`.
+  - For a short window after a network change, traffic to the new local network goes direct until
+    the routes are re-applied.
+  - Any LAN subnet whose route Windows refuses when LAN access is off. Hyper-V and WSL2 virtual
+    adapters (MAC prefix `00:15:5d`) are kept local intentionally so host-to-WSL2 traffic keeps
+    working; inside a Windows guest running on Hyper-V, the guest's primary NIC can also carry
+    `00:15:5d`, leaving its local network direct (the same as Go).
+  - On a network with no default gateway, selecting a LAN peer as an exit node with LAN access off
+    can briefly loop WireGuard packets for that peer into the TUN (for about 12 seconds, until
+    direct-path trust lapses), after which no underlay path exists until LAN access is enabled; Go
+    has the same limit for this loop.
+- **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
+  switching an exit node is refused. If IPv6 is disabled on the TUN adapter while another adapter
+  routes public IPv6, starting with an exit node or selecting the first one is refused; if no other adapter routes
+  public IPv6, IPv4 exit routes install cleanly without a warning; if IPv6 is turned off while an
+  exit node is already active (including across a key expiry and renewal), IPv4 exit routes stay
+  installed and router health warns that host IPv6 leaves outside the exit node. The node does not
+  watch the adapter for this. If someone turns off an IP family while an exit node is active, that
+  traffic leaves outside the exit node, without a warning, until the next network change, map update
+  or `set_exit_node`.
 - **DNS address families.** The node gives Windows `100.100.100.100` for IPv4, and also
   `fd7a:115c:a1e0::53` for IPv6 when the adapter has a tailnet IPv6 address and route. If no
   nameserver is reachable, or `100.100.100.100` is not, the node removes the DNS settings it made
   before and reports a health warning.
-- **No DNS servers in the tailnet.** MagicDNS answers the names of the tailnet, but it cannot ask a
-  DNS server that is reached through the tunnel. Such a query fails and never goes out over another
-  interface.
 - **Routes of other programs.** The node deletes only routes it added. When another program replaces
   one of them, the node sees that by the metric and the other fields, and leaves the new route alone.
   It cannot see a replacement that is equal in every field, and deletes that one.
@@ -93,6 +126,9 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 - **IPv6 must be on in the kernel.** Linux can turn it off for the whole host or for one interface.
   The node then installs no IPv6 address, route or DNS server on the interface. IPv6 of the host
   then does not go through an exit node, as with Go.
+- **IPv6 policy routing for an exit node.** If the interface has IPv6 but the kernel has no IPv6 policy
+  routing, the node refuses to start with an exit node or to select the first one. Turn IPv6 off on
+  the interface to use the exit node for IPv4 only.
 - **An MTU of at least 1280.** Linux turns IPv6 off on an interface with a smaller MTU. The default
   is 1280.
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
@@ -128,8 +164,7 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   the connections of peers, and `funnel_only` returns an error.
 - **Names as in netstack mode.** `dial` and `query_dns` ask the node's own MagicDNS, with
   the tailnet's records, routes and DNS servers. They never ask the resolver of the host. With
-  `accept_dns` off, `dial` finds only the names of nodes. On Windows, DNS servers in the tailnet do
-  not answer yet.
+  `accept_dns` off, `dial` finds only the names of nodes.
 - **Not available:** `listen_service` and `register_fallback_tcp_handler`.
 
 ### macOS: one node in TUN mode

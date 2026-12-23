@@ -264,7 +264,7 @@ pub(crate) struct MacOsHostNet {
     installed_routes: InstalledRoutes,
     /// The node's IPv6 address on the interface, while it is there.
     address: InstalledRoutes,
-    /// Tracked IPv6 routes that may be missing: [`Self::restore_v6_routes`] could not run the command.
+    /// Tracked routes that may be missing: [`Self::add_again`] could not run the command.
     unsure: Vec<IpNet>,
     /// [`RESOLVER_DIR`], except in tests.
     resolver_dir: PathBuf,
@@ -367,6 +367,7 @@ impl MacOsHostNet {
         ifconfig: impl Fn(&[String]) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
         let iface = &routes.if_name;
+        let is_v6 = |net: &IpNet| net.addr().is_ipv6();
         let before = self.address.installed().to_vec();
         let want: Vec<IpNet> = routes.self_v6.map(IpNet::V6).into_iter().collect();
         let set_address = |address: &mut InstalledRoutes, want: &[IpNet], keep: &[IpNet]| {
@@ -393,7 +394,7 @@ impl MacOsHostNet {
                 if let Err(error) = set_address(&mut self.address, &[], &before) {
                     tracing::warn!(%error, "failed to roll back the interface address");
                 }
-                if let Err(error) = self.restore_v6_routes(iface, &route) {
+                if let Err(error) = self.add_again(iface, &route, is_v6) {
                     tracing::warn!(%error, "failed to restore the routes after the rollback");
                 }
             }
@@ -402,28 +403,29 @@ impl MacOsHostNet {
         let mut restored = Ok(());
         if address.is_ok() && before.iter().any(|net| !want.contains(net)) {
             address = set_address(&mut self.address, &want, &[]);
-            restored = self.restore_v6_routes(iface, &route);
+            restored = self.add_again(iface, &route, is_v6);
         } else if !self.unsure.is_empty() {
-            restored = self.restore_v6_routes(iface, &route);
+            restored = self.add_again(iface, &route, is_v6);
         }
         // A missing route first: the other two errors say that the routes are in place.
         restored.and(result).and(address)
     }
 
-    /// Add every IPv6 route once more after an address came off the interface. One that is still
-    /// there answers "File exists". One that the host refuses is not there any more, so it is not
-    /// tracked either, and the next apply adds it. If the command did not run, nothing says whether
-    /// the route is there: it stays tracked, so that the teardown deletes it, and the next apply
-    /// comes here again.
-    fn restore_v6_routes(
+    /// Add each route that `which` picks once more: every IPv6 one after an address came off the
+    /// interface, those of an exit node when one is selected. One that is still there answers "File
+    /// exists". One that the host refuses is not there any more, so it is not tracked either, and
+    /// the next apply adds it. If the command did not run, nothing says whether the route is there:
+    /// it stays tracked, so that the teardown deletes it, and the next apply comes here again.
+    fn add_again(
         &mut self,
         iface: &str,
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+        which: impl Fn(&IpNet) -> bool,
     ) -> Result<(), HostNetError> {
         let mut result = Ok(());
-        self.unsure.clear();
+        let unsure = std::mem::take(&mut self.unsure);
         for net in self.installed_routes.installed().to_vec() {
-            if net.addr().is_ipv4() {
+            if !which(&net) && !unsure.contains(&net) {
                 continue;
             }
             match route(&route_add_argv(iface, &net), false) {
@@ -435,13 +437,25 @@ impl MacOsHostNet {
                         self.unsure.push(net);
                     }
                     result = result.and(Err(HostNetError::Route(format!(
-                        "{net} was lost with an interface address: {e}"
+                        "could not add {net} again: {e}"
                     ))));
                 }
                 Ok(()) => {}
             }
         }
         result
+    }
+
+    /// See [`HostNet::restore_exit_routes`]. A route of another program for the same destination
+    /// also answers "File exists" and is taken for ours.
+    fn restore_exit_routes_with(
+        &mut self,
+        route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+    ) {
+        let iface = self.installed_routes.if_name().to_owned();
+        if let Err(error) = self.add_again(&iface, route, crate::is_exit_route) {
+            tracing::warn!(%error, "an exit route is missing");
+        }
     }
 
     /// Remove the routes, then the IPv6 address.
@@ -985,6 +999,17 @@ impl HostNet for MacOsHostNet {
 
     fn reachable_dns(&self, dns: &HostDns) -> HostDns {
         self.dns_in_reach(dns)
+    }
+
+    fn has_exit_routes(&self) -> bool {
+        // Both families: the IPv6 routes go in also when the tailnet has only IPv4.
+        let mut routes = self.installed_routes.installed().to_vec();
+        routes.retain(|net| !self.unsure.contains(net));
+        crate::has_v4_exit_routes(&routes) && crate::has_v6_exit_routes(&routes)
+    }
+
+    fn restore_exit_routes(&mut self) {
+        self.restore_exit_routes_with(run_route);
     }
 
     fn teardown(&mut self) {
@@ -1654,6 +1679,49 @@ mod tests {
             (line.contains("delete") || line.contains("add -inet6 ::/1")).then_some("no buffer")
         });
         assert!(!result.unwrap_err().routes_in_place());
+    }
+
+    /// An apply skips a route that it takes for installed. A selected exit node needs its routes, so
+    /// they go in again. One that is not there for sure does not count, in either family.
+    #[test]
+    fn exit_routes_that_another_program_deleted_go_in_again() {
+        let mut host = TestDir::new().host();
+        let mut exit = v6_node(None);
+        exit.routed = vec![
+            "0.0.0.0/0".parse().unwrap(),
+            "192.0.2.0/24".parse().unwrap(),
+        ];
+        apply_routes(&mut host, &exit, |_| None).1.unwrap();
+        assert!(host.has_exit_routes());
+
+        let log = std::cell::RefCell::new(Vec::new());
+        host.restore_exit_routes_with(|argv, _| {
+            log.borrow_mut().push(argv.join(" "));
+            Err(HostNetError::Route("File exists".into()))
+        });
+        let log = log.into_inner();
+        assert_eq!(log.len(), 4, "only the exit routes: {log:?}");
+        assert!(host.has_exit_routes());
+
+        for lost in ["0.0.0.0/1", "8000::/1"] {
+            for error in [
+                || HostNetError::Route("no buffer".into()),
+                || HostNetError::Io(io::ErrorKind::WouldBlock.into()),
+            ] {
+                host.restore_exit_routes_with(|argv, _| match argv.iter().any(|a| a == lost) {
+                    true => Err(error()),
+                    false => Ok(()),
+                });
+                assert!(!host.has_exit_routes(), "{lost} is missing");
+                let (log, result) = apply_routes(&mut host, &exit, |_| None);
+                result.unwrap();
+                assert!(
+                    log.iter().any(|line| line.contains(lost)),
+                    "{lost}: {log:?}"
+                );
+                assert!(host.has_exit_routes());
+            }
+        }
     }
 
     /// Taking the new address off again in a rollback can drop the IPv6 routes too. Without them
