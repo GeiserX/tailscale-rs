@@ -164,6 +164,10 @@ pub struct Runtime {
     /// In TUN transport mode, the netstack with the sockets of this process. It shares the node's
     /// addresses with the kernel, see [`tun_endpoints`].
     tun_netstack: Option<WeakActorRef<NetstackActor>>,
+    /// Reference to the TUN actor in TUN transport mode, retained so [`Runtime::set_exit_node`]
+    /// can verify that host exit routes were actually installed before returning `Ok`.
+    #[cfg(feature = "tun")]
+    tun: Option<WeakActorRef<tun_actor::TunActor>>,
     /// Reference to the peer tracker for peer lookups.
     pub peer_tracker: WeakActorRef<PeerTracker>,
     /// Fallback TCP handler registry, bound to the application netstack. `None` in TUN transport
@@ -196,11 +200,12 @@ pub struct Runtime {
     /// `Env`, which keeps only the read side) so that only `Runtime::set_exit_node` can mutate the
     /// selection; the route updater and source filter re-read it via [`Env::exit_node`].
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
-    /// Refuse an exit node and subnet routes, as [`ts_control::Config::validate`] does at start.
-    tailnet_routes_only: bool,
     /// Whether the built-in network monitor runs. It is then the only one that reports the state
     /// of the network.
     built_in_monitor: bool,
+    /// Serializes [`Runtime::set_exit_node`] calls so a failed selection or dropped caller cannot
+    /// race with a concurrent selection or clear and roll back over it.
+    exit_node_lock: tokio::sync::Mutex<()>,
     /// Updated independently of the control-provided DNS view.
     exit_node_dns_tx: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
@@ -463,8 +468,6 @@ impl Runtime {
     ) -> Result<Self, Error> {
         config.validate()?;
 
-        let tailnet_routes_only =
-            cfg!(windows) && matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
         let start_netmon = should_start_netmon(
             &config.transport_mode,
             config.network_monitor,
@@ -1031,7 +1034,7 @@ impl Runtime {
             bus: env.bus.clone(),
             peer_tracker: peer_tracker.downgrade(),
             #[cfg(feature = "tun")]
-            tun,
+            tun: tun.clone(),
             #[cfg(feature = "portmapper")]
             portmap: portmap.get().cloned(),
             failure: security.failure(),
@@ -1055,6 +1058,8 @@ impl Runtime {
             multiderp,
             netstack,
             tun_netstack,
+            #[cfg(feature = "tun")]
+            tun,
             env,
             hosted_services,
             ssh_servers,
@@ -1062,8 +1067,8 @@ impl Runtime {
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
-            tailnet_routes_only,
             built_in_monitor: start_netmon,
+            exit_node_lock: tokio::sync::Mutex::new(()),
             exit_node_dns_tx: pref_cells.exit_node_dns,
             exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             linux_netfilter_tx: pref_cells.linux_netfilter,
@@ -2413,20 +2418,82 @@ impl Runtime {
     /// `None` clears the exit node (internet-bound traffic is then dropped, fail-closed, unless this
     /// node egresses directly). The selection is re-resolved against the live peer set, so passing a
     /// selector for a peer not yet in the netmap simply takes effect once that peer appears.
-    ///
-    /// A TUN node on Windows refuses a selector with
-    /// [`ExitNodeUnsupported`](ts_control::ConfigError::ExitNodeUnsupported) and stores nothing.
     pub async fn set_exit_node(
         &self,
         selector: Option<ts_control::ExitNodeSelector>,
     ) -> Result<(), Error> {
-        if self.tailnet_routes_only && selector.is_some() {
-            return Err(ts_control::ConfigError::ExitNodeUnsupported.into());
-        }
+        let _lock = self.exit_node_lock.lock().await;
+        let previous = self.exit_node_tx.borrow().clone();
         // Update the live cell every reader borrows from. `send_replace` keeps the value current
         // even with no active receivers (none can have dropped while the runtime is up, but it is
         // the right non-failing primitive here).
-        self.exit_node_tx.send_replace(selector);
+        self.exit_node_tx.send_replace(selector.clone());
+
+        // Restore `previous` synchronously if this future returns an error or is dropped while
+        // awaiting (e.g. a caller timeout). Declared after `_lock` so Rust drops it before
+        // releasing `exit_node_lock`. A task then brings the host and the peers in line. It waits
+        // for a full mailbox, and both actors read the selection only when they get to it.
+        struct RollbackOnDrop<'a> {
+            runtime: &'a Runtime,
+            previous: Option<ts_control::ExitNodeSelector>,
+            committed: bool,
+        }
+        impl Drop for RollbackOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                let runtime = self.runtime;
+                runtime.exit_node_tx.send_replace(self.previous.take());
+                let peer_tracker = runtime.peer_tracker.clone();
+                #[cfg(feature = "tun")]
+                let tun = runtime.tun.clone();
+                runtime.tokio.spawn(async move {
+                    #[cfg(feature = "tun")]
+                    if let Some(tun) = tun.as_ref().and_then(WeakActorRef::upgrade) {
+                        // The actor logs a failure and tries again.
+                        let new_exit_node = false;
+                        let apply = tun_actor::ApplyHostRoutesNow { new_exit_node };
+                        drop(tun.ask(apply).await);
+                    }
+                    if let Some(tracker) = peer_tracker.upgrade()
+                        && let Err(err) = tracker.ask(peer_tracker::RepublishState).await
+                    {
+                        tracing::warn!(
+                            %err,
+                            "failed to republish peer state after exit-node rollback"
+                        );
+                    }
+                });
+            }
+        }
+        #[cfg(feature = "tun")]
+        let new_exit_node = selector.is_some() && previous.is_none();
+        let mut rollback = RollbackOnDrop {
+            runtime: self,
+            previous,
+            committed: false,
+        };
+
+        // In TUN mode, when selecting an exit node, verify the host actually has exit routes in
+        // place before returning Ok; if not, `rollback` restores the previous selector and we
+        // return `HostRoutesFailed`. When clearing an exit node, still apply synchronously so
+        // `exit_routes_installed` is cleared before a subsequent selection, without failing clear.
+        #[cfg(feature = "tun")]
+        if let Some(tun) = self.tun.as_ref().and_then(WeakActorRef::upgrade) {
+            let applied = tun
+                .ask(tun_actor::ApplyHostRoutesNow { new_exit_node })
+                .await;
+            if selector.is_some() {
+                if let Err(e) = applied {
+                    drop(rollback);
+                    return Err(match e {
+                        kameo::error::SendError::HandlerError(inner) => inner,
+                        other => other.into(),
+                    });
+                }
+            }
+        }
 
         // Trigger an immediate re-resolution: the route updater (outbound routes + DoH delegation)
         // and the source filter (inbound validation) both recompute on an `Arc<PeerState>`, so a
@@ -2440,7 +2507,10 @@ impl Runtime {
             })?
             .ask(peer_tracker::RepublishState)
             .await
-            .map_err(Into::into)
+            .map_err(Into::<Error>::into)?;
+
+        rollback.committed = true;
+        Ok(())
     }
 
     /// The currently-selected exit node, or `None` if none is selected.
@@ -2468,14 +2538,7 @@ impl Runtime {
     /// `accept_routes` (and the exit selection) from `Env` and re-applies the host routes — so the
     /// toggle takes effect without rebuilding the device (the apply is an idempotent add-new/
     /// remove-gone diff). The exit-node default `/0` is still keyed on the exit selection, not this flag.
-    ///
-    /// A TUN node on Windows refuses `true` with
-    /// [`AcceptRoutesUnsupported`](ts_control::ConfigError::AcceptRoutesUnsupported) and stores
-    /// nothing.
     pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
-        if self.tailnet_routes_only && accept {
-            return Err(ts_control::ConfigError::AcceptRoutesUnsupported.into());
-        }
         // Update the live cell every reader borrows from (same primitive/rationale as set_exit_node).
         self.accept_routes_tx.send_replace(accept);
 
@@ -6179,41 +6242,25 @@ mod tests {
         }
     }
 
-    // A selection that is stored but not routed would leave internet traffic outside the tunnel.
     #[tokio::test]
-    async fn a_running_node_that_cannot_route_an_exit_node_does_not_store_one() {
+    async fn set_exit_node_and_accept_routes_update_live_prefs() {
         let config = ts_control::Config {
             server_url: "http://127.0.0.1:0".parse().unwrap(),
             disable_port_mapper: true,
             ..Default::default()
         };
-        let mut runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
             .await
             .unwrap();
         let exit = || Some("100.64.0.9".parse().unwrap());
-        runtime.tailnet_routes_only = true;
-
-        let err = runtime.set_exit_node(exit()).await.unwrap_err();
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidConfig(ts_control::ConfigError::ExitNodeUnsupported)
-        );
-        assert_eq!(runtime.exit_node(), None);
-        runtime.set_exit_node(None).await.unwrap();
-
-        let err = runtime.set_accept_routes(true).await.unwrap_err();
-        assert_eq!(
-            err.kind,
-            ErrorKind::InvalidConfig(ts_control::ConfigError::AcceptRoutesUnsupported)
-        );
-        assert!(!runtime.accept_routes());
-        runtime.set_accept_routes(false).await.unwrap();
-
-        runtime.tailnet_routes_only = false;
         runtime.set_exit_node(exit()).await.unwrap();
         assert_eq!(runtime.exit_node(), exit());
+        runtime.set_exit_node(None).await.unwrap();
+        assert_eq!(runtime.exit_node(), None);
         runtime.set_accept_routes(true).await.unwrap();
         assert!(runtime.accept_routes());
+        runtime.set_accept_routes(false).await.unwrap();
+        assert!(!runtime.accept_routes());
         runtime
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
@@ -6743,6 +6790,469 @@ mod tests {
             .unwrap();
 
         runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// Controlled `HostNet` for testing `Runtime::set_exit_node` end-to-end in TUN mode.
+    #[cfg(feature = "tun")]
+    type ScriptedResults =
+        Arc<std::sync::Mutex<std::collections::VecDeque<Result<(), ts_host_net::HostNetError>>>>;
+    #[cfg(feature = "tun")]
+    type ScriptedGate = Arc<
+        std::sync::Mutex<
+            Option<(
+                std::sync::mpsc::SyncSender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    >;
+
+    #[cfg(feature = "tun")]
+    struct ScriptedHostState {
+        results: ScriptedResults,
+        gate: ScriptedGate,
+        /// Refuse any apply whose `routed` list contains this subnet (deterministic across
+        /// background `PeerState` republishes).
+        refuse_subnet: Arc<std::sync::Mutex<Option<ipnet::Ipv4Net>>>,
+        /// Whether the fake host currently has exit routes installed in its route table.
+        exit_routes_present: Arc<std::sync::atomic::AtomicBool>,
+        /// As `gate`, for the next apply without exit routes.
+        clear_gate: ScriptedGate,
+        /// How often the host was asked to put back lost exit routes.
+        restores: std::sync::atomic::AtomicUsize,
+        /// Whether each apply with exit routes was for a new exit node.
+        new_exit: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[cfg(feature = "tun")]
+    struct ScriptedHostNet {
+        state: Arc<ScriptedHostState>,
+    }
+
+    #[cfg(feature = "tun")]
+    impl ts_host_net::HostNet for ScriptedHostNet {
+        fn apply_routes(
+            &mut self,
+            routes: &ts_host_net::HostRoutes,
+        ) -> Result<(), ts_host_net::HostNetError> {
+            let is_exit = routes.routed.iter().any(|n| n.prefix_len() == 0);
+            if is_exit {
+                let mut new_exit = self.state.new_exit.lock().unwrap();
+                new_exit.push(routes.new_exit_node);
+            }
+            if let Some(bad) = *self.state.refuse_subnet.lock().unwrap()
+                && routes.routed.contains(&bad)
+            {
+                return Err(ts_host_net::HostNetError::Route(format!(
+                    "add {bad}: File exists"
+                )));
+            }
+            if is_exit {
+                let gate = self.state.gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                let res = self
+                    .state
+                    .results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Ok(()));
+                if res.is_ok() {
+                    self.state
+                        .exit_routes_present
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return res;
+            }
+            self.state
+                .exit_routes_present
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let gate = self.state.clear_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Ok(())
+        }
+
+        fn restore_exit_routes(&mut self) {
+            self.state
+                .restores
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn apply_dns(
+            &mut self,
+            _dns: &ts_host_net::HostDns,
+        ) -> Result<(), ts_host_net::HostNetError> {
+            Ok(())
+        }
+
+        fn teardown(&mut self) {
+            self.state
+                .exit_routes_present
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn has_exit_routes(&self) -> bool {
+            self.state
+                .exit_routes_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[cfg(feature = "tun")]
+    async fn spawn_tun_runtime_with_scripted_host() -> (Arc<Runtime>, Arc<ScriptedHostState>) {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            ..Default::default()
+        };
+        let runtime = Arc::new(
+            Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap(),
+        );
+        let state = Arc::new(ScriptedHostState {
+            results: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            gate: Arc::new(std::sync::Mutex::new(None)),
+            refuse_subnet: Arc::new(std::sync::Mutex::new(None)),
+            exit_routes_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            clear_gate: Arc::new(std::sync::Mutex::new(None)),
+            restores: Default::default(),
+            new_exit: Default::default(),
+        });
+        let tun = runtime
+            .tun
+            .as_ref()
+            .and_then(WeakActorRef::upgrade)
+            .expect("TUN actor must be running");
+        tun.ask(tun_actor::AttachHostForTest {
+            host: Box::new(ScriptedHostNet {
+                state: state.clone(),
+            }),
+            if_name: "tun0".into(),
+            self_node: tun_actor::tests::fixture_node(),
+        })
+        .await
+        .unwrap();
+        (runtime, state)
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_rolls_back_on_host_route_failure() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        state
+            .results
+            .lock()
+            .unwrap()
+            .push_back(Err(ts_host_net::HostNetError::Route(
+                "IPv4 disabled on adapter".into(),
+            )));
+        let err = runtime.set_exit_node(Some(x)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+        assert_eq!(
+            runtime.exit_node(),
+            None,
+            "failed selection must roll back exit_node to None"
+        );
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_concurrent_clear_wins_over_failed_rollback() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let w: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        // While W is selected (without exit routes installed), a refused selection of X racing
+        // with a clear (None) must end at None and never roll W back over the clear.
+        runtime.exit_node_tx.send_replace(Some(w));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        state
+            .results
+            .lock()
+            .unwrap()
+            .push_back(Err(ts_host_net::HostNetError::Route("refused X".into())));
+
+        let rt1 = runtime.clone();
+        let h1 = tokio::spawn(async move { rt1.set_exit_node(Some(x)).await });
+        entered_rx.recv().unwrap();
+
+        let rt2 = runtime.clone();
+        let h2 = tokio::spawn(async move { rt2.set_exit_node(None).await });
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            h1.await.unwrap().unwrap_err().kind,
+            ErrorKind::HostRoutesFailed
+        );
+        h2.await.unwrap().unwrap();
+        assert_eq!(runtime.exit_node(), None);
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_concurrent_switch_wins_over_failed_rollback() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+        let y: ts_control::ExitNodeSelector = "100.64.0.3".parse().unwrap();
+
+        // A refused selection of X racing with a succeeding selection of Y must end at Some(Y)
+        // and never roll None back over Y.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        {
+            let mut q = state.results.lock().unwrap();
+            q.push_back(Err(ts_host_net::HostNetError::Route("refused X".into())));
+            q.push_back(Ok(()));
+        }
+
+        let rt1 = runtime.clone();
+        let h1 = tokio::spawn(async move { rt1.set_exit_node(Some(x)).await });
+        entered_rx.recv().unwrap();
+
+        let rt2 = runtime.clone();
+        let y2 = y.clone();
+        let h2 = tokio::spawn(async move { rt2.set_exit_node(Some(y2)).await });
+        tokio::task::yield_now().await;
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            h1.await.unwrap().unwrap_err().kind,
+            ErrorKind::HostRoutesFailed
+        );
+        h2.await.unwrap().unwrap();
+        assert_eq!(runtime.exit_node(), Some(y));
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_rolls_back_when_caller_drops_future() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        state
+            .results
+            .lock()
+            .unwrap()
+            .push_back(Err(ts_host_net::HostNetError::Route("refused X".into())));
+
+        let rt = runtime.clone();
+        let handle = tokio::spawn(async move { rt.set_exit_node(Some(x)).await });
+        entered_rx.recv().unwrap();
+        handle.abort();
+        drop(handle.await);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            runtime.exit_node(),
+            None,
+            "dropping set_exit_node while awaiting must roll back to previous selector"
+        );
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// The host can have lost the routes already when the caller gives up on a clear. The selection
+    /// comes back, so the routes must too.
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_clear_brings_the_exit_routes_back() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let a: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let present = || {
+            state
+                .exit_routes_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let restores = || state.restores.load(std::sync::atomic::Ordering::Relaxed);
+        runtime.set_exit_node(Some(a.clone())).await.unwrap();
+        assert!(present());
+        assert_eq!(restores(), 1);
+        let new_exit = || std::mem::take(&mut *state.new_exit.lock().unwrap());
+        assert!(new_exit().contains(&true));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *state.clear_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let rt = runtime.clone();
+        let clear = tokio::spawn(async move { rt.set_exit_node(None).await });
+        entered_rx.recv().unwrap();
+        clear.abort();
+        drop(clear.await);
+        assert!(!present());
+        assert_eq!(runtime.exit_node(), Some(a.clone()));
+        release_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !present() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the routes of the selected exit node are back");
+        // The host must take it for the exit node that was in use all the time.
+        let applies = new_exit();
+        assert!(
+            !applies.is_empty() && !applies.contains(&true),
+            "{applies:?}"
+        );
+
+        // Behind this one no request of the dropped clear is left.
+        runtime.set_exit_node(Some(a)).await.unwrap();
+        let before = restores();
+        runtime.set_exit_node(None).await.unwrap();
+        assert!(!present());
+        assert_eq!(restores(), before, "a clear restores nothing");
+
+        // The task of the rollback can still hold the runtime's actors for a moment.
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_allows_switching_when_exit_routes_remain_in_host() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let a: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let b: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        // Exit node A installs exit routes in the host.
+        runtime.set_exit_node(Some(a)).await.unwrap();
+        assert!(
+            state
+                .exit_routes_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        // Refuse by route content (every apply carrying 0.0.0.0/0 fails with an unrelated
+        // subnet-route conflict) while the host keeps A's exit routes in place.
+        *state.refuse_subnet.lock().unwrap() = Some("0.0.0.0/0".parse().unwrap());
+        runtime.set_exit_node(Some(b.clone())).await.unwrap();
+        assert_eq!(runtime.exit_node(), Some(b));
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_fails_after_clear_when_host_refuses() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let a: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        runtime.set_exit_node(Some(a)).await.unwrap();
+        runtime.set_exit_node(None).await.unwrap();
+        assert!(
+            !state
+                .exit_routes_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        *state.refuse_subnet.lock().unwrap() = Some("0.0.0.0/0".parse().unwrap());
+        let err = runtime.set_exit_node(Some(x)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+        assert_eq!(runtime.exit_node(), None);
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// Accepted subnets can cover all addresses, so routes in the host do not show that an exit node
+    /// was in use before.
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_first_exit_node_fails_whatever_routes_the_host_has() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        state
+            .exit_routes_present
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *state.refuse_subnet.lock().unwrap() = Some("0.0.0.0/0".parse().unwrap());
+        let selector = Some("100.64.0.1".parse().unwrap());
+        let err = runtime.set_exit_node(selector).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+        assert_eq!(runtime.exit_node(), None);
+
+        // The task of the rollback can still hold the runtime's actors for a moment.
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_fails_on_switch_when_host_lost_exit_routes() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let a: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let b: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        runtime.set_exit_node(Some(a.clone())).await.unwrap();
+        // Simulate IPv4 being disabled on the Windows TUN adapter: the host drops the exit routes
+        // and refuses the next apply. Switching A -> B must fail and roll back to A.
+        state
+            .exit_routes_present
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *state.refuse_subnet.lock().unwrap() = Some("0.0.0.0/0".parse().unwrap());
+        let err = runtime.set_exit_node(Some(b)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+        assert_eq!(runtime.exit_node(), Some(a));
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
             .graceful_shutdown(Some(Duration::from_secs(5)))
             .await;
     }
