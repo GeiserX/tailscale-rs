@@ -41,7 +41,13 @@
 //!    ([`FILE_SHARING_SEND_PEER_CAP`], `tailcfg/peercap/peercap.go:33`). When no filter or grants
 //!    are available, capability lookup returns empty (deny by default).
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use kameo::actor::ActorRef;
 use netstack::{
@@ -50,7 +56,7 @@ use netstack::{
     netsock::{TcpListener, TcpStream},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Semaphore, watch},
     task::JoinSet,
     time::timeout,
@@ -282,24 +288,62 @@ async fn serve(
     }
 }
 
-/// Run `answer`, and end it when the address of its connection goes to a peer outside tailnet lock.
+/// A connection that ends when its address goes to a peer outside tailnet lock.
 ///
-/// The dataplane notes such a sender before it passes the packet on. So this sees it before the
-/// answer can go on with what that peer sent, or send it more.
-async fn while_inside_lock(
-    outside: &ts_dataplane::PeerApiOnlySources,
-    peer: std::net::IpAddr,
-    answer: impl Future<Output = std::io::Result<()>>,
-) -> std::io::Result<()> {
-    let mut answer = std::pin::pin!(answer);
-    core::future::poll_fn(|cx| {
-        if outside.contains(peer) {
-            tracing::debug!(%peer, "peerapi: a peer outside tailnet lock has the address now");
-            return core::task::Poll::Ready(Ok(()));
+/// The dataplane notes such a sender before it passes the packet on. So a look after each read finds
+/// it before a request can use what that peer sent, and a look before each write keeps the rest of
+/// the answer from it.
+pub(crate) struct InsideLock<'a, S> {
+    pub(crate) stream: S,
+    pub(crate) peer: std::net::IpAddr,
+    pub(crate) outside: &'a ts_dataplane::PeerApiOnlySources,
+}
+
+impl<S> InsideLock<'_, S> {
+    fn check(&self) -> std::io::Result<()> {
+        if self.outside.contains(self.peer) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a peer outside tailnet lock has the address now",
+            ));
         }
-        answer.as_mut().poll(cx)
-    })
-    .await
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for InsideLock<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let filled = buf.filled().len();
+        let read = ready!(Pin::new(&mut self.stream).poll_read(cx, buf));
+        let allowed = self.check();
+        if allowed.is_err() {
+            buf.set_filled(filled);
+        }
+        Poll::Ready(allowed.and(read))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for InsideLock<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// Read one request's headers off `stream`, classify the route, and dispatch. Reads only up to the
@@ -364,6 +408,11 @@ async fn route_conn(
     // accepted, or that one has sent from it since.
     let peer = stream.remote_addr().ip();
     let outside_lock = outside_lock || peerapi_only_sources.contains(peer);
+    let inside_lock = |stream| InsideLock {
+        stream,
+        peer,
+        outside: peerapi_only_sources,
+    };
     let open_to_all = matches!(
         route,
         Route::Root | Route::Ingress | Route::IngressMethodNotAllowed
@@ -375,16 +424,16 @@ async fn route_conn(
     match route {
         Route::TaildropGet { encoded_name } => {
             let src = stream.remote_addr();
-            let answer = handle_taildrop_get(
-                stream,
+            handle_taildrop_get(
+                inside_lock(stream),
                 encoded_name,
                 src,
                 view_rx,
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
-            );
-            while_inside_lock(peerapi_only_sources, peer, answer).await
+            )
+            .await
         }
         Route::TaildropPut { encoded_name } => {
             // Extract everything we need from the borrowed `req` into owned values *before* moving
@@ -395,8 +444,8 @@ async fn route_conn(
             let src = stream.remote_addr();
             // `req` (which borrows `seed`) is not used past here, so NLL ends the borrow and `seed`
             // can be moved into the handler below.
-            let answer = handle_taildrop_put(
-                stream,
+            handle_taildrop_put(
+                inside_lock(stream),
                 seed,
                 header_end,
                 encoded_name,
@@ -407,8 +456,8 @@ async fn route_conn(
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
-            );
-            while_inside_lock(peerapi_only_sources, peer, answer).await
+            )
+            .await
         }
         // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
         // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
@@ -460,8 +509,8 @@ async fn route_conn(
         // Everything else is handed to the DoH handler (which itself returns 404 for a path that
         // is not `/dns-query`).
         Route::DohOrOther => {
-            let answer = crate::peerapi_doh::handle_conn(
-                stream,
+            crate::peerapi_doh::handle_conn(
+                inside_lock(stream),
                 seed,
                 header_end,
                 dialer,
@@ -470,8 +519,8 @@ async fn route_conn(
                 forward_exit_egress,
                 host_resolver,
                 app_connector,
-            );
-            while_inside_lock(peerapi_only_sources, peer, answer).await
+            )
+            .await
         }
     }
 }
@@ -957,7 +1006,7 @@ async fn write_http_status<S: AsyncWriteExt + Unpin>(
 /// Handle one `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums)
 /// Taildrop resume request (Go `feature/taildrop/peerapi.go:85-123`).
 async fn handle_taildrop_get(
-    stream: TcpStream,
+    stream: InsideLock<'_, TcpStream>,
     encoded_name: String,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -1094,7 +1143,7 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
 /// mapping mirrors Go: `InvalidFileName` → `400`, `FileExists` → `409 Conflict`, `Io` → `500`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_put(
-    stream: TcpStream,
+    stream: InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
     encoded_name: String,
@@ -2164,6 +2213,46 @@ pub(crate) mod tests {
             }
             other => panic!("unexpected route {other:?}"),
         }
+    }
+
+    /// The address goes to a peer outside tailnet lock just as its first bytes arrive.
+    #[tokio::test]
+    async fn a_connection_passes_nothing_on_from_or_to_a_peer_outside_the_lock() {
+        struct TakenOver(ts_dataplane::PeerApiOnlySources, IpAddr);
+        impl AsyncRead for TakenOver {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.add(self.1);
+                buf.put_slice(b"theirs");
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let peer = src("100.64.0.9").ip();
+        let outside = ts_dataplane::PeerApiOnlySources::default();
+        let mut conn = InsideLock {
+            stream: TakenOver(outside.clone(), peer),
+            peer,
+            outside: &outside,
+        };
+        let mut got = Vec::new();
+        assert_eq!(conn.read_buf(&mut got).await.unwrap_err().kind(), denied);
+        assert_eq!(got, b"");
+
+        let outside = ts_dataplane::PeerApiOnlySources::default();
+        let mut conn = InsideLock {
+            stream: Vec::new(),
+            peer,
+            outside: &outside,
+        };
+        conn.write_all(b"before").await.unwrap();
+        outside.add(peer);
+        assert_eq!(conn.write_all(b"after").await.unwrap_err().kind(), denied);
+        assert_eq!(conn.stream, b"before");
     }
 
     #[tokio::test]
