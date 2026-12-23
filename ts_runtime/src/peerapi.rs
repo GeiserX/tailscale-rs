@@ -711,15 +711,34 @@ fn current_cap_grants(
 }
 
 /// Resolve `ip` (after unmapping IPv4-mapped IPv6, Go `netaddr.Unmap` at
-/// `ipn/ipnlocal/peerapi.go:210`) to the known tailnet node (peer or self) in `view`.
+/// `ipn/ipnlocal/peerapi.go:210`) to the known tailnet node (peer or self) in `view`, by any single
+/// address the node has, as WhoIs does (Go asks it, `peerapi.go:216`).
 fn resolve_source_node(view: &DnsView, ip: std::net::IpAddr) -> Option<&ts_control::Node> {
+    resolve_source_peer(view, ip).or_else(|| {
+        let ip = ip.to_canonical();
+        let me = view.self_node.as_ref()?;
+        crate::status::node_ips(me).any(|a| a == ip).then_some(me)
+    })
+}
+
+/// [`resolve_source_node`] without self. The address index has only two addresses of a peer. It
+/// goes first, because it names the peer the tunnel gives a shared address to. Of the peers that
+/// share a further address the one with the highest ID has it
+/// (`ipn/ipnlocal/node_backend.go:749-771`).
+pub(crate) fn resolve_source_peer(
+    view: &DnsView,
+    ip: std::net::IpAddr,
+) -> Option<&ts_control::Node> {
     let ip = ip.to_canonical();
-    if let Some((_, peer)) = view.peers.as_ref().and_then(|p| p.get(&ip)) {
-        return Some(peer);
-    }
-    view.self_node
-        .as_ref()
-        .filter(|n| crate::status::node_ips(n).any(|a| a == ip))
+    let owns_ip = |n: &&ts_control::Node| crate::status::node_ips(n).any(|a| a == ip);
+    let peers = view.peers.as_ref();
+    peers
+        .and_then(|p| p.get(&ip).map(|(_, peer)| peer))
+        .filter(owns_ip)
+        .or_else(|| {
+            let peers = peers.into_iter().flat_map(|p| p.peers().values());
+            peers.filter(owns_ip).max_by_key(|n| n.id)
+        })
 }
 
 /// Whether `peer` is an untagged node owned by the same user as this untagged node — Go
@@ -2761,6 +2780,58 @@ pub(crate) mod tests {
             assert_eq!(accepted.unwrap().local_addr().ip(), to);
             dialed.unwrap();
         }
+    }
+
+    /// Control can give a peer more than one address of a family, and each is that peer, with its own
+    /// grants. A range is not an address of a peer, so nobody inside it is one (Go v1.106.0
+    /// `ipn/ipnlocal/node_backend.go:749-771`).
+    #[test]
+    fn a_further_address_of_a_peer_is_that_peer() {
+        let node = |id: i64, name: &str, further: &[&str]| {
+            let own = format!("100.64.0.{id}");
+            let mut node = node_at(name, &own);
+            node.id = id;
+            node.node_key = [id as u8; 32].into();
+            node.user_id = id;
+            node.addresses = further.iter().map(|ip| ip.parse().unwrap()).collect();
+            node.addresses.push(format!("{own}/32").parse().unwrap());
+            node
+        };
+        let mut self_node = node(1, "self", &[]);
+        self_node
+            .cap_map
+            .insert(FILE_SHARING_NODE_CAP.to_string(), Vec::new());
+        let shared = "100.64.1.1/32";
+        let v = view_with_nodes(
+            self_node,
+            &[
+                node(9, "last", &[shared]),
+                node(8, "first", &[shared, "100.64.1.8/32", "100.64.2.0/24"]),
+            ],
+        );
+        let id_of = |ip: &str| {
+            let node = resolve_source_node(&v, ip.parse().unwrap());
+            node.map(|node| node.stable_id.0.as_str())
+        };
+        assert_eq!(id_of("100.64.0.8"), Some("first"));
+        assert_eq!(id_of("100.64.1.8"), Some("first"));
+        assert_eq!(id_of("100.64.1.1"), Some("last"));
+        assert_eq!(id_of("100.64.2.0"), None);
+        assert_eq!(id_of("100.64.2.8"), None);
+
+        // The peer still needs a grant for the address it comes from.
+        let to = "100.64.0.1/32";
+        let first_only = [cap_grant("100.64.0.8/32", to, FILE_SHARING_SEND_PEER_CAP)];
+        let further = [cap_grant("100.64.1.8/32", to, FILE_SHARING_SEND_PEER_CAP)];
+        let from = src("100.64.1.8");
+        assert_eq!(gate_taildrop(&v, &[], from, true), GateDecision::Deny);
+        assert_eq!(
+            gate_taildrop(&v, &first_only, from, true),
+            GateDecision::Deny
+        );
+        assert_eq!(gate_taildrop(&v, &further, from, true), GateDecision::Allow);
+        let ingress = [cap_grant("100.64.1.8/32", to, INGRESS_PEER_CAP)];
+        assert_eq!(gate_ingress(&v, &ingress, from), GateDecision::Allow);
     }
 
     /// Each hand-off goes to the listener of the port the public client hit. A port without one
