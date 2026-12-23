@@ -26,6 +26,8 @@ use ts_netstack_smoltcp::{
 const PEER_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 const PEER_IP6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
 const PEER_PORT: u16 = 1000;
+/// Only so that a broken test fails instead of hanging.
+const HANG: Duration = Duration::from_secs(10);
 
 /// Spawn a loopback TCP echo server, returning its address. Stands in for a "real OS socket"
 /// destination that the forwarder dials.
@@ -1009,6 +1011,82 @@ async fn ipv6_subnet_route_carries_tcp_and_udp() {
         tokio::time::timeout(Duration::from_secs(20), round_trips)
             .await
             .expect("the IPv6 service was not reached");
+    }
+}
+
+/// A 4via6 address is reached through a 4via6 route only. A wide IPv6 route covers the address too,
+/// and must not lead to the IPv4 address inside it: not to a public one, not to one on the LAN.
+#[tokio::test]
+async fn wide_ipv6_routes_lead_to_no_4via6_address() {
+    /// Reports each dial, and refuses it.
+    struct Report(tokio::sync::mpsc::UnboundedSender<(&'static str, SocketAddr)>);
+    impl RealDialer for Report {
+        async fn dial_tcp(
+            &self,
+            _: FlowClass,
+            dst: SocketAddr,
+        ) -> Result<tokio::net::TcpStream, DialError> {
+            self.0.send(("tcp", dst)).unwrap();
+            Err(DialError::NotAdvertised)
+        }
+        async fn dial_udp(&self, _: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
+            self.0.send(("udp", dst)).unwrap();
+            Err(DialError::NotAdvertised)
+        }
+    }
+
+    let site7: SocketAddr = "[fd7a:115c:a1e0:b1a:0:7:c000:22a]:443".parse().unwrap();
+    for (routes, advertised) in [
+        (&["fd00::/8"][..], false),
+        (&["fc00::/7"], false),
+        (&["::/0"], false),
+        (&["::/0", "fd00::/8", "fd7a:115c:a1e0:b1a:0:7::/96"], true),
+    ] {
+        // On-demand ports, an explicit port, and TCP that is accepted before the dial.
+        for (ports, syn_gate) in [
+            (None, true),
+            (Some(vec![443]), true),
+            (Some(vec![443]), false),
+        ] {
+            let context = format!("{routes:?}, ports {ports:?}, syn_gate {syn_gate}");
+            let table = RouteTable::new(routes.iter().map(|r| r.parse().unwrap()));
+            let (report, mut dials) = tokio::sync::mpsc::unbounded_channel();
+            let (peer_ch, _task) = spawn_with_ingress(table, Report(report), ports, syn_gate).await;
+            let peer = SocketAddr::new(PEER_IP6.into(), PEER_PORT);
+            let udp = peer_ch.udp_bind(peer).await.unwrap();
+            // Sites and addresses that no 4via6 route covers, then the one that may be covered.
+            for dst in [
+                "[fd7a:115c:a1e0:b1a:0:99:cb00:7101]:443",
+                "[fd7a:115c:a1e0:b1a:0:99:c0a8:101]:443",
+                "[fd7a:115c:a1e0:b1a:1:7:c000:22a]:443",
+                "[fd7a:115c:a1e0:b1a:0:7:c000:22a]:443",
+            ] {
+                let dst: SocketAddr = dst.parse().unwrap();
+                udp.send_to(dst, b"hi").await.unwrap();
+                // The answer comes after the dial, if there is one.
+                let connect = tokio::time::timeout(HANG, peer_ch.tcp_connect(peer, dst)).await;
+                if let Ok(mut stream) = connect.expect("no answer to the SYN") {
+                    use tokio::io::AsyncReadExt;
+                    assert!(!syn_gate, "{context}: accepted");
+                    let end = tokio::time::timeout(HANG, stream.read(&mut [0; 1])).await;
+                    assert!(!matches!(end.expect("left open"), Ok(1..)));
+                }
+            }
+            let mut seen = Vec::new();
+            while seen.len() < 2 * usize::from(advertised)
+                && let Ok(Some(dial)) = tokio::time::timeout(HANG, dials.recv()).await
+            {
+                seen.push(dial);
+            }
+            // Nothing tells when the relay has dropped the last datagram.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while let Ok(dial) = dials.try_recv() {
+                seen.push(dial);
+            }
+            seen.sort();
+            let expected = [("tcp", site7), ("udp", site7)];
+            assert_eq!(seen, expected[..2 * usize::from(advertised)], "{context}");
+        }
     }
 }
 
