@@ -489,14 +489,8 @@ impl DnsView {
         if ip.is_unspecified() {
             return None;
         }
-        if let Some(node) = self
-            .peers
-            .as_ref()
-            .and_then(|p| p.get(&ip).map(|(_, n)| n.clone()))
-        {
-            return Some(node);
-        }
-
+        // Not by the address index: it has only two addresses of each peer, so it would prefer the
+        // peer that has `ip` among those.
         let has_ip = |n: &&Node| {
             IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
                 || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
@@ -4130,6 +4124,8 @@ mod tests {
             node.tailnet = tailnet.map(str::to_owned);
             node.tailnet_address.ipv4 = v4.parse().unwrap();
             node.tailnet_address.ipv6 = v6.parse().unwrap();
+            // The ones of `test_node` belong to the peer above.
+            node.addresses.clear();
             db.upsert(&node);
         }
         let mut view = view_with_peer();
@@ -4193,6 +4189,8 @@ mod tests {
             db.upsert(&node(id, name, &[&own, "100.64.1.1/32", "100.64.2.0/24"]));
         }
         db.upsert(&node(6, "six", &["fd7a:115c:a1e0::66/128"]));
+        db.upsert(&node(5, "five", &["100.64.0.9/32"]));
+        db.upsert(&node(10, "ten", &["100.64.0.6/32"]));
         let mut view = view_with_peer();
         view.peers = Some(Arc::new(db));
         view.self_node = Some(node(7, "me", &["100.64.1.7/32", "100.64.1.1/32"]));
@@ -4208,6 +4206,10 @@ mod tests {
             ),
             // The node that Go writes to its table last.
             ("100.64.1.1", Some("last.user.ts.net")),
+            // Also when the address is the first one of a peer, whether that peer has the higher ID
+            // or not.
+            ("100.64.0.6", Some("ten.user.ts.net")),
+            ("100.64.0.9", Some("last.user.ts.net")),
             ("100.64.2.0", None),
             ("100.64.2.1", None),
         ] {
