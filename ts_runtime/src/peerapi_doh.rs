@@ -514,7 +514,8 @@ pub(crate) fn dns_source_allowed(
     filter: Option<&(dyn ts_packetfilter::Filter + Send + Sync)>,
     src: std::net::IpAddr,
 ) -> bool {
-    let Some((_, peer)) = view.peers.as_ref().and_then(|p| p.get(&src)) else {
+    let src = src.to_canonical();
+    let Some(peer) = crate::peerapi::resolve_source_peer(view, src) else {
         tracing::debug!(%src, "peerapi doh: source is not a known tailnet peer");
         return false;
     };
@@ -1701,6 +1702,27 @@ mod tests {
             doh_request_path(&v, Some(&*filter), src, &tailnet_q, true),
             Served::Forbidden
         ));
+    }
+
+    /// A peer that asks from another of its addresses than the first is still that peer, and the ACL
+    /// judges the address it asks from.
+    #[test]
+    fn a_peer_is_known_by_every_address() {
+        let mut peer = peer_node("host", "100.64.0.1/32", "fd7a::1/128");
+        for further in ["100.64.0.1/32", "100.64.1.1/32", "100.64.2.0/24"] {
+            peer.addresses.push(further.parse().unwrap());
+        }
+        let mut db = crate::peer_tracker::PeerDb::default();
+        db.upsert(&peer);
+        let mut v = view_with_peer();
+        v.peers = Some(Arc::new(db));
+        let any = filter_of(vec![tcp_rule("0.0.0.0/0", "0.0.0.0/0", 0..=u16::MAX)]);
+        let first = filter_of(vec![tcp_rule("100.64.0.1/32", "0.0.0.0/0", 53..=53)]);
+        let further = "100.64.1.1".parse().unwrap();
+        assert!(dns_source_allowed(&v, Some(&*any), further));
+        assert!(!dns_source_allowed(&v, Some(&*first), further));
+        let in_the_range = "100.64.2.1".parse().unwrap();
+        assert!(!dns_source_allowed(&v, Some(&*any), in_the_range));
     }
 
     #[test]
