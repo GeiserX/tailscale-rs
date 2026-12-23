@@ -36,7 +36,8 @@
 //! `dns.lock` in the same directory. A node takes its own lock first. The lock files stay; macOS
 //! empties `/var/run` when it boots.
 //!
-//! A node that stops waits longer for `dns.lock` ([`STOP_LOCK_WAIT`]), because nobody may be left to
+//! An ordinary change waits only [`APPLY_LOCK_WAIT`] for a lock, because it runs on an async worker;
+//! its caller tries again. A node that stops waits longer for `dns.lock` ([`STOP_LOCK_WAIT`]), because nobody may be left to
 //! try again. The lock of a process that dies is free at once, so only a live process that is stuck
 //! can make it give up. It then still removes its own settings, and what other dead nodes left stays
 //! until the next start or [`clean_up_dns`](crate::clean_up_dns).
@@ -87,8 +88,11 @@ const RESOLVER_FILE_OWNER: &str = "# Interface ";
 const LOCK_DIR: &str = "/var/run/tailscale-rs";
 /// Held for one change of the DNS settings.
 const DNS_LOCK: &str = "dns.lock";
-/// How long to wait for a lock. Another node holds [`DNS_LOCK`] for a few `scutil` calls.
+/// How long a clean-up waits for [`DNS_LOCK`]. Another node holds it for a few `scutil` calls.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long an ordinary change waits for a lock. It runs on an async worker, and whoever asked for it
+/// tries again after an error.
+const APPLY_LOCK_WAIT: Duration = Duration::from_millis(100);
 /// How long a node that stops waits for [`DNS_LOCK`].
 const STOP_LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_RETRY: Duration = Duration::from_millis(10);
@@ -101,7 +105,11 @@ fn node_lock(if_name: &str) -> String {
 /// The directory with the lock files, [`LOCK_DIR`] except in tests.
 struct Locks {
     dir: PathBuf,
+    /// See [`APPLY_LOCK_WAIT`].
     wait: Duration,
+    /// See [`LOCK_WAIT`].
+    clean_up_wait: Duration,
+    /// See [`STOP_LOCK_WAIT`].
     stop_wait: Duration,
     /// Set once a lock was found held.
     #[cfg(test)]
@@ -309,6 +317,7 @@ impl MacOsHostNet {
         Self::with_host(
             RESOLVER_DIR.into(),
             LOCK_DIR.into(),
+            APPLY_LOCK_WAIT,
             LOCK_WAIT,
             STOP_LOCK_WAIT,
         )
@@ -318,6 +327,7 @@ impl MacOsHostNet {
         resolver_dir: PathBuf,
         lock_dir: PathBuf,
         wait: Duration,
+        clean_up_wait: Duration,
         stop_wait: Duration,
     ) -> Self {
         Self {
@@ -326,6 +336,7 @@ impl MacOsHostNet {
             locks: Locks {
                 dir: lock_dir,
                 wait,
+                clean_up_wait,
                 stop_wait,
                 #[cfg(test)]
                 waited: Default::default(),
@@ -351,7 +362,7 @@ impl MacOsHostNet {
         &self,
         mut run: impl FnMut(&str) -> Result<Output, HostNetError>,
     ) -> Result<(), HostNetError> {
-        let _dns_lock = self.lock_dns(self.locks.wait)?;
+        let _dns_lock = self.lock_dns(self.locks.clean_up_wait)?;
         self.remove_stale_dns(&mut run)
     }
 
@@ -857,7 +868,8 @@ mod tests {
         /// One node on this Mac. It gives up on a lock at once.
         fn host(&self) -> MacOsHostNet {
             let locks = self.0.join("locks");
-            MacOsHostNet::with_host(self.resolver_dir(), locks, Duration::ZERO, Duration::ZERO)
+            let no_wait = Duration::ZERO;
+            MacOsHostNet::with_host(self.resolver_dir(), locks, no_wait, no_wait, no_wait)
         }
 
         /// Hold a lock, as another node would.
@@ -1478,6 +1490,13 @@ mod tests {
         );
         assert!(host.apply_dns_with(&withdrawal(), no_scutil).is_err());
         assert_eq!(dir.files(), before);
+
+        // An ordinary change does not wait as long as a clean-up: it holds up an async worker.
+        host.locks.wait = APPLY_LOCK_WAIT;
+        host.locks.clean_up_wait = LOCK_WAIT;
+        let started = Instant::now();
+        assert!(host.apply_dns_with(&primary(), no_scutil).is_err());
+        assert!(started.elapsed() < LOCK_WAIT / 2, "{:?}", started.elapsed());
 
         // With time to wait, it goes on as soon as the other one is done.
         host.locks.wait = LOCK_WAIT;

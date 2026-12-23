@@ -981,9 +981,7 @@ impl PeerPaths {
         if let Some(i) = peer_mtu::WIRE_MTUS.iter().position(|m| Some(*m) == mtu) {
             let (m, mtu) = (metrics(), i64::from(peer_mtu::WIRE_MTUS[i]));
             m.peer_mtu_probes_answered[i].inc();
-            if m.max_peer_mtu_probed.value() < mtu {
-                m.max_peer_mtu_probed.set(mtu);
-            }
+            m.max_peer_mtu_probed.set_max(mtu);
         }
 
         self.recompute_best(now, to, mtu);

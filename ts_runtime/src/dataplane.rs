@@ -359,21 +359,27 @@ impl UnderlayFromDataplane {
     /// The next batch of packets to send to a peer, or `None` once the dataplane has gone away.
     /// Cancel-safe, like the channel it wraps.
     pub async fn recv(&mut self) -> Option<(PeerId, Vec<PacketMut>)> {
-        Some(self.recv_queued().await?.1)
+        let (_, (peer, packets)) = self.recv_queued().await?;
+        self.note_sent(peer, &packets);
+        Some((peer, packets))
     }
 
     /// [`recv`](Self::recv), with the time the batch was queued. An unbounded queue does not keep
-    /// it and gives the present.
+    /// it and gives the present. The batch is not noted as traffic: the caller may still drop it, and
+    /// calls [`note_sent`](Self::note_sent) if it does not.
     pub(crate) async fn recv_queued(&mut self) -> Option<(Stamp, (PeerId, Vec<PacketMut>))> {
-        let (at, (peer, packets)) = match &mut self.rx {
+        match &mut self.rx {
             UnderlayQueue::Unbounded(rx) => {
                 let batch = rx.recv().await?;
-                (Stamp::now(), batch)
+                Some((Stamp::now(), batch))
             }
-            UnderlayQueue::DropOldest(rx) => rx.recv_queued().await?,
-        };
-        self.activity.note(peer, &packets);
-        Some((at, (peer, packets)))
+            UnderlayQueue::DropOldest(rx) => rx.recv_queued().await,
+        }
+    }
+
+    /// Note a batch from [`recv_queued`](Self::recv_queued) as traffic to `peer`.
+    pub(crate) fn note_sent(&self, peer: PeerId, packets: &[PacketMut]) {
+        self.activity.note(peer, packets);
     }
 
     /// Whether the dataplane end has gone away.

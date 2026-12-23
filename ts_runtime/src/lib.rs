@@ -2742,8 +2742,9 @@ impl Runtime {
     /// more violently and with possible resource leaks. `true` also means the control runner has
     /// stopped and joined its Tailnet-Lock task, and, with a profile directory, that its lease has
     /// been released, any chain write that task was admitted to finished, so a new runtime can take
-    /// the directory at once. In TUN mode it means that the host's routes and DNS settings are gone
-    /// too; on macOS that can wait 30 seconds for another process. After a timeout the lease is released when the last of those ends.
+    /// the directory at once. In TUN mode it also means that the removal of the host's routes and DNS
+    /// settings has ended; what could not be removed is logged. On macOS that can wait 30 seconds for
+    /// another process. After a timeout the lease is released when the last of those ends.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
         self.shutdown.send_replace(true);
         // The port mapper's release is the first step of the timed shutdown (`close_portmap`):
@@ -2769,7 +2770,7 @@ impl Runtime {
                 runtime.env.bus.wait_for_shutdown(),
             ];
 
-            // The host's routes and DNS settings are gone when this returns.
+            // The removal of the host's routes and DNS settings has ended when this returns.
             #[cfg(feature = "tun")]
             if let Some(tun) = runtime.tun.as_ref().and_then(WeakActorRef::upgrade) {
                 tun_actor::TunActor::stop(&tun).await;

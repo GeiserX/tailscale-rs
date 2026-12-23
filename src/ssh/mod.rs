@@ -300,6 +300,11 @@ pub trait TailnetServer {
     /// seconds, as Go does (`ssh/tailssh/listen.go:225-234`). It holds the deadline: send another
     /// one to move it, and drop the sender once the client has authenticated.
     ///
+    /// The deadline closes the connection, but it cannot cancel a [`Handler`] method that is still
+    /// running, and the connection counts against the server's limit until that method returns. So a
+    /// method that waits for something also has to end when the client is gone: see
+    /// [`set_transport`](Self::set_transport).
+    ///
     /// The default drops it at once, so the connection has no deadline.
     fn set_login_deadline(&mut self, _deadline: tokio::sync::watch::Sender<Instant>) {}
 }
@@ -415,26 +420,30 @@ where
     (tokio::io::join(reader, near_output), pump, output)
 }
 
-async fn run_session<H, T>(config: Arc<russh::server::Config>, conn: T, handler: H)
+/// Run one session to its end, and return what ended it early.
+async fn run_session<H, T>(
+    config: Arc<russh::server::Config>,
+    conn: T,
+    handler: H,
+) -> Result<(), H::Error>
 where
     H: Handler + Send + 'static,
     H::Error: Debug,
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    match russh::server::run_stream(config, conn, handler).await {
-        Ok(session) => {
-            if let Err(error) = session.await {
-                tracing::error!(?error, "running ssh session");
-            }
-        }
-        Err(error) => tracing::error!(?error, "establishing session"),
-    }
+    russh::server::run_stream(config, conn, handler)
+        .await?
+        .await
 }
 
 /// Serve one accepted connection until it ends, or until its login deadline passes.
 ///
 /// This future owns `conn`, so its end, its cancellation included, closes the connection. russh
 /// runs a session in a task of its own, which gets only the near ends of [`read_ahead`]'s pipes.
+///
+/// The deadline closes the connection at once, but this ends only when that task has: russh gives no
+/// way to abort it while it waits for the handler. So the caller's limit on connections also limits
+/// the tasks, even with a handler that never returns.
 async fn serve_conn<H, T>(
     config: Arc<russh::server::Config>,
     conn: T,
@@ -454,25 +463,39 @@ async fn serve_conn<H, T>(
     handler.set_login_deadline(login);
 
     let (stream, input, output) = read_ahead(conn, rx, peer.ip(), held_limiter);
-    let session = async {
-        let session = run_session(config, stream, handler);
-        tokio::pin!(session, output);
+    let session = run_session(config, stream, handler);
+    tokio::pin!(session);
+    let ended = {
+        let session = async {
+            tokio::pin!(output);
+            tokio::select! {
+                ended = &mut session => {
+                    // What russh wrote last still has to reach the client.
+                    drop(tokio::time::timeout(FLUSH_TIMEOUT, output).await);
+                    ended
+                }
+                () = &mut output => session.as_mut().await,
+            }
+        };
+        // On EOF, let russh drain any queued bytes.
+        let input = async {
+            input.await;
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
-            // What russh wrote last still has to reach the client.
-            () = &mut session => drop(tokio::time::timeout(FLUSH_TIMEOUT, output).await),
-            () = &mut output => session.await,
+            ended = session => Some(ended),
+            () = input => None,
+            () = login_expired(deadline) => None,
         }
+        // Both directions of the connection are dropped here, which closes it.
     };
-    // On EOF, let russh drain any queued bytes.
-    let input = async {
-        input.await;
-        std::future::pending::<()>().await;
-    };
-    tokio::select! {
-        () = session => {}
-        () = input => {}
-        () = login_expired(deadline) => {
+    match ended {
+        Some(Ok(())) => {}
+        Some(Err(error)) => tracing::error!(?error, "running ssh session"),
+        None => {
             tracing::info!(%peer, "ssh: login grace period expired before authentication; closing");
+            // Its error only says that the connection is gone.
+            drop(session.await);
         }
     }
 }
@@ -788,7 +811,9 @@ mod tests {
             .await
             .is_ok();
             assert_eq!(closed, cut_off, "{case}");
-            assert_eq!(serving.is_finished(), cut_off, "{case}");
+            // A handler that never returns keeps russh's task, and so its slot.
+            let ended = cut_off && login != Some(Login::Hang);
+            assert_eq!(serving.is_finished(), ended, "{case}");
             if cut_off {
                 assert_eq!(
                     start.elapsed().as_secs(),

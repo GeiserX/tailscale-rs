@@ -129,6 +129,16 @@ impl Metric {
         self.value.store(v as u64, Ordering::Relaxed);
     }
 
+    /// Raise the metric to `v` if it is lower, in one step (for a gauge that keeps a maximum).
+    pub fn set_max(&self, v: i64) {
+        // The atomic's own maximum compares without the sign.
+        self.value
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                ((old as i64) < v).then_some(v as u64)
+            })
+            .ok();
+    }
+
     /// The current value, reinterpreted as a signed `i64`.
     pub fn value(&self) -> i64 {
         self.value.load(Ordering::Relaxed) as i64
@@ -271,6 +281,24 @@ mod tests {
         let zpos = out.find("ts_metrics_test_zzz 0").unwrap();
         let apos = out.find("ts_metrics_test_aaa 0").unwrap();
         assert!(apos < zpos, "aaa must sort before zzz in the export");
+    }
+
+    #[test]
+    fn a_maximum_only_goes_up() {
+        let m = Metric::new_gauge("ts_metrics_test_max");
+        m.set(-5);
+        for (v, max) in [(-7, -5), (3, 3), (1, 3), (-1, 3), (9, 9)] {
+            m.set_max(v);
+            assert_eq!(m.value(), max, "after {v}");
+        }
+
+        // Two writers cannot replace a larger value by a smaller one.
+        std::thread::scope(|s| {
+            for from in 0..4 {
+                s.spawn(move || (from..40_000).step_by(4).for_each(|v| m.set_max(v)));
+            }
+        });
+        assert_eq!(m.value(), 39_999);
     }
 
     #[test]
