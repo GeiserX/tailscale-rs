@@ -43,6 +43,8 @@ enum Answer {
     Failure,
     /// Success, but the network map does not come yet.
     Login,
+    /// Success, and a map poll that has brought only a keep-alive so far.
+    KeepAlive,
     /// Success, and the network map.
     Accept,
 }
@@ -196,7 +198,11 @@ async fn respond(
         let ready = |answer: &Answer| match answer {
             Answer::Silence => false,
             Answer::LoginUrl => !follow_up,
-            Answer::Refusal | Answer::Failure | Answer::Login | Answer::Accept => true,
+            Answer::Refusal
+            | Answer::Failure
+            | Answer::Login
+            | Answer::KeepAlive
+            | Answer::Accept => true,
         };
         let answer = answer.wait_for(ready).await.map(|answer| *answer).ok();
         if answer == Some(Answer::Failure) {
@@ -208,7 +214,7 @@ async fn respond(
             "User": {"ID": 1},
             "Login": {"ID": 2, "Provider": "", "LoginName": ""},
             "NodeKeyExpired": false,
-            "MachineAuthorized": matches!(answer, Some(Answer::Login | Answer::Accept)),
+            "MachineAuthorized": matches!(answer, Some(Answer::Login | Answer::KeepAlive | Answer::Accept)),
             "AuthURL": "",
             "Error": "",
         });
@@ -219,8 +225,8 @@ async fn respond(
         }
         reply.data = Some(response.to_string().into());
     } else if path == "/machine/map" && body["Stream"] == true {
-        let sent = |answer: &Answer| *answer == Answer::Accept;
-        answer.wait_for(sent).await.map(drop).ok();
+        let sent = |answer: &Answer| matches!(answer, Answer::KeepAlive | Answer::Accept);
+        let answer = answer.wait_for(sent).await.map(|answer| *answer).ok();
         let map = json!({
             "Node": {
                 "ID": 1, "StableID": "self", "Name": "me.tail.ts.net.", "Key": body["NodeKey"],
@@ -228,8 +234,11 @@ async fn respond(
                 "MachineAuthorized": true,
             },
             "DNSConfig": {"CertDomains": ["me.tail.ts.net"]},
-        })
-        .to_string();
+        });
+        let map = match answer {
+            Some(Answer::KeepAlive) => json!({"KeepAlive": true}).to_string(),
+            _ => map.to_string(),
+        };
         let mut frame = (map.len() as u32).to_le_bytes().to_vec();
         frame.extend(map.as_bytes());
         reply = Reply {
@@ -424,6 +433,34 @@ async fn stored_key(answer: &watch::Sender<Answer>) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `Self.Online` of the LocalAPI status is whether control answers the map poll, before the first
+/// netmap too: Go always has a `Self`, and a keep-alive opens the poll (`ipn/ipnlocal/local.go:1616-1620`,
+/// `control/controlclient/direct.go:1294-1305`).
+async fn online_without_a_netmap(answer: &watch::Sender<Answer>) {
+    let (server, calls) = listen(answer).await;
+    let client = server.local_client().await.unwrap();
+    let online = async || {
+        let body: Value = serde_json::from_slice(&client.status().await.unwrap()).unwrap();
+        assert_eq!(body["TailscaleIPs"], Value::Null, "no netmap");
+        body["Self"]["Online"].as_bool().unwrap()
+    };
+    answer.send_replace(Answer::Login);
+    reaches(&server, |state| *state == DeviceState::Running).await;
+    assert!(!online().await, "control has not answered the poll");
+    answer.send_replace(Answer::KeepAlive);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !online().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a keep-alive came");
+    server.logout().await.expect("control takes the logout");
+    assert!(!online().await, "the logout ended the poll");
+    server.device().await.unwrap().stop();
+    ends(calls).await;
+}
+
 #[test]
 fn listen_calls_wait_until_the_node_is_up() {
     // SAFETY: this is the only test of this program, and no other thread runs yet.
@@ -493,6 +530,7 @@ fn listen_calls_wait_until_the_node_is_up() {
         assert_eq!(registration(error), refused);
 
         stored_key(&answer).await;
+        online_without_a_netmap(&answer).await;
 
         // The device stops.
         let (server, mut calls) = listen(&answer).await;

@@ -1479,9 +1479,16 @@ impl Runtime {
         };
         // Go does not ask control about this node (`ipn/ipnlocal/local.go:1618`).
         if let Some(me) = &mut status.self_node {
-            me.online = Some(self.health.in_map_poll());
+            me.online = Some(self.in_map_poll());
         }
         Ok(status)
+    }
+
+    /// Whether control answers this node's map poll now, which is what Go calls this node online
+    /// (`ipn/ipnlocal/local.go:1618`, `health/health.go:738-747`). [`status`](Self::status) says it
+    /// of [`Status::self_node`], which it does not have before the first netmap.
+    pub fn in_map_poll(&self) -> bool {
+        self.health.in_map_poll()
     }
 
     /// The self node of the last netmap, without waiting for the first one.

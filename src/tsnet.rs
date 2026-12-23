@@ -2126,6 +2126,7 @@ fn device_status_fn(weak: Weak<Device>) -> localapi::StatusFn {
                         ipnstate::status_json(
                             &s,
                             held.map_or(dev.stored_node_key, NodeKeyHeld::held),
+                            dev.runtime.in_map_poll(),
                         )
                     })
                     .map_err(|e| e.to_string()),
