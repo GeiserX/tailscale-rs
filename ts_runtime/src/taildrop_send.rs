@@ -560,7 +560,8 @@ where
     }
 
     // Stream exactly `remaining_len - sent` bytes from `reader`, and verify EOF immediately after.
-    let mut buf = [0u8; 64 * 1024];
+    // On the heap: in the future it would take the stack of the caller, many times in a debug build.
+    let mut buf = vec![0u8; 64 * 1024];
     while sent < remaining_len {
         let want = (remaining_len - sent).min(buf.len() as u64) as usize;
         let n = reader
@@ -1143,6 +1144,16 @@ mod tests {
         assert!(head.contains("Range: bytes=2-\r\n"));
         assert!(head.contains("Content-Length: 4\r\n"));
         assert_eq!(&received[hdr_end..], b"cdef");
+    }
+
+    #[test]
+    fn the_future_of_a_put_is_small() {
+        let dst: SocketAddr = "100.64.0.2:4242".parse().unwrap();
+        let (client, _server) = tokio::io::duplex(1);
+        let mut file = &b""[..];
+        let put = put_file_over_stream(client, dst, "file", 0, 0, &[], &mut file);
+        let size = size_of_val(&put);
+        assert!(size < 8 * 1024, "{size} bytes");
     }
 
     #[tokio::test]
