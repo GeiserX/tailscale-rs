@@ -83,7 +83,7 @@ plane, R for the runtime facade), so a bead or a commit can cite one.
 | C6 | Lock disable fetches the bootstrap, checks `ValidDisablement(secret)` and stays locked when the secret is wrong (`ipn/ipnlocal/tailnet-lock.go:380-405`, `:509-519`) | Done in F2a: with control reporting the lock off and a verified chain held, the runtime fetches the bootstrap with its head and checks the secret against the chain (`check_disablement` in `ts_runtime/src/tka_sync.rs`, `Authority::valid_disablement` in `ts_tka/src/lib.rs`). A secret that verifies removes the stored chain; a wrong one keeps the lock, and the check is asked again at most once a minute | done | Kept for the record. |
 | C4 | `NodeKeyExpired` in the register response regenerates the key and retries (`direct.go:890-897`) | Not found: the same grep for `node_key_expired` is empty | minor | Rotation happens only from the netmap self-expiry path (`client.rs:621-622`). A register-time expiry falls through to `MachineNotAuthorized(None)` (`register.rs:144`). |
 | C5 | Sends the current lock head in every MapRequest (`TKAHead`, `direct.go:1139`; set from `local.go:1990`) | Not found: `tka_head` appears only in the serde struct (`ts_control_serde/src/netmap.rs:114`) | minor | Control cannot see which lock head the node holds. |
-| C7 | `UnsignedPeerAPIOnly` peers are admitted unsigned under a lock (`tailnet-lock.go:194`) and limited to peerAPI in the filter (`local.go:3495-3504`) | The field is ingested and routes are clamped (`ts_control/src/node.rs:253`, `:1134-1146`). The lock check still drops every unsigned peer (`ts_runtime/src/peer_tracker/mod.rs:389-394`) | minor | Documented. Now a live gap, because the node model carries the field. |
+| C7 | `UnsignedPeerAPIOnly` peers are admitted unsigned under a lock (`tailnet-lock.go:194`) and limited to peerAPI in the filter (`local.go:3495-3504`) | Admission is done (`tka_snapshot_admits` in `ts_runtime/src/peer_tracker/mod.rs`). Such a peer opens nothing here, whatever the packet filter says (`DataPlane::peerapi_only_peers`) | minor | Not even the peerAPI: no peer reaches it past the packet filter here (see `PORTING.md`). |
 | C9 | `Debug` in MapResponse is acted on: `Exit`, `DisableLogTail`, `SleepSeconds` (`control/controlclient/map.go:168-172`; `direct.go:1407-1421`, `:1697-1714`) | `SleepSeconds` is done: the map stream sleeps before it delivers a non-keep-alive frame, capped at 5 minutes, with the poll watchdog held off and the sleep ended when the poll is dropped (`ts_control/src/tokio/map_stream.rs`); a negative or zero value is ignored as in Go (`ts_control_serde/src/debug.rs`). `Exit` and `DisableLogTail` are parsed and never read | minor | Exit and log-tail are product decisions. |
 | C10 | `Health` and `DisplayMessages` are kept, with `"*": null` meaning clear-all, and published on the netmap (`map.go:757-771`, `:1270-1297`) | Done: `ts_control/src/tokio/fold.rs` keeps both, and the health tracker shows them as `control-health.<id>` (`ts_runtime/src/health.rs`). A message loses its action when Go would drop its URL (`local.go:4694-4722`) | done | The netmap cache does not store the messages, so a cold start shows none until control answers. |
 | C12 | Duplicate `PingRequest` URLs are dropped (`isUniquePingRequest`, `direct.go:1330`, `:1599-1611`) | Not found: `grep -rn -i 'last_ping\|unique_ping' ts_control/src ts_runtime/src` is empty. Each frame's ping is answered (`map_stream.rs:459`; `ping.rs:314`) | minor | The Rust doc comment says it should dedupe (`ts_control_serde/src/ping.rs:46`). The code does not. |
@@ -378,9 +378,9 @@ verification is now **active and fail-closed** at the peer-trust chokepoint, mat
 watch channel, only after `VerifiedAumChain::verify`), peers with a missing or unauthorized signature
 are dropped; with no lock synced every peer is admitted, and a disabled lock clears enforcement. The
 cross-peer rotation filter (Go's `rotationTracker`) also drops peers presenting a rotated-away key.
-The remaining TKA parity items are narrower: the `UnsignedPeerAPIOnly`
-under-enforcement gap, and surfacing a self-locked-out health warning — see the deferred list below
-and issue #7.
+A peer that control marks `UnsignedPeerAPIOnly` needs no signature and gets no network access. The
+remaining TKA parity item is a self-locked-out health warning — see the deferred list below and
+issue #7.
 
 ## Where we are (v0.8.1 — near-complete tsnet parity)
 
@@ -433,9 +433,9 @@ Most recent wave:
   then fails closed on missing/unauthorized signatures (self is structurally never filtered). With no
   lock synced, behavior is unchanged (admit-all); a disabled lock clears enforcement. A whole-netmap
   rotation filter (Go's `rotationTracker`) additionally drops a peer presenting a node key that a
-  newer rotation chain has superseded (clone/replay defense). The narrower remaining items
-  (the `UnsignedPeerAPIOnly` under-enforcement gap, self-locked-out
-  health warning) are in the deferred list below and [SECURITY.md](../SECURITY.md).
+  newer rotation chain has superseded (clone/replay defense). The narrower remaining item (a
+  self-locked-out health warning) is in the deferred list below. See also
+  [SECURITY.md](../SECURITY.md).
 
 ### Deferred (in-scope eventually, not blocked externally — with reasons)
 - **Self-locked-out health warning** — Go surfaces a health warning when the node's own key is not
@@ -447,10 +447,6 @@ Most recent wave:
   `tka_disablement_golden.json`) and checked by `tka_cbor_matches_go_golden`,
   `aum_serialize_matches_go_test_serialization_vectors` and `disablement_value_matches_go_golden`
   (`ts_tka/src/lib.rs:3605`, `:3778`, `:4672`).
-- **`UnsignedPeerAPIOnly`** — the peerAPI-only network-access carve-out for unsigned peers under
-  tailnet lock; Go admits such peers unsigned, whereas an active lock here rejects unsigned peers
-  outright (*more* restrictive — a connectivity gap in the safe direction). The node model now ingests
-  the field (`ts_control/src/node.rs:253`, `:1134-1146`), so this gap is live (2026-10-14 row C7).
 - **DERP mesh / private DERP server** — running our own DERP relay mesh (consuming public relays as
   a fallback path is implemented).
 - **TKA signing**: initiating a lock, signing and disabling now ship (`tka_init`, `tka_sign`,
@@ -520,9 +516,8 @@ sense, while keeping the anti-leak/egress posture (see `AGENTS.md`).
   **ships active and fail-closed**, matching Go's `tkaFilterNetmapLocked`: a verified `Authority`
   reaches the `peer_tracker` over an internal watch channel (only after `VerifiedAumChain::verify`)
   and drops peers with a missing/unauthorized signature, and a whole-netmap rotation filter (Go's
-  `rotationTracker`) drops peers presenting a rotated-away key. What remains is narrower:
-  the `UnsignedPeerAPIOnly` carve-out, and a self-locked-out health
-  warning (see the deferred list and "Invariants").
+  `rotationTracker`) drops peers presenting a rotated-away key. What remains is a
+  self-locked-out health warning (see the deferred list and "Invariants").
 - **Own/private DERP server** (part of old #20) — `ts_derp` is client + mesh-frame types only (no
   server accept loop). Consuming public relays as fallback already works; running our own mesh is the
   open piece. Low priority for the egress use case.

@@ -652,12 +652,7 @@ impl PeerTracker {
     /// that is dropped, unsigned, or signed by a non-rotation chain carries `rotation == None`.
     ///
     /// Never logs key/signature bytes — only the `stable_id` and the `TkaError` Display (static
-    /// descriptors). One documented parity gap remains vs Go (in PARITY_ROADMAP): no
-    /// `UnsignedPeerAPIOnly` *admission* exemption — Go admits such a peer unsigned under an active
-    /// lock, we drop it (stricter, the safe direction). [`Node::unsigned_peer_api_only`] is now
-    /// carried, and the routes half of upstream's treatment is enforced at decode
-    /// (`ts_control::Node`'s `From` impl clamps such a peer's accepted routes to its own addresses,
-    /// unconditionally, whether or not a lock is active); only the admission carve-out is deferred.
+    /// descriptors).
     fn tka_snapshot_admits(authority: Option<&ts_tka::Authority>, node: &Node) -> TkaVerdict {
         let Some(auth) = authority else {
             return TkaVerdict::admit();
@@ -676,6 +671,13 @@ impl PeerTracker {
                 "TKA: authority has an empty trusted-key set (verified chains never do — likely a \
                  ts_tka bug); not enforcing (admitting all) to avoid isolating the node"
             );
+            return TkaVerdict::admit();
+        }
+
+        // Go `tkaFilterNetmapLocked` (`ipn/ipnlocal/tailnet-lock.go:202-205`): not subject to the
+        // lock, whatever signature it carries. The dataplane gives such a peer no network access
+        // ([`ts_dataplane::DataPlane::peerapi_only_peers`]).
+        if node.unsigned_peer_api_only {
             return TkaVerdict::admit();
         }
 
@@ -809,6 +811,10 @@ impl TkaVerdictMemo {
         nodes
             .iter()
             .map(|node| {
+                // Not kept: the mark is not part of what a verdict is found by.
+                if node.unsigned_peer_api_only {
+                    return PeerTracker::tka_snapshot_admits(Some(authority), node);
+                }
                 let key = node.node_key.to_bytes();
                 let entry = match held.remove(&key) {
                     Some(entry) if entry.0 == node.key_signature => entry,
@@ -3030,39 +3036,27 @@ pub(crate) mod tka_tests {
     }
 
     #[tokio::test]
-    async fn tka_active_rejects_unsigned_peer_api_only_peer() {
-        // `UnsignedPeerAPIOnly` buys NO admission exemption here: Go admits such a peer unsigned
-        // under an active lock (peerAPI-only, no network access), this fork drops it like any other
-        // unsigned peer. Pins the documented parity gap (`docs/PARITY_ROADMAP.md`, and the
-        // `ts_control::Node::unsigned_peer_api_only` field docs) so implementing the carve-out has
-        // to update the prose that promises no peerAPI access today.
-        let (authority, _sig) = authority_and_valid_sig();
+    async fn tka_active_admits_an_unsigned_peer_only_while_it_is_peer_api_only() {
+        let (authority, sig) = authority_and_valid_sig();
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority));
-
-        let mut peer_api_only = peer_node("peerapi-only", NODE_KEY_BYTES, vec![]);
-        peer_api_only.unsigned_peer_api_only = true;
-
-        assert!(
-            !tracker.tka_admits(&peer_api_only),
-            "unsigned_peer_api_only must not exempt a peer from the tailnet-lock admission gate"
-        );
-
-        // Mirror the handler's `if !tka_admits { continue }` loop: nothing reaches the peer db, so
-        // the peer is not reachable for peerAPI either.
-        if tracker.tka_admits(&peer_api_only) {
-            tracker.peer_db_mut().upsert(&peer_api_only);
+        // No signature, one that verifies, and one that does not: with the mark, none is asked.
+        for (signature, admitted) in [(vec![], false), (sig, true), (vec![1], false)] {
+            for marked in [false, true, false] {
+                let mut peer = peer_node("peer", NODE_KEY_BYTES, signature.clone());
+                peer.unsigned_peer_api_only = marked;
+                let update = ts_control::PeerUpdate::Full(vec![peer]);
+                tracker.apply_peer_update(&update, local_now());
+                let peers = tracker.peer_db().peers();
+                assert_eq!(peers.len() == 1, admitted || marked, "marked: {marked}");
+                assert!(peers.values().all(|p| p.unsigned_peer_api_only == marked));
+            }
         }
-        assert_eq!(tracker.peer_db().peers().len(), 0);
-        assert!(tracker.peer_db().get(&peer_api_only.node_key).is_none());
     }
 
     #[tokio::test]
     async fn tka_empty_keyset_authority_admits_unsigned_peer_api_only_peer() {
-        // The other side of `tka_active_rejects_unsigned_peer_api_only_peer`: "an authority is
-        // present" is NOT on its own enough to drop an unsigned peer. The brick-guard fires first,
-        // so an authority carrying no trusted keys enforces nothing and admits even the peer class
-        // a keyed lock would reject. Pins the qualifier on the
-        // `ts_control::Node::unsigned_peer_api_only` field docs — remove the guard and this fails.
+        // "An authority is present" is NOT on its own enough to drop an unsigned peer. The
+        // brick-guard fires first, so an authority carrying no trusted keys enforces nothing.
         use ts_tka::{AumHash, Authority, State};
         let empty_auth = Authority::from_state(AumHash([0u8; 32]), State { keys: Vec::new() });
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(empty_auth));

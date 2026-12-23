@@ -1008,11 +1008,14 @@ impl DataplaneActor {
         } else {
             contested_rows(&msg.peers)
         };
-        let jailed = jailed_rows(&msg.peers);
+        // Under the guard that installs the peers, so that no peer is ever there without its mark.
+        let jailed = rows_where(&msg.peers, |n| n.extra.is_jailed);
+        let peerapi_only = rows_where(&msg.peers, |n| n.unsigned_peer_api_only);
         // Before the tunnel has the peers: a handshake can start as soon as it does.
         self.peer_states.name(&msg);
         let mut dp = self.dataplane.inner().await;
         dp.jailed_peers = jailed;
+        dp.peerapi_only_peers = peerapi_only;
         dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
         let offset = self.clock_offset.clone();
         apply_snapshot(
@@ -1206,10 +1209,13 @@ pub(crate) struct Withheld {
     refused: HashSet<PeerId>,
 }
 
-/// The rows of `peers` that control marks as jailed (Go `Node.IsJailed`).
-fn jailed_rows(peers: &crate::peer_tracker::PeerDb) -> HashSet<PeerId> {
-    let jailed = peers.peers().iter().filter(|(_, n)| n.extra.is_jailed);
-    jailed.map(|(&id, _)| id).collect()
+/// The rows of `peers` that control gives a mark.
+fn rows_where(
+    peers: &crate::peer_tracker::PeerDb,
+    marked: fn(&ts_control::Node) -> bool,
+) -> HashSet<PeerId> {
+    let rows = peers.peers().iter().filter(|(_, node)| marked(node));
+    rows.map(|(&id, _)| id).collect()
 }
 
 /// The live rows of `peers` that lose their node key to another live row: for each key that more
