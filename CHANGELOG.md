@@ -77,16 +77,64 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## [0.69.0](https://github.com/GeiserX/tailscale-rs/compare/v0.68.0...v0.69.0) (2026-12-23)
 
+### Security
+
+Update if your node runs with `block_incoming` on, uses an exit node or accepts subnet routes.
+
+* **Shields up covers every address of the node.** With `block_incoming` on, an address that control assigned later, or that a new VIP service brought, stayed open to the peers that the tailnet's rules allow, until control sent the next packet filter. In TUN mode without `enable_ipv6`, the node's IPv6 address was not covered at all. The node now refuses inbound connections to all its current addresses. This affects every release since 0.17.0.
+* **Source address spoofing by an exit node or a subnet router is refused.** The exit node in use could send packets under this node's own tailnet address, and so could a peer whose accepted subnet route covers that address. `whois` then attributed the connection to this node itself. With IPv6 on, such a peer could also use the IPv4 address of any node, written as an IPv6 address. The tailnet's rules still had to allow the connection. The node now drops these packets.
+
+Other changes to what a peer or a user can reach:
+
+* What a program sends to its node's own tailnet address no longer goes to the exit node or to a subnet router.
+* A peer that control marks as jailed can no longer open new connections to this node or through it. This is a packet filter, not complete isolation: the peer can still answer what this node sends to it. Answers over UDP and SCTP are matched by address and port, and are not tied to one peer yet ([#954](https://github.com/GeiserX/tailscale-rs/issues/954)).
+* The SSH server applies policy rules that name a user, reject rules included. If your policy rejects users by name, update. A session ends when the policy no longer allows it.
+* A DNS query no longer goes out through the previous exit node after a switch.
+* The debug output of `WifConfig` no longer shows its secrets.
+
+### Upgrade notes
+
+**Rust**
+
+* **Struct literals and exhaustive matches:** several public structs have new fields, and several enums have new variants. End a literal with `..Default::default()` where the type has a default, and give a `match` a wildcard arm. The breaking changes below name the types.
+* **Pings:** `ping_typed` returns a `PingError` instead of a `String`. Call `to_string()` on it for the text. `PingError::Net` is gone.
+* **Startup:** the node answers calls while it registers. `Device::ipv4_addr`, `ipv6_addr` and `self_node` fail with `Error::NotConnected` when the node needs a login or an approval. `get_certificate`, `cert_pair` and `listen_tls` fail at once before the first network map. Wait for `Device::self_node` or `Server::up` first.
+* **Registration errors:** an HTTP error from control is now `RegistrationError::Control`, not `AuthRejected`.
+* **Funnel:** a second `listen_funnel` for a port in use fails. Drop the first receiver before you listen again. The listener now also accepts connections from the tailnet. Set `funnel_only` to keep it public only.
+* **MagicDNS in netstack mode with `enable_ipv6`:** a name with both addresses gives only the IPv4 address, unless control sets `magicdns-aaaa` for the node.
+* **LocalAPI:** the body of `/localapi/v0/status` is now the `ipnstate.Status` JSON, not the earlier snake_case object.
+
+**tsnet**
+
+* A persistent `Server` with neither `dir` nor `store` now keeps its identity in `tsnet-<program>` in the user's configuration directory. Before, each start registered a new node, so you can have old ones to delete in the admin console. To keep the old behaviour, set `ephemeral = true` or pass a `MemStore`.
+
+**Python**
+
+* `TcpStream.recv`, `TcpListener.accept` and `UdpSocket.recvfrom` start when you await them. Wrap the call in `asyncio.ensure_future` to run it in the background or to call `cancel`.
+
+**Elixir**
+
+* Received payloads and the keys of a `Tailscale.Keystate` are binaries now, not lists of integers.
+* `listen_funnel` and `listen_service` return the listener instead of `{:ok, :ok}`.
+* A port outside 0 to 65535 raises `ArgumentError`, or returns an error where the call already did so for a wrong argument.
+
+**C**
+
+* `ts_config` has the new last field `auto_update_check`. Build your program again with the new header.
+
+**Windows**
+
+* Known limitation: on a host whose IPv4 and IPv6 default routes are on different interfaces, a network change can close a working IPv6 relay connection. The node then reconnects. Follow-up on [#954](https://github.com/GeiserX/tailscale-rs/issues/954).
 
 ### ⚠ BREAKING CHANGES
 
 * **ssh:** ssh::ChannelContext has a new public field, src_login. Code that builds one must set it, and a pattern that lists every field must add it or `..`.
-* **runtime,control:** a struct literal of PingResult needs the new field or
+* **runtime,control:** a struct literal of `PingResult` needs the new field or `..Default::default()`.
 * **host-net,runtime:** `ts_host_net::HostDns::nameservers` is a `Vec<IpAddr>`.
 * **runtime:** in netstack mode with `enable_ipv6`, MagicDNS answers with the IPv4 address only for a node that has both, unless control sets `magicdns-aaaa` on this node.
 * **host-net,runtime:** `ts_host_net::HostNetError` has a new variant, `Address`.
 * **device:** say why a ping failed instead of calling every failure a timeout
-* **tsnet:** `CertError` has the new variant `NoNetmap`. Before the first network map, `Device::get_certificate`, `Device::cert_pair`,
+* **tsnet:** `CertError` has the new variant `NoNetmap`. Before the first network map, `Device::get_certificate`, `Device::cert_pair`, `Device::listen_tls` and `Server::cert_pair` fail at once instead of waiting.
 * **device:** let a program with its own link monitor report a lost network
 * **runtime:** do not call a temporary control error a rejected login
 * **runtime:** answer requests while the first registration is in progress
@@ -104,19 +152,19 @@ Record breaking or significant changes here. All dates are UTC.
 * **device:** `Status` has a new field `client_version` and `ts_control::Sideband` a new field `client_version`. In `ts_control_serde`, `ClientVersion::latest_version` is a `Cow<str>` and `notify_url` an `Option<Cow<str>>`.
 * **python:** `TcpListener.accept` and `UdpSocket.recvfrom` return a plain awaitable instead of an `asyncio.Future`, and start when they are awaited. Wrap the call in `asyncio.ensure_future` to call future methods such as `cancel`, to run it in the background, or to pass it to `asyncio.wait`.
 * **python:** `recv` returns a plain awaitable instead of an `asyncio.Future`, and starts reading when it is awaited. Wrap it in `asyncio.ensure_future` for future methods or to read in the background.
-* **status:** the LocalAPI `/localapi/v0/status` body is now Go's `ipnstate.Status` JSON instead of the earlier snake_case object. `Status`, `StatusNode` and `TailnetStatus` have new public fields, so code that builds them by hand must set them. `Location::from_hostinfo` is replaced by
+* **status:** the LocalAPI `/localapi/v0/status` body is now the `ipnstate.Status` JSON instead of the earlier snake_case object. `Status`, `StatusNode` and `TailnetStatus` have new public fields, so code that builds them by hand must set them. `Location::from_hostinfo` is replaced by `Node::extra.host`.
 * **control:** Config and WifConfig have a new public field, auth_exchange_attempts. A literal that lists every field must set it to 1 or end with ..Default::default().
 * **control,runtime:** CertError has the new variant NotCertDomain; a caller that matches every variant needs an arm for it.
-* **runtime:** support encrypted DoH DNS upstreams with Go publicdns table and UDP fallback ([#1038](https://github.com/GeiserX/tailscale-rs/issues/1038))
-* **funnel:** serve tailnet connections on a Funnel listener, as Go does ([#1021](https://github.com/GeiserX/tailscale-rs/issues/1021))
+* **runtime:** support encrypted DoH DNS upstreams with a table of public resolvers and UDP fallback ([#1038](https://github.com/GeiserX/tailscale-rs/issues/1038))
+* **funnel:** serve tailnet connections on a Funnel listener ([#1021](https://github.com/GeiserX/tailscale-rs/issues/1021))
 * **status:** StatusNode has three new public fields, so a struct literal must set them (Vec::new(), None and false keep the old meaning).
 * **runtime:** let Linux TUN routers change firewall settings without restarting ([#1018](https://github.com/GeiserX/tailscale-rs/issues/1018))
 * **host-net:** protect Linux TUN forwarding and masquerade subnet traffic ([#1015](https://github.com/GeiserX/tailscale-rs/issues/1015))
 * **netstack:** Exhaustive Config literals need tcp_receive_buffer_size: None to keep the shared ring size.
-* **tsnet:** keep a default Server's identity across restarts, as Go does ([#1024](https://github.com/GeiserX/tailscale-rs/issues/1024))
+* **tsnet:** keep a default Server's identity across restarts ([#1024](https://github.com/GeiserX/tailscale-rs/issues/1024))
 * **packetfilter:** keep capability sources written with JSON escapes ([#1006](https://github.com/GeiserX/tailscale-rs/issues/1006))
 * **control,runtime:** ts_control::Config gains a public c2n_state field.
-* **control:** answer liveness and typed pings from control, as Go does ([#986](https://github.com/GeiserX/tailscale-rs/issues/986))
+* **control:** answer liveness and typed pings from control ([#986](https://github.com/GeiserX/tailscale-rs/issues/986))
 * **host_net:** keep split-DNS suffixes out of Linux search domains and send tailnet PTR lookups to MagicDNS ([#1002](https://github.com/GeiserX/tailscale-rs/issues/1002))
 
 ### Features
@@ -130,10 +178,10 @@ Record breaking or significant changes here. All dates are UTC.
 * **control,ssh:** add per-hold Noise client reuse for SSH check actions ([#998](https://github.com/GeiserX/tailscale-rs/issues/998)) ([142f7e2](https://github.com/GeiserX/tailscale-rs/commit/142f7e285a513cc28d28d86d33e935cbd57f3b7b))
 * **control:** add auth_exchange_attempts retry for OAuth and WIF token exchange ([2b370b5](https://github.com/GeiserX/tailscale-rs/commit/2b370b5f0ce5fd87078112fa049e89cb8985104d))
 * **control:** add Noise helpers for web client auth init and wait ([284f210](https://github.com/GeiserX/tailscale-rs/commit/284f2109069160ff406062b017832b56c58c2383))
-* **control:** answer liveness and typed pings from control, as Go does ([#986](https://github.com/GeiserX/tailscale-rs/issues/986)) ([df5c9c4](https://github.com/GeiserX/tailscale-rs/commit/df5c9c4c86a1662530b9bc0f482eedc4e20729f9))
+* **control:** answer liveness and typed pings from control ([#986](https://github.com/GeiserX/tailscale-rs/issues/986)) ([df5c9c4](https://github.com/GeiserX/tailscale-rs/commit/df5c9c4c86a1662530b9bc0f482eedc4e20729f9))
 * **control:** map registration Tailnet Lock errors to InternalErrorKind::TailnetLock ([#995](https://github.com/GeiserX/tailscale-rs/issues/995)) ([30e7baa](https://github.com/GeiserX/tailscale-rs/commit/30e7baa88c6196000c48d424553a22a3e5419c3e))
 * **control:** populate Hostinfo cloud and Linux distro fallbacks across register, logout, and map requests ([#994](https://github.com/GeiserX/tailscale-rs/issues/994)) ([870b3e1](https://github.com/GeiserX/tailscale-rs/commit/870b3e113ee26de345a3968d345bbdc8906a4835))
-* **control:** prefer post-quantum TLS to control, as Go does ([c581426](https://github.com/GeiserX/tailscale-rs/commit/c5814268e5b71719900f3c672a2bc41155600310)), closes [#1051](https://github.com/GeiserX/tailscale-rs/issues/1051)
+* **control:** prefer post-quantum TLS to control ([c581426](https://github.com/GeiserX/tailscale-rs/commit/c5814268e5b71719900f3c672a2bc41155600310)), closes [#1051](https://github.com/GeiserX/tailscale-rs/issues/1051)
 * **dataplane,runtime:** run ICMPv4 and ICMPv6 pings via dataplane injection in TUN and netstack modes ([74d7204](https://github.com/GeiserX/tailscale-rs/commit/74d7204047e31456757fecae299d085808ecbd54))
 * **dataplane,runtime:** send, match, and answer TSMP pings ([4550e54](https://github.com/GeiserX/tailscale-rs/commit/4550e54294dc0593e42bbccfe60e4c407dd81f3a))
 * **derp:** delay IPv4 dial by 200ms when IPv6 is preferred ([#985](https://github.com/GeiserX/tailscale-rs/issues/985)) ([4e15fc7](https://github.com/GeiserX/tailscale-rs/commit/4e15fc7372dd85e98e672508f977e22dc167fc24))
@@ -143,7 +191,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **device:** let a daemon read health changes, user profiles, the DERP map and cert status ([#1011](https://github.com/GeiserX/tailscale-rs/issues/1011)) ([a4d7510](https://github.com/GeiserX/tailscale-rs/commit/a4d75106f731fb4b24186d8331a7b24b7a8eda3d))
 * **device:** let a program with its own link monitor report a lost network ([b4e3bf1](https://github.com/GeiserX/tailscale-rs/commit/b4e3bf1c68c6eec55a5b7dcc59c9c306c25ee954))
 * **device:** let a running device reauthenticate without losing its tunnel ([#979](https://github.com/GeiserX/tailscale-rs/issues/979)) ([3f4106a](https://github.com/GeiserX/tailscale-rs/commit/3f4106aaa83a094024a158ea3b7b9749dd53348e))
-* **device:** look up a node by its node key, as Go WhoIsNodeKey does ([#1025](https://github.com/GeiserX/tailscale-rs/issues/1025)) ([fead0f4](https://github.com/GeiserX/tailscale-rs/commit/fead0f45004745b04fdd78f1d911680a8314d15a))
+* **device:** look up a node by its node key ([#1025](https://github.com/GeiserX/tailscale-rs/issues/1025)) ([fead0f4](https://github.com/GeiserX/tailscale-rs/commit/fead0f45004745b04fdd78f1d911680a8314d15a))
 * **device:** report which overlapping routers this node can reach ([#1019](https://github.com/GeiserX/tailscale-rs/issues/1019)) ([ae889bf](https://github.com/GeiserX/tailscale-rs/commit/ae889bfcb5f124c2096076db536e73e5792c195b))
 * **device:** say which client version control offers ([fa7ee81](https://github.com/GeiserX/tailscale-rs/commit/fa7ee81d5b47378a88c10d625abe320fa976fe0e))
 * **device:** stop a node that other callers still hold ([6f35886](https://github.com/GeiserX/tailscale-rs/commit/6f35886c2aee450b6c0303922b409774b536946c))
@@ -152,7 +200,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **ffi:** expose peer WireGuard states, traffic counters, client version and typed pings ([27f625e](https://github.com/GeiserX/tailscale-rs/commit/27f625e6dccd58f1a1bbcc83285032b58a76db62))
 * **ffi:** run the Tailscale SSH server from C ([49a42fe](https://github.com/GeiserX/tailscale-rs/commit/49a42feeab85f6d06bae9df9c91134788b297d24))
 * **funnel:** serve several Funnel ports at the same time ([8c523d1](https://github.com/GeiserX/tailscale-rs/commit/8c523d1da2a9468b668032263d134eaf1ba1bbd7))
-* **funnel:** serve tailnet connections on a Funnel listener, as Go does ([#1021](https://github.com/GeiserX/tailscale-rs/issues/1021)) ([5a8cd2a](https://github.com/GeiserX/tailscale-rs/commit/5a8cd2a18552f019b9841f079fc987b8bfdb4b26))
+* **funnel:** serve tailnet connections on a Funnel listener ([#1021](https://github.com/GeiserX/tailscale-rs/issues/1021)) ([5a8cd2a](https://github.com/GeiserX/tailscale-rs/commit/5a8cd2a18552f019b9841f079fc987b8bfdb4b26))
 * **host_net:** set up addresses, routes and DNS on Windows ([9f2591a](https://github.com/GeiserX/tailscale-rs/commit/9f2591a4087348596010911e9b8ae9c931831cb8))
 * **host-net,runtime:** let a TUN host use its tailnet IPv6 address ([988f2ee](https://github.com/GeiserX/tailscale-rs/commit/988f2ee7cfd876cdd8c5a5ccccc72f06022c8ef1))
 * **host-net,runtime:** register the IPv6 MagicDNS address with the OS ([a17a301](https://github.com/GeiserX/tailscale-rs/commit/a17a301f8532dd3bc38f85a9f21cd99386747fb7))
@@ -163,9 +211,9 @@ Record breaking or significant changes here. All dates are UTC.
 * **magicsock:** discover the path MTU to peers when control asks ([d8d09b7](https://github.com/GeiserX/tailscale-rs/commit/d8d09b7cc1b0bf63157777e1110788843feaf5e3))
 * **magicsock:** implement UDP peer relay server ([a3deb7f](https://github.com/GeiserX/tailscale-rs/commit/a3deb7f6802df3c39f66f8b2e4d9055eef916cb9))
 * **magicsock:** probe how long an idle UDP path lives when control asks ([321ac4f](https://github.com/GeiserX/tailscale-rs/commit/321ac4f6070c14494f7f680a5d673e7fb49c8f3e))
-* **netcheck:** add full Go-parity netcheck report, IPv6 STUN, bind options, and prefer-IPv6 signal ([#1014](https://github.com/GeiserX/tailscale-rs/issues/1014)) ([09cfa66](https://github.com/GeiserX/tailscale-rs/commit/09cfa66e42615f9e9981549587f8c365a8fb058a))
+* **netcheck:** add a full netcheck report, IPv6 STUN, bind options, and prefer-IPv6 signal ([#1014](https://github.com/GeiserX/tailscale-rs/issues/1014)) ([09cfa66](https://github.com/GeiserX/tailscale-rs/commit/09cfa66e42615f9e9981549587f8c365a8fb058a))
 * **netstack:** let high-latency flows use a larger receive ring without doubling send memory ([#1017](https://github.com/GeiserX/tailscale-rs/issues/1017)) ([f55d176](https://github.com/GeiserX/tailscale-rs/commit/f55d176cc80037b5aac3784df7400077f93d3eae))
-* **packet:** parse and build TSMP pings and pongs, as Go does ([#992](https://github.com/GeiserX/tailscale-rs/issues/992)) ([4b9eb6b](https://github.com/GeiserX/tailscale-rs/commit/4b9eb6babfa489a9bae0b13d11605cacb6b4db12))
+* **packet:** parse and build TSMP pings and pongs ([#992](https://github.com/GeiserX/tailscale-rs/issues/992)) ([4b9eb6b](https://github.com/GeiserX/tailscale-rs/commit/4b9eb6babfa489a9bae0b13d11605cacb6b4db12))
 * **portmapper:** add UPnP-IGD port mapping so UPnP-only routers get direct paths ([#993](https://github.com/GeiserX/tailscale-rs/issues/993)) ([4b76cb0](https://github.com/GeiserX/tailscale-rs/commit/4b76cb077229e64d07935b46a2393a9be63e2e38))
 * **portmapper:** check UPnP-IGD with the one-shot probe ([e7893e3](https://github.com/GeiserX/tailscale-rs/commit/e7893e3c821ac89f209243733fdccd74956ec051))
 * **python:** expose peer WireGuard states, traffic counters, client version, IPN bus and typed pings ([bb7664f](https://github.com/GeiserX/tailscale-rs/commit/bb7664fa954ce0c5940e6923d5565c09eec6cac2))
@@ -173,7 +221,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** declare capability 152 and enable hybrid WireGuard handshakes ([#972](https://github.com/GeiserX/tailscale-rs/issues/972)) ([dcf43bb](https://github.com/GeiserX/tailscale-rs/commit/dcf43bb6d15deab9995d31cc0bd72df7a9d27ce0)), closes [#898](https://github.com/GeiserX/tailscale-rs/issues/898)
 * **runtime:** let Linux TUN routers change firewall settings without restarting ([#1018](https://github.com/GeiserX/tailscale-rs/issues/1018)) ([9d75340](https://github.com/GeiserX/tailscale-rs/commit/9d75340550a8e69d6282ebf2417f25e03a2f9e96))
 * **runtime:** run control's disco, ICMP and PeerAPI pings ([#999](https://github.com/GeiserX/tailscale-rs/issues/999)) ([11c1b2a](https://github.com/GeiserX/tailscale-rs/commit/11c1b2abc5316cf291038ebc586587e9cac5d19b))
-* **runtime:** support encrypted DoH DNS upstreams with Go publicdns table and UDP fallback ([#1038](https://github.com/GeiserX/tailscale-rs/issues/1038)) ([9661219](https://github.com/GeiserX/tailscale-rs/commit/96612195974c340ab78fcef2b4057419ac159e3a))
+* **runtime:** support encrypted DoH DNS upstreams with a table of public resolvers and UDP fallback ([#1038](https://github.com/GeiserX/tailscale-rs/issues/1038)) ([9661219](https://github.com/GeiserX/tailscale-rs/commit/96612195974c340ab78fcef2b4057419ac159e3a))
 * **runtime:** support PeerAPI pings in TUN mode via TUN-bound socket ([90b829d](https://github.com/GeiserX/tailscale-rs/commit/90b829d9f90d88108abe8b6f48489c71ab65b859))
 * **serve:** let the backend of a forwarded port ask WhoIs who is calling ([3dc25da](https://github.com/GeiserX/tailscale-rs/commit/3dc25da284ac0968a9c09705c64f460b22c63f10))
 * **ssh:** advertise the running SSH server's host keys to control ([e1a4a43](https://github.com/GeiserX/tailscale-rs/commit/e1a4a43b6950563f8ed2d591ee31eb61d76df56d))
@@ -184,7 +232,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **taildrop:** add resume checksums, ranged resume sender, and client-scoped partial cleanup ([66ae669](https://github.com/GeiserX/tailscale-rs/commit/66ae6699401b85b85a2111fbd072f8d35104d299))
 * **tka:** add Tailnet Lock write operations and multi-node init ([#1030](https://github.com/GeiserX/tailscale-rs/issues/1030)) ([194538a](https://github.com/GeiserX/tailscale-rs/commit/194538ab0becac98c774e63f212fc516688df5c9))
 * **tsnet:** honour TSNET_FORCE_LOGIN and a caller's Funnel TLS setup ([8ad402b](https://github.com/GeiserX/tailscale-rs/commit/8ad402b74c6df00741ed7c8f86b60e118c4d099c))
-* **tsnet:** keep a default Server's identity across restarts, as Go does ([#1024](https://github.com/GeiserX/tailscale-rs/issues/1024)) ([be687bd](https://github.com/GeiserX/tailscale-rs/commit/be687bd221ed820cc47ab9f62d4fc4d3ad770d50))
+* **tsnet:** keep a default Server's identity across restarts ([#1024](https://github.com/GeiserX/tailscale-rs/issues/1024)) ([be687bd](https://github.com/GeiserX/tailscale-rs/commit/be687bd221ed820cc47ab9f62d4fc4d3ad770d50))
 * **windows:** bind underlay sockets to default interface and follow link changes ([6b78624](https://github.com/GeiserX/tailscale-rs/commit/6b7862461cb5c4a22ee9112d08ae4f84de4ebd1d))
 
 
@@ -250,7 +298,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **magicsock:** keep the optional UDP copy from waiting on a missing socket ([70fafc9](https://github.com/GeiserX/tailscale-rs/commit/70fafc95af375576e4a3a2e59e217c35b6c777af))
 * **magicsock:** learn a roamed peer's new source from its authenticated data ([#1013](https://github.com/GeiserX/tailscale-rs/issues/1013)) ([7b264e8](https://github.com/GeiserX/tailscale-rs/commit/7b264e8e22846b86f59b92d85e2fedd50d17051b))
 * **magicsock:** let a relayed pong sent before a rebind confirm the relay path again ([#1009](https://github.com/GeiserX/tailscale-rs/issues/1009)) ([a0db319](https://github.com/GeiserX/tailscale-rs/commit/a0db3192242b645a5586f3705b686a3c70665a2f))
-* **magicsock:** rank two addresses of one peer relay like Go ([8acaae8](https://github.com/GeiserX/tailscale-rs/commit/8acaae8430023f0741a1dc6f144eb849ee960a74))
+* **magicsock:** rank two addresses of one peer relay by latency ([8acaae8](https://github.com/GeiserX/tailscale-rs/commit/8acaae8430023f0741a1dc6f144eb849ee960a74))
 * **magicsock:** reach IPv4 peers from a dual-stack socket on macOS ([9ddd782](https://github.com/GeiserX/tailscale-rs/commit/9ddd78287a918772fa0bcef712d02e0843beb412))
 * **magicsock:** stop a stale socket error from rebinding the socket that replaced it ([#1001](https://github.com/GeiserX/tailscale-rs/issues/1001)) ([a3b2342](https://github.com/GeiserX/tailscale-rs/commit/a3b2342cd9d99cf8b26ccd19dc616060e02dbbb9))
 * **netcheck:** bound the captive portal response and keep the IPv6 gate ([ef8f593](https://github.com/GeiserX/tailscale-rs/commit/ef8f593a3feb4cdd0ed5ab9ba9b5da530c789c02))
@@ -277,10 +325,10 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** ask the STUN servers again when the DERP map changes ([e7e6854](https://github.com/GeiserX/tailscale-rs/commit/e7e68543b0fdef92f61cc785fb2f71b3ed882f5d))
 * **runtime:** ask the STUN servers for our address at the first peer ([f24886e](https://github.com/GeiserX/tailscale-rs/commit/f24886eec85353ff104ff590b4e0f53d966a1aab))
 * **runtime:** bound Funnel handshakes and close route-check gaps ([b81a846](https://github.com/GeiserX/tailscale-rs/commit/b81a846cc129da3a843dd307357618e8db8c3681))
-* **runtime:** bound the TUN MagicDNS TCP stack's output and count drops, as Go does ([#982](https://github.com/GeiserX/tailscale-rs/issues/982)) ([ad93295](https://github.com/GeiserX/tailscale-rs/commit/ad93295136dd99f9b281e4f7b220c17902ebaeea))
+* **runtime:** bound the TUN MagicDNS TCP stack's output and count drops ([#982](https://github.com/GeiserX/tailscale-rs/issues/982)) ([ad93295](https://github.com/GeiserX/tailscale-rs/commit/ad93295136dd99f9b281e4f7b220c17902ebaeea))
 * **runtime:** bring a node up when control comes back, instead of stopping at the first registration error ([#1029](https://github.com/GeiserX/tailscale-rs/issues/1029)) ([1b508d0](https://github.com/GeiserX/tailscale-rs/commit/1b508d085f883098520a44f43c5cea29f3290044))
 * **runtime:** count a router that answers only over DERP as reachable ([05235c4](https://github.com/GeiserX/tailscale-rs/commit/05235c469efa004847beabcdb88e38463c5435d1))
-* **runtime:** decide on MagicDNS AAAA records as Go does ([41e216d](https://github.com/GeiserX/tailscale-rs/commit/41e216d81342c7b26a4e1d86a9b8d269d600ba2e))
+* **runtime:** decide on MagicDNS AAAA records by the node's addresses ([41e216d](https://github.com/GeiserX/tailscale-rs/commit/41e216d81342c7b26a4e1d86a9b8d269d600ba2e))
 * **runtime:** do not call a peer active because of packets it may not have sent ([748a565](https://github.com/GeiserX/tailscale-rs/commit/748a56594af72d76a5cbce7b288f6b36503c48ff))
 * **runtime:** do not call a temporary control error a rejected login ([9a54206](https://github.com/GeiserX/tailscale-rs/commit/9a5420699e3ffcb3c4b946d9871abd4639684146))
 * **runtime:** do not lose a handshake retry when the peer just got its relay ([388accb](https://github.com/GeiserX/tailscale-rs/commit/388accb40b9bc7c97820c54f19b61368235b65ab))
@@ -294,8 +342,8 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** keep sending to a peer's last direct address while its path is untrusted ([#989](https://github.com/GeiserX/tailscale-rs/issues/989)) ([1a39367](https://github.com/GeiserX/tailscale-rs/commit/1a393672b0523478f558a6e55233f09fb6a04d81))
 * **runtime:** keep shields up for every current address of the node ([0168cfe](https://github.com/GeiserX/tailscale-rs/commit/0168cfedd5c7efbbadabde969b770dcf735fbf1e))
 * **runtime:** keep the TUN uplink moving when 256 MagicDNS forwards are in flight ([#984](https://github.com/GeiserX/tailscale-rs/issues/984)) ([cc2c7cb](https://github.com/GeiserX/tailscale-rs/commit/cc2c7cbe222bbdaa6a9a2110295539fa48a67bec))
-* **runtime:** leave Apple TVs out of the Taildrop targets, as Go does ([#1039](https://github.com/GeiserX/tailscale-rs/issues/1039)) ([cb7ba48](https://github.com/GeiserX/tailscale-rs/commit/cb7ba484d997c68e54a7f73c394cd64536cac52a))
-* **runtime:** list peers an ACL grant makes Taildrop targets, as Go does ([#1035](https://github.com/GeiserX/tailscale-rs/issues/1035)) ([66b5f28](https://github.com/GeiserX/tailscale-rs/commit/66b5f2832343a7d3bfafccedf05ec60ca40aae49))
+* **runtime:** leave Apple TVs out of the Taildrop targets ([#1039](https://github.com/GeiserX/tailscale-rs/issues/1039)) ([cb7ba48](https://github.com/GeiserX/tailscale-rs/commit/cb7ba484d997c68e54a7f73c394cd64536cac52a))
+* **runtime:** list peers an ACL grant makes Taildrop targets ([#1035](https://github.com/GeiserX/tailscale-rs/issues/1035)) ([66b5f28](https://github.com/GeiserX/tailscale-rs/commit/66b5f2832343a7d3bfafccedf05ec60ca40aae49))
 * **runtime:** never re-enrol a removed node on key expiry ([#976](https://github.com/GeiserX/tailscale-rs/issues/976)) ([f563ae8](https://github.com/GeiserX/tailscale-rs/commit/f563ae872f9f3eba29c15f2cba152f1d266be590))
 * **runtime:** never send a packet for this node's own address to a peer ([d230f76](https://github.com/GeiserX/tailscale-rs/commit/d230f7633d2ea6b0d62e9e8e751a071ca73d4408))
 * **runtime:** never take a peer's packet as this node's own ([dc53c10](https://github.com/GeiserX/tailscale-rs/commit/dc53c1006e9d8796642bcdaaeae671fd9cd6c33e))
@@ -309,9 +357,9 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** resolve subnet-routed and exit-node peers for pings ([4b6b5c4](https://github.com/GeiserX/tailscale-rs/commit/4b6b5c460a0e454c0ba1beeaa15ed6e57c4f17da))
 * **runtime:** return a macOS host's traffic to its own tailnet IP ([9fc4177](https://github.com/GeiserX/tailscale-rs/commit/9fc4177c9b5014dc134b4c1f0bc6274885a39798))
 * **runtime:** route the IPv6 MagicDNS address into the TUN ([7ba22db](https://github.com/GeiserX/tailscale-rs/commit/7ba22dbe8c82fe8d74feb75ae29660d1994c3b6c))
-* **runtime:** send CallMeMaybe with the discovery pings, like Go ([30b1126](https://github.com/GeiserX/tailscale-rs/commit/30b1126275644c885940305fd9c5881cdc2db2e8))
+* **runtime:** send CallMeMaybe with the discovery pings ([30b1126](https://github.com/GeiserX/tailscale-rs/commit/30b1126275644c885940305fd9c5881cdc2db2e8))
 * **runtime:** send the tailnet's custom DNS records to MagicDNS in TUN mode ([3db0c8a](https://github.com/GeiserX/tailscale-rs/commit/3db0c8a7cdc5e32dc25f55f93f197e14bc7fbb7a))
-* **runtime:** shut the runtime down when the TUN data path cannot start, as Go does ([#981](https://github.com/GeiserX/tailscale-rs/issues/981)) ([7fa53b2](https://github.com/GeiserX/tailscale-rs/commit/7fa53b2ad7eb96017cff2af4f070f4376424889f))
+* **runtime:** shut the runtime down when the TUN data path cannot start ([#981](https://github.com/GeiserX/tailscale-rs/issues/981)) ([7fa53b2](https://github.com/GeiserX/tailscale-rs/commit/7fa53b2ad7eb96017cff2af4f070f4376424889f))
 * **runtime:** stop waiting for TCP after a DNS server refuses over UDP ([9469de0](https://github.com/GeiserX/tailscale-rs/commit/9469de0c4c54ce39fb01349ac1488d722088daf2))
 * set the experiment variable for each nix package, and close small gaps ([f711264](https://github.com/GeiserX/tailscale-rs/commit/f71126434f81ea47e2b76605490e6032b8cae0cc))
 * **ssh:** apply the policy's rules for a user, reject rules included ([ea93532](https://github.com/GeiserX/tailscale-rs/commit/ea93532e3b7c40ea72af6567da1214e90164e4ad))
@@ -343,12 +391,11 @@ Record breaking or significant changes here. All dates are UTC.
 <!-- changelog.d -->
 ### Change details
 
-* **netstack:** A node in netstack mode now answers a ping to its own tailnet addresses, as Go's
-  netstack does. Before, such pings got no answer, so the node looked offline to `ping`.
+* **netstack:** A node in netstack mode now answers a ping to its own tailnet addresses. Before, such pings got no answer, so the node looked offline to `ping`.
 - `advertise_app_connector = true` now runs a subnet-mode app connector in netstack mode with `peerapi_port` set. The node advertises the routes that control configures and the IPv4 addresses that it learns from DNS answers for the configured domains. It resolves peers' names with `exit_node_dns`, else with the host's `/etc/resolv.conf`, else with the tailnet's resolvers. It forwards only the ports in `forward_tcp_ports` and `forward_udp_ports`, or all of them with `forward_all_ports`; none is on by default. Learned addresses are not saved across a restart. TUN mode, IPv6 and conn25 apps are not supported.
-* **auditlog:** Added the client audit log wire types (`AuditLogRequest`, `ClientAuditAction`, `AUDIT_NODE_DISCONNECT`), the `POST /machine/audit-log` Noise RPC (`ts_control::send_audit_log`, `Device::send_audit_log`) with Go's retryable error classification, the persistent per-profile queue with exponential backoff (`AuditLogger`, `FileAuditLogStore` writing `ts-rs-audit-log.json`, `MemoryAuditLogStore`), and the disconnect policy gate (`DisconnectPolicy`, `check_disconnect_policy`).
+* **auditlog:** Added the client audit log wire types (`AuditLogRequest`, `ClientAuditAction`, `AUDIT_NODE_DISCONNECT`), the `POST /machine/audit-log` Noise RPC (`ts_control::send_audit_log`, `Device::send_audit_log`) with a classification of errors that can be retried, the persistent per-profile queue with exponential backoff (`AuditLogger`, `FileAuditLogStore` writing `ts-rs-audit-log.json`, `MemoryAuditLogStore`), and the disconnect policy gate (`DisconnectPolicy`, `check_disconnect_policy`).
 * **control / config:** **Breaking:** add `auth_exchange_attempts` to `Config` and `WifConfig` for retrying transient OAuth/WIF token-exchange errors.
-  Defaults to `1` (values `<= 1` make a single attempt). Values `> 1` retry token exchange on HTTP 5xx and per-attempt deadlines with quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter), matching Go `cmd/tailscale/cli/up.go`, `util/authretry/authretry.go`, and `util/backoff/backoff.go`, without logging or returning raw response bodies.
+  Defaults to `1` (values `<= 1` make a single attempt). Values `> 1` retry token exchange on HTTP 5xx and per-attempt deadlines with quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter), without logging or returning raw response bodies.
   A `Config` or `WifConfig` literal that lists every field must add `auth_exchange_attempts: 1`, or end with `..Default::default()`.
 * **ffi:** C programs can change the exit node (`ts_set_exit_node`, `ts_set_exit_node_id`), ask for
   a suggested one (`ts_suggest_exit_node`), log out (`ts_logout`), set the whole Serve
@@ -361,16 +408,15 @@ Record breaking or significant changes here. All dates are UTC.
   answers with an error for every component, because the embedder owns the log filter.
 * **control,runtime:** Serve the c2n `/debug/prefs`, `/debug/component-logging`, `/debug/netmap`,
   and `/debug/health` routes through a new `ts_control::C2nState` trait installed on
-  `Config::c2n_state` by `ts_runtime::Runtime::spawn`, matching Go v1.106.0 response shapes with
-  private keys and `log-upload-auth` redacted.
-* **control:** The control-to-node routes match the percent-decoded path, as Go's do, so a request
+  `Config::c2n_state` by `ts_runtime::Runtime::spawn`, with private keys and `log-upload-auth` redacted.
+* **control:** The control-to-node routes match the percent-decoded path, so a request
   for `/%65cho` reaches `/echo`. A request whose path has a bad escape gets no answer. The LocalAPI
   proxy passes on a target whose path is still escaped.
 * **runtime:** `Device::derp_map` answers from the cached netmap after a cold start, also while the
   node still waits for control. The home region choice uses the cached region scores from the first
   measurement. `ts_control::NetmapCache::load_derp_map` reads the cached map. **Breaking:** the
   runtime message `control_runner::CurrentDerpMap` is gone; use `Runtime::derp_map`.
-* **runtime:** A `CallMeMaybe` is now sent with each round of discovery pings, as in Go, instead of on
+* **runtime:** A `CallMeMaybe` is now sent with each round of discovery pings instead of on
   its own 5 second timer. A peer with nothing to ping no longer gets one, a slow direct path gets one
   a minute to look for a better path, and a node that knows no public address of its own still
   sends its local ones. The pings sent after a network change count as a round too. New: `MagicSock::send_pings_and_report`.
@@ -392,9 +438,9 @@ Record breaking or significant changes here. All dates are UTC.
   the enum is exhaustive. A caller that matches every `CertError` variant needs a new arm, for
   example `CertError::NotCertDomain(name) => ...`, or a wildcard arm.
 * **device,health,tsnet:** `Device::watch_client_version` gives the version control offers this node
-  (`ClientVersion`, Go `Notify.ClientVersion`). The engine decoded it and dropped it. With
+  (`ClientVersion`). The engine decoded it and dropped it. With
   `Config::auto_update_check` on, `Status::client_version` and the LocalAPI `/status` body have it
-  too, and the health state raises Go's `update-available` or `security-update-available` warning.
+  too, and the health state raises the `update-available` or `security-update-available` warning.
   The warning shows at most 64 characters of the version, and only visible ASCII ones.
   **Breaking:** a `Status` literal that lists every field must add `client_version`, and a
   `ts_control::Sideband` literal must add its receiver.
@@ -402,15 +448,14 @@ Record breaking or significant changes here. All dates are UTC.
   URL, no longer makes the node refuse the whole map response. **Breaking:** in
   `ts_control_serde::ClientVersion`, `latest_version` is now a `Cow<str>` and `notify_url` an
   `Option<Cow<str>>`.
-* **control:** The client now answers every ping control sends, as Go does. A liveness ping
+* **control:** The client now answers every ping control sends. A liveness ping
   with no types gets a `HEAD` to its URL. A disco, TSMP, ICMP or PeerAPI ping runs through the
   new `Config::pinger` hook (`ts_control::Pinger`), and its `PingResponse` is posted back. A
   ping whose URL repeats the last one is dropped.
   `ts_control::Config` has a new `pinger` field; a struct literal needs `pinger: None` or
-  `..Default::default()`. `ts_control_serde::PingResponse` is now a struct with Go's
-  `tailcfg.PingResponse` fields instead of a unit struct.
+  `..Default::default()`. `ts_control_serde::PingResponse` is now a struct with the `tailcfg.PingResponse` fields instead of a unit struct.
 * **control:** Connect to an `https` control server over TLS 1.3 offering the
-  post-quantum `X25519MLKEM768` key exchange and P-384, as Go does. If that fails or takes
+  post-quantum `X25519MLKEM768` key exchange and P-384. If that fails or takes
   over 500 ms, the client also tries the previous TLS settings. Set `TS_DISABLE_NOISE_PQ_HTTPS=1` to
   turn it off.
 * **control:** Take the clock offset to control from the time a response arrives, not from after a
@@ -425,23 +470,22 @@ Record breaking or significant changes here. All dates are UTC.
   got its DERP route only after the retry was routed. It was dropped, so the handshake waited for the
   next retry.
 * **runtime:** After a failed dial or a lost connection, a DERP region that is not home now redials
-  with backoff until a minute has passed since the last send through it, as Go does. It used to wait
+  with backoff until a minute has passed since the last send through it. It used to wait
   for the next packet, and until then a peer whose home is that region could not reach this node.
   Received packets no longer hold such a connection open; only sends do. A loss of the network ends
   the redials, and no DERP region is dialed until the network is back.
 * **runtime:** A new packet for a DERP region that is waiting to redial ends the wait, at most twice a
   second. A connection that is lost right after its handshake is redialed no faster than that.
-* **runtime:** While a DERP region cannot send, it queues the newest 32 packets, as in Go. The queue
+* **runtime:** While a DERP region cannot send, it queues the newest 32 packets. The queue
   had no limit, so a busy sender to a region that could not be dialed used more and more memory. New:
   `ts_dataplane::drop_oldest` and `DataPlane::new_drop_oldest_underlay_transport`.
 * **device:** `Device::host_info` returns the host facts the node advertises to control in every
-  register and map request (Go `hostinfo.New()`, what `tailscale debug hostinfo` prints). The
+  register and map request. The
   facade re-exports `HostInfoData` and `EnvType`; `ts_control` also exports `PACKAGE_TSNET`.
 * **device:** New read-only accessors for the LocalAPI verbs a daemon serves:
   `Device::watch_health` (a watch channel that changes on every health change, including a
-  warning that turns visible when its delay ends, Go `Notify.Health`),
-  `Device::user_profile` (Go `user-profile`), `Device::derp_map` (Go `derpmap`, every region and
-  node field) and, with the `acme` feature, `Device::cert_status` (Go `cert-status`).
+  warning that turns visible when its delay ends),
+  `Device::user_profile`, `Device::derp_map` (every region and node field) and, with the `acme` feature, `Device::cert_status`.
   The facade now re-exports `UserId`, `FoldedDerpMap` and its field types, and `TlsCertInfo`.
 * **device:** Call `Device::start_login_interactive()` to start or resume a login
   without tearing down the tunnel. `Device::login(flags)` always starts a new
@@ -461,7 +505,7 @@ Record breaking or significant changes here. All dates are UTC.
   through tailnet DNS after a peer lookup misses. They never use the host resolver.
 * **runtime:** Traffic moves from DERP to a direct or peer-relay path as soon as the path is
   confirmed. Before, it stayed on DERP for up to 2 seconds more.
-* **dns:** Retain encrypted DNS resolvers (`https://`, `http://`, and `tls://`) in `ts_control::DnsConfig` and forward DNS-over-HTTPS upstreams in `ts_runtime` (with Go v1.106.0's `publicdns` table, per-route overlay/host dialing including IPv6 targets, independent per-resolver racing with 500/700 ms upgraded-UDP delays and a 10 s query deadline, UDP relay capping, exit-node split-DNS filtering, and explicit `tls://` rejection). An `http://` upstream is only dialed over the tailnet, and no encrypted upstream is dialed over the host network while an exit node is configured, also when the exit node is not found. The one exception is an `https://` server on the local network with LAN access on.
+* **dns:** Retain encrypted DNS resolvers (`https://`, `http://`, and `tls://`) in `ts_control::DnsConfig` and forward DNS-over-HTTPS upstreams in `ts_runtime` (with a table of public resolvers, per-route overlay/host dialing including IPv6 targets, independent per-resolver racing with 500/700 ms upgraded-UDP delays and a 10 s query deadline, UDP relay capping, exit-node split-DNS filtering, and explicit `tls://` rejection). An `http://` upstream is only dialed over the tailnet, and no encrypted upstream is dialed over the host network while an exit node is configured, also when the exit node is not found. The one exception is an `https://` server on the local network with LAN access on.
   Breaking API changes for callers of `ts_control`:
   - `ResolverTransport` gained three new variants (`Doh { url, bootstrap_resolution }`, `Http(String)`, and `Dot { url, bootstrap_resolution }`). Update exhaustive `match` arms on `ResolverTransport` to handle them.
   - `DnsResolver::udp_addr()` now returns `Option<SocketAddr>` instead of `SocketAddr`, returning `None` for non-UDP transports. Update callers to match on `Some(addr)` or use `.filter_map(DnsResolver::udp_addr)`.
@@ -506,7 +550,7 @@ Record breaking or significant changes here. All dates are UTC.
   functions take an optional timeout in milliseconds and then return `{:error, :timeout}`. Without
   one they wait without a limit, as before.
 * **elixir:** A socket or stream keeps its device running, as a listener does.
-* **device,tunnel:** `Device::engine_status` gives what Go sends as `ipn.EngineStatus`: bytes
+* **device,tunnel:** `Device::engine_status` gives the counters of `ipn.EngineStatus`: bytes
   received and sent, the peers a WireGuard handshake completed with, and the number of live DERP
   connections. `StatusNode` and the LocalAPI `/status` body have the same counts per peer
   (`rx_bytes`, `tx_bytes`, `last_handshake`) and `in_engine`. The numbers follow wireguard-go: they
@@ -519,8 +563,8 @@ Record breaking or significant changes here. All dates are UTC.
 - **dns:** *security:* a DNS query that waits or is under way now ends as soon as the same question would no longer go to that server over that network and through that peer, because the exit node, a route, the tailnet's DNS settings or a preference changed. Before, a query planned before the change could still go out over the host's own network or to the resolver of the previous exit node. After a logout nothing is forwarded until the next session has a netmap.
 - **dns:** with LAN access on, plain DNS and `https://` go directly to a DNS server on a subnet of this host's interfaces while an exit node is selected. In TUN mode a tailnet route with a longer prefix comes first, in userspace mode any tailnet route that covers the server.
 - **dns:** while an exit node that proxies DNS is in use, resolvers that are not marked for use with an exit node stay unused, even if the proxy cannot be reached.
-- **dns:** in TUN mode the host uses MagicDNS as its only resolver while an exit node is selected and there is a DNS proxy, a global resolver or a fallback resolver to use, reachable or not. Before, it could go back to its own resolver when the exit node was gone. The host's DNS settings now change in one step with the peers of the same netmap. If the selected peer is missing and the tailnet has no resolver at all, the host keeps its own resolver, as in Go. A logout removes the DNS settings from the host, also when the tailnet had no peer.
-- **dns:** MagicDNS uses the resolvers that control lists for a WireGuard-only exit node. They come after the tailnet's global resolvers and before its fallback resolvers, as in Go.
+- **dns:** in TUN mode the host uses MagicDNS as its only resolver while an exit node is selected and there is a DNS proxy, a global resolver or a fallback resolver to use, reachable or not. Before, it could go back to its own resolver when the exit node was gone. The host's DNS settings now change in one step with the peers of the same netmap. If the selected peer is missing and the tailnet has no resolver at all, the host keeps its own resolver. A logout removes the DNS settings from the host, also when the tailnet had no peer.
+- **dns:** MagicDNS uses the resolvers that control lists for a WireGuard-only exit node. They come after the tailnet's global resolvers and before its fallback resolvers.
 - **dns:** `query_dns` no longer holds up the DNS settings of a new netmap while it waits for a resolver. At most 512 of these queries run at a time, and one more is answered with SERVFAIL.
 * **runtime:** An expired node with a retained auth key now starts one automatic login
   after withdrawal. Removal never triggers it. Unlocking an expired node no longer
@@ -536,10 +580,9 @@ Record breaking or significant changes here. All dates are UTC.
   Both are left out on Windows, which has no login shells to serve.
 * **runtime:** `file_targets` lists a peer owned by another user only when the packet filter
   grants it the `https://tailscale.com/cap/file-sharing-target` peer capability, from any of
-  its addresses, as Go `PeerHasCap` does. It used to read a node attribute control never sets
+  its addresses. It used to read a node attribute control never sets
   for this, so such peers were missing. `Node::is_file_sharing_target` is deprecated.
-* **runtime:** `file_targets` now leaves out peers whose Hostinfo OS is `tvOS`, as Go's Taildrop
-  does: an Apple TV cannot receive files.
+* **runtime:** `file_targets` now leaves out peers whose Hostinfo OS is `tvOS`: an Apple TV cannot receive files.
 * **runtime:** *breaking:* the node answers while its first registration is in progress. Before,
   every call that asks the control runner waited until control had authorized the node, possibly for
   ever. `Device::watch_ipn_bus` now shows the state and the login URL at once. `set_hostname`, the
@@ -575,14 +618,14 @@ Record breaking or significant changes here. All dates are UTC.
   `Error::MachineNotAuthorized` included. The typed URL is still there for a user interface. A login
   URL or an auth key that control quotes in an answer is removed from the message, and logs leave
   out control's own text. The user name and password of a control URL are not logged either.
-* **control:** the first retry of a registration comes after about 10 milliseconds, as in Go, and the
+* **control:** the first retry of a registration comes after about 10 milliseconds and the
   waits grow to between 15 and 45 seconds.
 * **control:** `AsyncControlClient::check_auth` and `start_registered` report an expired key and a
   demand for a new signature as errors too.
 * **forwarder:** When the engine loses the first packet of a forwarded connection before its
   listener is up, the peer's next attempt starts over. Before, every retry was ignored for up to 30
   seconds.
-* **netcheck:** Added a full netcheck `Report` in Go's shape (`ts_netcheck::Report`,
+* **netcheck:** Added a full netcheck `Report` (`ts_netcheck::Report`,
   re-exported as `FullNetcheckReport`) with IPv4 and IPv6 STUN probing,
   `MappingVariesByDestIP`, `OSHasIPv6`, port-mapping flags (`UPnP`/`PMP`/`PCP`),
   per-family region latencies, global reflexive endpoints, captive portal
@@ -592,12 +635,11 @@ Record breaking or significant changes here. All dates are UTC.
   `Env::prefer_ipv6()`). ICMP is not probed yet, so `icmpv4` is always `false`.
 * **control / runtime:** Push `HostInfo.IngressEnabled` updates immediately when Funnel starts or stops.
   Added `ControlHandle::set_ingress_enabled`, `Runtime::control_handle`, and `FunnelManager::advertise_with_control`, and wired `Device::listen_funnel` to notify control on start and withdrawal so control stops routing public Funnel traffic without waiting for the next full update.
-* **funnel:** `Device::listen_funnel` can listen on several Funnel ports at the same time, as Go's `ListenFunnel` can.
+* **funnel:** `Device::listen_funnel` can listen on several Funnel ports at the same time.
   Each public connection goes to the listener of the exact `host:port` the client hit, so `cfg.name` must be the node's own name.
   **Breaking:** a second call for a port whose listener is open, or still being set up, fails with `FunnelError::Listen`; it used to replace the first listener, whatever its port. Drop the receiver first.
   **Breaking** in `geiserx_ts_runtime`: `FunnelIngressSlot` maps `host:port` targets to sinks, `FunnelManager::advertise` and `FunnelManager::advertise_with_control` take the target, and `FunnelSlot::reserve` with `FunnelReservation::listen` replaces `FunnelSlot::listen`.
-* **funnel:** `Device::listen_funnel` without `funnel_only` now also listens on the tailnet, as Go
-  `ListenFunnel` does. Tailnet connections arrive TLS-terminated over the same receiver, with
+* **funnel:** `Device::listen_funnel` without `funnel_only` now also listens on the tailnet. Tailnet connections arrive TLS-terminated over the same receiver, with
   `target` set to the local overlay address and `src` to the peer. Set `funnel_only` to keep the
   old public-only behaviour. A port already held by another listener now fails with the new
   `FunnelError::Listen` variant; add an arm for it if you match `FunnelError` exhaustively.
@@ -609,7 +651,7 @@ Record breaking or significant changes here. All dates are UTC.
   its own start time in `UnhealthyState::broken_since`, also when nothing read the health state in
   between. The same goes for `not-in-map-poll` when the client reconnected and lost control again.
 * **netcheck:** A lost probe answer no longer moves the home DERP region while its connection still delivers frames, and the netcheck report names the region that is kept.
-  `ts_netcheck::NetcheckClient::set_last_derp_activity` takes the time of the last frame, as Go's `GetLastDERPActivity` does.
+  `ts_netcheck::NetcheckClient::set_last_derp_activity` takes the time of the last frame.
 * **runtime:** In TUN mode with split DNS, the host now resolves the tailnet's custom DNS records
   whose names are outside its split-DNS domains, as `tailscaled` does. Before, the host sent those
   names to its own resolvers, which do not know them. MagicDNS now answers for such a record's whole
@@ -624,7 +666,7 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** MagicDNS answers every query type for a name that has an address in the tailnet, and
   never sends such a name to an upstream resolver. A query of type `ANY` gets the address.
 * **host-net, runtime:** On Linux and macOS, a TUN node with an IPv6 address now registers
-  `fd7a:115c:a1e0::53` with the OS next to `100.100.100.100`, as Go does. Control can turn this off
+  `fd7a:115c:a1e0::53` with the OS next to `100.100.100.100`. Control can turn this off
   with the `force-register-magicdns-ipv4-only` attribute.
   * **Breaking:** `ts_host_net::HostDns::nameservers` is now a `Vec<IpAddr>`. Add `.into()` to an
     `Ipv4Addr`.
@@ -636,14 +678,16 @@ Record breaking or significant changes here. All dates are UTC.
   `127.100.in-addr.arpa`, `0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa`) to MagicDNS. `HostDns::is_withdrawal`
   and `tailnet_reverse_zones` are new.
 * **control:** Detect Linux cloud providers from DMI sysfs (`aws`, `gcp`, `digitalocean`, `hetzner`) in `HostInfoData::cloud` and forward `Distro`, `DistroVersion`, `DistroCodeName`, `Container`, `Env` and `Cloud` in registration and logout `HostInfo` as well as map requests.
-  Also port Go's `PRETTY_NAME` and `/etc/centos-release` fallbacks when `/etc/os-release` omits `VERSION_ID`.
-* **control,ssh:** Add `MapRequestBuilder::ssh_host_keys` (`HostInfo.sshHostKeys`) and `tailscale::ssh::host_key_public_strings` to extract trimmed OpenSSH public key strings from `russh::server::Config` in Go's `getHostKeyPublicStrings` format, without the key comments.
+  Also use the `PRETTY_NAME` and `/etc/centos-release` fallbacks when `/etc/os-release` omits `VERSION_ID`.
+* **control,ssh:** Add `MapRequestBuilder::ssh_host_keys` (`HostInfo.sshHostKeys`) and `tailscale::ssh::host_key_public_strings` to extract trimmed OpenSSH public key strings from `russh::server::Config` in the authorized-keys format, without the key comments.
 * **control, derp:** a control server or a DERP server with an IPv6 address in its URL, such as
   `https://[2001:db8::1]`, is reached over TLS. Before, the connection failed before the handshake,
   because the brackets of the URL went into the TLS server name.
 * **runtime:** Security: a peer that control marks as jailed can no longer open connections to this
   node or through it. Until now the node ignored the mark, and only the tailnet's rules decided.
-  * The peer can still answer what this node opens to it, also as an exit node.
+  * This is a packet filter, not complete isolation. The peer can still answer what this node opens
+    to it, also as an exit node. Answers over UDP and SCTP are matched by address and port, and are
+    not tied to one peer yet ([#954](https://github.com/GeiserX/tailscale-rs/issues/954)).
   * This covers IPv4 and IPv6, in netstack and TUN mode, for listeners, Serve, SSH, the PeerAPI,
     subnet routes, exit-node traffic and pings.
 * **runtime:** Set `Config::linux_netfilter` for Linux TUN mode or update
@@ -653,8 +697,8 @@ Record breaking or significant changes here. All dates are UTC.
   masquerading and stateful forwarding rules. Add `netfilter: Default::default()`
   to exhaustive `HostRoutes` literals to keep firewall management off.
 * **tsnet:** The LocalAPI finds its route also when the request's path is percent-encoded, and
-  answers a path with a bad escape with 400, as Go does.
-* **control:** A logout now names the old node key (`OldNodeKey`) while a node-key rotation is waiting for approval, as Go's does.
+  answers a path with a bad escape with 400.
+* **control:** A logout now names the old node key (`OldNodeKey`) while a node-key rotation is waiting for approval.
 * **host_net:** Two TUN nodes on one Mac no longer remove each other's DNS settings. Every resolver
   file and `scutil` key now names the interface of its node, and a node removes only its own and
   those of nodes that no longer run. A node that runs holds a lock in `/var/run/tailscale-rs`. When
@@ -663,8 +707,7 @@ Record breaking or significant changes here. All dates are UTC.
   on a thread of its own, and `Device::shutdown` waits for that within its timeout. The new
   `tailscale::clean_up_dns` (feature `tun`) removes what a crashed node left. An older version on the
   same Mac still removes these settings, and loses its own, so update all nodes on a Mac together.
-* **host_net:** On macOS, split DNS now writes one file per match domain in `/etc/resolver`, as Go
-  does, so the tailnet reverse zones work next to any number of domains. Before, a list of more
+* **host_net:** On macOS, split DNS now writes one file per match domain in `/etc/resolver`, so the tailnet reverse zones work next to any number of domains. Before, a list of more
   than 99 domains lost them. A file in that directory that this crate did not write is never
   changed, so a domain with an administrator's file keeps that resolver. A search domain only
   expands bare names on macOS now. List it in `HostDns::match_domains` too if MagicDNS must answer
@@ -684,7 +727,7 @@ Record breaking or significant changes here. All dates are UTC.
   not affected and stays small.
 * **host-net:** When a second node in TUN mode starts on a Mac, the error now says that another
   Tailscale node probably has the route. It used to show only the failed `route` command.
-* **runtime:** MagicDNS now decides on AAAA records for tailnet nodes as Go does. A node that also has
+* **runtime:** MagicDNS has a new rule for the AAAA records of tailnet nodes. A node that also has
   an IPv4 address has an AAAA record only when control sets the `magicdns-aaaa` attribute on this
   node; a node with only IPv6 always has one. In TUN mode this no longer needs `enable_ipv6`.
   * **Breaking:** In netstack mode with `enable_ipv6`, lookups that got both addresses before now get
@@ -693,7 +736,7 @@ Record breaking or significant changes here. All dates are UTC.
   the node. The address of a DNS record from control gets the name of that record. A reverse name in
   the tailnet ranges, IPv4 or IPv6, never goes to another DNS server, whatever the query type. This
   includes incomplete names and names of a whole range. Reverse names of other IPv6 addresses now go
-  to the configured DNS servers, as in Go. Before, they were `NXDOMAIN`.
+  to the configured DNS servers. Before, they were `NXDOMAIN`.
 * **dataplane:** A packet to a peer that is larger than wireguard-go encrypts on the platform is
   dropped: 1976 bytes on Windows, 2160 on Android, 1660 on iOS and 65495 elsewhere.
 * **netcheck:** A running node now sends its STUN probes from the socket that carries
@@ -711,7 +754,7 @@ Record breaking or significant changes here. All dates are UTC.
   even when a rule of the administrator still jumps to one of the `ts-*` chains. Only
   that chain stays, and it is empty.
 * **health:** A host whose network links are all down now reports the `network-status`
-  warning ("Network down", visible after 5 seconds), as Go does. While it is raised, the
+  warning ("Network down", visible after 5 seconds). While it is raised, the
   `not-in-map-poll` and `dns-set-os-config-failed` warnings that depend on it stay hidden.
   `HealthTracker::set_any_interface_up` and the `NETWORK_STATUS` warnable are new.
 * **router:** Packets to one peer leave in the order they were written, also when they have
@@ -719,14 +762,14 @@ Record breaking or significant changes here. All dates are UTC.
 * **tailscale:** `connect_by_name`, loopback SOCKS5 and `TailnetConnector` can reach
   IPv6-only peers when IPv6 is enabled and the local node has an IPv6 address.
 * **packetfilter:** `SrcIp::NodeCap` now holds a `Cow<'a, str>` instead of `&'a str`, so a
-  capability source written with JSON escapes is kept, as in Go. Before, it was skipped.
+  capability source written with JSON escapes is kept. Before, it was skipped.
   Build one with `SrcIp::from_cap("...")`; match it as before and use `&*cap` where a `&str` is
   needed.
 * **dataplane:** Security: what a program sends to its node's own tailnet address no longer goes to
   the exit node, or to a peer whose accepted subnet route covers that address.
 * **magicsock:** The `peer-mtu-enable` node attribute is now honoured, and so is
   `TS_DEBUG_ENABLE_PMTUD`, which overrides it. While on (Linux and macOS), the UDP socket sets the
-  don't-fragment bit and discovery pings go out in six sizes from 1280 to 9000 bytes, as in Go. The
+  don't-fragment bit and discovery pings go out in six sizes from 1280 to 9000 bytes. The
   result is reported in the `magicsock_*_peer_mtu_*` metrics; packet sizes in the tunnel do not
   change. While on, larger receive buffers let this node answer every size, and a packet that is too
   large for a direct or peer relay path goes over DERP. It is off by default. New:
@@ -734,12 +777,12 @@ Record breaking or significant changes here. All dates are UTC.
 * **magicsock, runtime:** Two nodes behind hard NAT now use a peer relay. When a peer has no
   trusted direct path and a tailnet peer holds the `tailscale.com/cap/relay-target` capability on
   this node, the node asks that relay server for an endpoint over DERP, tells the peer with a
-  `CallMeMaybeVia` and runs the bind handshake itself, as Go's relay manager does. The
+  `CallMeMaybeVia` and runs the bind handshake itself. The
   `disable-relay-client` and `only-tcp-443` node attributes turn this off.
   New API: `MagicSock::set_relay_servers`, `relay_discovery`, `take_relay_outbox`,
   `relay_outbox_ready`, `ts_magicsock::RelayServer`, `seal_allocate_request` and
   `seal_allocate_response`.
-* **relay:** This node can now be a peer relay (Go `tailscale set --relay-server-port`). Set
+* **relay:** This node can now be a peer relay. Set
   `Config::relay_server_port`, and `Config::relay_server_static_endpoints` for fixed addresses, or
   change them live with `Device::set_relay_server_port` and
   `Device::set_relay_server_static_endpoints`. The relay is off by default, and only peers that
@@ -748,7 +791,7 @@ Record breaking or significant changes here. All dates are UTC.
   config literals to keep it off.
 * **ipn,tunnel:** An IPN bus watcher can follow the WireGuard session state of each peer: `none`,
   `handshake`, `established` or `expired`, with the time it began. Ask for it with
-  `NotifyWatchOpt::PEER_WIREGUARD_STATE` (Go `NotifyPeerWireGuardState`) and read it in
+  `NotifyWatchOpt::PEER_WIREGUARD_STATE` and read it in
   `Notify::peer_state`.
 * **tunnel:** Idle peers no longer send WireGuard persistent keepalives every 25 seconds
   by default. This reduces idle traffic and lets unused NAT mappings expire. To keep
@@ -756,22 +799,21 @@ Record breaking or significant changes here. All dates are UTC.
   `Some(std::time::Duration::from_secs(25))`. An enabled keepalive now starts a
   handshake if the session has expired. Reactive keepalives remain enabled.
 * **magicsock, runtime, device:** Disco pings now fall back to DERP when a peer has no trusted
-  direct path, matching Go's `endpoint.discoPing` and `Conn.Ping`, and report
+  direct path, and report
   `derp_region_id` and `derp_region_code` when DERP answers. Added `Runtime::ping`,
   `Device::ping_typed`, and re-exported `PingResult` and `PingType` so embedders can invoke any
   ping type (`Disco`, `Tsmp`, `Icmp`, `PeerApi`).
 * **dataplane, runtime, device:** ICMP pings now inject raw ICMPv4/ICMPv6 echo requests
   directly into the dataplane and match echo replies via `DataPlane::icmp_echo_response_hook`
-  with drop-guarded waiters, matching Go's `userspaceEngine.sendICMPEchoRequest` and
-  `tstun.Wrapper.OnICMPEchoResponseReceived`. Both control ICMP pings and `Device::ping` now
+  with drop-guarded waiters. Both control ICMP pings and `Device::ping` now
   work in TUN mode as well as userspace netstack mode, and over IPv6 as well as IPv4.
 * **runtime:** PeerAPI pings now work in TUN mode by binding the TCP socket strictly to the
   active TUN interface (`IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux) and failing closed
   when no TUN interface is active or binding is unavailable, so requests can never leave the
   tailnet over a host route. PeerAPI pings to an IPv6 target of a peer with an IPv4 PeerAPI
-  endpoint now dial that IPv4 endpoint, matching Go's `peerAPIBase`.
+  endpoint now dial that IPv4 endpoint.
 * **runtime, control:** `PingResult` has a new field, `peer_api_url`: the URL a PeerAPI ping
-  reached, as Go's `PeerAPIURL`. It is empty for other pings and for a ping that failed. A struct
+  reached. It is empty for other pings and for a ping that failed. A struct
   literal of `PingResult` needs the field or `..Default::default()`.
 * **device:** `Device::ping` and `Device::ping_typed` now say why a ping failed. Before, `ping`
   reported almost every failure as a timeout; only a missing IPv6 address had its own reason. `PingError` has the new reasons `NoMatchingPeer`, `NoPath`,
@@ -781,12 +823,10 @@ Record breaking or significant changes here. All dates are UTC.
   The same holds for `Runtime::ping` in `ts_runtime`. A `netcore::Error` no longer converts into a
   `PingError`: wrap its text in `PingError::Other`.
 * **runtime:** Pings to addresses behind a subnet router or active exit node now resolve to
-  the routing peer through the live outbound route table, matching Go's `LocalBackend.PeerForIP`,
-  instead of answering "no matching peer". Tailscale service addresses (`100.100.100.100`,
+  the routing peer through the live outbound route table, instead of answering "no matching peer". Tailscale service addresses (`100.100.100.100`,
   `fd7a:115c:a1e0::53`) stay unrouted, and PeerAPI pings continue to require a direct tailnet
   peer IP.
-* **dataplane, runtime:** Added end-to-end TSMP ping support (IPv4 and IPv6), matching Go's
-  `userspaceEngine.sendTSMPPing` and `tstun.Wrapper.injectOutboundPong`. Inbound TSMP pings
+* **dataplane, runtime:** Added end-to-end TSMP ping support (IPv4 and IPv6). Inbound TSMP pings
   that pass source attribution, inbound destination routing, and the packet filter's pre-rules
   are answered with a single TSMP pong carrying this node's PeerAPI port (IPv4) or 0 (IPv6);
   outbound TSMP pings are injected into the dataplane and matched to their pongs with
@@ -831,7 +871,7 @@ Record breaking or significant changes here. All dates are UTC.
   `asyncio.ensure_future` to call future methods such as `cancel`, to run it in the background, or
   to pass it to `asyncio.wait`.
 * **control:** A register request now carries the node's `NetInfo` (home DERP region, DERP
-  latencies, UDP and NAT facts), as every map request does and as Go `doLogin` does. A
+  latencies, UDP and NAT facts), as every map request does. A
   re-register after a reconnect no longer leaves control without them. A hosted-service change
   that leaves `ServicesHash` unchanged no longer sends a Hostinfo update.
 * **control:** Add `InternalErrorKind::TailnetLock` and map registration Tailnet Lock credential failures (`register::InternalErrorKind::Tka`) to it instead of `InternalErrorKind::MessageFormat`.
@@ -849,7 +889,7 @@ Record breaking or significant changes here. All dates are UTC.
   and so `Device::new`, with the new `ConfigError::ControlUrlUnsupported`. Before, the device started
   and reported an error that looked temporary, after its control runner had stopped.
 * **runtime:** A node that starts with no network, or while control is down, now keeps
-  registering with Go's backoff (`n²·10ms`, capped at 30 seconds) and comes up once control
+  registering with a backoff (`n²·10ms`, capped at 30 seconds) and comes up once control
   answers. Before, the first registration error that was not a login URL, an approval wait or a
   rate limit stopped the control runner for good. `DeviceState::Failed` now reports the last
   failed attempt while the runner retries; only an invalid local configuration still stops it.
@@ -858,47 +898,45 @@ Record breaking or significant changes here. All dates are UTC.
   replaces the old one while a repeated one backs off, at either stage. `Runtime::logout` before
   the node comes up stops the start-up and still expires the node key at control, instead of
   waiting behind the retries.
-* **magicsock:** Two addresses of one peer relay are now ranked the way Go ranks them. A rival
-  that is faster by 1% or less no longer replaces the working address, and IPv6 gets Go's small
-  preference.
-* **magicsock:** A peer that changes its disco key keeps its peer relay path, as in Go. Packets go to
+* **magicsock:** Two addresses of one peer relay are now ranked by latency. A rival
+  that is faster by 1% or less no longer replaces the working address, and IPv6 gets a small preference.
+* **magicsock:** A peer that changes its disco key keeps its peer relay path. Packets go to
   the relay and over DERP until a relayed pong confirms the path again, instead of over DERP alone
   until a new relay endpoint is allocated. A direct path that carried the packets before the change
   still does so after it.
 * **magicsock:** Data from a peer whose NAT mapping changed is no longer dropped. WireGuard
   data from an unknown source is decrypted, and the source is attributed to the peer it
-  authenticates as, as Go's lazy endpoint does. `MagicSock::subscribe_unattributed`,
+  authenticates as. `MagicSock::subscribe_unattributed`,
   `MagicSock::learn_authenticated_source` and `DataPlane::process_unattributed` are new.
-* **runtime/control:** Peers with neither a disco key nor a home DERP (unless marked WireGuard-only) no longer receive installed overlay or host routes, matching Go's `routemanager.peerViewOf` (`net/routemanager/routemanager.go:416-421`).
+* **runtime/control:** Peers with neither a disco key nor a home DERP (unless marked WireGuard-only) no longer receive installed overlay or host routes.
   `Node::derp_region` is now populated solely from `Node.HomeDERP` / `LegacyDERPString` rather than falling back to `Hostinfo.NetInfo.PreferredDERP`, so `derp_region` can now be empty in Rust, Python, and Elixir node info and in netmap JSON when control omits `HomeDERP`.
-  `Device::active_exit_node()`, `Status::active_exit_node`, and `StatusNode::exit_node` now report any selected exit node present in the netmap (even without `/0`, or while expired or unreachable), matching Go's `ExitNodeStatus` (`ipn/ipnlocal/local.go:1592-1599`).
-* **device:** A route check now counts a router that answers only through DERP as reachable, as
-  Go does. Before, `Device::route_check` and `Device::route_check_probe` left it out.
+  `Device::active_exit_node()`, `Status::active_exit_node`, and `StatusNode::exit_node` now report any selected exit node present in the netmap (even without `/0`, or while expired or unreachable).
+* **device:** A route check now counts a router that answers only through DERP as reachable. Before, `Device::route_check` and `Device::route_check_probe` left it out.
 * **device:** `Device::route_check` and `Device::route_check_probe` report which routers of a
-  prefix that more than one peer routes this node can reach (Go `tailscale routecheck`). A
+  prefix that more than one peer routes this node can reach. A
   background refresh keeps the report current while control sets both
   `client-side-reachability` node attributes, or `TS_DEBUG_FORCE_CLIENT_SIDE_REACHABILITY_ROUTECHECK`
   is true.
-* **runtime:** the device state changes to `Running` when the first network map has come, as Go's does,
+* **runtime:** the device state changes to `Running` when the first network map has come,
   not when control accepts the registration. Until then it stays `Connecting`, so
   `Device::wait_until_running` with a time limit no longer succeeds while control sends no map.
 * **tsnet:** with `TSNET_FORCE_LOGIN`, an HTTP error from control at the start no longer counts as the
   login. The login still comes when control answers.
 * **tsnet:** `Server::listen_tls`, `Server::listen_funnel` and `Server::listen_service` wait until the
-  node is up, as Go's do. `listen_tls` can again be the first call after the start: it no longer
+  node is up. `listen_tls` can again be the first call after the start: it no longer
   refuses the certificate because the network map has not come yet. While a person has to log in or
   control cannot be reached, the calls go on waiting. They end with an error when control refuses the
   login for good or the device stops. `listen_funnel` then reports the reason as
   `ListenFunnelError::Start`, not as a missing Funnel permission.
 * **tsnet:** `Server::up` returns once the first network map has come, so its status has the node's
-  addresses, as Go's does.
+  addresses.
 * **runtime:** *breaking:* before the first network map, `Device::get_certificate`,
   `Device::cert_pair`, `Device::listen_tls` and a `Device::set_serve_config` with an HTTPS port fail
-  at once, as Go's `LocalClient` does, instead of waiting for the registration. `Server::cert_pair`
+  at once, instead of waiting for the registration. `Server::cert_pair`
   is the same. Call `Device::self_node`, which waits for the network map, or `Server::up` first.
 * **control:** *breaking:* the reason of that refusal is the new `CertError::NoNetmap`, "the node is
   not up yet". The enum is exhaustive, so a caller that matches every variant needs a new arm.
-* **device:** `Device::set_auto_update_check` changes the update-check preference on a running device, as Go's `EditPrefs` with `AutoUpdate.Check` does, and `Device::auto_update_check` reads it.
+* **device:** `Device::set_auto_update_check` changes the update-check preference on a running device, and `Device::auto_update_check` reads it.
   `Status::client_version` and the update warnings follow it at once. It could only be set in `Config` before.
 * **device:** new `Device::set_network_up` for a program with its own link monitor. While it reports
   that the host has no network, the control client pauses, no DERP relay is dialed and health shows
@@ -927,17 +965,17 @@ Record breaking or significant changes here. All dates are UTC.
   Servers on other ports work as before and are not advertised.
   Added `SshServers` and `Runtime::ssh_servers`.
   **Breaking:** `ts_control::Config` has the new public field `ssh_servers`. A literal that lists every field must add `ssh_servers: Default::default()`, and a pattern that lists every field must add it or `..`.
-* **ssh:** The SSH server closes a connection that has not authenticated within 120 seconds, as Go's does, so a silent peer cannot keep one of the 64 connection slots.
+* **ssh:** The SSH server closes a connection that has not authenticated within 120 seconds, so a silent peer cannot keep one of the 64 connection slots.
   Each approval step of a check rule moves the deadline to 35 minutes from its start.
   A custom `TailnetServer` opts in by keeping the sender that the new `set_login_deadline` method gives it.
 * **ssh:** A session recording now names the login of the owner of the node the session came from
-  (`srcNodeUser`), as Go's does. A tagged node still records its tags instead.
+  (`srcNodeUser`). A tagged node still records its tags instead.
   **Breaking:** `ssh::ChannelContext` has the new public field `src_login`, the login name of the
   peer's owner. Code that builds one must set it, and a pattern that lists every field must add it
   or `..`.
 * **ssh, security:** A session now ends when the tailnet's SSH policy no longer allows it. The server
   asked the policy at login and for each new session only, so an open session outlived the user's
-  access. As in Go, it now asks again on every policy change and when the rule that let the client
+  access. It now asks again on every policy change and when the rule that let the client
   in expires. If the client is denied, or would get another local user, a check or fewer rights,
   each of its sessions gets `Access revoked.` and ends, and the connection closes. An approval that
   expires into a check keeps its open sessions. A logout ends every session. A closed session no
@@ -949,17 +987,15 @@ Record breaking or significant changes here. All dates are UTC.
   later, broader accept rule could let in a user whom the policy rejects. If your policy has reject
   rules for users, update. A `userLogin` principal now matches the nodes of the user with that
   login. `Device::authorize_ssh` also denies a node when control sent no profile for its owner,
-  whatever the rule says, as Go does.
+  whatever the rule says.
 * **status:** `StatusNode::active` now tells whether this node sent the peer a WireGuard packet
-  in the last 45 seconds, as in Go. Before, packets that only claimed to come from the peer kept
+  in the last 45 seconds. Before, packets that only claimed to come from the peer kept
   it active, because received data counted before WireGuard had accepted it.
-* **status:** The LocalAPI `/localapi/v0/status` body is now Go's `ipnstate.Status` JSON, so Go
-  tooling can read it. **The format changed:** `self` is `Self`, the `peers` list is a `Peer` map
-  keyed by node key, field names are Go's, and times are RFC 3339 instead of Unix seconds. What the
-  node does not know (endpoint candidates) has Go's zero value, and
+* **status:** The LocalAPI `/localapi/v0/status` body is now the `ipnstate.Status` JSON that existing LocalAPI clients read. **The format changed:** `self` is `Self`, the `peers` list is a `Peer` map
+  keyed by node key, field names are those of `ipnstate`, and times are RFC 3339 instead of Unix seconds. What the
+  node does not know (endpoint candidates) is empty, and
   `CapMap` has names without values.
-* **status:** `Status` now has the node's `state` (with `DeviceState::auth_url()`), `backend_state`
-  (Go's name for it), `tun`, `cert_domains` and `users`, and `TailnetStatus` has `name` and
+* **status:** `Status` now has the node's `state` (with `DeviceState::auth_url()`), `backend_state`, `tun`, `cert_domains` and `users`, and `TailnetStatus` has `name` and
   `magic_dns_enabled`. `StatusNode` has the numeric id, node key, host name, OS, owner, sharer,
   tags, creation and key-expiry times, capability names, PeerAPI URLs and the sharee and
   exit-node flags.
@@ -968,11 +1004,10 @@ Record breaking or significant changes here. All dates are UTC.
 * **status:** `Device::status` no longer blocks while the first registration waits for a person
   or an admin. It answers with the state, and so the URL to visit, and no nodes.
 * **control:** A node whose `Location` has an escaped character, such as `&`, is no longer refused.
-* **status:** `StatusNode` gains `primary_routes`, `location` and `active` (Go
-  `PeerStatus.PrimaryRoutes`, `Location` and `Active`). Code that builds a `StatusNode` with a
+* **status:** `StatusNode` gains `primary_routes`, `location` and `active`. Code that builds a `StatusNode` with a
   struct literal must set the three new fields (`Vec::new()`, `None`, `false` keep the old
   meaning). `tailscale::Location` is the new owned location type.
-* **status:** `Status.extra_records` (verbatim `Vec<DnsRecord>`, preserving original names, types, and non-address records such as `TXT`) and `StatusNode.taildrop_target` (with new enum `TaildropTargetStatus`, supporting both `peerapi4` and `peerapi6`) are now populated from the netmap and serialized in LocalAPI `/status` as Go's `ExtraRecords` and `TaildropTarget`. **Breaking:** a `Status` or `StatusNode` struct literal must add `extra_records` or `taildrop_target`, and `NodeExtra` / `DnsConfig` add `peerapi6_port` and `raw_extra_records`.
+* **status:** `Status.extra_records` (verbatim `Vec<DnsRecord>`, preserving original names, types, and non-address records such as `TXT`) and `StatusNode.taildrop_target` (with new enum `TaildropTargetStatus`, supporting both `peerapi4` and `peerapi6`) are now populated from the netmap and serialized in LocalAPI `/status` as `ExtraRecords` and `TaildropTarget`. **Breaking:** a `Status` or `StatusNode` struct literal must add `extra_records` or `taildrop_target`, and `NodeExtra` / `DnsConfig` add `peerapi6_port` and `raw_extra_records`.
 * **runtime:** A node asks the STUN servers for its public address again when the DERP map changes.
   Before, new STUN servers were first used by the next periodic request, up to 26 seconds later.
 * **runtime:** A node asks the STUN servers for its public address as soon as it has a peer. Before,
@@ -996,19 +1031,19 @@ Record breaking or significant changes here. All dates are UTC.
 * **dataplane:** A decrypted packet reaches the TUN device or the netstack at the length its IP
   header states. Before, up to 15 bytes of the sender's padding came with it.
 * **tsnet:** A persistent `tsnet::Server` with neither `dir` nor `store` now keeps its identity
-  under Go's default directory, `UserConfigDir/tsnet-<program>` (for example
+  under the user's configuration directory, in `tsnet-<program>` (for example
   `~/.config/tsnet-myapp` on Linux), instead of registering a new node on every run. Ephemeral
   servers keep a fresh in-memory identity. To keep the old behaviour, set `ephemeral = true` or
   pass `store = Some(Arc::new(MemStore::default()))`.
 * **tsnet:** `TSNET_FORCE_LOGIN=1` now makes a `tsnet::Server` that starts on a stored identity
   log in again with a new node key, with its auth key if it has one. `Server::up` waits for that
-  login. A value that is not a Go boolean fails the start with the new `Error::InvalidEnv`.
+  login. A value that is not a boolean fails the start with the new `Error::InvalidEnv`.
 * **tsnet:** `FunnelOptions::tls` is now used instead of ignored: your acceptor terminates the
   Funnel connections, and the tailnet ones too without `funnel_only`. The node's own certificate
   is not requested. With a TUN device the listener serves the Funnel connections only. Outside the
   facade, call the new `Device::listen_funnel_with_tls`.
 * **tsnet:** `Server::up` goes on waiting when control cannot be reached or answers with an error that
-  says nothing about the login, as Go's does. The node tries again by itself, so a short outage at
+  says nothing about the login. The node tries again by itself, so a short outage at
   start no longer fails the call. It still ends when control refuses the login or a person has to
   visit a URL. The `exit_node` example waits in the same way until its time limit.
 * **tun:** On Linux, one packet that the TUN device refuses no longer loses the packets behind it
@@ -1017,7 +1052,7 @@ Record breaking or significant changes here. All dates are UTC.
   does: `tailscale0` on Linux, `Tailscale` on Windows and the next free `utunN` on macOS. Before,
   the default was `tailscale0` everywhere, which macOS refuses, so a macOS TUN node without a name
   did not start. A bare `utun` in `TunConfig::name` also asks macOS for the next free number.
-- **tun**: drop this node's own disco packets if they appear on the TUN device (outbound or inbound), matching Go `net/tstun/wrap.go` (`isSelfDisco`) so an unbound socket family cannot confirm a direct path through the tunnel.
+- **tun**: drop this node's own disco packets if they appear on the TUN device (outbound or inbound), so an unbound socket family cannot confirm a direct path through the tunnel.
 * **host_net:** The name of a TUN interface may contain `-`, `_` and `.`, such as `my-tun0`. Before,
   such a device stopped with a route error.
 * **host-net, runtime:** On Linux and macOS, a TUN node now puts its tailnet IPv6 address on the
@@ -1047,17 +1082,16 @@ Record breaking or significant changes here. All dates are UTC.
   when the device stays readable. A read error now ends the batch.
 * **magicsock:** The `probe-udp-lifetime` node attribute is now honoured. When control sets it, this
   node measures how long an idle direct path survives NATs and firewalls and reports it in the
-  `magicsock_udp_lifetime_*` metrics, as Go does. It is off by default. New:
+  `magicsock_udp_lifetime_*` metrics. It is off by default. New:
   `MagicSock::set_probe_udp_lifetime`, `MagicSock::send_lifetime_pings` and
   `Node::probe_udp_lifetime`.
 * **magicsock:** A ping to a peer relay that could not be sent no longer counts as unanswered. A
   short local network failure could stop the copies that a node sends through an untrusted relay
   path until the relay answered again.
 * **runtime:** A peer whose direct path stops being trusted no longer loses packets while the
-  path is checked again. Each packet goes over DERP and to the peer's last direct address,
-  as Go does, until the path is trusted again or the address is cleared.
+  path is checked again. Each packet goes over DERP and to the peer's last direct address, until the path is trusted again or the address is cleared.
 * **runtime:** While a peer-relay path that is no longer trusted is checked again, each packet goes
-  to the last relay address and, when the peer has a DERP route, over DERP too, as Go does, until a
+  to the last relay address and, when the peer has a DERP route, over DERP too, until a
   path is trusted again or the address is cleared.
 * **http:** The upgrade requests to a control server and to a DERP server name only the path in the
   request line, and put the port in the `Host` header when it is not the default one. Some servers
@@ -1073,22 +1107,21 @@ Record breaking or significant changes here. All dates are UTC.
   port of `set_serve_config` forwards. Pass the source `ip:port` the local backend sees, while the
   connection is open. `Device::whois_proto` asks for TCP or UDP alone. An address that matches
   nothing can now take 360 ms to answer, or 180 ms with a protocol; pass port 0 to skip that lookup.
-* **device:** `Device::whois_node_key` finds the node, a peer or this node, that holds a node key
-  (Go `LocalClient.WhoIsNodeKey`). The answer has the same shape as `Device::whois`.
+* **device:** `Device::whois_node_key` finds the node, a peer or this node, that holds a node key. The answer has the same shape as `Device::whois`.
 * **control:** The `Debug` output of `WifConfig` no longer shows the auth key, the client ID, the
   client secret and the ID token. A program that logged the struct wrote them to its log.
 * **control:** With the `identity-federation` feature, a non-empty `WifConfig::client_secret` that
-  does not start with `tskey-client-` is now used as the auth key, as in Go. Before, it was ignored.
+  does not start with `tskey-client-` is now used as the auth key. Before, it was ignored.
   It applies only when `auth_key` is empty, and it skips the WIF exchange.
 * **host_net:** TUN mode now sets up host networking on Windows, where it stopped at start before. It
   programs the interface addresses, the routes and DNS (Name Resolution Policy Table rules and the
-  search domains), as Go does, and `clean_up_dns` removes the rules an earlier process left. For now
+  search domains), and `clean_up_dns` removes the rules an earlier process left. For now
   a TUN node on Windows refuses an exit node and accepted subnet routes, at start and in
   `set_exit_node` and `set_accept_routes`. Run one node per Windows machine. The backend has not run
   on a Windows host yet.
-- **host-net (Windows)**: keep the IPv6 MagicDNS nameserver (`fd7a:115c:a1e0::53`) in NRPT rules and the IPv6 adapter `NameServer` registry value when the TUN adapter has a tailnet IPv6 address, matching Go `net/dns/manager_windows.go`. Not yet run on a Windows host.
-- **netns / netmon (Windows)**: bind Windows underlay sockets (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`, including both families on dual-stack IPv6 UDP sockets) to the non-Tailscale default interface, watch Windows interface/route/address changes in `SystemLinkMonitor`, and start the Windows link monitor automatically in TUN mode so sockets rebind when the host comes online or changes adapters (matching Go `net/netns/netns_windows.go` and `net/netmon/netmon_windows.go`; peer relay server UDP stays unbound as in Go `net/udprelay/server.go`). Not yet run on a Windows host.
-- **dns**: route host-dialed encrypted DNS (`DialTransport::Host`) through `ts_netns::connect_tcp` on Linux, macOS, and Windows, matching Go `net/dns/resolver/forwarder.go` (`SystemDial`).
+- **host-net (Windows)**: keep the IPv6 MagicDNS nameserver (`fd7a:115c:a1e0::53`) in NRPT rules and the IPv6 adapter `NameServer` registry value when the TUN adapter has a tailnet IPv6 address. Not yet run on a Windows host.
+- **netns / netmon (Windows)**: bind Windows underlay sockets (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`, including both families on dual-stack IPv6 UDP sockets) to the non-Tailscale default interface, watch Windows interface/route/address changes in `SystemLinkMonitor`, and start the Windows link monitor automatically in TUN mode so sockets rebind when the host comes online or changes adapters (the UDP socket of the peer relay server stays unbound). Not yet run on a Windows host.
+- **dns**: route host-dialed encrypted DNS (`DialTransport::Host`) through `ts_netns::connect_tcp` on Linux, macOS, and Windows.
 <!-- /changelog.d -->
 
 ## [0.68.0](https://github.com/GeiserX/tailscale-rs/compare/v0.67.0...v0.68.0) (2026-12-16)
