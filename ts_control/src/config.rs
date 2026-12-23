@@ -364,13 +364,11 @@ pub struct Config {
     /// The IPv4 peerAPI port this node binds to serve exit-node DoH (DNS-over-HTTPS) proxying for
     /// peers that select it as their exit node (`peerapi4` + `peerapi-dns-proxy` services).
     ///
-    /// Supported with the userspace netstack transport only ([`TransportMode::Netstack`]).
-    /// Combining `Some(port)` with [`TransportMode::Tun`] is rejected at runtime startup with
-    /// `UnsupportedInTunMode` so the node never advertises a peerAPI port that has no listener.
-    /// (Local Taildrop inbox access via [`taildrop_dir`](Config::taildrop_dir) without
-    /// `peerapi_port` still works in TUN mode.)
+    /// Works in both transport modes. In [`TransportMode::Tun`] the port belongs to the node for
+    /// peers: they do not reach a program of the host that listens on the same port. Programs on
+    /// this machine do not reach the peerAPI at the node's own address.
     ///
-    /// When `Some(port)` in netstack mode, the runtime binds a peerAPI DoH server on this host's
+    /// When `Some(port)`, the runtime binds a peerAPI DoH server on this host's
     /// overlay IPv4 address at `port`, and registration / map requests advertise both the
     /// `peerapi4` service (at `port`) and the `peerapi-dns-proxy` service (Go quirk: its
     /// advertised port is always `1`) so peers know they can delegate DNS to us. When `None` (the

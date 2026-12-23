@@ -57,6 +57,8 @@ pub struct Node {
     routes: Vec<String>,
     /// Whether it may not open connections to its peers.
     jailed: bool,
+    /// What control lets it do, besides the defaults.
+    caps: Value,
 }
 
 impl Node {
@@ -75,6 +77,12 @@ impl Node {
         let mut addrs = vec![format!("{}/32", self.ip())];
         addrs.extend(self.ipv6.map(|ip| format!("{ip}/128")));
         let allowed = [&addrs[..], &self.routes].concat();
+        // MagicDNS then gives the IPv6 address of a node too. A node that has a directory for it
+        // may keep the map.
+        let mut caps = json!({ "magicdns-aaaa": null, "cache-network-maps": null });
+        for (cap, values) in self.caps.as_object().into_iter().flatten() {
+            caps[cap] = values.clone();
+        }
         json!({
             "ID": self.id,
             "StableID": format!("n{}", self.id),
@@ -86,9 +94,7 @@ impl Node {
             "DiscoKey": self.disco,
             "Addresses": addrs,
             "AllowedIPs": allowed,
-            // MagicDNS then gives the IPv6 address of a node too. A node that has a directory for it
-            // may keep the map.
-            "CapMap": { "magicdns-aaaa": null, "cache-network-maps": null },
+            "CapMap": caps,
             "PrimaryRoutes": self.routes,
             "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
             "Hostinfo": { "Services": self.services },
@@ -113,6 +119,8 @@ struct State {
     without_services: bool,
     /// Whether a map names the peers as changed ones and not as the full list.
     deltas: bool,
+    /// The packet filter, or null to let everything through.
+    filter: Value,
     /// Why control refuses every login, if it does.
     refusal: String,
     /// Whether it closes every connection.
@@ -303,6 +311,16 @@ impl Control {
         self.inner.change_node(name, |n| n.jailed = jailed);
     }
 
+    /// Give the node `name` these capabilities besides the defaults.
+    pub fn set_caps(&self, name: &str, caps: Value) {
+        self.inner.change_node(name, |n| n.caps = caps);
+    }
+
+    /// Give every node these packet filter rules, or null to let everything through.
+    pub fn set_filter(&self, rules: Value) {
+        self.inner.change(|s| s.filter = rules);
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -353,6 +371,7 @@ impl State {
                 tags: Vec::new(),
                 routes: Vec::new(),
                 jailed: false,
+                caps: Value::Null,
             });
     }
 }
@@ -568,16 +587,17 @@ impl Inner {
             dns[key] = value.clone();
         }
         let peers_field = if s.deltas { "PeersChanged" } else { "Peers" };
+        let everything = json!([{
+            "SrcIPs": ["*"],
+            "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],
+        }]);
         json!({
             "Node": s.nodes[machine].to_json(true),
             "DERPMap": s.derp_map,
             "Domain": "example.com",
             "DNSConfig": dns,
             peers_field: peers,
-            "PacketFilter": [{
-                "SrcIPs": ["*"],
-                "DstPorts": [{ "IP": "*", "Ports": { "First": 0, "Last": 65535 } }],
-            }],
+            "PacketFilter": if s.filter.is_null() { &everything } else { &s.filter },
             "UserProfiles": [
                 { "ID": 1, "LoginName": "user@example.com", "DisplayName": "User" },
                 { "ID": 2, "LoginName": "tagged-devices", "DisplayName": "Tagged Devices" },

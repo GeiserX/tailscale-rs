@@ -2672,39 +2672,17 @@ impl kameo::Actor for MagicDnsActor {
         // `forward_exit_egress`, see `peerapi_doh`) and `/v0/put/<name>` to the Taildrop receive
         // handler when a store is configured (access-gated, fail-closed, see `peerapi`).
         if let Some(port) = env.peerapi_port {
-            // Runtime::spawn awaits this actor before spawning control. Keep the bind inside
-            // that barrier so a failed listen cannot leave a dead service in Hostinfo.
-            let listener = crate::peerapi::bind(&channel, port).await.map_err(|e| {
-                tracing::error!(error = %e, port, "peerapi: overlay TCP listen failed");
-                Error {
-                    kind: crate::ErrorKind::ReplyErr,
-                    target_actor: Some((&slf).into()),
-                    message_ty: None,
-                }
-            })?;
-            let server = crate::peerapi::serve(
-                channel.clone(),
-                listener,
-                view_rx,
+            let server = crate::peerapi::Server {
+                port,
+                channel: channel.clone(),
                 filter_rx,
                 cap_grants_rx,
-                env.forward_exit_egress,
-                env.peer_dns_resolver(app_connector.is_some()),
-                env.taildrop_store.clone(),
-                env.funnel_ingress.clone(),
                 app_connector,
-            );
-            // A terminal accept error must also reach the runtime's supervisor.
-            let actor = slf.downgrade();
-            let shutdown = env.shutdown.clone();
-            joinset.spawn(async move {
-                server.await;
-                if !*shutdown.borrow()
-                    && let Some(actor) = actor.upgrade()
-                {
-                    actor.kill();
-                }
-            });
+            };
+            let dialer = channel.clone().into();
+            server
+                .start(&env, view_rx, dialer, &mut joinset, &slf)
+                .await?;
         }
 
         Ok(Self {
