@@ -728,8 +728,9 @@ impl PeerPaths {
         if let Some(best) = self.best
             && !self.candidates.contains_key(&best)
         {
-            self.set_best(None);
-            self.trust_until = None;
+            // Removing Go's single bestAddr leaves no older relay to copy to
+            // (wgengine/magicsock/endpoint.go:548-562).
+            self.clear_failed_best(Instant::now());
         }
 
         // Drop any in-flight pings aimed at removed addresses so a late pong can't resurrect a
@@ -1527,6 +1528,17 @@ mod tests {
             None
         );
         assert!(p.needs_refresh(now + TRUST_DURATION + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn removing_a_trusted_address_caps_its_deadline_at_removal() {
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        let (mut paths, _) = confirmed_best(addr, Instant::now());
+        let before = Instant::now();
+        assert_eq!(paths.best_addr(before), Some(addr));
+        assert_eq!(paths.reconcile_netmap_candidates([]), [addr]);
+        // A relay that lapses after removal must outrank this direct path.
+        assert!((before..=Instant::now()).contains(&paths.last_trusted().unwrap()));
     }
 
     #[test]
