@@ -272,8 +272,8 @@ pub struct PeerPaths {
     /// The largest packet the best path is known to carry. Meaningless without a `best`.
     best_mtu: u16,
     trust_until: Option<Instant>,
-    /// When `best` stopped being trusted, if a disco key change ended or erased its trust.
-    trusted_before_rekey: Option<Instant>,
+    /// Last trust deadline before a disco key change, send failure or ping timeout.
+    previous_trust_until: Option<Instant>,
     /// When we last full-pinged *every* candidate (the discovery sweep), if ever. Gates the
     /// `UPGRADE_UDP_DIRECT_INTERVAL` periodic re-probe that overrides the `GOOD_ENOUGH_LATENCY`
     /// quiet-down (Go magicsock's `lastFullPing` feeding `wantFullPingLocked`).
@@ -587,6 +587,7 @@ impl PeerPaths {
     pub fn invalidate_best(&mut self) {
         self.set_best(None);
         self.trust_until = None;
+        self.previous_trust_until = None;
         for candidate in self.candidates.values_mut() {
             candidate.clear_measurements();
         }
@@ -607,18 +608,21 @@ impl PeerPaths {
 
     /// Go wgengine/magicsock/endpoint.go:1887-1898 resets only the failed endpoint.
     /// A different address may have won while the send was awaiting the socket.
-    /// Return the trust deadline of the best address we actually cleared.
-    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) -> Option<Instant> {
+    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) {
         if let Some(candidate) = self.candidates.get_mut(&addr) {
             candidate.clear_measurements();
         }
-        if self.best != Some(addr) {
-            return None;
+        if self.best == Some(addr) {
+            self.clear_failed_best(Instant::now());
         }
-        let until = self.last_trusted();
+    }
+
+    // Keep the deadline for comparison with a lapsed relay. Forgetting it
+    // here would send copies to an older path when this one fails.
+    fn clear_failed_best(&mut self, now: Instant) {
+        self.previous_trust_until = self.last_trusted().map(|until| until.min(now));
         self.set_best(None);
         self.trust_until = None;
-        until
     }
 
     /// A packet of `wire_len` bytes was too large to leave for `addr`, so the path carries less.
@@ -679,7 +683,7 @@ impl PeerPaths {
     /// mapping changed, so the best address is stale as an address and is cleared outright.
     pub fn invalidate_disco_path(&mut self) {
         let now = Instant::now();
-        self.trusted_before_rekey = self.last_trusted().map(|until| until.min(now));
+        self.previous_trust_until = self.last_trusted().map(|until| until.min(now));
         self.trust_until = None;
         self.in_flight.clear();
         if let Some(l) = &mut self.lifetime {
@@ -1026,7 +1030,7 @@ impl PeerPaths {
     /// When the best address stops, or stopped, being trusted, a disco key change included. `None`
     /// if it never was.
     pub(crate) fn last_trusted(&self) -> Option<Instant> {
-        self.trust_until.or(self.trusted_before_rekey)
+        self.trust_until.or(self.previous_trust_until)
     }
 
     /// Drop the pings whose [`PING_TIMEOUT`] has passed by `now`, as Go's per-ping timer does
@@ -1055,8 +1059,7 @@ impl PeerPaths {
                 ?best,
                 "magicsock: ping to the untrusted best address timed out"
             );
-            self.set_best(None);
-            self.trust_until = None;
+            self.clear_failed_best(now);
         }
         // Go clears the address before it ends the ping, which ends the whole cycle, so an
         // unanswered probe of an address that lost its trust is not counted

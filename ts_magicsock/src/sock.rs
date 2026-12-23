@@ -3039,22 +3039,10 @@ impl MagicSock {
             // upstream drops too.
             Ok(false) => Ok(()),
             Err(e) => {
-                if is_bad_endpoint_error(&e) {
-                    // Go clears its one bestAddr (endpoint.go:1887-1898).
-                    // A lapsed relay older than the direct address must not
-                    // start getting copies again. Keep newer paths intact.
-                    let cleared = lock(&self.paths)
-                        .get_mut(peer)
-                        .and_then(|path| path.note_bad_endpoint(addr));
-                    if let Some(until) = cleared {
-                        let now = Instant::now();
-                        let mut relay = lock(&self.relay_paths);
-                        if let Some(last) = relay.last_addr(peer, now)
-                            && last.trust_until <= until
-                        {
-                            relay.note_bad_endpoint(peer, last.addr, last.vni, now);
-                        }
-                    }
+                if is_bad_endpoint_error(&e)
+                    && let Some(path) = lock(&self.paths).get_mut(peer)
+                {
+                    path.note_bad_endpoint(addr);
                 }
                 if self.peer_mtu_enabled()
                     && let Error::Io(io) = &e
@@ -3111,17 +3099,18 @@ impl MagicSock {
             return None;
         }
         let now = Instant::now();
-        let direct = lock(&self.paths)
+        // Compare deadlines even after a send error or a ping timeout clears
+        // the winning address. Go has no older bestAddr to fall back to
+        // (wgengine/magicsock/endpoint.go:1249-1264,1887-1898).
+        let (direct, until) = lock(&self.paths)
             .get_mut(peer)
-            .and_then(|p| Some((p.untrusted_best_addr(now)?, p.last_trusted())));
-        let relay = lock(&self.relay_paths).last_addr(peer, now);
-        match (direct, relay) {
-            (Some((addr, until)), Some(r)) if until.is_some_and(|u| u >= r.trust_until) => {
-                Some((addr, None))
-            }
-            (_, Some(r)) => Some((r.addr, Some(r.vni))),
-            (Some((addr, _)), None) => Some((addr, None)),
-            (None, None) => None,
+            .map(|p| (p.untrusted_best_addr(now), p.last_trusted()))
+            .unwrap_or_default();
+        let mut relay = lock(&self.relay_paths);
+        if relay.get(peer).and_then(|p| p.last_trusted()) > until {
+            relay.last_addr(peer, now).map(|r| (r.addr, Some(r.vni)))
+        } else {
+            direct.map(|addr| (addr, None))
         }
     }
 
@@ -12127,6 +12116,97 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         a.lapse_direct_trust_for_test(&peer);
         assert_eq!(a.untrusted_addr(&peer), Some((direct, None)));
+    }
+
+    #[tokio::test]
+    async fn a_late_direct_error_keeps_a_more_recent_lapsed_relay() {
+        let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        sock.confirm_direct_path_for_test(peer, direct);
+        lapse_direct(&sock, &peer, direct, 9);
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        sock.lapse_relay_trust_for_test(&peer);
+        lock(&sock.unreachable).insert(direct);
+        assert!(sock.send_direct(&peer, direct, b"x").await.is_err());
+        assert_eq!(sock.untrusted_addr(&peer), Some((fx.addr, Some(fx.vni))));
+    }
+
+    #[tokio::test]
+    async fn a_bad_relay_does_not_revive_an_older_direct_address() {
+        let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        sock.confirm_direct_path_for_test(peer, direct);
+        lapse_direct(&sock, &peer, direct, 9);
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        sock.lapse_relay_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((fx.addr, Some(fx.vni))));
+        lock(&sock.unreachable).insert(fx.addr);
+        assert!(
+            sock.send_via_relay(&peer, fx.addr, fx.vni, b"x")
+                .await
+                .is_err()
+        );
+        assert_eq!(sock.untrusted_addr(&peer), None);
+
+        // A late error cannot displace a more recent direct address.
+        sock.confirm_direct_path_for_test(peer, direct);
+        sock.lapse_direct_trust_for_test(&peer);
+        lapse_relay(&sock, &fx, 10);
+        assert!(
+            sock.send_via_relay(&peer, fx.addr, fx.vni, b"y")
+                .await
+                .is_err()
+        );
+        assert_eq!(sock.untrusted_addr(&peer), Some((direct, None)));
+    }
+
+    #[tokio::test]
+    async fn a_relay_ping_timeout_does_not_revive_an_older_direct_address() {
+        let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        sock.confirm_direct_path_for_test(peer, direct);
+        lapse_direct(&sock, &peer, direct, 9);
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        sock.lapse_relay_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((fx.addr, Some(fx.vni))));
+        {
+            let mut paths = lock(&sock.relay_paths);
+            let path = paths.get_mut(&peer).unwrap();
+            let now = Instant::now();
+            assert!(path.note_ping_sent([10; 12], fx.addr, now));
+            assert_eq!(paths.last_addr(&peer, now + Duration::from_secs(5)), None);
+        }
+        assert_eq!(sock.untrusted_addr(&peer), None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_ping_timeout_does_not_revive_an_older_relay() {
+        let (sock, _) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        lapse_relay(&sock, &fx, 9);
+        sock.confirm_direct_path_for_test(peer, direct);
+        sock.lapse_direct_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((direct, None)));
+        {
+            let mut paths = lock(&sock.paths);
+            let path = paths.get_mut(&peer).unwrap();
+            let now = Instant::now();
+            path.note_ping_sent([10; 12], direct, now);
+            assert_eq!(path.untrusted_best_addr(now + Duration::from_secs(5)), None);
+        }
+        assert_eq!(sock.untrusted_addr(&peer), None);
+        sock.confirm_relay_path_for_test(peer, fx.addr, fx.vni);
+        sock.lapse_relay_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((fx.addr, Some(fx.vni))));
     }
 
     // Go clears the single bestAddr on EHOSTUNREACH (endpoint.go:1887-1898).
