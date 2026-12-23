@@ -2900,11 +2900,13 @@ impl MagicSock {
                 let vni = key.1;
                 let ping = disco::seal_ping(&self.our_disco, self.node_key(), peer, tx_id)?;
                 let wire = disco::geneve_encap_disco(vni, false, &ping);
-                match self.send_relay_datagram(&wire, addr).await {
+                let outcome = self.send_relay_datagram(&wire, addr).await;
+                self.finish_relay_ping_send(peer, key, &tx_id, &outcome);
+                unsent_relay = None;
+                match outcome {
                     Ok(true) => {
                         crate::metrics::metrics().disco_ping_sent.inc();
                         sent_any = true;
-                        unsent_relay = None;
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -2919,7 +2921,8 @@ impl MagicSock {
             self.forget_ping(peer, tx_id);
         }
         if let Some((tx_id, key)) = unsent_relay {
-            self.forget_relay_ping(peer, key, &tx_id);
+            // The deadline cut the send off, which says nothing about the relay.
+            self.finish_relay_ping_send(peer, key, &tx_id, &Ok(false));
         }
         if let Ok(sent_any) = sent
             && !sent_any?
@@ -4354,9 +4357,7 @@ impl MagicSock {
         let ping = disco::seal_ping(&self.our_disco, self.node_key(), &peer, tx_id)?;
         let wire = disco::geneve_encap_disco(vni, false, &ping);
         let outcome = self.send_relay_datagram(&wire, addr).await;
-        if !matches!(outcome, Ok(true)) {
-            self.forget_relay_ping(&peer, key, &tx_id);
-        }
+        self.finish_relay_ping_send(&peer, key, &tx_id, &outcome);
         if !outcome? {
             // Refused by the TCP-443-only gate: nothing went out, so this is "not sent" — the same
             // answer the anti-amplification bound above gives — and `disco_ping_sent` must not move.
@@ -4367,9 +4368,17 @@ impl MagicSock {
     }
 
     /// Forget a disco ping to `peer` through the relay path `key` that could not be sent.
-    fn forget_relay_ping(&self, peer: &DiscoPublicKey, key: PathKey, tx_id: &disco::TxId) {
-        if let Some(path) = lock(&self.relay_paths).path_mut(peer, key) {
-            path.forget_ping(tx_id);
+    fn finish_relay_ping_send(
+        &self,
+        peer: &DiscoPublicKey,
+        key: PathKey,
+        tx_id: &disco::TxId,
+        outcome: &Result<bool, Error>,
+    ) {
+        if !matches!(outcome, Ok(true))
+            && let Some(path) = lock(&self.relay_paths).path_mut(peer, key)
+        {
+            path.forget_ping(tx_id, outcome.as_ref().is_err_and(is_bad_endpoint_error));
         }
     }
 
@@ -15263,10 +15272,33 @@ mod tests {
         }
     }
 
-    /// A relay ping that never left does not time out against the relay path: untrusted sends keep
-    /// copying to it. The timeout of one that left ends those copies.
     #[tokio::test]
-    async fn an_unsent_relay_ping_does_not_count_against_the_path() {
+    async fn unreachable_refreshes_stop_even_without_a_data_send() {
+        let (sock, mut sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let relay = "127.0.0.1:41641".parse().unwrap();
+        sock.confirm_relay_path_for_test(peer, relay, 7);
+        sock.lapse_relay_trust_for_test(&peer);
+        lock(&sock.unreachable).insert(relay);
+        assert_eq!(sock.send_relay_pings().await.unwrap(), 0);
+        assert_eq!(sends.try_recv().unwrap().0, relay);
+
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let mut paths = lock(&sock.relay_paths);
+        assert!(paths.last_addr(&peer, now).is_some());
+        assert!(paths.wanting_ping(later, Duration::ZERO).is_empty());
+        assert_eq!(paths.last_addr(&peer, later), None);
+        assert_eq!(
+            paths.last_addr(&peer, later + Duration::from_secs(3600)),
+            None
+        );
+    }
+
+    /// Only host-unreachable starts a retry window for a ping that never left.
+    /// Other local errors and the TCP-only gate leave the path eligible for refresh.
+    #[tokio::test]
+    async fn only_host_unreachable_limits_retries_of_unsent_relay_pings() {
         let node_key = ts_keys::NodePrivateKey::random().public_key();
         let sock = MagicSock::bind(localhost(), DiscoPrivateKey::random(), node_key)
             .await
@@ -15274,12 +15306,13 @@ mod tests {
         let sink = UdpSocket::bind(localhost()).await.unwrap();
         let relay = sink.local_addr().unwrap();
         let peer = DiscoPrivateKey::random().public_key();
-        for stopped_by in ["only-tcp-443", "a send error", "nothing"] {
+        for stopped_by in ["only-tcp-443", "refused", "unreachable", "nothing"] {
             sock.set_only_tcp_443(stopped_by == "only-tcp-443");
-            lock(&sock.unreachable).clear();
-            if stopped_by == "a send error" {
-                lock(&sock.unreachable).insert(relay);
-            }
+            sock.set_injected_write_error_for_test(match stopped_by {
+                "refused" => Some(std::io::ErrorKind::ConnectionRefused),
+                "unreachable" => Some(std::io::ErrorKind::HostUnreachable),
+                _ => None,
+            });
             for on_demand in [true, false] {
                 sock.confirm_relay_path_for_test(peer, relay, 7);
                 if on_demand {
@@ -15292,10 +15325,16 @@ mod tests {
                     assert_eq!(sent, usize::from(stopped_by == "nothing"));
                 }
                 let timed_out = Instant::now() + Duration::from_secs(60);
-                let kept = lock(&sock.relay_paths).last_addr(&peer, timed_out);
+                let mut paths = lock(&sock.relay_paths);
+                let keep = matches!(stopped_by, "only-tcp-443" | "refused");
                 assert_eq!(
-                    kept.is_some(),
-                    stopped_by != "nothing",
+                    paths.wanting_ping(timed_out, Duration::ZERO).len(),
+                    usize::from(keep),
+                    "stopped by {stopped_by}, on demand: {on_demand}"
+                );
+                assert_eq!(
+                    paths.last_addr(&peer, timed_out).is_some(),
+                    keep,
                     "stopped by {stopped_by}, on demand: {on_demand}"
                 );
             }
