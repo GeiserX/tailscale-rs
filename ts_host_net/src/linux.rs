@@ -345,6 +345,9 @@ pub(crate) struct InstalledRoutes {
     /// leave the desired set, as Go keeps a failed route in `r.routes`
     /// (`wgengine/router/osrouter/router_userspace_bsd.go:177-195`).
     refused: Vec<IpNet>,
+    /// Installed prefixes that another program can have deleted. The next apply adds those that it
+    /// needs again. Until that works they stay installed, so that a delete does not miss them.
+    unverified: Vec<IpNet>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
@@ -381,7 +384,7 @@ impl InstalledRoutes {
         required: &[IpNet],
         best_effort: &[IpNet],
         mut add: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
-        delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
+        mut delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
         if !valid_route_if_name(if_name, cfg!(windows)) {
             return Err(HostNetError::Route(format!(
@@ -401,6 +404,19 @@ impl InstalledRoutes {
         self.if_name = if_name.to_owned();
         let mut added = Vec::new();
         for net in required {
+            if self.unverified.contains(net) {
+                add(&self.if_name, net).inspect_err(|_| {
+                    drop(Self::remove_except(
+                        &self.if_name,
+                        &mut added,
+                        &[],
+                        &mut delete,
+                    ));
+                    self.prefixes.append(&mut added);
+                })?;
+                self.unverified.retain(|n| n != net);
+                continue;
+            }
             if self.prefixes.contains(net) || added.contains(net) {
                 continue;
             }
@@ -408,7 +424,12 @@ impl InstalledRoutes {
                 // HostNet requires rollback of this call's additions. Keep
                 // failed rollbacks alongside the untouched old routes.
                 // Failed rollbacks are logged; the add error is what the caller needs.
-                drop(Self::remove_except(&self.if_name, &mut added, &[], delete));
+                drop(Self::remove_except(
+                    &self.if_name,
+                    &mut added,
+                    &[],
+                    &mut delete,
+                ));
                 self.prefixes.extend(added);
                 return Err(e);
             }
@@ -437,6 +458,7 @@ impl InstalledRoutes {
         let keep: Vec<IpNet> = required.iter().chain(best_effort).copied().collect();
         let failed = Self::remove_except(&self.if_name, &mut self.prefixes, &keep, delete);
         self.prefixes.extend(added);
+        self.unverified.retain(|net| self.prefixes.contains(net));
         match failed.as_slice() {
             [] => Ok(()),
             [only] => Err(HostNetError::RouteCleanup(only.clone())),
@@ -475,6 +497,7 @@ impl InstalledRoutes {
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         self.refused.clear();
+        self.unverified.clear();
         // Teardown is best effort: a failed delete is logged and stays tracked.
         drop(Self::remove_except(
             &self.if_name,
@@ -490,7 +513,7 @@ impl InstalledRoutes {
     }
 
     /// The interface these routes belong to (empty until the first apply).
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) fn if_name(&self) -> &str {
         &self.if_name
     }
@@ -509,6 +532,22 @@ impl InstalledRoutes {
         }
         self.prefixes.retain(|net| !prefixes.contains(net));
         self.refused.retain(|net| !prefixes.contains(net));
+        self.unverified.retain(|net| !prefixes.contains(net));
+    }
+
+    /// Have the next apply add the routes of an exit node again.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn recheck_exit_routes(&mut self) {
+        let exit = self.prefixes.iter().filter(|net| crate::is_exit_route(net));
+        self.unverified = exit.copied().collect();
+    }
+
+    /// The installed prefixes that no other program can have deleted since the last recheck.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn verified(&self) -> Vec<IpNet> {
+        let mut routes = self.prefixes.clone();
+        routes.retain(|net| !self.unverified.contains(net));
+        routes
     }
 
     /// Clear `prefixes` from the refused set so the next `apply_sets` retries adding them
@@ -522,8 +561,9 @@ impl InstalledRoutes {
     }
 
     /// Record a prefix that was restored directly into the kernel table (for example, putting a
-    /// displaced TUN route back over a fallback throw during rollback).
-    #[cfg(any(target_os = "linux", test))]
+    /// displaced TUN route back over a fallback throw during rollback), or that is found in the route
+    /// table again.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn record(&mut self, if_name: &str, net: IpNet) {
         if self.if_name.is_empty() {
             self.if_name = if_name.to_owned();
@@ -620,6 +660,7 @@ mod imp {
         fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError>;
         fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError>;
         fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError>;
+        /// Adding a rule that is already there is not an error.
         fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
@@ -661,6 +702,8 @@ mod imp {
         /// Track each successful add, per family, until its delete succeeds,
         /// including any rollback that teardown must retry.
         rules_installed: [[bool; 4]; 2],
+        /// Another program can have deleted a rule: the next apply adds the missing ones.
+        recheck_rules: bool,
         /// Held through rollback and until the last route is removed.
         policy_lease: Option<PolicyLease>,
         /// Families whose table 52 was inspected under `policy_lease`.
@@ -685,6 +728,7 @@ mod imp {
                 policy_routing_v6: None,
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
+                recheck_rules: false,
                 policy_lease: None,
                 inspected: Vec::new(),
                 dns_if: None,
@@ -726,7 +770,12 @@ mod imp {
             ops: &impl IpOps,
         ) -> Result<(), HostNetError> {
             self.forget_dropped_address(v6_usable);
-            let result = self.apply_route_tables(routes, v6_usable, ops);
+            let mut result = self.apply_route_tables(routes, v6_usable, ops);
+            if result.is_ok() && self.recheck_rules {
+                result = Err(HostNetError::RouteCleanup(
+                    "a policy rule is missing and could not be added".to_owned(),
+                ));
+            }
             if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                 return result;
             }
@@ -743,7 +792,38 @@ mod imp {
                 |iface, net| ops.addr_add(iface, net),
                 |iface, net| ops.addr_del(iface, net),
             );
-            result.and(address.map_err(|e| HostNetError::Address(e.to_string())))
+            result
+                .and(address.map_err(|e| HostNetError::Address(e.to_string())))
+                .and(self.ipv6_around_exit(routes, v6_usable).map_or(Ok(()), Err))
+        }
+
+        /// The error for an exit node in `routes` whose IPv6 routes stay out although the interface
+        /// has IPv6: there are no IPv6 policy rules, and IPv6 traffic goes around the exit node.
+        fn ipv6_around_exit(&self, routes: &HostRoutes, v6_usable: bool) -> Option<HostNetError> {
+            let exit = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+            if !exit || !v6_usable || self.v6_routed(v6_usable) {
+                return None;
+            }
+            let no_policy_routing = self.policy_routing_v6 == Some(false);
+            let reason = if no_policy_routing {
+                "the kernel has no IPv6 policy routing, so IPv6 traffic goes around the exit node; \
+                 disable IPv6 on the TUN interface to use the exit node for IPv4 only"
+            } else {
+                "the IPv6 policy rules could not be installed, so IPv6 traffic goes around the \
+                 exit node"
+            };
+            Some(HostNetError::PartialFamily {
+                reason: reason.to_owned(),
+                retry: !no_policy_routing,
+            })
+        }
+
+        /// See [`HostNet::has_exit_routes`]. IPv6 counts where the interface has it.
+        pub(super) fn has_exit_routes_with(&self, v6_usable: bool) -> bool {
+            let routes = &self.installed_routes.verified();
+            !self.recheck_rules
+                && crate::has_v4_exit_routes(routes)
+                && (!v6_usable || crate::has_v6_exit_routes(routes))
         }
 
         /// The kernel drops every IPv6 address when IPv6 goes off on an interface. This comes before
@@ -872,6 +952,8 @@ mod imp {
             ops: &impl IpOps,
         ) -> Result<(), HostNetError> {
             let policy_routing = self.claim_with(routes, v6_usable, ops)?;
+            let exit = routes.routed.iter().any(|net| net.prefix_len() == 0)
+                || routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
             let mut added_rules = false;
             if policy_routing && !self.rules_complete() {
                 for family in self.families.clone() {
@@ -890,9 +972,34 @@ mod imp {
                     }
                 }
                 added_rules = true;
-            } else if policy_routing && v6_usable && !self.families.contains(&Family::V6) {
-                // IPv6 came up on the TUN after the rules went in for IPv4 only.
-                self.add_v6_rules(ops);
+                self.recheck_rules = false;
+            } else if policy_routing {
+                if self.recheck_rules {
+                    let mut rules = self
+                        .families
+                        .iter()
+                        .flat_map(|f| policy_rules_add_argvs(*f));
+                    match rules.try_for_each(|argv| ops.rule_add(&argv)) {
+                        Ok(()) => self.recheck_rules = false,
+                        Err(e) if exit => return Err(e),
+                        // The routes of an exit node that is no longer wanted must still go.
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not check the policy rules");
+                        }
+                    }
+                }
+                if v6_usable && !self.families.contains(&Family::V6) {
+                    // IPv6 came up on the TUN after the rules went in for IPv4 only.
+                    self.add_v6_rules(ops);
+                }
+            }
+            if routes.new_exit_node
+                && let Some(error) = self.ipv6_around_exit(routes, v6_usable)
+            {
+                if added_rules {
+                    self.delete_rules(ops);
+                }
+                return Err(HostNetError::Route(error.to_string()));
             }
 
             let include_v6 = self.v6_routed(v6_usable);
@@ -1773,6 +1880,15 @@ mod imp {
             self.firewall.mode()
         }
 
+        fn has_exit_routes(&self) -> bool {
+            self.has_exit_routes_with(super::interface_v6_usable(self.installed_routes.if_name()))
+        }
+
+        fn restore_exit_routes(&mut self) {
+            self.installed_routes.recheck_exit_routes();
+            self.recheck_rules = self.any_rule_installed();
+        }
+
         fn teardown(&mut self) {
             // Keep the namespace claimed until our rules are out, so that a new router cannot
             // put its own under the same names in between.
@@ -2215,6 +2331,7 @@ mod tests {
             if_name: "tun0".to_owned(),
             prefixes: vec![old, other],
             refused: Vec::new(),
+            unverified: Vec::new(),
         };
         let desired = routes(vec![new_v4, new_v4]);
         let calls = RefCell::new(Vec::new());
@@ -2271,6 +2388,7 @@ mod tests {
             if_name: "tun0".to_owned(),
             prefixes: vec![old],
             refused: Vec::new(),
+            unverified: Vec::new(),
         };
         let mut removed = Vec::new();
         let result = installed.apply(
@@ -2316,6 +2434,7 @@ mod tests {
             if_name: "tun0".into(),
             prefixes: vec![net],
             refused: Vec::new(),
+            unverified: Vec::new(),
         };
         installed
             .apply(
@@ -3301,6 +3420,98 @@ mod tests {
         }
     }
 
+    /// An apply skips a route that it takes for installed. A selected exit node needs its routes, so
+    /// they go in again, and both families count.
+    #[test]
+    fn exit_routes_that_another_program_deleted_go_in_again() {
+        let mut fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut wanted = exit_routes();
+        wanted.routed.push("192.0.2.0/24".parse().unwrap());
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(host.has_exit_routes_with(true));
+        fake.take();
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(fake.take().is_empty(), "nothing changed");
+
+        // The rules too: without them nothing looks into table 52.
+        let mut again: Vec<String> = ADD_RULES.iter().map(|s| (*s).to_owned()).collect();
+        again.extend(v6_rules("add"));
+        let halves = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
+        again.extend(halves.map(|net| format!("route-add tun0 {net} table 52")));
+        crate::HostNet::restore_exit_routes(&mut host);
+        assert!(!host.has_exit_routes_with(true), "not checked yet");
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert_eq!(fake.take(), again);
+        assert!(host.has_exit_routes_with(true));
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(fake.take().is_empty(), "checked once");
+
+        // One that cannot go back is missing, and each apply tries it until it is in.
+        for pref in ["5210", "5270"] {
+            fake.fail_rule_pref = Some(pref);
+            crate::HostNet::restore_exit_routes(&mut host);
+            for _ in 0..2 {
+                assert!(fake.apply(&mut host, &wanted, true).is_err());
+                assert!(!host.has_exit_routes_with(true));
+            }
+            let log = fake.take();
+            assert!(!log.iter().any(|c| c.contains("del")), "{log:?}");
+            fake.fail_rule_pref = None;
+            fake.apply(&mut host, &wanted, true).unwrap();
+            assert!(host.has_exit_routes_with(true));
+        }
+        for lost in halves {
+            fake.fail_route = Some(lost);
+            crate::HostNet::restore_exit_routes(&mut host);
+            for _ in 0..2 {
+                assert!(fake.apply(&mut host, &wanted, true).is_err());
+                assert!(!host.has_exit_routes_with(true));
+            }
+            // It may still be there, so a clear deletes it as well.
+            let mut cleared = wanted.clone();
+            cleared.routed.remove(0);
+            cleared.routed_v6.clear();
+            fake.apply(&mut host, &cleared, true).unwrap();
+            assert_eq!(fake.kernel(), ["192.0.2.0/24 unicast"], "{lost}");
+            fake.fail_route = None;
+            fake.apply(&mut host, &wanted, true).unwrap();
+            assert!(host.has_exit_routes_with(true));
+        }
+
+        // A rule that cannot go back does not keep the routes of an exit node that is cleared. The
+        // apply still reports it, so that it is tried again.
+        let mut cleared = wanted.clone();
+        cleared.routed.remove(0);
+        cleared.routed_v6.clear();
+        for pref in ["5210", "5250"] {
+            fake.fail_rule_pref = Some(pref);
+            crate::HostNet::restore_exit_routes(&mut host);
+            assert!(fake.apply(&mut host, &wanted, true).is_err());
+            for _ in 0..2 {
+                let result = fake.apply(&mut host, &cleared, true);
+                assert!(matches!(result, Err(HostNetError::RouteCleanup(_))));
+                assert_eq!(fake.kernel(), ["192.0.2.0/24 unicast"]);
+            }
+            fake.fail_rule_pref = None;
+            fake.take();
+            fake.apply(&mut host, &cleared, true).unwrap();
+            let log = fake.take();
+            assert!(log.iter().any(|c| c.contains(pref)), "{log:?}");
+            fake.apply(&mut host, &wanted, true).unwrap();
+        }
+
+        // Without IPv6 on the interface its routes are not needed.
+        let mut host = LinuxHostNet::new();
+        fake.v6_usable = false;
+        fake.apply(&mut host, &wanted, true).unwrap();
+        assert!(host.has_exit_routes_with(false));
+    }
+
     /// Go v1.106.0 router_linux.go:1502-1507,1666-1728 installs the policy rules once per
     /// address family. IPv6 routes go in table 52 behind the `-6` rules, so marked IPv6
     /// underlay sockets still reach `main`.
@@ -3351,11 +3562,37 @@ mod tests {
                 ..FakeIp::default()
             };
             let mut host = LinuxHostNet::new();
-            fake.apply(&mut host, &exit_routes(), true).unwrap();
+            let result = fake.apply(&mut host, &exit_routes(), true);
             let log = fake.take();
             assert!(!log.iter().any(|c| c.starts_with("-6")), "{log:?}");
             assert!(!log.iter().any(|c| c.contains("::")), "{log:?}");
             assert_eq!(log.contains(&"probe -6".to_owned()), v6_usable);
+            // IPv6 that goes around the exit node is an error that lasts, not one to retry.
+            assert_eq!(host.has_exit_routes_with(v6_usable), !v6_usable);
+            match result {
+                Err(e) => assert!(v6_usable && e.routes_in_place() && !e.should_retry(), "{e}"),
+                Ok(()) => assert!(!v6_usable),
+            }
+
+            // A new exit node is refused, and nothing of it stays.
+            let mut host = LinuxHostNet::new();
+            let new = HostRoutes {
+                new_exit_node: true,
+                ..exit_routes()
+            };
+            let refused = fake.apply(&mut host, &new, true);
+            if v6_usable {
+                assert!(
+                    matches!(refused, Err(HostNetError::Route(_))),
+                    "{refused:?}"
+                );
+                assert!(host.tracked().0.is_empty());
+                let log = fake.take();
+                assert!(log.ends_with(&rev(&DEL_RULES)), "{log:?}");
+            } else {
+                refused.unwrap();
+                fake.take();
+            }
         }
     }
 
@@ -3589,9 +3826,9 @@ mod tests {
                 ..FakeIp::default()
             };
             fake.policy.set(true);
-            LinuxHostNet::new()
-                .apply_routes_with(&v6_node("fd7a::1"), usable, &fake)
-                .unwrap();
+            // The exit node of `v6_node` is then for IPv4 only, which is an error if IPv6 is on.
+            let result = LinuxHostNet::new().apply_routes_with(&v6_node("fd7a::1"), usable, &fake);
+            assert!(result.map_or_else(|e| usable && e.routes_in_place(), |()| !usable));
             let log = fake.take();
             assert!(!log.iter().any(|c| c.starts_with("addr")), "{log:?}");
         }
@@ -3697,8 +3934,17 @@ mod tests {
             ..FakeIp::default()
         };
         failing.policy.set(true);
-        host.apply_routes_with(&exit_routes(), true, &failing)
-            .unwrap();
+        // An exit node that is new is refused. IPv6 goes around one that is in use until the retry.
+        for new_exit_node in [true, false] {
+            let routes = HostRoutes {
+                new_exit_node,
+                ..exit_routes()
+            };
+            let error = host.apply_routes_with(&routes, true, &failing).unwrap_err();
+            assert_eq!(error.routes_in_place(), !new_exit_node, "{error}");
+            assert!(error.should_retry());
+            assert!(!host.has_exit_routes_with(true));
+        }
         let log = failing.take();
         assert!(
             !log.iter().any(|c| c.starts_with("-4") || c.contains("::")),

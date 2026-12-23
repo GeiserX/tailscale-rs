@@ -8,6 +8,22 @@ const OTHER_ADAPTER: &str = "{0B000000-0000-0000-0000-00000000000B}";
 const ADMIN_RULE: &str = "{0C000000-0000-0000-0000-00000000000C}";
 const BOTH: Families = Families { v4: true, v6: true };
 
+fn plan_routes(
+    routes: &HostRoutes,
+    have: Families,
+) -> Result<(Vec<IpNet>, HostRoutes, Option<String>), HostNetError> {
+    super::plan_routes(routes, have, false)
+}
+
+fn apply_routes(
+    interface: &impl Interface,
+    have: Families,
+    routes: &HostRoutes,
+    own: &mut OwnRoutes,
+) -> Result<(), HostNetError> {
+    super::apply_routes(interface, have, false, routes, own)
+}
+
 /// A registry in memory. Like Windows it ignores case, and keys are created with their parents.
 #[derive(Clone, Default)]
 struct Fake {
@@ -195,7 +211,8 @@ fn the_nodes_own_addresses_are_set_and_not_routed() {
         &["100.64.0.1/32", "100.64.0.9/32"],
         &["fd7a:115c:a1e0::1/128", "fd7a:115c:a1e0::9/128"],
     );
-    let (addresses, plan) = plan_routes(&routes, BOTH).unwrap();
+    let (addresses, plan, warning) = plan_routes(&routes, BOTH).unwrap();
+    assert!(warning.is_none());
     assert_eq!(
         addresses,
         [net("100.64.0.1/32"), net("fd7a:115c:a1e0::1/128")]
@@ -210,10 +227,12 @@ fn the_nodes_own_addresses_are_set_and_not_routed() {
 fn an_ip_version_the_adapter_does_not_have_is_left_out() {
     let routes = host_routes(&["100.64.0.9/32"], &["fd7a:115c:a1e0::9/128"]);
     let only = |v4, v6| plan_routes(&routes, Families { v4, v6 });
-    let (addresses, plan) = only(true, false).unwrap();
+    let (addresses, plan, warning) = only(true, false).unwrap();
+    assert!(warning.is_none());
     assert_eq!(addresses, [net("100.64.0.1/32")]);
     assert_eq!(plan, host_routes(&["100.64.0.9/32"], &[]));
-    let (addresses, plan) = only(false, true).unwrap();
+    let (addresses, plan, warning) = only(false, true).unwrap();
+    assert!(warning.is_none());
     assert_eq!(addresses, [net("fd7a:115c:a1e0::1/128")]);
     assert_eq!(plan, host_routes(&[], &["fd7a:115c:a1e0::9/128"]));
 }
@@ -259,7 +278,8 @@ fn a_node_without_a_usable_address_is_refused() {
         assert!(interface.addresses.borrow().is_empty());
         assert!(interface.routed().is_empty());
     }
-    let (addresses, plan) = plan_routes(&v6_only, BOTH).unwrap();
+    let (addresses, plan, warning) = plan_routes(&v6_only, BOTH).unwrap();
+    assert!(warning.is_none());
     assert_eq!(addresses, [net("fd7a:115c:a1e0::1/128")]);
     assert!(plan.routed.is_empty());
 }
@@ -359,9 +379,10 @@ fn dns_without_a_route_to_the_nameserver_is_refused() {
     .unwrap();
 }
 
-// Exit nodes and subnet routes are not supported in TUN mode on Windows yet.
+// Underlay sockets bind to the default interface via `ts_netns` (IP_UNICAST_IF / IPV6_UNICAST_IF),
+// so exit-node default routes, subnet routes, and LAN routes are planned on Windows.
 #[test]
-fn an_exit_node_and_subnet_routes_are_refused() {
+fn exit_node_and_subnet_routes_are_planned() {
     for routes in [
         host_routes(&["0.0.0.0/0"], &[]),
         host_routes(&["0.0.0.0/1", "128.0.0.0/1"], &[]),
@@ -373,12 +394,358 @@ fn an_exit_node_and_subnet_routes_are_refused() {
             lan_routes: vec!["192.168.1.0/24".parse().unwrap()],
             ..host_routes(&[], &[])
         },
+        host_routes(&["100.64.0.0/10"], &["fd7a:115c:a1e0::/48"]),
     ] {
-        let result = plan_routes(&routes, BOTH);
-        assert!(matches!(result, Err(HostNetError::Route(_))), "{routes:?}");
+        let (addresses, plan, warning) = plan_routes(&routes, BOTH).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(
+            addresses,
+            [net("100.64.0.1/32"), net("fd7a:115c:a1e0::1/128")]
+        );
+        assert_eq!(plan, routes);
     }
-    let tailnet = host_routes(&["100.64.0.0/10"], &["fd7a:115c:a1e0::/48"]);
-    assert!(plan_routes(&tailnet, BOTH).is_ok());
+
+    // Go ifconfig_windows.go:366-376: an exit node on an IPv4-only tailnet (self_v6: None) must
+    // keep ::/0 and install Tailscale4To6Placeholder so IPv6 never leaks outside the tunnel,
+    // without marking has_v6_address true for IPv6 MagicDNS.
+    let v4_only_exit = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["0.0.0.0/0"], &["::/0"])
+    };
+    let (addresses, plan, warning) = plan_routes(&v4_only_exit, BOTH).unwrap();
+    assert!(warning.is_none());
+    let placeholder = net("fd7a:115c:a1e0:ab12:4843:cd96:6200::/128");
+    assert_eq!(addresses, [net("100.64.0.1/32"), placeholder]);
+    assert_eq!(plan.routed_v6, ["::/0".parse::<ipnet::Ipv6Net>().unwrap()]);
+
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    apply_routes(&interface, BOTH, &v4_only_exit, &mut own).unwrap();
+    assert!(!own.has_v6_address());
+    assert!(interface.routed().contains(&"::/1".to_owned()));
+    assert!(interface.routed().contains(&"8000::/1".to_owned()));
+
+    // When IPv6 is disabled on the TUN adapter and NO other adapter routes public IPv6,
+    // IPv4 exit routes install cleanly with no warning.
+    let no_v6 = Families {
+        v4: true,
+        v6: false,
+    };
+    let (addresses, plan, warning) = plan_routes(&v4_only_exit, no_v6).unwrap();
+    assert_eq!(addresses, [net("100.64.0.1/32")]);
+    assert_eq!(
+        plan.routed,
+        ["0.0.0.0/0".parse::<ipnet::Ipv4Net>().unwrap()]
+    );
+    assert!(plan.routed_v6.is_empty());
+    assert!(warning.is_none());
+
+    let interface_no_v6 = FakeInterface::default();
+    let mut own_no_v6 = OwnRoutes::default();
+    super::apply_routes(
+        &interface_no_v6,
+        no_v6,
+        false,
+        &v4_only_exit,
+        &mut own_no_v6,
+    )
+    .unwrap();
+    assert_eq!(interface_no_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
+
+    // When IPv6 is disabled on the TUN adapter while another adapter routes public IPv6,
+    // starting or selecting an exit node fails with instructions to enable IPv6. Accepted subnets
+    // that cover all of IPv4 are no exit node.
+    let new_exit = HostRoutes {
+        new_exit_node: true,
+        ..v4_only_exit.clone()
+    };
+    let interface_pub_v6 = FakeInterface::default();
+    let mut own_pub_v6 = OwnRoutes::default();
+    let subnets = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["0.0.0.0/1", "128.0.0.0/1"], &[])
+    };
+    super::apply_routes(&interface_pub_v6, no_v6, true, &subnets, &mut own_pub_v6).unwrap();
+    let err = super::apply_routes(&interface_pub_v6, no_v6, true, &new_exit, &mut own_pub_v6)
+        .unwrap_err();
+    assert!(
+        matches!(err, HostNetError::Route(ref msg) if msg.contains("TCP/IPv6")),
+        "{err:?}"
+    );
+
+    // When IPv6 is disabled while an exit node is already active (and another adapter routes
+    // public IPv6), IPv4 exit routes stay installed and apply_routes returns PartialFamily
+    // (routes_in_place() == true, should_retry() == false).
+    let interface_lost_v6 = FakeInterface::default();
+    let mut own_lost_v6 = OwnRoutes::default();
+    super::apply_routes(
+        &interface_lost_v6,
+        BOTH,
+        true,
+        &v4_only_exit,
+        &mut own_lost_v6,
+    )
+    .unwrap();
+    let err = super::apply_routes(
+        &interface_lost_v6,
+        no_v6,
+        true,
+        &v4_only_exit,
+        &mut own_lost_v6,
+    )
+    .unwrap_err();
+    assert!(matches!(err, HostNetError::PartialFamily { .. }), "{err:?}");
+    assert!(err.routes_in_place());
+    assert!(!err.should_retry());
+    assert!(err.to_string().contains("TCP/IPv6"), "{err}");
+    assert_eq!(interface_lost_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
+    assert!(OwnRoutes::live_has_exit_routes(&interface_lost_v6, no_v6));
+
+    // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
+    // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes
+    // with PartialFamily rather than dropping the whole tailnet.
+    let withdrawal = HostRoutes {
+        self_v6: None,
+        ..host_routes(&[], &[])
+    };
+    super::apply_routes(
+        &interface_lost_v6,
+        no_v6,
+        true,
+        &withdrawal,
+        &mut own_lost_v6,
+    )
+    .unwrap();
+    assert!(interface_lost_v6.routed().is_empty());
+    let renewed = super::apply_routes(
+        &interface_lost_v6,
+        no_v6,
+        true,
+        &v4_only_exit,
+        &mut own_lost_v6,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(renewed, HostNetError::PartialFamily { .. }),
+        "{renewed:?}"
+    );
+    assert_eq!(interface_lost_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
+
+    // A clear that the caller gave up on: the exit node is still in use, so its IPv4 routes go back.
+    // After a clear that went through, the same exit node is new and refused.
+    let cleared_tailnet = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["100.64.0.9/32"], &[])
+    };
+    for (routes, back) in [(&v4_only_exit, true), (&new_exit, false)] {
+        let mut apply =
+            |routes| super::apply_routes(&interface_lost_v6, no_v6, true, routes, &mut own_lost_v6);
+        apply(&cleared_tailnet).unwrap();
+        assert_eq!(interface_lost_v6.routed(), ["100.64.0.9/32"]);
+        let error = apply(routes).unwrap_err();
+        assert_eq!(error.routes_in_place(), back, "{error:?}");
+        let exit = interface_lost_v6.routed().contains(&"0.0.0.0/1".to_owned());
+        assert_eq!(exit, back);
+    }
+
+    // If Windows drops the IPv4 /1 routes (e.g. IPv4 turned off on the TUN adapter), the live
+    // route-table check returns false even before reconcile runs.
+    let interface_dropped = FakeInterface::default();
+    let mut own_dropped = OwnRoutes::default();
+    super::apply_routes(
+        &interface_dropped,
+        BOTH,
+        false,
+        &v4_only_exit,
+        &mut own_dropped,
+    )
+    .unwrap();
+    assert!(OwnRoutes::live_has_exit_routes(&interface_dropped, BOTH));
+    // IPv4 alone is enough only for an adapter without IPv6.
+    interface_dropped.set_route(&net("::/1"), false).unwrap();
+    assert!(!OwnRoutes::live_has_exit_routes(&interface_dropped, BOTH));
+    assert!(OwnRoutes::live_has_exit_routes(&interface_dropped, no_v6));
+    interface_dropped
+        .set_route(&net("0.0.0.0/1"), false)
+        .unwrap();
+    interface_dropped
+        .set_route(&net("128.0.0.0/1"), false)
+        .unwrap();
+    assert!(!OwnRoutes::live_has_exit_routes(&interface_dropped, no_v6));
+}
+
+#[test]
+fn is_public_ipv6_route_distinguishes_routable_v6_from_local_and_v4() {
+    for public in [
+        "::/0",
+        "::/1",
+        "8000::/1",
+        "f000::/4",
+        "2000::/3",
+        "2001:db8::/32",
+        "2606:4700:4700::/48",
+    ] {
+        assert!(is_public_ipv6_route(net(public)), "{public}");
+    }
+    for non_public in [
+        "0.0.0.0/0",
+        "192.168.1.0/24",
+        "::1/128",
+        "::/128",
+        "fe80::/64",
+        "fd00::/8",
+        "fd7a:115c:a1e0::/48",
+        "ff00::/8",
+    ] {
+        assert!(!is_public_ipv6_route(net(non_public)), "{non_public}");
+    }
+}
+
+#[test]
+fn exit_node_is_refused_when_ipv4_is_disabled_on_the_tun_adapter() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let no_v4 = Families {
+        v4: false,
+        v6: true,
+    };
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    let result = apply_routes(&interface, no_v4, &exit, &mut own);
+    assert!(
+        matches!(result, Err(HostNetError::Route(_))),
+        "expected Route error, got {result:?}, routes now {:?}",
+        interface.routed()
+    );
+    assert!(interface.routed().is_empty());
+}
+
+#[test]
+fn losing_ipv4_address_at_runtime_keeps_existing_exit_routes() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    let before = interface.routed();
+    assert_eq!(before, ["0.0.0.0/1", "128.0.0.0/1", "8000::/1", "::/1"]);
+
+    let lost_v4 = HostRoutes {
+        self_v4: "0.0.0.0/32".parse().unwrap(),
+        ..exit
+    };
+    let result = apply_routes(&interface, BOTH, &lost_v4, &mut own);
+    assert!(
+        matches!(result, Err(HostNetError::Route(_))),
+        "expected Route error, got {result:?}, routes now {:?}",
+        interface.routed()
+    );
+    assert_eq!(interface.routed(), before);
+}
+
+#[test]
+fn clearing_exit_node_or_withdrawing_removes_routes_even_without_usable_address() {
+    // IPv4-only node with an exit node installed (including ::/1 and 8000::/1 via placeholder).
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let v4_only_exit = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["0.0.0.0/0"], &["::/0"])
+    };
+    apply_routes(&interface, BOTH, &v4_only_exit, &mut own).unwrap();
+    assert_eq!(
+        interface.routed(),
+        ["0.0.0.0/1", "128.0.0.0/1", "8000::/1", "::/1"]
+    );
+
+    // IPv4 is turned off on the adapter, then the user clears the exit node (leaving only
+    // tailnet peer routes): old exit routes must be deleted instead of staying stuck.
+    let no_v4 = Families {
+        v4: false,
+        v6: true,
+    };
+    let cleared = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["100.64.0.9/32"], &[])
+    };
+    let result = apply_routes(&interface, no_v4, &cleared, &mut own);
+    assert!(matches!(result, Err(HostNetError::Route(_))));
+    assert!(
+        interface.routed().is_empty(),
+        "exit routes must be deleted on clear even without a usable address: {:?}",
+        interface.routed()
+    );
+
+    // Same setup, but withdrawing the tunnel entirely returns Ok(()) and leaves no routes.
+    apply_routes(&interface, BOTH, &v4_only_exit, &mut own).unwrap();
+    let withdrawal = HostRoutes {
+        self_v6: None,
+        ..host_routes(&[], &[])
+    };
+    apply_routes(&interface, no_v4, &withdrawal, &mut own).unwrap();
+    assert!(interface.routed().is_empty());
+
+    // Cleanup without a usable address must clear has_v6_address and propagate delete errors.
+    let dual_exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    apply_routes(&interface, BOTH, &dual_exit, &mut own).unwrap();
+    assert!(own.has_v6_address());
+    let neither = Families {
+        v4: false,
+        v6: false,
+    };
+    interface.broken.set(Some((net("::/1"), false)));
+    let err = apply_routes(&interface, neither, &withdrawal, &mut own).unwrap_err();
+    assert!(matches!(err, HostNetError::RouteCleanup(_)), "{err:?}");
+    assert!(
+        !own.has_v6_address(),
+        "has_v6_address must be cleared during cleanup without a usable address"
+    );
+    interface.broken.set(None);
+    apply_routes(&interface, neither, &withdrawal, &mut own).unwrap();
+    assert!(interface.routed().is_empty());
+}
+
+#[test]
+fn lan_routes_for_disabled_family_are_cleared_and_placeholder_is_never_sole_address() {
+    let with_lan = HostRoutes {
+        lan_routes: vec!["192.168.1.0/24".parse().unwrap()],
+        lan_routes_v6: vec!["2001:db8:1::/64".parse().unwrap()],
+        ..host_routes(&["100.64.0.9/32"], &["fd7a:115c:a1e0::9/128"])
+    };
+    let (_, plan_v6_only, _) = plan_routes(
+        &with_lan,
+        Families {
+            v4: false,
+            v6: true,
+        },
+    )
+    .unwrap();
+    assert!(plan_v6_only.lan_routes.is_empty());
+    assert_eq!(plan_v6_only.lan_routes_v6, with_lan.lan_routes_v6);
+
+    let (_, plan_v4_only, _) = plan_routes(
+        &with_lan,
+        Families {
+            v4: true,
+            v6: false,
+        },
+    )
+    .unwrap();
+    assert!(plan_v4_only.lan_routes_v6.is_empty());
+    assert_eq!(plan_v4_only.lan_routes, with_lan.lan_routes);
+
+    // A node with no usable IPv4 and no self_v6 must never invent PLACEHOLDER_V6 as its sole
+    // address, even when ::/0 is requested without 0.0.0.0/0.
+    let v6_default_only = HostRoutes {
+        self_v6: None,
+        ..host_routes(&[], &["::/0"])
+    };
+    let result = plan_routes(
+        &v6_default_only,
+        Families {
+            v4: false,
+            v6: true,
+        },
+    );
+    assert!(matches!(result, Err(HostNetError::Route(_))));
 }
 
 // Go ifconfig_windows.go:603-657.
@@ -657,7 +1024,7 @@ fn the_row_is_checked_again_before_a_delete() {
     let interface = FakeInterface::default();
     let route = net("100.64.0.7/32");
     let mut rows = BTreeMap::new();
-    add_route(&interface, &mut rows, &route).unwrap();
+    add_route(&interface, &mut rows, &mut BTreeSet::new(), &route).unwrap();
     interface.replace_route("100.64.0.7/32", 5);
     delete_route(&interface, &mut rows, &route).unwrap();
     assert_eq!(interface.routed(), ["100.64.0.7/32"]);
@@ -676,6 +1043,67 @@ fn a_route_that_cannot_be_read_back_is_not_kept() {
     assert!(matches!(result, Err(HostNetError::Route(_))));
     assert_eq!(interface.routed(), ["100.64.0.7/32"]);
     assert_eq!(own.rows.len(), 1);
+}
+
+/// It cannot be deleted either. Half an exit route must not outlive the exit node.
+#[test]
+fn a_route_that_can_be_neither_read_nor_deleted_goes_later() {
+    let half = net("0.0.0.0/1");
+    let start = || {
+        let interface = FakeInterface::default();
+        let mut own = OwnRoutes::default();
+        let old = host_routes(&["100.64.0.7/32"], &[]);
+        apply_routes(&interface, BOTH, &old, &mut own).unwrap();
+        interface.unreadable.set(true);
+        interface.broken.set(Some((half, false)));
+        let exit = host_routes(&["100.64.0.7/32", "0.0.0.0/0"], &[]);
+        apply_routes(&interface, BOTH, &exit, &mut own).unwrap_err();
+        assert_eq!(interface.routed(), ["0.0.0.0/1", "100.64.0.7/32"]);
+        interface.broken.set(None);
+        (interface, own, old, exit)
+    };
+
+    let (interface, mut own, old, _) = start();
+    interface.unreadable.set(false);
+    apply_routes(&interface, BOTH, &old, &mut own).unwrap();
+    assert_eq!(interface.routed(), ["100.64.0.7/32"]);
+
+    let (interface, mut own, _, exit) = start();
+    interface.unreadable.set(false);
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    let all = ["0.0.0.0/1", "100.64.0.7/32", "128.0.0.0/1"];
+    assert_eq!(interface.routed(), all);
+    own.teardown(&interface);
+    assert!(interface.routed().is_empty());
+
+    // The teardown needs no working read for it, and tries again when the delete fails.
+    let (interface, mut own, ..) = start();
+    interface.broken.set(Some((half, false)));
+    own.teardown(&interface);
+    interface.broken.set(None);
+    own.teardown(&interface);
+    assert!(!interface.routed().contains(&"0.0.0.0/1".to_owned()));
+}
+
+/// The default route of another program into the adapter can lose against the one of a physical
+/// adapter. The halves of an exit route win against both.
+#[test]
+fn a_default_route_of_another_program_is_no_exit_route() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let defaults = ["0.0.0.0/0", "::/0"];
+    for default in defaults {
+        interface.set_route(&net(default), true).unwrap();
+    }
+    assert!(!OwnRoutes::live_has_exit_routes(&interface, BOTH));
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    for half in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+        assert!(interface.routed().contains(&half.to_owned()), "{half}");
+    }
+    assert!(OwnRoutes::live_has_exit_routes(&interface, BOTH));
+    apply_routes(&interface, BOTH, &host_routes(&[], &[]), &mut own).unwrap();
+    assert_eq!(interface.routed(), defaults, "not ours, so it stays");
 }
 
 #[test]

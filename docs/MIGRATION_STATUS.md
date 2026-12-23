@@ -119,8 +119,8 @@ after this cycle:
   and peer changes, peer patches and a suspend flag.
 
 **Remaining engine-asks (the immediate "what's left" for the daemon):**
-- **#18 / #28** The Windows host-net router ships for the common case (addresses, routes, NRPT DNS;
-  no exit node or subnet routes, not yet run on a Windows host). The CastV2 session-recording transport ships (`src/ssh/recording.rs`).
+- **#18 / #28** The Windows host-net router ships for addresses, routes (including exit nodes and
+  subnet routes), and NRPT DNS (a whole node has not run on a Windows machine yet). The CastV2 session-recording transport ships (`src/ssh/recording.rs`).
 - **auto-update / webclient behavioral subsystems** — per direction, these are to mirror Go's
   *behavior* (a real updater + web client), not just carry the pref → genuinely large separate efforts.
 

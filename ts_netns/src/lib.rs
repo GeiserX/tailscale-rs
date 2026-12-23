@@ -17,7 +17,7 @@ mod macos;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::set_excluded_interface_luid;
+pub use windows::{bind_to_interface_index, interface_index_by_name, set_excluded_interface_luid};
 
 /// Firewall mark set on Linux underlay sockets so policy routing rules send
 /// them to the host `main` table instead of Tailscale's table 52.
