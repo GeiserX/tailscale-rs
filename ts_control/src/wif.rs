@@ -364,10 +364,11 @@ impl ExchangeAttemptError {
 
     fn from_http(err: ts_http_util::Error) -> Self {
         // Go `util/authretry/authretry.go:50-66` retries only deadlines and upstream 5xx, not
-        // generic I/O or TLS errors.
+        // generic I/O or TLS errors. A dial that ran out of time counts as a deadline, because
+        // the error of Go's dialer is a `context.DeadlineExceeded` (`net/net.go`, `timeoutError`).
         Self {
+            transient: err == ts_http_util::Error::Timeout,
             err: WifError::from(err),
-            transient: false,
         }
     }
 }
@@ -455,16 +456,25 @@ where
     }
 }
 
+/// A connection to the API.
+type Api = ts_http_util::Http1<BytesBody>;
+
+/// Connect to `url`. The two paths take this step as an argument, so their tests run without TLS.
+async fn connect_api(url: Url) -> Result<Api, ts_http_util::Error> {
+    ts_http_util::http1::connect_tls(&url).await
+}
+
 /// POST a token-exchange form body to `url` over TLS with an optional per-attempt timeout,
 /// classifying only upstream 5xx statuses and per-attempt deadlines as transient (Go
 /// `authretry.go:50-66`).
-async fn post_token_exchange_tls(
+async fn post_token_exchange<C: core::future::Future<Output = Result<Api, ts_http_util::Error>>>(
     url: &Url,
     body: &str,
     timeout: Option<Duration>,
+    connect: impl Fn(Url) -> C,
 ) -> Result<Bytes, ExchangeAttemptError> {
     let send = async {
-        let client = ts_http_util::http1::connect_tls::<BytesBody>(url)
+        let client = connect(url.clone())
             .await
             .map_err(ExchangeAttemptError::from_http)?;
         let headers = [(
@@ -518,17 +528,18 @@ fn check_api_status(status: StatusCode, body: Bytes) -> Result<Bytes, WifError> 
 }
 
 /// Mint a tailnet auth key via the public API using a bearer `access_token` (Go CreateKey).
-async fn create_key(
+async fn create_key<C: core::future::Future<Output = Result<Api, ts_http_util::Error>>>(
     base_url: &str,
     access_token: String,
     ephemeral: bool,
     preauthorized: bool,
     tags: &[String],
+    connect: impl Fn(Url) -> C,
 ) -> Result<String, WifError> {
     let url = Url::parse(base_url)?.join("/api/v2/tailnet/-/keys")?;
     let body = create_key_body(ephemeral, preauthorized, tags);
 
-    let client = ts_http_util::http1::connect_tls::<BytesBody>(&url).await?;
+    let client = connect(url.clone()).await?;
     let headers = [
         (
             ts_http_util::HeaderName::from_static("authorization"),
@@ -551,17 +562,20 @@ async fn create_key(
 
 /// OAuth-client path (Go `feature/oauthkey/oauthkey.go:59-63,87-99`): exchange the client secret
 /// for an access token (retrying transient failures up to `attempts`), then mint an auth key once.
-async fn resolve_oauth_client(
+async fn resolve_oauth_client<
+    C: core::future::Future<Output = Result<Api, ts_http_util::Error>>,
+>(
     secret: &OAuthSecret,
     tags: &[String],
     attempts: u32,
+    connect: impl Fn(Url) -> C,
 ) -> Result<String, WifError> {
     let token_url = Url::parse(&secret.base_url)?.join("/api/v2/oauth/token")?;
     let body = client_credentials_body(&secret.stripped);
     resolve_oauth_client_with(
         attempts,
         // Go `feature/oauthkey/oauthkey.go:53-63` sets no 10 s timeout on OAuth token fetches.
-        || post_token_exchange_tls(&token_url, &body, None),
+        || post_token_exchange(&token_url, &body, None, &connect),
         |access_token| {
             create_key(
                 &secret.base_url,
@@ -569,6 +583,7 @@ async fn resolve_oauth_client(
                 secret.ephemeral,
                 secret.preauthorized,
                 tags,
+                &connect,
             )
         },
     )
@@ -669,13 +684,14 @@ async fn obtain_gcp_id_token(audience: &str) -> Result<String, WifError> {
 /// WIF path (Go `feature/identityfederation/identityfederation.go:62-68`): obtain/accept an ID
 /// token, exchange it for an access token at the control server (retrying transient failures up to
 /// `attempts`), then mint an auth key once.
-async fn resolve_wif(
+async fn resolve_wif<C: core::future::Future<Output = Result<Api, ts_http_util::Error>>>(
     client_id: &OAuthSecret,
     id_token: Option<&str>,
     audience: Option<&str>,
     control_url: &Url,
     tags: &[String],
     attempts: u32,
+    connect: impl Fn(Url) -> C,
 ) -> Result<String, WifError> {
     let id_token = match id_token {
         Some(t) => t.to_string(),
@@ -692,7 +708,10 @@ async fn resolve_wif(
     resolve_wif_with(
         attempts,
         // Go `feature/identityfederation/identityfederation.go:130` sets a 10 s client timeout.
-        || post_token_exchange_tls(&exchange_url, &body, Some(WIF_TOKEN_EXCHANGE_TIMEOUT)),
+        || {
+            let limit = Some(WIF_TOKEN_EXCHANGE_TIMEOUT);
+            post_token_exchange(&exchange_url, &body, limit, &connect)
+        },
         |access_token| {
             create_key(
                 base_url,
@@ -700,6 +719,7 @@ async fn resolve_wif(
                 client_id.ephemeral,
                 client_id.preauthorized,
                 tags,
+                &connect,
             )
         },
     )
@@ -752,9 +772,14 @@ pub async fn resolve_auth_key(
     if let Some(auth_key) = cfg.auth_key.as_deref().filter(|k| !k.is_empty()) {
         if auth_key.starts_with(OAUTH_CLIENT_PREFIX) {
             let secret = OAuthSecret::parse(auth_key);
-            return resolve_oauth_client(&secret, &cfg.tags, cfg.auth_exchange_attempts)
-                .await
-                .map(Some);
+            return resolve_oauth_client(
+                &secret,
+                &cfg.tags,
+                cfg.auth_exchange_attempts,
+                connect_api,
+            )
+            .await
+            .map(Some);
         }
         return Ok(Some(auth_key.to_owned()));
     }
@@ -765,9 +790,14 @@ pub async fn resolve_auth_key(
     if let Some(client_secret) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
         if client_secret.starts_with(OAUTH_CLIENT_PREFIX) {
             let secret = OAuthSecret::parse(client_secret);
-            return resolve_oauth_client(&secret, &cfg.tags, cfg.auth_exchange_attempts)
-                .await
-                .map(Some);
+            return resolve_oauth_client(
+                &secret,
+                &cfg.tags,
+                cfg.auth_exchange_attempts,
+                connect_api,
+            )
+            .await
+            .map(Some);
         }
         return Ok(Some(client_secret.to_owned()));
     }
@@ -786,6 +816,7 @@ pub async fn resolve_auth_key(
             control_url,
             &cfg.tags,
             cfg.auth_exchange_attempts,
+            connect_api,
         )
         .await?;
         return Ok(Some(key));
@@ -800,6 +831,12 @@ pub async fn resolve_auth_key(
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::VecDeque, future::Ready, sync::Mutex};
+
+    use futures_util::FutureExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use ts_http_util::Error;
+
     use super::*;
 
     #[test]
@@ -1339,62 +1376,95 @@ mod tests {
         assert_eq!(create_keys.load(Ordering::SeqCst), 0);
     }
 
+    /// What the API does with one connection: refuse the dial, or answer this body after a while.
+    type Turn = Result<(u64, &'static str), ts_http_util::Error>;
+
+    /// An API that takes these turns, one for each connection, over plain HTTP in memory.
+    fn api(turns: impl IntoIterator<Item = Turn>) -> impl Fn(Url) -> Ready<Result<Api, Error>> {
+        let turns = Mutex::new(turns.into_iter().collect::<VecDeque<_>>());
+        move |_| {
+            let turn = turns.lock().unwrap().pop_front();
+            let turn = turn.expect("a connection more than planned");
+            std::future::ready(turn.map(|(secs, body)| {
+                let (client, mut server) = tokio::io::duplex(65536);
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    assert_ne!(server.read(&mut request).await.unwrap(), 0);
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                    let length = body.len();
+                    let answer =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                    server.write_all(answer.as_bytes()).await.ok();
+                    // The connection stays open until the client is done with it.
+                    server.read_u8().await.ok();
+                });
+                let connect = ts_http_util::http1::connect(client);
+                connect.now_or_never().expect("no I/O yet").unwrap()
+            }))
+        }
+    }
+
+    const TOKEN: &str = r#"{"access_token":"tok"}"#;
+    const KEY: &str = r#"{"key":"tskey-auth-MINTED"}"#;
+
+    /// Run the exchange of an OAuth client, or of a workload identity, and say how long it took.
+    async fn exchange(
+        wif: bool,
+        attempts: u32,
+        turns: impl IntoIterator<Item = Turn>,
+    ) -> (Result<String, WifError>, Duration) {
+        let start = tokio::time::Instant::now();
+        let id = OAuthSecret::parse("tskey-client-abc");
+        let key = if wif {
+            let control = Url::parse("https://control.example").unwrap();
+            resolve_wif(&id, Some("jwt"), None, &control, &[], attempts, api(turns)).await
+        } else {
+            resolve_oauth_client(&id, &[], attempts, api(turns)).await
+        };
+        (key, start.elapsed())
+    }
+
     /// A slow OAuth token response (> 10 s) must still succeed on the default single attempt: Go
     /// sets the 10 s deadline only for WIF (`identityfederation.go:130`), not OAuth
-    /// (`oauthkey.go:53-63`).
+    /// (`oauthkey.go:53-63`). Minting the key has no limit in either.
     #[tokio::test(start_paused = true)]
-    async fn slow_oauth_exchange_succeeds_without_wif_timeout() {
-        let start = tokio::time::Instant::now();
-        let key = resolve_oauth_client_with(
-            1,
-            || {
-                run_with_optional_timeout(None, async {
-                    tokio::time::sleep(Duration::from_secs(20)).await;
-                    Ok(Bytes::from_static(br#"{"access_token":"slow-oauth-tok"}"#))
-                })
-            },
-            |tok| {
-                assert_eq!(tok, "slow-oauth-tok");
-                std::future::ready(Ok("tskey-auth-SLOW-OK".to_string()))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(key, "tskey-auth-SLOW-OK");
-        assert_eq!(start.elapsed(), Duration::from_secs(20));
+    async fn a_slow_oauth_exchange_has_no_time_limit() {
+        let (key, took) = exchange(false, 1, [Ok((200, TOKEN)), Ok((100, KEY))]).await;
+        assert_eq!(key.unwrap(), "tskey-auth-MINTED");
+        assert_eq!(took, Duration::from_secs(300));
     }
 
     /// WIF enforces the 10 s per-attempt deadline (`identityfederation.go:130`), treating a
     /// timeout as transient so a subsequent attempt can succeed.
     #[tokio::test(start_paused = true)]
-    async fn slow_wif_exchange_times_out_at_10s_and_retries() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicU32, Ordering},
-        };
+    async fn a_slow_wif_exchange_times_out_after_10_seconds_and_is_retried() {
+        let (key, took) = exchange(true, 1, [Ok((11, TOKEN))]).await;
+        assert!(matches!(key, Err(WifError::Http(_))), "{key:?}");
+        assert_eq!(took, Duration::from_secs(10));
 
-        let calls = Arc::new(AtomicU32::new(0));
-        let c = calls.clone();
-        let key = resolve_wif_with(
-            2,
-            || {
-                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
-                run_with_optional_timeout(Some(WIF_TOKEN_EXCHANGE_TIMEOUT), async move {
-                    if n == 1 {
-                        tokio::time::sleep(Duration::from_secs(20)).await;
-                    }
-                    Ok(Bytes::from_static(br#"{"access_token":"wif-retry-tok"}"#))
-                })
-            },
-            |tok| {
-                assert_eq!(tok, "wif-retry-tok");
-                std::future::ready(Ok("tskey-auth-WIF-OK".to_string()))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(key, "tskey-auth-WIF-OK");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let turns = [Ok((11, TOKEN)), Ok((9, TOKEN)), Ok((100, KEY))];
+        let (key, took) = exchange(true, 2, turns).await;
+        assert_eq!(key.unwrap(), "tskey-auth-MINTED");
+        // The wait before the second attempt is 0.5 to 1.5 s.
+        let took = took.as_secs_f32();
+        assert!((119.5..=120.6).contains(&took), "{took}");
+    }
+
+    /// Go retries a dial that ran out of time, and no other failure to connect. It mints the key
+    /// only once.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_dial_that_timed_out_is_retried() {
+        for wif in [false, true] {
+            let turns = [Err(Error::Timeout), Ok((0, TOKEN)), Ok((0, KEY))];
+            let (key, _) = exchange(wif, 2, turns).await;
+            assert_eq!(key.unwrap(), "tskey-auth-MINTED", "wif={wif}");
+
+            for end in [Error::Io, Error::InvalidResponse] {
+                exchange(wif, 2, [Err(end)]).await.0.unwrap_err();
+            }
+            let turns = [Ok((0, TOKEN)), Err(Error::Timeout)];
+            exchange(wif, 2, turns).await.0.unwrap_err();
+        }
     }
 
     #[tokio::test(start_paused = true)]
