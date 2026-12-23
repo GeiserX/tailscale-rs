@@ -2744,9 +2744,11 @@ impl Device {
     /// [`target`](ts_runtime::funnel::FunnelAccepted::target) is the local overlay address and
     /// [`src`](ts_runtime::funnel::FunnelAccepted::src) the peer's (Go `ListenFunnel` listens with
     /// `listenOnBoth` unless `FunnelOnly`). A port already bound by another listener fails with
-    /// [`ts_control::FunnelError::Listen`]. In TUN transport mode only these
-    /// connections arrive: public ones need the PeerAPI, which TUN mode does not have. There
-    /// `opts.funnel_only` fails with [`ts_control::FunnelError::Listen`].
+    /// [`ts_control::FunnelError::Listen`].
+    ///
+    /// **Public connections need the PeerAPI**, so set [`Config::peerapi_port`]. Without it only
+    /// tailnet connections arrive, and in TUN transport mode `opts.funnel_only` then fails with
+    /// [`ts_control::FunnelError::Listen`].
     ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
     /// When the pump observes the close it removes the port's `/v0/ingress` route, clears
@@ -2795,11 +2797,10 @@ impl Device {
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
         // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
         cfg.validate()?;
-        if opts.funnel_only && self.runtime.tun_mode() {
+        if opts.funnel_only && self.runtime.tun_mode() && !self.runtime.serves_peerapi() {
             return Err(ts_control::FunnelError::Listen {
                 port: cfg.port,
-                detail: "public connections need the PeerAPI, which TUN mode does not have"
-                    .to_owned(),
+                detail: "public connections need the PeerAPI: set `peerapi_port`".to_owned(),
             });
         }
         ts_control::funnel_access(me, cfg.port)?;
