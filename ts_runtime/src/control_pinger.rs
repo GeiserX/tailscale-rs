@@ -1606,6 +1606,7 @@ mod tests {
         dataplane
             .tell(crate::route_updater::SelfRouteUpdate {
                 overlay_in_routes: Arc::new(or_in),
+                self_addrs: Vec::new(),
             })
             .await
             .unwrap();
@@ -1895,6 +1896,7 @@ mod tests {
         dataplane
             .tell(crate::route_updater::SelfRouteUpdate {
                 overlay_in_routes: Arc::new(or_in),
+                self_addrs: Vec::new(),
             })
             .await
             .unwrap();

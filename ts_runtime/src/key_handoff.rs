@@ -792,6 +792,7 @@ pub(crate) mod tests {
             );
             let update = crate::route_updater::SelfRouteUpdate {
                 overlay_in_routes: Arc::new(table),
+                self_addrs: vec![own.addr()],
             };
             self.dataplane.ask(update).await.unwrap();
             let filter = crate::packetfilter::PacketFilterState(Arc::new(AllowAll));
@@ -897,6 +898,68 @@ pub(crate) mod tests {
         assert_eq!(
             b.delivered(Duration::from_secs(10)).await.as_deref(),
             Some(&b"after"[..])
+        );
+    }
+
+    /// A peer whose route covers the whole tailnet, as an exit node's does, never speaks for this
+    /// node. The routes of the peer and the packet filter come first here: until the node knows its
+    /// own addresses, the tunnel delivers nothing at all. After a change it goes by the new one.
+    #[tokio::test]
+    async fn no_peer_speaks_for_this_node_whenever_it_learns_its_addresses() {
+        let envs = [(); 2].map(|()| crate::peer_tracker::tka_tests::test_env());
+        let [a_key, b_key] = [&envs[0], &envs[1]].map(|env| env.keys.node_keys.public);
+        let [a_env, b_env] = envs;
+        let mut a = Node::new(DataplaneActor::spawn(a_env)).await;
+        let mut b = Node::new(DataplaneActor::spawn(b_env)).await;
+        a.connect(b.udp.local_addr().unwrap());
+        b.connect(a.udp.local_addr().unwrap());
+        let (mut a_db, mut b_db) = (Default::default(), Default::default());
+        let filter = crate::packetfilter::PacketFilterState(Arc::new(AllowAll));
+        a.dataplane.ask(filter).await.unwrap();
+        let b_at_a = a.set_peer(None, &mut a_db, b_key, 2).await;
+        let mut src = ts_bart::Table::default();
+        src.insert("0.0.0.0/0".parse().unwrap(), b_at_a);
+        a.dataplane
+            .ask(crate::src_filter::SourceFilterState(Arc::new(src)))
+            .await
+            .unwrap();
+        b.accept_to(2).await;
+        b.set_peer(None, &mut b_db, a_key, 1).await;
+
+        let from = |octet: u8, text: &[u8]| udp([100, 64, 0, octet], [100, 64, 0, 1], text);
+        let early = vec![from(1, b"as A, early"), from(2, b"early")];
+        b.overlay.send_async(early).await.unwrap();
+        assert_eq!(a.delivered(Duration::from_millis(500)).await, None);
+
+        let deliver_to_a = |own: ipnet::IpNet, id| {
+            let mut routes = ts_bart::Table::default();
+            routes.insert(
+                "100.64.0.1/32".parse().unwrap(),
+                ts_overlay_router::inbound::RouteAction::ToOverlay(id),
+            );
+            crate::route_updater::SelfRouteUpdate {
+                overlay_in_routes: Arc::new(routes),
+                self_addrs: vec![own.addr()],
+            }
+        };
+        // B sends in this order, so a packet that A let in would come before the last one.
+        for (own, refused) in [("100.64.0.1/32", 1), ("100.64.0.9/32", 9)] {
+            let update = deliver_to_a(own.parse().unwrap(), a.overlay_id);
+            a.dataplane.ask(update).await.unwrap();
+            let batch = vec![from(refused, b"as A"), from(2, b"as B")];
+            b.overlay.send_async(batch).await.unwrap();
+            assert_eq!(
+                a.delivered(Duration::from_secs(10)).await.as_deref(),
+                Some(&b"as B"[..])
+            );
+        }
+        b.overlay
+            .send_async(vec![from(1, b"the old address")])
+            .await
+            .unwrap();
+        assert_eq!(
+            a.delivered(Duration::from_secs(10)).await.as_deref(),
+            Some(&b"the old address"[..])
         );
     }
 

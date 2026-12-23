@@ -1865,6 +1865,9 @@ pub struct DataPlane {
 
     /// Inbound source filter.
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
+    /// This node's own tailnet addresses. No peer may send from one, whichever route of a peer
+    /// covers it: the default route of an exit node covers them all.
+    pub self_addrs: Vec<std::net::IpAddr>,
     /// Inbound overlay router.
     pub or_in: or::inbound::Router,
 
@@ -1945,6 +1948,13 @@ pub struct DataPlane {
     pub(crate) icmp_waiter_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
+/// Whether `src` is a source that no peer may use: one of the node's own addresses, `own`, or an
+/// IPv4-mapped IPv6 address. The latter is another way to write an IPv4 address, and WhoIs reads it
+/// as that one, but the source filter would look it up among the IPv6 routes.
+fn is_own_or_mapped(own: &[std::net::IpAddr], src: std::net::IpAddr) -> bool {
+    own.contains(&src) || matches!(src, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
 impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
     pub fn new(my_key: NodeKeyPair) -> Self {
@@ -1956,6 +1966,7 @@ impl DataPlane {
             copied_retries: Default::default(),
             udp_mirror_routes: Default::default(),
             src_filter_in: Default::default(),
+            self_addrs: Vec::new(),
             or_in: Default::default(),
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
@@ -2181,7 +2192,10 @@ impl DataPlane {
                         return false;
                     };
                     // wireguard-go `AllowedPeerSourceIP` (`device/receive.go:521,541`).
-                    let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
+                    let verdict = if is_own_or_mapped(&self.self_addrs, src) {
+                        tracing::trace!(remote_ip = %src, "a source no peer may use");
+                        false
+                    } else if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
                         *allowed_peer == PeerId(peer_id.0)
                     } else {
                         tracing::trace!(remote_ip = %src, "unknown peer address");
@@ -4349,10 +4363,12 @@ mod tests {
     /// is what stops a peer from speaking as another one.
     ///
     /// Run over a real WireGuard session, on both families, with the sender as the selected exit
-    /// node (so it owns `0.0.0.0/0` and `::/0`) and without: the default route lets it source
-    /// internet addresses, but never another peer's tailnet address or another peer's subnet, since
-    /// those more specific prefixes belong to that peer. This is the one inbound path for netstack
-    /// and TUN mode alike: both are overlay transports behind [`DataPlane::process_inbound_from`].
+    /// node (so it owns `0.0.0.0/0` and `::/0`), as the router of a subnet that covers the whole
+    /// tailnet, and as neither: the default route lets it source internet addresses, but never
+    /// another peer's tailnet address or another peer's subnet, since those more specific prefixes
+    /// belong to that peer. No route lets it source an address of this node. This is the one inbound
+    /// path for netstack and TUN mode alike: both are overlay transports behind
+    /// [`DataPlane::process_inbound_from`].
     #[test]
     fn a_peer_cannot_source_packets_from_another_peers_allowed_ips() {
         use std::net::IpAddr;
@@ -4372,6 +4388,9 @@ mod tests {
         let c_subnet_host: IpAddr = [192, 168, 1, 5].into();
         let internet_v4: IpAddr = [8, 8, 8, 8].into();
         let internet_v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+        let unused_v4: IpAddr = [100, 64, 0, 99].into();
+        let unused_v6: IpAddr = "fd7a:115c:a1e0::99".parse().unwrap();
+        let mapped = |ip: &str| -> IpAddr { format!("::ffff:{ip}").parse().unwrap() };
 
         // A UDP datagram from `src` to `dst`, with lengths that agree with its bytes.
         let udp = |src: IpAddr, dst: IpAddr| -> PacketMut {
@@ -4395,7 +4414,10 @@ mod tests {
             PacketMut::from(buf)
         };
 
-        for a_is_exit in [true, false] {
+        let exit = ["0.0.0.0/0", "::/0"];
+        let subnet = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+        for a_routes in [&exit[..], &subnet[..], &[]] {
+            let a_is_exit = a_routes == exit;
             let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
             let (mut a, mut b) = (
                 DataPlane::new(a_static.clone()),
@@ -4415,21 +4437,20 @@ mod tests {
             }
 
             // B's allowed IPs, as the runtime's source filter builds them: A owns its own
-            // addresses (and the default routes when it is the selected exit node); C owns its
-            // addresses and its advertised subnet.
+            // addresses and the routes it has in this round; C owns its addresses and its
+            // advertised subnet.
             let mut src_filter = ts_bart::Table::default();
             for prefix in ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"] {
                 src_filter.insert(prefix.parse().unwrap(), sender);
             }
-            if a_is_exit {
-                for prefix in ["0.0.0.0/0", "::/0"] {
-                    src_filter.insert(prefix.parse().unwrap(), sender);
-                }
+            for prefix in a_routes {
+                src_filter.insert(prefix.parse().unwrap(), sender);
             }
             for prefix in ["100.64.0.3/32", "fd7a:115c:a1e0::3/128", "192.168.1.0/24"] {
                 src_filter.insert(prefix.parse().unwrap(), other);
             }
             b.src_filter_in = Arc::new(src_filter);
+            b.self_addrs = vec![b_v4, b_v6];
             b.packet_filter = Arc::new(AllowAll);
             let mut local = ts_bart::Table::default();
             for prefix in ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"] {
@@ -4454,6 +4475,8 @@ mod tests {
             let from_a = take(a.process_inbound(resp).to_peers);
             b.process_inbound(from_a);
 
+            // The control for B's own addresses: a source that only the routes of A cover.
+            let covered = !a_routes.is_empty();
             let cases = [
                 ("A's own IPv4 address", a_v4, b_v4, true),
                 ("A's own IPv6 address", a_v6, b_v6, true),
@@ -4462,6 +4485,22 @@ mod tests {
                 ("a host in C's subnet route", c_subnet_host, b_v4, false),
                 ("an IPv4 internet address", internet_v4, b_v4, a_is_exit),
                 ("an IPv6 internet address", internet_v6, b_v6, a_is_exit),
+                ("a free IPv4 tailnet address", unused_v4, b_v4, covered),
+                ("a free IPv6 tailnet address", unused_v6, b_v6, covered),
+                ("B's own IPv4 address", b_v4, b_v4, false),
+                ("B's own IPv6 address", b_v6, b_v6, false),
+                (
+                    "B's IPv4 address, mapped",
+                    mapped("100.64.0.2"),
+                    b_v6,
+                    false,
+                ),
+                (
+                    "C's IPv4 address, mapped",
+                    mapped("100.64.0.3"),
+                    b_v6,
+                    false,
+                ),
             ];
             for (name, src, dst, delivered) in cases {
                 let sealed = a
@@ -4480,8 +4519,22 @@ mod tests {
                 let want = if delivered { vec![Some(src)] } else { vec![] };
                 assert_eq!(
                     sources, want,
-                    "A (exit node: {a_is_exit}) sending from {name}: delivered must be {delivered}"
+                    "A (routes: {a_routes:?}) sending from {name}: delivered must be {delivered}"
                 );
+            }
+
+            // B gets other addresses: they are refused now, and the old ones are like any other.
+            b.self_addrs = vec![unused_v4, unused_v6];
+            for (src, dst, delivered) in [
+                (b_v4, b_v4, covered),
+                (b_v6, b_v6, covered),
+                (unused_v4, b_v4, false),
+                (unused_v6, b_v6, false),
+            ] {
+                let sealed = a.wireguard.send([(wg_peer, vec![udp(src, dst)])]);
+                let sealed = sealed.to_peers.into_values().flatten();
+                let got = b.process_inbound(sealed).to_local;
+                assert_eq!(!got.is_empty(), delivered, "from {src}, after the change");
             }
         }
     }
