@@ -477,14 +477,15 @@ peers. DERP is a separate protocol and still classical.
 (`control/controlhttp`, commit e0edbdac6) every ts2021 connection the client dials to an `https` control
 URL first tries TLS 1.3 offering `X25519MLKEM768` (`ts_tls_util/src/pq.rs`) and P-384. The server picks, and
 P-384 is classical. Go also offers P-521 and two more hybrid groups.
-It falls back to the default groups if that fails or takes over 500 ms, so an attacker who can
-block the first connection can still force a classical one. `TS_DISABLE_NOISE_PQ_HTTPS=1` turns
+If that fails, or still runs after 500 ms, a second attempt with the default groups starts. After
+500 ms both run and the first to finish wins, so an attacker who can block or slow the first
+connection can still force a classical one. `TS_DISABLE_NOISE_PQ_HTTPS=1` turns
 the first attempt off. An `http` control URL and ACE have no such protection.
 
 The KEM is RustCrypto `ml-kem` (pure Rust, `no_std`, **not independently audited**; 0.3.3
-removed secret-dependent CBD lookups and 0.3.4 hardened reduction and zeroization), kept behind a
-small module (`ts_tunnel/src/kem.rs`) so that a verified backend such as `libcrux-ml-kem` can be
-swapped in.
+removed secret-dependent CBD lookups and 0.3.4 hardened reduction and zeroization), used in two
+small modules only (`ts_tunnel/src/kem.rs` for WireGuard, `ts_tls_util/src/pq.rs` for TLS to control),
+so that a verified backend such as `libcrux-ml-kem` can be swapped in.
 
 ---
 
