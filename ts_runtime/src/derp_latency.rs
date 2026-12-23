@@ -49,7 +49,7 @@ impl DerpActivity {
 /// Whether the home region `current` stays home although the last probe did not reach it: its DERP
 /// connection sent a frame within the last 8 seconds, or within two KeepAlive periods when no
 /// region answered at all (Go `net/netcheck/netcheck.go:1487-1522,1535-1540`). `silent_for` is the
-/// time since its last frame.
+/// time since its last frame. A region that control no longer allows as home is not kept.
 ///
 /// The report took less than 8 seconds, so Go's "since the report started" is covered too.
 pub(crate) fn keeps_unprobed_home(
@@ -67,7 +67,8 @@ pub(crate) fn keeps_unprobed_home(
         && silent_for.is_some_and(|silent| silent < window)
         && map
             .and_then(|m| m.regions.as_ref())
-            .is_some_and(|regions| regions.contains_key(&current))
+            .and_then(|regions| regions.get(&current))
+            .is_some_and(ts_netcheck::region_can_serve_derp)
 }
 
 /// Go net/netcheck/netcheck.go:1437-1485,1487-1522. Rank reachable regions by their

@@ -4890,8 +4890,10 @@ mod home_region_hysteresis_tests {
         let map = ts_control::FoldedMap::default()
             .with_response(
                 br#"{"DERPMap":{"Regions":{
-                    "1":{"RegionID":1,"RegionCode":"a","RegionName":"A","Nodes":[]},
-                    "2":{"RegionID":2,"RegionCode":"b","RegionName":"B","Nodes":[]}}}}"#,
+                    "1":{"RegionID":1,"RegionCode":"a","RegionName":"A","Nodes":[{"Name":"n","RegionID":1,"HostName":"n.example"}]},
+                    "2":{"RegionID":2,"RegionCode":"b","RegionName":"B","Nodes":[{"Name":"n","RegionID":2,"HostName":"n.example"}]},
+                    "4":{"RegionID":4,"RegionCode":"d","RegionName":"D","NoMeasureNoHome":true,
+                        "Nodes":[{"Name":"n","RegionID":4,"HostName":"n.example"}]}}}}"#,
             )
             .unwrap();
         let other = [region(2, 4)];
@@ -4917,6 +4919,9 @@ mod home_region_hysteresis_tests {
         // The region left the map.
         assert_eq!(choose(3, Some(1), &other), Some(2));
         assert_eq!(choose(3, Some(1), &[]), None);
+        // Control no longer allows the region as home.
+        assert_eq!(choose(4, Some(1), &other), Some(2));
+        assert_eq!(choose(4, Some(1), &[]), None);
     }
 
     /// Empty measurements yield no selection.

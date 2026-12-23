@@ -568,6 +568,9 @@ impl NetcheckClient {
 
         let last_heard = |rid: u32| -> Option<Instant> {
             let id = RegionId(core::num::NonZeroU32::new(rid)?);
+            if !map.get(&id).is_some_and(region_can_serve_derp) {
+                return None;
+            }
             self.last_derp_activity.0.as_ref()?(id)
         };
         let heard_within = |rid: u32, window: Duration| {
@@ -950,7 +953,8 @@ fn update_latency(map: &mut BTreeMap<u32, Duration>, rid: u32, d: Duration) {
         .or_insert(d);
 }
 
-fn region_can_serve_derp(region: &DerpRegion) -> bool {
+/// Whether `region` may be the home region: control allows it, and it has a relay.
+pub fn region_can_serve_derp(region: &DerpRegion) -> bool {
     !region.info.no_measure_no_home && region.servers.iter().any(|s| !s.stun_only)
 }
 
@@ -1335,11 +1339,12 @@ mod tests {
         let ago = |secs| now - Duration::from_secs(secs);
         // Home is region 1; the next report has `latency` and the region `heard` is heard from at
         // `at`, with `started` as the start of the report.
-        let next = |latency: &[(u32, u64)],
-                    heard: u32,
-                    at: Instant,
-                    started: Instant,
-                    forced: Option<u32>| {
+        let next_on = |now_map: &DerpMap,
+                       latency: &[(u32, u64)],
+                       heard: u32,
+                       at: Instant,
+                       started: Instant,
+                       forced: Option<u32>| {
             let mut client = NetcheckClient::new();
             client.set_last_derp_activity(move |id| (id.0.get() == heard).then_some(at));
             let mut first = Report::default();
@@ -1358,8 +1363,11 @@ mod tests {
             for &(rid, ms) in latency {
                 report.region_latency.insert(rid, Duration::from_millis(ms));
             }
-            client.fold_report(&mut report, &map, None, forced, Some(started), now, utc);
+            client.fold_report(&mut report, now_map, None, forced, Some(started), now, utc);
             report.preferred_derp
+        };
+        let next = |latency: &[(u32, u64)], heard, at, started, forced| {
+            next_on(&map, latency, heard, at, started, forced)
         };
 
         // Region 1 did not answer the probe, but sent a frame lately or since the report started.
@@ -1374,6 +1382,22 @@ mod tests {
         // A forced region is taken on its frames alone.
         assert_eq!(next(&[(1, 4)], 2, ago(2), ago(1), Some(2)), Some(2));
         assert_eq!(next(&[(1, 4)], 2, ago(20), ago(1), Some(2)), Some(1));
+        // Frames do not keep a region that control no longer allows as home.
+        let closed = |rid: u32| {
+            let mut map = map.clone();
+            let region = map.get_mut(&RegionId(rid.try_into().unwrap())).unwrap();
+            region.info.no_measure_no_home = true;
+            map
+        };
+        assert_eq!(
+            next_on(&closed(1), &[(2, 4)], 1, ago(2), ago(1), None),
+            Some(2)
+        );
+        assert_eq!(next_on(&closed(1), &[], 1, ago(2), ago(1), None), None);
+        assert_eq!(
+            next_on(&closed(2), &[(1, 4)], 2, ago(2), ago(1), Some(2)),
+            Some(1)
+        );
     }
 
     /// The start of an earlier report does not count for measurements the caller folds in itself.

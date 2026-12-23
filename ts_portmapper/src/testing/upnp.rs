@@ -3140,6 +3140,14 @@ async fn run_upnp_probe(hold: Duration, answer: SoapHandler) -> (i32, String) {
 
 /// [`run_upnp_probe`] against one device per answer, discovered in that order.
 async fn run_upnp_probe_on(hold: Duration, answers: Vec<SoapHandler>) -> (i32, String) {
+    let opts = ProbeOptions {
+        hold,
+        ..ProbeOptions::default()
+    };
+    run_upnp_probe_with(opts, answers).await
+}
+
+async fn run_upnp_probe_with(opts: ProbeOptions, answers: Vec<SoapHandler>) -> (i32, String) {
     // Discovery sorts by USN, descending.
     let usn = |n| {
         let id = 9 - n;
@@ -3190,8 +3198,7 @@ async fn run_upnp_probe_on(hold: Duration, answers: Vec<SoapHandler>) -> (i32, S
             pcp: false,
         },
         upnp: true,
-        hold,
-        ..ProbeOptions::default()
+        ..opts
     };
     let mut out = Vec::new();
     let code = run_with(&opts, &*cap, "discovered", std::future::pending(), &mut out).await;
@@ -3203,6 +3210,35 @@ async fn run_upnp_probe_on(hold: Duration, answers: Vec<SoapHandler>) -> (i32, S
         server.shutdown();
     }
     (code, String::from_utf8(out).unwrap())
+}
+
+/// A router that answers late leaves less of the lease than the hold needs, and the probe says so.
+#[tokio::test]
+async fn probe_reports_a_upnp_lease_that_ended_during_the_hold() {
+    for (delay, want) in [(0, 0), (1500, 1)] {
+        let answer: SoapHandler = Arc::new(move |action, _| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.42")),
+            "AddPortMapping" => {
+                std::thread::sleep(Duration::from_millis(delay));
+                (200, RESP_ADD_OK.to_owned())
+            }
+            "DeletePortMapping" => (200, RESP_DEL_OK.to_owned()),
+            other => panic!("unexpected action {other}"),
+        });
+        let opts = ProbeOptions {
+            lifetime: 2,
+            hold: Duration::from_secs(1),
+            ..ProbeOptions::default()
+        };
+        let (code, out) = run_upnp_probe_with(opts, vec![answer]).await;
+        assert_eq!(code, want, "{out}");
+        let expired = out.contains("hold proto=upnp result=expired lease=2\n");
+        assert_eq!(expired, want != 0, "{out}");
+        assert!(
+            out.contains("delete proto=upnp sent=ok reply=ok\n"),
+            "{out}"
+        );
+    }
 }
 
 /// The one-shot probe maps its test port over UPnP, holds it and deletes that same rule.

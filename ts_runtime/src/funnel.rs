@@ -361,7 +361,11 @@ impl Drop for FunnelReservation<'_> {
     fn drop(&mut self) {
         let mut held = self.slot.lock();
         if matches!(held.get(&self.port), Some(Held::Pending)) {
-            held.remove(&self.port);
+            // A closed listener stays in the slot until its socket is closed: the next one waits for it.
+            match self.closed.take() {
+                Some(closed) => held.insert(self.port, Held::Live(closed)),
+                None => held.remove(&self.port),
+            };
         }
     }
 }
@@ -871,6 +875,24 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                 .await
                 .is_some()
         );
+    }
+
+    /// A setup that gives up before the bind leaves the closed listener for the next one, which waits
+    /// until the socket of it is closed.
+    #[tokio::test]
+    async fn giving_up_leaves_the_closed_listener_to_the_next_one() {
+        let net = Tailnet::new().await;
+        let slot = FunnelSlot::default();
+        let port = net.local.port();
+        let bind = || Some(async || Ok(net.listen().await));
+        let first = listen(&slot, port, bind(), unadvertised).await;
+        drop(first.expect("the port is free"));
+
+        drop(slot.reserve(port).expect("the first listener is closed"));
+        let kept = slot.reserve(port).expect("the port is free");
+        assert!(kept.closed.is_some());
+        drop(kept);
+        assert!(listen(&slot, port, bind(), unadvertised).await.is_some());
     }
 
     /// While a listener is being set up its port is taken. Giving up frees it.

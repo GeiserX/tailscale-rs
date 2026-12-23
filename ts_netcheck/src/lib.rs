@@ -14,5 +14,5 @@ pub use https::measure_https_latency;
 pub use report::{
     FULL_REPORT_INTERVAL, NetcheckClient, PREFERRED_DERP_FRAME_TIME,
     PREFERRED_DERP_KEEP_ALIVE_TIMEOUT, PortMapProbeResult, Report, ReportConfig, ReportError,
-    STUN_PROBE_TIMEOUT, check_os_has_ipv6, run_report,
+    STUN_PROBE_TIMEOUT, check_os_has_ipv6, region_can_serve_derp, run_report,
 };
