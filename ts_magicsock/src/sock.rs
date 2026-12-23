@@ -3039,10 +3039,22 @@ impl MagicSock {
             // upstream drops too.
             Ok(false) => Ok(()),
             Err(e) => {
-                if is_bad_endpoint_error(&e)
-                    && let Some(path) = lock(&self.paths).get_mut(peer)
-                {
-                    path.note_bad_endpoint(addr);
+                if is_bad_endpoint_error(&e) {
+                    // Go clears its one bestAddr (endpoint.go:1887-1898).
+                    // A lapsed relay older than the direct address must not
+                    // start getting copies again. Keep newer paths intact.
+                    let cleared = lock(&self.paths)
+                        .get_mut(peer)
+                        .and_then(|path| path.note_bad_endpoint(addr));
+                    if let Some(until) = cleared {
+                        let now = Instant::now();
+                        let mut relay = lock(&self.relay_paths);
+                        if let Some(last) = relay.last_addr(peer, now)
+                            && last.trust_until <= until
+                        {
+                            relay.note_bad_endpoint(peer, last.addr, last.vni, now);
+                        }
+                    }
                 }
                 if self.peer_mtu_enabled()
                     && let Error::Io(io) = &e
@@ -12115,6 +12127,39 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         a.lapse_direct_trust_for_test(&peer);
         assert_eq!(a.untrusted_addr(&peer), Some((direct, None)));
+    }
+
+    // Go clears the single bestAddr on EHOSTUNREACH (endpoint.go:1887-1898).
+    #[tokio::test]
+    async fn a_bad_direct_address_does_not_revive_an_older_relay() {
+        let (sock, mut sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let fx = RelayFixture::new(3);
+        let peer = fx.peer.public_key();
+        let direct = "127.0.0.1:40012".parse().unwrap();
+        let relay = fx.addr;
+        sock.confirm_relay_path_for_test(peer, relay, 3);
+        lapse_relay(&sock, &fx, 9);
+        sock.confirm_direct_path_for_test(peer, direct);
+        sock.lapse_direct_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((direct, None)));
+        lock(&sock.unreachable).insert(direct);
+        let mut derp = sock.subscribe_derp_handoff(1);
+        assert!(matches!(
+            sock.send_wireguard_batch(&peer, &[b"x", b"y"]).await,
+            Err(Error::NoPath)
+        ));
+        assert_eq!(derp.try_recv().unwrap().1.len(), 2);
+        assert!(
+            sends.try_recv().is_err(),
+            "no second packet on the older relay"
+        );
+        assert_eq!(sock.untrusted_addr(&peer), None);
+
+        // A direct send that fails after a relay was confirmed leaves it alone.
+        sock.confirm_direct_path_for_test(peer, direct);
+        sock.confirm_relay_path_for_test(peer, relay, 3);
+        assert!(sock.send_direct(&peer, direct, b"z").await.is_err());
+        assert_eq!(sock.relay_path(&peer), Some((relay, 3)));
     }
 
     /// A trusted peer-relay path wins over a lapsed direct address, as it does for a send.

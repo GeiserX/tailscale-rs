@@ -607,14 +607,18 @@ impl PeerPaths {
 
     /// Go wgengine/magicsock/endpoint.go:1887-1898 resets only the failed endpoint.
     /// A different address may have won while the send was awaiting the socket.
-    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) {
-        if self.best == Some(addr) {
-            self.set_best(None);
-            self.trust_until = None;
-        }
+    /// Return the trust deadline of the best address we actually cleared.
+    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) -> Option<Instant> {
         if let Some(candidate) = self.candidates.get_mut(&addr) {
             candidate.clear_measurements();
         }
+        if self.best != Some(addr) {
+            return None;
+        }
+        let until = self.last_trusted();
+        self.set_best(None);
+        self.trust_until = None;
+        until
     }
 
     /// A packet of `wire_len` bytes was too large to leave for `addr`, so the path carries less.
