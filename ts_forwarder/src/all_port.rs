@@ -133,9 +133,15 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Kept while another branch runs: the netstack may have handed a packet to this receive already,
+    // and dropping it would lose the packet.
+    let recv = raw.recv_bytes();
+    tokio::pin!(recv);
+
     loop {
         tokio::select! {
-            packet = raw.recv_bytes() => {
+            packet = &mut recv => {
+                recv.set(raw.recv_bytes());
                 let packet = packet?;
                 let Some(port) = syn_dst_port(&packet) else {
                     continue;
@@ -215,9 +221,15 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
     let mut reap = tokio::time::interval(PORT_REAP_INTERVAL);
     reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Kept while another branch runs: the netstack may have handed a packet to this receive already,
+    // and dropping it would lose the packet.
+    let recv = raw.recv_bytes();
+    tokio::pin!(recv);
+
     loop {
         tokio::select! {
-            packet = raw.recv_bytes() => {
+            packet = &mut recv => {
+                recv.set(raw.recv_bytes());
                 let packet = packet?;
                 let Some(port) = udp_dst_port(&packet) else {
                     continue;
@@ -535,6 +547,117 @@ mod tests {
         let tcp = ipv4(IpProtocol::Tcp, &tcp_segment(53, true, false));
         assert_eq!(udp_dst_port(&tcp), None);
         assert_eq!(udp_dst_port(&[0u8; 4]), None);
+    }
+
+    /// A manager learns of a port from one packet. The timer that reaps idle ports fires while packets
+    /// arrive, for the first time when the manager starts. It must not cost one of them: the peer's
+    /// next packet would only tell of the port, and not be answered.
+    #[test]
+    fn the_reap_timer_loses_no_packet() {
+        // Look at the timers between any two tasks, as other threads do in a real runtime.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .event_interval(1)
+            .build()
+            .unwrap();
+        runtime.block_on(send_while_the_reap_timer_fires(IpProtocol::Tcp));
+        runtime.block_on(send_while_the_reap_timer_fires(IpProtocol::Udp));
+    }
+
+    async fn send_while_the_reap_timer_fires(proto: IpProtocol) {
+        use ts_netstack_smoltcp::{
+            Netstack, WakingPipe, WakingPipeDev,
+            netcore::{HasChannel, NetstackControl, smoltcp},
+        };
+
+        /// Reports the port of each datagram, and refuses it.
+        struct Report(tokio::sync::mpsc::UnboundedSender<u16>);
+        impl RealDialer for Report {
+            async fn dial_tcp(
+                &self,
+                _: crate::FlowClass,
+                _: std::net::SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                Err(crate::DialError::NotAdvertised)
+            }
+            async fn dial_udp(
+                &self,
+                _: crate::FlowClass,
+                dst: std::net::SocketAddr,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                self.0.send(dst.port()).unwrap();
+                Err(crate::DialError::NotAdvertised)
+            }
+        }
+
+        let (pipe, mut wire) = WakingPipe::unbounded();
+        let mut stack = Netstack::new(
+            WakingPipeDev {
+                pipe,
+                mtu: 1500,
+                medium: smoltcp::phy::Medium::Ip,
+            },
+            Default::default(),
+        );
+        let channel = stack.command_channel();
+        tokio::spawn(async move { stack.run_tokio().await });
+        channel.set_any_ip(true).await.unwrap();
+        let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
+        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
+        let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let dialer = Arc::new(Report(dialed));
+        let splices = crate::tcp::SpliceTasks::default();
+        if proto == IpProtocol::Tcp {
+            tokio::spawn(run_tcp_all_ports(
+                channel,
+                routes,
+                dialer,
+                splices.spawner(),
+            ));
+        } else {
+            tokio::spawn(run_udp_all_ports(channel, routes, dialer, None));
+        }
+        settle().await;
+
+        // The timer fires at the first steps of the way of a packet through the stack to the manager.
+        for round in 0..60u16 {
+            let port = 1000 + round;
+            let builder = etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64);
+            let mut packet = Vec::new();
+            if proto == IpProtocol::Tcp {
+                let syn = builder.tcp(20000, port, 1, 1000).syn();
+                syn.write(&mut packet, &[]).unwrap();
+            } else {
+                builder.udp(20000, port).write(&mut packet, b"hi").unwrap();
+            }
+            assert!(wire.tx.try_send(&packet));
+            for _ in 0..round % 5 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(PORT_REAP_INTERVAL).await;
+            settle().await;
+            while wire.rx.try_recv().is_some() {}
+
+            // The port is open by now, so the next packet is answered.
+            assert!(wire.tx.try_send(&packet));
+            settle().await;
+            let answered = if proto == IpProtocol::Tcp {
+                wire.rx.try_recv().is_some_and(|packet| {
+                    let ip = Ipv4Packet::new_checked(&packet[..]).unwrap();
+                    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                    tcp.syn() && tcp.ack() && tcp.src_port() == port
+                })
+            } else {
+                dials.try_recv() == Ok(port)
+            };
+            assert!(answered, "the {proto} packet of round {round} was lost");
+        }
+    }
+
+    /// Let every task run until it waits. The clock is paused, so it moves on only then.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     /// Guard rails on the DoS caps: the active-port cap is bounded and the reaper runs at least
