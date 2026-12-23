@@ -692,8 +692,8 @@ impl Device {
     ///
     /// `qtype` is the raw RFC 1035 TYPE value (`1`=A, `28`=AAAA, `12`=PTR, `16`=TXT, `33`=SRV,
     /// `65`=HTTPS/SVCB, …). Anti-leak is inherited from the responder: a tailnet-suffix name never
-    /// egresses, recursive forwards delegate to the exit node when one is active, and only IPv4
-    /// upstreams are dialed.
+    /// egresses, and recursive forwards delegate to the exit node when one is active. Which IPv6
+    /// upstreams need `enable_ipv6` depends on the transport mode: see `docs/caveats.md`.
     ///
     /// TUN transport mode has the same answers. The resolver of the host is never asked.
     pub async fn query_dns(&self, name: &str, qtype: u16) -> Result<DnsQueryResult, Error> {
