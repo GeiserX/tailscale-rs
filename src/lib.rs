@@ -1336,9 +1336,10 @@ impl Device {
     /// answers "node not found"); [`Error::PeerKeyExpired`] when control has expired the peer's
     /// node key (Go refuses a peerAPI dial to such a peer with the same message);
     /// [`InternalErrorKind::BadRequest`] when the peer advertises no IPv4 peerAPI (so it
-    /// cannot receive files), when the name is invalid, or when the peer refuses the transfer
-    /// (`403`/`409`/unexpected status); [`Error::Timeout`] on a dial failure or timeout; and
-    /// [`InternalErrorKind::Io`] on a mid-transfer stream error.
+    /// cannot receive files), when the name is invalid, when this node is already sending the same
+    /// name to the peer, or when the peer refuses the transfer (`403`/`409`/unexpected status);
+    /// [`Error::Timeout`] on a dial failure or timeout; and [`InternalErrorKind::Io`] on a
+    /// mid-transfer stream error.
     pub async fn send_file<R>(
         &self,
         peer: &NodeInfo,
@@ -1360,7 +1361,10 @@ impl Device {
         // row. When that row is gone, the node may live on under a new control node id at a new
         // address; the stable id finds it there instead of the old address. With neither, a netmap
         // withdrew the peer, unless none has arrived yet. One tracker message decides all three.
-        let (self_v4, self_v6) = self.tailscale_ips().await?;
+        let own = self.tailscale_ips().await?;
+        let _claim = ts_runtime::taildrop_send::SendClaim::new(own, &peer.stable_id, name)
+            .map_err(taildrop_send_err)?;
+        let (self_v4, self_v6) = own;
         let self_v4 = (!self_v4.is_unspecified()).then_some(self_v4);
         let dst = taildrop_dst(
             peer,

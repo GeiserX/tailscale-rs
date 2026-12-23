@@ -29,7 +29,7 @@
 
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{LazyLock, Mutex},
     time::Duration,
 };
@@ -39,6 +39,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
+use ts_control::StableNodeId;
 
 /// How long we wait to dial the peer's peerAPI over the overlay before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -604,20 +605,30 @@ where
     }
 }
 
-/// The sends in progress in this process: own address, peer and file name.
+/// The sends in progress in this process: own addresses, peer and file name. The peer is its stable
+/// id, because its address can change, or its family, while a send runs.
 static SENDING: LazyLock<Mutex<HashSet<SendKey>>> = LazyLock::new(Mutex::default);
 
-type SendKey = (IpAddr, SocketAddr, String);
+type SendKey = ((Ipv4Addr, Option<Ipv6Addr>), StableNodeId, String);
 
-/// The claim of one send on its [`SENDING`] entry.
-struct SendClaim(SendKey);
+/// The right to send one file name to one peer, freed on drop. Take it before [`send_file`] and
+/// before the peer's address is chosen.
+#[derive(Debug)]
+pub struct SendClaim(SendKey);
 
 impl SendClaim {
+    /// Fails with [`TaildropSendError::Conflict`] while another claim on the same name and peer
+    /// lives.
+    ///
     /// The receiver refuses a second transfer of a name only during the `PUT`. The offset comes from
     /// a probe before it, and another send in between makes that offset wrong: the file would mix
     /// both sources. So one claim covers the probe and the `PUT`.
-    fn new(self_ip: IpAddr, dst: SocketAddr, name: &str) -> Result<Self, TaildropSendError> {
-        let key = (self_ip, dst, name.to_owned());
+    pub fn new(
+        own: (Ipv4Addr, Option<Ipv6Addr>),
+        peer: &StableNodeId,
+        name: &str,
+    ) -> Result<Self, TaildropSendError> {
+        let key = (own, peer.clone(), name.to_owned());
         let mut sending = SENDING.lock().unwrap_or_else(|p| p.into_inner());
         if !sending.insert(key.clone()) {
             return Err(TaildropSendError::Conflict);
@@ -642,8 +653,7 @@ impl Drop for SendClaim {
 /// matching prefix (Go `feature/taildrop/localapi.go:332-383`, `resume.go:105-149`), sending
 /// `Range: bytes=<offset>-` and the remaining bytes.
 ///
-/// A second send of the same name to the same peer fails with [`TaildropSendError::Conflict`] while
-/// the first one runs.
+/// Hold a [`SendClaim`] for the whole call, so that two sends of one name to one peer do not mix.
 ///
 /// Anti-leak: all connections are dialed over `channel`, so they ride the encrypted overlay —
 /// never a host socket.
@@ -660,8 +670,6 @@ where
 {
     // Fail fast on an unsafe name: the receiver validates it identically and would reject the PUT.
     crate::taildrop::validate_base_name(name).ok_or(TaildropSendError::InvalidName)?;
-
-    let _claim = SendClaim::new(self_ip, dst, name)?;
 
     let escaped = path_escape(name);
     let local = SocketAddr::new(self_ip, 0);
@@ -776,9 +784,9 @@ mod tests {
 
     #[test]
     fn a_name_is_sent_to_a_peer_once_at_a_time() {
-        let own: IpAddr = "100.64.0.1".parse().unwrap();
-        let peer: SocketAddr = "100.64.0.99:1234".parse().unwrap();
-        let other: SocketAddr = "100.64.0.98:1234".parse().unwrap();
+        let own = (Ipv4Addr::new(100, 64, 0, 1), None);
+        let peer = &StableNodeId("claim-peer".into());
+        let other = &StableNodeId("claim-other".into());
         let first = SendClaim::new(own, peer, "claim.txt").unwrap();
         assert!(matches!(
             SendClaim::new(own, peer, "claim.txt"),
