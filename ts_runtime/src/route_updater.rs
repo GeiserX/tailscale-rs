@@ -176,6 +176,9 @@ fn spawn_recompute_ticker<A>(
 #[derive(Clone)]
 pub struct SelfRouteUpdate {
     pub overlay_in_routes: Arc<ts_bart::Table<InboundRouteAction>>,
+    /// The addresses no peer may send from ([`ts_dataplane::DataPlane::self_addrs`]). They travel
+    /// with the routes, so the tunnel delivers nothing before it knows them.
+    pub self_addrs: Vec<core::net::IpAddr>,
 }
 
 #[derive(Clone)]
@@ -584,6 +587,19 @@ fn split_inbound_routes(
     out
 }
 
+/// What the dataplane has to know about this node itself.
+fn self_route_update(
+    node: &ts_control::Node,
+    app_transport: OverlayTransportId,
+    forwarder_transport: OverlayTransportId,
+) -> SelfRouteUpdate {
+    let routes = split_inbound_routes(node, app_transport, forwarder_transport);
+    SelfRouteUpdate {
+        overlay_in_routes: Arc::new(routes),
+        self_addrs: node.addresses.iter().map(|net| net.addr()).collect(),
+    }
+}
+
 impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
     type Reply = ();
 
@@ -598,19 +614,13 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
 
         tracing::debug!(accepted_routes = ?node.accepted_routes, "populating accepted routes");
 
-        let out = split_inbound_routes(
+        let update = self_route_update(
             node,
             self.default_overlay_transport,
             self.forwarder_overlay_transport,
         );
 
-        if let Err(e) = self
-            .env
-            .publish(SelfRouteUpdate {
-                overlay_in_routes: Arc::new(out),
-            })
-            .await
-        {
+        if let Err(e) = self.env.publish(update).await {
             tracing::error!(error = %e, "publishing self route update");
         }
     }
@@ -748,6 +758,11 @@ mod tests {
         }
     }
 
+    fn node_addrs(node: &ts_control::Node) -> Vec<core::net::IpAddr> {
+        let own = &node.tailnet_address;
+        vec![own.ipv4.addr().into(), own.ipv6.addr().into()]
+    }
+
     fn routed_transport(
         table: &ts_bart::Table<InboundRouteAction>,
         ip: &str,
@@ -764,7 +779,9 @@ mod tests {
         let fwd = OverlayTransportId(1);
         let node = split_router_node();
 
-        let table = split_inbound_routes(&node, app, fwd);
+        let update = self_route_update(&node, app, fwd);
+        let table = update.overlay_in_routes;
+        assert_eq!(update.self_addrs, node_addrs(&node));
 
         // Own tailnet host addresses terminate in the application netstack.
         assert_eq!(routed_transport(&table, "100.64.0.7"), Some(app));

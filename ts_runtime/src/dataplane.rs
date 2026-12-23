@@ -863,6 +863,7 @@ impl Message<SelfRouteUpdate> for DataplaneActor {
         {
             let dp = &mut *self.dataplane.inner().await;
             dp.or_in.swap(msg.overlay_in_routes.as_ref().clone());
+            dp.self_addrs = msg.self_addrs;
         }
 
         tracing::trace!("applied self route update");
