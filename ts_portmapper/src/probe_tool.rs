@@ -559,7 +559,8 @@ struct Leftover {
 }
 
 /// Map, hold and delete over UPnP-IGD on the first of `metas` that grants the port. Returns whether
-/// the port was mapped and no rule of the probe can be left on any of the routers.
+/// the port was mapped until the end of the hold and no rule of the probe can be left on any of the
+/// routers.
 #[allow(clippy::too_many_arguments)]
 async fn run_upnp<T: PxpTransport>(
     opts: &ProbeOptions,
@@ -574,6 +575,8 @@ async fn run_upnp<T: PxpTransport>(
     // Creates that were sent and not refused: the router may hold a rule for each.
     let unsettled = std::sync::Mutex::new(Vec::<Leftover>::new());
     let lock = || unsettled.lock().unwrap_or_else(|p| p.into_inner());
+    // The lease starts at the latest when the last create is sent.
+    let mut sent_at = None;
     let mapped = oneshot::map_upnp_with_evidence(
         t,
         internal,
@@ -583,6 +586,7 @@ async fn run_upnp<T: PxpTransport>(
         None,
         &mut || {},
         &mut |service, port, permanent| {
+            sent_at = Some(tokio::time::Instant::now());
             let mut sent = lock();
             match sent
                 .iter_mut()
@@ -619,11 +623,11 @@ async fn run_upnp<T: PxpTransport>(
             writeln!(out, "map proto=upnp internal={internal} requested_lifetime={requested} result={result} external=- lease=- epoch=- err={}", opt(err)).ok();
         }
     }
-    let is_mapped = mapped.is_ok();
+    let mut is_mapped = mapped.is_ok();
     let mut undeleted = None;
     if let Ok(mapping) = mapped {
         if !opts.hold.is_zero() {
-            // The lease is the requested one or permanent, so it outlasts the hold: no renewal.
+            // The lease is the requested one or permanent, so it is longer than the hold: no renewal.
             Hold {
                 t,
                 rule: &Rule::Upnp { internal },
@@ -633,6 +637,13 @@ async fn run_upnp<T: PxpTransport>(
             }
             .run(listener, opts.hold, cancel, out)
             .await;
+            // A slow answer uses up a part of the lease before the hold starts.
+            let lease = Duration::from_secs(u64::from(lifetime.get()));
+            let permanent = mapping.upnp.as_ref().is_some_and(|owner| owner.permanent);
+            if !permanent && sent_at.is_some_and(|at| at.elapsed() >= lease) {
+                is_mapped = false;
+                writeln!(out, "hold proto=upnp result=expired lease={requested}").ok();
+            }
         }
         if let (Some(owner), Some(port)) = (mapping.upnp, NonZeroU16::new(mapping.external.port()))
         {

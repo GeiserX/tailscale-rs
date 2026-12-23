@@ -270,7 +270,7 @@ fn rewrite(head: &[u8], caller: &Caller) -> Option<(Vec<u8>, Body)> {
                 write!(
                     out,
                     "Tailscale-User-Profile-Pic: {}\r\n",
-                    picture.replace(char::is_control, " ").trim()
+                    picture.replace(char::is_control, " ").trim_matches(' ')
                 )
                 .ok()?;
                 out.extend_from_slice(

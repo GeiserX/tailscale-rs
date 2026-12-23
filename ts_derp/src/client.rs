@@ -68,6 +68,7 @@ struct Reader<Io> {
     // Keep the deadline across cancellations by the region loop's outbound select arms.
     deadline: Option<time::Instant>,
     failed: Option<io::ErrorKind>,
+    last_frame: watch::Sender<time::Instant>,
 }
 
 impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
@@ -76,6 +77,7 @@ impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
             frames: frames.map_decoder(|_| ClientDecoder),
             deadline: None,
             failed: None,
+            last_frame: watch::Sender::new(time::Instant::now()),
         }
     }
 
@@ -98,6 +100,7 @@ impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
                 }
                 Ok(Some(Ok(frame))) => {
                     self.deadline = None;
+                    self.last_frame.send_replace(time::Instant::now());
                     if let Some(frame) = frame {
                         return Ok(frame);
                     }
@@ -299,18 +302,19 @@ where
             info.token_bucket_bytes_burst(),
         );
 
+        let last_frame = fr.last_frame.clone();
         Ok(Self {
             read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
             rate_limiter: std::sync::Mutex::new(rate_limiter),
             local_addr,
             pending_pings: std::sync::Mutex::new(HashMap::new()),
-            last_frame: watch::Sender::new(time::Instant::now()),
+            last_frame,
         })
     }
 
-    /// When the last frame of any type arrived, KeepAlive included. It follows the client while
-    /// frames are read and keeps the last value once the client is dropped (Go
+    /// When the last frame of any type arrived, KeepAlive and unknown types included. It follows the
+    /// client while frames are read and keeps the last value once the client is dropped (Go
     /// `health.Tracker.NoteDERPRegionReceivedFrame`, `wgengine/magicsock/derp.go:602-605`).
     pub fn last_frame(&self) -> watch::Receiver<time::Instant> {
         self.last_frame.subscribe()
@@ -454,7 +458,6 @@ where
     pub async fn recv_event(&self) -> Result<RecvEvent, Error> {
         loop {
             let frame = self.read_conn.lock().await.next_frame().await?;
-            self.last_frame.send_replace(time::Instant::now());
             let frame = frame.get();
 
             match frame.header.typ {
@@ -723,14 +726,16 @@ mod tests {
     fn client_pair() -> (Client<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (read_conn, write_conn) = tokio::io::split(client_io);
+        let read_conn = Reader::new(FramedRead::new(read_conn, frame::Codec));
+        let last_frame = read_conn.last_frame.clone();
         let client = Client {
-            read_conn: Mutex::new(Reader::new(FramedRead::new(read_conn, frame::Codec))),
+            read_conn: Mutex::new(read_conn),
             write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
             // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
             rate_limiter: std::sync::Mutex::new(None),
             local_addr: None,
             pending_pings: std::sync::Mutex::new(HashMap::new()),
-            last_frame: watch::Sender::new(time::Instant::now()),
+            last_frame,
         };
         (client, server_io)
     }
@@ -775,15 +780,23 @@ mod tests {
             .unwrap();
     }
 
-    /// A KeepAlive is handled inside the client, yet it still counts as a sign of life.
+    /// A KeepAlive or an unknown frame is handled inside the client, yet it is a sign of life.
     #[tokio::test(start_paused = true)]
     #[allow(deprecated)]
-    async fn a_keepalive_moves_the_last_frame_time() {
-        let client = client_fed(&[(FrameType::KeepAlive, &[])]).await;
+    async fn a_frame_the_client_handles_moves_the_last_frame_time() {
+        moves_the_last_frame_time(client_fed(&[(FrameType::KeepAlive, &[])]).await).await;
+
+        let (client, mut server) = client_pair();
+        server.write_all(&[0x7f, 0, 0, 0, 0]).await.unwrap();
+        drop(server);
+        moves_the_last_frame_time(client).await;
+    }
+
+    async fn moves_the_last_frame_time(client: Client<tokio::io::DuplexStream>) {
         let last = client.last_frame();
         let connected = *last.borrow();
         time::advance(Duration::from_secs(60)).await;
-        // The stream ends after the KeepAlive.
+        // The stream ends after the frame.
         assert!(client.recv_event().await.is_err());
         assert_eq!(*last.borrow() - connected, Duration::from_secs(60));
         let heard = *last.borrow();

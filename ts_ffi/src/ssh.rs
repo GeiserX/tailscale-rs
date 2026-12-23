@@ -83,7 +83,10 @@ pub unsafe extern "C" fn ts_listen_ssh(
     })
 }
 
-/// Stop an SSH server, end its sessions and free its handle. Passing `NULL` is a no-op.
+/// Stop an SSH server and free its handle. Passing `NULL` is a no-op.
+///
+/// The server takes no connection after this returns, and its port is free. Its sessions are told to
+/// end, but the call does not wait for them: a shell can still run for a moment.
 ///
 /// Every handle [`ts_listen_ssh`] returned is owned by the caller and must be closed exactly once,
 /// from any thread, before or after [`ts_deinit`](crate::ts_deinit) of its device. The handle must

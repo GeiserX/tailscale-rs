@@ -102,4 +102,26 @@ defmodule Tailscale.SocketTest do
     Process.exit(caller, :kill)
     assert closes?(connection, 5_000)
   end
+
+  test "a socket keeps its device running" do
+    test = self()
+
+    # Only this process has the socket, and only the socket has the device.
+    holder =
+      waiting(fn ->
+        {dev, control} = offline_device()
+        :ok = :gen_tcp.controlling_process(control, test)
+        send(test, control)
+        {:ok, sock} = Udp.bind(dev, {0, 0, 0, 0}, 5353)
+        :erlang.garbage_collect()
+        Udp.recv(sock)
+      end)
+
+    assert_receive control, @limit
+    {:ok, connection} = :gen_tcp.accept(control, @limit)
+    refute closes?(connection, 2_000)
+
+    Process.exit(holder, :kill)
+    assert closes?(connection, 5_000)
+  end
 end

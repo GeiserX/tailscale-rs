@@ -22,7 +22,7 @@ const RECV_CHUNK: usize = 16 * 1024;
 pub(crate) struct FunnelListener {
     incoming: Subscription<mpsc::Receiver<FunnelAccepted>, ()>,
     /// Keeps the device running while the program holds only the listener.
-    _device: ResourceArc<Device>,
+    device: ResourceArc<Device>,
 }
 
 impl FunnelListener {
@@ -32,7 +32,7 @@ impl FunnelListener {
     ) -> Self {
         Self {
             incoming: Subscription::new(incoming, ()),
-            _device: device,
+            device,
         }
     }
 }
@@ -60,16 +60,19 @@ pub(crate) struct FunnelStream {
     src: String,
     io: Arc<Halves<Box<dyn AsyncReadWrite>>>,
     received: Inbound<Bytes>,
+    /// Keeps the device running while the program holds only the stream.
+    _device: ResourceArc<Device>,
 }
 
 impl FunnelStream {
-    fn new(accepted: FunnelAccepted) -> Self {
+    fn new(accepted: FunnelAccepted, device: ResourceArc<Device>) -> Self {
         let io = Arc::new(Halves::new(accepted.stream));
         Self {
             target: accepted.target,
             src: accepted.src,
             received: receiving(&io),
             io,
+            _device: device,
         }
     }
 }
@@ -129,7 +132,8 @@ fn funnel_accept_take(env: rustler::Env<'_>, listener: ResourceArc<FunnelListene
     let accepted = listener.incoming.take();
     let accepted = accepted.map(|it| it.map_err(|_| "the funnel listener is closed".into()));
     received_to_erl(env, accepted, |accepted| {
-        (atoms::ok(), ResourceArc::new(FunnelStream::new(accepted))).encode(env)
+        let stream = FunnelStream::new(accepted, listener.device.clone());
+        (atoms::ok(), ResourceArc::new(stream)).encode(env)
     })
 }
 

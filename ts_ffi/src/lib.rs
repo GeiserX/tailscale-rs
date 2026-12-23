@@ -278,6 +278,7 @@ pub extern "C" fn ts_deinit(dev: Box<device>) {
         for server in ssh.into_inner().unwrap_or_else(|e| e.into_inner()) {
             server.abort();
         }
+        let deadline = tokio::time::Instant::now() + DEINIT_SHUTDOWN_TIMEOUT;
         let shutdown = async move {
             // A stopped SSH server lets go of the device once the runtime has dropped its tasks.
             let reclaim = async {
@@ -289,8 +290,11 @@ pub extern "C" fn ts_deinit(dev: Box<device>) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             };
-            match tokio::time::timeout(DEINIT_SHUTDOWN_TIMEOUT, reclaim).await {
-                Ok(dev) => dev.shutdown(Some(DEINIT_SHUTDOWN_TIMEOUT)).await,
+            match tokio::time::timeout_at(deadline, reclaim).await {
+                Ok(dev) => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    dev.shutdown(Some(left)).await
+                }
                 Err(_) => {
                     tracing::error!("ts_deinit: an SSH session still uses the device");
                     false

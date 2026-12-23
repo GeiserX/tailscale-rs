@@ -11,14 +11,17 @@ use crate::{
 pub struct UdpSocket {
     inner: Arc<tailscale::netstack::UdpSocket>,
     received: Inbound<(SocketAddr, Bytes)>,
+    /// Keeps the device running while the program holds only the socket.
+    _device: ResourceArc<Device>,
 }
 
 impl UdpSocket {
-    fn new(inner: tailscale::netstack::UdpSocket) -> Self {
+    fn new(inner: tailscale::netstack::UdpSocket, device: ResourceArc<Device>) -> Self {
         let inner = Arc::new(inner);
         Self {
             received: receiving(&inner),
             inner,
+            _device: device,
         }
     }
 }
@@ -41,14 +44,13 @@ impl rustler::Resource for UdpSocket {}
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn udp_bind(env: rustler::Env, dev: ResourceArc<Device>, ip: Term, port: u16) -> impl Encoder {
-    let dev = dev.inner.clone();
     let ip = IpOrSelf::new(ip);
 
     let sock = TOKIO_RUNTIME.block_on(async move {
-        let addr = ip.ok_or("invalid ip addr")?.resolve(&dev).await?;
-        let sock = dev.udp_bind((addr, port).into()).await?;
+        let addr = ip.ok_or("invalid ip addr")?.resolve(&dev.inner).await?;
+        let sock = dev.inner.udp_bind((addr, port).into()).await?;
 
-        ok_arc(UdpSocket::new(sock))
+        ok_arc(UdpSocket::new(sock, dev))
     });
 
     erl_result(env, sock)

@@ -11,7 +11,7 @@ pub(crate) struct TcpListener {
     inner: Arc<tailscale::netstack::TcpListener>,
     accepted: Inbound<tailscale::netstack::TcpStream>,
     /// Keeps the device running while the program holds only the listener.
-    _device: ResourceArc<crate::Device>,
+    device: ResourceArc<crate::Device>,
 }
 
 impl TcpListener {
@@ -23,7 +23,7 @@ impl TcpListener {
         Self {
             accepted: accepting(&inner),
             inner,
-            _device: device,
+            device,
         }
     }
 }
@@ -31,14 +31,17 @@ impl TcpListener {
 pub(crate) struct TcpStream {
     inner: Arc<tailscale::netstack::TcpStream>,
     received: Inbound<Bytes>,
+    /// Keeps the device running while the program holds only the stream.
+    _device: ResourceArc<crate::Device>,
 }
 
 impl TcpStream {
-    fn new(inner: tailscale::netstack::TcpStream) -> Self {
+    fn new(inner: tailscale::netstack::TcpStream, device: ResourceArc<crate::Device>) -> Self {
         let inner = Arc::new(inner);
         Self {
             received: receiving(&inner),
             inner,
+            _device: device,
         }
     }
 }
@@ -99,13 +102,12 @@ fn tcp_connect(
     port: u16,
 ) -> impl Encoder {
     let addr = ip_from_erl(addr);
-    let dev = dev.inner.clone();
 
     let sock = TOKIO_RUNTIME.block_on(async move {
         let addr = addr.ok_or("invalid ip addr")?;
-        let sock = dev.tcp_connect((addr, port).into()).await?;
+        let sock = dev.inner.tcp_connect((addr, port).into()).await?;
 
-        ok_arc(TcpStream::new(sock))
+        ok_arc(TcpStream::new(sock, dev))
     });
 
     erl_result(env, sock)
@@ -118,13 +120,12 @@ fn tcp_connect_by_name(
     name: &str,
     port: u16,
 ) -> impl Encoder {
-    let dev = dev.inner.clone();
     let name = name.to_owned();
 
     let sock = TOKIO_RUNTIME.block_on(async move {
-        let sock = dev.connect_by_name(&name, port).await?;
+        let sock = dev.inner.connect_by_name(&name, port).await?;
 
-        ok_arc(TcpStream::new(sock))
+        ok_arc(TcpStream::new(sock, dev))
     });
 
     erl_result(env, sock)
@@ -133,7 +134,8 @@ fn tcp_connect_by_name(
 #[rustler::nif]
 fn tcp_accept_take(env: rustler::Env<'_>, listener: ResourceArc<TcpListener>) -> Term<'_> {
     received_to_erl(env, listener.accepted.receive(), |stream| {
-        (atoms::ok(), ResourceArc::new(TcpStream::new(stream))).encode(env)
+        let stream = TcpStream::new(stream, listener.device.clone());
+        (atoms::ok(), ResourceArc::new(stream)).encode(env)
     })
 }
 

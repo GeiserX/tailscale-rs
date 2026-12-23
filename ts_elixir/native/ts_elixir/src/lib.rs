@@ -27,7 +27,6 @@ use funnel::{FunnelListener, FunnelStream};
 use server::{LocalClientResource, ServerResource};
 use tcp::{TcpListener, TcpStream};
 use udp::UdpSocket;
-use wait::Wait;
 
 use crate::config::Keystate;
 
