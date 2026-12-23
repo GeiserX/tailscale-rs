@@ -114,8 +114,9 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
 - **Only for peers.** Programs on this machine do not reach these listeners at the node's own
   address, because the kernel keeps local connections. This includes Serve, which Go also offers to
   local programs. The program cannot dial the node's own address either.
-- **No large UDP datagrams.** A datagram that is larger than the MTU arrives in fragments, and
-  fragments go to the kernel.
+- **No fragments.** A packet that a peer sends in fragments, such as a UDP datagram that is larger
+  than the MTU, does not arrive at a socket of the program. The node drops it. It does not reach a
+  program of the host on the same port either.
 - **The PeerAPI, for peers only.** With `peerapi_port` set, peers reach the node's PeerAPI for
   Taildrop, exit-node DNS and Funnel. It has no socket on the host, so nothing on the physical network
   reaches it. The packet filter must allow the port, as in netstack mode. A program of the host that

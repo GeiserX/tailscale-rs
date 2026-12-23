@@ -7859,6 +7859,135 @@ mod tests {
         );
     }
 
+    /// A real kernel puts fragments together for a program of the host. For the port of a socket of
+    /// this process it gets no first fragment, and does nothing with the others.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root"]
+    async fn root_the_kernel_puts_no_packet_for_a_socket_together() {
+        use netstack::netcore::{Endpoint, EndpointChange};
+        use tokio::{net::UdpSocket, sync::mpsc::unbounded_channel, time::timeout};
+        use ts_test_util::sh;
+
+        if !ts_test_util::in_new_netns(
+            "tun_actor::tests::root_the_kernel_puts_no_packet_for_a_socket_together",
+        ) {
+            return;
+        }
+        let config = super::TunDeviceConfig {
+            name: "tsrs-fragments".to_owned(),
+            mtu: 1280.try_into().unwrap(),
+            prefix: "100.64.0.1/32".parse().unwrap(),
+        };
+        let device = Arc::new(super::AsyncTunTransport::new(&config).unwrap());
+        for command in [
+            "ip link set lo up",
+            "ip link set tsrs-fragments up",
+            "ip route replace 100.64.0.0/10 dev tsrs-fragments",
+            "ip addr add fd7a:115c:a1e0::1/128 dev tsrs-fragments nodad",
+            "ip route replace fd7a:115c:a1e0::/48 dev tsrs-fragments",
+        ] {
+            sh(command);
+        }
+        // The kernel takes packets to a new IPv6 address a moment after the command returns.
+        while !sh("ip -6 route show table local").contains("fd7a:115c:a1e0::1 ") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        /// A datagram to `dst`, as one IPv6 fragment or as two fragments.
+        fn fragments(dst: SocketAddr, payload: &[u8], whole: bool) -> Vec<Vec<u8>> {
+            use etherparse::{IpFragOffset, Ipv4Header, Ipv6Header, UdpHeader};
+
+            let mut datagram = Vec::new();
+            let mut parts = Vec::new();
+            let (udp, protocol) = (etherparse::ip_number::UDP, etherparse::ip_number::IPV6_FRAG);
+            let split = if whole { 8 + payload.len() } else { 80 };
+            let id = dst.port() + u16::from(whole) * 2;
+            match dst.ip() {
+                IpAddr::V4(own) => {
+                    let mut ip =
+                        Ipv4Header::new(0, 64, udp, [100, 64, 0, 2], own.octets()).unwrap();
+                    let header =
+                        UdpHeader::with_ipv4_checksum(4000, dst.port(), &ip, payload).unwrap();
+                    header.write(&mut datagram).unwrap();
+                    datagram.extend_from_slice(payload);
+                    for (n, body) in datagram.chunks(split).enumerate() {
+                        ip.set_payload_len(body.len()).unwrap();
+                        (ip.identification, ip.more_fragments) = (id, n < 2);
+                        ip.dont_fragment = false;
+                        ip.fragment_offset = IpFragOffset::try_new(n as u16 * 10).unwrap();
+                        ip.header_checksum = ip.calc_header_checksum();
+                        let mut part = Vec::new();
+                        ip.write(&mut part).unwrap();
+                        part.extend_from_slice(body);
+                        parts.push(part);
+                    }
+                }
+                IpAddr::V6(own) => {
+                    let peer: Ipv6Addr = "fd7a:115c:a1e0::2".parse().unwrap();
+                    let mut ip = Ipv6Header {
+                        next_header: protocol,
+                        hop_limit: 64,
+                        source: peer.octets(),
+                        destination: own.octets(),
+                        ..Default::default()
+                    };
+                    let header =
+                        UdpHeader::with_ipv6_checksum(4000, dst.port(), &ip, payload).unwrap();
+                    header.write(&mut datagram).unwrap();
+                    datagram.extend_from_slice(payload);
+                    for (n, body) in datagram.chunks(split).enumerate() {
+                        ip.payload_length = 8 + body.len() as u16;
+                        let more = !whole && n < 2;
+                        let mut part = Vec::new();
+                        ip.write(&mut part).unwrap();
+                        // By hand: `etherparse` puts the offset and the flag in the wrong bits.
+                        part.extend([udp.0, 0]);
+                        part.extend(((n as u16 * 80) | u16::from(more)).to_be_bytes());
+                        part.extend(u32::from(id).to_be_bytes());
+                        part.extend_from_slice(body);
+                        parts.push(part);
+                    }
+                }
+            }
+            parts
+        }
+
+        let owns = ["100.64.0.1", "fd7a:115c:a1e0::1"].map(|ip| ip.parse::<IpAddr>().unwrap());
+        let endpoints = crate::tun_endpoints::TunEndpoints::default();
+        endpoints.set_addresses(owns.to_vec());
+        let socket = Endpoint::Udp {
+            addr: None,
+            port: 80,
+        };
+        endpoints.change(socket, EndpointChange::Opened);
+        let (queue, _sockets) = unbounded_channel();
+        let (dataplane, down) = unbounded_channel();
+        let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
+        let pump = tokio::spawn(super::down_pump(device, down, to_netstack, [0; 32].into()));
+
+        for (own, whole) in [(owns[0], false), (owns[1], false), (owns[1], true)] {
+            let hidden = UdpSocket::bind((own, 80)).await.unwrap();
+            let open = UdpSocket::bind((own, 81)).await.unwrap();
+            let payload = [5; 160];
+            for port in [80, 81] {
+                let parts = fragments((own, port).into(), &payload, whole);
+                assert_eq!(parts.len(), if whole { 1 } else { 3 });
+                let parts = parts.into_iter().map(Into::into).collect();
+                dataplane.send(parts).unwrap();
+            }
+            let mut buf = [0; 200];
+            // The second datagram arrives, so the kernel is done with the first one.
+            let got = timeout(std::time::Duration::from_secs(5), open.recv(&mut buf)).await;
+            let len = got.expect("the kernel puts it together").unwrap();
+            assert_eq!(buf[..len], payload);
+            let none = hidden.try_recv(&mut buf);
+            assert!(none.is_err(), "{own} {whole}: {none:?}");
+        }
+        drop(dataplane);
+        pump.await.unwrap();
+    }
+
     /// A DNS response too large for an IPv4 UDP packet (more than 65,507 bytes) is answered with a
     /// short response instead: the same ID and question, `TC` set and no records, in a valid
     /// IPv4+UDP packet, so the stub resolver retries over TCP. Setting `TC` alone would leave the
