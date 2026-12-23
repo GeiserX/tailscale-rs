@@ -210,6 +210,8 @@ impl<E: Events, D> Subscription<E, D> {
     /// [`ready`](Self::ready) tells when to try again. Never waits.
     pub(crate) fn take(&self) -> Option<Result<E::Event, WatchError>> {
         if *self.queue.closed.borrow() {
+            // A wait that was abandoned after the close left them.
+            self.clear();
             return Some(Err(WatchError::Closed));
         }
         let mut inner = self.queue.inner.try_lock().ok()?;
@@ -262,11 +264,15 @@ impl<E: Events, D> Subscription<E, D> {
     /// End the watch and every wait on it, and let go of the device.
     pub(crate) fn close(&self) {
         self.queue.closed.send_replace(true);
-        // A wait that holds the lock clears it itself.
+        self.clear();
+        drop(lock(&self.device).take());
+    }
+
+    /// Drop the events of a closed watch. A wait that holds the lock does it itself.
+    fn clear(&self) {
         if let Ok(mut inner) = self.queue.inner.try_lock() {
             inner.clear();
         }
-        drop(lock(&self.device).take());
     }
 }
 
@@ -448,6 +454,15 @@ pub(crate) mod tests {
         watch.ready().await;
         watch.close();
         assert_eq!(watch.take(), Some(Err(WatchError::Closed)));
+
+        // A wait that is abandoned before it sees the close.
+        let (tx, watch, _device) = subscription();
+        let mut wait = Box::pin(watch.ready());
+        assert!(is_pending(wait.as_mut()));
+        watch.close();
+        drop(wait);
+        assert_eq!(watch.take(), Some(Err(WatchError::Closed)));
+        assert!(tx.is_closed(), "the next call dropped the source");
     }
 
     fn ip(last: u8) -> Ipv4Addr {

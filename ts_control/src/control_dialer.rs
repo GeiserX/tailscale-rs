@@ -328,6 +328,9 @@ impl ControlDialer {
 
     /// Race every candidate of the plan through [`complete_connection`], falling back to
     /// the configured hostname only when no candidate succeeds.
+    ///
+    /// Without the key of the control server it dials nobody: it asks `url` for the key first, and an
+    /// error there is the result. The caller tries again.
     #[tracing::instrument(skip_all, fields(control_url = %crate::origin(url)))]
     pub async fn full_connect_next(
         &mut self,

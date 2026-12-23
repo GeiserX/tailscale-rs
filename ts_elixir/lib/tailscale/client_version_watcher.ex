@@ -32,7 +32,8 @@ defmodule Tailscale.ClientVersionWatcher do
 
   Only the newest version is kept: when several arrive between two calls, the next call gives the last
   one. Several processes can wait at once, and each version goes to one of them. A process that times
-  out or is killed while it waits loses none. A call holds no thread of the VM while it waits.
+  out or is killed while it waits loses none: a version that came for it is what the next call gives,
+  also when a newer one has come since. A call holds no thread of the VM while it waits.
   """
   @spec next(t(), integer()) ::
           {:ok, Tailscale.ClientVersion.t()} | :timeout | :closed | {:error, any()}

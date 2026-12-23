@@ -154,15 +154,16 @@ fn funnel_close_listener(listener: ResourceArc<FunnelListener>) -> rustler::Atom
     atoms::ok()
 }
 
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 fn funnel_send_start(
     env: rustler::Env<'_>,
     stream: ResourceArc<FunnelStream>,
     msg: Term<'_>,
     reference: Term<'_>,
 ) -> NifResult<ResourceArc<Call>> {
-    let (io, msg) = (Arc::clone(&stream.io), outgoing(msg)?);
-    let sent = async move { io.send(&msg.0).await };
+    let msg = outgoing(msg)?;
+    // The stream's own resource, because it keeps the device running until the send ends.
+    let sent = async move { stream.io.send(&msg.0).await };
     Ok(Call::start(env, reference, sent, |env, n| n.encode(env)))
 }
 
@@ -188,8 +189,7 @@ fn funnel_close_start(
     stream: ResourceArc<FunnelStream>,
     reference: Term<'_>,
 ) -> ResourceArc<Call> {
-    let io = Arc::clone(&stream.io);
-    let closed = async move { io.close().await };
+    let closed = async move { stream.io.close().await };
     Call::start(env, reference, closed, |env, ()| atoms::ok().encode(env))
 }
 
