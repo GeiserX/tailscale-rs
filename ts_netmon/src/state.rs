@@ -29,6 +29,8 @@ use crate::LinkAction;
 pub struct NetworkState {
     /// The default route's interface name, if there is a default route.
     default_route: Option<String>,
+    /// The IPv6 default route's interface name, where the platform reads it on its own.
+    default_route_v6: Option<String>,
     interfaces: BTreeMap<String, Interface>,
 }
 
@@ -103,6 +105,16 @@ impl NetworkState {
         }
     }
 
+    /// Add the name of the IPv6 default interface. It is also the default interface when there is
+    /// no other, and a change of it alone counts as a change of the default route.
+    pub fn with_v6_default_route(mut self, name: Option<String>) -> Self {
+        if self.default_route.is_none() {
+            self.default_route.clone_from(&name);
+        }
+        self.default_route_v6 = name;
+        self
+    }
+
     /// Record a row from the interface list, including interfaces with no IP address.
     /// Duplicate addresses and enumeration order do not affect equality.
     pub fn record(&mut self, name: &str, up: bool, running: bool, prefix: Option<(IpAddr, u8)>) {
@@ -167,6 +179,7 @@ impl NetworkState {
         if viable
             && (elapsed >= Duration::from_secs(600)
                 || self.default_route != old.default_route
+                || self.default_route_v6 != old.default_route_v6
                 || !self
                     .paths_with(allow_link_local_v4)
                     .eq(old.paths_with(allow_link_local_v4)))
@@ -217,6 +230,41 @@ mod tests {
         assert_eq!(
             new.change(&old, Duration::ZERO),
             Some(Minor { viable: true })
+        );
+    }
+
+    /// Sockets bind to the default interface of each address family, so a move of the IPv6 default
+    /// route alone needs new sockets, too.
+    #[test]
+    fn the_ipv6_default_route_counts_on_its_own() {
+        let state = |v4: Option<&str>, v6: Option<&str>| {
+            let mut s =
+                NetworkState::new(v4.map(Into::into)).with_v6_default_route(v6.map(Into::into));
+            s.record("en0", true, true, Some(("192.0.2.1".parse().unwrap(), 24)));
+            s.record(
+                "en1",
+                true,
+                true,
+                Some(("2001:db8::1".parse().unwrap(), 64)),
+            );
+            s
+        };
+        let change = |new: &NetworkState, old: &NetworkState| new.change(old, Duration::ZERO);
+        let both = state(Some("en0"), Some("en0"));
+        assert_eq!(change(&state(Some("en0"), Some("en0")), &both), None);
+        assert_eq!(change(&state(Some("en0"), Some("en1")), &both), Some(Major));
+        assert_eq!(change(&state(Some("en0"), None), &both), Some(Major));
+
+        // An IPv6-only host has a default interface.
+        let v6_only = state(None, Some("en1"));
+        assert_eq!(
+            v6_only.default_route_ips(),
+            ["2001:db8::1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(change(&v6_only, &state(None, None)), Some(Major));
+        assert_eq!(
+            change(&state(None, None), &v6_only),
+            Some(Minor { viable: false })
         );
     }
 

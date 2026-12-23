@@ -47,7 +47,7 @@ use windows_sys::{
 
 use super::{
     Adapter, DnsSettings, Families, Interface, OwnRoutes, Registry, RouteRow, Value, apply_dns,
-    apply_routes, next_hop,
+    apply_routes, next_hop, reachable_dns,
 };
 use crate::{HostDns, HostNet, HostNetError, HostRoutes};
 
@@ -131,7 +131,11 @@ impl HostNet for WindowsHostNet {
     }
 
     fn reachable_dns(&self, dns: &HostDns) -> HostDns {
-        dns.reachable(self.routes.has_v6_address())
+        let has_v6 = self.routes.has_v6_address();
+        match (&self.adapter, luid_of(&dns.if_name)) {
+            (Some(adapter), Ok(luid)) => reachable_dns(&Tun(luid), adapter.have, dns, has_v6),
+            _ => dns.reachable(has_v6),
+        }
     }
 
     fn teardown(&mut self) {

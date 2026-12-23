@@ -59,7 +59,8 @@ tested, but it has not run on a Windows host yet.
   `set_exit_node` and `set_accept_routes(true)` return an error and change nothing.
 - **DNS address families.** The node gives Windows `100.100.100.100` for IPv4, and also
   `fd7a:115c:a1e0::53` for IPv6 when the adapter has a tailnet IPv6 address and route. If no
-  reachable nameserver remains, it leaves the DNS settings alone and reports a health warning.
+  nameserver is reachable, or `100.100.100.100` is not, the node removes the DNS settings it made
+  before and reports a health warning.
 - **No DNS servers in the tailnet.** MagicDNS answers the names of the tailnet, but it cannot ask a
   DNS server that is reached through the tunnel. Such a query fails and never goes out over another
   interface.

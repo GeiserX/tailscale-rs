@@ -195,7 +195,7 @@ pub enum ErrorKind {
     RegistrationRefused,
 
     /// The caller reported the state of the network while the built-in monitor
-    /// (`Config::network_monitor`) reports it.
+    /// reports it. That one runs with `Config::network_monitor`, and always in TUN mode on Windows.
     NetworkMonitorActive,
 
     /// Another runtime held the configured profile directory's Tailnet-Lock chain

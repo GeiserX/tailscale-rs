@@ -129,7 +129,7 @@ protocol (e.g. `Listen` → `tcp_listen` + `listen_packet`).
 | `ListenTLS(network, addr)` :1361 | `listen_tls(...)` :1746 | **PRESENT** | Real cert issuance via ACME DNS-01 against a `set-dns`-capable control plane (feature `acme`). |
 | `RegisterFallbackTCPHandler(cb)` :1393 | `register_fallback_tcp_handler(cb) -> FallbackTcpHandle` :483 | **PRESENT** | |
 | `ListenFunnel(network, addr, opts…)` :1464 | `listen_funnel(...)` :1874 | **PARTIAL** | Client leg ships and fail-closes; the public ingress relay leg is Tailscale-operated (external-blocked, `tsr-am9.11`). |
-| `ListenService(name, mode)` :1825 | `listen_service(...)` :1940 | **PARTIAL** | It advertises the service, waits for control to assign the VIP, binds it, and withdraws the service when the listener is dropped (`ts_control/src/service.rs`). `ServiceMode` carries a port only: no TLS, PROXY-protocol or app-capability modes (2026-10-14 row R5). |
+| `ListenService(name, mode)` :1825 | `listen_service(...)` :1940 | **PARTIAL** | It advertises the service, waits for control to assign the VIP, binds it, and withdraws the service when its last listener is dropped (`ts_control/src/service.rs`). `ServiceMode` carries a port only: no TLS, PROXY-protocol or app-capability modes (2026-10-14 row R5). |
 | `GetRootPath() string` :2201 | — | **ABSENT** | No root path. See §5.4. |
 | `CapturePcap(ctx, file)` :2213 | `capture_pcap(writer)` :1172 (+ `stop_capture` :1196) | **PRESENT** | Rust streams to any `Write` sink and can stop; Go writes to a file until exit. |
 | `Sys() *tsd.System` :2237 | — | **ABSENT (by design)** | Typed accessors substitute. See §5.4. |
@@ -163,7 +163,7 @@ is deliberate (§5.5b). The most-used LocalClient surface:
 | `SuggestExitNode(ctx)` :1508 | `suggest_exit_node()` :952 | **PRESENT** (SUPERSET vs plain tsnet embedding) | |
 | `StreamDebugCapture` :1342 | `capture_pcap(writer)` :1172 | **PRESENT** | |
 | Taildrop `WaitingFiles`/`PushFile`/`FileTargets` :752–806 | `taildrop_waiting_files` :1054, `taildrop_open_file` :1069, `taildrop_delete_file` :1082, `send_file` :1108, `file_targets` :1149 | **PRESENT** | Full send/recv data path. |
-| `CheckUpdate` :1398, `CurrentDERPMap` :1061, `ProfileStatus` :1225, `SwitchProfile`/`DeleteProfile` :1267/1275, `BugReport` :601, `DisconnectControl` :1165, `GetServices` :1563, `DaemonMetrics`/`UserMetrics` :400/406 | `derp_map()` for `CurrentDERPMap`, `watch_client_version()` for `CheckUpdate`, `metrics()` :1375 for the metrics case; the rest — | **ABSENT** / **PARTIAL** | Multi-profile management, bug-report, and control-disconnect are not surfaced. `watch_client_version()` holds the version control offers this node. `metrics()` returns a Prometheus-text scrape. |
+| `CheckUpdate` :1398, `CurrentDERPMap` :1061, `ProfileStatus` :1225, `SwitchProfile`/`DeleteProfile` :1267/1275, `BugReport` :601, `DisconnectControl` :1165, `GetServices` :1563, `DaemonMetrics`/`UserMetrics` :400/406 | `derp_map()` for `CurrentDERPMap`, `watch_client_version()` for `CheckUpdate`, `metrics()` :1375 for the metrics case; the rest — | **ABSENT** / **PARTIAL** | Multi-profile management, bug-report, and control-disconnect are not surfaced. `watch_client_version()` holds the version control offers this node: `None` until control sends one, where Go answers that the running version is the latest. It does not look at the update-check preference. `metrics()` returns a Prometheus-text scrape. |
 
 ---
 
@@ -312,7 +312,8 @@ with the remaining API-surface gaps already tracked in `MIGRATION_STATUS.md` §3
 | Serve stored-state runtime + `ServeConfig` Go-wire-compat | PARTIAL (handlers ship; Go's `ipn.ServeConfig` wire shape since `50611ab`; deliberate refusals at `ts_control/src/serve/ipn.rs:386-394`) | `tsr-0xn` (closed) |
 | `ListenFunnel` public ingress relay leg | PARTIAL (external-blocked, Tailscale infra) | `tsr-am9.11` |
 | Multi-profile mgmt / `BugReport` / `DisconnectControl` | ABSENT | — |
-| ~~`CurrentDERPMap`~~ / ~~`CheckUpdate`~~ | PRESENT (`Device::derp_map`, `Device::watch_client_version`) | — |
+| ~~`CurrentDERPMap`~~ | PRESENT (`Device::derp_map`) | — |
+| `CheckUpdate` | PARTIAL (`Device::watch_client_version`: `None` before control sends a version, and it ignores the update-check preference) | — |
 
 ---
 

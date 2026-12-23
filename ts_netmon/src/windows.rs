@@ -113,7 +113,7 @@ mod sys {
                 },
                 Ndis::{IfOperStatusUp, NET_LUID_LH},
             },
-            Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET},
+            Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET},
         },
         core::GUID,
     };
@@ -275,7 +275,8 @@ mod sys {
         })
     }
 
-    /// Snapshot the current Windows network interfaces and non-Tailscale IPv4 default route.
+    /// Snapshot the current Windows network interfaces and non-Tailscale default route of each
+    /// address family.
     pub async fn snapshot() -> io::Result<NetworkState> {
         tokio::task::spawn_blocking(interfaces)
             .await
@@ -291,7 +292,11 @@ mod sys {
         oper_up: bool,
     }
 
-    fn iface_metric_v4(cache: &mut HashMap<u64, Option<u32>>, luid: NET_LUID_LH) -> Option<u32> {
+    fn iface_metric(
+        cache: &mut HashMap<u64, Option<u32>>,
+        family: ADDRESS_FAMILY,
+        luid: NET_LUID_LH,
+    ) -> Option<u32> {
         // SAFETY: `NET_LUID_LH.Value` is a plain u64 valid for any bit pattern.
         let key = unsafe { luid.Value };
         if let Some(&cached) = cache.get(&key) {
@@ -301,7 +306,7 @@ mod sys {
         // SAFETY: `row` is valid for both calls.
         let code = unsafe {
             InitializeIpInterfaceEntry(&mut row);
-            row.Family = AF_INET;
+            row.Family = family;
             row.InterfaceLuid = luid;
             GetIpInterfaceEntry(&mut row)
         };
@@ -340,8 +345,8 @@ mod sys {
             FreeMibTable(if_table.cast::<c_void>());
         }
 
-        let default_alias = default_route_alias(&by_luid)?;
-        let mut state = NetworkState::new(default_alias);
+        let mut state = NetworkState::new(default_route_alias(&by_luid, AF_INET)?)
+            .with_v6_default_route(default_route_alias(&by_luid, AF_INET6)?);
         for info in by_luid.values() {
             state.record(&info.alias, info.oper_up, info.oper_up, None);
         }
@@ -370,10 +375,13 @@ mod sys {
         Ok(state)
     }
 
-    fn default_route_alias(by_luid: &HashMap<u64, IfaceInfo>) -> io::Result<Option<String>> {
+    fn default_route_alias(
+        by_luid: &HashMap<u64, IfaceInfo>,
+        family: ADDRESS_FAMILY,
+    ) -> io::Result<Option<String>> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
         // SAFETY: `table` is a valid out-pointer.
-        match unsafe { GetIpForwardTable2(AF_INET, &mut table) } {
+        match unsafe { GetIpForwardTable2(family, &mut table) } {
             ERROR_NOT_FOUND => return Ok(None),
             NO_ERROR => {}
             code => return Err(win32_error(code)),
@@ -392,7 +400,8 @@ mod sys {
                 let Some(info) = by_luid.get(&row.InterfaceLuid.Value) else {
                     continue;
                 };
-                let Some(if_metric) = iface_metric_v4(&mut metric_cache, row.InterfaceLuid) else {
+                let Some(if_metric) = iface_metric(&mut metric_cache, family, row.InterfaceLuid)
+                else {
                     continue;
                 };
                 candidates.push((

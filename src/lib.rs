@@ -2205,8 +2205,8 @@ impl Device {
     /// `true` when a network is back, then [`rebind`](Self::rebind). Go does the same on each link
     /// change (`wgengine/userspace.go:1165-1235`).
     ///
-    /// Only one side reports. With [`Config::network_monitor`](crate::Config) on, that is the
-    /// built-in monitor: this call then changes nothing and fails with
+    /// Only one side reports. With [`Config::network_monitor`](crate::Config) on, and always in TUN
+    /// mode on Windows, that is the built-in monitor: this call then changes nothing and fails with
     /// [`InternalErrorKind::NetworkMonitorActive`]. It works in builds without the
     /// `network-monitor` feature.
     pub async fn set_network_up(&self, up: bool) -> Result<(), Error> {
