@@ -51,12 +51,43 @@ The following platforms and architectures are supported:
 ### Windows: TUN mode
 
 TUN mode on Windows needs administrator rights and `wintun.dll` next to the program. It sets the
-interface addresses, the routes and the DNS rules. This backend is type-checked and its decisions are
-tested, but it has not run on a Windows host yet.
+interface addresses, the routes and the DNS rules. CI tests these parts with a real adapter on a
+hosted Windows Server runner. A whole node with an exit node has not run on a Windows machine yet.
 
-- **No exit node and no subnet routes.** Exit nodes and accepted subnet routes are not supported in
-  TUN mode on Windows yet. A config with `exit_node` or `accept_routes = true` does not start, and
-  `set_exit_node` and `set_accept_routes(true)` return an error and change nothing.
+- **Exit node is routing only (no kill switch).** Do not rely on this exit node to hide your
+  address; it routes traffic but does not block what goes around it. Windows TUN mode installs
+  split-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`) and binds underlay sockets
+  to the physical default interface, but it does not install a Windows Filtering Platform firewall.
+  Traffic leaves outside the exit node in all of the following cases:
+  - Programs that bind directly to a physical adapter or its IP address, connections that were
+    already open before the exit node was selected, and incoming connections on a physical adapter.
+  - Broadcast, multicast and link-local traffic (`224.0.0.0/4`, `ff00::/8`, `fe80::/64`), whose
+    routes stay on the physical adapter. Windows can send hostnames and name lookups to the local
+    network this way (LLMNR, mDNS, NetBIOS).
+  - Any route on a physical adapter that is more specific than `/1` (static routes, a company VPN,
+    DHCP option 121 routes), another VPN that installs equal `/1` routes, or another program that
+    deletes our `/1` routes (until the next apply).
+  - Before the first network map arrives, while the node key is expired, and after the node stops,
+    logs out, or crashes. After a crash with an exit node active, the root NRPT rule stays in the
+    registry until the node starts again (or `clean_up_dns` runs); to remove it manually in an
+    elevated PowerShell, run
+    `Get-DnsClientNrptRule | Where-Object { $_.Namespace -eq '.' } | Remove-DnsClientNrptRule -Force`.
+  - For a short window after a network change, traffic to the new local network goes direct until
+    the routes are re-applied.
+  - Any LAN subnet whose route Windows refuses when LAN access is off. Hyper-V and WSL2 virtual
+    adapters (MAC prefix `00:15:5d`) are kept local intentionally so host-to-WSL2 traffic keeps
+    working; inside a Windows guest running on Hyper-V, the guest's primary NIC can also carry
+    `00:15:5d`, leaving its local network direct (the same as Go).
+  - On a network with no default gateway, selecting a LAN peer as an exit node with LAN access off
+    can briefly loop WireGuard packets for that peer into the TUN (for about 12 seconds, until
+    direct-path trust lapses), after which no underlay path exists until LAN access is enabled; Go
+    has the same limit for this loop.
+- **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
+  switching an exit node is refused. If IPv6 is disabled on the TUN adapter while another adapter
+  routes public IPv6, starting or selecting an exit node is refused; if no other adapter routes
+  public IPv6, IPv4 exit routes install cleanly without a warning; if IPv6 is turned off while an
+  exit node is already active (including across a key expiry and renewal), IPv4 exit routes stay
+  installed and router health warns that host IPv6 leaves outside the exit node.
 - **DNS address families.** The node gives Windows `100.100.100.100` for IPv4, and also
   `fd7a:115c:a1e0::53` for IPv6 when the adapter has a tailnet IPv6 address and route. If no
   nameserver is reachable, or `100.100.100.100` is not, the node removes the DNS settings it made

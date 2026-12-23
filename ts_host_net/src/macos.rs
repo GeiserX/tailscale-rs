@@ -987,6 +987,17 @@ impl HostNet for MacOsHostNet {
         self.dns_in_reach(dns)
     }
 
+    fn has_exit_routes(&self) -> bool {
+        let routes = self.installed_routes.installed();
+        let has_v4 = crate::has_v4_exit_routes(routes);
+        let has_v6_addr = self
+            .address
+            .installed()
+            .iter()
+            .any(|net| matches!(net, IpNet::V6(_)));
+        has_v4 && (!has_v6_addr || crate::has_v6_exit_routes(routes))
+    }
+
     fn teardown(&mut self) {
         self.teardown_routes_with(run_route, run_ifconfig);
         if let Err(e) = self.stop_dns_with(run_scutil) {

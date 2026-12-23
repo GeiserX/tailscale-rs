@@ -228,6 +228,11 @@ pub enum HostNetError {
     /// Linux installed the routes but could not configure netfilter. The next apply retries it.
     #[error("netfilter configuration failed: {0}")]
     Firewall(String),
+    /// The working family's routes are in place, but another IP family is disabled on the adapter
+    /// (for example, IPv6 was disabled while an exit node is active). Permanent until the adapter
+    /// changes, so the runtime records it in router health without retrying on a timer.
+    #[error("{0}")]
+    PartialFamily(String),
     /// A DNS programming command failed.
     #[error("dns program command failed: {0}")]
     Dns(String),
@@ -244,8 +249,19 @@ impl HostNetError {
     pub fn routes_in_place(&self) -> bool {
         matches!(
             self,
-            Self::RouteCleanup(_) | Self::Address(_) | Self::Firewall(_)
+            Self::RouteCleanup(_)
+                | Self::Address(_)
+                | Self::Firewall(_)
+                | Self::PartialFamily(_)
         )
+    }
+
+    /// Whether the runtime should schedule retries for this error.
+    ///
+    /// [`PartialFamily`](Self::PartialFamily) is a permanent warning until the OS adapter
+    /// configuration changes, so retrying on a timer would only re-program the same routes.
+    pub fn should_retry(&self) -> bool {
+        !matches!(self, Self::PartialFamily(_))
     }
 }
 
@@ -295,6 +311,37 @@ pub trait HostNet: Send + Sync {
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.
     fn teardown(&mut self);
+
+    /// Whether the host currently has exit-node default routes installed on the TUN interface.
+    ///
+    /// Queried after a failed [`apply_routes`](Self::apply_routes) during an exit-node switch: an
+    /// unrelated refused subnet route leaves existing exit routes in place, whereas a lost address
+    /// family (such as IPv4 disabled on the Windows TUN adapter) removes them.
+    fn has_exit_routes(&self) -> bool {
+        false
+    }
+}
+
+/// Whether `nets` contains a complete IPv4 exit route (`0.0.0.0/0` or both `0.0.0.0/1` and
+/// `128.0.0.0/1`).
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+pub(crate) fn has_v4_exit_routes(nets: &[IpNet]) -> bool {
+    let default_v4: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0));
+    let lo_v4: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 1));
+    let hi_v4: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(128, 0, 0, 0), 1));
+    nets.contains(&default_v4) || (nets.contains(&lo_v4) && nets.contains(&hi_v4))
+}
+
+/// Whether `nets` contains a complete IPv6 exit route (`::/0` or both `::/1` and `8000::/1`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn has_v6_exit_routes(nets: &[IpNet]) -> bool {
+    let default_v6: IpNet = IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 0));
+    let lo_v6: IpNet = IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 1));
+    let hi_v6: IpNet = IpNet::V6(Ipv6Net::new_assert(
+        Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0),
+        1,
+    ));
+    nets.contains(&default_v6) || (nets.contains(&lo_v6) && nets.contains(&hi_v6))
 }
 
 /// The tailnet's CGNAT range `100.64.0.0/10` (Go `tsaddr.CGNATRange`).
@@ -322,35 +369,83 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Microsoft Hyper-V / WSL2 virtual adapter MAC OUI (`00:15:5d`, Go `ipn/ipnlocal/local.go`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const HYPERV_MAC_PREFIX: [u8; 3] = [0x00, 0x15, 0x5d];
+
+/// Whether a hardware address belongs to a Hyper-V or WSL2 virtual switch adapter.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_hyperv_mac(mac: &[u8]) -> bool {
+    mac.len() >= 3 && mac[..3] == HYPERV_MAC_PREFIX
+}
+
 /// Enumerate the host's external (non-loopback, non-Tailscale) interface subnets so an exit-node
 /// host can either route them into the tunnel (`exit_node_allow_lan_access == false`) or keep them
 /// local (`exit_node_allow_lan_access == true`).
 ///
 /// Ports Go v1.106.0 `ipn/ipnlocal/local.go:3814-3866` (`internalAndExternalInterfaces` /
-/// `internalAndExternalInterfacesFrom`).
+/// `internalAndExternalInterfacesFrom`). On Windows, also skips Hyper-V / WSL2 virtual adapters
+/// (MAC prefix `00:15:5d`) so host-to-WSL2 traffic and WSL2 DNS stay local even when exit-node LAN
+/// access is disabled.
 pub fn external_lan_subnets(exclude_if_name: &str) -> Result<Vec<IpNet>, HostNetError> {
     let ifaces = if_addrs::get_if_addrs()
         .map_err(|e| HostNetError::Interfaces(format!("get_if_addrs failed: {e}")))?;
-    Ok(collect_external_lan_subnets(&ifaces, exclude_if_name))
+    #[cfg(windows)]
+    let extra_excluded = windows::hyperv_interface_names();
+    #[cfg(not(windows))]
+    let extra_excluded: Vec<String> = Vec::new();
+    Ok(collect_external_lan_subnets_excluding(
+        &ifaces,
+        exclude_if_name,
+        &extra_excluded,
+    ))
 }
 
 /// Pure core of [`external_lan_subnets`] over an already-enumerated interface list.
 ///
 /// Ports Go v1.106.0 `ipn/ipnlocal/local.go:3822-3866`:
 /// * Skips our own TUN (`exclude_if_name`), down interfaces, and loopback interfaces.
+/// * Skips any additional excluded interfaces (such as Hyper-V / WSL2 virtual adapters on Windows).
 /// * Skips Tailscale-assigned IPs (`100.64.0.0/10` minus `100.115.92.0/23`, and
 ///   `fd7a:115c:a1e0::/48`).
 /// * Skips single-IP host routes (`/32` v4, `/128` v6) and invalid `/0` prefixes.
 /// * Skips IPv6 link-local unicast (`fe80::/10`), which is zone-scoped per interface and must not
 ///   be hijacked into the TUN (would break NDP/RA).
 /// * Truncates host bits, sorts, and deduplicates so repeated applies are deterministic.
+#[cfg(test)]
 pub(crate) fn collect_external_lan_subnets(
     ifaces: &[if_addrs::Interface],
     exclude_if_name: &str,
 ) -> Vec<IpNet> {
+    collect_external_lan_subnets_excluding(ifaces, exclude_if_name, &[])
+}
+
+pub(crate) fn collect_external_lan_subnets_excluding(
+    ifaces: &[if_addrs::Interface],
+    exclude_if_name: &str,
+    extra_excluded: &[String],
+) -> Vec<IpNet> {
+    let is_extra_excluded = |iface: &if_addrs::Interface| {
+        extra_excluded.iter().any(|name| {
+            iface.name.eq_ignore_ascii_case(name) || {
+                #[cfg(windows)]
+                {
+                    iface.adapter_name.eq_ignore_ascii_case(name)
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            }
+        })
+    };
     let mut out = Vec::new();
     for iface in ifaces {
-        if iface.name == exclude_if_name || !iface.is_oper_up() || iface.is_loopback() {
+        if iface.name == exclude_if_name
+            || !iface.is_oper_up()
+            || iface.is_loopback()
+            || is_extra_excluded(iface)
+        {
             continue;
         }
         match &iface.addr {
@@ -1128,5 +1223,23 @@ mod tests {
                 "2001:db8:1::/64".parse::<IpNet>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn hyperv_mac_and_extra_excluded_interfaces_stay_out_of_lan_subnets() {
+        assert!(is_hyperv_mac(&[0x00, 0x15, 0x5d, 0x01, 0x02, 0x03]));
+        assert!(!is_hyperv_mac(&[0x00, 0x15, 0x5e, 0x01, 0x02, 0x03]));
+        assert!(!is_hyperv_mac(&[0x00, 0x15]));
+
+        let ifaces = vec![
+            iface("Ethernet", "192.168.1.10", 24),
+            iface("vEthernet (WSL (Hyper-V firewall))", "172.24.0.1", 20),
+        ];
+        let subnets = collect_external_lan_subnets_excluding(
+            &ifaces,
+            "Tailscale",
+            &["vEthernet (WSL (Hyper-V firewall))".to_owned()],
+        );
+        assert_eq!(subnets, vec!["192.168.1.0/24".parse::<IpNet>().unwrap()]);
     }
 }

@@ -1773,6 +1773,10 @@ mod imp {
             self.firewall.mode()
         }
 
+        fn has_exit_routes(&self) -> bool {
+            crate::has_v4_exit_routes(self.installed_routes.installed())
+        }
+
         fn teardown(&mut self) {
             // Keep the namespace claimed until our rules are out, so that a new router cannot
             // put its own under the same names in between.

@@ -5,8 +5,9 @@
 //! decided here, on every platform, so the tests need no Windows. The [`sys`] module only passes it
 //! to the IP Helper API and the registry.
 //!
-//! Only tailnet addresses are routed ([`plan_routes`]): exit nodes and subnet routes are not
-//! supported in TUN mode on Windows yet.
+//! Underlay sockets bind to the non-Tailscale default interface via `ts_netns` (`IP_UNICAST_IF` /
+//! `IPV6_UNICAST_IF`), so subnet routes and exit-node default routes can be installed in the TUN
+//! without capturing the node's own encrypted traffic.
 //!
 //! A route is deleted only while its row is still the one Windows made of ours ([`RouteRow`]). If
 //! someone replaces it with an equal one, nothing tells the two apart, and that one is deleted.
@@ -28,13 +29,18 @@ use crate::{
 #[cfg(windows)]
 mod sys;
 #[cfg(windows)]
-pub(crate) use sys::{WindowsHostNet, clean_up_dns};
+pub(crate) use sys::{WindowsHostNet, clean_up_dns, hyperv_interface_names};
 
 /// The next hop of routes that are not on link (Go `tsaddr.TailscaleServiceIP`). Windows only needs
 /// one that is not the interface's own address; nothing is ever sent to it.
 const GATEWAY_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 /// As [`GATEWAY_V4`] (Go `tsaddr.TailscaleServiceIPv6`).
 const GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+/// Placeholder IPv6 source address installed when Windows needs IPv6 routes (such as an exit
+/// node's `::/0`) on an IPv4-only tailnet (Go v1.106.0 `net/tsaddr/tsaddr.go:108,130`
+/// `Tailscale4To6Placeholder` and `wgengine/router/osrouter/ifconfig_windows.go:366-376`).
+const PLACEHOLDER_V6: Ipv6Addr =
+    Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0xab12, 0x4843, 0xcd96, 0x6200, 0);
 
 /// The next hop of the route for `net` (Go `ifconfig_windows.go:290-307,370-388`).
 ///
@@ -57,42 +63,101 @@ struct Families {
     v6: bool,
 }
 
+/// Whether `net` is a public (routable global unicast or default) IPv6 destination that could
+/// carry host traffic outside the exit node when IPv6 is disabled on the TUN adapter.
+fn is_public_ipv6_route(net: IpNet) -> bool {
+    let IpNet::V6(v6) = net else {
+        return false;
+    };
+    if v6.prefix_len() == 0 {
+        return true;
+    }
+    let addr = v6.addr();
+    !addr.is_loopback()
+        && !addr.is_unspecified()
+        && !addr.is_multicast()
+        && !addr.is_unicast_link_local()
+        && !addr.is_unique_local()
+        && !is_tailscale_ip(IpAddr::V6(addr))
+}
+
 /// The addresses the interface must have, and the routes to install, for `routes` (Go
 /// `ifconfig_windows.go:308-411`). Leaves out what belongs to an IP version the adapter does not
 /// have, and the interface's own addresses: Windows routes those itself, and a route of ours would
 /// make them unreachable.
 ///
-/// Refuses any route that is not for tailnet addresses, and a node with no address left.
+/// When IPv6 routes (such as an exit node's `::/0`) are requested on an IPv4-only tailnet
+/// (`self_v6` is `None`), adds [`PLACEHOLDER_V6`] as a `/128` interface address so Windows still
+/// installs `::/0` instead of leaking IPv6 outside the exit node (Go `ifconfig_windows.go:366-376`).
+///
+/// When IPv6 is disabled on the TUN adapter while `::/0` is requested and IPv4 is usable:
+/// - If no other adapter routes public IPv6 (`!other_has_public_v6`), installs IPv4 exit routes
+///   cleanly with no warning.
+/// - If another adapter routes public IPv6 and exit routes are not already installed
+///   (`!already_has_exit`), refuses the exit node with instructions to enable IPv6 on the adapter.
+/// - If another adapter routes public IPv6 and exit routes are already installed
+///   (`already_has_exit`), keeps/installs the IPv4 exit routes and returns a permanent warning so
+///   host IPv4 stays captured while router health reports that IPv6 leaves outside the exit node.
 fn plan_routes(
     routes: &HostRoutes,
     have: Families,
-) -> Result<(Vec<IpNet>, HostRoutes), HostNetError> {
-    let v4 = routes.routed.iter().chain(&routes.lan_routes);
-    let v6 = routes.routed_v6.iter().chain(&routes.lan_routes_v6);
-    if let Some(net) = v4
-        .map(|net| IpNet::V4(*net))
-        .chain(v6.map(|net| IpNet::V6(*net)))
-        .find(|net| !is_tailscale_ip(net.network()) || !is_tailscale_ip(net.broadcast()))
-    {
-        return Err(HostNetError::Route(format!(
-            "exit nodes and subnet routes are not supported on Windows yet: {net}"
-        )));
-    }
+    other_has_public_v6: bool,
+    already_has_exit: bool,
+) -> Result<(Vec<IpNet>, HostRoutes, Option<String>), HostNetError> {
     let mut addresses = Vec::new();
     let mut plan = routes.clone();
+    let wants_v4_default = routes.routed.iter().any(|net| net.prefix_len() == 0);
     // An IPv6-only node has the unspecified address here.
     if have.v4 && !routes.self_v4.addr().is_unspecified() {
         addresses.push(IpNet::V4(routes.self_v4));
         plan.routed.retain(|net| *net != routes.self_v4);
+    } else if wants_v4_default {
+        return Err(HostNetError::Route(
+            "cannot install IPv4 exit-node default route (0.0.0.0/0): the adapter has no usable IPv4 address"
+                .to_owned(),
+        ));
     } else {
         plan.routed.clear();
+        plan.lan_routes.clear();
     }
     let self_v6 = routes.self_v6.filter(|net| !net.addr().is_unspecified());
+    let wants_v6_default = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    let mut partial_warning = None;
     if let Some(self_v6) = self_v6.filter(|_| have.v6) {
         addresses.push(IpNet::V6(self_v6));
         plan.routed_v6.retain(|net| *net != self_v6);
-    } else {
+    } else if addresses.is_empty() {
+        // The node has no real address that the adapter can take; never invent a placeholder as its
+        // sole address.
         plan.routed_v6.clear();
+        plan.lan_routes_v6.clear();
+    } else if have.v6 && wants_v6_default {
+        // Go ifconfig_windows.go:366-376: Windows requires an IPv6 interface address to install
+        // an exit node's ::/0 route on an IPv4-only tailnet so IPv6 does not leak outside the
+        // tunnel.
+        let placeholder = ipnet::Ipv6Net::new(PLACEHOLDER_V6, 128)
+            .expect("Tailscale4To6Placeholder/128 is a valid prefix");
+        addresses.push(IpNet::V6(placeholder));
+    } else {
+        if !have.v6 && wants_v6_default && other_has_public_v6 {
+            if !already_has_exit {
+                return Err(HostNetError::Route(
+                    "cannot install IPv6 exit-node default route (::/0): IPv6 is disabled on the \
+                     TUN adapter while another adapter routes public IPv6; enable Internet \
+                     Protocol Version 6 (TCP/IPv6) on the Tailscale adapter"
+                        .to_owned(),
+                ));
+            }
+            partial_warning = Some(
+                "IPv6 was disabled on the TUN adapter while the exit node is active; IPv4 exit \
+                 routes remain installed, but host IPv6 traffic leaves outside the exit node — \
+                 enable Internet Protocol Version 6 (TCP/IPv6) on the Tailscale adapter to \
+                 restore IPv6 capture (takes effect on the next network change or map update)"
+                    .to_owned(),
+            );
+        }
+        plan.routed_v6.clear();
+        plan.lan_routes_v6.clear();
     }
     if addresses.is_empty() {
         return Err(HostNetError::Route(format!(
@@ -100,7 +165,7 @@ fn plan_routes(
             have.v4, have.v6
         )));
     }
-    Ok((addresses, plan))
+    Ok((addresses, plan, partial_warning))
 }
 
 /// A route into the interface, with everything Windows keeps about it except its age and lifetimes,
@@ -207,12 +272,30 @@ struct OwnRoutes {
     rows: BTreeMap<IpNet, RouteRow>,
     /// Whether the TUN adapter currently has a tailnet IPv6 address installed by this node.
     has_v6_address: bool,
+    /// Whether exit routes were active right before a temporary withdrawal (e.g. key expiry), so
+    /// renewing the key while IPv6 is disabled on the TUN adapter restores IPv4/tailnet routes
+    /// with a warning rather than dropping the whole tailnet.
+    was_exit_active_before_withdrawal: bool,
 }
 
 impl OwnRoutes {
     /// Whether the adapter has a tailnet IPv6 address and can reach IPv6 MagicDNS.
     fn has_v6_address(&self) -> bool {
         self.has_v6_address
+    }
+
+    /// Whether IPv4 exit-node split-default routes are currently installed on the adapter.
+    fn has_exit_routes(&self) -> bool {
+        crate::has_v4_exit_routes(self.installed.installed())
+    }
+
+    /// Whether the live route table of `interface` currently contains complete IPv4 exit routes.
+    fn live_has_exit_routes(interface: &impl Interface) -> bool {
+        let Ok(rows) = interface.routes() else {
+            return false;
+        };
+        let nets: Vec<IpNet> = rows.into_iter().map(|row| row.net).collect();
+        crate::has_v4_exit_routes(&nets)
     }
     /// Bring this and `plan` in line with the routes the interface really has, as Go compares with
     /// the real ones on each change (`ifconfig_windows.go:798-837`, `syncRoutes`). A route of ours
@@ -267,6 +350,7 @@ impl OwnRoutes {
         self.installed
             .teardown(|_, net| Ok(delete_route(interface, rows, net)?));
         self.has_v6_address = false;
+        self.was_exit_active_before_withdrawal = false;
     }
 }
 
@@ -312,23 +396,69 @@ fn delete_route(
 }
 
 /// Program the addresses and routes of the interface. An error leaves both as they were, except
-/// [`HostNetError::RouteCleanup`], after which the new ones are in place.
+/// [`HostNetError::RouteCleanup`] and [`HostNetError::PartialFamily`], after which the new ones
+/// are in place.
 fn apply_routes(
     interface: &impl Interface,
     have: Families,
+    other_has_public_v6: bool,
     routes: &HostRoutes,
     own: &mut OwnRoutes,
 ) -> Result<(), HostNetError> {
-    let (addresses, plan) = plan_routes(routes, have)?;
+    let already_has_exit = own.has_exit_routes() || own.was_exit_active_before_withdrawal;
+    let (addresses, plan, partial_warning) =
+        match plan_routes(routes, have, other_has_public_v6, already_has_exit) {
+            Ok(planned) => planned,
+            Err(err) => {
+                // A plan that is clearing an exit node or withdrawing the tunnel (no default route
+                // requested) must still delete previously installed routes even when no usable address
+                // remains on the adapter.
+                let wants_default = routes.routed.iter().any(|net| net.prefix_len() == 0)
+                    || routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+                if !wants_default && !own.installed.installed().is_empty() {
+                    let is_withdrawal = routes.routed.is_empty() && routes.routed_v6.is_empty();
+                    if is_withdrawal {
+                        own.was_exit_active_before_withdrawal = already_has_exit;
+                    } else {
+                        own.was_exit_active_before_withdrawal = false;
+                    }
+                    let empty = HostRoutes {
+                        if_name: routes.if_name.clone(),
+                        ..Default::default()
+                    };
+                    let cleanup = own.apply(interface, empty);
+                    own.has_v6_address = false;
+                    cleanup?;
+                    if is_withdrawal {
+                        return Ok(());
+                    }
+                }
+                return Err(err);
+            }
+        };
     let done =
         sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))?;
     let result = own.apply(interface, plan);
     if matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
-        own.has_v6_address = addresses.iter().any(|net| matches!(net, IpNet::V6(_)));
+        // Keep the 4-to-6 placeholder out of `has_v6_address`, so IPv6 MagicDNS is only offered
+        // when the node actually has a tailnet IPv6 address.
+        own.has_v6_address = addresses
+            .iter()
+            .any(|net| matches!(net, IpNet::V6(v6) if v6.addr() != PLACEHOLDER_V6));
+        if routes.routed.is_empty() && routes.routed_v6.is_empty() {
+            // Temporary withdrawal (e.g. key expiry): remember if an exit node was active so
+            // key renewal restores IPv4/tailnet routes with a warning when IPv6 is off.
+            own.was_exit_active_before_withdrawal = already_has_exit;
+        } else {
+            own.was_exit_active_before_withdrawal = false;
+        }
     } else {
         undo_addresses(interface, &done);
     }
-    result
+    match (result, partial_warning) {
+        (Ok(()), Some(msg)) => Err(HostNetError::PartialFamily(msg)),
+        (res, _) => res,
+    }
 }
 
 /// Program the DNS settings of `adapter`. Drops IPv6 nameservers unless the adapter has a tailnet
