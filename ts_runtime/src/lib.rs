@@ -245,6 +245,8 @@ pub struct Runtime {
     /// Held by [`Runtime::set_hostname`] across its two updates, so concurrent calls leave control
     /// and [`advertise`](Self::advertise) with the same name.
     hostname_update: tokio::sync::Mutex<()>,
+    /// Keep the server port and Hostinfo.PeerRelay updates in the same order.
+    relay_port_update: tokio::sync::Mutex<()>,
     /// The most recent exit-node suggestion's stable id (Go `LocalBackend.lastSuggestedExitNode`),
     /// remembered across calls so [`Runtime::suggest_exit_node`] can apply *stickiness* — if the
     /// previously-suggested node is still an eligible candidate in the winning region it is kept, to
@@ -1058,6 +1060,7 @@ impl Runtime {
             advertise,
             advertise_apply,
             hostname_update: tokio::sync::Mutex::new(()),
+            relay_port_update: tokio::sync::Mutex::new(()),
             prev_suggestion: std::sync::Mutex::new(None),
             proxy_map: Default::default(),
             taildrop_reaper,
@@ -2669,6 +2672,7 @@ impl Runtime {
     /// Starts, restarts, or stops the local UDP relay server as needed and pushes the updated
     /// `Hostinfo.PeerRelay` flag to control (`ipn/ipnlocal/local.go:7102-7103`).
     pub async fn set_relay_server_port(&self, port: Option<u16>) -> Result<(), Error> {
+        let _ordered = self.relay_port_update.lock().await;
         apply_relay_server_port(&self.direct, &self.control, port).await
     }
 
@@ -6512,6 +6516,52 @@ mod tests {
             c2n.set_component_debug_logging("bogus", 60),
             Err("unknown component \"bogus\"".into())
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_relay_port_changes_leave_control_and_server_in_agreement() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .unwrap();
+
+        // Poll each setter up to its first wait. The status requests drain
+        // the direct mailbox without resuming either setter at control.
+        for (first, last) in [(Some(0), None), (None, Some(0))] {
+            let mut earlier = Box::pin(runtime.set_relay_server_port(first));
+            assert!(futures::poll!(&mut earlier).is_pending());
+            assert_eq!(
+                runtime.peer_relay_server_status().await.unwrap().udp_port,
+                first
+            );
+            let mut later = Box::pin(runtime.set_relay_server_port(last));
+            assert!(futures::poll!(&mut later).is_pending());
+            runtime.peer_relay_server_status().await.unwrap();
+
+            // Give the later caller the first chance to update control.
+            let (b, a) = tokio::join!(biased; later, earlier);
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(
+                runtime.peer_relay_server_status().await.unwrap().udp_port,
+                last
+            );
+            assert_eq!(
+                runtime
+                    .control
+                    .ask(control_runner::PeerRelayForTest)
+                    .await
+                    .unwrap(),
+                last.is_some()
+            );
+        }
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
