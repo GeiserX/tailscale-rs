@@ -149,17 +149,17 @@ struct Inner {
     state: Mutex<State>,
     /// Bumped on every change; every open poll then sends a new map response.
     changed: watch::Sender<u64>,
-    ssh_holds: mpsc::UnboundedSender<SshHold>,
+    holds: mpsc::UnboundedSender<Hold>,
 }
 
-/// An SSH check that waits for this server's decision: the node asked for the next action and has
-/// no answer yet.
-pub struct SshHold {
+/// A request that waits for this server's decision: the next action of an SSH check, or a web client
+/// login.
+pub struct Hold {
     /// The path and query the node asked for.
     pub target: String,
     /// The `Ts-Lb` header: the node key of the asking node.
-    pub node_key: String,
-    /// Takes the action, as JSON.
+    pub node_key: Option<String>,
+    /// Takes the answer, as JSON.
     pub answer: oneshot::Sender<Value>,
     /// Ends when the node drops the request.
     pub dropped: oneshot::Receiver<Infallible>,
@@ -169,7 +169,7 @@ pub struct SshHold {
 pub struct Control {
     pub url: url::Url,
     inner: Arc<Inner>,
-    held: tokio::sync::Mutex<mpsc::UnboundedReceiver<SshHold>>,
+    held: tokio::sync::Mutex<mpsc::UnboundedReceiver<Hold>>,
     _accept: JoinSet<()>,
 }
 
@@ -189,7 +189,7 @@ impl Control {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority = listener.local_addr().unwrap().to_string();
         let url = format!("http://{authority}");
-        let (ssh_holds, held) = mpsc::unbounded_channel();
+        let (holds, held) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
             authority,
             key: MachinePrivateKey::random(),
@@ -198,7 +198,7 @@ impl Control {
                 ..State::default()
             }),
             changed: watch::Sender::new(0),
-            ssh_holds,
+            holds,
         });
         let mut accept = JoinSet::new();
         let server = inner.clone();
@@ -244,8 +244,8 @@ impl Control {
         self.inner.change(|s| s.without_services = !on);
     }
 
-    /// The next SSH check a node holds.
-    pub async fn ssh_hold(&self) -> SshHold {
+    /// The next request that waits for a decision.
+    pub async fn hold(&self) -> Hold {
         self.held.lock().await.recv().await.unwrap()
     }
 
@@ -488,21 +488,24 @@ impl Inner {
         req: Request<Incoming>,
     ) -> Response<BoxBody<Bytes, Infallible>> {
         let path = req.uri().path_and_query().unwrap().to_string();
-        let is_get = req.method() == Method::GET;
-        if is_get && path.starts_with("/machine/ssh/action/") {
+        let is_ssh = req.method() == Method::GET && path.starts_with("/machine/ssh/action/");
+        if is_ssh || path.starts_with("/machine/webclient/") {
             let (answer, decision) = oneshot::channel();
             // Dropped with this future, which hyper does when the request is cancelled.
             let (_held, dropped) = oneshot::channel();
-            let hold = SshHold {
+            let hold = Hold {
                 target: path,
-                node_key: req.headers()["Ts-Lb"].to_str().unwrap().to_owned(),
+                node_key: req
+                    .headers()
+                    .get("Ts-Lb")
+                    .map(|key| key.to_str().unwrap().to_owned()),
                 answer,
                 dropped,
             };
-            self.ssh_holds.send(hold).ok();
+            self.holds.send(hold).ok();
             // A test that drops `answer` has ended.
-            let action = decision.await.unwrap_or_default();
-            return Response::new(full(action.to_string()));
+            let answer = decision.await.unwrap_or_default();
+            return Response::new(full(answer.to_string()));
         }
         if req.method() != Method::POST {
             return not_found();

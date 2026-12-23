@@ -1732,7 +1732,7 @@ impl Runtime {
                 .ask(control_runner::WebClientInit { src, cancel }),
         )
         .await
-        .map_err(|_| ts_control::WebClientError::NetworkError)?
+        .map_err(|_| ts_control::WebClientError::Timeout)?
         .map_err(flatten_web_client_send_err)
     }
 
@@ -1787,7 +1787,7 @@ impl Runtime {
             }),
         )
         .await
-        .map_err(|_| ts_control::WebClientError::NetworkError)?
+        .map_err(|_| ts_control::WebClientError::Timeout)?
         .map_err(flatten_web_client_send_err)
     }
 
@@ -5118,6 +5118,34 @@ mod tests {
         let (init, wait) = answers.expect("neither request waits for the registration");
         assert_eq!(init.unwrap_err(), ts_control::WebClientError::NoSelfNode);
         assert_eq!(wait.unwrap_err(), ts_control::WebClientError::NoSelfNode);
+    }
+
+    /// The limit of a web client request also holds while the control runner has no time to start it.
+    #[tokio::test]
+    async fn web_client_requests_keep_their_limit_while_the_runner_is_busy() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = profile_dir("web-client-busy");
+        let runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
+        let (release, busy) = tokio::sync::oneshot::channel();
+        runtime.control.tell(Busy(busy)).await.unwrap();
+
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let init = runtime.web_client_init(1).await;
+        assert_eq!(init.unwrap_err(), ts_control::WebClientError::Timeout);
+        assert_eq!(start.elapsed().as_secs(), 30);
+        let start = tokio::time::Instant::now();
+        let id = "id".to_owned();
+        let wait = runtime.web_client_wait(1, id, Duration::ZERO).await;
+        assert_eq!(wait.unwrap_err(), ts_control::WebClientError::Timeout);
+        assert_eq!(start.elapsed().as_secs(), 5 * 60);
+        tokio::time::resume();
+
+        drop(release);
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// GeiserX #715 with the profile lease: the netmap cache lives in the profile directory, so a

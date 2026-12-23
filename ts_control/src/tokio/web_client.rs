@@ -18,8 +18,6 @@ use url::Url;
 
 use crate::tokio::connect::ConnectionError;
 
-const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
-
 /// Upper bound on a single `/machine/webclient/init` RPC (fresh Noise connect + POST + read).
 pub const WEB_CLIENT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -38,7 +36,7 @@ pub enum WebClientInternalErrorKind {
     Url,
     /// Failed to deserialize the response JSON.
     SerDe,
-    /// An unsuccessful (non-2xx) HTTP status, or a non-transient HTTP/Noise failure.
+    /// A non-transient HTTP/Noise failure.
     Http,
     /// The response body was not valid UTF-8.
     Utf8,
@@ -58,9 +56,23 @@ impl fmt::Display for WebClientInternalErrorKind {
 /// Errors from a `/machine/webclient/init` or `/machine/webclient/wait` Noise request.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum WebClientError {
-    /// A transient network error or timeout; the caller may retry.
+    /// A transient network error; the caller may retry.
     #[error("network error in web client auth request")]
     NetworkError,
+    /// No answer within the time limit of the request. After a wait, the user has most likely not
+    /// finished the login yet: wait again with the same ID.
+    #[error("web client auth request timed out")]
+    Timeout,
+    /// Control answered with another status than 200 (Go `ipn/ipnlocal/web_client.go:200-202`).
+    ///
+    /// `body` is what control wrote. This crate never logs it, because it can name the session.
+    #[error("http error {status}: {body}")]
+    BadHttpResponse {
+        /// HTTP status code returned by control.
+        status: u16,
+        /// Response body text returned by control.
+        body: String,
+    },
     /// This node has not received its self node ID from control yet (Go `web_client.go:176-179`).
     #[error("no self node available for web client auth request")]
     NoSelfNode,
@@ -169,7 +181,7 @@ where
                 dst,
                 "web client auth request timed out"
             );
-            Err(WebClientError::NetworkError)
+            Err(WebClientError::Timeout)
         }
     }
 }
@@ -193,7 +205,7 @@ pub async fn web_client_init(
             config.allow_http_key_fetch,
         )
         .await?;
-        web_client_init_with(control_url, node_keystate, src, dst, &http2_conn).await
+        web_client_init_with(control_url, src, dst, &http2_conn).await
     };
 
     run_bounded_web_client(WEB_CLIENT_INIT_TIMEOUT, "init", src, dst, rpc).await
@@ -223,7 +235,7 @@ pub async fn web_client_wait(
             config.allow_http_key_fetch,
         )
         .await?;
-        web_client_wait_with(control_url, node_keystate, src, dst, id, &http2_conn).await
+        web_client_wait_with(control_url, src, dst, id, &http2_conn).await
     };
 
     run_bounded_web_client(bound, "wait", src, dst, rpc).await
@@ -231,7 +243,6 @@ pub async fn web_client_wait(
 
 pub(crate) async fn web_client_init_with(
     control_url: &Url,
-    node_keystate: &ts_keys::NodeState,
     src: NodeId,
     dst: NodeId,
     http2_conn: &Http2<BytesBody>,
@@ -239,12 +250,11 @@ pub(crate) async fn web_client_init_with(
     let path = format!("/machine/webclient/init/{src}/to/{dst}");
     let url = control_url.join(&path)?;
     tracing::debug!(src, dst, "sending web client init request");
-    post_web_client(url, node_keystate.node_keys.public, http2_conn, "init").await
+    post_web_client(url, http2_conn, "init").await
 }
 
 pub(crate) async fn web_client_wait_with(
     control_url: &Url,
-    node_keystate: &ts_keys::NodeState,
     src: NodeId,
     dst: NodeId,
     id: &str,
@@ -254,48 +264,31 @@ pub(crate) async fn web_client_wait_with(
     let path = format!("/machine/webclient/wait/{src}/to/{dst}/{id}");
     let url = control_url.join(&path)?;
     tracing::debug!(src, dst, "sending web client wait request");
-    post_web_client(url, node_keystate.node_keys.public, http2_conn, "wait").await
+    post_web_client(url, http2_conn, "wait").await
 }
 
 async fn post_web_client(
     url: Url,
-    node_public_key: ts_keys::NodePublicKey,
     http2_conn: &Http2<BytesBody>,
     kind: &'static str,
 ) -> Result<WebClientAuthResponse, WebClientError> {
-    let response = http2_conn
-        .post(
-            &url,
-            [(
-                LOAD_BALANCER_HEADER_KEY.parse().unwrap(),
-                node_public_key.to_string().parse().unwrap(),
-            )],
-            Bytes::new().into(),
-        )
-        .await?;
+    // No `Ts-Lb` header: Go adds none here (`ipn/ipnlocal/web_client.go:191-195`).
+    let response = http2_conn.post(&url, [], Bytes::new().into()).await?;
 
     let status = response.status();
     let body = response
         .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-        .await?;
-    parse_web_client_response(status, &body, kind)
-}
-
-/// Parse a `/machine/webclient/{init,wait}` HTTP response.
-///
-/// Logs only `kind` and `status` on error — never the response body, auth URL, or session ID.
-fn parse_web_client_response(
-    status: StatusCode,
-    body: &[u8],
-    kind: &'static str,
-) -> Result<WebClientAuthResponse, WebClientError> {
+        .await;
     if status != StatusCode::OK {
         tracing::error!(kind, %status, "web client auth request failed");
-        return Err(WebClientError::Internal(WebClientInternalErrorKind::Http));
+        return Err(WebClientError::BadHttpResponse {
+            status: status.as_u16(),
+            // As in Go, a refusal without a readable text is still a refusal.
+            body: String::from_utf8_lossy(&body.unwrap_or_default()).into_owned(),
+        });
     }
-    let body = core::str::from_utf8(body)?;
-    let resp: WebClientAuthResponse = serde_json::from_str(body)?;
-    Ok(resp)
+    let body = body?;
+    Ok(serde_json::from_str(core::str::from_utf8(&body)?)?)
 }
 
 #[cfg(test)]
@@ -313,13 +306,11 @@ mod tests {
         // A control URL with a path prefix must still resolve to root-relative `/machine/...`
         // (Go `ipn/ipnlocal/web_client.go:183-189`).
         let control = Url::parse("https://control.example/prefix/sub/").unwrap();
-        let keys = ts_keys::NodeState::generate();
-        let node = keys.node_keys.public;
 
         let (client, server) = tokio::io::duplex(65536);
         let service = hyper::service::service_fn(move |req: Request<Incoming>| {
             assert_eq!(req.method(), hyper::Method::POST);
-            assert_eq!(req.headers()["ts-lb"], node.to_string());
+            assert_eq!(req.headers().get("ts-lb"), None);
             let body = match req.uri().path() {
                 "/machine/webclient/init/42/to/99" => {
                     r#"{"ID":"tok-abc","URL":"https://login.tailscale.com/a/secret"}"#
@@ -337,14 +328,12 @@ mod tests {
         );
         let conn = ts_http_util::http2::connect(client).await.unwrap();
 
-        let init = web_client_init_with(&control, &keys, 42, 99, &conn)
-            .await
-            .unwrap();
+        let init = web_client_init_with(&control, 42, 99, &conn).await.unwrap();
         assert_eq!(init.id, "tok-abc");
         assert_eq!(init.url, "https://login.tailscale.com/a/secret");
         assert!(!init.complete);
 
-        let waited = web_client_wait_with(&control, &keys, 42, 99, &init.id, &conn)
+        let waited = web_client_wait_with(&control, 42, 99, &init.id, &conn)
             .await
             .unwrap();
         assert_eq!(waited.id, "tok-abc");
@@ -385,24 +374,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_web_client_response_accepts_only_200_ok() {
-        let err = parse_web_client_response(StatusCode::NO_CONTENT, b"{}", "init").unwrap_err();
-        assert_eq!(
-            err,
-            WebClientError::Internal(WebClientInternalErrorKind::Http)
+    /// Only 200 is an answer, and the text of a refusal is all the caller has to go by.
+    #[tokio::test]
+    async fn a_refusal_carries_the_status_and_the_text_of_control() {
+        let control = Url::parse("https://control.example/").unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let service = hyper::service::service_fn(async |req: Request<Incoming>| {
+            let (status, body) = match req.uri().path() {
+                "/machine/webclient/init/1/to/2" => (403, "you may not manage this node"),
+                _ => (201, "{}"),
+            };
+            let answer = Response::builder().status(status);
+            answer.body(Full::new(Bytes::from_static(body.as_bytes())))
+        });
+        let _task = tokio::spawn(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server), service),
         );
-        let err = parse_web_client_response(StatusCode::CREATED, b"{}", "wait").unwrap_err();
+        let conn = ts_http_util::http2::connect(client).await.unwrap();
+
+        let init = web_client_init_with(&control, 1, 2, &conn).await;
         assert_eq!(
-            err,
-            WebClientError::Internal(WebClientInternalErrorKind::Http)
+            init.unwrap_err().to_string(),
+            "http error 403: you may not manage this node"
         );
+        let wait = web_client_wait_with(&control, 1, 2, "id", &conn).await;
+        let refusal = WebClientError::BadHttpResponse {
+            status: 201,
+            body: "{}".into(),
+        };
+        assert_eq!(wait.unwrap_err(), refusal);
     }
 
     #[tokio::test(start_paused = true)]
     async fn web_client_wait_production_deadline_bounds_stalled_control() {
         let control = Url::parse("https://control.example/").unwrap();
-        let keys = ts_keys::NodeState::generate();
         let (client, server) = tokio::io::duplex(65536);
         let service = hyper::service::service_fn(async move |_req: Request<Incoming>| {
             std::future::pending::<()>().await;
@@ -421,11 +427,11 @@ mod tests {
             "wait",
             1,
             2,
-            web_client_wait_with(&control, &keys, 1, 2, "tok-1", &conn),
+            web_client_wait_with(&control, 1, 2, "tok-1", &conn),
         )
         .await
         .unwrap_err();
-        assert_eq!(err, WebClientError::NetworkError);
+        assert_eq!(err, WebClientError::Timeout);
         assert_eq!(start.elapsed(), DEFAULT_WEB_CLIENT_WAIT_TIMEOUT);
     }
 
@@ -438,7 +444,6 @@ mod tests {
         const SECRET_URL: &str = "https://login.tailscale.com/a/super-secret-url-token";
 
         let control = Url::parse("https://control.example/").unwrap();
-        let keys = ts_keys::NodeState::generate();
         let (client, server) = tokio::io::duplex(65536);
         let service = hyper::service::service_fn(move |req: Request<Incoming>| {
             let resp = match req.uri().path() {
@@ -461,19 +466,18 @@ mod tests {
         );
         let conn = ts_http_util::http2::connect(client).await.unwrap();
 
-        let init = web_client_init_with(&control, &keys, 1, 2, &conn)
-            .await
-            .unwrap();
+        let init = web_client_init_with(&control, 1, 2, &conn).await.unwrap();
         assert_eq!(init.id, SECRET_ID);
         assert_eq!(init.url, SECRET_URL);
 
-        let err = web_client_wait_with(&control, &keys, 1, 2, SECRET_ID, &conn)
+        let err = web_client_wait_with(&control, 1, 2, SECRET_ID, &conn)
             .await
             .unwrap_err();
-        assert_eq!(
-            err,
-            WebClientError::Internal(WebClientInternalErrorKind::Http)
-        );
+        let refusal = WebClientError::BadHttpResponse {
+            status: 500,
+            body: format!("failed for {SECRET_ID} {SECRET_URL}"),
+        };
+        assert_eq!(err, refusal);
 
         assert!(!logs_contain(SECRET_ID), "session id/token was logged");
         assert!(!logs_contain(SECRET_URL), "auth URL was logged");
