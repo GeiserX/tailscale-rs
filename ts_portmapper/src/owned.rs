@@ -635,12 +635,14 @@ impl OwnedRules {
         let e = &mut self.entries[i];
         e.prune_expired_upnp_targets(now);
         e.demote_current_upnp();
-        // Remove any prior confirmed entry for the same (service, external_port) so the new
-        // Current sits at the back (newest-first on reverse iteration).
+        // A successful AddPortMapping replaces even an unanswered create for
+        // that port. Keep ambiguous V2 attempts because AddAnyPortMapping
+        // could have assigned a different port on the earlier request.
         e.upnp_targets.retain(|t| {
-            !(t.service == service
-                && t.external_port == external_port
-                && !matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
+            t.service != service
+                || t.external_port != external_port
+                || (service.kind == crate::upnp::ServiceKind::WanIp2
+                    && matches!(t.kind, UpnpTargetKind::Unconfirmed { .. }))
         });
         Self::push_upnp_target(
             &mut e.upnp_targets,
@@ -1273,6 +1275,41 @@ mod tests {
     fn pmp(port: u16) -> Rule {
         Rule::Pmp {
             internal: NonZeroU16::new(port).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_successful_v1_retry_replaces_a_lost_permanent_create() {
+        use crate::upnp::{ServiceEndpoint, ServiceKind};
+        let now = Instant::now();
+        let port = NonZeroU16::new(41641).unwrap();
+        let expiry = now + Duration::from_secs(3600);
+        for kind in [ServiceKind::WanIp1, ServiceKind::WanIp2] {
+            let service = ServiceEndpoint {
+                kind,
+                port: 1900,
+                control_path: "/ctl".into(),
+            };
+            let mut rules = OwnedRules::default();
+            let id = rules
+                .add_pending(Rule::Upnp { internal: port }, NetGen(1), gw(), now)
+                .unwrap();
+            let first = rules.claim_map(id, now, false).unwrap();
+            rules.record_upnp_unconfirmed(id, service.clone(), port, true);
+            first.enter(0);
+            rules.finish_map(id, now);
+
+            let retry = rules.claim_map(id, now, true).unwrap();
+            rules.record_upnp_unconfirmed(id, service.clone(), port, false);
+            retry.enter(0);
+            rules.remove_upnp_unconfirmed(id, &service, port);
+            rules.record_upnp_current(id, service, port, Some(expiry), now);
+            rules.commit(id, expiry);
+            rules.finish_map(id, now);
+            assert_eq!(
+                rules.get(id).unwrap().is_permanent(),
+                kind == ServiceKind::WanIp2
+            );
         }
     }
 
