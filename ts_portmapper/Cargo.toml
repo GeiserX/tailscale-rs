@@ -41,6 +41,7 @@ ts_netns.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+ts_test_util.workspace = true
 proptest.workspace = true
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "rt-multi-thread"] }
