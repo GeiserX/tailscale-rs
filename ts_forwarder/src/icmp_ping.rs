@@ -814,6 +814,7 @@ mod tests {
             RouteTable::new([
                 "::/0".parse().unwrap(),
                 "fd00::/8".parse().unwrap(),
+                "fd7a:115c:a1e0:b1a:0:7::/96".parse().unwrap(),
                 "2001:db8::/64".parse().unwrap(),
             ]),
             MAX_CONCURRENT_PINGS,
@@ -832,6 +833,27 @@ mod tests {
         t.relay.offer_ipv6(&broken);
         assert!(t._tasks.lock().unwrap().is_empty(), "a ping was started");
         assert!(t.replies.try_recv().is_err());
+    }
+
+    /// A wide IPv6 route must not make this host ping the IPv4 address inside a 4via6 address.
+    #[tokio::test]
+    async fn an_echo_to_a_4via6_address_needs_a_4via6_route() {
+        let echo = echo_request_v6("fd7a:115c:a1e0:b1a:0:7:c000:22a".parse().unwrap());
+        for (routes, pings) in [
+            (&["fd00::/8"][..], 0),
+            (&["fc00::/7"], 0),
+            (&["::/0"], 0),
+            (&["fd00::/8", "fd7a:115c:a1e0:b1a:0:8::/96"], 0),
+            (&["fd00::/8", "fd7a:115c:a1e0:b1a:0:7::/96"], 1),
+        ] {
+            let t = test_relay(
+                RouteTable::new(routes.iter().map(|r| r.parse().unwrap())),
+                MAX_CONCURRENT_PINGS,
+                Arc::new(|_, _| Box::pin(std::future::pending())),
+            );
+            t.relay.offer_ipv6(&echo);
+            assert_eq!(t._tasks.lock().unwrap().len(), pings, "{routes:?}");
+        }
     }
 
     #[test]

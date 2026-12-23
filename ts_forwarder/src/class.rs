@@ -4,6 +4,8 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnet::IpNet;
 
+use crate::dialer::unmap_via;
+
 /// How an inbound overlay flow's destination relates to our advertised routes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowClass {
@@ -39,12 +41,19 @@ impl RouteTable {
     /// Returns `None` when the destination matches no advertised prefix; such flows MUST NOT
     /// be forwarded.
     ///
-    /// The IPv6 loopback address matches only a route to itself. No wider route means it, and it
-    /// would open the services of this host to every peer.
+    /// Two kinds of IPv6 address are not what a wide route means, so they need a route of their own:
+    /// - `::1` matches only a route to itself. It would open the services of this host to every peer.
+    /// - A 4via6 address matches only a 4via6 route. It is dialed as the IPv4 address inside it, so
+    ///   `fd00::/8` would open every IPv4 address that this host reaches. Go compares it with the
+    ///   advertised 4via6 prefixes too (`ShouldHandleViaIP`, `ipn/ipnlocal/local.go:4935`, `:7473`).
     pub fn classify(&self, dst: IpAddr) -> Option<FlowClass> {
         for net in &self.prefixes {
-            let for_loopback = net.prefix_len() == net.max_prefix_len();
-            if net.contains(&dst) && (for_loopback || dst != Ipv6Addr::LOCALHOST) {
+            let is_meant = match dst {
+                IpAddr::V6(Ipv6Addr::LOCALHOST) => net.prefix_len() == 128,
+                IpAddr::V6(dst) if unmap_via(dst).is_some() => is_4via6_route(net),
+                _ => true,
+            };
+            if is_meant && net.contains(&dst) {
                 return Some(if net.prefix_len() == 0 {
                     FlowClass::ExitNode
                 } else {
@@ -64,6 +73,15 @@ impl RouteTable {
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
+}
+
+/// Whether `net` is a valid 4via6 route (Go `netutil.ValidateViaPrefix`,
+/// `net/netutil/routes.go:20-39`): it names one site, by an ID of at most 16 bits, and an IPv4 network
+/// behind it.
+fn is_4via6_route(net: &IpNet) -> bool {
+    matches!(net, IpNet::V6(net) if net.prefix_len() >= 96
+        && unmap_via(net.addr()).is_some()
+        && net.addr().segments()[4] == 0)
 }
 
 #[cfg(test)]
@@ -126,5 +144,54 @@ mod tests {
         }
         let own = RouteTable::new([net("::/0"), net("::1/128")]);
         assert_eq!(own.classify(ip("::1")), Some(FlowClass::Subnet));
+    }
+
+    /// 192.0.2.42 at site 7.
+    const VIA: &str = "fd7a:115c:a1e0:b1a:0:7:c000:22a";
+
+    #[test]
+    fn a_4via6_address_needs_a_4via6_route() {
+        for no_4via6_route in [
+            "::/0",
+            "fc00::/7",
+            "fd00::/8",
+            "fd7a:115c:a1e0::/48",
+            "fd7a:115c:a1e0:b1a::/64",
+            "fd7a:115c:a1e0:b1a::/95",
+        ] {
+            let t = RouteTable::new([net(no_4via6_route)]);
+            assert_eq!(t.classify(ip(VIA)), None, "{no_4via6_route}");
+        }
+        for route in [
+            "fd7a:115c:a1e0:b1a:0:7::/96",
+            "fd7a:115c:a1e0:b1a:0:7:c000:200/120",
+            "fd7a:115c:a1e0:b1a:0:7:c000:22a/128",
+        ] {
+            let t = RouteTable::new([net(route)]);
+            assert_eq!(t.classify(ip(VIA)), Some(FlowClass::Subnet), "{route}");
+        }
+        // The site ID has 16 bits.
+        let t = RouteTable::new([net("fd7a:115c:a1e0:b1a:1:7::/96")]);
+        assert_eq!(t.classify(ip("fd7a:115c:a1e0:b1a:1:7:c000:22a")), None);
+    }
+
+    /// A wide route next to a 4via6 route opens no other site and no other address of the site.
+    #[test]
+    fn a_wide_route_adds_nothing_to_a_4via6_route() {
+        let t = RouteTable::new([
+            net("::/0"),
+            net("fc00::/7"),
+            net("fd00::/8"),
+            net("fd7a:115c:a1e0:b1a:0:7:c000:200/120"),
+        ]);
+        assert_eq!(t.classify(ip(VIA)), Some(FlowClass::Subnet));
+        for other in [
+            "fd7a:115c:a1e0:b1a:0:7:c000:32a",
+            "fd7a:115c:a1e0:b1a:0:8:c000:22a",
+            "fd7a:115c:a1e0:b1a:1:7:c000:22a",
+        ] {
+            assert_eq!(t.classify(ip(other)), None, "{other}");
+        }
+        assert_eq!(t.classify(ip("fd00::1")), Some(FlowClass::Subnet));
     }
 }

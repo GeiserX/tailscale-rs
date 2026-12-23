@@ -21,8 +21,11 @@ const LAN: &str = "2001:db8:1::2";
 const WAN: &str = "2001:db8:3::2";
 /// The 4via6 address of `192.0.2.2` on `lan0`, at site 7.
 const VIA: &str = "fd7a:115c:a1e0:b1a:0:7:c000:202";
-const ROUTES: [&str; 4] = [
+/// The same at site 8, which nobody advertises. The wide route covers it, but does not mean it.
+const OTHER_SITE: &str = "fd7a:115c:a1e0:b1a:0:8:c000:202";
+const ROUTES: [&str; 5] = [
     "2001:db8:1::/64",
+    "fd00::/8",
     "fd7a:115c:a1e0:b1a:0:7:c000:202/128",
     "0.0.0.0/0",
     "::/0",
@@ -61,6 +64,33 @@ async fn udp_works(client: &Device, dial: &str, listen: &str) {
     .await;
 }
 
+/// Nothing reaches the IPv4 address in [`OTHER_SITE`]: not TCP, not UDP and not a ping. A datagram
+/// through the advertised site, sent later, is the first to arrive.
+async fn only_the_advertised_site_works(client: &Device) {
+    let service = UdpSocket::bind("192.0.2.2:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let _listener = TcpListener::bind(("192.0.2.2", port)).await.unwrap();
+    is_refused_fast(client, &format!("[{OTHER_SITE}]:{port}")).await;
+    assert!(
+        client
+            .ping(OTHER_SITE.parse().unwrap(), FAST)
+            .await
+            .is_err()
+    );
+    let own = IpAddr::from(client.ipv6_addr().await.unwrap());
+    let socket = client.udp_bind((own, 0).into()).await.unwrap();
+    within("a datagram to the advertised site", async {
+        for (dial, payload) in [(OTHER_SITE, b"other"), (VIA, b"site7")] {
+            let dst = SocketAddr::new(dial.parse().unwrap(), port);
+            socket.send_to(dst, payload).await.unwrap();
+        }
+        let mut buf = [0; 16];
+        let (n, _) = service.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"site7");
+    })
+    .await;
+}
+
 async fn is_refused_fast(client: &Device, dst: &str) {
     let connect = client.tcp_connect(dst.parse().unwrap());
     let result = tokio::time::timeout(FAST, connect).await;
@@ -87,7 +117,7 @@ async fn forwards_ipv6(tun: bool) {
     let router = net
         .join_with(Config {
             requested_hostname: Some("router".to_owned()),
-            advertise_routes: ROUTES[..2].iter().map(|r| r.parse().unwrap()).collect(),
+            advertise_routes: ROUTES[..3].iter().map(|r| r.parse().unwrap()).collect(),
             advertise_exit_node: true,
             forward_exit_egress: true,
             forward_all_ports: true,
@@ -116,10 +146,11 @@ async fn forwards_ipv6(tun: bool) {
     for dst in [LAN, VIA] {
         client.ping(dst.parse().unwrap(), FAST).await.unwrap();
     }
+    only_the_advertised_site_works(&client).await;
     // Exit traffic does not reach the neighbours of the exit node, nor the node itself.
     let local = TcpListener::bind("[::]:0").await.unwrap();
     let port = local.local_addr().unwrap().port();
-    for dst in ["2001:db8:3::9", "::1", "fd00::1"] {
+    for dst in ["2001:db8:3::9", "::1", "fc00::1"] {
         is_refused_fast(&client, &format!("[{dst}]:{port}")).await;
     }
 

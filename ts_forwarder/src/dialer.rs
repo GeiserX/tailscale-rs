@@ -396,7 +396,7 @@ fn is_tailscale_v6(ip: Ipv6Addr) -> bool {
 
 /// The IPv4 address that a 4via6 address (`fd7a:115c:a1e0:b1a::/64`) stands for (Go
 /// `net/tsaddr/tsaddr.go:94-100`, `:302-308`). The bits between name the site and are not looked at.
-fn unmap_via(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+pub(crate) fn unmap_via(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = ip.octets();
     (is_tailscale_v6(ip) && o[6..8] == [0x0b, 0x1a])
         .then(|| Ipv4Addr::new(o[12], o[13], o[14], o[15]))
@@ -415,8 +415,9 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 
 /// The address to dial for a flow to `dst` that its class allows. Every dialer asks here.
 ///
-/// IPv4 is dialed as it is. A 4via6 address stands for the IPv4 address inside it. The packet
-/// filter saw only the outer address, so this is the only check of the inner one: the ranges of
+/// IPv4 is dialed as it is. A 4via6 address stands for the IPv4 address inside it.
+/// [`RouteTable::classify`](crate::RouteTable::classify) made sure that a 4via6 route covers it. The
+/// packet filter saw only the outer address, so this is the only check of the inner one: the ranges of
 /// Go's `routelimits.IsDisallowed` (`net/routelimits/routelimits.go:96-114`, by way of
 /// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused.
 ///
