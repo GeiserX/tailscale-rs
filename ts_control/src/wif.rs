@@ -97,7 +97,10 @@ impl From<url::ParseError> for WifError {
 
 /// Inputs for resolving an auth key (Go `tsnet.Server` WIF fields +
 /// `cmd/tailscale/cli/up.go:107` `--auth-exchange-attempts`).
-#[derive(Debug, Clone)]
+///
+/// `Debug` hides the keys, the secret and the token. The client ID is hidden too, because it can
+/// hold a `tskey-client-...` value.
+#[derive(Clone)]
 pub struct WifConfig {
     /// An explicit auth key. If it begins with `tskey-client-` it is treated as an OAuth client
     /// secret; otherwise it is returned unchanged as a plain pre-auth key.
@@ -120,6 +123,21 @@ pub struct WifConfig {
     /// quadratic backoff (`min(n² s, 30 s)` with 0.5–1.5x jitter). Values `<= 1` (including `0`)
     /// make a single attempt. Defaults to `1`.
     pub auth_exchange_attempts: u32,
+}
+
+impl core::fmt::Debug for WifConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let hidden = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
+        f.debug_struct("WifConfig")
+            .field("auth_key", &hidden(&self.auth_key))
+            .field("client_id", &hidden(&self.client_id))
+            .field("client_secret", &hidden(&self.client_secret))
+            .field("id_token", &hidden(&self.id_token))
+            .field("audience", &self.audience)
+            .field("tags", &self.tags)
+            .field("auth_exchange_attempts", &self.auth_exchange_attempts)
+            .finish()
+    }
 }
 
 impl Default for WifConfig {
@@ -783,6 +801,26 @@ pub async fn resolve_auth_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_of_the_config_shows_no_secret() {
+        let secret = |name: &str| Some(format!("hidden-{name}"));
+        let config = WifConfig {
+            auth_key: secret("auth-key"),
+            client_id: secret("client-id"),
+            client_secret: secret("client-secret"),
+            id_token: secret("id-token"),
+            audience: Some("the audience".into()),
+            tags: vec!["tag:ci".into()],
+            auth_exchange_attempts: 3,
+        };
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("hidden-"), "{shown}");
+            assert_eq!(shown.matches("<redacted>").count(), 4, "{shown}");
+            assert!(shown.contains("the audience") && shown.contains("tag:ci"));
+        }
+        assert!(format!("{:?}", WifConfig::default()).contains("auth_key: None"));
+    }
 
     // --- OAuth secret parsing ---
 
