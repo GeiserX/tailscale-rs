@@ -12,7 +12,7 @@ use std::{
 
 use netstack::netcore::{
     Endpoint, EndpointChange,
-    smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
+    smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet},
 };
 use tokio::sync::mpsc;
 use ts_packet::PacketMut;
@@ -54,21 +54,32 @@ impl TunEndpoints {
     }
 }
 
+/// Who gets a packet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    Netstack,
+    Kernel,
+    Nobody,
+}
+
 impl Table {
-    fn takes(&self, packet: &[u8]) -> bool {
-        let Some((protocol, src, dst)) = five_tuple(packet) else {
-            return false;
+    fn receiver(&self, packet: &[u8]) -> Receiver {
+        let Some(start) = Start::of(packet) else {
+            return Receiver::Kernel;
         };
-        if !self.addresses.contains(&dst.ip()) {
-            return false;
+        if !self.addresses.contains(&start.dst) {
+            return Receiver::Kernel;
         }
-        let port = dst.port();
+        let Some((protocol, src_port, port)) = start.ports else {
+            return Receiver::Nobody;
+        };
+        let dst = SocketAddr::new(start.dst, port);
         let is_open = |endpoint| self.open.contains_key(&endpoint);
-        match protocol {
+        let is_taken = match protocol {
             Protocol::Tcp => {
                 is_open(Endpoint::TcpFlow {
                     local: dst,
-                    remote: src,
+                    remote: (start.src, src_port).into(),
                 }) || [Some(dst.ip()), None]
                     .into_iter()
                     .any(|addr| is_open(Endpoint::TcpListener { addr, port }))
@@ -76,48 +87,90 @@ impl Table {
             Protocol::Udp => [Some(dst.ip()), None]
                 .into_iter()
                 .any(|addr| is_open(Endpoint::Udp { addr, port })),
+        };
+        match (is_taken, start.is_plain) {
+            (false, _) => Receiver::Kernel,
+            (true, true) => Receiver::Netstack,
+            (true, false) => Receiver::Nobody,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 enum Protocol {
     Tcp,
     Udp,
 }
 
-/// The protocol, source and destination of a whole TCP or UDP packet. `None` for everything else.
-/// A fragment and a packet with IPv6 extension headers are for the kernel, which can put them
-/// together.
-fn five_tuple(packet: &[u8]) -> Option<(Protocol, SocketAddr, SocketAddr)> {
-    let (src, dst, protocol, payload): (IpAddr, IpAddr, _, _) = match packet.first()? >> 4 {
-        4 => {
-            let ip = Ipv4Packet::new_checked(packet).ok()?;
-            if ip.more_frags() || ip.frag_offset() != 0 {
+/// A packet with the start of a TCP segment or UDP datagram: a whole one or the first fragment.
+struct Start {
+    src: IpAddr,
+    dst: IpAddr,
+    /// The source and the destination port. `None` when the packet ends before them.
+    ports: Option<(Protocol, u16, u16)>,
+    /// Neither a fragment nor a packet with IPv6 extension headers. The netstack reads no others.
+    is_plain: bool,
+}
+
+impl Start {
+    /// `None` for all other packets, later fragments among them. They do not say which port they
+    /// are for, and the kernel can do nothing with them unless it has the first one.
+    fn of(packet: &[u8]) -> Option<Self> {
+        let (src, dst, mut protocol, mut payload, mut is_plain): (IpAddr, IpAddr, _, _, _) =
+            match packet.first()? >> 4 {
+                4 => {
+                    let ip = Ipv4Packet::new_checked(packet).ok()?;
+                    if ip.frag_offset() != 0 {
+                        return None;
+                    }
+                    let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
+                    (src, dst, ip.next_header(), ip.payload(), !ip.more_frags())
+                }
+                6 => {
+                    let ip = Ipv6Packet::new_checked(packet).ok()?;
+                    let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
+                    (src, dst, ip.next_header(), ip.payload(), true)
+                }
+                _ => return None,
+            };
+        let ports = loop {
+            let len = match protocol {
+                IpProtocol::Tcp | IpProtocol::Udp => {
+                    // Not from a checked header: the rest of it can be in the next fragment.
+                    break payload.first_chunk().map(|&[a, b, c, d]| {
+                        let protocol = match protocol {
+                            IpProtocol::Tcp => Protocol::Tcp,
+                            _ => Protocol::Udp,
+                        };
+                        let (src, dst) = ([a, b], [c, d]);
+                        (protocol, u16::from_be_bytes(src), u16::from_be_bytes(dst))
+                    });
+                }
+                IpProtocol::Ipv6Frag if dst.is_ipv6() => 8,
+                IpProtocol::HopByHop | IpProtocol::Ipv6Route | IpProtocol::Ipv6Opts
+                    if dst.is_ipv6() =>
+                {
+                    8 * (1 + payload.get(1).copied().map_or(0, usize::from))
+                }
+                _ => return None,
+            };
+            is_plain = false;
+            let Some((header, rest)) = payload.split_at_checked(len) else {
+                break None;
+            };
+            if protocol == IpProtocol::Ipv6Frag && (header[2] != 0 || header[3] >> 3 != 0) {
                 return None;
             }
-            let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
-            (src, dst, ip.next_header(), ip.payload())
-        }
-        6 => {
-            let ip = Ipv6Packet::new_checked(packet).ok()?;
-            let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
-            (src, dst, ip.next_header(), ip.payload())
-        }
-        _ => return None,
-    };
-    let (protocol, src_port, dst_port) = match protocol {
-        IpProtocol::Tcp => {
-            let tcp = TcpPacket::new_checked(payload).ok()?;
-            (Protocol::Tcp, tcp.src_port(), tcp.dst_port())
-        }
-        IpProtocol::Udp => {
-            let udp = UdpPacket::new_checked(payload).ok()?;
-            (Protocol::Udp, udp.src_port(), udp.dst_port())
-        }
-        _ => return None,
-    };
-    let (src, dst) = ((src, src_port).into(), (dst, dst_port).into());
-    Some((protocol, src, dst))
+            protocol = header[0].into();
+            payload = rest;
+        };
+        Some(Self {
+            src,
+            dst,
+            ports,
+            is_plain,
+        })
+    }
 }
 
 /// Takes the netstack's packets out of the packets for the TUN device.
@@ -129,10 +182,13 @@ pub struct ToNetstack {
 impl ToNetstack {
     /// Give the netstack its share of `packets`, and return the rest, for the device.
     ///
+    /// The netstack reads no fragments. The first one of a packet for an endpoint is dropped: the
+    /// kernel would put the packet together and give it to a program of the host on the same port.
+    ///
     /// `packets` must be what the dataplane delivers to this node: decrypted, with a source that
     /// belongs to the peer, and admitted by the packet filter.
-    pub(crate) fn divert(&self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
-        let (own, device): (Vec<_>, Vec<_>) = {
+    pub(crate) fn divert(&self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        let own: Vec<_> = {
             let table = self
                 .endpoints
                 .0
@@ -141,13 +197,28 @@ impl ToNetstack {
             if table.open.is_empty() {
                 return packets;
             }
-            packets.into_iter().partition(|p| table.takes(p.as_ref()))
+            let mut own = Vec::new();
+            packets = packets
+                .into_iter()
+                .filter_map(|packet| match table.receiver(packet.as_ref()) {
+                    Receiver::Kernel => Some(packet),
+                    Receiver::Netstack => {
+                        own.push(packet);
+                        None
+                    }
+                    Receiver::Nobody => {
+                        tracing::debug!("dropping a fragment for a socket of this process");
+                        None
+                    }
+                })
+                .collect();
+            own
         };
         // Without a netstack the runtime is on its way down. Its packets are not the kernel's.
         if !own.is_empty() && self.queue.send(own).is_err() {
             tracing::debug!("the netstack is gone; dropping its packets");
         }
-        device
+        packets
     }
 }
 
@@ -223,6 +294,12 @@ mod tests {
             assert_eq!(device.len() + own.len(), 1, "one of them gets the packet");
             assert_eq!(device.first().or(own.first()).unwrap().as_ref(), packet);
             !own.is_empty()
+        }
+
+        /// Whether neither of them gets `packet`.
+        fn drops(&mut self, packet: &[u8]) -> bool {
+            let device = self.to_netstack.divert(vec![PacketMut::from(packet)]);
+            device.is_empty() && self.netstack.try_recv().is_err()
         }
     }
 
@@ -309,21 +386,118 @@ mod tests {
         assert!(!tun.takes(&tcp((OWN, 80))));
     }
 
-    /// Only a whole packet says which port it is for.
-    #[test]
-    fn what_is_not_a_whole_tcp_or_udp_packet_goes_to_the_kernel() {
+    /// `packet` with an IPv6 extension header of 8 bytes, of the given type.
+    fn extended(mut packet: Vec<u8>, header: u8, body: [u8; 7]) -> Vec<u8> {
+        let next = std::mem::replace(&mut packet[6], header);
+        packet[5] += 8;
+        packet.splice(40..40, [next].into_iter().chain(body));
+        packet
+    }
+
+    /// A fragment of `packet` at `offset` (in blocks of 8 bytes), with `more` to follow or not.
+    fn fragment(mut packet: Vec<u8>, offset: u8, more: bool) -> Vec<u8> {
+        if packet[0] >> 4 == 6 {
+            let offset = offset << 3 | u8::from(more);
+            return extended(packet, FRAGMENT, [0, 0, offset, 0, 0, 0, 7]);
+        }
+        packet[6] = if more { 0x20 } else { 0 };
+        packet[7] = offset;
+        packet
+    }
+
+    const FRAGMENT: u8 = 44;
+    const DESTINATION_OPTIONS: u8 = 60;
+    /// Padding, as the body of a header with options.
+    const PADDING: [u8; 7] = [0, 1, 4, 0, 0, 0, 0];
+
+    /// Port 80 of every protocol, and a dial from port 50000 to [`PEER`] and [`PEER_V6`].
+    fn busy() -> Tun {
+        let flow = |local, remote: &str| Endpoint::TcpFlow {
+            local: (addr(local), 50000).into(),
+            remote: remote.parse().unwrap(),
+        };
         let any_udp = Endpoint::Udp {
             addr: None,
             port: 80,
         };
-        let mut tun = Tun::new(&[listener(None, 80), any_udp]);
-        let whole = udp((OWN, 80));
-        for (byte, value) in [(6, 0x20), (7, 1)] {
-            let mut fragment = whole.clone();
-            fragment[byte] = value;
-            assert!(!tun.takes(&fragment), "fragment byte {byte}");
+        let flows = [flow(OWN, PEER), flow(OWN_V6, PEER_V6)];
+        Tun::new(&[listener(None, 80), any_udp, flows[0], flows[1]])
+    }
+
+    /// The kernel would put the fragments together and give them to a program of the host on the
+    /// same port. Without the first one it has nothing to put together, so the others may pass.
+    #[test]
+    fn the_first_fragment_for_an_endpoint_goes_nowhere() {
+        let mut tun = busy();
+        for (src, own, other) in [
+            (PEER, OWN, "192.168.1.10"),
+            (PEER_V6, OWN_V6, "fd7a:115c:a1e0::53"),
+        ] {
+            let tcp = |dst| packet(Protocol::Tcp, src, dst);
+            let udp = |dst| packet(Protocol::Udp, src, dst);
+            // TCP options, and a datagram, that go on in the next fragment.
+            let mut options = tcp((own, 80));
+            let header = options.len() - 24;
+            options[header + 12] = 0xf0;
+            let mut long = udp((own, 80));
+            let length = long.len() - 12 + 4;
+            long[length] = 0x20;
+            for whole in [tcp((own, 80)), tcp((own, 50000)), udp((own, 80))] {
+                assert!(tun.takes(&whole));
+            }
+            for first in [tcp((own, 80)), tcp((own, 50000)), options, long] {
+                assert!(tun.drops(&fragment(first.clone(), 0, true)), "{own}");
+                assert!(!tun.takes(&fragment(first, 10, true)), "a later one");
+            }
+            for others in [tcp((own, 81)), udp((own, 81)), tcp((other, 80))] {
+                assert!(!tun.takes(&fragment(others, 0, true)), "{own}");
+            }
+            // Too short for the ports.
+            let mut short = tcp((own, 81));
+            short.truncate(header + 2);
+            let total = short.len() as u8;
+            if own == OWN {
+                short[3] = total;
+            } else {
+                short[5] = total - 40;
+            }
+            assert!(tun.drops(&fragment(short, 0, true)));
         }
-        assert!(!tun.takes(&whole[..22]), "cut off");
+        // IPv6 also has a fragment that is the whole packet.
+        let whole = packet(Protocol::Tcp, PEER_V6, (OWN_V6, 80));
+        assert!(tun.drops(&fragment(whole, 0, false)));
+    }
+
+    /// The kernel steps over the extension headers of IPv6, so they do not hide a port.
+    #[test]
+    fn extension_headers_do_not_hide_an_endpoint() {
+        let mut tun = busy();
+        let to = |port| packet(Protocol::Udp, PEER_V6, (OWN_V6, port));
+        for header in [0, 43, DESTINATION_OPTIONS] {
+            assert!(tun.drops(&extended(to(80), header, PADDING)), "{header}");
+            assert!(!tun.takes(&extended(to(81), header, PADDING)), "{header}");
+        }
+        let nested = extended(to(80), DESTINATION_OPTIONS, PADDING);
+        assert!(tun.drops(&fragment(nested, 0, true)));
+        // The ports are in the next fragment.
+        let mut cut_off = extended(to(81), DESTINATION_OPTIONS, PADDING);
+        cut_off.truncate(48);
+        cut_off[5] = 8;
+        assert!(tun.drops(&fragment(cut_off, 0, true)));
+    }
+
+    /// Linux takes the length 0 for a datagram as long as the packet.
+    #[test]
+    fn a_wrong_length_does_not_hide_an_endpoint() {
+        let mut datagram = packet(Protocol::Udp, PEER_V6, (OWN_V6, 80));
+        datagram[44..46].fill(0);
+        assert!(busy().takes(&datagram));
+    }
+
+    #[test]
+    fn what_is_not_tcp_or_udp_goes_to_the_kernel() {
+        let mut tun = busy();
+        assert!(!tun.takes(&udp((OWN, 80))[..22]), "cut off");
         let mut icmp = Vec::new();
         let (src, dst) = ([100, 64, 0, 2], [100, 64, 0, 1]);
         PacketBuilder::ipv4(src, dst, 64)
@@ -331,7 +505,7 @@ mod tests {
             .write(&mut icmp, b"ping")
             .unwrap();
         assert!(!tun.takes(&icmp));
-        assert!(tun.takes(&whole));
+        assert!(!tun.takes(&fragment(icmp, 0, true)));
     }
 
     /// A packet of the netstack never reaches the kernel, also when the netstack is gone: a host
