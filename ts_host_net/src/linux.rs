@@ -828,16 +828,14 @@ mod imp {
             Ok(policy_routing)
         }
 
-        /// Claim this network namespace for the firewall, which takes over every ts-* chain in it.
+        /// After `claim_with`, claim the firewall separately on kernels without policy routing.
         /// A live router must keep its chains, so without the claim there is no firewall change:
         /// an error if `routes` asks for rules, else `false`.
         pub(super) fn claim_firewall_with(
             &mut self,
             routes: &HostRoutes,
-            v6_usable: bool,
             ops: &impl IpOps,
         ) -> Result<bool, HostNetError> {
-            self.claim_with(routes, v6_usable, ops)?;
             if self.policy_lease.is_none() {
                 // No policy routing, so there is no table 52 to inspect.
                 match ops.claim(&[]) {
@@ -1695,25 +1693,71 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    impl LinuxHostNet {
+        pub(super) fn apply_with_firewall(
+            &mut self,
+            routes: &HostRoutes,
+            v6: bool,
+            ops: &impl IpOps,
+            apply: impl FnOnce(&mut crate::linux_netfilter::Firewall) -> Result<(), HostNetError>,
+        ) -> Result<(), HostNetError> {
+            // The table 52 lease is required for routing. A firewall-only claim or apply
+            // failure must still allow the route and address diffs (Go v1.106.0
+            // wgengine/router/osrouter/router_linux.go:449-486,616).
+            self.claim_with(routes, v6, ops)?;
+            let previous = self.firewall.clone();
+            let firewall = match self.claim_firewall_with(routes, ops) {
+                Ok(true) => {
+                    apply(&mut self.firewall).inspect_err(|_| self.firewall.restore(&previous))
+                }
+                Ok(false) => return self.apply_routes_with(routes, v6, ops),
+                Err(e) => Err(e),
+            };
+            // A failed withdrawal must still keep the old configuration.
+            if routes.netfilter.mode == crate::NetfilterMode::Off
+                && let Err(e) = firewall
+            {
+                return Err(e);
+            }
+            let result = self.apply_routes_with(routes, v6, ops);
+            let Err(error) = firewall else {
+                if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
+                    self.firewall.restore(&previous);
+                }
+                return result;
+            };
+            // Netfilter commands use Route for command errors. Report the failing program
+            // without implying that the routes themselves failed.
+            let message = match error {
+                HostNetError::Route(message) => message,
+                e => e.to_string(),
+            };
+            match result {
+                Ok(()) => Err(HostNetError::Firewall(message)),
+                Err(e) if e.routes_in_place() => {
+                    Err(HostNetError::Firewall(format!("{message}\n{e}")))
+                }
+                Err(e) => {
+                    let routes = match e {
+                        HostNetError::Route(routes) => routes,
+                        e => e.to_string(),
+                    };
+                    let firewall = HostNetError::Firewall(message);
+                    Err(HostNetError::Route(format!("{routes}\n{firewall}")))
+                }
+            }
+        }
+    }
+
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
             let v6 = super::interface_v6_usable(&routes.if_name);
             self.forget_dropped_address(v6);
             #[cfg(target_os = "linux")]
-            let previous = self.firewall.clone();
-            #[cfg(target_os = "linux")]
-            if self.claim_firewall_with(routes, v6, &SystemIp)?
-                && let Err(error) = self.firewall.apply(routes, v6)
-            {
-                self.firewall.restore(&previous);
-                return Err(error);
-            }
-            let result = self.apply_routes_with(routes, v6, &SystemIp);
-            #[cfg(target_os = "linux")]
-            if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
-                self.firewall.restore(&previous);
-            }
-            result
+            return self.apply_with_firewall(routes, v6, &SystemIp, |fw| fw.apply(routes, v6));
+            #[cfg(not(target_os = "linux"))]
+            self.apply_routes_with(routes, v6, &SystemIp)
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -2575,6 +2619,7 @@ mod tests {
         policy_v6: bool,
         /// Whether IPv6 is enabled on the TUN.
         v6_usable: bool,
+        fail_claim: bool,
         fail_rule_pref: Option<&'static str>,
         fail_rule_del_pref: Option<&'static str>,
         fail_route: Option<&'static str>,
@@ -2684,6 +2729,9 @@ mod tests {
             families: &[Family],
         ) -> Result<(imp::PolicyLease, Vec<IpNet>), HostNetError> {
             self.log.borrow_mut().push("claim".into());
+            if self.fail_claim {
+                return Err(HostNetError::Route("namespace busy".into()));
+            }
             let mut stale = Vec::new();
             for &family in families {
                 stale.extend(imp::check_policy_table(family, true, self.table_dump, "")?);
@@ -2953,6 +3001,92 @@ mod tests {
         assert!(claim().is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_firewall_keeps_routes_and_address() {
+        use crate::NetfilterMode;
+
+        for mode in [NetfilterMode::On, NetfilterMode::NoDivert] {
+            let fake = FakeIp {
+                policy: true.into(),
+                policy_v6: true,
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            let mut desired = v6_node("fd7a::1");
+            desired.netfilter.mode = mode;
+            let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+            let error = host
+                .apply_with_firewall(&desired, true, &fake, |_| {
+                    Err(HostNetError::Route(format!("nft: {missing}")))
+                })
+                .unwrap_err();
+            assert_eq!(fake.kernel_entry("0.0.0.0/1"), Some("unicast"));
+            assert_eq!(fake.kernel_entry("::/1"), Some("unicast"));
+            assert!(fake.take().contains(&"addr-add tun0 fd7a::1/128".into()));
+            assert!(error.routes_in_place(), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!("netfilter configuration failed: nft: {missing}")
+            );
+            fake.teardown(&mut host);
+            assert!(fake.kernel().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firewall_failure_does_not_hide_a_route_failure() {
+        let fake = FakeIp {
+            policy: true.into(),
+            fail_route: Some("128.0.0.0/1"),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        let error = host
+            .apply_with_firewall(&desired, false, &fake, |_| {
+                Err(HostNetError::Route("iptables missing".into()))
+            })
+            .unwrap_err();
+        assert!(!error.routes_in_place(), "{error}");
+        assert!(error.to_string().contains("no such device"), "{error}");
+        assert!(error.to_string().contains("iptables missing"), "{error}");
+        assert!(fake.kernel().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_claim_blocks_routes_only_with_policy_routing() {
+        use crate::NetfilterMode;
+
+        for mode in [
+            NetfilterMode::Off,
+            NetfilterMode::On,
+            NetfilterMode::NoDivert,
+        ] {
+            for policy in [false, true] {
+                let fake = FakeIp {
+                    policy: policy.into(),
+                    fail_claim: true,
+                    ..FakeIp::default()
+                };
+                let mut host = LinuxHostNet::new();
+                let mut desired = routes(vec!["192.0.2.0/24".parse().unwrap()]);
+                desired.netfilter.mode = mode;
+                let result = host.apply_with_firewall(&desired, false, &fake, |_| {
+                    panic!("no firewall changes without a claim")
+                });
+                assert_eq!(result.is_ok(), !policy && mode == NetfilterMode::Off);
+                if let Err(e) = result {
+                    assert_eq!(e.routes_in_place(), !policy, "{e}");
+                }
+                assert_eq!(host.tracked().0.is_empty(), policy);
+            }
+        }
+    }
+
     // The firewall takes over every ts-* chain, so the namespace is claimed before it runs, also
     // on a kernel without policy routing. A router that is alive keeps its chains.
     #[test]
@@ -2964,9 +3098,11 @@ mod tests {
             fake.policy.set(policy);
             let mut host = LinuxHostNet::new();
             let desired = routes(vec!["192.0.2.0/24".parse().unwrap()]);
-            assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+            host.claim_with(&desired, false, &fake).unwrap();
+            assert!(host.claim_firewall_with(&desired, &fake).unwrap());
             assert_eq!(fake.take(), ["probe", "claim"], "policy routing {policy}");
-            assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+            host.claim_with(&desired, false, &fake).unwrap();
+            assert!(host.claim_firewall_with(&desired, &fake).unwrap());
             fake.apply(&mut host, &desired, false).unwrap();
             assert!(!fake.take().contains(&"claim".to_owned()), "claimed twice");
         }
@@ -2980,7 +3116,7 @@ mod tests {
             let mut desired = routes(vec![]);
             desired.netfilter.mode = mode;
             let mut host = LinuxHostNet::new();
-            assert!(host.claim_firewall_with(&desired, false, &busy).is_err());
+            assert!(host.claim_with(&desired, false, &busy).is_err());
         }
     }
 
@@ -2992,7 +3128,7 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let fake = FakeIp::default();
         fake.policy.set(true);
-        assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
+        assert!(host.claim_with(&desired, false, &fake).unwrap());
 
         let stale = FakeIp {
             policy: true.into(),
@@ -3000,12 +3136,12 @@ mod tests {
             table_dump: b"throw 2001:db8::/32 proto 82 metric 1024\n",
             ..FakeIp::default()
         };
-        assert!(host.claim_firewall_with(&desired, true, &stale).unwrap());
+        assert!(host.claim_with(&desired, true, &stale).unwrap());
         let log = stale.take();
         assert!(log.contains(&"inspect -6".into()), "{log:?}");
         assert!(!log.contains(&"claim".into()), "claimed twice: {log:?}");
         assert!(log.iter().any(|l| l.contains("2001:db8::/32")), "{log:?}");
-        assert!(host.claim_firewall_with(&desired, true, &stale).unwrap());
+        assert!(host.claim_with(&desired, true, &stale).unwrap());
         assert!(!stale.take().contains(&"inspect -6".into()), "only once");
 
         let busy = FakeIp {
@@ -3015,8 +3151,8 @@ mod tests {
             ..FakeIp::default()
         };
         let mut host = LinuxHostNet::new();
-        assert!(host.claim_firewall_with(&desired, false, &fake).unwrap());
-        assert!(host.claim_firewall_with(&desired, true, &busy).is_err());
+        assert!(host.claim_with(&desired, false, &fake).unwrap());
+        assert!(host.claim_with(&desired, true, &busy).is_err());
     }
 
     #[test]

@@ -2430,7 +2430,8 @@ impl TunActor {
     /// the caller stops the actor, which tears the host state down. Go records a failed
     /// `router.Set` as health and still configures DNS (v1.106.0 `wgengine/userspace.go:913-920`);
     /// this tree deliberately never points the host resolver at a TUN that routes nothing (see
-    /// PORTING.md). Only a failed cleanup of old routes leaves the new ones in and continues.
+    /// PORTING.md). If the routes went in, a firewall, address or route cleanup error stays
+    /// in router health and the retry scheduler handles it while DNS comes up.
     fn start_host(
         &mut self,
         host: Box<dyn ts_host_net::HostNet>,
@@ -2911,6 +2912,10 @@ fn routes_went_in(result: &Result<(), ts_host_net::HostNetError>) -> bool {
 /// has already recorded the error in `Status::health`; the next successful apply clears it. The
 /// build path still tears down, because nothing was routed before it.
 fn log_resteer_failure(error: &ts_host_net::HostNetError) {
+    if error.routes_in_place() {
+        tracing::warn!(%error, "host routes installed with errors, will retry");
+        return;
+    }
     tracing::error!(
         %error,
         "host route re-steer failed; keeping the previous host routes and retrying on the next update"
@@ -7909,6 +7914,7 @@ mod tests {
                 match log.route_results.pop_front() {
                     Some(Err(msg)) => match msg.split_once(": ") {
                         Some(("cleanup", e)) => Err(HostNetError::RouteCleanup(e.to_owned())),
+                        Some(("firewall", e)) => Err(HostNetError::Firewall(e.to_owned())),
                         Some(("address", e)) => {
                             log.v6_unaddressed = true;
                             Err(HostNetError::Address(e.to_owned()))
@@ -11440,6 +11446,15 @@ mod tests {
 
         #[tokio::test]
         async fn failed_first_route_cleanup_keeps_the_device() {
+            check_degraded_start("cleanup: stale route", "stale route").await;
+        }
+
+        #[tokio::test]
+        async fn failed_first_firewall_apply_keeps_the_device() {
+            check_degraded_start("firewall: nft: missing", "nft: missing").await;
+        }
+
+        async fn check_degraded_start(failure: &str, warning: &str) {
             let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
                 spawn_tun_actor_with_health(true).await;
             actor
@@ -11450,7 +11465,7 @@ mod tests {
             log.lock()
                 .unwrap()
                 .route_results
-                .push_back(Err("cleanup: stale route".into()));
+                .push_back(Err(failure.into()));
             actor
                 .ask(super::super::StartHostForTest {
                     host,
@@ -11460,7 +11475,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(actor.is_alive());
-            assert!(router_health_rx.borrow().is_some());
+            assert!(
+                router_health_rx
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .contains(warning)
+            );
             {
                 let l = log.lock().unwrap();
                 assert_eq!(l.teardowns, 0);
@@ -11469,7 +11490,7 @@ mod tests {
                     Some(magic_dns())
                 );
             }
-            // The pending cleanup is retried on the next link change.
+            // The failed step is retried on the next link change.
             actor.ask(MajorLinkChange).await.unwrap();
             assert!(router_health_rx.borrow().is_none());
             assert_eq!(log.lock().unwrap().route_calls.len(), 2);

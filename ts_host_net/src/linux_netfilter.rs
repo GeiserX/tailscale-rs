@@ -514,7 +514,8 @@ mod system {
     fn nft_objects() -> Result<Vec<Value>, HostNetError> {
         let output = Command::new("nft")
             .args(["-j", "-a", "list", "ruleset"])
-            .output()?;
+            .output()
+            .map_err(|e| HostNetError::Route(format!("nft list ruleset: {e}")))?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
                 "nft list ruleset: {}",
