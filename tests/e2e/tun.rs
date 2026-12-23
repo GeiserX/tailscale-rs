@@ -8,10 +8,11 @@ use std::{
 
 use futures_util::FutureExt as _;
 use tailscale::{Config, Device, LinuxNetfilter, NetfilterMode};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use ts_test_util::{firewall_rules, in_new_netns, sh, try_sh};
 
 use crate::{
+    exit_node::{FREE, RawPeer},
     nodes::{Net, round_trip, sees_peer},
     within,
 };
@@ -314,4 +315,57 @@ async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
     assert!(!sh("ip -6 route show table all").contains(NAME));
     assert!(tun.shutdown(None).await);
     is_clean(network_state, &before).await;
+}
+
+/// The exit node sends to programs of this machine under the machine's own tailnet address. The
+/// kernel lets that in for IPv6, so the device has to refuse it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_an_exit_node_never_speaks_for_a_tun_device() {
+    if !in_new_netns("tun::root_an_exit_node_never_speaks_for_a_tun_device") {
+        return;
+    }
+    sh("ip link set lo up");
+    let net = Net::start().await;
+    let mut exit = RawPeer::join(&net, "exit", &["0.0.0.0/0", "::/0"]);
+    let config = Config {
+        accept_dns: false,
+        exit_node: Some(net.control.node("exit").ip().to_string().parse().unwrap()),
+        ..tun_config(&net)
+    };
+    let tun = net.join_with(config).await;
+    sees_peer(&tun, |p| p.display_name.starts_with("exit")).await;
+    prints("ip -4 route get 192.0.2.9", NAME).await;
+    prints("ip -6 route get 2001:db8::9", NAME).await;
+    exit.talk_to("tun").await;
+
+    let own = [
+        IpAddr::from(tun.ipv4_addr().await.unwrap()),
+        tun.ipv6_addr().await.unwrap().into(),
+    ];
+    for (own, free) in own.into_iter().zip(FREE) {
+        let socket = UdpSocket::bind((own, 0)).await.unwrap();
+        let at = socket.local_addr().unwrap();
+        let (forged, free) = (exit.from(own), exit.from(free.parse().unwrap()));
+        exit.datagram(forged, at, b"as this machine");
+        exit.datagram(free, at, b"as another");
+        let mut data = [0; 64];
+        let (n, from) = within("the datagram", socket.recv_from(&mut data))
+            .await
+            .unwrap();
+        assert_eq!((from, &data[..n]), (free, &b"as another"[..]));
+
+        let listener = TcpListener::bind((own, 0)).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        exit.tcp(forged, at, 1000, None, &[]);
+        within(
+            "a connection through the route",
+            exit.connect(free, at, b"x"),
+        )
+        .await;
+        let (_, from) = within("the connection", listener.accept()).await.unwrap();
+        assert_eq!(from, free);
+        assert!(!exit.got_packet_to(own));
+    }
+    assert!(tun.shutdown(None).await);
 }

@@ -86,8 +86,9 @@ impl Node {
             "DiscoKey": self.disco,
             "Addresses": addrs,
             "AllowedIPs": allowed,
-            // MagicDNS then gives the IPv6 address of a node too.
-            "CapMap": { "magicdns-aaaa": null },
+            // MagicDNS then gives the IPv6 address of a node too. A node that has a directory for it
+            // may keep the map.
+            "CapMap": { "magicdns-aaaa": null, "cache-network-maps": null },
             "PrimaryRoutes": self.routes,
             "Endpoints": if with_endpoints { self.endpoints.clone() } else { Value::Null },
             "Hostinfo": { "Services": self.services },
@@ -114,6 +115,8 @@ struct State {
     deltas: bool,
     /// Why control refuses every login, if it does.
     refusal: String,
+    /// Whether it closes every connection.
+    away: bool,
     /// Tasks of the open connections.
     conns: JoinSet<()>,
     /// The server was dropped: a connection accepted just then gets no task.
@@ -185,6 +188,9 @@ impl Control {
         accept.spawn(async move {
             loop {
                 let (conn, _) = listener.accept().await.unwrap();
+                if server.lock().away {
+                    continue;
+                }
                 let serve = server.clone().serve(conn);
                 let mut state = server.lock();
                 if state.closed {
@@ -250,6 +256,15 @@ impl Control {
         self.inner.change(|s| s.register(machine, key, name));
     }
 
+    /// Add a peer with this node key, for which the test speaks at the DERP server.
+    pub fn add_raw_peer(&self, name: &str, key: &str) {
+        let machine = MachinePrivateKey::random().public_key().to_string();
+        self.inner.change(|s| {
+            s.register(machine.clone(), key.to_owned(), name);
+            s.nodes.get_mut(&machine).unwrap().home_derp = 1;
+        });
+    }
+
     /// Give the node `name` another IPv6 address, or none.
     pub fn set_ipv6(&self, name: &str, ip: Option<Ipv6Addr>) {
         self.inner.change_node(name, |n| n.ipv6 = ip);
@@ -291,6 +306,12 @@ impl Control {
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
+    }
+
+    /// Close every connection, also each new one.
+    pub fn go_away(&self) {
+        self.inner.lock().away = true;
+        self.drop_connections();
     }
 
     /// How many map polls the node `id` has opened.
