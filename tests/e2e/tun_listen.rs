@@ -220,6 +220,7 @@ async fn refusals(tun: &Device) {
         port: 443,
         target: ServeTarget::Accept,
     };
+    // This device has no PeerAPI, over which public connections come.
     let public = tun.listen_funnel(&config, FunnelOptions { funnel_only: true });
     let refused = within("the refusal", public).await.err();
     assert!(

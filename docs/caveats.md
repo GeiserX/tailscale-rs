@@ -120,8 +120,8 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   Taildrop, exit-node DNS and Funnel. It has no socket on the host, so nothing on the physical network
   reaches it. The packet filter must allow the port, as in netstack mode. A program of the host that
   listens on the same port is hidden from peers for as long as the node runs.
-- **Funnel only from the tailnet.** `listen_funnel` serves the connections of peers. Public
-  connections need the PeerAPI, which TUN mode does not have, so `funnel_only` returns an error.
+- **Public Funnel connections need the PeerAPI.** Without `peerapi_port`, `listen_funnel` serves only
+  the connections of peers, and `funnel_only` returns an error.
 - **Names as in netstack mode.** `dial` and `query_dns` ask the node's own MagicDNS, with
   the tailnet's records, routes and DNS servers. They never ask the resolver of the host. With
   `accept_dns` off, `dial` finds only the names of nodes. On Windows, DNS servers in the tailnet do
