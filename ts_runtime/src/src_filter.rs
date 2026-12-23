@@ -98,20 +98,48 @@ fn source_filter(
 ///
 /// Go has one WireGuard peer per key, whose allowed IPs come from the node `nodeByKey` gives the
 /// key, the highest node ID (`ipn/ipnlocal/node_backend.go:278-297`, `node_backend.go:781-787`).
+///
+/// The rows come by ascending node ID. Both tables keep the last entry for a prefix, so of the rows
+/// that have the same prefix the one with the highest ID gets it, in both directions.
 pub(crate) fn peer_routes<'a>(
     peers: &'a PeerDb,
     accept_routes: bool,
     exit_node: Option<&'a ts_control::StableNodeId>,
 ) -> impl Iterator<Item = (PeerId, &'a ipnet::IpNet)> + 'a {
     let contested = crate::dataplane::contested_rows(peers);
-    peers
-        .peers()
-        .iter()
-        .filter(move |(id, _)| !contested.contains(id))
-        .flat_map(move |(&id, node)| {
-            node.routes_to_install(accept_routes, exit_node)
-                .map(move |route| (id, route))
-        })
+    let mut rows: Vec<_> = peers.peers().iter().collect();
+    rows.retain(|(id, _)| !contested.contains(id));
+    rows.sort_unstable_by_key(|(id, node)| (node.id, **id));
+    rows.into_iter().flat_map(move |(&id, node)| {
+        node.routes_to_install(accept_routes, exit_node)
+            .map(move |route| (id, route))
+    })
+}
+
+/// The peer that a packet from `ip` comes from, if `ip` is a single address of that peer.
+///
+/// [`peer_routes`] decides, as in the source filter: control can name one address in two peers, and
+/// a route of another peer can cover the address of one that has no tunnel. If a peer may send from
+/// `ip` that does not have it as an address, nobody has it. An address that no route covers brings
+/// no packets. It belongs to the peer that names it, a live one and the highest node ID first.
+pub(crate) fn peer_at<'a>(
+    peers: &'a PeerDb,
+    accept_routes: bool,
+    exit_node: Option<&'a ts_control::StableNodeId>,
+    ip: std::net::IpAddr,
+) -> Option<&'a ts_control::Node> {
+    let has_ip = |node: &&ts_control::Node| crate::status::node_ips(node).any(|own| own == ip);
+    // `max_by_key` gives the last of equal ones, which is the one a table keeps.
+    let sender = peer_routes(peers, accept_routes, exit_node)
+        .filter(|(_, route)| route.contains(&ip))
+        .max_by_key(|(_, route)| route.prefix_len());
+    match sender {
+        Some((id, _)) => peers.peers().get(&id).filter(has_ip),
+        None => {
+            let named = peers.peers().values().filter(has_ip);
+            named.max_by_key(|node| (!node.expired, node.id))
+        }
+    }
 }
 
 #[cfg(test)]
