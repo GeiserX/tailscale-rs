@@ -413,6 +413,15 @@ impl InstalledRoutes {
                         &mut delete,
                     ));
                     self.prefixes.append(&mut added);
+                    // The halves of an exit route that is no longer wanted go all the same.
+                    let mut keep = self.prefixes.clone();
+                    keep.retain(|net| !crate::is_exit_route(net) || required.contains(net));
+                    drop(Self::remove_except(
+                        &self.if_name,
+                        &mut self.prefixes,
+                        &keep,
+                        &mut delete,
+                    ));
                 })?;
                 self.unverified.retain(|n| n != net);
                 continue;
@@ -3504,6 +3513,18 @@ mod tests {
             assert!(log.iter().any(|c| c.contains(pref)), "{log:?}");
             fake.apply(&mut host, &wanted, true).unwrap();
         }
+
+        // A subnet route that is one half of an exit route and cannot go back does not keep the other
+        // halves of an exit node that is cleared.
+        wanted.routed.push("0.0.0.0/1".parse().unwrap());
+        cleared.routed.push("0.0.0.0/1".parse().unwrap());
+        fake.fail_route = Some("0.0.0.0/1");
+        crate::HostNet::restore_exit_routes(&mut host);
+        assert!(fake.apply(&mut host, &wanted, true).is_err());
+        assert!(fake.apply(&mut host, &cleared, true).is_err());
+        assert_eq!(fake.kernel(), ["0.0.0.0/1 unicast", "192.0.2.0/24 unicast"]);
+        fake.fail_route = None;
+        fake.apply(&mut host, &cleared, true).unwrap();
 
         // Without IPv6 on the interface its routes are not needed.
         let mut host = LinuxHostNet::new();

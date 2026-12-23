@@ -1076,13 +1076,28 @@ fn a_route_that_can_be_neither_read_nor_deleted_goes_later() {
     own.teardown(&interface);
     assert!(interface.routed().is_empty());
 
-    // The teardown needs no working read for it, and tries again when the delete fails.
+    // The teardown tries again when the read or the delete fails.
     let (interface, mut own, ..) = start();
+    own.teardown(&interface);
+    interface.unreadable.set(false);
     interface.broken.set(Some((half, false)));
     own.teardown(&interface);
+    assert!(interface.routed().contains(&"0.0.0.0/1".to_owned()));
     interface.broken.set(None);
     own.teardown(&interface);
-    assert!(!interface.routed().contains(&"0.0.0.0/1".to_owned()));
+    assert!(interface.routed().is_empty());
+
+    // Another program put its own route there in the meantime.
+    for teardown in [false, true] {
+        let (interface, mut own, old, _) = start();
+        interface.unreadable.set(false);
+        interface.replace_route("0.0.0.0/1", 77);
+        if !teardown {
+            apply_routes(&interface, BOTH, &old, &mut own).unwrap();
+        }
+        own.teardown(&interface);
+        assert_eq!(interface.routed(), ["0.0.0.0/1"]);
+    }
 }
 
 /// The default route of another program into the adapter can lose against the one of a physical

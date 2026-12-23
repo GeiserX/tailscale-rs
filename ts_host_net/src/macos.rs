@@ -432,13 +432,11 @@ impl MacOsHostNet {
         let mut result = Ok(());
         let unsure = std::mem::take(&mut self.unsure);
         for net in self.installed_routes.installed().to_vec() {
-            if !wanted(&net) {
-                if unsure.contains(&net) {
-                    self.unsure.push(net);
-                }
+            if !which(&net) && !unsure.contains(&net) {
                 continue;
             }
-            if !which(&net) && !unsure.contains(&net) {
+            if !wanted(&net) {
+                self.unsure.push(net);
                 continue;
             }
             match route(&route_add_argv(iface, &net), false) {
@@ -462,7 +460,9 @@ impl MacOsHostNet {
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
     ) {
         let iface = self.installed_routes.if_name().to_owned();
-        if let Err(error) = self.add_again(&iface, route, crate::is_exit_route, |_| true) {
+        if let Err(error) =
+            self.add_again(&iface, route, crate::is_exit_route, crate::is_exit_route)
+        {
             tracing::warn!(%error, "an exit route is missing");
         }
     }
@@ -1746,6 +1746,27 @@ mod tests {
         let (log, result) = apply_routes(&mut host, &cleared, |_| None);
         result.unwrap();
         assert_eq!(log, ["-n -q delete -inet6 ::/1 -interface utun9"]);
+
+        // The old address can take a route along whose delete failed.
+        exit.self_v6 = Some("fd7a::1/128".parse().unwrap());
+        apply_routes(&mut host, &exit, |_| None).1.unwrap();
+        cleared.self_v6 = Some("fd7a::2/128".parse().unwrap());
+        apply_routes(&mut host, &cleared, stuck).1.unwrap_err();
+        exit.self_v6 = cleared.self_v6;
+        assert!(!host.has_exit_routes());
+        let (log, result) = apply_routes(&mut host, &exit, |_| None);
+        result.unwrap();
+        assert!(log.iter().any(|l| l.contains("add -inet6 ::/1")), "{log:?}");
+
+        // A selection puts back the exit routes, and no subnet that is no longer wanted.
+        host.installed_routes
+            .record("utun9", "2001:db8::/32".parse().unwrap());
+        host.unsure.push("2001:db8::/32".parse().unwrap());
+        host.restore_exit_routes_with(|argv, _| {
+            assert!(!argv.concat().contains("2001:db8"), "{argv:?}");
+            Ok(())
+        });
+        assert_eq!(host.unsure.len(), 1);
     }
 
     /// Taking the new address off again in a rollback can drop the IPv6 routes too. Without them

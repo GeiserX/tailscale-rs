@@ -90,7 +90,7 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
   public IPv6, IPv4 exit routes install cleanly without a warning; if IPv6 is turned off while an
   exit node is already active (including across a key expiry and renewal), IPv4 exit routes stay
   installed and router health warns that host IPv6 leaves outside the exit node. The node does not
-  watch the adapter for this. An exit node that was selected while the node key was expired counts as
+  watch the adapter for this. The first exit node, selected while the node key was expired, counts as
   new at the renewal. If it is refused then, no route goes in, router health says why, and the node
   tries again until you enable IPv6 or clear the exit node. If someone turns off an IP family while an exit node is active, that
   traffic leaves outside the exit node, without a warning, until the next network change, map update
@@ -128,8 +128,8 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 - **IPv6 must be on in the kernel.** Linux can turn it off for the whole host or for one interface.
   The node then installs no IPv6 address, route or DNS server on the interface. IPv6 of the host
   then does not go through an exit node, as with Go.
-- **IPv6 policy routing for an exit node.** If the interface has IPv6 but the kernel has no IPv6 policy
-  routing, the node refuses to start with an exit node or to select the first one. Turn IPv6 off on
+- **IPv6 policy routing for an exit node.** If the interface has IPv6 and the kernel has policy routing
+  for IPv4 but not for IPv6, the node refuses to start with an exit node or to select the first one. Turn IPv6 off on
   the interface to use the exit node for IPv4 only.
 - **Policy rules of other programs.** The node uses the rules 5210 to 5270. It does not look at rules
   with a lower number. Such a rule can send traffic around the exit node, for example one that looks up

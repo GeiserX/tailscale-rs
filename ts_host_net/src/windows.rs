@@ -281,6 +281,13 @@ struct OwnRoutes {
     has_v6_address: bool,
 }
 
+/// Whether `row` can be a route that this node added: its metric and its protocol
+/// (`MIB_IPPROTO_NETMGMT`) are the ones that [`Interface::set_route`] gives. For a route whose real
+/// row was never read.
+fn can_be_ours(row: &RouteRow) -> bool {
+    (row.metric, row.protocol) == (0, 3)
+}
+
 impl OwnRoutes {
     /// Whether the adapter has a tailnet IPv6 address and can reach IPv6 MagicDNS.
     fn has_v6_address(&self) -> bool {
@@ -313,7 +320,7 @@ impl OwnRoutes {
             .map(|row| (row.net, row))
             .collect();
         for net in std::mem::take(&mut self.unread) {
-            if let Some(row) = have.get(&net) {
+            if let Some(row) = have.get(&net).filter(|row| can_be_ours(row)) {
                 self.rows.insert(net, (*row).clone());
                 self.installed.record(&plan.if_name, net);
             }
@@ -362,9 +369,14 @@ impl OwnRoutes {
         self.installed
             .teardown(|_, net| Ok(delete_route(interface, rows, net)?));
         self.unread.retain(|net| {
-            let deleted = interface.set_route(net, false);
+            let deleted = match interface.route(net) {
+                Ok(Some(row)) if can_be_ours(&row) => interface.set_route(net, false),
+                Ok(_) => Ok(()),
+                // It may be the route of another program by now. Ours goes with the adapter.
+                Err(e) => Err(e),
+            };
             if let Err(e) = &deleted {
-                tracing::warn!(%net, error = %e, "could not remove a route that cannot be read");
+                tracing::warn!(%net, error = %e, "could not remove a route");
             }
             deleted.is_err()
         });
