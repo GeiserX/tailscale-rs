@@ -11,10 +11,11 @@
 //!
 //! ## Storage + reconcile (full-replace)
 //!
-//! The manager holds the current [`ServeState`](ts_control::ServeState) plus one [`tokio::task::AbortHandle`] per bound
-//! port behind a single `Arc<Mutex<Inner>>` (mirroring [`crate::fallback_tcp::FallbackTcpManager`]).
-//! [`ServeManager::set`](crate::serve::ServeManager::set) uses **full-replace** semantics: it aborts *every* existing accept loop and
-//! respawns from the new config. Go reconciles incrementally (leaving unchanged ports running); we
+//! The manager holds the current [`ServeState`](ts_control::ServeState) plus the task that owns the listeners of that config
+//! behind a single `Arc<Mutex<Inner>>` (mirroring [`crate::fallback_tcp::FallbackTcpManager`]).
+//! [`ServeManager::set`](crate::serve::ServeManager::set) uses **full-replace** semantics: it stops *every* existing accept loop and
+//! respawns from the new config. The new config binds its ports only after the listeners of the
+//! previous one are closed, because the netstack refuses a second listener on a port. Go reconciles incrementally (leaving unchanged ports running); we
 //! do full-replace because it is simpler and correct, and a `SetServeConfig` is a rare control-plane
 //! operation, not a hot path. The passed [`ServeState`](ts_control::ServeState) becomes the whole config (REPLACE, matching
 //! Go). `pure_reconcile` computes the add/remove port deltas for testing and documentation, even
@@ -44,14 +45,19 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
 };
 
-use netstack::{CreateSocket, netcore::Channel, netsock::TcpStream as OverlayStream};
+use netstack::{
+    CreateSocket,
+    netcore::Channel,
+    netsock::{TcpListener, TcpStream as OverlayStream},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinSet,
 };
 use ts_control::{ServeState, ServeTarget, tls::TlsAcceptor};
 
@@ -114,24 +120,22 @@ struct Inner {
     /// The currently-stored config (what [`get`](ServeManager::get) returns). Empty default until
     /// the first `set`.
     state: ServeState,
-    /// One accept-loop abort handle per currently-bound port. Aborting a handle stops that port's
-    /// accept loop (and, transitively, drops its listener so the overlay port is released).
-    ports: BTreeMap<u16, tokio::task::AbortHandle>,
+    /// The accept loops of `state`, once there was a `set`.
+    running: Option<Running>,
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        for h in self.ports.values() {
-            h.abort();
-        }
-    }
+/// The accept loops of one config. Dropping `stop` ends them and closes their listeners.
+struct Running {
+    stop: oneshot::Sender<()>,
+    /// Ends when the listeners are closed.
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// Owns the stored Serve config and the live per-port accept loops (`tsnet` serving runtime).
 ///
 /// Built once from the application netstack [`Channel`] and the device's overlay IPv4, held by the
 /// [`crate::Runtime`]. [`set`](Self::set) replaces the whole config (full-replace reconcile);
-/// dropping the manager (with the runtime / device) aborts every accept loop.
+/// dropping the manager (with the runtime / device) stops every accept loop.
 pub struct ServeManager {
     inner: Arc<Mutex<Inner>>,
     channel: Channel,
@@ -148,7 +152,7 @@ impl ServeManager {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 state: ServeState::default(),
-                ports: BTreeMap::new(),
+                running: None,
             })),
             channel,
             self_ipv4,
@@ -181,8 +185,8 @@ impl ServeManager {
     /// reconcile.
     ///
     /// `state` is the new config; `resolved` carries the per-port target + (for TLS ports) the
-    /// pre-built acceptor, one entry per port of `state.serve_plan()`. Aborts every existing accept
-    /// loop and spawns one per port in `resolved`. Returns a fresh [`ServeAcceptedReceiver`] delivering
+    /// pre-built acceptor, one entry per port of `state.serve_plan()`. Stops every existing accept
+    /// loop and, once their listeners are closed, spawns one per port in `resolved`. Returns a fresh [`ServeAcceptedReceiver`] delivering
     /// connections for every [`ServeTarget::Accept`] port (empty if there are none).
     ///
     /// The caller is responsible for validating and planning `state` and for obtaining the acceptors
@@ -196,33 +200,50 @@ impl ServeManager {
         // A bounded channel back-pressures a slow embedder rather than buffering unboundedly.
         let (accept_tx, accept_rx) = mpsc::channel::<ServeAccepted>(MAX_SERVE_CONNS_PER_PORT);
 
-        let mut new_ports: BTreeMap<u16, tokio::task::AbortHandle> = BTreeMap::new();
-        for (port, rp) in resolved {
-            let channel = self.channel.clone();
-            let self_ipv4 = self.self_ipv4;
-            let callers = Callers {
-                tracker: self.tracker.clone(),
-                proxy_map: self.proxy_map.clone(),
-            };
-            let accept_tx = accept_tx.clone();
-            let handle = tokio::spawn(async move {
-                if let Err(e) = run_port(channel, self_ipv4, port, rp, accept_tx, callers).await {
-                    tracing::warn!(%port, error = %e, "serve listener exited");
-                }
-            })
-            .abort_handle();
-            new_ports.insert(port, handle);
-        }
+        let channel = self.channel.clone();
+        let self_ipv4 = self.self_ipv4;
+        let callers = Callers {
+            tracker: self.tracker.clone(),
+            proxy_map: self.proxy_map.clone(),
+        };
+        let (stop, stopped) = oneshot::channel();
 
-        // Swap in the new state + handles under the lock; aborting the OLD handles happens when the
-        // replaced map is dropped at end of scope (after the lock is released).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.state = state;
-        let old = std::mem::replace(&mut inner.ports, new_ports);
+        let old = inner.running.take();
+        let task = tokio::spawn(async move {
+            if let Some(Running { stop, task }) = old {
+                drop(stop);
+                // An error means that the task is gone, and its listeners with it.
+                let _ended = task.await;
+            }
+            // Bind here, where nothing cancels it: a cancelled bind can leave its port taken.
+            let mut loops = JoinSet::new();
+            for (port, rp) in resolved {
+                // Anti-leak: bind the OVERLAY netstack on this node's own tailnet IPv4, never a
+                // host socket.
+                let listener = match channel.tcp_listen((self_ipv4, port).into()).await {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        tracing::warn!(%port, error = %e, "serve port not bound");
+                        continue;
+                    }
+                };
+                tracing::debug!(%port, "serve listener accepting");
+                let (accept_tx, callers) = (accept_tx.clone(), callers.clone());
+                loops.spawn(async move {
+                    if let Err(e) = run_port(listener, port, rp, accept_tx, callers).await {
+                        tracing::warn!(%port, error = %e, "serve listener exited");
+                    }
+                });
+            }
+            drop(accept_tx);
+            // The sender is only ever dropped.
+            let _stopped = stopped.await;
+            loops.shutdown().await;
+        });
+        inner.running = Some(Running { stop, task });
         drop(inner);
-        for h in old.values() {
-            h.abort();
-        }
 
         accept_rx
     }
@@ -258,21 +279,15 @@ fn pure_reconcile(
     (to_add, to_remove)
 }
 
-/// Accept loop for one serve port: bind the overlay listener on `(self_ipv4, port)` and dispatch
-/// each accepted connection per `rp.target`, capped at [`MAX_SERVE_CONNS_PER_PORT`] in flight.
+/// Accept loop for one serve port: dispatch each connection that `listener` accepts per
+/// `rp.target`, capped at [`MAX_SERVE_CONNS_PER_PORT`] in flight.
 async fn run_port(
-    channel: Channel,
-    self_ipv4: Ipv4Addr,
+    listener: TcpListener,
     port: u16,
     rp: ResolvedPort,
     accept_tx: mpsc::Sender<ServeAccepted>,
     callers: Callers,
 ) -> Result<(), netstack::netcore::Error> {
-    // Anti-leak: bind the OVERLAY netstack on this node's own tailnet IPv4, never a host socket.
-    let listen_addr = SocketAddr::new(self_ipv4.into(), port);
-    let listener = channel.tcp_listen(listen_addr).await?;
-    tracing::debug!(%port, "serve listener accepting");
-
     let rp = Arc::new(rp);
     let inflight = Arc::new(Semaphore::new(MAX_SERVE_CONNS_PER_PORT));
 
@@ -1723,7 +1738,7 @@ mod tests {
         let lookup = async |whois| Ok(tracker.ask(whois).await?);
         let who = manager.proxy_map.whois(&lookup, None, seen).await.unwrap();
         assert_eq!(who.expect("a known caller").node.stable_id, peer.stable_id);
-        let no_port = SocketAddr::new(seen.ip(), 0);
+        let no_port = std::net::SocketAddr::new(seen.ip(), 0);
         assert!(
             manager
                 .proxy_map
@@ -1747,6 +1762,78 @@ mod tests {
         })
         .await
         .expect("the closed connection is forgotten");
+    }
+
+    /// A port that stays, or that comes back at once, belongs to the last config.
+    #[tokio::test]
+    async fn every_config_gets_its_ports() {
+        use netstack::{HasChannel, netcore::NetstackControl};
+        use tokio::net::TcpListener;
+
+        const PORT: u16 = 5432;
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = JoinSet::new();
+        stacks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        stacks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        let (me, caller) = (Ipv4Addr::new(192, 0, 2, 9), Ipv4Addr::new(192, 0, 2, 1));
+        srv.set_ips([me.into()]).await.unwrap();
+        cli.set_ips([caller.into()]).await.unwrap();
+
+        let manager = ServeManager::new(srv.clone(), me);
+        let forward = |to: &TcpListener| {
+            let to = to.local_addr().unwrap().to_string();
+            let target = ServeTarget::TcpForward { to };
+            let acceptor = None;
+            BTreeMap::from([(PORT, ResolvedPort { target, acceptor })])
+        };
+        let mut local = 40000;
+        for between in 0..4 {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // Other configs come and go before this one has bound anything.
+            for i in 0..between {
+                let ports = if i % 2 == 0 {
+                    BTreeMap::new()
+                } else {
+                    forward(&backend)
+                };
+                drop(manager.set(ServeState::default(), ports));
+            }
+            let _accepted = manager.set(ServeState::default(), forward(&backend));
+
+            // The first dials can still find the previous config, or no listener.
+            let dials = async {
+                let mut open = Vec::new();
+                loop {
+                    local += 1;
+                    let dial = cli.tcp_connect((caller, local).into(), (me, PORT).into());
+                    open.extend(dial.await);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                conn = backend.accept() => drop(conn.unwrap()),
+                () = dials => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                    panic!("no listener for the config after {between} others");
+                }
+            }
+        }
+
+        // Without a manager there is no listener.
+        drop(manager);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !srv.bound_tcp_ports().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the port is free again");
     }
 
     #[tokio::test]
