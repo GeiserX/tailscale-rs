@@ -99,7 +99,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::Ordering::Relaxed};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1270,11 +1270,7 @@ impl Server {
             crate::state_file::mk_state_dir(root).map_err(Error::Store)?;
         }
         let dest = self.key_dest_in(root.as_deref())?;
-        // A new identity has no login to repeat: registering it is the login.
-        let force_login = match &dest {
-            Some(dest) if force_login => dest.holds_identity()?,
-            _ => false,
-        };
+        let stored = dest.as_ref().map(KeyDest::holds_identity).transpose()? == Some(true);
         let (mut config, dest) = self
             .build_config_at_with_env(dest, root.as_deref(), crate::config::non_empty_env)
             .await?;
@@ -1289,10 +1285,13 @@ impl Server {
         let c2n_local_api = Arc::new(C2nLocalApi::default());
         config.c2n_local_api = Some(c2n_local_api.clone());
 
-        let device = Arc::new(Device::new(&config, self.device_auth_key()).await?);
+        let mut device = Device::new(&config, self.device_auth_key()).await?;
+        device.stored_node_key = stored;
+        let device = Arc::new(device);
         c2n_local_api.attach(&device);
         if let Some(dest) = dest {
-            if force_login {
+            // A new identity has no login to repeat: registering it is the login.
+            if force_login && stored {
                 *self.forced_login.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ForcedLogin::spawn(&device));
             }
@@ -2047,7 +2046,9 @@ fn device_status_fn(weak: Weak<Device>) -> localapi::StatusFn {
                 Some(dev) => dev
                     .status()
                     .await
-                    .map(|s| ipnstate::status_json(&s))
+                    .map(|s| {
+                        ipnstate::status_json(&s, dev.stored_node_key, dev.logged_out.load(Relaxed))
+                    })
                     .map_err(|e| e.to_string()),
                 None => Err("device has shut down".to_string()),
             }

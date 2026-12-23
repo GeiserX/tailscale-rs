@@ -189,9 +189,7 @@ async fn endpoints(
         Target::Ip(_) => None,
     };
     let me = me.borrow();
-    let me = me
-        .as_ref()
-        .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+    let me = me.as_ref().ok_or(Error::NotConnected)?;
     let ips = crate::tailscale_ips_from_node(me, enable_ipv6);
     let (addr, port) = match target {
         Target::Ip(addr) => (addr.ip().to_canonical(), addr.port()),

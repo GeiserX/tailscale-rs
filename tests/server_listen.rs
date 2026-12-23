@@ -337,6 +337,46 @@ fn registration(error: Error) -> RegistrationError {
     }
 }
 
+/// `HaveNodeKey` of the LocalAPI status: a node that starts on a stored key has it before control
+/// answers, a new node once control accepts it, and no node after a logout (Go
+/// `ipn/ipnlocal/local.go:1570,7230-7235`).
+async fn stored_key(answer: &watch::Sender<Answer>) {
+    let dir = std::env::temp_dir().join(format!("ts-rs-have-key-{}", std::process::id()));
+    let start = async |now: Answer| {
+        answer.send_replace(now);
+        let mut server = Server::new();
+        server.dir = Some(dir.clone());
+        server.control_url = Some(control(answer.subscribe()).await);
+        server.configure(|config| {
+            config.allow_http_key_fetch = true;
+            config.disable_port_mapper = true;
+        });
+        server
+    };
+    let has_key = async |server: &Server| {
+        let client = server.local_client().await.unwrap();
+        let body: Value = serde_json::from_slice(&client.status().await.unwrap()).unwrap();
+        body.get("HaveNodeKey") == Some(&Value::Bool(true))
+    };
+
+    let server = start(Answer::Silence).await;
+    assert!(!has_key(&server).await, "a new node");
+    server.close(None).await;
+
+    let server = start(Answer::LoginUrl).await;
+    reaches(&server, |state| matches!(state, DeviceState::NeedsLogin(_))).await;
+    assert!(has_key(&server).await, "a stored key, before the login");
+    answer.send_replace(Answer::Accept);
+    reaches(&server, |state| *state == DeviceState::Running).await;
+    let ips = tokio::time::timeout(Duration::from_secs(10), server.tailscale_ips()).await;
+    ips.expect("a netmap comes").unwrap();
+    assert!(has_key(&server).await);
+    server.logout().await.expect("control takes the logout");
+    assert!(!has_key(&server).await, "after the logout");
+    server.close(None).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn listen_calls_wait_until_the_node_is_up() {
     // SAFETY: this is the only test of this program, and no other thread runs yet.
@@ -404,6 +444,8 @@ fn listen_calls_wait_until_the_node_is_up() {
         let error = end_of(up_task(&server)).await.expect_err("a refusal");
         let refused = RegistrationError::AuthRejected("no such key".into());
         assert_eq!(registration(error), refused);
+
+        stored_key(&answer).await;
 
         // The device stops.
         let (server, mut calls) = listen(&answer).await;
