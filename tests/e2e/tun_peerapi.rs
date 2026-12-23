@@ -286,7 +286,11 @@ async fn taildrop(net: &Net, tun: &Device, peer: &Device, ip: IpAddr) {
     let sent = peer.send_file(&node, "sent.txt", 4, &b"sent"[..]);
     within("the file", sent).await.unwrap();
     net.control.set_owner("peer", 2, &[]);
-    until_status(peer, ip, &put("other.txt", "other"), " 403 ").await;
+    // Ask without a file until the change is there: an earlier upload would still arrive.
+    let probe = b"GET /v0/put/ HTTP/1.1\r\nHost: peer\r\n\r\n";
+    until_status(peer, ip, probe, " 403 ").await;
+    let refused = ask(peer, ip, &put("other.txt", "other")).await;
+    assert!(status(&refused).contains(" 403 "), "{}", status(&refused));
     net.control.set_owner("peer", 1, &[]);
 
     let files = tun.taildrop_waiting_files().unwrap();
