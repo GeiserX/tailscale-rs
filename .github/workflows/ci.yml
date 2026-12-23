@@ -66,8 +66,7 @@ jobs:
     # GitHub-hosted minutes. The inherited `build_test`/`arch_independent` matrices target other
     # self-hosted labels (`linux-x86_64-16cpu`, …) that don't exist here and stay owner-gated.
     # Pinned to 24.04, not `ubuntu-latest`: the ts_python pyo3 cdylib links libpython3.12, which
-    # 24.04 ships and 26.04 (the `ubuntu-latest` image since late October 2026) does not. The
-    # target/ cache key carries no image name, so a moved image also restores a 3.12 build config.
+    # 24.04 ships and 26.04 (the `ubuntu-latest` image since late October 2026) does not.
     runs-on: ubuntu-24.04
     # Skip on tag pushes: this lane verifies code, and `publish` (which fires on tags) deliberately
     # does NOT depend on it, so re-running the full build+test on every release tag gates nothing.
@@ -111,10 +110,12 @@ jobs:
           # rejects commas. Multiple components (`clippy,rustfmt`) would fail that key validation,
           # so install them in a separate step below and pass none here (like `musl_static`).
           components: ""
-          # Distinct target/ cache from the musl lanes: this lane builds a native host workspace,
-          # they build cross containers with a different glibc. Sharing one cache risks the same
-          # cross-container build-script GLIBC mismatch (see the note on `musl_static`).
+          # Distinct toolchain cache from the musl lanes.
           cache-key: hosted-test
+          # target/ is over 9 GB compressed here, and the repository has 10 GB for all its caches. A
+          # copy takes minutes to save and to restore, does not make the build faster, and pushes out
+          # the MSVC headers below, which then take 6 to 10 minutes to download again.
+          cache-target: "false"
       - name: Install clippy + rustfmt
         # Pin the component add to the EXACT toolchain `cargo fmt`/`cargo clippy` will resolve (the
         # repo's `rust-toolchain.toml` channel), not rustup's ambient default. The persistent

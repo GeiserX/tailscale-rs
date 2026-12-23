@@ -24,6 +24,10 @@ inputs:
     required: true
     default: init
 
+  cache-target:
+    description: Cache target/ too. Set this to "false" in a job whose target/ costs more to store than it saves.
+    default: "true"
+
 outputs:
   toolchain_cache_hit:
     description: Did the toolchain cache hit?
@@ -63,6 +67,7 @@ runs:
 
     - name: Cache target/
       id: cache-rust-target
+      if: inputs.cache-target == 'true'
       uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
       with:
         path: |
