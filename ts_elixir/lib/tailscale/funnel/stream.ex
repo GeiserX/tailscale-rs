@@ -3,6 +3,8 @@ defmodule Tailscale.Funnel.Stream do
   Connections that a `Tailscale.Funnel.Listener` accepted. TLS is already terminated.
   """
 
+  alias Tailscale.{Native, Wait}
+
   @typedoc """
   A handle to an accepted Funnel connection.
   """
@@ -12,30 +14,39 @@ defmodule Tailscale.Funnel.Stream do
   @doc """
   Send data to the client, returning the number of bytes actually sent.
   """
-  def send(stream, msg), do: Tailscale.Native.funnel_send(stream, msg)
+  def send(stream, msg), do: Native.funnel_send(stream, msg)
 
-  @spec recv(t()) :: {:ok, binary()} | {:error, any()}
+  @spec recv(t(), timeout()) :: {:ok, binary()} | {:error, any()}
   @doc """
-  Receive data, blocking until at least one byte is ready. An empty binary means that the client
-  finished sending.
+  Receive data, blocking until at least one byte is ready, or until `timeout` milliseconds have
+  passed: then it returns `{:error, :timeout}`. An empty binary means that the client finished sending.
+
+  A process that times out or is killed while it waits loses no data: the next call returns it. A call
+  holds no thread of the VM while it waits.
   """
-  def recv(stream), do: Tailscale.Native.funnel_recv(stream)
+  def recv(stream, timeout \\ :infinity) do
+    Wait.receive_from(
+      fn -> Native.funnel_recv_take(stream) end,
+      fn ref -> Native.funnel_recv_wait(stream, ref) end,
+      timeout
+    )
+  end
 
   @spec close(t()) :: :ok | {:error, any()}
   @doc """
-  Finish sending, so that the client sees the end of the stream. `recv/1` still works.
+  Finish sending, so that the client sees the end of the stream. `recv/2` still works.
   """
-  def close(stream), do: Tailscale.Native.funnel_close(stream)
+  def close(stream), do: Native.funnel_close(stream)
 
   @spec target(t()) :: String.t()
   @doc """
   The `host:port` the client connected to.
   """
-  def target(stream), do: Tailscale.Native.funnel_target(stream)
+  def target(stream), do: Native.funnel_target(stream)
 
   @spec src(t()) :: String.t()
   @doc """
   The client's `ip:port`.
   """
-  def src(stream), do: Tailscale.Native.funnel_src(stream)
+  def src(stream), do: Native.funnel_src(stream)
 end

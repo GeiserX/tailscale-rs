@@ -25,6 +25,7 @@ defmodule :tailscale_tcp_listener do
   """
 
   defdelegate accept(listener), to: Tailscale.Tcp.Listener
+  defdelegate accept(listener, timeout), to: Tailscale.Tcp.Listener
   defdelegate local_addr(listener), to: Tailscale.Tcp.Listener
 end
 
@@ -36,6 +37,7 @@ defmodule :tailscale_tcp_stream do
   defdelegate send(stream, msg), to: Tailscale.Tcp.Stream
   defdelegate send_all(stream, msg), to: Tailscale.Tcp.Stream
   defdelegate recv(stream), to: Tailscale.Tcp.Stream
+  defdelegate recv(stream, timeout), to: Tailscale.Tcp.Stream
   defdelegate local_addr(stream), to: Tailscale.Tcp.Stream
   defdelegate remote_addr(stream), to: Tailscale.Tcp.Stream
 end
@@ -48,5 +50,6 @@ defmodule :tailscale_udp do
   defdelegate bind(dev, addr, port), to: Tailscale.Udp
   defdelegate send(sock, remote, port, payload), to: Tailscale.Udp
   defdelegate recv(sock), to: Tailscale.Udp
+  defdelegate recv(sock, timeout), to: Tailscale.Udp
   defdelegate local_addr(sock), to: Tailscale.Udp
 end

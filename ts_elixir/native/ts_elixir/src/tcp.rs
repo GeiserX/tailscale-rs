@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
-use rustler::{Encoder, ResourceArc};
+use rustler::{Encoder, ResourceArc, Term};
 
-use crate::{Bytes, IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ok_arc};
+use crate::{
+    Bytes, IpOrSelf, TOKIO_RUNTIME, atoms, erl_result, ip_from_erl, ok_arc,
+    wait::{Inbound, Wait, received_to_erl},
+};
 
 pub(crate) struct TcpListener {
     inner: Arc<tailscale::netstack::TcpListener>,
+    accepted: Inbound<tailscale::netstack::TcpStream>,
     /// Keeps the device running while the program holds only the listener.
     _device: ResourceArc<crate::Device>,
 }
@@ -15,8 +19,10 @@ impl TcpListener {
         inner: tailscale::netstack::TcpListener,
         device: ResourceArc<crate::Device>,
     ) -> Self {
+        let inner = Arc::new(inner);
         Self {
-            inner: Arc::new(inner),
+            accepted: accepting(&inner),
+            inner,
             _device: device,
         }
     }
@@ -24,6 +30,35 @@ impl TcpListener {
 
 pub(crate) struct TcpStream {
     inner: Arc<tailscale::netstack::TcpStream>,
+    received: Inbound<Bytes>,
+}
+
+impl TcpStream {
+    fn new(inner: tailscale::netstack::TcpStream) -> Self {
+        let inner = Arc::new(inner);
+        Self {
+            received: receiving(&inner),
+            inner,
+        }
+    }
+}
+
+pub(crate) fn accepting(
+    listener: &Arc<tailscale::netstack::TcpListener>,
+) -> Inbound<tailscale::netstack::TcpStream> {
+    let listener = Arc::clone(listener);
+    Inbound::reading(move || {
+        let listener = Arc::clone(&listener);
+        async move { Ok(listener.accept().await?) }
+    })
+}
+
+pub(crate) fn receiving(stream: &Arc<tailscale::netstack::TcpStream>) -> Inbound<Bytes> {
+    let stream = Arc::clone(stream);
+    Inbound::reading(move || {
+        let stream = Arc::clone(&stream);
+        async move { Ok(Bytes(stream.recv_bytes().await?.to_vec())) }
+    })
 }
 
 #[rustler::resource_impl]
@@ -70,9 +105,7 @@ fn tcp_connect(
         let addr = addr.ok_or("invalid ip addr")?;
         let sock = dev.tcp_connect((addr, port).into()).await?;
 
-        ok_arc(TcpStream {
-            inner: Arc::new(sock),
-        })
+        ok_arc(TcpStream::new(sock))
     });
 
     erl_result(env, sock)
@@ -91,27 +124,26 @@ fn tcp_connect_by_name(
     let sock = TOKIO_RUNTIME.block_on(async move {
         let sock = dev.connect_by_name(&name, port).await?;
 
-        ok_arc(TcpStream {
-            inner: Arc::new(sock),
-        })
+        ok_arc(TcpStream::new(sock))
     });
 
     erl_result(env, sock)
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn tcp_accept(env: rustler::Env<'_>, sock: ResourceArc<TcpListener>) -> impl Encoder {
-    let inner = sock.inner.clone();
+#[rustler::nif]
+fn tcp_accept_take(env: rustler::Env<'_>, listener: ResourceArc<TcpListener>) -> Term<'_> {
+    received_to_erl(env, listener.accepted.receive(), |stream| {
+        (atoms::ok(), ResourceArc::new(TcpStream::new(stream))).encode(env)
+    })
+}
 
-    let sock = TOKIO_RUNTIME.block_on(async move {
-        let stream = inner.accept().await?;
-
-        ok_arc(TcpStream {
-            inner: Arc::new(stream),
-        })
-    });
-
-    erl_result(env, sock)
+#[rustler::nif]
+fn tcp_accept_wait(
+    env: rustler::Env<'_>,
+    listener: ResourceArc<TcpListener>,
+    reference: Term<'_>,
+) -> ResourceArc<Wait> {
+    ResourceArc::new(Wait::start(env, reference, listener.accepted.ready()))
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
@@ -124,16 +156,20 @@ fn tcp_send(env: rustler::Env, sock: ResourceArc<TcpStream>, msg: Bytes) -> rust
     }
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn tcp_recv(env: rustler::Env, sock: ResourceArc<TcpStream>) -> impl Encoder {
-    let inner = sock.inner.clone();
+#[rustler::nif]
+fn tcp_recv_take(env: rustler::Env<'_>, sock: ResourceArc<TcpStream>) -> Term<'_> {
+    received_to_erl(env, sock.received.receive(), |bytes| {
+        (atoms::ok(), bytes).encode(env)
+    })
+}
 
-    let buf = TOKIO_RUNTIME.block_on(async move {
-        let buf = inner.recv_bytes().await?;
-        Result::<_>::Ok(Bytes(buf.to_vec()))
-    });
-
-    erl_result(env, buf)
+#[rustler::nif]
+fn tcp_recv_wait(
+    env: rustler::Env<'_>,
+    sock: ResourceArc<TcpStream>,
+    reference: Term<'_>,
+) -> ResourceArc<Wait> {
+    ResourceArc::new(Wait::start(env, reference, sock.received.ready()))
 }
 
 #[rustler::nif]

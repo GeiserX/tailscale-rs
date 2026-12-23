@@ -2,21 +2,25 @@
 
 use std::sync::Arc;
 
-use rustler::{Encoder, ResourceArc};
+use rustler::{Encoder, ResourceArc, Term};
+use tailscale::WatchError;
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf},
-    sync::{Mutex, mpsc, watch},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf},
+    sync::{Mutex, mpsc},
 };
 use ts_runtime::{funnel::FunnelAccepted, serve::AsyncReadWrite};
 
-use crate::{Bytes, Device, Result, TOKIO_RUNTIME, atoms, erl_result, ok_arc};
+use crate::{
+    Bytes, Device, Result, TOKIO_RUNTIME, atoms, erl_result,
+    wait::{Events, Inbound, Subscription, Wait, received_to_erl},
+};
 
 /// The most bytes one `funnel_recv` returns.
 const RECV_CHUNK: usize = 16 * 1024;
 
 /// A Funnel listener. It listens until `funnel_close_listener` is called or Erlang collects it.
 pub(crate) struct FunnelListener {
-    inner: Arc<Incoming<FunnelAccepted>>,
+    incoming: Subscription<mpsc::Receiver<FunnelAccepted>, ()>,
     /// Keeps the device running while the program holds only the listener.
     _device: ResourceArc<Device>,
 }
@@ -27,43 +31,26 @@ impl FunnelListener {
         device: ResourceArc<Device>,
     ) -> Self {
         Self {
-            inner: Arc::new(Incoming::new(incoming)),
+            incoming: Subscription::new(incoming, ()),
             _device: device,
         }
     }
 }
 
 /// The accept queue of a listener. Dropping it, or closing it, is what stops the listener.
-struct Incoming<T> {
-    queue: Mutex<mpsc::Receiver<T>>,
-    closed: watch::Sender<bool>,
+impl<T: Send + 'static> Events for mpsc::Receiver<T> {
+    type Event = T;
+
+    async fn recv(&mut self) -> core::result::Result<T, WatchError> {
+        mpsc::Receiver::recv(self).await.ok_or(WatchError::Closed)
+    }
 }
 
-impl<T> Incoming<T> {
-    fn new(queue: mpsc::Receiver<T>) -> Self {
-        Self {
-            queue: Mutex::new(queue),
-            closed: watch::Sender::new(false),
-        }
-    }
-
-    async fn accept(&self) -> Result<T> {
-        let mut closed = self.closed.subscribe();
-        let accepted = tokio::select! {
-            biased;
-            _ = closed.wait_for(|closed| *closed) => None,
-            accepted = async { self.queue.lock().await.recv().await } => accepted,
-        };
-        accepted.ok_or_else(|| "the funnel listener is closed".into())
-    }
-
-    /// End every waiting `accept`, then stop the listener and drop what it did not accept yet.
-    async fn close(&self) {
-        self.closed.send_replace(true);
-        let mut queue = self.queue.lock().await;
-        queue.close();
-        while queue.try_recv().is_ok() {}
-    }
+/// End every waiting `accept`, then stop the listener and drop what it did not accept yet.
+async fn close<T: Send + 'static>(incoming: &Subscription<mpsc::Receiver<T>, ()>) {
+    incoming.close();
+    // A wait that has the queue drops it, which is over when this ends.
+    incoming.ready().await;
 }
 
 /// A connection a [`FunnelListener`] accepted, with TLS already terminated. The two directions are
@@ -72,6 +59,30 @@ pub(crate) struct FunnelStream {
     target: String,
     src: String,
     io: Arc<Halves<Box<dyn AsyncReadWrite>>>,
+    received: Inbound<Bytes>,
+}
+
+impl FunnelStream {
+    fn new(accepted: FunnelAccepted) -> Self {
+        let io = Arc::new(Halves::new(accepted.stream));
+        Self {
+            target: accepted.target,
+            src: accepted.src,
+            received: receiving(&io),
+            io,
+        }
+    }
+}
+
+fn receiving<S>(io: &Arc<Halves<S>>) -> Inbound<Bytes>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let io = Arc::clone(io);
+    Inbound::reading(move || {
+        let io = Arc::clone(&io);
+        async move { io.recv().await.map(Bytes) }
+    })
 }
 
 struct Halves<S> {
@@ -79,7 +90,7 @@ struct Halves<S> {
     write: Mutex<WriteHalf<S>>,
 }
 
-impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite> Halves<S> {
+impl<S: AsyncRead + AsyncWrite> Halves<S> {
     fn new(stream: S) -> Self {
         let (read, write) = tokio::io::split(stream);
         Self {
@@ -113,26 +124,27 @@ impl rustler::Resource for FunnelListener {}
 #[rustler::resource_impl]
 impl rustler::Resource for FunnelStream {}
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn funnel_accept(env: rustler::Env<'_>, listener: ResourceArc<FunnelListener>) -> impl Encoder {
-    let inner = Arc::clone(&listener.inner);
+#[rustler::nif]
+fn funnel_accept_take(env: rustler::Env<'_>, listener: ResourceArc<FunnelListener>) -> Term<'_> {
+    let accepted = listener.incoming.take();
+    let accepted = accepted.map(|it| it.map_err(|_| "the funnel listener is closed".into()));
+    received_to_erl(env, accepted, |accepted| {
+        (atoms::ok(), ResourceArc::new(FunnelStream::new(accepted))).encode(env)
+    })
+}
 
-    let stream = TOKIO_RUNTIME.block_on(async move {
-        let accepted = inner.accept().await?;
-
-        ok_arc(FunnelStream {
-            target: accepted.target,
-            src: accepted.src,
-            io: Arc::new(Halves::new(accepted.stream)),
-        })
-    });
-
-    erl_result(env, stream)
+#[rustler::nif]
+fn funnel_accept_wait(
+    env: rustler::Env<'_>,
+    listener: ResourceArc<FunnelListener>,
+    reference: Term<'_>,
+) -> ResourceArc<Wait> {
+    ResourceArc::new(Wait::start(env, reference, listener.incoming.ready()))
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
 fn funnel_close_listener(listener: ResourceArc<FunnelListener>) -> rustler::Atom {
-    TOKIO_RUNTIME.block_on(listener.inner.close());
+    TOKIO_RUNTIME.block_on(close(&listener.incoming));
     atoms::ok()
 }
 
@@ -145,9 +157,20 @@ fn funnel_send(
     erl_result(env, TOKIO_RUNTIME.block_on(stream.io.send(&msg.0)))
 }
 
-#[rustler::nif(schedule = "DirtyIo")]
-fn funnel_recv(env: rustler::Env<'_>, stream: ResourceArc<FunnelStream>) -> impl Encoder {
-    erl_result(env, TOKIO_RUNTIME.block_on(stream.io.recv()).map(Bytes))
+#[rustler::nif]
+fn funnel_recv_take(env: rustler::Env<'_>, stream: ResourceArc<FunnelStream>) -> Term<'_> {
+    received_to_erl(env, stream.received.receive(), |bytes| {
+        (atoms::ok(), bytes).encode(env)
+    })
+}
+
+#[rustler::nif]
+fn funnel_recv_wait(
+    env: rustler::Env<'_>,
+    stream: ResourceArc<FunnelStream>,
+    reference: Term<'_>,
+) -> ResourceArc<Wait> {
+    ResourceArc::new(Wait::start(env, reference, stream.received.ready()))
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
@@ -170,38 +193,46 @@ fn funnel_src(stream: ResourceArc<FunnelStream>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
+    use crate::wait::tests::{abandoning, soon};
 
-    async fn soon<T>(what: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(5), what)
-            .await
-            .expect("it ends")
-    }
-
-    /// Connections come out in order, and closing ends a waiting `accept`, tells the sender and
-    /// refuses later ones.
+    /// Connections come out in order, and closing ends a waiting `accept`, tells the sender before it
+    /// returns and refuses later ones.
     #[tokio::test]
     async fn closing_a_listener_ends_accept_and_the_queue() {
         let (tx, rx) = mpsc::channel(4);
-        let incoming = Arc::new(Incoming::new(rx));
-        tx.send(1).await.unwrap();
-        tx.send(2).await.unwrap();
-        assert_eq!(soon(incoming.accept()).await.unwrap(), 1);
-        assert_eq!(soon(incoming.accept()).await.unwrap(), 2);
+        let incoming = Subscription::new(rx, ());
+        for n in [1, 2] {
+            tx.send(n).await.unwrap();
+        }
+        assert_eq!(incoming.take(), Some(Ok(1)));
+        assert_eq!(incoming.take(), Some(Ok(2)));
+        assert_eq!(incoming.take(), None);
 
-        let waiting = tokio::spawn({
-            let incoming = Arc::clone(&incoming);
-            async move { incoming.accept().await.is_err() }
-        });
-        while incoming.queue.try_lock().is_ok() {
+        let waiting = tokio::spawn(incoming.ready());
+        // The wait is there once it has the queue.
+        while incoming.is_free() {
             tokio::task::yield_now().await;
         }
-        soon(incoming.close()).await;
-        assert!(soon(waiting).await.unwrap());
+        soon(close(&incoming)).await;
         assert!(tx.is_closed());
-        assert!(soon(incoming.accept()).await.is_err());
+        soon(waiting).await.unwrap();
+        assert_eq!(incoming.take(), Some(Err(WatchError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn abandoned_waits_lose_no_byte_and_do_not_hold_up_close() {
+        let (near, mut far) = tokio::io::duplex(1024);
+        let io = Arc::new(Halves::new(near));
+        let received = receiving(&io);
+        let send = async |n| far.write_all(&[n as u8]).await.unwrap();
+        let len = |got: &[Bytes]| got.iter().map(|chunk| chunk.0.len()).sum::<usize>();
+        let got = abandoning(&received, 200, send, |got| len(got) == 200).await;
+        let got: Vec<u8> = got.into_iter().flat_map(|chunk| chunk.0).collect();
+        assert_eq!(got, (0..200).collect::<Vec<u8>>());
+
+        assert!(received.receive().is_none(), "this starts a read");
+        soon(io.close()).await.unwrap();
     }
 
     /// A waiting `recv` does not hold up a `send`, and `close` ends only the sending half.

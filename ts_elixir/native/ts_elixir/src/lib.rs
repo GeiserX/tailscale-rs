@@ -20,12 +20,14 @@ mod server;
 mod status;
 mod tcp;
 mod udp;
+mod wait;
 
 use device::LoopbackHandleResource;
 use funnel::{FunnelListener, FunnelStream};
 use server::{LocalClientResource, ServerResource};
 use tcp::{TcpListener, TcpStream};
 use udp::UdpSocket;
+use wait::Wait;
 
 use crate::config::Keystate;
 
@@ -36,6 +38,9 @@ mod atoms {
 
         ip4,
         ip6,
+
+        ready,
+        wait,
     }
 }
 
