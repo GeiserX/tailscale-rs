@@ -181,8 +181,9 @@ Being a member of the tailnet is not enough to use the peerAPI. As in Go:
 - **Funnel ingress** accepts a connection only from a peer that the packet filter grants
   `https://tailscale.com/cap/ingress`.
 
-A peer without the grant gets `403`. When no packet filter or grant is available, no peer has a
-capability, so the request is refused (`ts_runtime/src/peerapi.rs`).
+Any other peer gets `403`. When no packet filter or grant is available, no peer has a capability:
+Funnel ingress is refused then, and Taildrop accepts files only from the same user's untagged nodes
+(`ts_runtime/src/peerapi.rs`).
 
 ## At-rest key handling is the embedder's responsibility
 

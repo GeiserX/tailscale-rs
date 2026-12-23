@@ -1320,7 +1320,8 @@ revision does not re-derive them.
   through a jailed exit node. The runtime rebuilds the set from every peer snapshot, so the mark
   follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
   change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
-  has sent one on that flow since the change. A refused SYN gets the shields-up reason.
+  has sent one on that flow while the peer was jailed. That flow state is kept when the mark goes
+  away, so a flow from an earlier jailed time can still count when the peer is jailed again. A refused SYN gets the shields-up reason.
   One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
   a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
   `ts_dataplane/src/tests/jailed.rs` and
@@ -2073,8 +2074,9 @@ rows were ported in the interval.
   precedence (§A row 135), plus `ProbeUDPLifetime`, `PeerMTUEnable`, `SilentDisco` (#445), `ForceBackgroundSTUN` (#443),
   `DisableDeltaUpdates` (#442), `DisableDNSForwarderTCPRetries` (#440) and `OneCGNAT` (#438) — the
   last two of those with the caveats recorded in the rows above, which is why "honoured" here means
-  "read and acted on", not "ported cleanly". **None of the twenty-seven now has a live target and
-  is ignored**, which is the first time that has been true. `disable-relay-client`, which upstream
+  "read and acted on", not "ported cleanly". When this row was written, none of the twenty-seven had
+  a live target and was ignored. Two have one since: `DisableUPnP` and `RandomizeClientPort`, both
+  below. `disable-relay-client`, which upstream
   reads directly in `magicsock` alongside `only-tcp-443`, is read here too. The remaining
   nineteen have **no target here**:
   - already §A rows, assessed there and not repeated: `DisableHostsFileUpdates` (132),

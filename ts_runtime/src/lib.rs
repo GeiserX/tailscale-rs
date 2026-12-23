@@ -194,6 +194,9 @@ pub struct Runtime {
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
     /// Refuse an exit node and subnet routes, as [`ts_control::Config::validate`] does at start.
     tailnet_routes_only: bool,
+    /// Whether the built-in network monitor runs. It is then the only one that reports the state
+    /// of the network.
+    built_in_monitor: bool,
     /// Updated independently of the control-provided DNS view.
     exit_node_dns_tx: watch::Sender<Option<core::net::SocketAddr>>,
     /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
@@ -301,10 +304,9 @@ struct Teardown {
     portmap: Option<Arc<dyn ts_portmapper::PortMapper>>,
     /// Ends every other actor.
     failure: Arc<security::FailureState>,
-    /// The opt-in OS network-link-change supervisor (`network-monitor` feature + the
-    /// `Config::network_monitor` flag). Retained so the actor, and thus the `LinkMonitorHandle` it
-    /// holds, which aborts the monitor's watcher task on drop, lives until the teardown or the
-    /// runtime's drop. `None` when the flag is off.
+    /// The OS network-link-change supervisor ([`should_start_netmon`]). Retained so the actor, and
+    /// thus the `LinkMonitorHandle` it holds, which aborts the monitor's watcher task on drop, lives
+    /// until the teardown or the runtime's drop. `None` when it does not run.
     #[cfg(any(feature = "network-monitor", feature = "tun"))]
     netmon_supervisor: Option<ActorRef<netmon::NetmonSupervisor>>,
     /// The runtime's own hold on its profile directory's lease (design F2a-3), so the directory
@@ -477,7 +479,6 @@ impl Runtime {
 
         let tailnet_routes_only =
             cfg!(windows) && matches!(config.transport_mode, ts_control::TransportMode::Tun(_));
-        #[cfg(any(feature = "network-monitor", feature = "tun"))]
         let start_netmon = should_start_netmon(
             &config.transport_mode,
             config.network_monitor,
@@ -1041,6 +1042,7 @@ impl Runtime {
             _security: security,
             exit_node_tx: pref_cells.exit_node,
             tailnet_routes_only,
+            built_in_monitor: start_netmon,
             exit_node_dns_tx: pref_cells.exit_node_dns,
             exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             linux_netfilter_tx: pref_cells.linux_netfilter,
@@ -1346,11 +1348,12 @@ impl Runtime {
     /// While it is down, the control client and the DERP connections pause instead of retrying, and
     /// [`health_state`](Self::health_state) shows `network-status`.
     ///
-    /// The built-in monitor (`Config::network_monitor`) reports the same state. While it is on, it
-    /// is the only reporter: this changes nothing then and fails with
+    /// The built-in monitor reports the same state. It runs with `Config::network_monitor`, and
+    /// always in TUN mode on Windows. While it runs, it is the only reporter: this changes nothing
+    /// then and fails with
     /// [`ErrorKind::NetworkMonitorActive`]. Go has one monitor, too (`tsd.System.NetMon`).
     pub async fn set_network_up(&self, up: bool) -> Result<(), Error> {
-        if self.env.network_monitor {
+        if self.built_in_monitor {
             return Err(Error {
                 kind: ErrorKind::NetworkMonitorActive,
                 target_actor: None,
@@ -3173,10 +3176,6 @@ const _: () = assert!(
 /// automatically even when `config_network_monitor` is `false`, because underlay sockets bind to
 /// the default interface (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) and must rebind when the host
 /// comes online or switches adapters.
-#[cfg_attr(
-    not(any(feature = "network-monitor", feature = "tun", test)),
-    allow(dead_code)
-)]
 fn should_start_netmon(
     mode: &ts_control::TransportMode,
     config_network_monitor: bool,
@@ -5720,14 +5719,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// With the built-in monitor on, a program's report is refused and changes nothing.
+    /// While the built-in monitor runs, a program's report is refused and changes nothing, also
+    /// when the monitor runs without `Config::network_monitor` (TUN mode on Windows).
     #[cfg(feature = "network-monitor")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_built_in_monitor_is_the_only_reporter_while_it_is_on() {
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = profile_dir("network-monitor");
         let mut runtime = runtime_at(silent.local_addr().unwrap(), &dir).await;
-        runtime.env.network_monitor = true;
+        assert!(!runtime.built_in_monitor && !runtime.env.network_monitor);
+        runtime.built_in_monitor = true;
         let refused = runtime.set_network_up(false).await;
         let up = runtime.env.network_up().await;
         let warned = runtime.health.is_unhealthy(health::codes::NETWORK_STATUS);

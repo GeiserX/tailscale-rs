@@ -684,7 +684,9 @@ pub struct Config {
     /// to `false`.
     ///
     /// In TUN mode, `false` routes the LAN subnets into the tunnel with the rest of the traffic,
-    /// and `true` keeps them on the local network. In netstack mode there are no host routes to
+    /// and `true` keeps them on the local network. Both are best effort. With `false`, a subnet stays
+    /// local when the host refuses its route. With `true`, a subnet that is also an accepted peer
+    /// route goes into the tunnel on Linux with policy routing. In netstack mode there are no host routes to
     /// change. It is never sent to control. Not read inside `ts_control`; the runtime applies it.
     #[serde(default)]
     pub exit_node_allow_lan_access: bool,

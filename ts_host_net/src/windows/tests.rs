@@ -945,6 +945,39 @@ fn a_failed_apply_leaves_no_rule() {
     );
 }
 
+/// The caller applies the DNS settings again when this answer changes, so it must change with the
+/// route of an IPv6 nameserver, too.
+#[test]
+fn the_reachable_dns_follows_the_routes() {
+    let v4 = "100.100.100.100".parse().unwrap();
+    let v6 = "fd7a:115c:a1e0::53".parse().unwrap();
+    let mut config = dns(&["corp.example"], &[crate::PRIMARY_RESOLVER_DOMAIN]);
+    config.nameservers = vec![v4, v6];
+    let interface = FakeInterface::default();
+    let now = |have, has_v6| reachable_dns(&interface, have, &config, has_v6).nameservers;
+
+    interface
+        .set_route(&net("100.100.100.100/32"), true)
+        .unwrap();
+    assert_eq!(now(BOTH, true), [v4], "no IPv6 route yet");
+    interface
+        .set_route(&net("fd7a:115c:a1e0::53/128"), true)
+        .unwrap();
+    assert_eq!(now(BOTH, true), [v4, v6]);
+    assert_eq!(now(BOTH, false), [v4], "no IPv6 address");
+    let v4_only = Families {
+        v4: true,
+        v6: false,
+    };
+    assert_eq!(now(v4_only, true), [v4], "IPv6 is off on the adapter");
+
+    // A config that the apply refuses stays whole.
+    interface
+        .set_route(&net("100.100.100.100/32"), false)
+        .unwrap();
+    assert_eq!(now(BOTH, true), [v4, v6]);
+}
+
 // Go net/dns/manager_windows.go:371-455: IPv6 nameservers go to the IPv6 adapter key and NRPT
 // when the adapter has a tailnet IPv6 address, and are dropped otherwise.
 #[test]

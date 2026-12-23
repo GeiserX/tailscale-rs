@@ -357,6 +357,23 @@ fn apply_dns<R: Registry>(
     settings.apply(adapter, &dns, new_guid)
 }
 
+/// The part of `dns` that [`apply_dns`] would give to the host now. A config that it would refuse
+/// stays whole here: the apply itself reports that.
+fn reachable_dns(
+    interface: &impl Interface,
+    have: Families,
+    dns: &HostDns,
+    has_v6: bool,
+) -> HostDns {
+    let mut dns = dns.reachable(has_v6);
+    if !dns.is_withdrawal()
+        && let Ok(kept) = filter_reachable_nameservers(interface, have, &dns.nameservers)
+    {
+        dns.nameservers = kept;
+    }
+    dns
+}
+
 fn filter_reachable_nameservers(
     interface: &impl Interface,
     have: Families,
