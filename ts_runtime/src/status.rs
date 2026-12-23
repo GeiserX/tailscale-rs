@@ -326,6 +326,9 @@ pub struct StatusNode {
     /// connected to control, `Some(false)` offline, `None` unknown (control sent no online status or
     /// the local node lacks permission to know). Reflects control's liveness state, retained from the
     /// netmap node + its online deltas — `None` is *unknown*, never fabricated to `false`.
+    ///
+    /// For [`Status::self_node`] it is whether this node's own map poll is open, as in Go
+    /// (`ipn/ipnlocal/local.go:1618`), and never `None`.
     pub online: Option<bool>,
     /// When control last saw this node online (`ipnstate.PeerStatus.LastSeen`). Per Go, only
     /// meaningful while the node is not currently online. `None` when unknown or never seen.

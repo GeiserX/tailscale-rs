@@ -1458,7 +1458,7 @@ impl Runtime {
         )
         .await;
 
-        Ok(Status {
+        let mut status = Status {
             backend_state,
             state,
             tun,
@@ -1470,7 +1470,12 @@ impl Runtime {
                 self.health.strings(),
                 facts,
             )
-        })
+        };
+        // Go does not ask control about this node (`ipn/ipnlocal/local.go:1618`).
+        if let Some(me) = &mut status.self_node {
+            me.online = Some(self.health.in_map_poll());
+        }
+        Ok(status)
     }
 
     /// The self node of the last netmap, without waiting for the first one.
