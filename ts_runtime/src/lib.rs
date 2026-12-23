@@ -6344,15 +6344,24 @@ mod tests {
                 .await
                 .unwrap();
             let ask = async |name: &str| {
-                let udp = runtime.query_dns(name, 1).await.unwrap();
-                let tcp = runtime.query_dns_tcp(name, 1).await.unwrap();
+                let mut udp = runtime.query_dns(name, 1).await.unwrap();
+                let mut tcp = runtime.query_dns_tcp(name, 1).await.unwrap();
+                for answer in [&mut udp, &mut tcp] {
+                    // A name error ends with a SOA record: five numbers, and the first one, the
+                    // serial, is the time in seconds.
+                    if answer.rcode == 3 {
+                        let serial = answer.response.len() - 20;
+                        answer.response[serial..serial + 4].fill(0);
+                    }
+                }
                 assert_eq!(udp.response, tcp.response, "{name}");
                 tcp
             };
-            // The settings and the preference reach the responder a moment later.
+            // The settings and the preference reach the responder a moment later, so one question
+            // at a time: two could get an answer from before and one from after.
             let until_rcode = async |rcode| {
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while ask("svc.corp.test").await.rcode != rcode {
+                    while runtime.query_dns("svc.corp.test", 1).await.unwrap().rcode != rcode {
                         tokio::task::yield_now().await;
                     }
                 })
