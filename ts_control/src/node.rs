@@ -241,8 +241,8 @@ pub struct Node {
     ///
     /// The runtime does the same. Its peer-admission gate (`ts_runtime`'s
     /// `PeerTracker::tka_snapshot_admits`) asks such a node for no signature, and the dataplane lets
-    /// in only its replies to what this node sent it, whatever the packet filter says
-    /// (`ts_dataplane::DataPlane::peerapi_only_peers`).
+    /// in only its connections to the peerAPI and its replies to what this node sent it, whatever the
+    /// packet filter says (`ts_dataplane::DataPlane::peerapi_only_peers`).
     ///
     /// Its *routes* are limited too. Because the node is
     /// outside the lock, a (possibly malicious) control server must not be able to grant it

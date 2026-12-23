@@ -85,6 +85,8 @@ pub struct TunActor {
     /// Tasks pumping packets between the device and the dataplane. Dropped with the actor, which
     /// aborts them — the device handle they hold is then dropped, tearing down the interface.
     joinset: JoinSet<()>,
+    /// The peerAPI. It ends after `joinset`: the DOWN pump gives the kernel what no listener takes.
+    peerapi: JoinSet<()>,
 
     /// The runtime [`Env`], retained so that [`TunActor::take_in`] can resolve the configured exit
     /// node against the live peer set when rebuilding the MagicDNS [`DnsView`] (populating
@@ -2603,6 +2605,7 @@ impl kameo::Actor for TunActor {
 
         let mut actor = Self {
             joinset: JoinSet::new(),
+            peerapi: JoinSet::new(),
             env,
             tun_config,
             overlay_to_dataplane: Some(overlay_to_dataplane),
@@ -2634,7 +2637,7 @@ impl kameo::Actor for TunActor {
         // No peer reaches it before the first map builds the device.
         if let Some(server) = peerapi {
             let (views, dialer) = (actor.dns_view.subscribe(), actor.dns_channel());
-            let tasks = &mut actor.joinset;
+            let tasks = &mut actor.peerapi;
             server.start(&actor.env, views, dialer, tasks, &slf).await?;
         }
         Ok(actor)
@@ -2657,6 +2660,7 @@ impl kameo::Actor for TunActor {
         }
         // These tasks own the device, so the interface closes with them.
         self.joinset.shutdown().await;
+        self.peerapi.shutdown().await;
         Ok(())
     }
 }

@@ -21,6 +21,8 @@ pub mod async_tokio;
 pub mod drop_oldest;
 
 mod flowtrack;
+mod peerapi_only;
+pub use peerapi_only::PeerApiOnlySources;
 
 /// The single link-local destination Go's filter `pre()` exempts from the link-local drop: the
 /// cloud-metadata address `169.254.169.254` (Go `isAllowedLinkLocal`).
@@ -835,9 +837,10 @@ pub(crate) type TsmpPongHook = Arc<dyn Fn(PeerId, ts_packet::tsmp::TsmpPong) + S
 /// 4. **Never for the peerAPI port.** Go's carve-out immediately above — "Let peerapi through the
 ///    filter; its ACLs are handled at L7, not at the packet level" — flips an ACL-refused peerAPI
 ///    SYN back to `Accept` *before* this block runs, so upstream never emits a reject for one. This
-///    fork has no such carve-out (its peerAPI is reachable only through the ordinary rules), so the
-///    same outcome is reached by suppressing the message here rather than by admitting the packet:
-///    the verdict on the packet is untouched, and, as upstream, the peer is told nothing.
+///    fork has that carve-out only for the peers of [`DataPlane::peerapi_only_peers`] (its peerAPI is
+///    reachable for the others only through the ordinary rules), so the same outcome is reached by
+///    suppressing the message here rather than by admitting the packet: the verdict on the packet is
+///    untouched, and, as upstream, the peer is told nothing.
 ///
 /// The reason is [`RejectReason::SHIELDS_UP`] when the live filter has shields up (Go
 /// `if t.filter.ShieldsUp() { rj.Reason = packet.RejectedDueToShieldsUp }`) and
@@ -1014,6 +1017,8 @@ fn filter_inbound_from_peer(
         flows,
         None,
         &[],
+        false,
+        None,
         None,
         None,
         false,
@@ -1030,6 +1035,8 @@ fn filter_inbound_from_peer_with_router(
     flows: &mut flowtrack::FlowCache,
     or_in: Option<&or::inbound::Router>,
     peerapi_addrs: &[std::net::IpAddr],
+    peerapi_only: bool,
+    peerapi_only_sources: Option<&PeerApiOnlySources>,
     tsmp_pong_hook: Option<&TsmpPongHook>,
     icmp_hook: Option<&IcmpEchoResponseHook>,
     icmp_has_waiters: bool,
@@ -1458,7 +1465,28 @@ fn filter_inbound_from_peer_with_router(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+        let mut verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+
+        // Go `net/tstun/wrap.go:1217-1225` lets every peer open the PeerAPI past the packet filter,
+        // and its handlers decide. Here only a peer outside tailnet lock gets that, which has no
+        // other way in. It gets that on IPv4 only, where the PeerAPI is advertised. No SYN needs to
+        // be fragmented, and the PeerAPI is not what puts fragments together in TUN mode, so a
+        // fragment is refused.
+        if proto == IpProto::TCP && reject_cfg.peerapi_port == Some(dst.port()) {
+            // The last fragment has no more after it either, and its port reads as 0.
+            let is_whole = matches!(
+                frag,
+                Some(Fragment::V4(f)) if f.offset_blocks == 0 && !f.more_fragments
+            );
+            verdict |= peerapi_only
+                && is_whole
+                && !filter.shields_up()
+                && peerapi_addrs.contains(&dst.ip());
+            // Any packet, not only a SYN: this peer can have got the address of an open connection.
+            if verdict && let Some(sources) = peerapi_only_sources {
+                sources.add(src.ip());
+            }
+        }
 
         // Diagnostic ICMPv4 / ICMPv6 echo response hook (Go `net/tstun/wrap.go:1178-1184`,
         // `wgengine/userspace.go:504-517`): gated on `icmp_has_waiters` FIRST so normal host ICMP
@@ -1880,14 +1908,19 @@ pub struct DataPlane {
     /// (Go `tstun.Wrapper.jailedFilter`): only the replies to what this node sent them get in.
     pub jailed_peers: HashSet<PeerId>,
 
-    /// The peers outside tailnet lock (Go `Node.UnsignedPeerAPIOnly`), which get no network access.
+    /// The peers outside tailnet lock (Go `Node.UnsignedPeerAPIOnly`), which can open the PeerAPI and
+    /// nothing else.
     ///
-    /// Their packets skip the rules of [`packet_filter`](Self::packet_filter) too: only the replies
-    /// to what this node sent them get in. In Go the rules decide, and Go refuses a whole filter
+    /// Their packets skip the rules of [`packet_filter`](Self::packet_filter) too: the replies to
+    /// what this node sent them get in, and connections to the PeerAPI unless shields are up. In Go the rules decide, and Go refuses a whole filter
     /// that has a rule for such a peer (`ipn/ipnlocal/local.go:3631-3640`), so the outcome is the
     /// same. Here it does not depend on which filter is installed: the mark comes with the peer, and
     /// the filter for the same map can come later.
     pub peerapi_only_peers: HashSet<PeerId>,
+
+    /// The addresses from which [`peerapi_only_peers`](Self::peerapi_only_peers) sent to the
+    /// PeerAPI, also those that are jailed as well.
+    pub peerapi_only_sources: PeerApiOnlySources,
 
     /// Events queued for future processing.
     pub events: Scheduler<Subsystem>,
@@ -1921,8 +1954,8 @@ pub struct DataPlane {
     pub disco_advertisement: Option<Arc<DiscoAdvertisementState>>,
 
     /// The TCP port this node's peerAPI listens on, if it runs one (Go `tstun.Wrapper.PeerAPIPort`).
-    /// Read only when a dropped packet is about to be answered with a TSMP rejected-connection
-    /// message: a SYN to the peerAPI port never produces one, because upstream's peerAPI carve-out
+    /// Read for a SYN from one of the [`peerapi_only_peers`](Self::peerapi_only_peers), and when a
+    /// dropped packet is about to be answered with a TSMP rejected-connection message: a SYN to the peerAPI port never produces one, because upstream's peerAPI carve-out
     /// has already flipped it back to `Accept` by that point. See `tsmp_reject_for_drop`.
     ///
     /// `None` (the default) means no peerAPI, and is also what an embedder that never sets it gets
@@ -1981,6 +2014,7 @@ impl DataPlane {
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             jailed_peers: HashSet::new(),
             peerapi_only_peers: HashSet::new(),
+            peerapi_only_sources: Default::default(),
             wg_next: None,
             wg_next_at: None,
             capture: None,
@@ -2249,26 +2283,30 @@ impl DataPlane {
                         c.load(std::sync::atomic::Ordering::Relaxed) > 0
                     });
                 // Go `filterPacketInboundFromWireGuard` (`net/tstun/wrap.go:1206-1211`).
-                let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) =
-                    if self.jailed_peers.contains(&peer_id) {
-                        (&JAILED_FILTER, &mut self.jailed_flows)
-                    } else if self.peerapi_only_peers.contains(&peer_id) {
-                        // With shields up, a refused SYN has to say so.
-                        let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
-                            if self.packet_filter.shields_up() {
-                                &JAILED_FILTER
-                            } else {
-                                &ts_packetfilter::DropAllFilter
-                            };
-                        (filter, &mut self.flows)
-                    } else {
-                        (self.packet_filter.as_ref(), &mut self.flows)
-                    };
+                let jailed = self.jailed_peers.contains(&peer_id);
+                let outside_lock = self.peerapi_only_peers.contains(&peer_id);
+                let peerapi_only = !jailed && outside_lock;
+                let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) = if jailed {
+                    (&JAILED_FILTER, &mut self.jailed_flows)
+                } else if peerapi_only {
+                    // With shields up, a refused SYN has to say so.
+                    let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
+                        if self.packet_filter.shields_up() {
+                            &JAILED_FILTER
+                        } else {
+                            &ts_packetfilter::DropAllFilter
+                        };
+                    (filter, &mut self.flows)
+                } else {
+                    (self.packet_filter.as_ref(), &mut self.flows)
+                };
                 filter_inbound_from_peer_with_router(
                     filter,
                     flows,
                     Some(&self.or_in),
                     &self.peerapi_addrs,
+                    peerapi_only,
+                    outside_lock.then_some(&self.peerapi_only_sources),
                     self.tsmp_pong_hook.as_ref(),
                     self.icmp_echo_response_hook.as_ref(),
                     icmp_has_waiters,

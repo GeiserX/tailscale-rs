@@ -61,6 +61,7 @@ pub struct Node {
     offered: Vec<String>,
     /// What control lets it do, besides the defaults.
     caps: Value,
+    peerapi_only: bool,
 }
 
 impl Node {
@@ -110,6 +111,7 @@ impl Node {
             "MachineAuthorized": true,
             "Online": true,
             "IsJailed": self.jailed,
+            "UnsignedPeerAPIOnly": self.peerapi_only,
         })
     }
 }
@@ -328,6 +330,12 @@ impl Control {
         self.inner.change(|s| s.filter = rules);
     }
 
+    /// Mark the node `name` as outside tailnet lock, or take the mark away.
+    pub fn set_peerapi_only(&self, name: &str, peerapi_only: bool) {
+        let mark = |n: &mut Node| n.peerapi_only = peerapi_only;
+        self.inner.change_node(name, mark);
+    }
+
     /// Close every open connection, as a restart of control does.
     pub fn drop_connections(&self) {
         self.inner.lock().conns.abort_all();
@@ -380,6 +388,7 @@ impl State {
                 routes: Vec::new(),
                 jailed: false,
                 caps: Value::Null,
+                peerapi_only: false,
             });
     }
 }

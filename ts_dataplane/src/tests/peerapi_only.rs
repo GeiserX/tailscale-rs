@@ -1,14 +1,14 @@
 //! Peers outside tailnet lock (Go `Node.UnsignedPeerAPIOnly`), over real tunnels. The packet filter
 //! admits everything, as one can that is older than the peer, so only the mark can refuse a packet.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use ts_packet::tsmp::RejectReason;
 
 use super::{
     jailed::{
         JAILED as UNLOCKED, Net, ORDINARY, answers, internet_ips, node_ips, peer_ips, refusals,
-        subnet_ips, udp,
+        subnet_ips, tcp, udp,
     },
     *,
 };
@@ -78,4 +78,143 @@ fn a_peer_outside_the_lock_is_told_why_it_is_refused() {
         net.node.peerapi_port = Some(8080);
         assert_eq!(refusals(&mut net), [(22, reason)]);
     }
+}
+
+/// A node with a PeerAPI, and the address of that.
+fn net_with_peerapi() -> (Net, SocketAddr) {
+    let mut net = net();
+    net.node.peerapi_port = Some(8080);
+    net.node.peerapi_addrs = node_ips().to_vec();
+    (net, SocketAddr::new(node_ips()[0], 8080))
+}
+
+/// The peer opens this node's PeerAPI and nothing else, also on its port. What the node refuses
+/// does not make the address known to the PeerAPI.
+#[test]
+fn a_peer_outside_the_lock_opens_only_the_peerapi() {
+    let (mut net, peerapi) = net_with_peerapi();
+    let from = SocketAddr::new(peer_ips(UNLOCKED)[0], 4000);
+    let from_v6 = SocketAddr::new(peer_ips(UNLOCKED)[1], 4000);
+    for refused in [
+        udp(from, peerapi),
+        tcp(from, SocketAddr::new(node_ips()[0], 8081), TCP_SYN),
+        tcp(from, SocketAddr::new(subnet_ips()[0], 8080), TCP_SYN),
+        tcp(from_v6, SocketAddr::new(node_ips()[1], 8080), TCP_SYN),
+        // Other addresses of the node, where the PeerAPI does not answer.
+        tcp(from, "100.64.0.99:8080".parse().unwrap(), TCP_SYN),
+        tcp(
+            from_v6,
+            "[fd7a:115c:a1e0::99]:8080".parse().unwrap(),
+            TCP_SYN,
+        ),
+    ] {
+        assert!(!net.peer_sends(UNLOCKED, refused));
+    }
+    let syn = || tcp(from, peerapi, TCP_SYN);
+    net.node.jailed_peers = [UNLOCKED].into();
+    assert!(!net.peer_sends(UNLOCKED, syn()));
+    net.node.jailed_peers.clear();
+    net.node.packet_filter = Arc::new(ts_packetfilter::ShieldsUpFilter {
+        inner: AllowAll,
+        self_addrs: Vec::new(),
+    });
+    assert!(!net.peer_sends(UNLOCKED, syn()));
+    net.node.packet_filter = Arc::new(AllowAll);
+    assert!(!net.node.peerapi_only_sources.contains(from.ip()));
+
+    assert!(net.peer_sends(UNLOCKED, syn()));
+    assert!(net.node.peerapi_only_sources.contains(from.ip()));
+}
+
+/// Nothing that a peer sends makes the PeerAPI take the address for one of an ordinary peer: not the
+/// peer itself, jailed or not, and not a peer that connects from the same address and port later.
+#[test]
+fn no_packet_clears_the_address_of_a_peer_outside_the_lock() {
+    let (mut net, peerapi) = net_with_peerapi();
+    let from = SocketAddr::new(peer_ips(UNLOCKED)[0], 4000);
+    let known = |net: &Net| net.node.peerapi_only_sources.contains(from.ip());
+    let kinds = [TCP_SYN | TCP_ACK, TCP_ACK, TCP_RST];
+
+    assert!(net.peer_sends(UNLOCKED, tcp(from, peerapi, TCP_SYN)));
+    for jailed in [false, true] {
+        net.node.jailed_peers = jailed.then_some(UNLOCKED).into_iter().collect();
+        for flags in kinds {
+            assert!(net.peer_sends(UNLOCKED, tcp(from, peerapi, flags)));
+            assert!(known(&net), "jailed: {jailed}, flags: {flags:#x}");
+        }
+    }
+    net.route(&[ORDINARY, UNLOCKED], None);
+    for flags in kinds.into_iter().chain([TCP_SYN]) {
+        assert!(net.peer_sends(ORDINARY, tcp(from, peerapi, flags)));
+        assert!(known(&net), "another peer, flags: {flags:#x}");
+    }
+}
+
+/// Every packet that gets in counts, not only a SYN: the address of an open connection can go to a
+/// peer outside the lock, also to one that is jailed too. An ordinary peer does not count.
+#[test]
+fn a_packet_into_an_open_connection_makes_the_address_known() {
+    for jailed in [false, true] {
+        let (mut net, peerapi) = net_with_peerapi();
+        net.node.jailed_peers = jailed.then_some(UNLOCKED).into_iter().collect();
+        net.route(&[ORDINARY, UNLOCKED], None);
+        let from = SocketAddr::new(peer_ips(UNLOCKED)[0], 4000);
+        for flags in [TCP_SYN, TCP_ACK] {
+            assert!(net.peer_sends(ORDINARY, tcp(from, peerapi, flags)));
+        }
+        assert!(!net.node.peerapi_only_sources.contains(from.ip()));
+        net.route(&[UNLOCKED, ORDINARY], None);
+        assert!(net.peer_sends(UNLOCKED, tcp(from, peerapi, TCP_ACK)));
+        assert!(net.node.peerapi_only_sources.contains(from.ip()));
+    }
+}
+
+/// Connections take no memory, whether they are completed, reset or left half open.
+#[test]
+fn many_connections_make_one_address() {
+    let (mut net, peerapi) = net_with_peerapi();
+    let ip = peer_ips(UNLOCKED)[0];
+    for port in 1000..2000 {
+        let from = SocketAddr::new(ip, port);
+        assert!(net.peer_sends(UNLOCKED, tcp(from, peerapi, TCP_SYN)));
+    }
+    for _ in 0..3 {
+        assert!(net.node.peerapi_only_sources.contains(ip));
+        net.node.peerapi_only_sources.forget_oldest();
+    }
+    assert!(!net.node.peerapi_only_sources.contains(ip));
+}
+
+/// The PeerAPI is not opened by a SYN in fragments. A later fragment gets in, as from every peer, but
+/// without the first one it is nothing. An ordinary peer may send its SYN in fragments.
+#[test]
+fn a_syn_in_fragments_does_not_open_the_peerapi() {
+    let (mut net, peerapi) = net_with_peerapi();
+    let fragment = |peer, offset_blocks: u16, more: bool, payload: &[u8]| -> PacketMut {
+        let mut packet = v4_packet(6, offset_blocks, more, payload);
+        for (at, ip) in [(12, peer_ips(peer)[0]), (16, peerapi.ip())] {
+            let IpAddr::V4(ip) = ip else { panic!() };
+            packet[at..at + 4].copy_from_slice(&ip.octets());
+        }
+        packet.into()
+    };
+    let syn = tcp_header(4000, 8080, TCP_SYN);
+    let first = [&syn[..], &[0; 60]].concat();
+    for (peer, first_gets_in) in [(UNLOCKED, false), (ORDINARY, true)] {
+        let mut sends = |packet| net.peer_sends(peer, packet);
+        assert_eq!(sends(fragment(peer, 0, true, &first)), first_gets_in);
+        assert!(
+            !sends(fragment(peer, 1, false, &[0; 60])),
+            "over the header"
+        );
+        assert!(sends(fragment(peer, 10, false, &[0; 60])));
+        assert!(sends(fragment(peer, 0, false, &syn)));
+    }
+
+    // A later fragment has no port and reads as port 0. It is refused also when that is the port of
+    // the PeerAPI.
+    net.node.peerapi_port = Some(0);
+    let syn = tcp_header(4000, 0, TCP_SYN);
+    assert!(net.peer_sends(UNLOCKED, fragment(UNLOCKED, 0, false, &syn)));
+    assert!(!net.peer_sends(UNLOCKED, fragment(UNLOCKED, 1, false, &[0; 60])));
 }

@@ -25,6 +25,7 @@ use crate::{
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, PeerRoutesInner, SelfRouteUpdate},
     src_filter::SourceFilterState,
+    tun_endpoints::TunEndpoints,
 };
 
 /// How long ago the application datapath last sent a packet towards the tailnet — the fork's
@@ -545,6 +546,8 @@ pub struct DataplaneActor {
     /// The WireGuard session state of each peer (the same handle as `Env::peer_states`), fed by the
     /// tunnel's hook.
     peer_states: PeerStates,
+    /// What the netstack takes in TUN mode. See [`DataplaneActor::share_with_netstack`].
+    tun_endpoints: Option<TunEndpoints>,
 }
 
 impl Drop for DataplaneActor {
@@ -733,6 +736,12 @@ impl DataplaneActor {
         self.dataplane.inner().await.or_out.lookup_peer(ip)
     }
 
+    /// In TUN mode, before the first map: `endpoints` picks the packets for the netstack.
+    #[message]
+    pub(crate) fn share_with_netstack(&mut self, endpoints: TunEndpoints) {
+        self.tun_endpoints = Some(endpoints);
+    }
+
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
     /// `Some(hook)` begins teeing every plaintext packet crossing the datapath to `hook`; `None`
     /// stops capture. Mirrors Go `tstun.Wrapper.InstallCaptureHook` / `ClearCaptureSink`.
@@ -766,12 +775,17 @@ impl kameo::Actor for DataplaneActor {
                 .await;
         }
 
-        // Go `tstun.Wrapper.PeerAPIPort`. The dataplane reads it for one thing: an inbound SYN to
-        // the peerAPI port that the ACL drops must not be answered with a TSMP rejected-connection
-        // message, because upstream's peerAPI carve-out has already admitted it by that point. It
+        // Go `tstun.Wrapper.PeerAPIPort`. The dataplane reads it for two things: to let in a peer
+        // outside tailnet lock, and because an inbound SYN to the peerAPI port that the ACL drops
+        // must not be answered with a TSMP rejected-connection message: upstream's peerAPI
+        // carve-out has already admitted it by that point. It
         // is fixed for the life of the node (`Config::peerapi_port`), so it is set once here rather
         // than refreshed from the netmap.
-        dataplane.inner().await.peerapi_port = env.peerapi_port;
+        {
+            let mut dp = dataplane.inner().await;
+            dp.peerapi_port = env.peerapi_port;
+            dp.peerapi_only_sources = env.peerapi_only_sources.clone();
+        }
 
         // Before the first peer, so no transition is missed (Go sets it early in `NewLocalBackend`,
         // `ipn/ipnlocal/local.go:660`).
@@ -822,6 +836,7 @@ impl kameo::Actor for DataplaneActor {
             datapath_activity,
             peer_activity,
             peer_states,
+            tun_endpoints: None,
             // Our disco key is generated once per run and never rotates (unlike the node key), so
             // it is snapshotted here rather than re-read per advertisement. Go reads it per call
             // (`Conn.DiscoPublicKey()`) because its disco key *can* be regenerated on rebind.
@@ -972,12 +987,13 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
         };
 
         let self_addrs = advertisement_self_addrs(node);
-        let peerapi_addrs: Vec<core::net::IpAddr> = node
-            .addresses
-            .iter()
-            .filter(|p| p.prefix_len() == p.max_prefix_len())
-            .map(|p| p.addr())
-            .collect();
+        // Only where the peerAPI answers: a peer outside tailnet lock gets past the packet filter
+        // there. In TUN mode the kernel gets what the netstack does not take, so the netstack takes
+        // the address first.
+        let peerapi_addrs = crate::netstack_actor::node_dial_sources(node, false);
+        if let Some(endpoints) = &self.tun_endpoints {
+            endpoints.add_addresses(peerapi_addrs.iter().copied());
+        }
         let mut dp = self.dataplane.inner().await;
         dp.peerapi_addrs = peerapi_addrs;
         if self_addrs == self.disco_advertisement.self_addrs {
@@ -1372,6 +1388,21 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Where a peer outside tailnet lock may open the peerAPI.
+    pub(crate) struct PeerapiAddrs;
+
+    impl Message<PeerapiAddrs> for DataplaneActor {
+        type Reply = Vec<core::net::IpAddr>;
+
+        async fn handle(
+            &mut self,
+            _: PeerapiAddrs,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.dataplane.inner().await.peerapi_addrs.clone()
+        }
+    }
+
     /// Send a packet to a peer through the tunnel; what it produces is dropped.
     pub(crate) struct TunnelSend(pub(crate) PeerId);
 
@@ -1406,7 +1437,7 @@ mod tests {
     use ts_bart::RoutingTable as _;
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
-    use super::*;
+    use super::{test_support::PeerapiAddrs, *};
     use crate::peer_tracker::PeerDb;
 
     /// A timer the tunnel scheduled while unattributed data was processed is picked up even when
@@ -1468,6 +1499,42 @@ mod tests {
             service_vips: Default::default(),
             unsigned_peer_api_only: false,
             extra: Default::default(),
+        }
+    }
+
+    /// Past the packet filter, a peer outside tailnet lock may only get to an address where the
+    /// netstack takes the packet in TUN mode. Any other one would lead to a program of the host.
+    #[tokio::test]
+    async fn the_peerapi_is_only_open_where_the_netstack_has_it() {
+        let env = crate::peer_tracker::tka_tests::test_env();
+        let dataplane = <DataplaneActor as kameo::actor::Spawn>::spawn(env);
+        let endpoints = TunEndpoints::default();
+        dataplane
+            .ask(ShareWithNetstack {
+                endpoints: endpoints.clone(),
+            })
+            .await
+            .unwrap();
+        let mut taken: Vec<core::net::IpAddr> = Vec::new();
+        for own in ["100.64.0.1", "100.64.0.2"] {
+            let mut node = node("self", &format!("{own}/32"), "fd7a:115c:a1e0::1/128", false);
+            for other in ["100.64.0.99/32", "fd7a:115c:a1e0::99/128"] {
+                node.addresses.push(other.parse().unwrap());
+            }
+            let map = ts_control::FoldedMap {
+                self_node: Some(Arc::new(node)),
+                ..Default::default()
+            };
+            let map = crate::compat::LegacyProjection::default()
+                .project(ts_control::SessionOpen::Fresh, &map);
+            dataplane.ask(Arc::new(map)).await.unwrap();
+            // No other actor has seen the map.
+            taken.push(own.parse().unwrap());
+            assert_eq!(endpoints.addresses(), taken);
+            assert_eq!(
+                dataplane.ask(PeerapiAddrs).await.unwrap(),
+                taken[taken.len() - 1..]
+            );
         }
     }
 
