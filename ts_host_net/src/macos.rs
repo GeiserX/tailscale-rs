@@ -406,8 +406,9 @@ impl MacOsHostNet {
     }
 
     /// Add every IPv6 route once more after an address came off the interface. One that is still
-    /// there answers "File exists". One that cannot be added is not in the host any more, so it is
-    /// not tracked either, and the next apply adds it.
+    /// there answers "File exists". One that the host refuses is not there any more, so it is not
+    /// tracked either, and the next apply adds it. If the command did not run, nothing says that the
+    /// route is gone: it stays tracked, so that the teardown deletes it.
     fn restore_v6_routes(
         &mut self,
         iface: &str,
@@ -421,7 +422,9 @@ impl MacOsHostNet {
             match route(&route_add_argv(iface, &net), false) {
                 Err(HostNetError::Route(e)) if e.contains("File exists") => {}
                 Err(e) => {
-                    self.installed_routes.forget(&[net]);
+                    if matches!(e, HostNetError::Route(_)) {
+                        self.installed_routes.forget(&[net]);
+                    }
                     result = result.and(Err(HostNetError::Route(format!(
                         "{net} was lost with an interface address: {e}"
                     ))));
@@ -486,9 +489,13 @@ impl MacOsHostNet {
         keys.and(files)
     }
 
-    /// An IPv6 nameserver needs the node's IPv6 address on the interface.
+    /// An IPv6 nameserver needs the node's IPv6 address on the interface and a route into it.
     fn dns_in_reach(&self, dns: &HostDns) -> HostDns {
-        dns.reachable(!self.address.is_empty())
+        let routes = self.installed_routes.installed();
+        let mut dns = dns.reachable(!self.address.is_empty());
+        dns.nameservers
+            .retain(|ip| ip.is_ipv4() || routes.iter().any(|net| net.contains(ip)));
+        dns
     }
 
     /// Go `manager_darwin.go:60-122`. Only an explicit root entry installs a primary resolver.
@@ -1592,9 +1599,27 @@ mod tests {
         let error = result.unwrap_err();
         assert!(!error.routes_in_place(), "8000::/1 is missing: {error}");
         assert!(error.to_string().contains("8000::/1"), "{error}");
+        let mut resolvers = primary();
+        resolvers
+            .nameservers
+            .push("fd7a:115c:a1e0::53".parse().unwrap());
+        let in_reach = |host: &MacOsHostNet| host.dns_in_reach(&resolvers).nameservers.len();
+        assert_eq!(in_reach(&host), 1, "no route to the IPv6 nameserver");
         let (log, result) = apply_routes(&mut host, &two, |_| None);
         result.unwrap();
         assert_eq!(log, ["-n -q add -inet6 8000::/1 -interface utun9"]);
+        assert_eq!(in_reach(&host), 2);
+
+        // A command that did not run says nothing about the route, so it stays tracked.
+        let tracked = host.installed_routes.installed().to_vec();
+        let no_route = |argv: &[String], _| match argv.contains(&"add".to_owned()) {
+            true => Err(HostNetError::Io(io::ErrorKind::WouldBlock.into())),
+            false => Ok(()),
+        };
+        host.apply_routes_with(&one, no_route, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(host.installed_routes.installed(), tracked);
+        apply_routes(&mut host, &two, |_| None).1.unwrap();
 
         // A missing route also wins over a route that could not be deleted.
         let mut three = v6_node(Some("fd7a::3"));

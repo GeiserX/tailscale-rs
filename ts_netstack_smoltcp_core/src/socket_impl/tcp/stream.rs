@@ -11,6 +11,17 @@ use crate::{
     },
 };
 
+/// Refuse a dial that fails whatever addresses the stack has.
+fn check_dial_endpoints(local: SocketAddr, remote: SocketAddr) -> Result<(), Error> {
+    if remote.port() == 0 || remote.ip().is_unspecified() {
+        return Err(Error::unaddressable());
+    }
+    if !local.ip().is_unspecified() && local.is_ipv4() != remote.is_ipv4() {
+        return Err(Error::wrong_ip_version());
+    }
+    Ok(())
+}
+
 impl Netstack {
     // Go v1.106.0 tsnet/tsnet.go:972-982 selects the node IP in the remote family.
     // wgengine/netstack/netstack.go:1009-1027 binds it on an available port.
@@ -19,17 +30,13 @@ impl Netstack {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Result<SocketAddr, Error> {
-        if remote.port() == 0 || remote.ip().is_unspecified() {
-            return Err(Error::unaddressable());
-        }
+        check_dial_endpoints(local, remote)?;
         let ip = if local.ip().is_unspecified() {
             // Go v1.106.0 tsnet/tsnet.go:972-982, wgengine/netstack/netstack.go:1009-1027:
             // select only the node's own address in the destination family, never a service IP
             // or VIP alias.
             self.dial_source_ip(remote.is_ipv4())
                 .ok_or_else(Error::unaddressable)?
-        } else if local.is_ipv4() != remote.is_ipv4() {
-            return Err(Error::wrong_ip_version());
         } else {
             local.ip()
         };
@@ -107,6 +114,11 @@ impl Netstack {
             } => {
                 if let Some(handle) = handle {
                     return self.check_conn(handle, cmd);
+                }
+
+                // No address can make these endpoints work, so do not wait for one.
+                if let Err(err) = check_dial_endpoints(local_endpoint, remote_endpoint) {
+                    return err.into();
                 }
 
                 // The netmap names this node's address a moment before the interface has it.
@@ -806,6 +818,28 @@ mod connect_tests {
         stack.process_tcp_stream(TcpStreamCommand::ReapCancelled, None);
         assert_eq!(stack.blocked_commands.len(), 1, "only the live dial waits");
         assert!(other_reply.is_empty());
+    }
+
+    /// A dial that no address can make work fails at once.
+    #[test]
+    fn a_dial_with_bad_endpoints_does_not_wait_for_an_address() {
+        for remote in ["203.0.113.2:0", "0.0.0.0:80", "[2001:db8::1]:80"] {
+            let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+            let (resp, reply) = flume::bounded(1);
+            stack.process_one_cmd(Request {
+                handle: None,
+                command: TcpStreamCommand::Connect {
+                    remote_endpoint: remote.parse().unwrap(),
+                    local_endpoint: (LOCAL, 0).into(),
+                }
+                .into(),
+                resp,
+            });
+            assert!(
+                matches!(reply.try_recv(), Ok(Response::Error(_))),
+                "{remote}"
+            );
+        }
     }
 
     /// A stack that stops, and one that gets no address at all, end the wait with an error.

@@ -725,14 +725,10 @@ mod imp {
             v6_usable: bool,
             ops: &impl IpOps,
         ) -> Result<(), HostNetError> {
+            self.forget_dropped_address(v6_usable);
             let result = self.apply_route_tables(routes, v6_usable, ops);
             if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                 return result;
-            }
-            if !v6_usable {
-                // The kernel drops every IPv6 address when IPv6 goes off on an interface.
-                let gone = self.address.installed().to_vec();
-                self.address.forget(&gone);
             }
             let want: Vec<IpNet> = routes
                 .self_v6
@@ -748,6 +744,16 @@ mod imp {
                 |iface, net| ops.addr_del(iface, net),
             );
             result.and(address.map_err(|e| HostNetError::Address(e.to_string())))
+        }
+
+        /// The kernel drops every IPv6 address when IPv6 goes off on an interface. This comes before
+        /// everything that can fail: the DNS settings must not keep a server that is out of reach,
+        /// and the address must go on again when IPv6 is back.
+        fn forget_dropped_address(&mut self, v6_usable: bool) {
+            if !v6_usable {
+                let gone = self.address.installed().to_vec();
+                self.address.forget(&gone);
+            }
         }
 
         /// Whether IPv6 routes go into the TUN: it has IPv6, and with policy routing also the
@@ -1692,6 +1698,7 @@ mod imp {
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
             let v6 = super::interface_v6_usable(&routes.if_name);
+            self.forget_dropped_address(v6);
             #[cfg(target_os = "linux")]
             let previous = self.firewall.clone();
             #[cfg(target_os = "linux")]
@@ -3418,6 +3425,13 @@ mod tests {
         // IPv6 goes off on the TUN, which drops the address, and on again.
         host.apply_routes_with(&two, false, &fake).unwrap();
         assert!(addr_calls(&fake).is_empty());
+        host.apply_routes_with(&two, true, &fake).unwrap();
+        assert_eq!(addr_calls(&fake), ["addr-add tun0 fd7a::2/128"]);
+
+        // Also when the routes of that apply fail.
+        let mut bad = v6_node("fd7a::2");
+        bad.if_name = "tun 0".into();
+        host.apply_routes_with(&bad, false, &fake).unwrap_err();
         host.apply_routes_with(&two, true, &fake).unwrap();
         assert_eq!(addr_calls(&fake), ["addr-add tun0 fd7a::2/128"]);
 

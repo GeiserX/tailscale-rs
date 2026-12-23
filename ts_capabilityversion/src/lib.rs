@@ -394,10 +394,11 @@ impl CapabilityVersion {
     /// The automatic reauthentication trigger is unchanged. Live re-signing after a
     /// rotation on a locked tailnet remains separate.
     ///
-    /// The TUN serves IPv6 MagicDNS over UDP and TCP (133). The explicit service
-    /// route and OS resolver registration still use IPv4 only. This client does
-    /// not read the IPv4-only override or select an IPv6-only resolver for an
-    /// IPv6-only self node.
+    /// The TUN serves IPv6 MagicDNS over UDP and TCP (133). On Linux and macOS the
+    /// service route and the OS resolver registration use both families, unless the
+    /// self node has the IPv4-only override or the interface has no IPv6 address.
+    /// Windows registers IPv4 only. This client does not select an IPv6-only
+    /// resolver for an IPv6-only self node.
     ///
     /// The runtime answers the c2n debug endpoints for the netmap and health (127 and 128). A
     /// control client used without a c2n state answers 400 there. The endpoints for Tailnet Lock
