@@ -91,6 +91,9 @@ impl<D: RealDialer> Forwarder<D> {
     /// configured [`RealDialer`] — an all-port exit-node flow under [`DirectDialer`] is still
     /// dropped at dial time. See [`PortSpec::All`] for the smoltcp-0.13.1 cost tradeoff.
     ///
+    /// Only an IPv4 packet opens a port here. IPv6 to a port that is not open yet is refused. Use
+    /// [`Forwarder::all_ports_gated`] to open ports for both families.
+    ///
     /// [`DirectDialer`]: crate::DirectDialer
     pub fn all_ports(channel: Channel, routes: RouteTable, dialer: D) -> Self {
         Self::new_with_spec(channel, routes, dialer, PortSpec::All, PortSpec::All)

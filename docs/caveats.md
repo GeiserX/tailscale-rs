@@ -158,13 +158,17 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
   comes only after 10 seconds.
 - **An upstream proxy carries IPv4 only.** With `exit_proxy`, IPv6 is refused. 4via6 routes work,
   because they lead to IPv4 addresses.
-- **Exit traffic over IPv6 goes to public addresses only.** That is `2000::/3`, without the networks
-  that the host is attached to. Private addresses need a subnet route.
+- **Exit traffic over IPv6 goes to public addresses only.** That is `2000::/3` without Teredo
+  (`2001::/32`), and the NAT64 prefix `64:ff9b::/96`. A NAT64 or 6to4 address must hold a public IPv4
+  address. The networks that the host is attached to are left out, except for
+  the public address of the host itself. Private addresses need a subnet
+  route.
+- **4via6 needs a 4via6 route.** A wide route such as `fd00::/8` does not open 4via6 addresses.
 - **Routes that are left out.** The node drops these prefixes with a warning: link-local, multicast,
   the tailnet's own range, and the forms that hold an IPv4 address. A 4via6 route must be at least a
   `/96` and have a site ID of at most 65535.
-- **No fragments.** A UDP datagram that does not fit in one packet of the tunnel is not carried over
-  IPv6.
+- **No large UDP datagrams.** A UDP datagram over IPv6 with more than 1232 bytes of data is dropped, in
+  both directions. Neither side gets an error, because the node does not handle IPv6 fragments.
 - **App connector.** It learns and advertises IPv4 addresses only.
 
 ### TUN mode: listeners of the program

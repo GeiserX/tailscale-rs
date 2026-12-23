@@ -224,10 +224,18 @@ fail-closed** — is enforced both structurally and in CI:
   destinations (loopback / link-local / unspecified), and proxy credentials are redacted from `Debug`
   output.
 - A node with `forward_exit_egress` and no proxy sends exit traffic from the host's own addresses,
-  IPv4 and IPv6. IPv6 exit traffic goes to `2000::/3` only, and never to a network that the host is
-  attached to. An IPv6 address that holds an IPv4 address is judged by the IPv4 address.
+  IPv4 and IPv6. IPv6 exit traffic goes to `2000::/3` and to NAT64 addresses (`64:ff9b::/96`) only,
+  and never to a network that the host is attached to, except to the host's own public address there.
+- IPv6 addresses that hold an IPv4 address: for exit traffic, NAT64 and 6to4 (`2002::/16`) addresses
+  are judged by the IPv4 address inside, and Teredo (`2001::/32`) is refused. `::ffff:0:0/96` and
+  `::/96` (apart from `::1`) are refused for every route. A NAT64 gateway with a prefix of its own
+  looks like any other network, so its addresses are not judged by the IPv4 address inside.
+- A 4via6 address is reached through an advertised 4via6 route only. A wider IPv6 route that covers it,
+  such as `fd00::/8`, does not open it.
 - The `checks` crate runs in CI and statically guards these invariants: `forwarder_egress`,
-  `funnel_fail_closed`, `portmapper_lan_only`, `ssh_isolation`, and lint enablement. The node's own
+  `funnel_fail_closed`, `portmapper_lan_only`, `ssh_isolation`, and lint enablement.
+  `forwarder_egress` reads the source text of the forwarder and finds a socket that is opened outside
+  the few functions meant for it. It stops a mistake, not somebody who hides a call. The node's own
   DNS forwarding can use an IPv6 server in the tailnet in TUN mode, and any IPv6 server with
   `enable_ipv6`.
 
