@@ -4185,8 +4185,11 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         m.disco_pong_recv.inc();
         let now = Instant::now();
-        let had_path = self.relay_path(&sender).is_some();
         let mut relay = lock(&self.relay_paths);
+        // Under the same lock as the update: a path that a rebind ends in between is a gained one.
+        let had_path = relay
+            .get(&sender)
+            .is_some_and(|path| path.usable(now).is_some());
         // The path that sent this ping and accepts its answer from `from`. Gate on the source
         // before consuming the transaction id, not after: a pong that is not this handshake's must
         // not consume the in-flight record of a ping that is still waiting for its real answer.

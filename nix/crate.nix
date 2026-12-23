@@ -22,6 +22,8 @@
 
     cargoArtifacts = deps;
     cargoExtraArgs = "-p ${meta.pname} ${cargo_args}";
+    # The tests start devices.
+    env.TS_RS_EXPERIMENT = "this_is_unstable_software";
 
     passthru = passthru;
   } // lib.optionalAttrs (suffix != null) {

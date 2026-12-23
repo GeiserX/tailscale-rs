@@ -123,7 +123,15 @@ pub struct Control {
     pub url: url::Url,
     inner: Arc<Inner>,
     held: tokio::sync::Mutex<mpsc::UnboundedReceiver<SshHold>>,
-    _accept: JoinSet<()>,
+    accept: JoinSet<()>,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        // The tasks of the connections hold the state that owns them.
+        self.accept.abort_all();
+        self.drop_connections();
+    }
 }
 
 impl Control {
@@ -155,7 +163,7 @@ impl Control {
             url: url.parse().unwrap(),
             inner,
             held: held.into(),
-            _accept: accept,
+            accept,
         }
     }
 

@@ -297,9 +297,9 @@ carry the bit. Classic handshakes never trigger this extra copy.
 
 Go's `Config.serviceIPs` (`net/dns/config.go:79-94`) checks for IPv6-only self before
 applying the IPv4-only override. Otherwise it normally registers both service addresses.
-Rust still registers only `100.100.100.100`. The control attribute requests a restriction
-the current resolver list already satisfies on dual-stack hosts. Production control's
-version gates are not visible in the client. The TUN absorbs packets for both service
+Rust registers both on Linux and macOS, and only `100.100.100.100` on Windows, when the self node has
+`force-register-magicdns-ipv4-only`, has no IPv6 address, or the interface cannot take that address.
+Production control's version gates are not visible in the client. The TUN absorbs packets for both service
 addresses before overlay routing, including probes to ports other than DNS
 (`service_ip_go_leak_cases_are_absorbed` and `service_ip_absorbs_every_port_on_both_families`).
 The overlay router also refuses to send either address to a peer

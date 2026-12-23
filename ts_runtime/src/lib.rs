@@ -2193,6 +2193,8 @@ impl Runtime {
         timeout: Duration,
     ) -> Result<ts_control::PingResult, PingError> {
         let mut shutdown = self.env.shutdown.clone();
+        // A year is as good as no limit here, and `now` plus a year fits the clock.
+        let timeout = timeout.min(Duration::from_secs(365 * 24 * 3600));
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => Err(PingError::Cancelled),
@@ -5182,7 +5184,7 @@ mod tests {
         up.await.unwrap();
         let (free, busy) = tokio::sync::oneshot::channel();
         runtime.control.tell(Busy(busy)).await.unwrap();
-        let (stopped, ()) = tokio::join!(biased; runtime.ping_icmp(dst, Duration::from_secs(5)), async {
+        let (stopped, ()) = tokio::join!(biased; runtime.ping_icmp(dst, Duration::MAX), async {
             runtime.stop();
         });
         drop(free);
