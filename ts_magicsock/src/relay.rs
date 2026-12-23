@@ -172,16 +172,22 @@ struct ConfirmedRelay {
     trust_until: Instant,
     /// Go would have cleared `bestAddr` here, so an untrusted send no longer copies to it (see
     /// [`RelayPath::last_addr`]). Only a pong, which records the address afresh, undoes it.
-    cleared: bool,
+    failure: Option<RelayFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayFailure {
+    Unreachable,
+    TimedOut,
 }
 
 impl ConfirmedRelay {
     /// `ping` went unanswered past its deadline. If it was sent to this address and the address was
     /// untrusted by then, the untrusted copies end, as Go's `discoPingTimeout` clears `bestAddr`
-    /// (`wgengine/magicsock/endpoint.go:1249-1264`). The address itself stays, for refresh pings.
+    /// (`wgengine/magicsock/endpoint.go:1249-1264`). Later pings still in flight may restore it.
     fn note_ping_timeout(&mut self, ping: &RelayPing) {
         if self.addr == ping.to && self.trust_until <= ping.deadline {
-            self.cleared = true;
+            self.failure = Some(RelayFailure::TimedOut);
         }
     }
 }
@@ -433,7 +439,7 @@ impl RelayPath {
                     addr: to,
                     latency,
                     trust_until: now + TRUST_DURATION,
-                    cleared: false,
+                    failure: None,
                 });
             }
         }
@@ -464,7 +470,7 @@ impl RelayPath {
     fn last_addr(&mut self, now: Instant) -> Option<LastRelay> {
         self.expire_pings(now);
         let c = self.confirmed?;
-        (c.trust_until <= now && !c.cleared).then_some(LastRelay {
+        (c.trust_until <= now && c.failure.is_none()).then_some(LastRelay {
             addr: c.addr,
             vni: self.endpoint.vni,
             trust_until: c.trust_until,
@@ -495,7 +501,7 @@ impl RelayPath {
             && self.endpoint.vni == vni
         {
             c.trust_until = c.trust_until.min(now);
-            c.cleared = true;
+            c.failure.get_or_insert(RelayFailure::Unreachable);
         }
     }
 
@@ -542,7 +548,10 @@ impl RelayPath {
     /// same schedule as a direct best path.
     pub(crate) fn wants_ping(&self, now: Instant, refresh_lead: Duration) -> bool {
         match self.confirmed {
-            Some(c) => c.trust_until.saturating_duration_since(now) <= refresh_lead,
+            Some(c) => {
+                c.failure != Some(RelayFailure::TimedOut)
+                    && c.trust_until.saturating_duration_since(now) <= refresh_lead
+            }
             None => self.state == HandshakeState::AnswerSent && !self.handshake_expired(now),
         }
     }
@@ -1247,19 +1256,23 @@ impl RelayPaths {
 
     /// Every path that currently wants a relayed ping, with the address to ping through.
     pub(crate) fn wanting_ping(
-        &self,
+        &mut self,
         now: Instant,
         refresh_lead: Duration,
     ) -> Vec<(DiscoPublicKey, PathKey, SocketAddr)> {
         let candidates = self
             .candidates
-            .iter()
-            .flat_map(|(peer, cands)| cands.iter().map(move |p| (peer, p)));
+            .iter_mut()
+            .flat_map(|(peer, cands)| cands.iter_mut().map(move |p| (peer, p)));
         self.by_peer
-            .iter()
+            .iter_mut()
             .chain(candidates)
-            .filter(|(_, path)| path.wants_ping(now, refresh_lead))
             .filter_map(|(peer, path)| {
+                // A quiet peer may have no sends to prune expired probes.
+                path.expire_pings(now);
+                if !path.wants_ping(now, refresh_lead) {
+                    return None;
+                }
                 // Re-ping the confirmed address when there is one, else the address whose
                 // challenge we answered — never a candidate we have heard nothing from.
                 let addr = path.confirmed.map(|c| c.addr).or(path.answered_addr)?;
@@ -1964,6 +1977,23 @@ mod tests {
         assert!(path.note_ping_sent([tx; 12], relay, now - latency));
         assert!(path.note_pong([tx; 12], now).is_some());
         relay
+    }
+
+    #[test]
+    fn a_relay_timeout_stops_periodic_pings_but_keeps_later_transactions() {
+        let peer = key(2);
+        let mut paths = RelayPaths::default();
+        assert!(paths.insert(peer, endpoint(1, 7, "192.0.2.10:41641"), 1));
+        let addr = confirm(&mut paths, peer, (key(9), 7, 1), 1, Duration::ZERO);
+        let path = paths.get_mut(&peer).unwrap();
+        let lapsed = Instant::now() + TRUST_DURATION;
+        assert!(path.note_ping_sent([2; 12], addr, lapsed));
+        assert!(path.note_ping_sent([3; 12], addr, lapsed + Duration::from_secs(1)));
+        let timeout = lapsed + RELAY_PING_TIMEOUT;
+        assert!(paths.wanting_ping(timeout, Duration::ZERO).is_empty());
+        let path = paths.get_mut(&peer).unwrap();
+        assert!(path.note_pong([3; 12], timeout).is_some());
+        assert!(path.usable(timeout).is_some());
     }
 
     #[test]
