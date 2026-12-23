@@ -1,0 +1,3 @@
+* **bindings:** Added an optional `acme` Cargo feature to `geiserx_ts_ffi` (C bindings) and `geiserx_ts_python` (Python bindings), keeping default builds unchanged.
+  With `acme`, C callers gain `ts_get_cert_pair` / `ts_cert_pair_free` (which scrubs private key bytes before freeing) and live TLS/Funnel listeners via `ts_listen_tls_listener`, `ts_listen_funnel`, `ts_funnel_accept`, `ts_funnel_stream_{read,write,close}` (with independent read/write halves, write flush, and TLS shutdown on close), and `ts_funnel_close_listener`.
+  Python callers gain `CertPair` (with redacted `repr`/`str`), `Device.cert_pair`, and ACME-backed `Device.get_certificate`, `Device.listen_tls` (returning a live listener), and `Device.listen_funnel`.

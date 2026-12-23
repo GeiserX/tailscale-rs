@@ -4,8 +4,10 @@ cpp_compat = true
 documentation = true
 
 # `ts_listen_ssh` and `ts_ssh_close` exist on every platform but Windows.
+# ACME certificate and Funnel symbols exist only when built with `--features acme`.
 [defines]
 "windows" = "_WIN32"
+"feature = acme" = "TAILSCALE_ACME"
 
 [export]
 prefix = "ts_"
