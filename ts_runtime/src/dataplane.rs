@@ -1388,6 +1388,34 @@ pub(crate) mod test_support {
         }
     }
 
+    /// The dataplane itself, to keep it busy.
+    pub(crate) struct Lock;
+
+    impl Message<Lock> for DataplaneActor {
+        type Reply = Arc<ts_dataplane::async_tokio::DataPlane>;
+
+        async fn handle(&mut self, _: Lock, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            self.dataplane.clone()
+        }
+    }
+
+    /// Whether the dataplane tells the netstack of a TUN node which addresses to take.
+    #[cfg(feature = "tun")]
+    pub(crate) struct SharesWithNetstack;
+
+    #[cfg(feature = "tun")]
+    impl Message<SharesWithNetstack> for DataplaneActor {
+        type Reply = bool;
+
+        async fn handle(
+            &mut self,
+            _: SharesWithNetstack,
+            _: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.tun_endpoints.is_some()
+        }
+    }
+
     /// Where a peer outside tailnet lock may open the peerAPI.
     pub(crate) struct PeerapiAddrs;
 
@@ -1437,7 +1465,10 @@ mod tests {
     use ts_bart::RoutingTable as _;
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
-    use super::{test_support::PeerapiAddrs, *};
+    use super::{
+        test_support::{Lock, PeerapiAddrs},
+        *,
+    };
     use crate::peer_tracker::PeerDb;
 
     /// A timer the tunnel scheduled while unattributed data was processed is picked up even when
@@ -1521,16 +1552,28 @@ mod tests {
             for other in ["100.64.0.99/32", "fd7a:115c:a1e0::99/128"] {
                 node.addresses.push(other.parse().unwrap());
             }
+            let vip = vec!["100.64.0.98".parse().unwrap()];
+            node.service_vips.insert("svc:web".into(), vip);
             let map = ts_control::FoldedMap {
                 self_node: Some(Arc::new(node)),
                 ..Default::default()
             };
             let map = crate::compat::LegacyProjection::default()
                 .project(ts_control::SessionOpen::Fresh, &map);
-            dataplane.ask(Arc::new(map)).await.unwrap();
-            // No other actor has seen the map.
             taken.push(own.parse().unwrap());
-            assert_eq!(endpoints.addresses(), taken);
+            // The dataplane is busy, so it cannot let anyone in yet. The netstack has the address
+            // already. No other actor has seen the map.
+            let lock = dataplane.ask(Lock).await.unwrap();
+            let busy = lock.inner().await;
+            dataplane.tell(Arc::new(map)).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while endpoints.addresses() != taken {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the netstack takes the address before a peer gets in");
+            drop(busy);
             assert_eq!(
                 dataplane.ask(PeerapiAddrs).await.unwrap(),
                 taken[taken.len() - 1..]
