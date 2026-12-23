@@ -88,7 +88,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use base64::Engine;
 use netstack::netsock::TcpStream;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
     time::timeout,
 };
@@ -325,7 +325,7 @@ fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
 /// answers `403` for a peer control's ACL does not grant internet access through this node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_conn(
-    mut stream: TcpStream,
+    mut stream: crate::peerapi::InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
     dialer: &OverlayDialer,
@@ -361,7 +361,7 @@ pub(crate) async fn handle_conn(
 
     // The source gate, run once for this connection *before* anything is resolved — Go's
     // `handleDNSQuery` answering `403` when `isPeerAPIDNSAllowed` says no.
-    let src = stream.remote_addr().ip();
+    let src = stream.peer;
     if !dns_source_allowed(&view, filter.as_ref().map(|f| &*f.0), src) {
         tracing::debug!(
             %src,
@@ -865,7 +865,7 @@ enum DohRequest {
 /// (RFC 8484). Reads any remaining body bytes from `stream`. Returns `Ok(None)` if the peer closed
 /// before sending a full request.
 async fn read_request(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     buf: Vec<u8>,
     header_end: usize,
 ) -> std::io::Result<Option<DohRequest>> {
@@ -959,7 +959,10 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 /// Write a `200 OK` DoH response carrying `dns_msg` as `application/dns-message`.
-async fn write_dns_response(stream: &mut TcpStream, dns_msg: &[u8]) -> std::io::Result<()> {
+async fn write_dns_response(
+    stream: &mut (impl AsyncWrite + Unpin),
+    dns_msg: &[u8],
+) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         dns_msg.len()
@@ -971,7 +974,10 @@ async fn write_dns_response(stream: &mut TcpStream, dns_msg: &[u8]) -> std::io::
 
 /// Write a bodyless HTTP error response with the given status line (e.g. `"400 Bad Request"`).
 /// Shared with the peerAPI router ([`crate::peerapi`]).
-pub(crate) async fn write_status(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
+pub(crate) async fn write_status(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await
@@ -2221,7 +2227,11 @@ mod tests {
                 let resolver = watch::channel(Some(resolver)).1.into();
                 let view_rx = self.view_tx.subscribe();
                 handle_conn(
-                    stream,
+                    crate::peerapi::InsideLock {
+                        peer: stream.remote_addr().ip(),
+                        stream,
+                        outside: &Default::default(),
+                    },
                     seed,
                     header_end,
                     &self.server.clone().into(),
