@@ -1,0 +1,319 @@
+//! The PeerAPI of a device on a real TUN interface, and what depends on it: Taildrop, and DNS
+//! for peers.
+
+use core::{net::Ipv4Addr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    process::{Child, Command, Stdio},
+    sync::Arc,
+};
+
+use serde_json::{Value, json};
+use tailscale::{Config, Device};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+    time::timeout,
+};
+use ts_test_util::{in_new_netns, sh};
+
+use crate::{
+    nodes::{Net, round_trip, sees_peer},
+    tun::{NAME, prints, tun_config},
+    tun_dns::{query, serve_on_host, serve_on_tailnet},
+    within,
+};
+
+/// Not one of the ports that the kernel gives to a socket that asks for any.
+const PEERAPI: u16 = 4242;
+/// A port that a program of the host listens on.
+const HOST: u16 = 8082;
+/// This machine on its other network, and another machine there.
+const LAN: &str = "192.0.2.2";
+const NEIGHBOR: &str = "192.0.2.3";
+/// What the name servers answer for every name: one on a peer, and one on this machine.
+const FROM_PEER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+const FROM_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
+
+/// Another machine on the network of `lan0`: a second network namespace.
+struct Neighbor(Child);
+
+impl Neighbor {
+    /// It sends packets for the tailnet to this machine.
+    async fn start() -> Self {
+        let sleep = Command::new("unshare")
+            .args(["--net", "sleep", "600"])
+            // It must not keep the output of a failed test open.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let this = Self(sleep.unwrap());
+        let pid = this.0.id();
+        let net = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
+        within("the second namespace", async {
+            while net(&pid.to_string()) == net("self") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        sh("ip link add lan0 type veth peer name lan1");
+        sh(&format!("ip link set lan1 netns {pid}"));
+        sh(&format!("ip addr add {LAN}/24 dev lan0"));
+        sh("ip link set lan0 up");
+        for command in [
+            &format!("ip addr add {NEIGHBOR}/24 dev lan1"),
+            "ip link set lan1 up",
+            &format!("ip route add 100.64.0.0/10 via {LAN}"),
+        ] {
+            sh(&format!("nsenter --net=/proc/{pid}/ns/net {command}"));
+        }
+        this
+    }
+
+    /// Whether a connection from there to `to` opens.
+    async fn connects(&self, to: SocketAddr) -> bool {
+        let net = format!("--net=/proc/{}/ns/net", self.0.id());
+        let dial = format!("exec 3<>/dev/tcp/{}/{}", to.ip(), to.port());
+        let mut command = tokio::process::Command::new("nsenter");
+        command.args([&net, "timeout", "5", "bash", "-c", &dial]);
+        command.output().await.unwrap().status.success()
+    }
+}
+
+impl Drop for Neighbor {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+/// Send `request` to the PeerAPI of the node at `ip`, and give the whole response.
+async fn ask(peer: &Device, ip: IpAddr, request: &[u8]) -> Vec<u8> {
+    within("an answer of the PeerAPI", async {
+        let mut stream = peer.tcp_connect((ip, PEERAPI).into()).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        response
+    })
+    .await
+}
+
+fn status(response: &[u8]) -> &str {
+    let line = response.split(|&b| b == b'\r').next().unwrap();
+    std::str::from_utf8(line).unwrap()
+}
+
+/// Ask until the status is `expected`: what control says takes a moment to arrive.
+async fn until_status(peer: &Device, ip: IpAddr, request: &[u8], expected: &str) -> Vec<u8> {
+    let mut last = Vec::new();
+    let done = timeout(Duration::from_secs(20), async {
+        loop {
+            last = ask(peer, ip, request).await;
+            if status(&last).contains(expected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        done.is_ok(),
+        "{expected}: {}",
+        String::from_utf8_lossy(&last)
+    );
+    last
+}
+
+fn put(name: &str, body: &str) -> Vec<u8> {
+    let len = body.len();
+    format!("PUT /v0/put/{name} HTTP/1.1\r\nHost: peer\r\nContent-Length: {len}\r\n\r\n{body}")
+        .into_bytes()
+}
+
+fn doh(name: &str) -> Vec<u8> {
+    let query = query(name);
+    let head = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: peer\r\nContent-Type: application/dns-message\r\n\
+         Content-Length: {}\r\n\r\n",
+        query.len()
+    );
+    [head.as_bytes(), &query].concat()
+}
+
+/// Ask for `name` until the answer is `expected`.
+async fn until_address(peer: &Device, ip: IpAddr, name: &str, expected: Ipv4Addr) {
+    let mut last = Vec::new();
+    let done = timeout(Duration::from_secs(30), async {
+        while !last.ends_with(&expected.octets()) {
+            last = until_status(peer, ip, &doh(name), " 200 ").await;
+        }
+    })
+    .await;
+    assert!(done.is_ok(), "{name}: {}", String::from_utf8_lossy(&last));
+}
+
+/// Whether the PeerAPI of the node at `ip` takes a connection of `peer`.
+async fn is_open(peer: &Device, ip: IpAddr) -> bool {
+    let dial = peer.tcp_connect((ip, PEERAPI).into());
+    matches!(timeout(Duration::from_secs(3), dial).await, Ok(Ok(_)))
+}
+
+async fn until_closed(peer: &Device, ip: IpAddr) {
+    within("the PeerAPI to close", async {
+        while is_open(peer, ip).await {}
+    })
+    .await;
+}
+
+/// Rules that let `ports` through.
+fn filter(ports: Value) -> Value {
+    json!([{ "SrcIPs": ["*"], "DstPorts": [{ "IP": "*", "Ports": ports }] }])
+}
+
+/// A network namespace with a neighbor on `lan0`, where the settings for the system resolver do not
+/// reach the real one.
+async fn isolate() -> Neighbor {
+    let resolvectl = sh("which resolvectl");
+    sh(&format!("mount --bind /bin/true {resolvectl}"));
+    sh("ip link set lo up");
+    Neighbor::start().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_tun_device_serves_its_peerapi_to_peers_only() {
+    if !in_new_netns("tun_peerapi::root_a_tun_device_serves_its_peerapi_to_peers_only") {
+        return;
+    }
+    let neighbor = isolate().await;
+    let inbox = std::env::temp_dir().join(format!("ts-e2e-inbox-{}", std::process::id()));
+    let net = Net::start().await;
+    let peer = Arc::new(net.join("peer").await);
+    let peer_ip = IpAddr::from(peer.ipv4_addr().await.unwrap());
+    serve_on_tailnet(&peer, peer_ip, FROM_PEER).await;
+    net.control
+        .set_dns(json!({ "Resolvers": [{ "Addr": peer_ip.to_string() }] }));
+    let config = || Config {
+        peerapi_port: Some(PEERAPI),
+        taildrop_dir: Some(inbox.clone()),
+        advertise_exit_node: true,
+        forward_exit_egress: true,
+        ..tun_config(&net)
+    };
+    let tun = net.join_with(config()).await;
+    let ip = IpAddr::from(tun.ipv4_addr().await.unwrap());
+    sees_peer(&peer, |p| p.display_name.starts_with("tun")).await;
+    prints(&format!("ip route get {peer_ip}"), NAME).await;
+
+    taildrop(&net, &tun, &peer, ip).await;
+    dns(&net, &peer, ip).await;
+
+    // Only the tunnel leads there. The neighbor reaches a program of the host at the same address.
+    let host = TcpListener::bind((ip, HOST)).await.unwrap();
+    assert!(neighbor.connects(host.local_addr().unwrap()).await);
+    let listeners = sh("ss -ltnH");
+    assert!(!listeners.contains(&format!(":{PEERAPI} ")), "{listeners}");
+    for to in [ip, LAN.parse().unwrap()] {
+        assert!(!neighbor.connects((to, PEERAPI).into()).await, "{to}");
+    }
+    for to in [ip, LAN.parse().unwrap(), "127.0.0.1".parse().unwrap()] {
+        let local = tokio::net::TcpStream::connect((to, PEERAPI)).await;
+        assert!(local.is_err(), "{to} leads to the PeerAPI");
+    }
+
+    // The packet filter comes first, and so do the shields.
+    assert!(is_open(&peer, ip).await);
+    let others = json!({ "First": 0, "Last": PEERAPI - 1 });
+    net.control.set_filter(filter(others));
+    until_closed(&peer, ip).await;
+    net.control.set_filter(Value::Null);
+    within("the PeerAPI to open again", async {
+        while !is_open(&peer, ip).await {}
+    })
+    .await;
+
+    // A jailed peer opens nothing, and nothing else changed.
+    net.control.set_jailed("peer", true, false);
+    until_closed(&peer, ip).await;
+    net.control.set_jailed("peer", false, false);
+    within("the PeerAPI to open for a free peer", async {
+        while !is_open(&peer, ip).await {}
+    })
+    .await;
+    assert!(tun.shutdown(None).await);
+
+    let mut shielded = config();
+    shielded.block_incoming = true;
+    let tun = net.join_with(shielded).await;
+    let ip = IpAddr::from(tun.ipv4_addr().await.unwrap());
+    prints(&format!("ip route get {peer_ip}"), NAME).await;
+    // The tunnel is up: a dial out of the shields works.
+    let listener = peer.tcp_listen((peer_ip, 80).into()).await.unwrap();
+    let (client, server) = within("a dial out", async {
+        tokio::join!(tun.tcp_connect((peer_ip, 80).into()), listener.accept())
+    })
+    .await;
+    round_trip(&mut client.unwrap(), &mut server.unwrap(), b"out").await;
+    assert!(!is_open(&peer, ip).await, "open behind the shields");
+    assert!(tun.shutdown(None).await);
+    std::fs::remove_dir_all(&inbox).unwrap();
+}
+
+/// The owner's other devices may send files, and those of another user may not.
+async fn taildrop(net: &Net, tun: &Device, peer: &Device, ip: IpAddr) {
+    let cap = "https://tailscale.com/cap/file-sharing";
+    until_status(peer, ip, &put("early.txt", "early"), " 403 ").await;
+    net.control.set_caps("tun", json!({ cap: null }));
+    until_status(peer, ip, &put("raw.txt", "raw"), " 200 ").await;
+    // The device's own client finds the port in what control hands out.
+    let node = peer.peer_by_tailnet_ip(ip).await.unwrap().unwrap();
+    let sent = peer.send_file(&node, "sent.txt", 4, &b"sent"[..]);
+    within("the file", sent).await.unwrap();
+    net.control.set_owner("peer", 2, &[]);
+    until_status(peer, ip, &put("other.txt", "other"), " 403 ").await;
+    net.control.set_owner("peer", 1, &[]);
+
+    let files = tun.taildrop_waiting_files().unwrap();
+    let mut names: Vec<_> = files.into_iter().map(|f| f.name).collect();
+    names.sort();
+    assert_eq!(names, ["raw.txt", "sent.txt"]);
+    let (mut file, len) = tun.taildrop_open_file("sent.txt").unwrap();
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).unwrap();
+    assert_eq!((len, content.as_str()), (4, "sent"));
+}
+
+/// A peer that uses the device as its exit node gets its DNS from there. The device asks a name
+/// server that only the tunnel reaches.
+async fn dns(net: &Net, peer: &Device, ip: IpAddr) {
+    until_address(peer, ip, "a.example.org", FROM_PEER).await;
+    net.control.set_routes("tun", &["0.0.0.0/0", "::/0"]);
+    let exit = ip.to_string().parse().unwrap();
+    peer.set_exit_node(Some(exit)).await.unwrap();
+    within("an answer by way of the exit node", async {
+        loop {
+            let got = peer.query_dns("b.example.org", 1).await.unwrap();
+            if got.first_address("b.example.org", 1) == Some(FROM_PEER.into()) {
+                break;
+            }
+        }
+    })
+    .await;
+    peer.set_exit_node(None).await.unwrap();
+
+    // The name server of the tailnet can also be a program on the machine of the device.
+    serve_on_host((ip, 53).into(), FROM_HOST).await;
+    net.control
+        .set_dns(json!({ "Resolvers": [{ "Addr": ip.to_string() }] }));
+    until_address(peer, ip, "own.example.org", FROM_HOST).await;
+
+    // A peer that may not use the internet here may not ask either.
+    let tailnet = json!([{
+        "SrcIPs": ["*"],
+        "DstPorts": [{ "IP": "100.64.0.0/10", "Ports": { "First": 0, "Last": 65535 } }],
+    }]);
+    net.control.set_filter(tailnet);
+    until_status(peer, ip, &doh("c.example.org"), " 403 ").await;
+    net.control.set_filter(Value::Null);
+}
