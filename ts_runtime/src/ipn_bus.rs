@@ -230,7 +230,8 @@ pub struct Notify {
     pub peer_changed_patch: Option<Vec<PeerPatch>>,
     /// WireGuard session states by stable node id (Go `Notify.PeerState`, `ipn/backend.go:466-468`),
     /// only with [`NotifyWatchOpt::PEER_WIREGUARD_STATE`]. The first notification and a resume
-    /// replay have every state that is not `None`; a later one has the change of one peer, `None`
+    /// replay have every state that is not `None`, and replace what a watcher knew: a peer that is
+    /// not in them has no session. The map is empty when a resume finds none. A later one has the change of one peer, `None`
     /// included. No change is merged into another, so a watcher sees them all, in order.
     pub peer_state: Option<HashMap<StableNodeId, PeerState>>,
 }
