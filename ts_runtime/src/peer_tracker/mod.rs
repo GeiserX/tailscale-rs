@@ -549,15 +549,15 @@ impl PeerTracker {
     fn whois_opt(&self, addr: std::net::SocketAddr) -> Option<crate::status::WhoIs> {
         let ip = crate::status::whois_addr(addr);
         // Go indexes only host addresses, with peers winning ties against self
-        // (ipn/ipnlocal/node_backend.go:749-770). The peer index also matches covering
-        // prefixes, so check ownership before falling back to the installed map's self
-        // node. The index keeps one address per family, so scan every peer host address
-        // before self. Reset drops that map on logout. Self never enters the peer db.
+        // (ipn/ipnlocal/node_backend.go:749-770). Reset drops the installed map, which has
+        // the self node, on logout. Self never enters the peer db.
         let owns_ip = |node: &&Node| crate::status::node_ips(node).any(|own| own == ip);
-        let node = self
-            .peer_by_tailnet_ip_opt(ip)
-            .filter(owns_ip)
-            .or_else(|| self.node.peers().peers().values().find(owns_ip))
+        let peers = self.node.peers();
+        let exit_node = self.env.exit_node();
+        let exit_node = exit_node.and_then(|exit| exit.resolve(peers.peers().values()));
+        let peer =
+            crate::src_filter::peer_at(peers, self.env.accept_routes(), exit_node.as_ref(), ip);
+        let node = peer
             .or_else(|| self.node.map()?.self_node.as_deref().filter(owns_ip))
             .cloned()?;
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
@@ -6408,6 +6408,27 @@ pub(crate) mod tka_tests {
             let who = whois_of(&tracker, addr).await;
             assert_eq!(who.map(|w| w.node.id), Some(2), "{addr}");
         }
+    }
+
+    /// Of two peers with one address, WhoIs names the one whose packets the tunnel takes from it, also
+    /// when that peer has it as a further address.
+    #[tokio::test]
+    async fn whois_of_a_shared_address_is_the_peer_the_tunnel_takes_it_from() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let node = |id: u8, addresses: &[&str]| {
+            let mut node = at_addresses(peer_node(&format!("p{id}"), [id; 32], vec![]), addresses);
+            node.id = id.into();
+            node.is_wireguard_only = true;
+            node.accepted_routes = node.addresses.clone();
+            node
+        };
+        let peers = vec![
+            node(2, &["100.64.0.2/32", "100.64.0.9/32"]),
+            node(1, &["100.64.0.9/32"]),
+        ];
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+        let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
+        assert_eq!(who.unwrap().node.id, 2);
     }
 
     /// User id 0 is "no owner" (tagged nodes), never a key into the profile table, as

@@ -721,24 +721,18 @@ fn resolve_source_node(view: &DnsView, ip: std::net::IpAddr) -> Option<&ts_contr
     })
 }
 
-/// [`resolve_source_node`] without self. The address index has only two addresses of a peer. It
-/// goes first, because it names the peer the tunnel gives a shared address to. Of the peers that
-/// share a further address the one with the highest ID has it
-/// (`ipn/ipnlocal/node_backend.go:749-771`).
+/// [`resolve_source_node`] without self: the peer whose packets come from `ip`
+/// ([`peer_at`](crate::src_filter::peer_at)).
 pub(crate) fn resolve_source_peer(
     view: &DnsView,
     ip: std::net::IpAddr,
 ) -> Option<&ts_control::Node> {
-    let ip = ip.to_canonical();
-    let owns_ip = |n: &&ts_control::Node| crate::status::node_ips(n).any(|a| a == ip);
-    let peers = view.peers.as_ref();
-    peers
-        .and_then(|p| p.get(&ip).map(|(_, peer)| peer))
-        .filter(owns_ip)
-        .or_else(|| {
-            let peers = peers.into_iter().flat_map(|p| p.peers().values());
-            peers.filter(owns_ip).max_by_key(|n| n.id)
-        })
+    crate::src_filter::peer_at(
+        view.peers.as_ref()?,
+        view.accept_routes,
+        view.exit_node_id.as_ref(),
+        ip.to_canonical(),
+    )
 }
 
 /// Whether `peer` is an untagged node owned by the same user as this untagged node — Go
@@ -2832,6 +2826,139 @@ pub(crate) mod tests {
         assert_eq!(gate_taildrop(&v, &further, from, true), GateDecision::Allow);
         let ingress = [cap_grant("100.64.1.8/32", to, INGRESS_PEER_CAP)];
         assert_eq!(gate_ingress(&v, &ingress, from), GateDecision::Allow);
+    }
+
+    /// The PeerAPI means the peer whose packets the source filter takes from an address, or nobody. By
+    /// another rule one peer would get what another may do.
+    #[test]
+    fn the_source_of_a_request_is_the_peer_the_tunnel_takes_it_from() {
+        use ts_bart::RoutingTable;
+        use ts_overlay_router::outbound::RouteAction as OutboundRouteAction;
+
+        const SHARED: &str = "100.64.0.9";
+        let node = |id: i64, first: &str| {
+            let mut node = node_at(&format!("n{id}"), first);
+            node.id = id;
+            node.node_key = [id as u8; 32].into();
+            node.is_wireguard_only = true;
+            node.addresses = vec![format!("{first}/32").parse().unwrap()];
+            if first != SHARED {
+                node.addresses.push(format!("{SHARED}/32").parse().unwrap());
+            }
+            node.accepted_routes = node.addresses.clone();
+            node
+        };
+        let with = |mut node: ts_control::Node, change: fn(&mut ts_control::Node)| {
+            change(&mut node);
+            node
+        };
+        let (one, two) = (node(1, SHARED), node(2, SHARED));
+        let no_address = |n: &mut ts_control::Node| {
+            n.addresses.retain(|a| a.addr().to_string() != SHARED);
+        };
+        let covers = |n: &mut ts_control::Node| {
+            let ranges = ["0.0.0.0/0", "100.64.0.0/24"].map(|range| range.parse().unwrap());
+            n.addresses.clear();
+            n.addresses.push("100.64.0.1/32".parse().unwrap());
+            n.accepted_routes = ranges.into();
+        };
+        // The peers, whose packets the tunnel takes, and who that is for the PeerAPI.
+        let cases = [
+            (
+                "the highest ID",
+                vec![one.clone(), two.clone()],
+                Some(2),
+                Some(2),
+            ),
+            (
+                "a further address",
+                vec![one.clone(), node(2, "100.64.0.2")],
+                Some(2),
+                Some(2),
+            ),
+            (
+                "expired",
+                vec![one.clone(), with(two.clone(), |n| n.expired = true)],
+                Some(1),
+                Some(1),
+            ),
+            (
+                "cannot be reached",
+                vec![
+                    one.clone(),
+                    with(two.clone(), |n| n.is_wireguard_only = false),
+                ],
+                Some(1),
+                Some(1),
+            ),
+            (
+                "the key is with another peer",
+                vec![
+                    one.clone(),
+                    two.clone(),
+                    with(node(3, "100.64.0.3"), |n| {
+                        n.node_key = [2; 32].into();
+                        n.addresses.truncate(1);
+                        n.accepted_routes.truncate(1);
+                    }),
+                ],
+                Some(1),
+                Some(1),
+            ),
+            (
+                "no route to the address",
+                vec![
+                    one.clone(),
+                    with(two.clone(), |n| n.accepted_routes.clear()),
+                ],
+                Some(1),
+                Some(1),
+            ),
+            (
+                "a route without the address",
+                vec![one.clone(), with(node(2, "100.64.0.2"), no_address)],
+                Some(2),
+                None,
+            ),
+            (
+                "a route over an expired peer",
+                vec![
+                    with(one.clone(), |n| n.expired = true),
+                    with(node(2, "100.64.0.2"), covers),
+                ],
+                Some(2),
+                None,
+            ),
+            (
+                "nobody can send",
+                vec![with(one.clone(), |n| n.expired = true)],
+                None,
+                Some(1),
+            ),
+        ];
+        let shared: IpAddr = SHARED.parse().unwrap();
+        for (case, mut nodes, sender, named) in cases {
+            for (accept_routes, exit) in [(true, None), (false, Some("n2"))] {
+                let exit = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
+                // Each database has an order of its own.
+                for _ in 0..8 {
+                    nodes.rotate_left(1);
+                    let mut v = view_with_nodes(node_at("self", "100.64.0.1"), &nodes);
+                    v.accept_routes = accept_routes;
+                    v.exit_node_id = exit.clone();
+                    let peers = v.peers.as_ref().unwrap();
+                    let (routes, _) =
+                        crate::route_updater::overlay_routes(peers, accept_routes, exit.as_ref());
+                    let taken_from = routes.lookup(shared).map(|route| match route {
+                        OutboundRouteAction::Wireguard(id) => peers.peers()[id].id,
+                        other => panic!("{case}: {other:?}"),
+                    });
+                    assert_eq!(taken_from, sender, "{case}");
+                    let got = resolve_source_peer(&v, shared).map(|peer| peer.id);
+                    assert_eq!(got, named, "{case}");
+                }
+            }
+        }
     }
 
     /// Each hand-off goes to the listener of the port the public client hit. A port without one
