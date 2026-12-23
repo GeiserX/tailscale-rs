@@ -2099,15 +2099,10 @@ pub(crate) mod tests {
     use crate::taildrop::TaildropStore;
 
     fn tmp_store() -> (std::path::PathBuf, Arc<TaildropStore>) {
-        let mut root = std::env::temp_dir();
-        root.push(format!(
-            "peerapi-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // The time is not enough for a name: tests that start together can read the same one.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("peerapi-test-{}-{n}", std::process::id()));
         let store = Arc::new(TaildropStore::new(&root).unwrap());
         (root, store)
     }
