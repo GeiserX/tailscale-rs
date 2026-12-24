@@ -29,8 +29,11 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - `Device::suggest_exit_node`, and `ts_suggest_exit_node` in C, suggest a node only if it offers both
   `0.0.0.0/0` and `::/0` and its key has not expired. You can still select a node that offers only
   `0.0.0.0/0` with `Device::set_exit_node`.
-- `Device::suggest_exit_node` returns `NoPreferredDerp` if the network map or its DERP map is missing.
-  It also does so if there are several candidates and the DERP map does not have the preferred region.
+- Without traffic steering, `Device::suggest_exit_node` returns `NoPreferredDerp` if the network map or
+  its DERP map is missing. It also does so if there are several candidates and the DERP map does not
+  have the preferred region. With traffic steering it needs neither.
+- The suggestion can be another node than before. It can also be a node that control reports offline.
+  The [changelog](CHANGELOG.md) says when. Do not depend on a certain node.
 
 ### Serve and Funnel
 
@@ -39,7 +42,7 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   listener. A listener with `funnel_only` can share the port with Serve.
   `Device::listen_funnel_with_tls` and `tsnet::Server::listen_funnel` have the same limits.
 - `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set. Set
-  a port, for example `41641`. In Elixir, set the new option `peerapi_port` of `connect`.
+  a port, for example `41641`. In Python and Elixir, set the new option `peerapi_port` of `connect`.
 
 ### Certificates
 
@@ -52,7 +55,8 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ### C
 
-- `ts_config` has the new last field `peerapi_port`. Compile your code again with the new header.
+- `ts_config` has the new last field `peerapi_port`. Compile your code again with the new header, and
+  set the field to 0 if you do not need the PeerAPI.
 - `ts_listen_tls` always returns `-1`. Build with the `acme` feature, define `TAILSCALE_ACME` before
   you include the header, and use `ts_listen_tls_listener`.
 

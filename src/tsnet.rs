@@ -5294,7 +5294,7 @@ mod key_commit_tests {
             for cap in [
                 "https",
                 "funnel",
-                "https://tailscale.com/cap/funnel-ports?ports=443,8443",
+                "https://tailscale.com/cap/funnel-ports?ports=443,8443,9443",
             ] {
                 me.cap_map.insert(cap.into(), Vec::new());
             }
@@ -5566,6 +5566,12 @@ mod key_commit_tests {
             ));
             let open = tls(9443).await.expect("the port is free");
             assert!(tls(9443).await.is_err() && serve(9443).await.is_err());
+            // Funnel sees it too, before it asks for a certificate.
+            assert!(matches!(
+                listen(9443, false).await,
+                Err(ts_control::FunnelError::Listen { port: 9443, detail })
+                    if detail == "listener already open"
+            ));
             assert!(!dev.get_serve_config().has_tcp_port(9443));
             drop(open);
             let reopened = tls(9443).await.expect("the listener is closed");

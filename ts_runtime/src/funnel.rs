@@ -336,6 +336,8 @@ fn start_tls(
 #[derive(Default)]
 pub struct FunnelSlot {
     held: std::sync::Mutex<BTreeMap<u16, Held>>,
+    /// Set by [`close_all`](Self::close_all), for good. Read and written with `held` locked.
+    stopped: AtomicBool,
 }
 
 /// What a port of a [`FunnelSlot`] is taken by.
@@ -368,6 +370,26 @@ impl Held {
             Self::Pending { .. } | Self::Closing(_) => false,
         }
     }
+
+    /// What to wait for while a tailnet socket of this one, or of the one before it, is open.
+    fn socket(&self) -> Option<Closing> {
+        let closing = match self {
+            Self::Live(FunnelManager { closing, .. })
+            | Self::Tls { closing, .. }
+            | Self::Pending { closing, .. } => closing.as_ref(),
+            Self::Closing(closing) => Some(closing),
+        };
+        closing.filter(|closing| !is_closed(closing)).cloned()
+    }
+}
+
+/// End what holds `port`, and keep `closing` for the next one. Dropping a manager stops the task that
+/// has the socket.
+fn end(held: &mut BTreeMap<u16, Held>, port: u16, closing: Option<Closing>) {
+    match closing {
+        Some(closing) => held.insert(port, Held::Closing(closing)),
+        None => held.remove(&port),
+    };
 }
 
 /// Has no sender any more once the overlay socket of a listener is closed.
@@ -428,18 +450,38 @@ impl FunnelSlot {
         let held = self.lock();
         match held.get(&port) {
             Some(Held::Pending { tailnet, .. }) => *tailnet,
-            Some(
-                open @ (Held::Live(FunnelManager { closing, .. }) | Held::Tls { closing, .. }),
-            ) => !open.is_ended() && closing.as_ref().is_some_and(|closing| !is_closed(closing)),
+            Some(open @ (Held::Live(_) | Held::Tls { .. })) => {
+                !open.is_ended() && open.socket().is_some()
+            }
             Some(Held::Closing(_)) | None => false,
         }
     }
 
     /// End every listener, for a device that stops. Their receivers end too, after the connections
-    /// they still hold.
+    /// they still hold. A listener that is still being set up, or a later one, ends at once.
     pub fn close_all(&self) {
-        self.lock()
-            .retain(|_, held| matches!(held, Held::Pending { .. }));
+        let mut held = self.lock();
+        self.stopped.store(true, Ordering::Relaxed);
+        let ports: Vec<_> = held.keys().copied().collect();
+        for port in ports {
+            if let Some(open) = held
+                .get(&port)
+                .filter(|h| !matches!(h, Held::Pending { .. }))
+            {
+                let closing = open.socket();
+                end(&mut held, port, closing);
+            }
+        }
+    }
+
+    /// Hold `listener`, which is ready, on the `port` reserved for it. Ends it if the device stopped.
+    fn publish(&self, port: u16, listener: Held) {
+        let mut held = self.lock();
+        if self.stopped.load(Ordering::Relaxed) {
+            end(&mut held, port, listener.socket());
+        } else {
+            held.insert(port, listener);
+        }
     }
 
     /// Whether the tailnet socket of a closed listener can still be open on one of `ports`. Wait with
@@ -468,25 +510,14 @@ impl FunnelSlot {
     /// Close the listener on `port` if it ended. Returns what to wait for while the socket of a closed
     /// one is open.
     fn close_ended(&self, held: &mut BTreeMap<u16, Held>, port: u16) -> Option<Closing> {
-        let closing = match held.get(&port)? {
-            Held::Pending { closing, .. } => {
-                return closing.clone().filter(|closing| !is_closed(closing));
-            }
-            ended if ended.is_ended() => match ended {
-                Held::Live(FunnelManager { closing, .. }) | Held::Tls { closing, .. } => {
-                    closing.clone()
-                }
-                Held::Pending { .. } | Held::Closing(_) => None,
-            },
-            Held::Closing(closing) => Some(closing.clone()),
-            Held::Live(_) | Held::Tls { .. } => return None,
-        };
-        let closing = closing.filter(|closing| !is_closed(closing));
-        // Dropping a manager stops the task that has the socket.
-        match closing.clone() {
-            Some(closing) => held.insert(port, Held::Closing(closing)),
-            None => held.remove(&port),
-        };
+        let holder = held.get(&port)?;
+        let closing = holder.socket();
+        match holder {
+            Held::Pending { .. } => return closing,
+            Held::Live(_) | Held::Tls { .. } if !holder.is_ended() => return None,
+            Held::Live(_) | Held::Tls { .. } | Held::Closing(_) => {}
+        }
+        end(held, port, closing.clone());
         closing
     }
 
@@ -516,7 +547,7 @@ impl FunnelReservation<'_> {
         if let Some(listener) = listener {
             manager.serve_tailnet(listener);
         }
-        self.slot.lock().insert(self.port, Held::Live(manager));
+        self.slot.publish(self.port, Held::Live(manager));
         Ok(receiver)
     }
 
@@ -529,7 +560,7 @@ impl FunnelReservation<'_> {
     ) -> Result<FunnelAcceptedReceiver, E> {
         self.slot.closed(&[self.port]).await;
         let (receiver, held) = start_tls(acceptor, bind.await?);
-        self.slot.lock().insert(self.port, held);
+        self.slot.publish(self.port, held);
         Ok(receiver)
     }
 }
@@ -537,12 +568,9 @@ impl FunnelReservation<'_> {
 impl Drop for FunnelReservation<'_> {
     fn drop(&mut self) {
         let mut held = self.slot.lock();
-        if let Some(Held::Pending { closing, .. }) = held.get_mut(&self.port) {
-            // The next listener waits for a socket that is still open.
-            match closing.take().filter(|closing| !is_closed(closing)) {
-                Some(closing) => held.insert(self.port, Held::Closing(closing)),
-                None => held.remove(&self.port),
-            };
+        if let Some(pending @ Held::Pending { .. }) = held.get(&self.port) {
+            let closing = pending.socket();
+            end(&mut held, self.port, closing);
         }
     }
 }
@@ -1410,6 +1438,48 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             assert!(stacks.block_on(receiver.recv()).is_none());
             assert!(stacks.block_on(net.port_free()));
             assert!(slot.reserve(port).is_some());
+        }
+    }
+
+    /// The device stops while a listener is being set up: that one ends too, and withdraws its
+    /// advertisement. Until the socket is closed, the slot says so.
+    #[tokio::test]
+    async fn a_listener_that_is_ready_after_the_stop_ends() {
+        for (tailnet, tls) in [(false, false), (true, false), (true, true)] {
+            for pending in [true, false] {
+                let net = Tailnet::new().await;
+                let parts = Parts::default();
+                let slot = FunnelSlot::default();
+                let port = net.local.port();
+                let bound = net.listen().await;
+                let reserved = slot.reserve_tailnet(port, tailnet).unwrap();
+                if pending {
+                    slot.close_all();
+                }
+                let bound = std::future::ready(Ok::<_, ()>(bound));
+                let mut receiver = if tls {
+                    reserved.listen_tls(bound, test_acceptor()).await
+                } else {
+                    let start = || {
+                        let (manager, _, receiver) = parts.advertise();
+                        (manager, receiver)
+                    };
+                    let bind = tailnet.then_some(|| bound);
+                    reserved.listen(bind, start).await
+                }
+                .unwrap();
+                if !pending {
+                    slot.close_all();
+                }
+                assert!(parts.slot.lock().unwrap().is_empty());
+                assert_eq!(slot.is_closing(&[port]), tailnet, "nothing has run since");
+                assert!(!slot.has_tailnet_port(port));
+                let end = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv());
+                assert!(end.await.expect("the receiver ended").is_none());
+                slot.closed(&[port]).await;
+                assert!(!slot.is_closing(&[port]));
+                assert!(!tailnet || net.port_free().await);
+            }
         }
     }
 

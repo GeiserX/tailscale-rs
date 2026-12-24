@@ -2898,6 +2898,12 @@ impl Device {
         }
 
         // Before the certificate: a refused call orders none.
+        if !opts.funnel_only && self.tls.has_tailnet_port(cfg.port) {
+            return Err(ts_control::FunnelError::Listen {
+                port: cfg.port,
+                detail: "listener already open".to_owned(),
+            });
+        }
         let Some(reservation) = self.funnel.reserve_tailnet(cfg.port, !opts.funnel_only) else {
             return Err(ts_control::FunnelError::Listen {
                 port: cfg.port,
