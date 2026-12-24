@@ -144,21 +144,31 @@ pub(crate) fn peer_always_at(peers: &PeerDb, ip: std::net::IpAddr) -> Option<&ts
     (has_ip && sender_at(peers, true, None, ip) == Some(id)).then_some(node)
 }
 
-/// The peer that a packet from `ip` comes from, if `ip` is a single address of that peer.
+/// The peer that has the address `ip`. If, whatever the settings, only one peer may ever send from
+/// `ip`, it is that one, or nobody if it does not have `ip` as an address. If different peers may, with
+/// different settings, nobody has it.
 ///
-/// [`peer_routes`] decides, as in the source filter: control can name one address in two peers, and
-/// a route of another peer can cover the address of one that has no tunnel. If a peer may send from
-/// `ip` that does not have it as an address, nobody has it. An address that no route covers brings
-/// no packets. It belongs to the peer that names it, a live one and the highest node ID first.
-pub(crate) fn peer_at<'a>(
-    peers: &'a PeerDb,
-    accept_routes: bool,
-    exit_node: Option<&'a ts_control::StableNodeId>,
-    ip: std::net::IpAddr,
-) -> Option<&'a ts_control::Node> {
+/// If no peer may with any setting, the address brings no packets. Then it belongs to the peer that
+/// names it, a live one and the highest node ID first.
+pub(crate) fn peer_at(peers: &PeerDb, ip: std::net::IpAddr) -> Option<&ts_control::Node> {
+    let [without, with] = [false, true].map(|accept| sender_at(peers, accept, None, ip));
+    let mut senders: Vec<_> = without.into_iter().chain(with).collect();
+    // A default route loses to every other one, so an exit node may send from `ip` only if nobody else
+    // may. If that holds with any setting, it does without accepted routes.
+    if without.is_none() {
+        let contested = crate::dataplane::contested_rows(peers);
+        let exits = peers.peers().iter().filter(|(id, node)| {
+            let mut routes = node.routes_to_install(false, Some(&node.stable_id));
+            !contested.contains(id) && routes.any(|route| route.contains(&ip))
+        });
+        senders.extend(exits.map(|(id, _)| *id));
+    }
     let has_ip = |node: &&ts_control::Node| crate::status::node_ips(node).any(|own| own == ip);
-    match sender_at(peers, accept_routes, exit_node, ip) {
-        Some(id) => peers.peers().get(&id).filter(has_ip),
+    match senders.first() {
+        Some(first) if senders.iter().all(|id| id == first) => {
+            peers.peers().get(first).filter(has_ip)
+        }
+        Some(_) => None,
         None => {
             let named = peers.peers().values().filter(has_ip);
             named.max_by_key(|node| (!node.expired, node.id))

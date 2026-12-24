@@ -553,11 +553,7 @@ impl PeerTracker {
         // the self node, on logout. Self never enters the peer db.
         let owns_ip = |node: &&Node| crate::status::node_ips(node).any(|own| own == ip);
         let peers = self.node.peers();
-        let exit_node = self.env.exit_node();
-        let exit_node = exit_node.and_then(|exit| exit.resolve(peers.peers().values()));
-        let peer =
-            crate::src_filter::peer_at(peers, self.env.accept_routes(), exit_node.as_ref(), ip);
-        let node = peer
+        let node = crate::src_filter::peer_at(peers, ip)
             .or_else(|| self.node.map()?.self_node.as_deref().filter(owns_ip))
             .cloned()?;
         // Join the node's owning user id against the accumulated UserProfiles table. `None` when
@@ -6430,25 +6426,55 @@ pub(crate) mod tka_tests {
         let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
         assert_eq!(who.unwrap().node.id, 2);
 
-        // An expired peer has its address until the settings let another one send from it.
+        // The source filter can have a new setting earlier or later than WhoIs. So an expired peer has
+        // its address only if no setting lets another one send from it.
         let mut expired = node(1, &["100.64.0.9/32"]);
         expired.expired = true;
         let mut router = node(2, &["100.64.0.2/32"]);
-        let ranges: [ipnet::IpNet; 2] =
-            ["100.64.0.0/24", "0.0.0.0/0"].map(|range| range.parse().unwrap());
-        router.accepted_routes.extend(ranges);
         let exit = ts_control::ExitNodeSelector::StableId(router.stable_id.clone());
-        let peers = vec![expired, router];
-        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
-        for (accept_routes, exit_node, named) in [
-            (false, None, Some(1)),
-            (true, None, None),
-            (false, Some(exit), None),
+        for (route, named) in [
+            ("192.0.2.0/24", Some(1)),
+            ("100.64.0.0/24", None),
+            ("0.0.0.0/0", None),
         ] {
-            tracker.env.accept_routes_rx = watch::channel(accept_routes).1;
-            tracker.env.exit_node_rx = watch::channel(exit_node).1;
-            let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
-            assert_eq!(who.map(|w| w.node.id), named, "{accept_routes}");
+            router.accepted_routes = vec![route.parse().unwrap()];
+            let peers = vec![expired.clone(), router.clone()];
+            tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+            for (accept_routes, exit_node) in
+                [(false, None), (true, None), (false, Some(exit.clone()))]
+            {
+                tracker.env.accept_routes_rx = watch::channel(accept_routes).1;
+                tracker.env.exit_node_rx = watch::channel(exit_node).1;
+                let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
+                assert_eq!(who.map(|w| w.node.id), named, "{route} {accept_routes}");
+            }
+        }
+
+        // Only accepted routes let a live peer send from a further address outside the tailnet range. It
+        // has the address if no setting lets another one send from it: the router with a route to it if
+        // the peer itself has none, and as the exit node while routes are not accepted.
+        let mut owner = node(1, &["100.64.0.1/32", "192.0.2.9/32"]);
+        for (own_route, route, named) in [
+            (true, "198.51.100.0/24", Some(1)),
+            (true, "192.0.2.0/24", Some(1)),
+            (true, "0.0.0.0/0", None),
+            (false, "198.51.100.0/24", Some(1)),
+            (false, "192.0.2.0/24", None),
+        ] {
+            owner.accepted_routes = owner.addresses.clone();
+            owner.accepted_routes.truncate(1 + usize::from(own_route));
+            router.accepted_routes = vec![route.parse().unwrap()];
+            let peers = vec![owner.clone(), router.clone()];
+            tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+            for accept_routes in [false, true] {
+                tracker.env.accept_routes_rx = watch::channel(accept_routes).1;
+                let who = tracker.whois_opt("192.0.2.9:0".parse().unwrap());
+                assert_eq!(
+                    who.map(|w| w.node.id),
+                    named,
+                    "{own_route} {route} {accept_routes}"
+                );
+            }
         }
     }
 
