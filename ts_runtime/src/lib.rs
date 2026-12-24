@@ -2109,6 +2109,11 @@ impl Runtime {
     /// tried first, then UDP. An address that matches nothing takes up to 360 ms to answer, as in
     /// Go, because a backend can ask before the forward is registered.
     ///
+    /// If the backend is not on a loopback address, for example at a LAN address of this host, the
+    /// `ip:port` it sees is one that a peer can also send from: the exit node in use, or a subnet
+    /// router whose accepted routes cover it. A connection of that peer then gets the name of the one
+    /// that the forward is for. Give no rights by this lookup there, or use a loopback address.
+    ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
     /// application rules authorize for traffic from the looked-up node (the flow source) to THIS
