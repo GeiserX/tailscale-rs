@@ -2998,6 +2998,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// MagicDNS only names. It gives the name of an expired peer that no other peer shares its address
+    /// with, and that peer still gets no tunnel and no PeerAPI rights there.
+    #[test]
+    fn the_name_of_an_expired_peer_gives_it_no_rights() {
+        let ip: IpAddr = "100.64.0.9".parse().unwrap();
+        let grants = [cap_grant(
+            "100.64.0.9/32",
+            "100.64.0.1/32",
+            FILE_SHARING_SEND_PEER_CAP,
+        )];
+        for expired in [false, true] {
+            let mut me = node_at("self", "100.64.0.1");
+            me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+            let mut peer = node_at("peer", "100.64.0.9");
+            peer.id = 2;
+            peer.node_key = [2; 32].into();
+            peer.expired = expired;
+            let v = view_with_nodes(me, &[peer]);
+            assert_eq!(v.ptr_target(ip).as_deref(), Some("peer.user.ts.net"));
+
+            let granted = (!expired).then_some(2);
+            assert_eq!(sender_at(&v, true, None, ip), granted);
+            assert_eq!(resolve_source_peer(&v, ip).map(|peer| peer.id), granted);
+            let allowed = gate_taildrop(&v, &grants, src("100.64.0.9"), true);
+            assert_eq!(allowed == GateDecision::Allow, !expired, "{allowed:?}");
+        }
+    }
+
     /// The source filter can still have the settings from before a change, or already those from after
     /// it. A peer gets rights at an address only if no setting gives the address to another one.
     #[test]

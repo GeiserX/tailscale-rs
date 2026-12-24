@@ -511,7 +511,7 @@ impl DnsView {
     /// `net/dns/resolver/tsdns.go:950-988`). An IPv6 address derived from an IPv4 one belongs to the
     /// node with that IPv4 address, and MagicDNS's own addresses have a symbolic name. The records of
     /// control come before the nodes.
-    fn ptr_target(&self, ip: IpAddr) -> Option<String> {
+    pub(crate) fn ptr_target(&self, ip: IpAddr) -> Option<String> {
         let v4 = match ip {
             IpAddr::V6(v6) => tailnet_6to4(v6).map(IpAddr::from),
             IpAddr::V4(_) => None,
