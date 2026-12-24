@@ -226,6 +226,7 @@ impl Netstack {
                 kind: T::KIND,
                 tcp_binding: None,
                 tcp_flow: None,
+                aborted: false,
             },
         );
         if T::KIND == SocketKind::Tcp {

@@ -415,6 +415,8 @@ pub struct PeerTracker {
     node: NodeBackend,
     /// The map being installed, until a [`PeerState`] or a [`MapInstalled`] has carried it.
     unpublished_map: Option<Arc<ts_control::StateUpdate>>,
+    /// The number of the last [`PeerState`] ([`PeerDb::snapshot`]).
+    snapshot: u64,
     /// The control epoch of the map [`node`](Self::node) holds: the epoch of the last [`Install`],
     /// `None` before one and after a [`Reset`]. A change of the authority re-judges that map only
     /// while the control runner is still in this epoch: a logout moves the runner's epoch at once,
@@ -1030,6 +1032,7 @@ impl kameo::Actor for PeerTracker {
             expiry_timer: None,
             last_cache_ack: None,
             unpublished_map: None,
+            snapshot: 0,
             blocked: false,
             env,
         })
@@ -1910,11 +1913,12 @@ impl PeerTracker {
 
     /// The installed peers as a snapshot, stamped with whether the tunnel is blocked and the key of
     /// the map's self node. Every snapshot the tracker publishes is built here.
-    fn peer_state(&self, upserts: HashSet<PeerId>, deletions: HashSet<PeerId>) -> PeerState {
+    fn peer_state(&mut self, upserts: HashSet<PeerId>, deletions: HashSet<PeerId>) -> PeerState {
+        self.snapshot += 1;
         PeerState {
             upserts,
             deletions,
-            peers: Arc::new(self.node.peers().clone()),
+            peers: Arc::new(self.node.peers().as_snapshot(self.snapshot)),
             silent_disco: self.silent_disco(),
             withdrawn: self.blocked,
             map: None,
@@ -2045,13 +2049,8 @@ impl Message<PeerDiscoKeyAdvertisement> for PeerTracker {
         // endpoint and re-keying its peer map.
         self.peer_watch.send_replace(self.status_peers());
 
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(
-                self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default()),
-            ))
-            .await
-        {
+        let state = self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default());
+        if let Err(e) = self.env.publish(Arc::new(state)).await {
             tracing::error!(error = %e, "publishing peer state after a TSMP disco-key advertisement");
         }
     }
@@ -2074,13 +2073,8 @@ impl Message<DiscoKeyObserved> for PeerTracker {
         // switch is done here rather than on the packet path that spotted it.
         self.peer_watch.send_replace(self.status_peers());
 
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(
-                self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default()),
-            ))
-            .await
-        {
+        let state = self.peer_state(HashSet::from_iter([msg.peer]), HashSet::default());
+        if let Err(e) = self.env.publish(Arc::new(state)).await {
             tracing::error!(error = %e, "publishing peer state after a disco active-key switch");
         }
     }
@@ -2260,13 +2254,8 @@ impl Message<RepublishState> for PeerTracker {
         // An empty upsert/deletion set: this is a re-broadcast of the unchanged peer set, not a
         // delta. Subscribers recompute their routes/filters against the current peers and the
         // (just-updated) runtime preferences (exit-node selector, accept-routes flag).
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(
-                self.peer_state(HashSet::default(), HashSet::default()),
-            ))
-            .await
-        {
+        let state = self.peer_state(HashSet::default(), HashSet::default());
+        if let Err(e) = self.env.publish(Arc::new(state)).await {
             tracing::error!(error = %e, "re-publishing peer state after a runtime preference change");
             return Err(e);
         }
@@ -2557,6 +2546,7 @@ impl PeerTracker {
             expiry_timer: None,
             last_cache_ack: None,
             unpublished_map: None,
+            snapshot: 0,
             blocked: false,
             env,
         };
@@ -7613,6 +7603,28 @@ mod index_eviction_tests {
         node.tailnet_address = ts_control::TailnetAddress { ipv4, ipv6 };
         node.disco_key = Some([key; 32].into());
         node
+    }
+
+    /// Each snapshot has a higher number, and the dataplane says which one its source filter is from.
+    #[tokio::test]
+    async fn the_dataplane_reports_the_snapshot_of_its_source_filter() {
+        use kameo::actor::Spawn;
+
+        let env = test_env();
+        let updater = crate::src_filter::SourceFilterUpdater::spawn(env.clone());
+        let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+        updater.wait_for_startup().await;
+        dataplane.wait_for_startup().await;
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(env.clone(), None);
+        let mut reported = env.source_filter_of.subscribe();
+        for number in [1, 2] {
+            let state = tracker.peer_state(HashSet::default(), HashSet::default());
+            assert_eq!(state.peers.snapshot(), number);
+            env.publish(Arc::new(state)).await.unwrap();
+            let number = reported.wait_for(|reported| *reported == number);
+            let in_time = tokio::time::timeout(std::time::Duration::from_secs(5), number).await;
+            in_time.expect("the dataplane has it").unwrap();
+        }
     }
 
     /// A device re-registered as a new node keeps its node key, and this node, reconnecting,

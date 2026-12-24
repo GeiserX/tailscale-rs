@@ -924,7 +924,14 @@ mod tests {
             assert_eq!(stack.socket_set.get::<tcp::Socket>(server).send_queue(), 64);
             request(&mut stack, Some(server), stream::Command::Close);
 
-            let abort = request(&mut stack, None, AbortTcp { remote, local_port });
+            let abort = request(
+                &mut stack,
+                None,
+                AbortTcp {
+                    remotes: [remote].into(),
+                    local_port,
+                },
+            );
             assert!(matches!(abort.try_recv(), Ok(Response::Ok)));
 
             let mut got = alloc::vec::Vec::new();
@@ -955,8 +962,10 @@ mod tests {
             assert_eq!(stack.socket_set.get::<tcp::Socket>(server).recv_queue(), 6);
             if abort {
                 let (remote, local_port) = (endpoint(80).ip(), 80);
-                let command =
-                    crate::command::stack_control::Command::AbortTcp { remote, local_port };
+                let command = crate::command::stack_control::Command::AbortTcp {
+                    remotes: [remote].into(),
+                    local_port,
+                };
                 request(&mut stack, None, command);
             }
             let recv = stream::Command::Recv { max_len: None };
@@ -980,12 +989,50 @@ mod tests {
         );
         assert!(recv.is_empty());
         let (remote, local_port) = (endpoint(80).ip(), 80);
-        let command = crate::command::stack_control::Command::AbortTcp { remote, local_port };
+        let command = crate::command::stack_control::Command::AbortTcp {
+            remotes: [remote].into(),
+            local_port,
+        };
         request(&mut stack, None, command);
         assert!(matches!(
             recv.try_recv(),
             Ok(Response::Error(_)) | Ok(Response::TcpStream(stream::Response::Finished))
         ));
+    }
+
+    /// A stream knows its connection by the slot of the socket. After an abort, the next connection must
+    /// not get that slot while the stream is there: it would read and close the wrong one.
+    #[test]
+    fn abort_tcp_keeps_the_slot_until_the_stream_closes_it() {
+        let (mut stack, mut dev, _client, server) = pair();
+        let command = crate::command::stack_control::Command::AbortTcp {
+            remotes: [endpoint(80).ip()].into(),
+            local_port: 80,
+        };
+        request(&mut stack, None, command);
+        // Long after the sweep that takes sockets nobody closed.
+        for at in [0, 1000, 2000] {
+            pump(&mut stack, &mut dev, Instant::from_millis(at));
+        }
+        let buffer = || tcp::SocketBuffer::new(alloc::vec![0; 64]);
+        let next = stack.add_socket(tcp::Socket::new(buffer(), buffer()));
+        assert_ne!(next, server);
+        let recv = request(
+            &mut stack,
+            Some(server),
+            stream::Command::Recv { max_len: None },
+        );
+        assert!(matches!(
+            recv.try_recv(),
+            Ok(Response::Error(_)) | Ok(Response::TcpStream(stream::Response::Finished))
+        ));
+
+        request(&mut stack, Some(server), stream::Command::Close);
+        pump(&mut stack, &mut dev, Instant::from_millis(3000));
+        assert!(
+            stack.handle_gen(server).is_none(),
+            "the close frees the slot"
+        );
     }
 
     #[test]

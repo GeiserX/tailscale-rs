@@ -53,6 +53,10 @@ pub(crate) struct SocketEntry {
     pub tcp_binding: Option<TcpBinding>,
     /// The connection of the socket as reported to the endpoint observer.
     pub tcp_flow: Option<crate::Endpoint>,
+    /// [`AbortTcp`](crate::stack_control::Command::AbortTcp) ended the connection. The socket stays
+    /// until its stream closes it: the stream knows it by its slot only, so with the slot free, the
+    /// stream could go on with the next connection there.
+    pub aborted: bool,
 }
 
 #[cfg(test)]

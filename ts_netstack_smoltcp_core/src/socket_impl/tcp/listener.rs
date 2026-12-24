@@ -1078,6 +1078,32 @@ mod tests {
         }
     }
 
+    /// A connection that was set up or half set up before the abort is never accepted after it.
+    #[test]
+    fn abort_tcp_takes_connections_that_are_not_accepted_yet() {
+        use smoltcp::wire::TcpControl;
+
+        use crate::stack_control::Command::AbortTcp;
+        for (set_up, accept_queue) in [(false, false), (true, false), (true, true)] {
+            let mut c = PendingConnection::new();
+            if set_up {
+                c.send(TcpControl::None, c.ack, b"unread");
+            }
+            if accept_queue {
+                c.move_to_accept_queue();
+            }
+            let remotes = [CLIENT.into(), [192, 0, 2, 77].into()].into();
+            let abort = AbortTcp {
+                remotes,
+                local_port: 80,
+            };
+            assert!(matches!(c.stack.process_stack_control(abort), Response::Ok));
+            // The rest of the handshake comes too late.
+            c.send(TcpControl::None, c.ack, b"late");
+            c.assert_reclaimed();
+        }
+    }
+
     #[test]
     fn locally_closed_unaccepted_sockets_are_reclaimed_in_every_closing_state() {
         use smoltcp::wire::TcpControl;

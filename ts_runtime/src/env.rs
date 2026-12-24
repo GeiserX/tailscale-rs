@@ -513,6 +513,11 @@ pub struct Env {
     /// until the first ones and while the tunnel is withdrawn.
     pub(crate) installed_routes: Arc<watch::Sender<InstalledRoutes>>,
 
+    /// The [snapshot](crate::peer_tracker::PeerDb::snapshot) of the peers that the dataplane checks the
+    /// sources of packets by, written after it has their source filter. Before, a packet from an address
+    /// can still come from the peer that had it in an earlier snapshot.
+    pub(crate) source_filter_of: Arc<watch::Sender<u64>>,
+
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
     /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
@@ -811,6 +816,7 @@ impl Env {
             peerapi_only_sources: Default::default(),
             send_path_changed: Arc::default(),
             installed_routes: Arc::new(watch::Sender::default()),
+            source_filter_of: Arc::default(),
             tracker_inputs: Arc::default(),
             network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),

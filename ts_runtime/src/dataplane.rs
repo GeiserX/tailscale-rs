@@ -531,6 +531,8 @@ pub struct DataplaneActor {
     clock_offset: Arc<tokio::sync::watch::Sender<chrono::TimeDelta>>,
     /// The same cell as [`Env::installed_routes`].
     installed_routes: Arc<tokio::sync::watch::Sender<crate::env::InstalledRoutes>>,
+    /// The same cell as [`Env::source_filter_of`].
+    source_filter_of: Arc<tokio::sync::watch::Sender<u64>>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -833,6 +835,7 @@ impl kameo::Actor for DataplaneActor {
             kept: Withdrawal::default(),
             clock_offset: env.clock_offset.clone(),
             installed_routes: env.installed_routes.clone(),
+            source_filter_of: env.source_filter_of.clone(),
             datapath_activity,
             peer_activity,
             peer_states,
@@ -906,6 +909,7 @@ impl Message<SourceFilterState> for DataplaneActor {
             let dp = &mut *self.dataplane.inner().await;
             dp.src_filter_in = msg.0;
         }
+        self.source_filter_of.send_replace(msg.1);
 
         tracing::trace!("applied new source filter");
     }
