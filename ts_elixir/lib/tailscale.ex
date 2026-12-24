@@ -229,6 +229,10 @@ defmodule Tailscale do
   For a connection that your own tailnet listener accepted, pass port 0. With another port, an address
   that no node owns is also looked up among the connections that Serve forwards to a local backend. The
   answer is then the peer behind the forward.
+
+  If that backend is not on a loopback address, the exit node in use or a subnet router can send from
+  the same address and port, and gets the name of the peer behind the forward. Give no rights by this
+  lookup there, or use a loopback address.
   """
   defdelegate whois(dev, sockaddr), to: Tailscale.Native
 
