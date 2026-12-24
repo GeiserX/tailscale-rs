@@ -5536,6 +5536,8 @@ mod key_commit_tests {
                 )
                 .await
                 .expect("serve config succeeds immediately after Funnel listener drops");
+            // Serve binds the port only once the socket of that listener is closed.
+            assert!(!dev.funnel.is_closing(&[8443]));
             assert!(dev.get_serve_config().has_tcp_port(8443));
 
             // 7. A TLS listener and Serve refuse each other's port as well, and Serve takes the port
@@ -5577,6 +5579,13 @@ mod key_commit_tests {
             let reopened = tls(9443).await.expect("the listener is closed");
             drop(reopened);
             let _serve_rx = serve(9443).await.expect("the listener is closed");
+            // The socket closes in a task of its own, so one round proves little.
+            for port in 9500..9550 {
+                drop(tls(port).await.expect("the port is free"));
+                let _serve_rx = serve(port).await.expect("the listener is closed");
+                assert!(!dev.tls.is_closing(&[port]));
+            }
+            let _serve_rx = serve(9443).await.expect("no listener has the port");
             assert!(dev.get_serve_config().has_tcp_port(9443));
 
             assert!(srv.close(Some(Duration::from_secs(10))).await);
