@@ -504,28 +504,39 @@ fn exit_node_and_subnet_routes_are_planned() {
     assert_eq!(interface_lost_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
     assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
 
-    // A refused subnet leaves the exit routes in use, so the error must still name the IPv6 bypass.
+    // A refused subnet, an address that cannot be deleted, or refused options leave the exit routes in use, so the
+    // error must still name the IPv6 bypass.
     let with_subnet = HostRoutes {
         self_v6: None,
         ..host_routes(&["0.0.0.0/0", "192.0.2.0/24"], &["::/0"])
     };
-    let refused = net("192.0.2.0/24");
-    interface_lost_v6.broken.set(Some((refused, true)));
-    let err = super::apply_routes(
-        &interface_lost_v6,
-        no_v6,
-        true,
-        &with_subnet,
-        &mut own_lost_v6,
-    )
-    .unwrap_err();
-    interface_lost_v6.broken.set(None);
-    assert!(matches!(err, HostNetError::Route(_)), "{err:?}");
-    assert!(err.should_retry() && !err.routes_in_place());
-    for part in ["192.0.2.0/24", "TCP/IPv6"] {
-        assert!(err.to_string().contains(part), "{part}: {err}");
+    let subnet = net("192.0.2.0/24");
+    let stray = net("198.51.100.5/32");
+    interface_lost_v6.set_address(&stray, true).unwrap();
+    for (broken, failed) in [
+        (Some((stray, false)), "interface address"),
+        (Some((subnet, true)), "192.0.2.0/24"),
+        (None, "interface options"),
+    ] {
+        interface_lost_v6.broken.set(broken);
+        interface_lost_v6.broken_options.set(broken.is_none());
+        let err = super::apply_routes(
+            &interface_lost_v6,
+            no_v6,
+            true,
+            &with_subnet,
+            &mut own_lost_v6,
+        )
+        .unwrap_err();
+        interface_lost_v6.broken.set(None);
+        interface_lost_v6.broken_options.set(false);
+        assert!(matches!(err, HostNetError::Route(_)), "{err:?}");
+        assert!(err.should_retry() && !err.routes_in_place());
+        for part in [failed, "TCP/IPv6"] {
+            assert!(err.to_string().contains(part), "{part}: {err}");
+        }
+        assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
     }
-    assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
 
     // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
     // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes
@@ -543,6 +554,19 @@ fn exit_node_and_subnet_routes_are_planned() {
     )
     .unwrap();
     assert!(interface_lost_v6.routed().is_empty());
+    // A renewal that a refused subnet stops leaves no route, and the error does not claim one.
+    interface_lost_v6.broken.set(Some((subnet, true)));
+    let err = super::apply_routes(
+        &interface_lost_v6,
+        no_v6,
+        true,
+        &with_subnet,
+        &mut own_lost_v6,
+    )
+    .unwrap_err();
+    interface_lost_v6.broken.set(None);
+    assert!(interface_lost_v6.routed().is_empty());
+    assert!(!err.to_string().contains("installed"), "{err}");
     let renewed = super::apply_routes(
         &interface_lost_v6,
         no_v6,
@@ -888,6 +912,8 @@ struct FakeInterface {
     unreadable: Cell<bool>,
     /// The address or route that cannot be added (`true`) or deleted.
     broken: Cell<Option<(IpNet, bool)>>,
+    /// Whether the options cannot be set.
+    broken_options: Cell<bool>,
 }
 
 impl FakeInterface {
@@ -935,6 +961,13 @@ impl FakeInterface {
 }
 
 impl Interface for FakeInterface {
+    fn set_options(&self, _: Families, _: bool, _: bool) -> io::Result<()> {
+        if self.broken_options.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn addresses(&self) -> io::Result<Vec<IpNet>> {
         Ok(self.addresses.borrow().clone())
     }

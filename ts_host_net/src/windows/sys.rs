@@ -102,16 +102,7 @@ impl HostNet for WindowsHostNet {
             guid: guid_of(luid).map_err(failed)?,
             have,
         });
-        let wants_v4_default = routes.routed.iter().any(|net| net.prefix_len() == 0);
         let wants_v6_default = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
-        if have.v4 {
-            set_ipv4_options(luid, wants_v4_default)
-                .map_err(|e| HostNetError::Route(format!("interface options: {e}")))?;
-        }
-        if have.v6 {
-            set_ipv6_options(luid, wants_v6_default)
-                .map_err(|e| HostNetError::Route(format!("interface options: {e}")))?;
-        }
         let other_has_public_v6 = if !have.v6 && wants_v6_default {
             has_external_public_ipv6_route(luid)
                 .map_err(|e| HostNetError::Route(format!("route table: {e}")))?
@@ -489,6 +480,16 @@ fn check_delete(code: u32) -> io::Result<()> {
 }
 
 impl Interface for Tun {
+    fn set_options(&self, have: Families, all_v4: bool, all_v6: bool) -> io::Result<()> {
+        if have.v4 {
+            set_ipv4_options(self.0, all_v4)?;
+        }
+        if have.v6 {
+            set_ipv6_options(self.0, all_v6)?;
+        }
+        Ok(())
+    }
+
     fn addresses(&self) -> io::Result<Vec<IpNet>> {
         let rows = self.address_rows()?;
         Ok(rows

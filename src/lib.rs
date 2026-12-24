@@ -2027,8 +2027,9 @@ impl Device {
     /// lock-step. A peer's own tailnet address is always reachable regardless; the exit-node default
     /// route is governed by [`set_exit_node`](Self::set_exit_node), not this flag.
     ///
-    /// Only NEW flows are affected; in-flight connections are not torn down. In TUN mode the routes of
-    /// the host change too.
+    /// Open connections are not closed, but each packet takes the routes of the moment: a connection
+    /// to a subnet can change its path, or stop working when the subnet's route goes away. In TUN mode
+    /// the routes of the host change too.
     pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
         self.runtime
             .set_accept_routes(accept)

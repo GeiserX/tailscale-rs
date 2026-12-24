@@ -791,7 +791,7 @@ mod imp {
                 ));
             }
             if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
-                return result;
+                return self.name_ipv6_around_exit(result, routes, v6_usable);
             }
             let want: Vec<IpNet> = routes
                 .self_v6
@@ -807,14 +807,27 @@ mod imp {
                 |iface, net| ops.addr_del(iface, net),
             );
             let result = result.and(address.map_err(|e| HostNetError::Address(e.to_string())));
+            self.name_ipv6_around_exit(result, routes, v6_usable)
+        }
+
+        /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use. A
+        /// failed apply can leave the exit routes from before in use.
+        fn name_ipv6_around_exit(
+            &self,
+            result: Result<(), HostNetError>,
+            routes: &HostRoutes,
+            v6_usable: bool,
+        ) -> Result<(), HostNetError> {
+            let in_use = !result.as_ref().is_err_and(|e| !e.routes_in_place())
+                || crate::has_v4_exit_routes(self.installed_routes.installed());
             match self.ipv6_around_exit(routes, v6_usable) {
-                Some((reason, retry)) => Err(HostNetError::partial_family(
+                Some((reason, retry)) if in_use => Err(HostNetError::partial_family(
                     result,
                     reason.to_owned(),
                     retry,
                     false,
                 )),
-                None => result,
+                _ => result,
             }
         }
 
@@ -835,7 +848,7 @@ mod imp {
                 "the kernel has no IPv6 policy routing, so IPv6 traffic goes around the exit node; \
                  disable IPv6 on the TUN interface to use the exit node for IPv4 only"
             } else {
-                "the IPv6 policy rules could not be installed, so IPv6 traffic goes around the \
+                "the IPv6 policy rules are not installed, so IPv6 traffic goes around the \
                  exit node"
             };
             Some((reason, !no_policy_routing))
@@ -1835,7 +1848,9 @@ mod imp {
             // The table 52 lease is required for routing. A firewall-only claim or apply
             // failure must still allow the route and address diffs (Go v1.106.0
             // wgengine/router/osrouter/router_linux.go:449-486,616).
-            self.claim_with(routes, v6, ops)?;
+            if let Err(e) = self.claim_with(routes, v6, ops) {
+                return self.name_ipv6_around_exit(Err(e), routes, v6);
+            }
             let previous = self.firewall.clone();
             let firewall = match self.claim_firewall_with(routes, ops) {
                 Ok(true) => {
@@ -1848,7 +1863,7 @@ mod imp {
             if routes.netfilter.mode == crate::NetfilterMode::Off
                 && let Err(e) = firewall
             {
-                return Err(e);
+                return self.name_ipv6_around_exit(Err(e), routes, v6);
             }
             let result = self.apply_routes_with(routes, v6, ops);
             let Err(error) = firewall else {
@@ -3663,6 +3678,60 @@ mod tests {
             "{refused:?}"
         );
         assert!(host.has_exit_routes_with(true));
+    }
+
+    /// The interface gets IPv6 while the exit node is in use, and a new subnet is refused. The IPv4
+    /// exit routes stay in use, so the error must also say that IPv6 goes around them.
+    #[test]
+    fn a_refused_subnet_does_not_hide_ipv6_around_the_exit_node() {
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let exit = exit_routes();
+        let mut wider = exit.clone();
+        wider.routed.push("192.0.2.0/24".parse().unwrap());
+        fake.fail_route = Some("192.0.2.0/24");
+        fake.v6_usable = true;
+        // Without an exit node in use there is nothing to go around.
+        let error = fake.apply(&mut host, &wider, true).unwrap_err().to_string();
+        assert!(!error.contains("IPv6 traffic"), "{error}");
+
+        fake.v6_usable = false;
+        fake.apply(&mut host, &exit, true).unwrap();
+        fake.v6_usable = true;
+        let error = fake.apply(&mut host, &wider, true).unwrap_err();
+        assert!(matches!(error, HostNetError::Route(_)), "{error:?}");
+        for part in ["no such device", "IPv6 traffic goes around"] {
+            assert!(error.to_string().contains(part), "{part}: {error}");
+        }
+        assert!(host.has_exit_routes_with(false));
+
+        // A firewall that cannot be withdrawn stops the apply before the routes.
+        #[cfg(target_os = "linux")]
+        {
+            let mut off = exit.clone();
+            off.netfilter.mode = crate::NetfilterMode::Off;
+            let error = host
+                .apply_with_firewall(&off, true, &fake, |_| {
+                    Err(HostNetError::Route("no firewall".into()))
+                })
+                .unwrap_err()
+                .to_string();
+            for part in ["no firewall", "IPv6 traffic goes around"] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        }
+
+        // Another exit node is refused for that reason alone, which is said once.
+        let new = HostRoutes {
+            new_exit_node: true,
+            ..exit
+        };
+        let error = fake.apply(&mut host, &new, true).unwrap_err().to_string();
+        assert_eq!(
+            error.matches("IPv6 traffic goes around").count(),
+            1,
+            "{error}"
+        );
     }
 
     /// An old route that cannot be deleted does not hide that IPv6 goes around the exit node.

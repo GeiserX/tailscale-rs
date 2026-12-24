@@ -128,10 +128,9 @@ fn plan_routes(
         && self_v6.is_some()
     {
         partial_warning = Some(
-            "IPv4 was disabled on the TUN adapter while the exit node is active; IPv6 exit routes \
-             remain installed, but host IPv4 traffic leaves outside the exit node — enable Internet \
-             Protocol Version 4 (TCP/IPv4) on the Tailscale adapter to restore IPv4 capture (takes \
-             effect on the next network change or map update)"
+            "IPv4 is disabled on the TUN adapter, so host IPv4 traffic goes around the exit node; \
+             enable Internet Protocol Version 4 (TCP/IPv4) on the Tailscale adapter (takes effect \
+             on the next network change or map update)"
                 .to_owned(),
         );
         plan.routed.clear();
@@ -171,10 +170,9 @@ fn plan_routes(
                 ));
             }
             partial_warning = Some(
-                "IPv6 was disabled on the TUN adapter while the exit node is active; IPv4 exit \
-                 routes remain installed, but host IPv6 traffic leaves outside the exit node — \
-                 enable Internet Protocol Version 6 (TCP/IPv6) on the Tailscale adapter to \
-                 restore IPv6 capture (takes effect on the next network change or map update)"
+                "IPv6 is disabled on the TUN adapter, so host IPv6 traffic goes around the exit \
+                 node; enable Internet Protocol Version 6 (TCP/IPv6) on the Tailscale adapter \
+                 (takes effect on the next network change or map update)"
                     .to_owned(),
             );
         }
@@ -208,6 +206,8 @@ struct RouteRow {
 
 /// The addresses and routes of the TUN interface.
 trait Interface {
+    /// Set the options of `have`, for an interface that routes all of IPv4 or of IPv6 or not.
+    fn set_options(&self, have: Families, all_v4: bool, all_v6: bool) -> io::Result<()>;
     fn addresses(&self) -> io::Result<Vec<IpNet>>;
     /// Add an address, or delete it.
     fn set_address(&self, net: &IpNet, present: bool) -> io::Result<()>;
@@ -468,6 +468,11 @@ fn apply_routes(
     own: &mut OwnRoutes,
 ) -> Result<(), HostNetError> {
     own.self_v4 = Some(routes.self_v4);
+    let options = interface.set_options(
+        have,
+        routes.routed.iter().any(|net| net.prefix_len() == 0),
+        routes.routed_v6.iter().any(|net| net.prefix_len() == 0),
+    );
     let (addresses, plan, partial_warning) = match plan_routes(routes, have, other_has_public_v6) {
         Ok(planned) => planned,
         Err(err) => {
@@ -495,18 +500,27 @@ fn apply_routes(
     let has_v4_default =
         |routes: &HostRoutes| routes.routed.iter().any(|net| net.prefix_len() == 0);
     let v4_around = has_v4_default(routes) && !has_v4_default(&plan);
-    let done =
-        sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))?;
-    let result = own.apply(interface, plan);
-    if matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
-        // Keep the 4-to-6 placeholder out of `has_v6_address`, so IPv6 MagicDNS is only offered
-        // when the node actually has a tailnet IPv6 address.
-        own.has_v6_address = addresses
-            .iter()
-            .any(|net| matches!(net, IpNet::V6(v6) if v6.addr() != PLACEHOLDER_V6));
-    } else {
-        undo_addresses(interface, &done);
-    }
+    let ready = options
+        .map_err(|e| route_error("interface options", e))
+        .and_then(|()| {
+            sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))
+        });
+    let result = match ready {
+        Err(e) => Err(e),
+        Ok(done) => {
+            let result = own.apply(interface, plan);
+            if matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_))) {
+                // Keep the 4-to-6 placeholder out of `has_v6_address`, so IPv6 MagicDNS is only
+                // offered when the node actually has a tailnet IPv6 address.
+                own.has_v6_address = addresses
+                    .iter()
+                    .any(|net| matches!(net, IpNet::V6(v6) if v6.addr() != PLACEHOLDER_V6));
+            } else {
+                undo_addresses(interface, &done);
+            }
+            result
+        }
+    };
     match partial_warning {
         Some(reason) => Err(HostNetError::partial_family(
             result, reason, false, v4_around,
