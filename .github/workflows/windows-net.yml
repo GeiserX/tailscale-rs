@@ -128,6 +128,10 @@ jobs:
           New-Item -ItemType File -Force -Path (Join-Path $dir 'nrpt.txt') | Out-Null
           @(Get-DnsClientNrptRule | ForEach-Object { [string]$_.Name } | Sort-Object) |
             Set-Content -Path (Join-Path $dir 'nrpt.txt') -Encoding utf8
+          New-Item -ItemType File -Force -Path (Join-Path $dir 'nrpt-rules.txt') | Out-Null
+          @(Get-DnsClientNrptRule | ForEach-Object {
+            "$($_.Name)|$(($_.Namespace) -join ',')|$(($_.NameServers) -join ',')"
+          } | Sort-Object) | Set-Content -Path (Join-Path $dir 'nrpt-rules.txt') -Encoding utf8
           @(Get-DnsClientServerAddress | ForEach-Object {
             "$($_.InterfaceAlias)|$([string]$_.AddressFamily)|$(($_.ServerAddresses) -join ',')"
           } | Sort-Object) | Set-Content -Path (Join-Path $dir 'dns.txt') -Encoding utf8
@@ -180,6 +184,16 @@ jobs:
           if ($leftoverNrpt.Count -gt 0) {
             $failures.Add("Leftover NRPT rules found:`n$($leftoverNrpt | Format-Table Name, Namespace, NameServers | Out-String)")
             $leftoverNrpt | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+          }
+
+          # A rule from before the tests must still be there, with the same servers.
+          $beforeNrpt = @(Get-Content -Path (Join-Path $dir 'nrpt-rules.txt') -ErrorAction Stop)
+          $afterNrpt = @(Get-DnsClientNrptRule | ForEach-Object {
+            "$($_.Name)|$(($_.Namespace) -join ',')|$(($_.NameServers) -join ',')"
+          } | Sort-Object)
+          $nrptDiff = @(Compare-Object -ReferenceObject $beforeNrpt -DifferenceObject $afterNrpt)
+          if ($nrptDiff.Count -gt 0) {
+            $failures.Add("NRPT rules changed after tests:`n$($nrptDiff | Format-Table SideIndicator, InputObject -AutoSize | Out-String)")
           }
 
           $beforeRoutes = @(Get-Content -Path (Join-Path $dir 'routes.txt') -ErrorAction SilentlyContinue)

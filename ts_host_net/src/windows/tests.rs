@@ -610,13 +610,51 @@ fn exit_node_is_refused_when_ipv4_is_disabled_on_the_tun_adapter() {
         v6: true,
     };
     let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
-    let result = apply_routes(&interface, no_v4, &exit, &mut own);
+    let new_exit = HostRoutes {
+        new_exit_node: true,
+        ..exit.clone()
+    };
+    let result = apply_routes(&interface, no_v4, &new_exit, &mut own);
     assert!(
         matches!(result, Err(HostNetError::Route(_))),
         "expected Route error, got {result:?}, routes now {:?}",
         interface.routed()
     );
     assert!(interface.routed().is_empty());
+
+    // An exit node that was in use: the key expired, IPv4 went off, and the key is renewed. IPv6 must
+    // not stay outside the exit node because IPv4 does.
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    apply_routes(&interface, BOTH, &host_routes(&[], &[]), &mut own).unwrap();
+    assert!(interface.routed().is_empty());
+    // A route that cannot be deleted does not hide the warning, and is tried again.
+    let peer = host_routes(&["0.0.0.0/0"], &["::/0", "fd7a:115c:a1e0::9/128"]);
+    for (routes, broken, retry) in [
+        (&peer, None, false),
+        (&exit, Some((net("fd7a:115c:a1e0::9/128"), false)), true),
+        (&exit, None, false),
+    ] {
+        interface.broken.set(broken);
+        let error = apply_routes(&interface, no_v4, routes, &mut own).unwrap_err();
+        assert!(
+            matches!(error, HostNetError::PartialFamily { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("TCP/IPv4"), "{error}");
+        assert_eq!(error.should_retry(), retry, "{error}");
+        let routed = interface.routed();
+        assert!(routed.contains(&"::/1".to_owned()) && routed.contains(&"8000::/1".to_owned()));
+        assert!(!routed.contains(&"0.0.0.0/1".to_owned()));
+    }
+    assert_eq!(interface.routed(), ["8000::/1", "::/1"]);
+
+    // Without IPv6 there is nothing to keep.
+    let v4_only = HostRoutes {
+        self_v6: None,
+        ..exit
+    };
+    let result = apply_routes(&interface, no_v4, &v4_only, &mut own);
+    assert!(matches!(result, Err(HostNetError::Route(_))), "{result:?}");
 }
 
 #[test]

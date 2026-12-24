@@ -802,14 +802,25 @@ mod imp {
                 |iface, net| ops.addr_add(iface, net),
                 |iface, net| ops.addr_del(iface, net),
             );
-            result
-                .and(address.map_err(|e| HostNetError::Address(e.to_string())))
-                .and(self.ipv6_around_exit(routes, v6_usable).map_or(Ok(()), Err))
+            let result = result.and(address.map_err(|e| HostNetError::Address(e.to_string())));
+            match self.ipv6_around_exit(routes, v6_usable) {
+                Some((reason, retry)) => Err(HostNetError::partial_family(
+                    result,
+                    reason.to_owned(),
+                    retry,
+                )),
+                None => result,
+            }
         }
 
-        /// The error for an exit node in `routes` whose IPv6 routes stay out although the interface
-        /// has IPv6: there are no IPv6 policy rules, and IPv6 traffic goes around the exit node.
-        fn ipv6_around_exit(&self, routes: &HostRoutes, v6_usable: bool) -> Option<HostNetError> {
+        /// Why the IPv6 routes of an exit node in `routes` stay out although the interface has IPv6,
+        /// and whether to try again: there are no IPv6 policy rules, and IPv6 traffic goes around the
+        /// exit node.
+        fn ipv6_around_exit(
+            &self,
+            routes: &HostRoutes,
+            v6_usable: bool,
+        ) -> Option<(&'static str, bool)> {
             let exit = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
             if !exit || !v6_usable || self.v6_routed(v6_usable) {
                 return None;
@@ -822,10 +833,7 @@ mod imp {
                 "the IPv6 policy rules could not be installed, so IPv6 traffic goes around the \
                  exit node"
             };
-            Some(HostNetError::PartialFamily {
-                reason: reason.to_owned(),
-                retry: !no_policy_routing,
-            })
+            Some((reason, !no_policy_routing))
         }
 
         /// See [`HostNet::has_exit_routes`]. IPv6 counts where the interface has it.
@@ -1004,12 +1012,12 @@ mod imp {
                 }
             }
             if routes.new_exit_node
-                && let Some(error) = self.ipv6_around_exit(routes, v6_usable)
+                && let Some((reason, _)) = self.ipv6_around_exit(routes, v6_usable)
             {
                 if added_rules {
                     self.delete_rules(ops);
                 }
-                return Err(HostNetError::Route(error.to_string()));
+                return Err(HostNetError::Route(reason.to_owned()));
             }
 
             let include_v6 = self.v6_routed(v6_usable);
@@ -3624,6 +3632,37 @@ mod tests {
                 refused.unwrap();
                 fake.take();
             }
+        }
+    }
+
+    /// An old route that cannot be deleted does not hide that IPv6 goes around the exit node.
+    #[test]
+    fn a_failed_cleanup_does_not_hide_ipv6_around_the_exit_node() {
+        let fake = FakeIp {
+            v6_usable: true,
+            policy_v6: false,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let exit = exit_routes();
+        let mut wider = exit.clone();
+        wider.routed.push("192.0.2.0/24".parse().unwrap());
+        for (routes, stuck, retry) in [
+            (&wider, None, false),
+            (&exit, Some("192.0.2.0/24"), true),
+            (&exit, None, false),
+        ] {
+            fake.fail_route_del.set(stuck);
+            let error = fake.apply(&mut host, routes, true).unwrap_err();
+            assert!(
+                matches!(error, HostNetError::PartialFamily { .. }),
+                "{error:?}"
+            );
+            assert!(
+                error.to_string().contains("IPv6 traffic goes around"),
+                "{error}"
+            );
+            assert_eq!(error.should_retry(), retry, "{error}");
         }
     }
 
