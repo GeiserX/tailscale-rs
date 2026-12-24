@@ -59,7 +59,11 @@ static void offline_device(void) {
 
     char url[64];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d", ntohs(addr.sin_port));
-    struct ts_config config = {.control_server_url = url, .hostname = "smoke-test"};
+    struct ts_config config = {
+        .control_server_url = url,
+        .hostname = "smoke-test",
+        .peerapi_port = 41641,
+    };
 
     struct ts_device *dev = ts_init(&config, NULL);
     CHECK(dev);
@@ -75,6 +79,10 @@ static void offline_device(void) {
     CHECK(listener);
     CHECK(ts_tcp_listener_local_addr(listener).sa_family == TS_AF_INET);
     ts_tcp_close_listener(listener);
+
+    /* It cannot return a listener, so it must not report one. */
+    struct ts_serve_config serve = {.name = "a.b.ts.net", .port = 443, .kind = Accept};
+    CHECK(ts_listen_tls(dev, &serve) == -1);
 
     ts_deinit(dev);
     close(control);
