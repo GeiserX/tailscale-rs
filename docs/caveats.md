@@ -169,7 +169,7 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
 - **Routes that are left out.** The node drops these prefixes with a warning: link-local, multicast,
   the tailnet's own range, and the forms that hold an IPv4 address. A 4via6 route must be at least a
   `/96` and have a site ID of at most 65535. The node drops it too if it leads only to loopback,
-  link-local, multicast, broadcast or tailnet IPv4 addresses.
+  link-local, multicast, broadcast or tailnet IPv4 addresses, or to `0.0.0.0`.
 - **No large UDP datagrams.** A UDP datagram over IPv6 with more than 1232 bytes of data is dropped, in
   both directions. Neither side gets an error, because the node does not handle IPv6 fragments.
 - **App connector.** It learns and advertises IPv4 addresses only.
