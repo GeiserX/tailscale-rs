@@ -89,7 +89,8 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
   node, or with an accepted subnet that covers its clients, its packets go into the tunnel and the
   relay does not work.
 - **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
-  switching an exit node is refused; an exit node that was already in use keeps its IPv6 routes, and
+  switching an exit node is refused; an exit node that was already in use keeps its IPv6 routes if the
+  node has a tailnet IPv6 address, and
   router health warns that host IPv4 leaves outside the exit node. If IPv6 is disabled on the TUN adapter while another adapter
   routes public IPv6, starting with an exit node or selecting the first one is refused; if no other adapter routes
   public IPv6, IPv4 exit routes install cleanly without a warning; if IPv6 is turned off while an
