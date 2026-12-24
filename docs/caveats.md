@@ -87,7 +87,8 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
 - **Peer relay server.** On Windows and macOS, the sockets of a
   peer relay server follow the host's routes. With an exit
   node, or with an accepted subnet that covers its clients, its packets go into the tunnel and the
-  relay does not work.
+  relay does not work. `Status::health` warns when the relay server runs and an exit node is selected.
+  It does not warn about such a subnet.
 - **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
   switching an exit node is refused; an exit node that was already in use keeps its IPv6 routes if the
   node has a tailnet IPv6 address, and

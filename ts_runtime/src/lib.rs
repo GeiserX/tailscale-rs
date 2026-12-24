@@ -882,6 +882,12 @@ impl Runtime {
         health.attach_invalid_filter(invalid_filter_rx.clone());
         health.attach_dns_health(dns_health_rx);
         health.attach_router_health(router_health_rx);
+        if netstack.is_none() && health::RELAY_FOLLOWS_HOST_ROUTES {
+            health.attach_relay_and_exit_node(
+                env.relay_server_running.subscribe(),
+                env.exit_node_rx.clone(),
+            );
+        }
         // The last client version control sent. Go shows it, in the status and as a warning, only
         // while update checks are on (`ipn/ipnlocal/local.go:1566-1568`,
         // `health/health.go:1271-1274`).
@@ -6898,6 +6904,8 @@ mod tests {
         /// Refuse any apply whose `routed` list contains this subnet (deterministic across
         /// background `PeerState` republishes).
         refuse_subnet: Arc<std::sync::Mutex<Option<ipnet::Ipv4Net>>>,
+        /// Refuse any apply with exit routes, with this text.
+        refuse_exit: std::sync::Mutex<Option<&'static str>>,
         /// Put in every exit node for one IP family only: the other one is IPv4 (`true`) or IPv6.
         partial: std::sync::Mutex<Option<bool>>,
         /// Whether the fake host currently has exit routes installed in its route table.
@@ -6939,6 +6947,9 @@ mod tests {
                     let _ = entered.send(());
                     let _ = release.recv();
                 }
+            }
+            if is_exit && let Some(text) = *self.state.refuse_exit.lock().unwrap() {
+                return Err(ts_host_net::HostNetError::Route(text.into()));
             }
             if is_exit && let Some(ipv4) = *self.state.partial.lock().unwrap() {
                 return Err(ts_host_net::HostNetError::PartialFamily {
@@ -7019,6 +7030,7 @@ mod tests {
             results: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             gate: Arc::new(std::sync::Mutex::new(None)),
             refuse_subnet: Arc::new(std::sync::Mutex::new(None)),
+            refuse_exit: Default::default(),
             partial: Default::default(),
             exit_routes_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             clear_gate: Arc::new(std::sync::Mutex::new(None)),
@@ -7062,6 +7074,68 @@ mod tests {
             None,
             "failed selection must roll back exit_node to None"
         );
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// The relay server is really started and stopped, and the exit node really selected. The host
+    /// only takes the packets of the relay server on Windows and macOS.
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_warns_about_a_relay_server_next_to_an_exit_node() {
+        let (runtime, _state) = spawn_tun_runtime_with_scripted_host().await;
+        let warns = || {
+            let code = health::codes::RELAY_SERVER_WITH_EXIT_NODE;
+            runtime.health_state().warnings.contains_key(code)
+        };
+        let here = cfg!(any(windows, target_os = "macos"));
+        let exit: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+
+        runtime.set_exit_node(Some(exit)).await.unwrap();
+        assert!(!warns(), "there is no relay server");
+        runtime.set_relay_server_port(Some(0)).await.unwrap();
+        assert_eq!(warns(), here);
+        runtime.set_relay_server_port(None).await.unwrap();
+        assert!(!warns(), "the relay server is off again");
+        runtime.set_relay_server_port(Some(0)).await.unwrap();
+        assert_eq!(warns(), here);
+        runtime.set_exit_node(None).await.unwrap();
+        assert!(!warns(), "the exit node is off again");
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// The error of the host is the text in health, with every bypass that it names, until an apply
+    /// works.
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_has_the_whole_error_of_the_host_routes() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let first: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+        runtime.set_exit_node(Some(first)).await.unwrap();
+
+        let text = "no such device; also, traffic goes around the exit node; also, IPv6 is off";
+        for refused in [true, false] {
+            *state.refuse_exit.lock().unwrap() = refused.then_some(text);
+            // Has the routes applied again.
+            runtime.set_accept_routes(refused).await.unwrap();
+            let shown = || runtime.health().iter().any(|t| t.contains(text));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while shown() != refused {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("refused {refused}: {:?}", runtime.health()));
+        }
 
         Arc::try_unwrap(runtime)
             .ok()

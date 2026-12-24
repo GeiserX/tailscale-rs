@@ -1990,7 +1990,8 @@ impl kameo::Actor for DirectManager {
             env.relay_server_port,
             env.relay_server_static_endpoints.clone(),
             env.enable_ipv6,
-        );
+        )
+        .reporting_to(env.relay_server_running.clone());
         relay_server.reconcile().await;
         let relay_server = Arc::new(Mutex::new(relay_server));
 

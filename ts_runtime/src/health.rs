@@ -66,6 +66,9 @@ pub mod codes {
     pub const DNS_SET_OS_CONFIG_FAILED: &str = "dns-set-os-config-failed";
     /// Fork-specific warning while the control client pauses its map poll for a slow consumer.
     pub const CONTROL_STATUS_BEHIND: &str = "control-status-behind";
+    /// Fork-specific warning while the peer relay server runs next to an exit node that takes its
+    /// packets.
+    pub const RELAY_SERVER_WITH_EXIT_NODE: &str = "relay-server-with-exit-node";
     /// Network down warnable code referenced by `DependsOn` (`tsconst/health.go:10`).
     pub const NETWORK_STATUS: &str = "network-status";
     /// Stopped-backend warnable code referenced by `DependsOn` (`tsconst/health.go:11`).
@@ -450,6 +453,27 @@ pub static ROUTER: Warnable = Warnable {
     time_to_visible: Duration::ZERO,
 };
 
+/// The peer relay server runs while an exit node is selected, on a system where the packets of the
+/// server then go into the tunnel (Windows and macOS).
+pub static RELAY_SERVER_WITH_EXIT_NODE: Warnable = Warnable {
+    code: codes::RELAY_SERVER_WITH_EXIT_NODE,
+    title: "Peer relay server does not work with an exit node",
+    severity: Severity::Medium,
+    text: |_| {
+        "This device is a peer relay server and also uses an exit node. On this system the packets \
+         of the relay server then go into the tunnel, so other devices cannot use it as a relay. \
+         Turn off the peer relay server or the exit node."
+            .to_string()
+    },
+    depends_on: &[],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
+/// Whether the sockets of the peer relay server follow the routes of the host here, so that those of
+/// an exit node take its packets into the tunnel. On Linux the policy rules keep them out.
+pub(crate) const RELAY_FOLLOWS_HOST_ROUTES: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Legacy DNS subsystem error, set from the same host-DNS apply failure as
 /// [`DNS_SET_OS_CONFIG_FAILED`] (Go `health/health.go:170,182-194,574`,
 /// `wgengine/userspace.go:947-948`). Its text is the bare error.
@@ -666,6 +690,12 @@ impl UpdateOffer {
     }
 }
 
+/// See [`HealthTracker::attach_relay_and_exit_node`].
+type RelayAndExit = (
+    watch::Receiver<bool>,
+    watch::Receiver<Option<ts_control::ExitNodeSelector>>,
+);
+
 struct TrackerInner {
     clock: Arc<dyn HealthClock>,
     warnables: BTreeMap<&'static str, WarningState>,
@@ -689,6 +719,9 @@ struct TrackerInner {
     dns_health_rx: Option<FailureRx>,
     /// Optional watch receiver mirroring the host-router apply error.
     router_health_rx: Option<FailureRx>,
+    /// Whether the peer relay server runs, and the selected exit node. Only where the two do not work
+    /// together.
+    relay_and_exit_rx: Option<RelayAndExit>,
     /// The version control offers.
     client_version_rx: Option<watch::Receiver<Option<ts_control::ClientVersion>>>,
     /// Whether to warn about that version (Go `AutoUpdatePrefs.Check`), live.
@@ -712,6 +745,7 @@ impl TrackerInner {
             invalid_filter_rx: None,
             dns_health_rx: None,
             router_health_rx: None,
+            relay_and_exit_rx: None,
             client_version_rx: None,
             auto_update_check_rx: None,
             auto_update_apply: false,
@@ -946,6 +980,16 @@ impl TrackerInner {
             }
             Some(None) => self.set_healthy(&ROUTER),
             None => {}
+        }
+
+        if let Some((relay, exit)) = &self.relay_and_exit_rx {
+            let both = *relay.borrow() && exit.borrow().is_some();
+            if both {
+                let warnable = &RELAY_SERVER_WITH_EXIT_NODE;
+                self.set_unhealthy_at(warnable, Args::new(), now_mono, now_wall);
+            } else {
+                self.set_healthy(&RELAY_SERVER_WITH_EXIT_NODE);
+            }
         }
 
         if let Some(rx) = &self.client_version_rx {
@@ -1368,6 +1412,23 @@ impl HealthTracker {
         self.follow(rx.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.router_health_rx = Some(rx);
+        inner.sync_inputs();
+        self.publisher.wake();
+    }
+
+    /// Warn while the peer relay server runs (`relay`) and an exit node is selected (`exit`). Both are
+    /// sampled on reads and followed on change like
+    /// [`attach_invalid_filter`](Self::attach_invalid_filter). For a node whose exit node changes the
+    /// routes of the host, on a system with [`RELAY_FOLLOWS_HOST_ROUTES`].
+    pub(crate) fn attach_relay_and_exit_node(
+        &self,
+        relay: watch::Receiver<bool>,
+        exit: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
+    ) {
+        self.follow(relay.clone());
+        self.follow(exit.clone());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.relay_and_exit_rx = Some((relay, exit));
         inner.sync_inputs();
         self.publisher.wake();
     }
@@ -2104,6 +2165,33 @@ mod tests {
                 .warnings
                 .contains_key(codes::DNS_SET_OS_CONFIG_FAILED)
         );
+    }
+
+    #[test]
+    fn a_relay_server_next_to_an_exit_node_is_a_warning() {
+        let tracker = HealthTracker::with_clock(Arc::new(ManualClock::new()));
+        let (relay, relay_rx) = watch::channel(false);
+        let (exit, exit_rx) = watch::channel(None);
+        tracker.attach_relay_and_exit_node(relay_rx, exit_rx);
+        let selected: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+        for (runs, node, warns) in [
+            (false, None, false),
+            (true, None, false),
+            (true, Some(selected.clone()), true),
+            (false, Some(selected.clone()), false),
+            (true, Some(selected), true),
+            (true, None, false),
+        ] {
+            relay.send_replace(runs);
+            exit.send_replace(node);
+            assert_eq!(
+                tracker.is_unhealthy(codes::RELAY_SERVER_WITH_EXIT_NODE),
+                warns
+            );
+            let texts = tracker.strings();
+            assert_eq!(texts.len(), usize::from(warns), "{texts:?}");
+            assert!(texts.iter().all(|t| t.contains("peer relay server")));
+        }
     }
 
     /// A host-route apply failure raises Go's legacy `router` warnable with the bare error, once,
