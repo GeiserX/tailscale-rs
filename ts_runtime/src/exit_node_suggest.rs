@@ -284,6 +284,7 @@ fn suggest_exit_node_using_derp(
         let Some(loc) = c.location.as_ref() else {
             continue;
         };
+        // As in Go, a location without coordinates counts as 0°, 0°.
         let distance = long_lat_distance(
             pref_lat,
             pref_lon,
@@ -1943,6 +1944,33 @@ mod tests {
             .expect("some");
         assert_eq!(got.id, StableNodeId("stable5".into()));
         assert_eq!(got.name, "peer5");
+    }
+
+    #[test]
+    fn a_location_without_coordinates_counts_as_zero() {
+        let located = |id, degrees| ExitNodeCandidate {
+            location: Some(ts_control::Location {
+                country: String::new(),
+                country_code: String::new(),
+                city: String::new(),
+                city_code: String::new(),
+                latitude: degrees,
+                longitude: degrees,
+                priority: 0,
+            }),
+            ..candidate(id, None)
+        };
+        let r = latencies(&[(1, 10)]);
+        let cands = [
+            located(5, None),
+            located(6, Some(0.0)),
+            located(7, Some(170.0)),
+        ];
+        let select_node = pick_node(vec!["stable5", "stable6"], None, "stable5");
+        let got = suggest_exit_node(Some(1), &r, &cands, None, &unused_region(), &select_node)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(got.id, StableNodeId("stable5".into()));
     }
 
     #[test]

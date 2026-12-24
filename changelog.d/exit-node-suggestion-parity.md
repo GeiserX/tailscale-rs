@@ -1,3 +1,3 @@
 * **exit-node:** `Device::suggest_exit_node` supports traffic steering. If control turns it on, exit nodes are ranked by the priority of their location, and a node that control reports offline can still be suggested if a route check has reached it. An expired node is not suggested.
-  Exit nodes without a home region, such as Mullvad ones, are ranked by distance and priority. A suggestion has the `Location` of the node.
+  If no exit node has a home region, as with Mullvad ones, they are ranked by distance and priority. A suggestion has the `Location` of the node if control sent one.
   **Breaking:** `ExitNodeSuggestion` and `ts_runtime::exit_node_suggest::ExitNodeCandidate` have a new field `location: Option<Location>`, and `ExitNodeCandidate` has `node_id`. `Location.priority` is an `i64` and no longer a `usize`, so it can be negative. A node is suggested only if it offers both `0.0.0.0/0` and `::/0`. See `UPGRADING.md`.

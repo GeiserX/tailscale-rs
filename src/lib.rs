@@ -305,6 +305,8 @@ pub struct Device {
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
     /// ingress sink stay alive until the receiver closes or the `Device` drops. Empty until the first `listen_funnel`.
     funnel: ts_runtime::funnel::FunnelSlot,
+    /// The listeners of [`Device::listen_tls_streams`](crate::Device::listen_tls_streams), one per port.
+    tls: ts_runtime::funnel::FunnelSlot,
     /// Whether an earlier run stored the node key after control accepted it. The engine itself
     /// always has a key, so only [`tsnet::Server`], which loads it, can tell.
     #[cfg(feature = "tsnet")]
@@ -513,6 +515,7 @@ impl Device {
             channel,
             serve: std::sync::Mutex::new(None),
             funnel: Default::default(),
+            tls: Default::default(),
             #[cfg(feature = "tsnet")]
             stored_node_key: false,
         })
@@ -2679,11 +2682,14 @@ impl Device {
             .map_err(refuse)?;
         let plan = state.serve_plan().map_err(refuse)?;
 
-        // Refuse ports already held on the tailnet by a non-`funnel_only` Funnel listener, and the
-        // other way round in `listen_funnel`, so that neither listener silently receives nothing.
+        // Refuse ports already held on the tailnet by a TLS listener or a Funnel listener without
+        // `funnel_only`, and the other way round where these start, so that neither listener silently receives nothing.
         for &port in plan.keys() {
-            if self.funnel.has_tailnet_port(port) {
-                tracing::warn!(port, "refusing serve config: port already held by Funnel");
+            if self.has_tls_port(port) {
+                tracing::warn!(
+                    port,
+                    "refusing serve config: a Funnel or TLS listener has the port"
+                );
                 return Err(Error::Internal(InternalErrorKind::BadRequest));
             }
         }
@@ -2728,9 +2734,10 @@ impl Device {
         let ports: Vec<u16> = resolved.keys().copied().collect();
 
         loop {
-            // A Funnel listener that was just dropped can still have its tailnet socket open, and the
-            // bind of Serve would fail.
+            // A listener that was just dropped can still have its tailnet socket open, and the bind of
+            // Serve would fail.
             self.funnel.closed(&ports).await;
+            self.tls.closed(&ports).await;
             {
                 let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
                 // Another `set_serve_config` may have stored a config while certificates were being
@@ -2738,15 +2745,18 @@ impl Device {
                 // stored now, under the lock that the store happens under.
                 let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
                 ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
-                // Re-check after certificate issuance in case a Funnel listener claimed the port in
-                // the meantime.
+                // Re-check after certificate issuance in case another listener claimed the port in the
+                // meantime.
                 for &port in &ports {
-                    if self.funnel.has_tailnet_port(port) {
-                        tracing::warn!(port, "refusing serve config: port already held by Funnel");
+                    if self.has_tls_port(port) {
+                        tracing::warn!(
+                            port,
+                            "refusing serve config: a Funnel or TLS listener has the port"
+                        );
                         return Err(Error::Internal(InternalErrorKind::BadRequest));
                     }
                 }
-                if !self.funnel.is_closing(&ports) {
+                if !self.funnel.is_closing(&ports) && !self.tls.is_closing(&ports) {
                     let mgr = slot.get_or_insert_with(|| {
                         ts_runtime::serve::ServeManager::new(channel, self_ipv4)
                             .with_whois(&self.runtime)
@@ -2912,26 +2922,7 @@ impl Device {
         // `tsnet/tsnet.go:1605-1615`), bound on the wildcard as `listen` does for a bare
         // `":port"`. A port held by anything else fails like Go's `listener already open`
         // (`tsnet/tsnet.go:2239-2242`).
-        let tailnet = (!opts.funnel_only).then(|| {
-            let port = cfg.port;
-            async move || {
-                // Re-check after certificate issuance in case a Serve config claimed the port
-                // while the certificate was being fetched.
-                if self.get_serve_config().has_tcp_port(port) {
-                    return Err(ts_control::FunnelError::Listen {
-                        port,
-                        detail: "port already used by serve config".to_owned(),
-                    });
-                }
-                let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-                self.tcp_listen(any)
-                    .await
-                    .map_err(|e| ts_control::FunnelError::Listen {
-                        port,
-                        detail: e.to_string(),
-                    })
-            }
-        });
+        let tailnet = (!opts.funnel_only).then_some(|| self.bind_tls_port(cfg.port));
         let name = cfg.name.trim_end_matches('.').to_ascii_lowercase();
         reservation
             .listen(tailnet, || {
@@ -2944,6 +2935,83 @@ impl Device {
                 )
             })
             .await
+    }
+
+    /// Accept TLS connections from the tailnet on `cfg.port` with the certificate of `cfg.name` (Go
+    /// `tsnet.Server.ListenTLS`). `cfg.target` has no effect here.
+    ///
+    /// Unlike with [`listen_tls`](Self::listen_tls), which returns only the acceptor, this device
+    /// binds the port and does the handshakes, a limited number at once and each with a time limit.
+    /// Dropping the receiver closes the port. The receiver ends when the device shuts down.
+    ///
+    /// # Errors
+    ///
+    /// [`Cert`](ts_control::FunnelError::Cert) without a certificate, and
+    /// [`Listen`](ts_control::FunnelError::Listen) if the Serve config or another listener has the
+    /// port. [`set_serve_config`](Self::set_serve_config) refuses the port as long as this one is open.
+    pub async fn listen_tls_streams(
+        &self,
+        cfg: &ts_control::ServeConfig,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        self.listen_tls_streams_inner(cfg, None).await
+    }
+
+    /// Like [`listen_tls_streams`](Self::listen_tls_streams), with the node's own certificate unless
+    /// there is an `acceptor`.
+    pub(crate) async fn listen_tls_streams_inner(
+        &self,
+        cfg: &ts_control::ServeConfig,
+        acceptor: Option<TlsAcceptor>,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        cfg.validate()?;
+        let taken = |detail: &str| ts_control::FunnelError::Listen {
+            port: cfg.port,
+            detail: detail.to_owned(),
+        };
+        // Before the certificate: a refused call orders none.
+        if self.get_serve_config().has_tcp_port(cfg.port) {
+            return Err(taken("port already used by serve config"));
+        }
+        if self.funnel.has_tailnet_port(cfg.port) {
+            return Err(taken("listener already open"));
+        }
+        let reservation = self
+            .tls
+            .reserve_tailnet(cfg.port, true)
+            .ok_or_else(|| taken("listener already open"))?;
+        let acceptor = match acceptor {
+            Some(acceptor) => acceptor,
+            None => self
+                .listen_tls(cfg)
+                .await
+                .map_err(ts_control::FunnelError::Cert)?,
+        };
+        reservation
+            .listen_tls(self.bind_tls_port(cfg.port), acceptor)
+            .await
+    }
+
+    /// Whether a Funnel or TLS listener has `port` in the tailnet, or is about to.
+    fn has_tls_port(&self, port: u16) -> bool {
+        self.funnel.has_tailnet_port(port) || self.tls.has_tailnet_port(port)
+    }
+
+    /// Bind `port` for a Funnel or TLS listener that has reserved it.
+    async fn bind_tls_port(
+        &self,
+        port: u16,
+    ) -> Result<netstack::TcpListener, ts_control::FunnelError> {
+        let failed = |detail: String| ts_control::FunnelError::Listen { port, detail };
+        // Again, because a Serve config can have claimed the port while the certificate was fetched.
+        if self.get_serve_config().has_tcp_port(port) {
+            return Err(failed("port already used by serve config".to_owned()));
+        }
+        // One of the other kind that was just dropped can still have its socket open.
+        self.funnel.closed(&[port]).await;
+        self.tls.closed(&[port]).await;
+        self.tcp_listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+            .await
+            .map_err(|e| failed(e.to_string()))
     }
 
     /// Host a Tailscale **VIP service** (`svc:<label>`) by binding an overlay listener on the

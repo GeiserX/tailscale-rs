@@ -73,6 +73,11 @@ defmodule Tailscale do
 
   - `auto_update_check`: whether to look for a newer client version. `status/1` then has the one
     control offers in `client_version`. Nothing is installed. Off when omitted.
+
+  ## PeerAPI
+
+  - `peerapi_port`: the TCP port of the PeerAPI, for example `41641`. Public connections to
+    `listen_funnel/3` need it. Off when omitted or `0`.
   """
   @type options :: [
           auth_key: String.t(),
@@ -89,7 +94,8 @@ defmodule Tailscale do
           forward_udp_ports: [:inet.port_number()],
           forward_all_ports: boolean(),
           forward_exit_egress: boolean(),
-          auto_update_check: boolean()
+          auto_update_check: boolean(),
+          peerapi_port: :inet.port_number()
         ]
 
   @spec connect(String.t(), options()) :: {:ok, t()} | {:error, any()}
@@ -300,6 +306,9 @@ defmodule Tailscale do
   too unless `funnel_only` is `true`. Accept the connections with
   `Tailscale.Funnel.Listener.accept/1`. Listeners on different ports serve side by side. A second
   one on a port is refused until the first is closed.
+
+  Public connections need the option `peerapi_port` of `connect/1`. Without it only tailnet peers can
+  connect, and with `funnel_only` this returns an error.
 
   `name` must be this node's own name. Its certificate is obtained as in `get_certificate/2`, so the
   first call can take a while. The listener keeps the device running.

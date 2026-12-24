@@ -69,6 +69,18 @@ defmodule Tailscale.WatchTest do
     end
   end
 
+  test "peerapi_port is an option" do
+    {_, url} = silent_control()
+
+    for value <- [0, 41641] do
+      assert {:ok, _} = Tailscale.connect(control_url: url, peerapi_port: value)
+    end
+
+    assert_raise ArgumentError, fn ->
+      Tailscale.connect(control_url: url, peerapi_port: 65_536)
+    end
+  end
+
   test "a typed ping refuses bad arguments and times out" do
     dev = offline_device()
 

@@ -10,9 +10,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - `ts_runtime::ErrorKind` has the new variant `HostRoutesFailed`, and `ts_host_net::HostNetError` has
   `PartialFamily`. Add an arm for them where you match all variants.
 - `ts_host_net::HostRoutes` has the new field `new_exit_node`. Set it to `true` where you build the
-  struct for the first exit node, and to `false` for all others.
-- In TUN mode, `Device::set_exit_node` waits until the host has the routes. It returns an error if the
-  host refuses them, and the earlier exit node stays selected.
+  struct for an exit node while none is in use, also after an earlier one was cleared. Set it to
+  `false` for all others.
+- In TUN mode, `Device::set_exit_node` waits until the host has the routes. If the host refuses them,
+  it can return `InternalErrorKind::HostRoutesFailed`, and the earlier selection stays. The
+  documentation of the method lists when it returns `Ok` without new routes, for example before the
+  first network map.
 
 ### Exit-node suggestions
 
@@ -29,21 +32,25 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 ### Serve and Funnel
 
 - `Device::set_serve_config` returns an error for a port on which `Device::listen_funnel` listens in
-  the tailnet, and the other way round. This is also so in C and Python. Use another port, or set
-  `funnel_only` for the Funnel listener. A listener with `funnel_only` can share the port with Serve.
+  the tailnet, and the other way round. Use another port, or set `funnel_only` for the Funnel
+  listener. A listener with `funnel_only` can share the port with Serve.
 - `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set. Set
-  a port, for example `41641`.
+  a port, for example `41641`. In Elixir, set the new option `peerapi_port` of `connect`.
 
 ### Certificates
 
-- The certificate client refuses an ACME server with an `http://` URL, unless it is on the loopback
-  address. Use `https://`.
+- The certificate client refuses an ACME server with an `http://` URL. Use `https://`.
+
+### Web client
+
+- `WebClientError` is `#[non_exhaustive]` and has the new variants `Timeout` and `BadHttpResponse`. Add
+  a wildcard arm where you match it.
 
 ### C
 
 - `ts_config` has the new last field `peerapi_port`. Compile your code again with the new header.
-- `ts_listen_tls` always returns `-1`. Build with the `acme` feature and use
-  `ts_listen_tls_listener`.
+- `ts_listen_tls` always returns `-1`. Build with the `acme` feature, define `TAILSCALE_ACME` before
+  you include the header, and use `ts_listen_tls_listener`.
 
 ### Python
 
