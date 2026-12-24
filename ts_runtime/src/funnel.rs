@@ -285,7 +285,8 @@ impl FunnelManager {
 /// and per-handshake timeout.
 ///
 /// Dropping the returned [`FunnelAcceptedReceiver`] aborts pending handshakes and closes the
-/// overlay listener.
+/// overlay listener. When the overlay listener ends by itself, because the device shuts down, the
+/// receiver ends too, after the connections it still holds.
 pub fn serve_tls_listener(
     acceptor: TlsAcceptor,
     listener: netstack::netsock::TcpListener,
@@ -294,7 +295,20 @@ pub fn serve_tls_listener(
     manager.serve_tailnet(listener);
     let accept_tx = manager.accept_tx.clone();
     tokio::spawn(async move {
-        accept_tx.closed().await;
+        let ended = async {
+            if let Some(tailnet) = manager.tailnet.as_mut() {
+                tailnet.await.ok();
+            }
+        };
+        let listener_ended = tokio::select! {
+            () = accept_tx.closed() => false,
+            () = ended => true,
+        };
+        // The receiver ends only when no sender is left.
+        drop(accept_tx);
+        if listener_ended {
+            manager.tailnet = None;
+        }
         manager.shutdown().await;
     });
     receiver
@@ -304,7 +318,7 @@ pub fn serve_tls_listener(
 /// until that one is closed (Go `tsnet/tsnet.go:2228-2243`).
 #[derive(Default)]
 pub struct FunnelSlot {
-    held: std::sync::Mutex<BTreeMap<u16, Held>>,
+    held: Arc<std::sync::Mutex<BTreeMap<u16, Held>>>,
 }
 
 /// What a port of a [`FunnelSlot`] is taken by.
@@ -312,21 +326,30 @@ enum Held {
     /// A [`FunnelReservation`]: a listener that is being set up.
     Pending {
         tailnet: bool,
+        /// The listener before it, if that one is not closed yet.
+        closing: Option<Closing>,
     },
     Live(FunnelManager),
+    /// The receiver is closed, the tailnet socket not yet.
+    Closing(Closing),
+}
+
+/// Has no sender any more once the socket of a closed listener is closed.
+type Closing = tokio::sync::watch::Receiver<()>;
+
+fn is_closed(closing: &Closing) -> bool {
+    closing.has_changed().is_err()
 }
 
 /// A port of a [`FunnelSlot`] held for one new listener. Dropping it frees the port.
 pub struct FunnelReservation<'a> {
     slot: &'a FunnelSlot,
     port: u16,
-    /// The closed listener that had the port. Its tailnet socket may still be open.
-    closed: Option<FunnelManager>,
 }
 
 impl FunnelSlot {
     /// Reserve `port` for a new listener. `None` when a listener is open on it or being set up. One
-    /// whose receiver is closed no longer counts.
+    /// whose receiver is closed no longer counts. Call it within a Tokio runtime.
     pub fn reserve(&self, port: u16) -> Option<FunnelReservation<'_>> {
         self.reserve_tailnet(port, false)
     }
@@ -336,53 +359,76 @@ impl FunnelSlot {
     /// ordering certificates or binding.
     pub fn reserve_tailnet(&self, port: u16, tailnet: bool) -> Option<FunnelReservation<'_>> {
         let mut held = self.lock();
-        let closed = match held.remove(&port) {
-            None => None,
-            Some(Held::Live(manager)) if manager.accept_tx.is_closed() => Some(manager),
-            Some(taken) => {
-                held.insert(port, taken);
-                return None;
-            }
-        };
-        held.insert(port, Held::Pending { tailnet });
-        Some(FunnelReservation {
-            slot: self,
-            port,
-            closed,
-        })
+        let closing = self.close_ended(&mut held, port);
+        match held.get(&port) {
+            None | Some(Held::Closing(_)) => {}
+            Some(Held::Pending { .. } | Held::Live(_)) => return None,
+        }
+        held.insert(port, Held::Pending { tailnet, closing });
+        Some(FunnelReservation { slot: self, port })
     }
 
     /// Whether a live or pending Funnel listener holds `port` on the tailnet (`!funnel_only`).
     pub fn has_tailnet_port(&self, port: u16) -> bool {
         let held = self.lock();
         match held.get(&port) {
-            Some(Held::Pending { tailnet }) => *tailnet,
+            Some(Held::Pending { tailnet, .. }) => *tailnet,
             Some(Held::Live(manager)) => {
                 manager.tailnet.is_some() && !manager.accept_tx.is_closed()
             }
-            None => false,
+            Some(Held::Closing(_)) | None => false,
         }
     }
 
-    /// Remove and return any closed [`FunnelManager`]s occupying `ports` (receivers already
-    /// dropped, while their tailnet socket teardown task may still be finishing).
-    ///
-    /// Callers about to bind those ports (such as `set_serve_config`) should await
-    /// [`FunnelManager::shutdown`] on each returned manager before binding so the overlay socket
-    /// is guaranteed to be closed first.
-    pub fn take_closed(&self, ports: &[u16]) -> Vec<FunnelManager> {
+    /// Whether the tailnet socket of a closed listener can still be open on one of `ports`. Wait with
+    /// [`closed`](Self::closed) before you bind them.
+    pub fn is_closing(&self, ports: &[u16]) -> bool {
+        !self.closing(ports).is_empty()
+    }
+
+    /// Return once the closed listeners on `ports` have closed their tailnet sockets. A task of its
+    /// own closes them, so that also happens if this call is dropped.
+    pub async fn closed(&self, ports: &[u16]) {
+        let closing = self.closing(ports);
+        for mut closing in closing {
+            closing.changed().await.ok();
+        }
+    }
+
+    fn closing(&self, ports: &[u16]) -> Vec<Closing> {
         let mut held = self.lock();
-        let mut closed = Vec::new();
-        for &port in ports {
-            let is_closed = matches!(
-                held.get(&port),
-                Some(Held::Live(manager)) if manager.accept_tx.is_closed()
-            );
-            if is_closed && let Some(Held::Live(manager)) = held.remove(&port) {
-                closed.push(manager);
+        let ports = ports.iter();
+        ports
+            .filter_map(|&port| self.close_ended(&mut held, port))
+            .collect()
+    }
+
+    /// Start to close the listener on `port` if its receiver is closed. Returns what to wait for, also
+    /// when it was started before.
+    fn close_ended(&self, held: &mut BTreeMap<u16, Held>, port: u16) -> Option<Closing> {
+        match held.get(&port)? {
+            Held::Live(manager) if manager.accept_tx.is_closed() => {}
+            Held::Live(_) => return None,
+            Held::Closing(closing) => return Some(closing.clone()),
+            Held::Pending { closing, .. } => {
+                return closing.clone().filter(|closing| !is_closed(closing));
             }
         }
-        closed
+        let (done, closing) = tokio::sync::watch::channel(());
+        let ended = held.insert(port, Held::Closing(closing.clone()));
+        let slot = self.held.clone();
+        tokio::spawn(async move {
+            if let Some(Held::Live(manager)) = ended {
+                manager.shutdown().await;
+            }
+            // Under the lock, so that a reservation that is dropped sees the port as closing or free.
+            let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(held.get(&port), Some(Held::Closing(_))) {
+                held.remove(&port);
+            }
+            drop(done);
+        });
+        Some(closing)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u16, Held>> {
@@ -394,7 +440,7 @@ impl FunnelReservation<'_> {
     /// Hold the listener `start` builds. With `tailnet = Some(bind)` it also serves the tailnet on
     /// the listener `bind` returns. A failed bind or a cancelled call frees the port.
     pub async fn listen<B, F, E>(
-        mut self,
+        self,
         tailnet: Option<B>,
         start: impl FnOnce() -> (FunnelManager, FunnelAcceptedReceiver),
     ) -> Result<FunnelAcceptedReceiver, E>
@@ -402,9 +448,7 @@ impl FunnelReservation<'_> {
         B: FnOnce() -> F,
         F: Future<Output = Result<netstack::netsock::TcpListener, E>>,
     {
-        if let Some(closed) = self.closed.take() {
-            closed.shutdown().await;
-        }
+        self.slot.closed(&[self.port]).await;
         let listener = match tailnet {
             Some(bind) => Some(bind().await?),
             None => None,
@@ -421,10 +465,10 @@ impl FunnelReservation<'_> {
 impl Drop for FunnelReservation<'_> {
     fn drop(&mut self) {
         let mut held = self.slot.lock();
-        if matches!(held.get(&self.port), Some(Held::Pending { .. })) {
-            // A closed listener stays in the slot until its socket is closed: the next one waits for it.
-            match self.closed.take() {
-                Some(closed) => held.insert(self.port, Held::Live(closed)),
+        if let Some(Held::Pending { closing, .. }) = held.get_mut(&self.port) {
+            // The next listener waits for a socket that is still open.
+            match closing.take().filter(|closing| !is_closed(closing)) {
+                Some(closing) => held.insert(self.port, Held::Closing(closing)),
                 None => held.remove(&self.port),
             };
         }
@@ -951,7 +995,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
         drop(slot.reserve(port).expect("the first listener is closed"));
         let kept = slot.reserve(port).expect("the port is free");
-        assert!(kept.closed.is_some());
+        assert!(slot.is_closing(&[port]));
         drop(kept);
         assert!(listen(&slot, port, bind(), unadvertised).await.is_some());
     }
@@ -1174,32 +1218,56 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         .expect("overlay port freed after receiver drop");
     }
 
-    /// Dropping a tailnet Funnel receiver and immediately draining `take_closed` + `shutdown()`
-    /// guarantees the overlay port is free before Serve binds it, with zero teardown race.
+    /// The accept side must hear of it when the device shuts down, or it waits for ever.
     #[tokio::test]
-    async fn take_closed_drains_tailnet_socket_before_serve_bind() {
+    async fn serve_tls_listener_ends_with_its_overlay_listener() {
+        let mut net = Tailnet::new().await;
+        let mut receiver = serve_tls_listener(test_acceptor(), net.listen().await);
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), receiver.recv());
+        assert!(waiting.await.is_err(), "open while the netstack runs");
+
+        net._stacks.shutdown().await;
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv());
+        assert!(end.await.expect("the receiver ended").is_none());
+    }
+
+    /// The port of a closed listener counts as closing until its socket is closed, whoever waits for
+    /// that and whoever gives up. Then it is free at once.
+    #[tokio::test]
+    async fn a_closed_listener_holds_its_port_until_the_socket_is_closed() {
         let net = Tailnet::new().await;
         let slot = FunnelSlot::default();
+        let port = net.local.port();
+        let ports = [port];
         for i in 0..100 {
-            let receiver = slot
-                .reserve_tailnet(443, true)
-                .expect("port 443 available")
-                .listen(Some(async || Ok::<_, ()>(net.listen().await)), || {
-                    let (manager, _sink, rx) = FunnelManager::new(test_acceptor());
-                    (manager, rx)
-                })
-                .await
-                .unwrap();
-            drop(receiver);
-            let closed = slot.take_closed(&[443]);
-            assert_eq!(closed.len(), 1, "iteration {i}: expected closed manager");
-            for manager in closed {
-                manager.shutdown().await;
+            let bind = Some(async || Ok::<_, ()>(net.listen().await));
+            let reserved = slot.reserve_tailnet(port, true).expect("the port is free");
+            drop(reserved.listen(bind, unadvertised).await.unwrap());
+            assert!(!slot.has_tailnet_port(port));
+
+            // Nothing has run since, so the socket is still open. One caller gives up.
+            assert!(slot.is_closing(&ports), "{i}");
+            tokio::select! {
+                biased;
+                () = slot.closed(&ports) => panic!("{i}: closed without the task that does it"),
+                () = std::future::ready(()) => {}
             }
-            assert!(
-                net.port_free().await,
-                "iteration {i}: overlay port must be free immediately after shutdown"
-            );
+            assert!(slot.is_closing(&ports), "{i}: a second caller waits too");
+            // Neither does a listener for public connections only hide it.
+            let public = slot.reserve_tailnet(port, false).unwrap();
+            assert!(!slot.has_tailnet_port(port) && slot.is_closing(&ports));
+            if i % 2 == 0 {
+                drop(public);
+                assert!(slot.is_closing(&ports), "{i}: the reservation gave up");
+                slot.closed(&ports).await;
+            } else {
+                slot.closed(&ports).await;
+                assert!(!slot.is_closing(&ports));
+                drop(public);
+            }
+            assert!(!slot.is_closing(&ports));
+            assert!(net.port_free().await, "{i}");
         }
+        assert!(slot.lock().is_empty());
     }
 }

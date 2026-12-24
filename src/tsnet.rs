@@ -5170,13 +5170,18 @@ mod key_commit_tests {
         }
 
         /// Public connections come over the PeerAPI. Without one, a listener for them alone is an
-        /// error in TUN mode, and one that also serves the tailnet is not.
+        /// error, and one that also serves the tailnet is not.
         #[cfg(feature = "tun")]
-        async fn listen_funnel_needs_the_peerapi_in_tun_mode(dir: &std::path::Path) {
-            for peerapi_port in [None, Some(41641)] {
+        async fn listen_funnel_needs_the_peerapi(dir: &std::path::Path) {
+            for (tun, peerapi_port) in [
+                (false, None),
+                (false, Some(41641)),
+                (true, None),
+                (true, Some(41641)),
+            ] {
                 let store = Arc::new(RecordingStore::default());
                 let mut srv = offline(&store, dir);
-                srv.tun = Some(TunSpec::default());
+                srv.tun = tun.then(TunSpec::default);
                 srv.configure(move |c| {
                     c.disable_port_mapper = true;
                     c.peerapi_port = peerapi_port;
@@ -5209,7 +5214,9 @@ mod key_commit_tests {
             use ts_netstack_smoltcp::CreateSocket;
 
             let store = Arc::new(RecordingStore::default());
-            let srv = offline(&store, dir);
+            let mut srv = offline(&store, dir);
+            // Public connections come over the PeerAPI.
+            srv.configure(|c| c.peerapi_port = Some(41641));
             let dev = srv.device().await.expect("the device starts offline");
             let me = node_with_funnel();
             let listen = async |port| {
@@ -5279,7 +5286,9 @@ mod key_commit_tests {
             dir: &std::path::Path,
         ) {
             let store = Arc::new(RecordingStore::default());
-            let srv = offline(&store, dir);
+            let mut srv = offline(&store, dir);
+            // Public connections come over the PeerAPI.
+            srv.configure(|c| c.peerapi_port = Some(41641));
             let dev = srv.device().await.expect("the device starts offline");
             let mut me = crate::tests::dual_stack_peer();
             for cap in [
@@ -5624,7 +5633,7 @@ MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
                     only_a_stored_identity_is_forced_to_log_in(&dir).await;
                     listen_funnel_uses_the_callers_acceptor(&dir).await;
                     #[cfg(feature = "tun")]
-                    listen_funnel_needs_the_peerapi_in_tun_mode(&dir).await;
+                    listen_funnel_needs_the_peerapi(&dir).await;
                     listen_funnel_respects_serve_config_port_and_runs_multiple_ports(&dir).await;
                     the_update_check_preference_can_change(&dir).await;
                     #[cfg(feature = "ssh")]

@@ -5,20 +5,47 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## 0.70.0
 
+### Setting an exit node
+
+- `ts_runtime::ErrorKind` has the new variant `HostRoutesFailed`, and `ts_host_net::HostNetError` has
+  `PartialFamily`. Add an arm for them where you match all variants.
+- `ts_host_net::HostRoutes` has the new field `new_exit_node`. Set it to `true` where you build the
+  struct for the first exit node, and to `false` for all others.
+- In TUN mode, `Device::set_exit_node` waits until the host has the routes. It returns an error if the
+  host refuses them, and the earlier exit node stays selected.
+
 ### Exit-node suggestions
 
 - `ExitNodeSuggestion` has a new field, `location: Option<Location>`. Add it where you build the
   struct, and add `..` where you match all its fields.
-- `Location::priority` is an `i64`. It was a `usize`. A negative priority is valid and ranks below 0.
-  Change the type where you store or compare it.
-- The input structs in `ts_runtime::exit_node_suggest` have new fields. This concerns you only if you
-  build them yourself. `Device::suggest_exit_node` fills them for you.
-- `Device::suggest_exit_node` suggests a node only if it offers both `0.0.0.0/0` and `::/0`. A node
-  that offers only `0.0.0.0/0` is no longer suggested. You can still select it with
-  `Device::set_exit_node`.
+- `Location::priority` is an `i64`, in `ts_control` and in `ts_control_serde`. It was a `usize`. A
+  negative priority is valid and ranks below 0. Change the type where you store or compare it.
+- `ts_runtime::exit_node_suggest::ExitNodeCandidate` has the new fields `node_id` and `location`. This
+  concerns you only if you build it yourself. `Device::suggest_exit_node` does it for you.
+- `Device::suggest_exit_node`, and `ts_suggest_exit_node` in C, suggest a node only if it offers both
+  `0.0.0.0/0` and `::/0` and its key has not expired. You can still select a node that offers only
+  `0.0.0.0/0` with `Device::set_exit_node`.
 
-### Serve and Funnel on one port
+### Serve and Funnel
 
 - `Device::set_serve_config` returns an error for a port on which `Device::listen_funnel` listens in
-  the tailnet, and the other way round. Use another port, or set `funnel_only` for the Funnel
-  listener. A listener with `funnel_only` can share the port with Serve.
+  the tailnet, and the other way round. This is also so in C and Python. Use another port, or set
+  `funnel_only` for the Funnel listener. A listener with `funnel_only` can share the port with Serve.
+- `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set. Set
+  a port, for example `41641`.
+
+### Certificates
+
+- The certificate client refuses an ACME server with an `http://` URL, unless it is on the loopback
+  address. Use `https://`.
+
+### C
+
+- `ts_config` has the new last field `peerapi_port`. Compile your code again with the new header.
+- `ts_listen_tls` always returns `-1`. Build with the `acme` feature and use
+  `ts_listen_tls_listener`.
+
+### Python
+
+- `Device.listen_tls` and `Device.listen_funnel` raise `ValueError` if the target is not `"accept"`.
+  Accept the connections and forward them yourself.

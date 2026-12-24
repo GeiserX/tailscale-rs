@@ -2728,7 +2728,10 @@ impl Device {
         let ports: Vec<u16> = resolved.keys().copied().collect();
 
         loop {
-            let newly_closed = {
+            // A Funnel listener that was just dropped can still have its tailnet socket open, and the
+            // bind of Serve would fail.
+            self.funnel.closed(&ports).await;
+            {
                 let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
                 // Another `set_serve_config` may have stored a config while certificates were being
                 // issued; Go holds its lock across the whole update, so re-check against what is
@@ -2743,22 +2746,13 @@ impl Device {
                         return Err(Error::Internal(InternalErrorKind::BadRequest));
                     }
                 }
-                // Drain any closed Funnel listeners on the target ports and await their tailnet
-                // socket teardown outside the lock before binding Serve so a just-dropped Funnel
-                // receiver cannot leave an overlay socket open long enough for Serve's bind to
-                // fail.
-                let newly_closed = self.funnel.take_closed(&ports);
-                if newly_closed.is_empty() {
+                if !self.funnel.is_closing(&ports) {
                     let mgr = slot.get_or_insert_with(|| {
                         ts_runtime::serve::ServeManager::new(channel, self_ipv4)
                             .with_whois(&self.runtime)
                     });
                     return Ok(mgr.set(state, resolved));
                 }
-                newly_closed
-            };
-            for closed in newly_closed {
-                closed.shutdown().await;
             }
         }
     }
@@ -2810,7 +2804,7 @@ impl Device {
     /// [`ts_control::FunnelError::Listen`].
     ///
     /// **Public connections need the PeerAPI**, so set [`Config::peerapi_port`]. Without it only
-    /// tailnet connections arrive, and in TUN transport mode `opts.funnel_only` then fails with
+    /// tailnet connections arrive, and `opts.funnel_only` fails with
     /// [`ts_control::FunnelError::Listen`].
     ///
     /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
@@ -2875,7 +2869,7 @@ impl Device {
     ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
         // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
         cfg.validate()?;
-        if opts.funnel_only && self.runtime.tun_mode() && !self.runtime.serves_peerapi() {
+        if opts.funnel_only && !self.runtime.serves_peerapi() {
             return Err(ts_control::FunnelError::Listen {
                 port: cfg.port,
                 detail: "public connections need the PeerAPI: set `peerapi_port`".to_owned(),

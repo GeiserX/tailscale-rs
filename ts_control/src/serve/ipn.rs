@@ -360,9 +360,11 @@ impl ServeState {
         )
     }
 
-    /// Whether `port` is already configured by a background or foreground TCP serve handler.
+    /// Whether a background or foreground handler serves `port`. As in [`serve_plan`](Self::serve_plan),
+    /// a handler with nothing set does not.
     pub fn has_tcp_port(&self, port: u16) -> bool {
-        self.find_tcp(port).is_some()
+        self.find_tcp(port)
+            .is_some_and(|handler| handler.https || handler.http || !handler.tcp_forward.is_empty())
     }
 
     /// The handler for `port`, preferring a foreground one (Go `ServeConfigView.FindTCP`).
@@ -1631,5 +1633,22 @@ mod tests {
         // `301:` with nothing after it is a redirect to the empty string.
         let st = https_on(443, handlers(&[("/", redirect("301:"))]));
         assert!(matches!(st.serve_plan(), Err(ServeConfigError::Invalid(_))));
+    }
+
+    /// A port counts as taken exactly when the plan binds it.
+    #[test]
+    fn has_tcp_port_agrees_with_the_plan() {
+        let forward = TcpPortHandler {
+            tcp_forward: "127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+        let mut state = https_on(443, handlers(&[("/", proxy("http://127.0.0.1:3000"))]));
+        state.tcp.insert(8443, forward);
+        state.tcp.insert(10000, TcpPortHandler::default());
+        let plan = state.serve_plan().unwrap();
+        for (port, taken) in [(443, true), (8443, true), (10000, false), (80, false)] {
+            assert_eq!(plan.contains_key(&port), taken, "{port}");
+            assert_eq!(state.has_tcp_port(port), taken, "{port}");
+        }
     }
 }

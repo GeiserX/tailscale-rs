@@ -160,6 +160,9 @@ pub unsafe extern "C" fn ts_listen_tls(dev: &device, cfg: &serve_config) -> ffi:
 /// [`ts_cert_pair_free`] — never pass them to `free()` or `ts_string_free()`.
 /// `ts_cert_pair_free` overwrites `key_pem` bytes with zeros before deallocating and nulls both
 /// pointers.
+///
+/// Do not change the strings, not even to wipe the key: the library finds the size of a buffer by its
+/// NUL. Only one copy of this struct may be freed.
 #[cfg(feature = "acme")]
 #[repr(C)]
 pub struct cert_pair {
@@ -225,7 +228,8 @@ fn pack_cert_pair(cert_pem: String, mut key_pem: String) -> Result<cert_pair, ()
 /// renewal past 2/3 lifetime).
 ///
 /// On success writes newly allocated, NUL-terminated PEM strings into `*out` and returns `0`. The
-/// caller owns `*out` and must free it with [`ts_cert_pair_free`]. On error `*out` is zeroed to
+/// caller owns `*out` and must free it with [`ts_cert_pair_free`]. This call overwrites `*out` without
+/// freeing what it holds, so free an earlier pair first. On error `*out` is zeroed to
 /// `{ NULL, NULL }` and a negative value is returned. Private key material is never logged.
 ///
 /// # Safety
@@ -288,7 +292,7 @@ pub unsafe extern "C" fn ts_get_cert_pair(
 /// # Safety
 ///
 /// If non-null, `pair` must point to a [`cert_pair`] whose non-null fields were returned by
-/// [`ts_get_cert_pair`] and have not already been freed.
+/// [`ts_get_cert_pair`], have not been changed, and have not already been freed.
 #[cfg(feature = "acme")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ts_cert_pair_free(pair: *mut cert_pair) {
@@ -394,6 +398,9 @@ pub unsafe extern "C" fn ts_listen_tls_listener(
 /// with [`ts_funnel_close_listener`] to stop serving and withdraw Funnel ingress. Returns `NULL`
 /// on error (logged via `tracing`).
 ///
+/// Public connections need the PeerAPI: set `peerapi_port` of `ts_config`. Without it only
+/// connections from the tailnet arrive, and with `funnel_only` this call fails.
+///
 /// # Safety
 ///
 /// `cfg.name` (and `cfg.to`, when `cfg.kind == Proxy`) must be readable per [`std::ffi::CStr`].
@@ -426,7 +433,9 @@ pub unsafe extern "C" fn ts_listen_funnel(
 
 /// Accept the next TLS-terminated connection on `listener`.
 ///
-/// Blocks until a connection arrives or the listener closes. Returns `NULL` when closed.
+/// Blocks until a connection arrives or the device shuts down, for which it returns `NULL`. Do not
+/// call [`ts_funnel_close_listener`] while this call waits on another thread: that frees the handle in
+/// use.
 #[cfg(feature = "acme")]
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_funnel_accept(listener: &funnel_listener) -> Option<Box<funnel_stream>> {
