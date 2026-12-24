@@ -464,7 +464,8 @@ fn nft_live_over_ipt(
     }
     // The comments decide whose the chains are, and only iptables reads those here.
     let seen = ipt_live(table, listing);
-    live.foreign.retain(|c| seen.foreign.contains(c));
+    live.foreign
+        .retain(|c| !seen.chains.contains(c) || seen.foreign.contains(c));
     Ok(Some(live))
 }
 
@@ -847,7 +848,7 @@ mod system {
     /// rules out in the transaction that puts the new ones in, so the spoofing guard has no gap, and
     /// it stays as it is if that transaction fails.
     pub(super) struct OverIptables {
-        /// Whether the new rules have hooks of their own.
+        /// Whether the new rules of the table have hooks of their own.
         pub(super) divert: bool,
     }
 
@@ -990,14 +991,14 @@ mod system {
             let backend = driver.backend;
             let managed = !target.is_empty();
             let shared = backend == Backend::Nft && !self.swept && managed;
-            let over = OverIptables {
-                divert: target.iter().any(|t| !t.hooks.is_empty()),
+            let over = |new: Option<&Table>| OverIptables {
+                divert: new.is_some_and(|t| !t.hooks.is_empty()),
             };
             self.reconcile(
                 target,
                 cleanup,
                 |family, table, tracked, new| match shared {
-                    true => commit(&over, backend, family, table, tracked, managed, new),
+                    true => commit(&over(new), backend, family, table, tracked, managed, new),
                     false => commit(&backend, backend, family, table, tracked, managed, new),
                 },
             )
@@ -1574,7 +1575,9 @@ mod tests {
             "handle":30,"comment":TAG,"expr":[jump]}}),
         );
         let live = nft_live_over_ipt(Family::V4, "filter", &view, "", &view, true).unwrap();
-        assert_eq!(live.unwrap().unhook.len(), 3);
+        let live = live.unwrap();
+        assert_eq!(live.unhook.len(), 3);
+        assert_eq!(live.foreign, ["ts-input"], "nothing shows that it is ours");
     }
 
     #[test]
@@ -2173,16 +2176,26 @@ flush chain ip filter ts-input
             let only_nft = "for f in ip ip6; do nft add rule $f filter FORWARD \
                 meta mark set 'meta mark & 0xff00ffff ^ 0x40000'; done";
             let jumps = || {
-                let input = sh("nft list chain ip filter INPUT");
-                input.matches("jump ts-input").count()
+                ["ip", "ip6"].map(|family| {
+                    let table = sh(&format!("nft list table {family} filter"));
+                    ["ts-input", "ts-forward"]
+                        .map(|chain| table.matches(&format!("jump {chain}")).count())
+                })
+            };
+            let unlisted = |family| {
+                let listing = ipt_listing(family, "filter").unwrap_or_default();
+                let nft = nft_handles(family, "filter", "FORWARD", &nft_objects().unwrap());
+                assert_ne!(ipt_hooks("filter", &listing)[1].1, nft.len(), "{listing}");
             };
             let on = with_mode(NetfilterMode::On);
             reset();
             firewall(Backend::Ipt).apply(&on, true).unwrap();
             sh(only_nft);
+            unlisted(Family::V4);
+            unlisted(Family::V6);
             for _ in 0..2 {
                 firewall(Backend::Nft).apply(&on, true).unwrap();
-                assert_eq!(jumps(), 1, "{}", sh("nft -j list ruleset"));
+                assert_eq!(jumps(), [[1, 1]; 2], "{}", sh("nft -j list ruleset"));
             }
 
             // In nodivert mode the jump is the administrator's own, and it stays over restarts.
@@ -2193,9 +2206,10 @@ flush chain ip filter ts-input
             let nodivert = with_mode(NetfilterMode::NoDivert);
             firewall(Backend::Nft).apply(&nodivert, true).unwrap();
             sh(only_nft);
+            unlisted(Family::V4);
             for _ in 0..2 {
                 firewall(Backend::Nft).apply(&nodivert, true).unwrap();
-                assert_eq!(jumps(), 1, "{}", sh("nft -j list ruleset"));
+                assert_eq!(jumps(), [[1, 0], [0, 0]], "{}", sh("nft -j list ruleset"));
             }
         }
 
