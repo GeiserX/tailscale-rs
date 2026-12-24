@@ -550,7 +550,8 @@ impl PeerTracker {
         let ip = crate::status::whois_addr(addr);
         // Go indexes only host addresses, with peers winning ties against self
         // (ipn/ipnlocal/node_backend.go:749-770). Reset drops the installed map, which has
-        // the self node, on logout. Self never enters the peer db.
+        // the self node, on logout. Self never enters the peer db. No peer can send from an address of
+        // self, whatever its routes: the data plane drops such a packet.
         let owns_ip = |node: &&Node| crate::status::node_ips(node).any(|own| own == ip);
         let peers = self.node.peers();
         let node = crate::src_filter::peer_at(peers, ip)
