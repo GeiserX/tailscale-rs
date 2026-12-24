@@ -2650,7 +2650,8 @@ impl Device {
     /// In TUN transport mode peers reach the served ports, but programs on this host do not (see
     /// [`tcp_listen`](Self::tcp_listen)). Go serves them too.
     ///
-    /// The previous config's accept loops stop when this returns. The returned
+    /// The previous config's accept loops are told to stop before this returns, and close their
+    /// listeners shortly after. Funnel and TLS listeners wait for that. The returned
     /// [`ServeAcceptedReceiver`](ts_runtime::serve::ServeAcceptedReceiver) is the runtime's
     /// in-process hand-back channel; Go's config has no hand-back handler, so for a config set here
     /// it never yields a connection — use [`Device::listen_tls`] to accept TLS streams yourself.
@@ -3017,6 +3018,14 @@ impl Device {
         // One of the other kind that was just dropped can still have its socket open.
         self.funnel.closed(&[port]).await;
         self.tls.closed(&[port]).await;
+        // So can a Serve config that was just replaced.
+        let earlier = {
+            let serve = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+            serve.as_ref().map(|serve| serve.earlier_closed())
+        };
+        if let Some(earlier) = earlier {
+            earlier.await;
+        }
         self.tcp_listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
             .await
             .map_err(|e| failed(e.to_string()))

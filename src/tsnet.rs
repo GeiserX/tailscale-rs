@@ -5585,6 +5585,14 @@ mod key_commit_tests {
                 let _serve_rx = serve(port).await.expect("the listener is closed");
                 assert!(!dev.tls.is_closing(&[port]));
             }
+            // And the other way round: a TLS or Funnel listener binds a port that Serve just gave up.
+            for port in 9600..9650 {
+                let _serve_rx = serve(port).await.expect("the port is free");
+                // Serve binds in a task of its own.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _serve_rx = serve(9443).await.expect("no listener has the port");
+                drop(dev.bind_tls_port(port).await.expect("Serve gave it up"));
+            }
             let _serve_rx = serve(9443).await.expect("no listener has the port");
             assert!(dev.get_serve_config().has_tcp_port(9443));
 
