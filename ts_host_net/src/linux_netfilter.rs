@@ -55,6 +55,8 @@ struct Table {
     name: &'static str,
     chains: Vec<&'static str>,
     rules: Vec<(&'static str, String)>,
+    /// Whether `rules` carry [`TAG`].
+    tagged: bool,
     hooks: Vec<(&'static str, String)>,
 }
 
@@ -88,6 +90,7 @@ impl Driver {
                 chains: vec!["ts-input", "ts-forward"],
                 hooks: vec![],
                 rules: vec![],
+                tagged: false,
             };
             let addr = if v4 {
                 Some(routes.self_v4.addr().to_string())
@@ -163,6 +166,7 @@ impl Driver {
             ));
             if divert {
                 filter.hooks = vec![("INPUT", jump(input)), ("FORWARD", jump("ts-forward"))];
+                filter.tagged = true;
             }
             tables.push(filter);
             if v4 || self.v6_nat {
@@ -172,6 +176,7 @@ impl Driver {
                     chains: vec!["ts-postrouting"],
                     rules: vec![],
                     hooks: vec![],
+                    tagged: divert,
                 };
                 if prefs.snat_subnet_routes {
                     nat.rules.push((
@@ -203,6 +208,7 @@ impl Driver {
                     chains: vec![],
                     rules: vec![],
                     hooks: vec![("PREROUTING", restore), ("OUTPUT", save)],
+                    tagged: true,
                 });
             }
         }
@@ -211,7 +217,9 @@ impl Driver {
 }
 
 /// The comment on every rule we put in a built-in chain. An administrator may add the same jump
-/// by hand, above all in nodivert mode, and only the comment tells the two apart.
+/// by hand, above all in nodivert mode, and only the comment tells the two apart. The rules in our
+/// own chains carry it too, so that [`foreign`] can tell them from those of another program that uses
+/// the same chain names. Not in nodivert mode, which works on a kernel without comments.
 const TAG: &str = "ts-host-net";
 
 /// Every table we use.
@@ -231,8 +239,10 @@ fn layout(table: &str) -> (&'static [&'static str], &'static [&'static str]) {
 struct Live {
     /// One statement per tagged rule in a built-in chain, each deleting that rule.
     unhook: Vec<String>,
-    /// Our chains that exist.
+    /// The chains with our names that exist.
     chains: Vec<&'static str>,
+    /// Those of `chains` that nothing shows to be ours. See [`foreign`].
+    foreign: Vec<&'static str>,
     /// nft only: the table does not exist.
     no_table: bool,
     /// nft only: the built-in chains that do not exist.
@@ -262,10 +272,34 @@ fn rule_words(rule: &str) -> Vec<String> {
     words
 }
 
+/// What tells whose a rule is.
+struct Mark {
+    chain: String,
+    tagged: bool,
+    /// The chain it jumps to, if any.
+    target: Option<String>,
+}
+
+/// The chains that another program can have made, although they have our names. A chain is ours if
+/// all its rules are, or if our hook is the only rule that jumps to it. The second is for the chains
+/// of a version that tagged only its hooks.
+fn foreign(chains: &[&'static str], rules: &[Mark]) -> Vec<&'static str> {
+    let ours = |chain: &str| {
+        let all_tagged = |rules: &mut dyn Iterator<Item = &Mark>| {
+            let mut rules = rules.peekable();
+            rules.peek().is_some() && rules.all(|r| r.tagged)
+        };
+        all_tagged(&mut rules.iter().filter(|r| r.chain == chain))
+            || all_tagged(&mut rules.iter().filter(|r| r.target.as_deref() == Some(chain)))
+    };
+    chains.iter().copied().filter(|c| !ours(c)).collect()
+}
+
 /// Read `iptables -t <table> -S`.
 fn ipt_live(table: &str, listing: &str) -> Live {
     let (chains, bases) = layout(table);
     let mut live = Live::default();
+    let mut marks = vec![];
     for line in listing.lines() {
         if let Some(name) = line.strip_prefix("-N ") {
             live.chains
@@ -276,9 +310,36 @@ fn ipt_live(table: &str, listing: &str) -> Live {
             if tagged && bases.contains(&words[0].as_str()) {
                 live.unhook.push(format!("-D {rule}"));
             }
+            marks.push(Mark {
+                tagged,
+                target: words
+                    .windows(2)
+                    .find(|w| w[0] == "-j" || w[0] == "-g")
+                    .map(|w| w[1].clone()),
+                chain: words.into_iter().next().unwrap_or_default(),
+            });
         }
     }
+    live.foreign = foreign(&live.chains, &marks);
     live
+}
+
+/// Where the hooks of [`ipt_live`] are: the built-in chain, how many rules it has, and which of them
+/// are ours, counted from 0.
+fn ipt_hooks(table: &str, listing: &str) -> Vec<(&'static str, usize, Vec<usize>)> {
+    let read = |base: &&'static str| {
+        let rules: Vec<_> = listing
+            .lines()
+            .filter_map(|line| Some(rule_words(line.strip_prefix("-A ")?)))
+            .filter(|words| words[0] == **base)
+            .collect();
+        let ours = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, words)| words.windows(2).any(|w| w[0] == "--comment" && w[1] == TAG));
+        (*base, rules.len(), ours.map(|(at, _)| at).collect())
+    };
+    layout(table).1.iter().map(read).collect()
 }
 
 fn nft_scope(family: Family, table: &str) -> String {
@@ -304,15 +365,32 @@ fn nft_live(family: Family, table: &str, objects: &[Value]) -> Result<Live, Host
     };
     let mut live = Live {
         chains: chains.iter().copied().filter(|c| has_chain(c)).collect(),
+        foreign: vec![],
         no_table: !objects.iter().any(|o| is(&o["table"], "name")),
         no_bases: bases.iter().copied().filter(|b| !has_chain(b)).collect(),
         ..Live::default()
     };
+    let mut marks = vec![];
     for rule in objects.iter().map(|o| &o["rule"]) {
+        if !is(rule, "table") {
+            continue;
+        }
+        let tagged = rule["comment"] == TAG;
+        let target = |e: &Value| {
+            ["jump", "goto"]
+                .iter()
+                .find_map(|verb| e[*verb]["target"].as_str().map(str::to_owned))
+        };
+        marks.push(Mark {
+            chain: rule["chain"].as_str().unwrap_or_default().to_owned(),
+            tagged,
+            target: rule["expr"]
+                .as_array()
+                .and_then(|e| e.iter().find_map(target)),
+        });
         let base = bases.iter().find(|b| rule["chain"] == **b);
         if let Some(base) = base
-            && is(rule, "table")
-            && rule["comment"] == TAG
+            && tagged
         {
             let handle = rule["handle"]
                 .as_u64()
@@ -321,7 +399,56 @@ fn nft_live(family: Family, table: &str, objects: &[Value]) -> Result<Live, Host
                 .push(format!("delete rule {scope} {base} handle {handle}"));
         }
     }
+    live.foreign = foreign(&live.chains, &marks);
     Ok(live)
+}
+
+/// The handles of the rules in one chain, in their order.
+fn nft_handles(family: Family, table: &str, chain: &str, objects: &[Value]) -> Vec<u64> {
+    let scope = nft_scope(family, table);
+    let rules = objects.iter().map(|o| &o["rule"]);
+    rules
+        .filter(|r| {
+            r["chain"] == chain
+                && r["family"]
+                    .as_str()
+                    .zip(r["table"].as_str())
+                    .is_some_and(|here| scope.split_once(' ') == Some(here))
+        })
+        .filter_map(|r| r["handle"].as_u64())
+        .collect()
+}
+
+/// Read a table that the nf_tables variant of iptables wrote, so that nft can take it over in one
+/// transaction. nft shows a comment of iptables without its text, so `listing`, from
+/// `iptables -t <table> -S`, says which rules of a built-in chain are ours, and nft gives the handle
+/// of the rule at the same place. `before` and `after` are what nft listed around it. If they or the
+/// numbers of rules differ, the table changed in between, and the answer is `None`.
+fn nft_live_over_ipt(
+    family: Family,
+    table: &str,
+    before: &[Value],
+    listing: &str,
+    after: &[Value],
+) -> Result<Option<Live>, HostNetError> {
+    let mut live = nft_live(family, table, after)?;
+    let scope = nft_scope(family, table);
+    for (base, rules, ours) in ipt_hooks(table, listing) {
+        let handles = nft_handles(family, table, base, after);
+        if handles != nft_handles(family, table, base, before) || handles.len() != rules {
+            return Ok(None);
+        }
+        for at in ours {
+            let delete = format!("delete rule {scope} {base} handle {}", handles[at]);
+            if !live.unhook.contains(&delete) {
+                live.unhook.push(delete);
+            }
+        }
+    }
+    // The comments decide whose the chains are, and only iptables reads those here.
+    let seen = ipt_live(table, listing);
+    live.foreign.retain(|c| seen.foreign.contains(c));
+    Ok(Some(live))
 }
 
 /// One transaction that takes `table` from `live` to `new`, or that withdraws our rules.
@@ -352,7 +479,11 @@ fn ipt_batch(table: &str, live: &Live, new: Option<&Table>) -> String {
             lines.push(format!("-I {base} 1 -m comment --comment {TAG} {expr}"));
         }
         for (chain, expr) in &new.rules {
-            lines.push(format!("-A {chain} {expr}"));
+            let tag = match new.tagged {
+                true => format!("-m comment --comment {TAG} "),
+                false => String::new(),
+            };
+            lines.push(format!("-A {chain} {tag}{expr}"));
         }
     }
     lines.push("COMMIT\n".into());
@@ -395,7 +526,11 @@ fn nft_batch(family: Family, table: &str, live: &Live, new: Option<&Table>) -> S
             ));
         }
         for (chain, expr) in &new.rules {
-            lines.push(format!("add rule {scope} {chain} {expr}"));
+            let tag = match new.tagged {
+                true => format!(" comment \"{TAG}\""),
+                false => String::new(),
+            };
+            lines.push(format!("add rule {scope} {chain} {expr}{tag}"));
         }
     }
     lines.join("\n") + "\n"
@@ -417,21 +552,28 @@ trait Kernel {
 
 /// Bring one table to `new`. `tracked` says that this process has rules in it, so failing to
 /// read it is an error; otherwise a table that cannot be read holds nothing of ours to remove.
+/// `managed` says that firewall management is on, and then the chain names are ours. Without it, only
+/// the chains that are known to be ours go: another program can use the same names.
 fn commit(
     kernel: &impl Kernel,
     backend: Backend,
     family: Family,
     table: &str,
     tracked: bool,
+    managed: bool,
     new: Option<&Table>,
 ) -> Result<(), HostNetError> {
-    let live = match kernel.live(family, table) {
+    let mut live = match kernel.live(family, table) {
         Err(error) if new.is_none() && !tracked => {
             tracing::debug!(%error, ?family, table, "no netfilter table to clean up");
             return Ok(());
         }
         live => live?,
     };
+    if new.is_none() && !tracked && !managed && !live.foreign.is_empty() {
+        tracing::warn!(?family, table, chains = ?live.foreign, "netfilter chains that may not be ours stay");
+        live.chains.retain(|c| !live.foreign.contains(c));
+    }
     if new.is_none() && live.unhook.is_empty() && live.chains.is_empty() {
         return Ok(());
     }
@@ -453,7 +595,7 @@ fn commit(
 }
 
 /// The backends to search for rules of an earlier process once the rules of `used` are in. When
-/// iptables is the nf_tables variant, both backends use the same tables, and `sweep_shared` has
+/// iptables is the nf_tables variant, both backends use the same tables, and `Firewall::apply` has
 /// looked there before.
 fn other_stores(used: Option<Backend>, iptables_is_nft: bool) -> Vec<Backend> {
     [Backend::Ipt, Backend::Nft]
@@ -504,6 +646,11 @@ impl Firewall {
                 let was = old.map(|i| &self.installed[i]);
                 let want = target.iter().find(|t| matches(t));
                 if was == want && self.swept {
+                    continue;
+                }
+                // A rollback or a teardown takes out what this process put in. Rules of an earlier
+                // one that are not replaced yet stay: its spoofing guard is better than none.
+                if cleanup && was.is_none() && want.is_none() {
                     continue;
                 }
                 if let Err(error) = commit(family, name, was.is_some(), want) {
@@ -637,21 +784,7 @@ mod system {
             if *self == Backend::Nft {
                 return nft_live(family, table, &nft_objects()?);
             }
-            let program = match family {
-                Family::V4 => "iptables",
-                Family::V6 => "ip6tables",
-            };
-            let output = Command::new(program)
-                .args(["--wait", "5", "-t", table, "-S"])
-                .output()
-                .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
-            if !output.status.success() {
-                return Err(HostNetError::Route(format!(
-                    "{program} -t {table} -S: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            Ok(ipt_live(table, &String::from_utf8_lossy(&output.stdout)))
+            Ok(ipt_live(table, &ipt_listing(family, table)?))
         }
 
         fn run(&self, family: Family, script: &str) -> Result<(), HostNetError> {
@@ -663,12 +796,60 @@ mod system {
         }
     }
 
+    /// nft over tables that the nf_tables variant of iptables may have written. It takes the old
+    /// rules out in the transaction that puts the new ones in, so the spoofing guard has no gap, and
+    /// it stays as it is if that transaction fails.
+    pub(super) struct OverIptables;
+
+    impl Kernel for OverIptables {
+        fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
+            let mut before = nft_objects()?;
+            for _ in 0..5 {
+                // iptables cannot read a table with rules of nft. Then it has none to take over.
+                let Ok(listing) = ipt_listing(family, table) else {
+                    return nft_live(family, table, &before);
+                };
+                let after = nft_objects()?;
+                if let Some(live) = nft_live_over_ipt(family, table, &before, &listing, &after)? {
+                    return Ok(live);
+                }
+                before = after;
+            }
+            Err(HostNetError::Route(format!(
+                "the rules in {} do not stay the same for long enough to read them",
+                nft_scope(family, table)
+            )))
+        }
+
+        fn run(&self, family: Family, script: &str) -> Result<(), HostNetError> {
+            Backend::Nft.run(family, script)
+        }
+    }
+
+    fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
+        let program = match family {
+            Family::V4 => "iptables",
+            Family::V6 => "ip6tables",
+        };
+        let output = Command::new(program)
+            .args(["--wait", "5", "-t", table, "-S"])
+            .output()
+            .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
+        if !output.status.success() {
+            return Err(HostNetError::Route(format!(
+                "{program} -t {table} -S: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     /// Remove what an earlier process left where this one does not write. Best effort, as Go's
     /// cleanup of both backends at start (wgengine/router/osrouter/router_linux.go:1944-1955,
     /// util/linuxfw/iptables.go:206-245, nftables_runner.go:2391-2446).
     fn sweep_other_stores(used: Option<Backend>) {
         for backend in other_stores(used, iptables_is_nft()) {
-            sweep(backend);
+            sweep(backend, used.is_some());
         }
     }
 
@@ -681,25 +862,21 @@ mod system {
 
     /// The nf_tables variant of iptables and nft share their tables, but neither reads all that the
     /// other wrote: iptables refuses a table with rules of nft, and nft shows a comment of iptables
-    /// without its text. So what an earlier process wrote with the other one goes first, as Go
-    /// cleans up before it starts (wgengine/router/osrouter/router_linux.go:1944-1955). When the
-    /// earlier process used the same one, this changes nothing.
-    fn sweep_shared(used: Backend, target: &[Table]) {
-        if !iptables_is_nft() {
-            return;
-        }
+    /// without its text. When this process uses nft, [`OverIptables`] reads with both. When it uses
+    /// iptables, the rules of nft have to go first, as Go cleans up before it starts
+    /// (wgengine/router/osrouter/router_linux.go:1944-1955). When the earlier process used the same
+    /// one, this changes nothing.
+    fn sweep_unreadable(used: Backend, target: &[Table]) {
         let readable = |t: &Table| Backend::Ipt.live(t.family, t.name).is_ok();
-        match used {
-            Backend::Nft => sweep(Backend::Ipt),
-            Backend::Ipt if !target.iter().all(readable) => sweep(Backend::Nft),
-            Backend::Ipt => {}
+        if used == Backend::Ipt && !target.iter().all(readable) {
+            sweep(Backend::Nft, true);
         }
     }
 
-    fn sweep(backend: Backend) {
+    fn sweep(backend: Backend, managed: bool) {
         for family in Family::ALL {
             for table in TABLES {
-                if let Err(error) = commit(&backend, backend, family, table, false, None) {
+                if let Err(error) = commit(&backend, backend, family, table, false, managed, None) {
                     tracing::warn!(%error, ?family, table, "old netfilter rules remain");
                 }
             }
@@ -725,8 +902,8 @@ mod system {
             let tables = driver.tables(routes)?;
             let enabling = routes.netfilter.mode == NetfilterMode::On
                 && !self.installed.iter().any(|t| t.name == "mangle");
-            if !self.swept {
-                sweep_shared(driver.backend, &tables);
+            if !self.swept && iptables_is_nft() {
+                sweep_unreadable(driver.backend, &tables);
             }
             self.replace(&tables, false)?;
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
@@ -750,9 +927,16 @@ mod system {
                 return Ok(());
             };
             let backend = driver.backend;
-            self.reconcile(target, cleanup, |family, table, tracked, new| {
-                commit(&backend, backend, family, table, tracked, new)
-            })
+            let managed = !target.is_empty();
+            let shared = backend == Backend::Nft && !self.swept && managed && iptables_is_nft();
+            self.reconcile(
+                target,
+                cleanup,
+                |family, table, tracked, new| match shared {
+                    true => commit(&OverIptables, backend, family, table, tracked, managed, new),
+                    false => commit(&backend, backend, family, table, tracked, managed, new),
+                },
+            )
         }
 
         pub(crate) fn restore(&mut self, previous: &Self) {
@@ -804,6 +988,7 @@ mod tests {
             name: "filter",
             chains: vec![],
             rules: vec![],
+            tagged: false,
             hooks: vec![],
         }];
         let previous = with_rules.clone();
@@ -844,7 +1029,15 @@ mod tests {
 
         fn reconcile(&self, f: &mut Firewall, to: &[Table]) -> Result<(), HostNetError> {
             f.reconcile(to, false, |family, table, tracked, new| {
-                commit(self, Backend::Ipt, family, table, tracked, new)
+                commit(
+                    self,
+                    Backend::Ipt,
+                    family,
+                    table,
+                    tracked,
+                    !to.is_empty(),
+                    new,
+                )
             })
         }
 
@@ -937,8 +1130,8 @@ mod tests {
     fn no_leftover(_: &mut Chains) {}
 
     fn no_hooks(chains: &mut Chains) {
-        for rules in chains.values_mut() {
-            rules.retain(|r| !r.contains(TAG));
+        for (key, rules) in chains.iter_mut() {
+            rules.retain(|r| key.2.starts_with("ts-") || !r.contains(TAG));
         }
     }
 
@@ -1124,6 +1317,137 @@ mod tests {
         );
     }
 
+    /// The chains of another program with the same names, as it makes them.
+    const OTHER: &str = "-N ts-input
+-N ts-forward
+-A INPUT -j ts-input
+-A FORWARD -j ts-forward
+-A ts-input -i other0 -j ACCEPT
+-A ts-forward -o other0 -j ACCEPT
+";
+
+    #[test]
+    fn a_chain_is_ours_by_its_rules_or_by_our_hook_alone() {
+        let hook = "-A INPUT -m comment --comment ts-host-net -j ts-input\n";
+        let chain = "-N ts-input\n";
+        let ours = "-A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT\n";
+        let other = "-A ts-input -i tailscale0 -j ACCEPT\n";
+        let jump = "-A INPUT -j ts-input\n";
+        for (listing, is_ours) in [
+            (vec![chain, ours], true),
+            (vec![chain, ours, jump], true),
+            // An older version tagged only its hook.
+            (vec![chain, hook, other], true),
+            (vec![chain, hook], true),
+            (vec![chain], false),
+            (vec![chain, other], false),
+            (vec![chain, jump, other], false),
+            // The other program refilled the chain that a crash of ours left with our hook.
+            (vec![chain, hook, jump, other], false),
+            (vec![chain, ours, other], false),
+        ] {
+            let live = ipt_live("filter", &listing.concat());
+            assert_eq!(live.foreign.is_empty(), is_ours, "{listing:?}");
+        }
+        assert_eq!(
+            ipt_live("filter", OTHER).foreign,
+            ["ts-input", "ts-forward"]
+        );
+    }
+
+    // Management is off, so another program can own the names that we would use.
+    #[test]
+    fn off_leaves_the_chains_of_another_program() {
+        let kernel = FakeKernel::default();
+        for line in OTHER.lines().filter_map(|l| l.strip_prefix("-A ")) {
+            let (chain, rule) = line.split_once(' ').unwrap();
+            let key = FakeKernel::key(Family::V4, "filter", chain);
+            let mut chains = kernel.chains.borrow_mut();
+            chains.entry(key).or_default().push(rule.into());
+        }
+        let before = kernel.rules();
+        kernel.reconcile(&mut Firewall::default(), &[]).unwrap();
+        assert_eq!(kernel.rules(), before);
+        assert!(kernel.history.borrow().is_empty(), "nothing was written");
+
+        // Our hook from before a crash goes. The chain that the other program filled stays.
+        let input = FakeKernel::key(Family::V4, "filter", "INPUT");
+        let hook = format!("-m comment --comment {TAG} -j ts-input");
+        kernel
+            .chains
+            .borrow_mut()
+            .get_mut(&input)
+            .unwrap()
+            .insert(0, hook);
+        kernel.reconcile(&mut Firewall::default(), &[]).unwrap();
+        assert_eq!(kernel.rules(), before);
+    }
+
+    // A failed first apply, or a teardown before a good one, must not take the old guard out.
+    #[test]
+    fn a_rollback_leaves_the_rules_of_an_earlier_process() {
+        let mut visited = vec![];
+        Firewall::default()
+            .reconcile(&[], true, |family, table, _, _| {
+                visited.push((family, table.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+        assert!(visited.is_empty(), "{visited:?}");
+    }
+
+    /// What nft lists of a table that iptables wrote: `rules` in INPUT, by handle.
+    fn nft_view(handles: &[u64]) -> Vec<Value> {
+        let mut objects = vec![
+            serde_json::json!({"table":{"family":"ip","name":"filter"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"INPUT"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"FORWARD"}}),
+            serde_json::json!({"chain":{"family":"ip","table":"filter","name":"ts-input"}}),
+        ];
+        // The same handles in another family do not count.
+        for family in ["ip6", "ip"] {
+            objects.extend(handles.iter().map(|handle| {
+                serde_json::json!({"rule":{"family":family,"table":"filter","chain":"INPUT",
+                    "handle":handle,"expr":[{"xt":null},{"jump":{"target":"ts-input"}}]}})
+            }));
+        }
+        objects
+    }
+
+    // The old hook of iptables and the new rules of nft change places in one script.
+    #[test]
+    fn nft_takes_over_from_iptables_in_one_transaction() {
+        let listing = "-P INPUT ACCEPT
+-N ts-input
+-A INPUT -p tcp -j ACCEPT
+-A INPUT -m comment --comment ts-host-net -j ts-input
+-A INPUT -j DROP
+";
+        let view = nft_view(&[4, 9, 7]);
+        let read = |before: &[Value], listing: &str, after: &[Value]| {
+            nft_live_over_ipt(Family::V4, "filter", before, listing, after).unwrap()
+        };
+        let live = read(&view, listing, &view).unwrap();
+        assert_eq!(live.unhook, ["delete rule ip filter INPUT handle 9"]);
+        assert_eq!(live.chains, ["ts-input"]);
+        assert!(live.foreign.is_empty(), "our hook is the only jump to it");
+        let tables = NFT.tables(&routes()).unwrap();
+        let script = nft_batch(Family::V4, "filter", &live, Some(&tables[0]));
+        let at = |what: &str| {
+            script
+                .find(what)
+                .unwrap_or_else(|| panic!("{what}: {script}"))
+        };
+        assert!(at("handle 9") < at("flush chain ip filter ts-input"));
+        assert!(at("flush chain ip filter ts-input") < at("saddr 100.64.0.0/10 drop"));
+
+        // A table that changes while it is read gives no answer, never a wrong handle.
+        assert_eq!(read(&nft_view(&[4, 9]), listing, &view), None);
+        assert_eq!(read(&nft_view(&[4, 8, 7]), listing, &view), None);
+        let longer = format!("{listing}-A INPUT -j ACCEPT\n");
+        assert_eq!(read(&view, &longer, &view), None);
+    }
+
     #[test]
     fn a_table_that_cannot_be_read_matters_only_if_it_is_ours() {
         struct Broken;
@@ -1136,7 +1460,18 @@ mod tests {
             }
         }
         let table = &IPT.tables(&routes()).unwrap()[0];
-        let go = |tracked, new| commit(&Broken, IPT.backend, Family::V4, "filter", tracked, new);
+        let go = |tracked, new: Option<&Table>| {
+            let managed = new.is_some();
+            commit(
+                &Broken,
+                IPT.backend,
+                Family::V4,
+                "filter",
+                tracked,
+                managed,
+                new,
+            )
+        };
         assert!(go(false, None).is_ok());
         assert!(go(true, None).is_err());
         assert!(go(false, Some(table)).is_err());
@@ -1219,15 +1554,15 @@ mod tests {
 :ts-forward - [0:0]
 -I INPUT 1 -m comment --comment ts-host-net -j ts-input
 -I FORWARD 1 -m comment --comment ts-host-net -j ts-forward
--A ts-input -i lo -s 100.101.102.104 -j ACCEPT
--A ts-input -i tailscale0 -j ACCEPT
--A ts-input ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
--A ts-input ! -i tailscale0 -s 100.64.0.0/10 -j DROP
--A ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
--A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
--A ts-forward -o tailscale0 -s 100.64.0.0/10 -j DROP
--A ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
--A ts-forward -o tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -i lo -s 100.101.102.104 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
+-A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
+-A ts-forward -m comment --comment ts-host-net -o tailscale0 -s 100.64.0.0/10 -j DROP
+-A ts-forward -m comment --comment ts-host-net -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+-A ts-forward -m comment --comment ts-host-net -o tailscale0 -j ACCEPT
 COMMIT
 "
         );
@@ -1238,11 +1573,11 @@ COMMIT
 :ts-forward - [0:0]
 -I INPUT 1 -m comment --comment ts-host-net -j ts-input
 -I FORWARD 1 -m comment --comment ts-host-net -j ts-forward
--A ts-input -i tailscale0 -j ACCEPT
--A ts-forward -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
--A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
--A ts-forward -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
--A ts-forward -o tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
+-A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
+-A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
+-A ts-forward -m comment --comment ts-host-net -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+-A ts-forward -m comment --comment ts-host-net -o tailscale0 -j ACCEPT
 COMMIT
 "
         );
@@ -1252,7 +1587,7 @@ COMMIT
                 "*nat
 :ts-postrouting - [0:0]
 -I POSTROUTING 1 -m comment --comment ts-host-net -j ts-postrouting
--A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
+-A ts-postrouting -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 COMMIT
 "
             );
@@ -1318,9 +1653,9 @@ COMMIT
         assert!(!script.contains("chain ip filter INPUT"));
         assert!(script.contains("insert rule ip filter INPUT jump ts-input"));
         assert!(script.contains("meta mark set (meta mark & 0xff00ffff) ^ 0x40000"));
-        assert!(script.ends_with("oifname \"tailscale0\" ct state != { established, related, untracked } drop\nadd rule ip filter ts-forward oifname \"tailscale0\" accept\n"));
+        assert!(script.ends_with("oifname \"tailscale0\" ct state != { established, related, untracked } drop comment \"ts-host-net\"\nadd rule ip filter ts-forward oifname \"tailscale0\" accept comment \"ts-host-net\"\n"));
         assert!(install(Backend::Nft, &tables[4]).ends_with(
-            "add rule ip6 nat ts-postrouting meta mark & 0xff0000 == 0x40000 masquerade\n"
+            "add rule ip6 nat ts-postrouting meta mark & 0xff0000 == 0x40000 masquerade comment \"ts-host-net\"\n"
         ));
     }
 
@@ -1343,6 +1678,7 @@ COMMIT
             Live {
                 unhook: vec!["delete rule ip filter INPUT handle 7".into()],
                 chains: vec!["ts-input"],
+                foreign: vec!["ts-input"],
                 no_table: false,
                 no_bases: vec!["FORWARD"],
             }
@@ -1426,7 +1762,7 @@ flush chain ip filter ts-input
     mod on_a_real_kernel {
         use std::process::Command;
 
-        use super::*;
+        use super::{super::system::OverIptables, *};
 
         fn sh(script: &str) -> String {
             let out = Command::new("sh").args(["-ec", script]).output().unwrap();
@@ -1613,6 +1949,73 @@ flush chain ip filter ts-input
                 firewall.apply(&with_mode(NetfilterMode::On), true).unwrap();
                 assert!(rules(backend).len() > left.len());
             }
+        }
+
+        // Management is off, and another program uses the same chain names.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn off_leaves_the_chains_of_another_program() {
+            for backend in [Backend::Ipt, Backend::Nft] {
+                reset();
+                for i in ["iptables", "ip6tables"] {
+                    if backend == Backend::Ipt {
+                        sh(&"$i -N ts-input; $i -A INPUT -j ts-input
+                             $i -A ts-input -i other0 -j ACCEPT"
+                            .replace("$i", i));
+                    } else {
+                        let family = if i == "iptables" { "ip" } else { "ip6" };
+                        sh(&"nft add table $f filter; nft add chain $f filter ts-input
+                             nft 'add chain $f filter INPUT { type filter hook input priority 0; }'
+                             nft add rule $f filter INPUT jump ts-input
+                             nft add rule $f filter ts-input iifname other0 accept"
+                            .replace("$f", family));
+                    }
+                }
+                let before = rules(backend);
+                assert!(before.len() >= 4, "{before:?}");
+                let off = with_mode(NetfilterMode::Off);
+                Firewall::default().apply(&off, true).unwrap();
+                assert_eq!(rules(backend), before, "{backend:?}");
+            }
+        }
+
+        // The nf_tables variant of iptables and nft share their tables. The script that
+        // takes the old hook out also puts the new guard in, and it does all of that or nothing.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn nft_takes_over_from_iptables_without_a_gap() {
+            if !sh("iptables --version").contains("nf_tables") {
+                return;
+            }
+            reset();
+            let on = with_mode(NetfilterMode::On);
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            // Rules of the administrator around the hook, so that its place matters.
+            sh(
+                "iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT; iptables -A INPUT -p udp -j ACCEPT",
+            );
+            let live = OverIptables.live(Family::V4, "filter").unwrap();
+            assert_eq!(live.unhook.len(), 2, "{live:?}");
+
+            // A transaction that fails leaves the old rules as they are.
+            let before = sh("nft -a list ruleset");
+            let tables = Driver {
+                backend: Backend::Nft,
+                ..IPT
+            }
+            .tables(&on)
+            .unwrap();
+            let script = nft_batch(Family::V4, "filter", &live, Some(&tables[0]));
+            let broken = format!("{script}add rule ip filter no-such-chain accept\n");
+            assert!(OverIptables.run(Family::V4, &broken).is_err());
+            assert_eq!(sh("nft -a list ruleset"), before);
+
+            OverIptables.run(Family::V4, &script).unwrap();
+            let after = sh("nft list table ip filter");
+            assert_eq!(after.matches("jump ts-input").count(), 1, "{after}");
+            assert_eq!(after.matches("jump ts-forward").count(), 1, "{after}");
+            assert!(after.contains("ip saddr 100.64.0.0/10 drop"), "{after}");
+            assert!(after.contains("dport 22"), "{after}");
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.
