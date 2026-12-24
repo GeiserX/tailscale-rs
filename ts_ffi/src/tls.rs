@@ -348,7 +348,8 @@ impl funnel_stream {
 /// ACME, binds `0.0.0.0:port` on the overlay netstack, and terminates TLS on each accepted
 /// connection with bounded concurrency and handshake timeout. Accept streams with
 /// [`ts_funnel_accept`] and stop listening with [`ts_funnel_close_listener`]. Returns `NULL` on
-/// error.
+/// error, also when the Serve config or another listener has the port. `ts_set_serve_config` refuses
+/// the port as long as this listener is open.
 ///
 /// # Safety
 ///
@@ -368,25 +369,13 @@ pub unsafe extern "C" fn ts_listen_tls_listener(
             );
             return None;
         }
-        TOKIO_RUNTIME.block_on(async {
-            let acceptor = match dev.inner.listen_tls(&serve_cfg).await {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!(err = %e, "listen_tls_listener: certificate failed");
-                    return None;
-                }
-            };
-            let any = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, serve_cfg.port));
-            let listener = match dev.inner.tcp_listen(any).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!(err = %e, port = serve_cfg.port, "listen_tls_listener: bind failed");
-                    return None;
-                }
-            };
-            let rx = ts_runtime::funnel::serve_tls_listener(acceptor, listener);
-            Some(Box::new(funnel_listener(tokio::sync::Mutex::new(rx))))
-        })
+        match TOKIO_RUNTIME.block_on(dev.inner.listen_tls_streams(&serve_cfg)) {
+            Ok(rx) => Some(Box::new(funnel_listener(tokio::sync::Mutex::new(rx)))),
+            Err(e) => {
+                tracing::error!(err = %e, "listen_tls_listener failed");
+                None
+            }
+        }
     })
 }
 
@@ -695,8 +684,10 @@ mod acme_tests {
             unsafe { ts_funnel_stream_read(&reader_stream, buf.as_mut_ptr(), buf.len()) }
         });
 
-        // Give the reader thread time to enter `read` and hold the reader lock.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The read holds the reader until data arrives.
+        while stream.reader.try_lock().is_ok() {
+            std::thread::yield_now();
+        }
 
         let writer_stream = Arc::clone(&stream);
         let (done_tx, done_rx) = std::sync::mpsc::channel();

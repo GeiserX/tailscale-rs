@@ -23,6 +23,7 @@ mod atoms {
         forward_exit_egress,
 
         auto_update_check,
+        peerapi_port,
     }
 }
 
@@ -131,6 +132,11 @@ pub fn config_from_erl(erl_config: &HashMap<Atom, Term>) -> NifResult<ConnectCon
 
     if let Some(value) = erl_config.get(&atoms::auto_update_check()) {
         config.auto_update_check = value.decode()?;
+    }
+
+    if let Some(value) = erl_config.get(&atoms::peerapi_port()) {
+        let Fits(port): Fits<u16> = value.decode()?;
+        config.peerapi_port = (port != 0).then_some(port);
     }
 
     Ok(ConnectConfig {

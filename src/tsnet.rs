@@ -5538,6 +5538,41 @@ mod key_commit_tests {
                 .expect("serve config succeeds immediately after Funnel listener drops");
             assert!(dev.get_serve_config().has_tcp_port(8443));
 
+            // 7. A TLS listener and Serve refuse each other's port as well, and Serve takes the port
+            //    over from a TLS listener that was just dropped.
+            let tls = async |port| {
+                let cfg = ts_control::ServeConfig {
+                    name: "node.example.ts.net".to_owned(),
+                    port,
+                    target: ts_control::ServeTarget::Accept,
+                };
+                dev.listen_tls_streams_inner(&cfg, Some(test_acceptor()))
+                    .await
+            };
+            let serve = async |port| {
+                let mut state = ts_control::ServeState::default();
+                let handler = ts_control::TcpPortHandler {
+                    tcp_forward: "127.0.0.1:9090".into(),
+                    ..Default::default()
+                };
+                state.tcp.insert(port, handler);
+                let ip = Some(std::net::Ipv4Addr::new(100, 64, 0, 1));
+                dev.set_serve_config_inner(state, std::future::ready(()), ip)
+                    .await
+            };
+            assert!(matches!(
+                tls(8443).await,
+                Err(ts_control::FunnelError::Listen { port: 8443, .. })
+            ));
+            let open = tls(9443).await.expect("the port is free");
+            assert!(tls(9443).await.is_err() && serve(9443).await.is_err());
+            assert!(!dev.get_serve_config().has_tcp_port(9443));
+            drop(open);
+            let reopened = tls(9443).await.expect("the listener is closed");
+            drop(reopened);
+            let _serve_rx = serve(9443).await.expect("the listener is closed");
+            assert!(dev.get_serve_config().has_tcp_port(9443));
+
             assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 

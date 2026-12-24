@@ -1231,9 +1231,9 @@ mod tests {
     }
 
     /// End-to-end RFC 8555 DNS-01 issuance against a local in-process fake ACME server on
-    /// loopback `127.0.0.1:0` (never touches a real ACME CA). Verifies directory fetch, nonce
-    /// handling, account registration, DNS-01 TXT publication, CSR signing, returned PEM pair, and
-    /// that the private key never appears in `Debug` or error output.
+    /// loopback `127.0.0.1:0` (never touches a real ACME CA). It covers the requests from the
+    /// directory to the certificate, the DNS-01 TXT publication and the returned PEM pair. The fake
+    /// server checks neither signatures nor nonces.
     #[tokio::test]
     async fn issue_certificate_against_fake_acme_server() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

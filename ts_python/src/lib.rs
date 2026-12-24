@@ -695,10 +695,7 @@ impl Device {
             accept_only(&cfg, "listen_tls")?;
             #[cfg(feature = "acme")]
             {
-                let acceptor = dev.listen_tls(&cfg).await.map_err(py_value_err)?;
-                let any = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, cfg.port));
-                let listener = dev.tcp_listen(any).await.map_err(py_value_err)?;
-                let rx = ts_runtime::funnel::serve_tls_listener(acceptor, listener);
+                let rx = dev.listen_tls_streams(&cfg).await.map_err(py_value_err)?;
                 Ok(FunnelListener::new(rx))
             }
             #[cfg(not(feature = "acme"))]
