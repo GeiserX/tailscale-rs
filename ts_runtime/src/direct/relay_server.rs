@@ -139,10 +139,12 @@ pub(super) struct RelayServerController {
 }
 
 impl RelayServerController {
+    /// `running` is told whether the server runs.
     pub(super) fn new(
         port: Option<u16>,
         static_endpoints: Vec<SocketAddr>,
         enable_ipv6: bool,
+        running: watch::Sender<bool>,
     ) -> Self {
         Self {
             port,
@@ -157,14 +159,8 @@ impl RelayServerController {
             #[cfg(test)]
             max_endpoints_per_peer_override: None,
             active: None,
-            running: Default::default(),
+            running,
         }
-    }
-
-    /// Tell `running` whether the server runs, from now on.
-    pub(super) fn reporting_to(mut self, running: watch::Sender<bool>) -> Self {
-        self.running = running;
-        self
     }
 
     fn should_run(&self) -> bool {
@@ -481,7 +477,7 @@ mod tests {
 
     #[tokio::test]
     async fn controller_lifecycle_port_static_endpoints_and_disable_attr() {
-        let mut ctrl = RelayServerController::new(None, Vec::new(), false);
+        let mut ctrl = RelayServerController::new(None, Vec::new(), false, Default::default());
         ctrl.only_static_addr_ports = true;
         ctrl.reconcile().await;
         assert_eq!(ctrl.status().udp_port, None);
@@ -552,7 +548,8 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let mut ctrl = RelayServerController::new(Some(port), Vec::new(), false);
+        let mut ctrl =
+            RelayServerController::new(Some(port), Vec::new(), false, Default::default());
         ctrl.only_static_addr_ports = true;
         ctrl.reconcile().await;
         assert_eq!(ctrl.status().udp_port, Some(port));
@@ -578,7 +575,8 @@ mod tests {
         let occupant = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let port = occupant.local_addr().unwrap().port();
 
-        let mut ctrl = RelayServerController::new(Some(port), Vec::new(), false);
+        let mut ctrl =
+            RelayServerController::new(Some(port), Vec::new(), false, Default::default());
         ctrl.only_static_addr_ports = true;
         ctrl.reconcile().await;
         assert_eq!(
@@ -601,7 +599,8 @@ mod tests {
         let port2 = occupant2.local_addr().unwrap().port();
         let static_ep: SocketAddr = format!("127.0.0.1:{port2}").parse().unwrap();
 
-        let mut ctrl2 = RelayServerController::new(Some(port2), vec![static_ep], false);
+        let mut ctrl2 =
+            RelayServerController::new(Some(port2), vec![static_ep], false, Default::default());
         ctrl2.only_static_addr_ports = true;
         ctrl2.reconcile().await;
         assert_eq!(ctrl2.status().udp_port, None);
@@ -618,7 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn alloc_handler_enforces_peercap_relay_disable_attr_and_sender_membership() {
-        let mut ctrl = RelayServerController::new(Some(0), Vec::new(), false);
+        let mut ctrl = RelayServerController::new(Some(0), Vec::new(), false, Default::default());
         ctrl.only_static_addr_ports = true;
         ctrl.reconcile().await;
         let server_port = ctrl.active.as_ref().unwrap().port_v4();
@@ -1033,7 +1032,7 @@ mod tests {
 
     #[tokio::test]
     async fn alloc_handler_enforces_per_peer_endpoint_limit_by_node_key() {
-        let mut ctrl = RelayServerController::new(Some(0), Vec::new(), false);
+        let mut ctrl = RelayServerController::new(Some(0), Vec::new(), false, Default::default());
         ctrl.max_endpoints_per_peer_override = Some(1);
         ctrl.reconcile().await;
         let server_port = ctrl.active.as_ref().unwrap().port_v4();
@@ -1163,7 +1162,8 @@ mod tests {
         let occupied = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let port = occupied.local_addr().unwrap().port();
 
-        let mut ctrl = RelayServerController::new(Some(port), Vec::new(), false);
+        let mut ctrl =
+            RelayServerController::new(Some(port), Vec::new(), false, Default::default());
         ctrl.reconcile().await;
         assert_eq!(ctrl.bind_warn_count, 1);
 
