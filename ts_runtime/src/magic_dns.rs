@@ -4196,6 +4196,9 @@ mod tests {
         let mut expired = node(11, "expired", &["100.64.0.6/32", "100.64.1.11/32"]);
         expired.expired = true;
         db.upsert(&expired);
+        let mut later = node(12, "later", &["100.64.1.11/32"]);
+        later.expired = true;
+        db.upsert(&later);
         let mut view = view_with_peer();
         view.peers = Some(Arc::new(db));
         view.self_node = Some(node(7, "me", &["100.64.1.7/32", "100.64.1.1/32"]));
@@ -4217,7 +4220,8 @@ mod tests {
             ("100.64.0.9", Some("last.user.ts.net")),
             // An expired peer has the highest ID for `100.64.0.6` above. It keeps what only it has.
             ("100.64.0.11", Some("expired.user.ts.net")),
-            ("100.64.1.11", Some("expired.user.ts.net")),
+            // Of two expired peers, the one with the highest ID.
+            ("100.64.1.11", Some("later.user.ts.net")),
             ("100.64.2.0", None),
             ("100.64.2.1", None),
         ] {
