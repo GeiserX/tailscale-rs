@@ -6429,6 +6429,27 @@ pub(crate) mod tka_tests {
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
         let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
         assert_eq!(who.unwrap().node.id, 2);
+
+        // An expired peer has its address until the settings let another one send from it.
+        let mut expired = node(1, &["100.64.0.9/32"]);
+        expired.expired = true;
+        let mut router = node(2, &["100.64.0.2/32"]);
+        let ranges: [ipnet::IpNet; 2] =
+            ["100.64.0.0/24", "0.0.0.0/0"].map(|range| range.parse().unwrap());
+        router.accepted_routes.extend(ranges);
+        let exit = ts_control::ExitNodeSelector::StableId(router.stable_id.clone());
+        let peers = vec![expired, router];
+        tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+        for (accept_routes, exit_node, named) in [
+            (false, None, Some(1)),
+            (true, None, None),
+            (false, Some(exit), None),
+        ] {
+            tracker.env.accept_routes_rx = watch::channel(accept_routes).1;
+            tracker.env.exit_node_rx = watch::channel(exit_node).1;
+            let who = tracker.whois_opt("100.64.0.9:0".parse().unwrap());
+            assert_eq!(who.map(|w| w.node.id), named, "{accept_routes}");
+        }
     }
 
     /// User id 0 is "no owner" (tagged nodes), never a key into the profile table, as

@@ -832,8 +832,8 @@ impl IndexedField for &str {
 
 /// A tailnet IP resolves to the live row with the highest control node ID among those that claim it.
 /// The tunnel and the source filter give that row the address
-/// ([`peer_routes`](crate::src_filter::peer_routes)), so a lookup (whois) names the peer that sends
-/// from it. An expired row has no tunnel, so it has the address only while no live row claims it.
+/// ([`peer_routes`](crate::src_filter::peer_routes)). WhoIs asks those routes themselves
+/// ([`peer_at`](crate::src_filter::peer_at)). An expired row has no tunnel, so it has the address only while no live row claims it.
 impl IndexedField for IpAddr {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
         let holders = db.index_state.ip_idx.lookup(*self)?.iter();
