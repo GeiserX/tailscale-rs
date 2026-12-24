@@ -261,9 +261,9 @@ mod tests {
     const PRELUDE: &str = r#"
 import asyncio, gc
 
-async def cancelling(count, receive, send):
+async def cancelling(count, receive, send, most=None):
     """Cancel each of `count` calls of `receive` around the moment `send` gives it something.
-    Return all that was received."""
+    Leave at most `most` things unreceived at a time. Return all that was received."""
     got, cancelled = [], 0
     for n in range(count):
         task = asyncio.ensure_future(receive())
@@ -277,6 +277,8 @@ async def cancelling(count, receive, send):
             got.append(await task)
         except asyncio.CancelledError:
             cancelled += 1
+        while most is not None and n + 1 - len(got) > most:
+            got.append(await asyncio.wait_for(receive(), 10))
     assert cancelled > 0, "nothing was cancelled"
     return got
 "#;
@@ -332,7 +334,8 @@ async def main():
     *senders, receiver = udp_sockets()
     async def send(n):
         await senders[n % 2].sendto(receiver.local_addr(), b"%d" % n)
-    got = await cancelling(500, receiver.recvfrom, send)
+    # The socket holds 32 datagrams and drops those that come after them.
+    got = await cancelling(500, receiver.recvfrom, send, 16)
     while len(got) < 500:
         got.append(await asyncio.wait_for(receiver.recvfrom(), 10))
     for i, sender in enumerate(senders):
