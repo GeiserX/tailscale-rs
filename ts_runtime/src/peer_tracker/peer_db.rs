@@ -830,14 +830,24 @@ impl IndexedField for &str {
     }
 }
 
-/// A tailnet IP resolves to the live row with the highest control node ID among those that claim it.
-/// The tunnel and the source filter give that row the address
-/// ([`peer_routes`](crate::src_filter::peer_routes)). WhoIs asks those routes themselves
-/// ([`peer_at`](crate::src_filter::peer_at)). An expired row has no tunnel, so it has the address only while no live row claims it.
+/// A tailnet IP resolves to the row that the tunnel gives it to: of the rows that claim it and have a
+/// route to it ([`peer_routes`](crate::src_filter::peer_routes)), the one with the highest control node
+/// ID. If no such row has a route, a live row comes before an expired one. WhoIs also looks at the
+/// routes of the peers that do not claim the address ([`peer_at`](crate::src_filter::peer_at)).
 impl IndexedField for IpAddr {
     fn lookup(&self, db: &PeerDb) -> Option<PeerId> {
-        let holders = db.index_state.ip_idx.lookup(*self)?.iter();
-        let rows = holders.filter_map(|&id| db.peers.get(&id).map(|n| (!n.expired, n.id, id)));
+        let holders = db.index_state.ip_idx.lookup(*self)?;
+        if let [only] = holders.as_slice() {
+            return Some(*only);
+        }
+        let routed = crate::src_filter::peer_routes(db, false, None);
+        let routed: Vec<_> = routed
+            .filter_map(|(id, route)| route.contains(self).then_some(id))
+            .collect();
+        let rows = holders.iter().filter_map(|&id| {
+            let node = db.peers.get(&id)?;
+            Some((routed.contains(&id), !node.expired, node.id, id))
+        });
         rows.max().map(|(.., id)| id)
     }
 }

@@ -6452,6 +6452,36 @@ pub(crate) mod tka_tests {
         }
     }
 
+    /// Of two live peers with one address, a lookup finds the one the tunnel sends to: a ping or a path
+    /// query for the other one, which has no route, would fail.
+    #[tokio::test]
+    async fn a_shared_address_resolves_to_the_peer_that_has_a_route() {
+        let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
+        let node = |id: u8, reachable: bool| {
+            let mut node = at_addresses(
+                peer_node(&format!("p{id}"), [id; 32], vec![]),
+                &["100.64.0.9/32"],
+            );
+            node.id = id.into();
+            node.disco_key = None;
+            node.derp_region = None;
+            node.is_wireguard_only = reachable;
+            node.accepted_routes = node.addresses.clone();
+            node
+        };
+        for (reachable, found) in [
+            ([true, false], 1),
+            ([false, true], 2),
+            ([true, true], 2),
+            ([false, false], 2),
+        ] {
+            let peers = vec![node(1, reachable[0]), node(2, reachable[1])];
+            tracker.apply_peer_update(&ts_control::PeerUpdate::Full(peers), local_now());
+            let peer = tracker.peer_by_tailnet_ip_opt("100.64.0.9".parse().unwrap());
+            assert_eq!(peer.map(|n| n.id), Some(found), "{reachable:?}");
+        }
+    }
+
     /// User id 0 is "no owner" (tagged nodes), never a key into the profile table, as
     /// `ts_control/src/view.rs:66` and Go's `UserProfiles` builder treat it. A profile control sent
     /// under id 0 must not name a tagged node's owner.
