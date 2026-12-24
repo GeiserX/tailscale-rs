@@ -575,6 +575,11 @@ fn exit_node_and_subnet_routes_are_planned() {
         let err = super::apply_routes(&interface, BOTH, false, &more, &mut own).unwrap_err();
         assert!(!err.to_string().contains("traffic"), "{err}");
         assert!(own.has_exit_routes(&interface, BOTH));
+        // Without the route table nobody knows, and that is all the error says.
+        interface.broken_table.set(true);
+        let err = super::apply_routes(&interface, BOTH, false, &more, &mut own).unwrap_err();
+        assert!(!err.to_string().contains("goes around"), "{err}");
+        assert!(err.to_string().contains("cannot be read"), "{err}");
     }
 
     // Accepted subnets that cover all of IPv4 are no exit node, so nothing goes around a first one
@@ -967,6 +972,8 @@ struct FakeInterface {
     broken: Cell<Option<(IpNet, bool)>>,
     /// Whether the options cannot be set.
     broken_options: Cell<bool>,
+    /// Whether the route table cannot be read.
+    broken_table: Cell<bool>,
 }
 
 impl FakeInterface {
@@ -1036,6 +1043,9 @@ impl Interface for FakeInterface {
     }
 
     fn routes(&self) -> io::Result<Vec<RouteRow>> {
+        if self.broken_table.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(self.routes.borrow().clone())
     }
 
