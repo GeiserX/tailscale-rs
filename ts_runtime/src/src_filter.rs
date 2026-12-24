@@ -116,6 +116,34 @@ pub(crate) fn peer_routes<'a>(
     })
 }
 
+/// The peer that may send from `ip`: the one with the longest route to it.
+fn sender_at(
+    peers: &PeerDb,
+    accept_routes: bool,
+    exit_node: Option<&ts_control::StableNodeId>,
+    ip: std::net::IpAddr,
+) -> Option<PeerId> {
+    // `max_by_key` gives the last of equal ones, which is the one a table keeps.
+    peer_routes(peers, accept_routes, exit_node)
+        .filter(|(_, route)| route.contains(&ip))
+        .max_by_key(|(_, route)| route.prefix_len())
+        .map(|(id, _)| id)
+}
+
+/// The peer that a packet from `ip` comes from, if `ip` is a single address of that peer. With other
+/// settings than the ones here it must be the same peer, or nobody has the address.
+///
+/// This is for what gives a peer rights. The source filter gets a new `accept_routes` or exit node
+/// earlier or later than its readers do, and in between a rule that goes by the settings would name
+/// the wrong peer. Without accepted routes, only routes to a single address count. An exit node has no
+/// longer one, so it cannot change who sends from `ip`.
+pub(crate) fn peer_always_at(peers: &PeerDb, ip: std::net::IpAddr) -> Option<&ts_control::Node> {
+    let id = sender_at(peers, false, None, ip)?;
+    let node = peers.peers().get(&id)?;
+    let has_ip = crate::status::node_ips(node).any(|own| own == ip);
+    (has_ip && sender_at(peers, true, None, ip) == Some(id)).then_some(node)
+}
+
 /// The peer that a packet from `ip` comes from, if `ip` is a single address of that peer.
 ///
 /// [`peer_routes`] decides, as in the source filter: control can name one address in two peers, and
@@ -129,12 +157,8 @@ pub(crate) fn peer_at<'a>(
     ip: std::net::IpAddr,
 ) -> Option<&'a ts_control::Node> {
     let has_ip = |node: &&ts_control::Node| crate::status::node_ips(node).any(|own| own == ip);
-    // `max_by_key` gives the last of equal ones, which is the one a table keeps.
-    let sender = peer_routes(peers, accept_routes, exit_node)
-        .filter(|(_, route)| route.contains(&ip))
-        .max_by_key(|(_, route)| route.prefix_len());
-    match sender {
-        Some((id, _)) => peers.peers().get(&id).filter(has_ip),
+    match sender_at(peers, accept_routes, exit_node, ip) {
+        Some(id) => peers.peers().get(&id).filter(has_ip),
         None => {
             let named = peers.peers().values().filter(has_ip);
             named.max_by_key(|node| (!node.expired, node.id))

@@ -722,17 +722,12 @@ fn resolve_source_node(view: &DnsView, ip: std::net::IpAddr) -> Option<&ts_contr
 }
 
 /// [`resolve_source_node`] without self: the peer whose packets come from `ip`
-/// ([`peer_at`](crate::src_filter::peer_at)).
+/// ([`peer_always_at`](crate::src_filter::peer_always_at)).
 pub(crate) fn resolve_source_peer(
     view: &DnsView,
     ip: std::net::IpAddr,
 ) -> Option<&ts_control::Node> {
-    crate::src_filter::peer_at(
-        view.peers.as_ref()?,
-        view.accept_routes,
-        view.exit_node_id.as_ref(),
-        ip.to_canonical(),
-    )
+    crate::src_filter::peer_always_at(view.peers.as_ref()?, ip.to_canonical())
 }
 
 /// Whether `peer` is an untagged node owned by the same user as this untagged node — Go
@@ -1675,6 +1670,16 @@ pub(crate) mod tests {
 
     /// A `DnsView` whose self node holds (or not) the file-sharing node cap (owned by user 10),
     /// and a peer DB with the given peer IPs present (also owned by user 10, untagged).
+    /// `peer` with the tunnel that a peer has as control sends it: one can reach it, and it has routes
+    /// to its own addresses. A test that sets one of them gets the peer as it is.
+    pub(crate) fn reachable(mut peer: ts_control::Node) -> ts_control::Node {
+        if peer.accepted_routes.is_empty() && !peer.is_wireguard_only {
+            peer.derp_region = Some(ts_derp::RegionId(core::num::NonZeroU32::MIN));
+            peer.accepted_routes = crate::status::node_ips(&peer).map(Into::into).collect();
+        }
+        peer
+    }
+
     fn view_with(node_has_cap: bool, peer_ips: &[Ipv4Addr]) -> DnsView {
         use crate::peer_tracker::PeerDb;
 
@@ -1690,7 +1695,8 @@ pub(crate) mod tests {
         for (i, ip) in peer_ips.iter().enumerate() {
             let mut peer = node_at(&format!("peer{i}"), &ip.to_string());
             peer.user_id = 10;
-            db.upsert(&peer);
+            peer.node_key = [i as u8 + 1; 32].into();
+            db.upsert(&reachable(peer));
         }
 
         DnsView {
@@ -1708,7 +1714,7 @@ pub(crate) mod tests {
 
         let mut db = PeerDb::default();
         for peer in peers {
-            db.upsert(peer);
+            db.upsert(&reachable(peer.clone()));
         }
         DnsView {
             self_node: Some(self_node),
@@ -2505,6 +2511,7 @@ pub(crate) mod tests {
         peer_a_node.user_id = 10;
         let mut peer_b_node = node_at("peerB", "100.64.0.10");
         peer_b_node.id = 3;
+        peer_b_node.node_key = [3; 32].into();
         peer_b_node.user_id = 10;
         let view = view_with_nodes(self_node, &[peer_a_node, peer_b_node]);
         let (_view_tx, view_rx) = watch::channel(Arc::new(view));
@@ -2828,13 +2835,24 @@ pub(crate) mod tests {
         assert_eq!(gate_ingress(&v, &ingress, from), GateDecision::Allow);
     }
 
-    /// The PeerAPI means the peer whose packets the source filter takes from an address, or nobody. By
-    /// another rule one peer would get what another may do.
-    #[test]
-    fn the_source_of_a_request_is_the_peer_the_tunnel_takes_it_from() {
+    /// The peer that the tunnel sends to at `ip`, and takes packets from.
+    fn sender_at(v: &DnsView, accept_routes: bool, exit: Option<&str>, ip: IpAddr) -> Option<i64> {
         use ts_bart::RoutingTable;
         use ts_overlay_router::outbound::RouteAction as OutboundRouteAction;
 
+        let peers = v.peers.as_ref().unwrap();
+        let exit = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
+        let (routes, _) = crate::route_updater::overlay_routes(peers, accept_routes, exit.as_ref());
+        routes.lookup(ip).map(|route| match route {
+            OutboundRouteAction::Wireguard(id) => peers.peers()[id].id,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    /// The PeerAPI means the peer whose packets the source filter takes from an address, or nobody. By
+    /// another rule one peer would get what another may do. WhoIs also names a peer that cannot send.
+    #[test]
+    fn the_source_of_a_request_is_the_peer_the_tunnel_takes_it_from() {
         const SHARED: &str = "100.64.0.9";
         let node = |id: i64, first: &str| {
             let mut node = node_at(&format!("n{id}"), first);
@@ -2862,7 +2880,7 @@ pub(crate) mod tests {
             n.addresses.push("100.64.0.1/32".parse().unwrap());
             n.accepted_routes = ranges.into();
         };
-        // The peers, whose packets the tunnel takes, and who that is for the PeerAPI.
+        // The peers, whose packets the tunnel takes, and who that is for WhoIs.
         let cases = [
             (
                 "the highest ID",
@@ -2930,34 +2948,114 @@ pub(crate) mod tests {
                 None,
             ),
             (
+                "a shorter route of the highest ID",
+                vec![one.clone(), with(node(2, "100.64.0.2"), covers)],
+                Some(1),
+                Some(1),
+            ),
+            (
                 "nobody can send",
                 vec![with(one.clone(), |n| n.expired = true)],
                 None,
                 Some(1),
             ),
+            (
+                "nobody can send, one is live",
+                vec![
+                    with(one.clone(), |n| n.is_wireguard_only = false),
+                    with(two.clone(), |n| n.expired = true),
+                ],
+                None,
+                Some(1),
+            ),
+            (
+                "nobody can send, all are expired",
+                vec![
+                    with(one.clone(), |n| n.expired = true),
+                    with(two.clone(), |n| n.expired = true),
+                ],
+                None,
+                Some(2),
+            ),
         ];
         let shared: IpAddr = SHARED.parse().unwrap();
         for (case, mut nodes, sender, named) in cases {
             for (accept_routes, exit) in [(true, None), (false, Some("n2"))] {
-                let exit = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
+                let exit_id = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
                 // Each database has an order of its own.
                 for _ in 0..8 {
                     nodes.rotate_left(1);
-                    let mut v = view_with_nodes(node_at("self", "100.64.0.1"), &nodes);
-                    v.accept_routes = accept_routes;
-                    v.exit_node_id = exit.clone();
-                    let peers = v.peers.as_ref().unwrap();
-                    let (routes, _) =
-                        crate::route_updater::overlay_routes(peers, accept_routes, exit.as_ref());
-                    let taken_from = routes.lookup(shared).map(|route| match route {
-                        OutboundRouteAction::Wireguard(id) => peers.peers()[id].id,
-                        other => panic!("{case}: {other:?}"),
-                    });
-                    assert_eq!(taken_from, sender, "{case}");
+                    let v = view_with_nodes(node_at("self", "100.64.0.1"), &nodes);
+                    assert_eq!(sender_at(&v, accept_routes, exit, shared), sender, "{case}");
                     let got = resolve_source_peer(&v, shared).map(|peer| peer.id);
-                    assert_eq!(got, named, "{case}");
+                    assert_eq!(got, sender.filter(|_| sender == named), "{case}");
+                    let peers = v.peers.as_ref().unwrap();
+                    let exit = exit_id.as_ref();
+                    let got = crate::src_filter::peer_at(peers, accept_routes, exit, shared);
+                    assert_eq!(got.map(|peer| peer.id), named, "{case}");
                 }
             }
+        }
+    }
+
+    /// The source filter can still have the settings from before a change, or already those from after
+    /// it. A peer gets rights at an address only if no setting gives the address to another one.
+    #[test]
+    fn no_setting_gives_a_peer_the_rights_of_another() {
+        let owned = "192.0.2.9/32";
+        let tailnet = "100.64.0.9/32";
+        let node = |id: i64, own: &str, routes: &[&str]| {
+            let mut node = node_at(&format!("n{id}"), &format!("100.64.0.{id}"));
+            node.id = id;
+            node.node_key = [id as u8; 32].into();
+            node.is_wireguard_only = true;
+            node.addresses = vec![own.parse().unwrap()];
+            node.accepted_routes = routes.iter().map(|route| route.parse().unwrap()).collect();
+            node
+        };
+        // Outside the tailnet range, an address of control's own choice, the first one of its peer.
+        let first = |id: i64| {
+            let mut node = node(id, owned, &[owned]);
+            node.tailnet_address.ipv4 = owned.parse().unwrap();
+            node
+        };
+        let (router, exit) = ([owned], ["0.0.0.0/0", "192.0.2.0/24"]);
+        let cases = [
+            (
+                "a subnet route to it",
+                first(1),
+                node(2, tailnet, &router),
+                None,
+            ),
+            (
+                "its peer has the highest ID",
+                first(3),
+                node(2, tailnet, &router),
+                Some(3),
+            ),
+            ("shorter routes", first(1), node(2, tailnet, &exit), Some(1)),
+            // Only accepted routes give this address to its peer.
+            (
+                "a further address",
+                node(3, owned, &[owned]),
+                node(2, tailnet, &exit),
+                None,
+            ),
+        ];
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
+        for (case, owner, other, expected) in cases {
+            let v = view_with_nodes(node_at("self", "100.64.0.1"), &[owner, other]);
+            let got = resolve_source_peer(&v, ip).map(|peer| peer.id);
+            assert_eq!(got, expected, "{case}");
+            let settings = [
+                (false, None),
+                (true, None),
+                (false, Some("n2")),
+                (true, Some("n2")),
+            ];
+            let senders = settings.map(|(accept, exit)| sender_at(&v, accept, exit, ip));
+            let always = senders.iter().all(|sender| *sender == senders[0]);
+            assert_eq!(always, expected.is_some(), "{case}: {senders:?}");
         }
     }
 

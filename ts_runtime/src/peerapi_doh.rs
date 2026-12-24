@@ -991,6 +991,7 @@ mod tests {
     use netstack::CreateSocket as _;
 
     use super::*;
+    use crate::peerapi::tests::reachable;
 
     #[test]
     fn find_header_end_locates_terminator() {
@@ -1461,7 +1462,7 @@ mod tests {
             .insert("dns-subdomain-resolve".to_string(), vec![]);
 
         let mut db = PeerDb::default();
-        db.upsert(&node);
+        db.upsert(&reachable(node));
         let mut v = view(&[]);
         v.peers = Some(Arc::new(db));
 
@@ -1587,7 +1588,11 @@ mod tests {
     /// name is a genuine `Forward` and a refusal can only have come from the gate.
     fn view_with_peer() -> DnsView {
         let mut db = crate::peer_tracker::PeerDb::default();
-        db.upsert(&peer_node("host", "100.64.0.1/32", "fd7a::1/128"));
+        db.upsert(&reachable(peer_node(
+            "host",
+            "100.64.0.1/32",
+            "fd7a::1/128",
+        )));
         let mut v = view(&[]);
         v.peers = Some(Arc::new(db));
         v
@@ -1602,7 +1607,7 @@ mod tests {
             let mut peer = peer_node("host", "100.64.0.1/32", "fd7a::1/128");
             peer.unsigned_peer_api_only = marked;
             let mut db = crate::peer_tracker::PeerDb::default();
-            db.upsert(&peer);
+            db.upsert(&reachable(peer.clone()));
             let mut v = view(&[]);
             v.peers = Some(Arc::new(db));
             let src = "100.64.0.1".parse().unwrap();
@@ -1713,7 +1718,7 @@ mod tests {
             peer.addresses.push(further.parse().unwrap());
         }
         let mut db = crate::peer_tracker::PeerDb::default();
-        db.upsert(&peer);
+        db.upsert(&reachable(peer.clone()));
         let mut v = view_with_peer();
         v.peers = Some(Arc::new(db));
         let any = filter_of(vec![tcp_rule("0.0.0.0/0", "0.0.0.0/0", 0..=u16::MAX)]);
