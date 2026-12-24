@@ -28,8 +28,9 @@ impl kameo::Actor for SourceFilterUpdater {
     }
 }
 
+/// A source filter, and the [snapshot](PeerDb::snapshot) of the peers it is for.
 #[derive(Clone)]
-pub struct SourceFilterState(pub Arc<Table<PeerId>>);
+pub struct SourceFilterState(pub Arc<Table<PeerId>>, pub u64);
 
 impl Message<Arc<PeerState>> for SourceFilterUpdater {
     type Reply = ();
@@ -63,11 +64,8 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
 
         tracing::trace!(updated_source_filter = ?src_filter);
 
-        if let Err(e) = self
-            .env
-            .publish(SourceFilterState(Arc::new(src_filter)))
-            .await
-        {
+        let state = SourceFilterState(Arc::new(src_filter), state_update.peers.snapshot());
+        if let Err(e) = self.env.publish(state).await {
             tracing::error!(error = %e, "publishing source filter state");
         }
     }

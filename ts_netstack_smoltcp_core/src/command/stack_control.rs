@@ -1,6 +1,6 @@
 //! Commands that mutate network stack configuration.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::net::IpAddr;
 
 use crate::command;
@@ -49,13 +49,15 @@ pub enum Command {
         enabled: bool,
     },
 
-    /// Abort every TCP connection between a local port and a remote address.
+    /// Abort every TCP connection between a local port and one of the remote addresses, also one that
+    /// was not accepted yet.
     ///
     /// What is still in their buffers is dropped, also in those of a connection whose stream was
-    /// closed already. The remote gets a reset.
+    /// closed already. The remote gets a reset. All of the sockets are looked at once, however many
+    /// addresses there are.
     AbortTcp {
-        /// The remote address of the connections.
-        remote: IpAddr,
+        /// The remote addresses of the connections.
+        remotes: BTreeSet<IpAddr>,
         /// Their local port.
         local_port: u16,
     },

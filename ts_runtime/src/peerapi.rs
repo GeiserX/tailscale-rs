@@ -155,6 +155,7 @@ impl Server {
             env.funnel_ingress.clone(),
             self.app_connector,
             env.peerapi_only_sources.clone(),
+            env.source_filter_of.subscribe(),
         );
         let actor = actor.downgrade();
         let shutdown = env.shutdown.clone();
@@ -208,7 +209,8 @@ async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
 /// (fail-closed).
 ///
 /// `channel` is the netstack of `listener`. When an address goes to another peer, the server aborts the
-/// connections from it there ([`Callers`]).
+/// connections from it there ([`Callers`]). `source_filter_of` is
+/// [`Env::source_filter_of`](crate::env::Env::source_filter_of).
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     channel: Channel,
@@ -223,6 +225,7 @@ async fn serve(
     funnel_ingress: FunnelIngressSlot,
     app_connector: Option<Arc<crate::app_connector::AppConnector>>,
     peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
+    source_filter_of: watch::Receiver<u64>,
 ) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
@@ -241,7 +244,13 @@ async fn serve(
     });
     let callers = Callers::new(view_rx.borrow_and_update().clone());
     let port = listener.local_addr().port();
-    with_server.spawn(abort_moved(callers.clone(), view_rx.clone(), channel, port));
+    let abort = async move |remotes| channel.abort_tcp(remotes, port).await;
+    with_server.spawn(abort_moved(
+        callers.clone(),
+        view_rx.clone(),
+        source_filter_of,
+        abort,
+    ));
 
     loop {
         let stream = match listener.accept().await {
@@ -305,7 +314,8 @@ async fn serve(
 /// An answer is for the peer that had the address when it was written. It can wait in the send buffer
 /// long after its request ended. If the address goes to another peer meanwhile, that one would get it.
 /// And a request from before would get the rights of that peer. So when an address goes to another
-/// peer, its requests end, and its connections are aborted.
+/// peer, its requests end, and its connections are aborted. That is also so when nobody had it before:
+/// a connection can be set up then and accepted only when a peer has the address.
 ///
 /// Only for the view here does [`abort_moved`] compare the owners with those of the next view. So a
 /// request gets in only if the newest view gives the address to the same node as this one.
@@ -317,7 +327,8 @@ struct Known {
     view: Arc<DnsView>,
     /// The [`owners`] in `view`.
     owners: HashMap<IpAddr, Owner>,
-    /// The addresses that went to another peer, and whose connections are not aborted yet.
+    /// The addresses that went to another peer, and from which the earlier one can still have a
+    /// connection.
     aborting: HashSet<IpAddr>,
     /// The requests in progress, each with its address.
     requests: HashMap<u64, (IpAddr, AbortHandle)>,
@@ -438,7 +449,7 @@ impl Callers {
         Some((call, registration))
     }
 
-    /// Go on to `view`. Gives the addresses that went from their peer to another one, or to nobody. Their
+    /// Go on to `view`. Gives the addresses that went to another peer, or from or to nobody. Their
     /// requests end here, and no new one comes in until [`aborted`](Self::aborted).
     fn moved(&self, view: Arc<DnsView>) -> Vec<IpAddr> {
         let before = self.lock().view.clone();
@@ -450,8 +461,11 @@ impl Callers {
         let mut known = self.lock();
         let was = std::mem::replace(&mut known.owners, now);
         known.view = view;
-        let lost = |(ip, was): &(IpAddr, Owner)| was.lost_to(known.owners.get(ip));
-        let moved: Vec<_> = was.into_iter().filter(lost).map(|(ip, _)| ip).collect();
+        let lost = was
+            .iter()
+            .filter(|(ip, was)| was.lost_to(known.owners.get(ip)));
+        let gained = known.owners.keys().filter(|ip| !was.contains_key(ip));
+        let moved: Vec<_> = lost.map(|(ip, _)| ip).chain(gained).copied().collect();
         known.aborting.extend(&moved);
         for (ip, request) in known.requests.values() {
             if known.aborting.contains(ip) {
@@ -461,9 +475,12 @@ impl Callers {
         moved
     }
 
-    /// The connections from `ip` are aborted.
-    fn aborted(&self, ip: IpAddr) {
-        self.lock().aborting.remove(&ip);
+    /// The connections that an earlier peer had from `ips` are aborted, and it cannot make new ones.
+    fn aborted(&self, ips: &[IpAddr]) {
+        let mut known = self.lock();
+        for ip in ips {
+            known.aborting.remove(ip);
+        }
     }
 }
 
@@ -486,27 +503,52 @@ impl Drop for Call {
     }
 }
 
-/// Abort the connections to `port` from each address that goes to another peer. That drops what is
-/// still in their buffers.
+/// Abort the connections from the addresses that go to another peer, with one call of `abort` for all
+/// addresses of a view: the first network map alone can bring thousands. The abort drops what is still
+/// in the buffers of the connections.
 ///
-/// The tunnel can send to the new peer a moment before the view here names it.
+/// The source filter of the dataplane can be behind the view. Until it has the same peers, the earlier
+/// peer can still set up a connection. So requests from these addresses get in only then, after one
+/// more abort.
+///
+/// The tunnel can also be ahead of the view, and then it sends to the new peer before the abort. In TUN
+/// mode, the actor that updates the view also runs the commands for the routes and the DNS of the host.
+/// They have no time limit, and the next view waits for them.
 async fn abort_moved(
     callers: Callers,
     mut view_rx: watch::Receiver<Arc<DnsView>>,
-    channel: Channel,
-    port: u16,
+    mut source_filter_of: watch::Receiver<u64>,
+    abort: impl AsyncFn(Vec<IpAddr>) -> Result<(), netstack::netcore::Error>,
 ) {
     while view_rx.changed().await.is_ok() {
         let view = view_rx.borrow_and_update().clone();
-        for ip in callers.moved(view) {
-            tracing::debug!(%ip, "peerapi: the address has another peer now, aborting its connections");
-            if let Err(error) = channel.abort_tcp(ip, port).await {
-                // The netstack is gone, and the listener with it.
-                tracing::warn!(%error, "peerapi: cannot abort the connections of an address");
+        let snapshot = view.peers.as_ref().map_or(0, |peers| peers.snapshot());
+        let moved = callers.moved(view);
+        if moved.is_empty() {
+            continue;
+        }
+        tracing::debug!(
+            addresses = moved.len(),
+            "peerapi: aborting the connections of addresses with another peer"
+        );
+        let behind = *source_filter_of.borrow() < snapshot;
+        let mut done = abort(moved.clone()).await;
+        if behind && done.is_ok() {
+            if source_filter_of
+                .wait_for(|of| *of >= snapshot)
+                .await
+                .is_err()
+            {
                 return;
             }
-            callers.aborted(ip);
+            done = abort(moved.clone()).await;
         }
+        if let Err(error) = done {
+            // The netstack is gone, and the listener with it.
+            tracing::warn!(%error, "peerapi: cannot abort the connections of moved addresses");
+            return;
+        }
+        callers.aborted(&moved);
     }
 }
 
@@ -3447,6 +3489,7 @@ pub(crate) mod tests {
             slot,
             None,
             sources.clone(),
+            watch::channel(0).1,
         ));
 
         let connect = async |port| {
@@ -3608,6 +3651,7 @@ pub(crate) mod tests {
                 FunnelIngressSlot::default(),
                 None,
                 Default::default(),
+                watch::channel(0).1,
             ));
 
             let all = async {
@@ -3673,7 +3717,7 @@ pub(crate) mod tests {
             (outside, a, false),
             (outside, outside, false),
             (outside, b, true),
-            (None, a, false),
+            (None, a, true),
             (None, None, false),
         ] {
             let case = format!("{was:?} {now:?}");
@@ -3707,7 +3751,7 @@ pub(crate) mod tests {
             assert_eq!(seen.is_some(), was.is_some() && !lost, "{case}");
             assert!(seen.is_none_or(|seen| Arc::ptr_eq(&seen, &next)), "{case}");
             assert_eq!(callers.enter(ip, &live).is_none(), lost, "{case}");
-            callers.aborted(ip);
+            callers.aborted(&[ip]);
             let (new, _registration) = callers.enter(ip, &live).unwrap();
             assert_eq!(new.view(&live).is_some(), now.is_some(), "{case}");
             assert_eq!(call.view(&live).is_some(), was.is_some() && !lost, "{case}");
@@ -3729,7 +3773,7 @@ pub(crate) mod tests {
             let me_changed = Arc::make_mut(&mut changed).self_node.as_mut().unwrap();
             me_changed.unsigned_peer_api_only = outside;
             assert_eq!(callers.moved(changed.clone()).contains(&me), lost);
-            callers.aborted(me);
+            callers.aborted(&[me]);
         }
         let node = node_at("n4", "100.64.0.1");
         newest.send_replace(Arc::new(view_with_nodes(
@@ -3738,6 +3782,156 @@ pub(crate) mod tests {
         )));
         assert!(callers.moved(live.borrow().clone()).contains(&me));
         assert!(own.view(&live).is_none());
+    }
+
+    /// Peers `n<id>` at the addresses `100.64.<id / 256>.<id % 256>`, from the snapshot with that number.
+    fn peers_in(snapshot: u64, ids: impl IntoIterator<Item = i64>) -> Arc<DnsView> {
+        let peers = ids.into_iter().map(|id| {
+            let ip = format!("100.64.{}.{}", id / 256, id % 256);
+            let mut peer = node_at(&format!("n{id}"), &ip);
+            peer.id = id;
+            peer.addresses.truncate(1);
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&id.to_be_bytes());
+            peer.node_key = key.into();
+            peer
+        });
+        let peers: Vec<_> = peers.collect();
+        let mut view = view_with_nodes(node_at("self", "100.64.200.1"), &peers);
+        view.peers = view
+            .peers
+            .map(|peers| Arc::new(peers.as_snapshot(snapshot)));
+        Arc::new(view)
+    }
+
+    /// However many addresses a view changes, there is one abort with all of them.
+    #[tokio::test]
+    async fn one_view_with_many_moved_addresses_is_one_abort() {
+        let (view_tx, view_rx) = watch::channel(peers_in(0, 1000..1200));
+        let callers = Callers::new(view_rx.borrow().clone());
+        let (aborts, mut aborted) = tokio::sync::mpsc::unbounded_channel();
+        let abort = async |ips: Vec<IpAddr>| {
+            aborts.send(ips).unwrap();
+            Ok(())
+        };
+        let run = abort_moved(callers.clone(), view_rx, watch::channel(0).1, abort);
+        let check = async {
+            // 100 peers go, 300 come, and 100 stay.
+            view_tx.send_replace(peers_in(0, 1100..1500));
+            let mut ips = aborted.recv().await.unwrap();
+            ips.sort();
+            ips.dedup();
+            assert_eq!(ips.len(), 400);
+            while !callers.lock().aborting.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(aborted.try_recv().is_err(), "one abort for all");
+            // The end of the updates ends the task.
+            drop(view_tx);
+        };
+        timeout(Duration::from_secs(20), async { tokio::join!(run, check) })
+            .await
+            .unwrap();
+    }
+
+    /// The view can name the new peer of an address before the source filter of the dataplane does.
+    /// Until then the earlier peer can still set up a connection. It is not let in, and aborted.
+    #[tokio::test]
+    async fn an_address_waits_until_the_source_filter_has_its_new_peer() {
+        let ip = src("100.64.0.9").ip();
+        for (applied, waits) in [(6, true), (7, false), (8, false)] {
+            let (view_tx, view_rx) = watch::channel(peers_in(6, []));
+            let (filter_tx, filter_rx) = watch::channel(applied);
+            let callers = Callers::new(view_rx.borrow().clone());
+            let (aborts, mut aborted) = tokio::sync::mpsc::unbounded_channel();
+            let abort = async |ips: Vec<IpAddr>| {
+                aborts.send(ips).unwrap();
+                Ok(())
+            };
+            let run = abort_moved(callers.clone(), view_rx.clone(), filter_rx, abort);
+            let check = async {
+                view_tx.send_replace(peers_in(7, [9]));
+                assert_eq!(aborted.recv().await.unwrap(), [ip]);
+                if waits {
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(
+                        callers.enter(ip, &view_rx).is_none(),
+                        "the filter is behind"
+                    );
+                    assert!(aborted.try_recv().is_err());
+                    filter_tx.send_replace(7);
+                    let again = aborted.recv().await.unwrap();
+                    assert!(again.contains(&ip), "what came in meanwhile");
+                }
+                while !callers.lock().aborting.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(aborted.try_recv().is_err());
+                let (call, _registration) = callers.enter(ip, &view_rx).unwrap();
+                assert!(call.view(&view_rx).is_some());
+                drop(view_tx);
+            };
+            timeout(Duration::from_secs(20), async { tokio::join!(run, check) })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Nobody has the address when a connection is set up from it. Then a peer gets the address, and
+    /// only then does the server accept. It must not take that connection for one of the peer. This is
+    /// about a connection set up before the change and accepted after it. One that is accepted while
+    /// nobody has the address stays unknown, and gets `403`.
+    #[tokio::test]
+    async fn a_connection_set_up_before_its_address_has_a_peer_is_not_accepted_after() {
+        use netstack::HasChannel;
+
+        let (node, address) = (src("100.64.200.1").ip(), src("100.64.0.9").ip());
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([address]).await.unwrap();
+        let listener = bind(&srv, 8080).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(peers_in(0, []));
+        let callers = Callers::new(view_rx.borrow().clone());
+        let abort = async move |ips| srv.abort_tcp(ips, 8080).await;
+        let filter_rx = watch::channel(0).1;
+        tasks.spawn(abort_moved(
+            callers.clone(),
+            view_rx.clone(),
+            filter_rx,
+            abort,
+        ));
+
+        let all = async {
+            let connect = async |port| {
+                let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                cli.tcp_connect(from, to).await.unwrap()
+            };
+            let mut before = connect(40000).await;
+            before.write_all(b"PUT").await.unwrap();
+            view_tx.send_replace(peers_in(0, [9]));
+            let end = before.read(&mut [0; 1]).await;
+            assert!(matches!(end, Err(_) | Ok(0)), "the connection is aborted");
+            while !callers.lock().aborting.is_empty() {
+                tokio::task::yield_now().await;
+            }
+
+            let _after = connect(40001).await;
+            let accepted = listener.accept().await.unwrap();
+            assert_eq!(accepted.remote_addr().port(), 40001);
+            let (call, _registration) = callers.enter(address, &view_rx).unwrap();
+            assert!(call.view(&view_rx).is_some());
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
     }
 
     /// The server lets the addresses be forgotten, but none before a request of that peer has timed
@@ -3768,6 +3962,7 @@ pub(crate) mod tests {
             FunnelIngressSlot::default(),
             None,
             sources.clone(),
+            watch::channel(0).1,
         ));
         let (asleep, peer) = (src("100.64.0.8").ip(), src("100.64.0.9").ip());
         tokio::time::sleep(Duration::from_secs(1)).await;

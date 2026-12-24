@@ -79,6 +79,8 @@ pub struct PeerDb {
     next_id: u32,
     /// How many upserts changed a stored node or its inactive disco key.
     changes: u64,
+    /// See [`snapshot`](Self::snapshot).
+    snapshot: u64,
 }
 
 impl Debug for PeerDb {
@@ -223,6 +225,20 @@ impl PeerDb {
     /// whether one did.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// The number of the [`PeerState`](super::PeerState) that these peers are from: a later one has a
+    /// higher number. 0 in the db of the tracker itself.
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.snapshot
+    }
+
+    /// These peers as the snapshot with that number.
+    pub(crate) fn as_snapshot(&self, snapshot: u64) -> Self {
+        Self {
+            snapshot,
+            ..self.clone()
+        }
     }
 
     /// Upsert a row as control sent it: `new.node_key` is the key control sent.

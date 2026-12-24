@@ -360,7 +360,8 @@ impl Netstack {
     ///   — per iter48 a half-closed socket's receive side may still be open, so it is not orphaned),
     /// - rx-empty (`!can_recv()`): a timeout-`Closed` socket can still hold unread RX the consumer
     ///   is entitled to read; reaping it would silently lose that data, so gate on an empty buffer,
-    /// - not already in `pending_tcp_closes` (the first pass owns those), and
+    /// - not already in `pending_tcp_closes` (the first pass owns those),
+    /// - not aborted by `AbortTcp`: its stream can be open, and closes it ([`SocketEntry::aborted`]), and
     /// - not referenced by any listener (a listener's current/half-open/accept-queue sockets are
     ///   netstack-owned, not consumer-owned — reaping one would desync the listener).
     fn reap_orphaned_closed_tcp(&mut self) {
@@ -381,7 +382,7 @@ impl Netstack {
             .iter()
             .filter_map(|(&h, entry)| {
                 self.metrics.record(crate::Metric::OrphanSocketVisits, 1);
-                if entry.kind != crate::SocketKind::Tcp {
+                if entry.kind != crate::SocketKind::Tcp || entry.aborted {
                     return None;
                 }
                 let t = self.socket_set.get::<tcp::Socket>(h);
