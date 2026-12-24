@@ -258,7 +258,9 @@ pub enum HostNetError {
 
 impl HostNetError {
     /// The error of an apply that left an IP family to go around the exit node, for `reason`. It says
-    /// so also when the apply had another error with the routes in place, which is worth a retry.
+    /// so also when the apply had another error with the routes in place, which is worth a retry. A
+    /// refused route stays a [`Route`](Self::Route) error that names both, because the exit routes from
+    /// before can still be in use.
     #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn partial_family(
         result: Result<(), HostNetError>,
@@ -277,6 +279,7 @@ impl HostNetError {
                 retry: true,
                 ipv4,
             },
+            Err(Self::Route(e)) => Self::Route(format!("{e}; also, {reason}")),
             Err(e) => e,
         }
     }
