@@ -7287,9 +7287,13 @@ mod tests {
         let rt = runtime.clone();
         let select = tokio::spawn(async move { rt.set_exit_node(Some(selector)).await });
         // The call has begun. Its request waits behind the link change.
-        while runtime.exit_node_lock.try_lock().is_ok() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.exit_node_lock.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call holds the lock");
         assert_eq!(runtime.exit_node(), None);
         release_tx.send(()).unwrap();
         let err = select.await.unwrap().unwrap_err();
