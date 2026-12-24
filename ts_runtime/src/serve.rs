@@ -56,7 +56,7 @@ use netstack::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use ts_control::{ServeState, ServeTarget, tls::TlsAcceptor};
@@ -129,6 +129,8 @@ struct Running {
     stop: oneshot::Sender<()>,
     /// Ends when the listeners are closed.
     task: tokio::task::JoinHandle<()>,
+    /// Its sender is dropped when the listeners of all earlier configs are closed.
+    earlier_closed: watch::Receiver<()>,
 }
 
 /// Owns the stored Serve config and the live per-port accept loops (`tsnet` serving runtime).
@@ -207,16 +209,18 @@ impl ServeManager {
             proxy_map: self.proxy_map.clone(),
         };
         let (stop, stopped) = oneshot::channel();
+        let (earlier_open, earlier_closed) = watch::channel(());
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.state = state;
         let old = inner.running.take();
         let task = tokio::spawn(async move {
-            if let Some(Running { stop, task }) = old {
+            if let Some(Running { stop, task, .. }) = old {
                 drop(stop);
                 // An error means that the task is gone, and its listeners with it.
                 let _ended = task.await;
             }
+            drop(earlier_open);
             // Bind here, where nothing cancels it: a cancelled bind can leave its port taken.
             let mut loops = JoinSet::new();
             for (port, rp) in resolved {
@@ -242,10 +246,27 @@ impl ServeManager {
             let _stopped = stopped.await;
             loops.shutdown().await;
         });
-        inner.running = Some(Running { stop, task });
+        inner.running = Some(Running {
+            stop,
+            task,
+            earlier_closed,
+        });
         drop(inner);
 
         accept_rx
+    }
+
+    /// Wait until the listeners of every config before the stored one are closed. Await this before
+    /// you bind a port that the stored config does not have.
+    pub fn earlier_closed(&self) -> impl Future<Output = ()> + Send + use<> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let earlier = inner.running.as_ref().map(|r| r.earlier_closed.clone());
+        async move {
+            if let Some(mut earlier) = earlier {
+                // The sender is only ever dropped.
+                earlier.changed().await.ok();
+            }
+        }
     }
 }
 
