@@ -23,7 +23,7 @@ unset CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS RUSTFLAGS
 
 set -x
 
-cargo check  --target "${TARGET}" --keep-going --workspace --all-targets
+# Clippy type-checks too, so there is no separate `cargo check`.
 cargo clippy --target "${TARGET}" --keep-going --workspace --all-targets --no-deps -- -D warnings -A missing_docs
 # TUN mode and the link monitor are not default features.
 cargo clippy --target "${TARGET}" --keep-going -p geiserx_ts_runtime --features tun,network-monitor --all-targets --no-deps -- -D warnings -A missing_docs
