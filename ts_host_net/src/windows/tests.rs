@@ -504,6 +504,29 @@ fn exit_node_and_subnet_routes_are_planned() {
     assert_eq!(interface_lost_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
     assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
 
+    // A refused subnet leaves the exit routes in use, so the error must still name the IPv6 bypass.
+    let with_subnet = HostRoutes {
+        self_v6: None,
+        ..host_routes(&["0.0.0.0/0", "192.0.2.0/24"], &["::/0"])
+    };
+    let refused = net("192.0.2.0/24");
+    interface_lost_v6.broken.set(Some((refused, true)));
+    let err = super::apply_routes(
+        &interface_lost_v6,
+        no_v6,
+        true,
+        &with_subnet,
+        &mut own_lost_v6,
+    )
+    .unwrap_err();
+    interface_lost_v6.broken.set(None);
+    assert!(matches!(err, HostNetError::Route(_)), "{err:?}");
+    assert!(err.should_retry() && !err.routes_in_place());
+    for part in ["192.0.2.0/24", "TCP/IPv6"] {
+        assert!(err.to_string().contains(part), "{part}: {err}");
+    }
+    assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
+
     // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
     // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes
     // with PartialFamily rather than dropping the whole tailnet.

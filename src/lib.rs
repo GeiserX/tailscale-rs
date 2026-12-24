@@ -1939,8 +1939,8 @@ impl Device {
     /// and the outbound route + inbound source filter are recomputed at once. A selector for a peer
     /// not yet in the netmap simply takes effect once that peer appears.
     ///
-    /// Only NEW flows use the changed exit; in-flight connections are not torn down and continue
-    /// egressing via the previously-selected exit until they close.
+    /// The packets of open connections go to the new exit node too. It does not know these connections,
+    /// so expect them to break.
     ///
     /// # Errors
     ///
