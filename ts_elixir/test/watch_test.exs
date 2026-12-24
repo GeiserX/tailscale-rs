@@ -72,7 +72,7 @@ defmodule Tailscale.WatchTest do
   test "peerapi_port is an option" do
     {_, url} = silent_control()
 
-    for value <- [0, 41641] do
+    for value <- [0, 41_641] do
       assert {:ok, _} = Tailscale.connect(control_url: url, peerapi_port: value)
     end
 
