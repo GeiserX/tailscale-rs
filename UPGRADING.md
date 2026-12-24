@@ -30,9 +30,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ### Loopback addresses of peers
 
-- Packets that a peer sends from a loopback address are dropped. So a connection through the tunnel to
-  `127.0.0.1` or `::1` of a peer does not work, not even if that peer advertises a route for it. Through
-  an exit node it now ends with a timeout. Before, the exit node refused it at once.
+- A node now drops packets that a peer sends from a loopback address. If you advertise a route for such an
+  address, for example `127.0.0.1/32` or `::1/128`, to reach a service on the loopback address of that
+  host, this stops working as soon as the connecting node has this version. Let the service listen on
+  another address of its host, and advertise a route for that address.
+- A connection to `127.0.0.1` or `::1` through an exit node now ends with a timeout. Before, the exit node
+  refused it at once.
 
 ### Network stack commands
 

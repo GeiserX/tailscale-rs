@@ -240,7 +240,11 @@ unsafe fn write_current_tailnet_stable_id(
 /// Look up the tailnet node that owns the IP of `addr` (like `tsnet`'s `WhoIs`).
 ///
 /// On a match, invokes `visit` exactly once with a borrowed [`status_node`] for the owning node
-/// (same callback-only lifetime as [`ts_status`]). The port of `addr` is ignored.
+/// (same callback-only lifetime as [`ts_status`]).
+///
+/// For a connection that your own tailnet listener accepted, pass port 0. With another port, an address
+/// that no node owns is also looked up among the connections that Serve forwards to a local backend. The
+/// answer is then the peer behind the forward.
 ///
 /// Returns a negative number on error, zero if no node owns that address (and `visit` is not
 /// called), and a positive number if a node was found and visited.

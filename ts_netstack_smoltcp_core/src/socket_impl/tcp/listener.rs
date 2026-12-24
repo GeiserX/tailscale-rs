@@ -1222,9 +1222,10 @@ mod tests {
         }
     }
 
-    /// The seed is another one in each stack and after each abort, and the rest stays as it was.
+    /// The seed is another one in each stack. An abort takes a new one too, and must keep the rest of the
+    /// interface as it was.
     #[test]
-    fn sequence_numbers_have_a_new_seed_in_each_stack_and_after_abort_tcp() {
+    fn sequence_numbers_have_a_new_seed_in_each_stack_and_abort_tcp_keeps_the_addresses() {
         use crate::stack_control::Command::{AbortTcp, SetAnyIp};
 
         let (a, b) = (PendingConnection::new(), PendingConnection::new());

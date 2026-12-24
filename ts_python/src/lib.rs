@@ -516,8 +516,12 @@ impl Device {
 
     /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).
     ///
-    /// `addr` may be an `ip` or `host:port` string; only the IP is used. Returns `None` if no
-    /// tailnet node owns that address.
+    /// `addr` may be an `ip` or `ip:port` string. Returns `None` if nobody is found.
+    ///
+    /// For a connection that your own tailnet listener accepted, pass port 0, or the IP alone, which
+    /// means the same. With another port, an address that no node owns is also looked up among the
+    /// connections that Serve forwards to a local backend. The answer is then the peer behind the
+    /// forward.
     pub fn whois<'p>(&self, py: Python<'p>, addr: String) -> PyFut<'p> {
         let dev = self.dev.clone();
 
@@ -1118,8 +1122,8 @@ impl LocalClient {
     }
 }
 
-/// Parse a WhoIs `addr` argument: a bare IP or an `ip:port`/`[ip6]:port` string. Only the IP
-/// matters to `whois`; a bare IP is given port 0.
+/// Parse a WhoIs `addr` argument: a bare IP or an `ip:port`/`[ip6]:port` string. A bare IP is given
+/// port 0, with which `whois` does not look at the connections that Serve forwards.
 fn parse_whois_addr(addr: &str) -> PyResult<SocketAddr> {
     if let Ok(sock) = addr.parse::<SocketAddr>() {
         return Ok(sock);
