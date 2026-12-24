@@ -1509,9 +1509,10 @@ impl Runtime {
         Ok(EngineStatus::new(peers.into_values(), live_derps))
     }
 
-    /// Suggest a reasonably good exit node to use, from the current netmap + recent DERP latency
-    /// (Go `LocalBackend.SuggestExitNode`). The Phase-1 classic DERP-region-latency path; see the
-    /// [`exit_node_suggest`] module for the algorithm, scope, and the IPv4-only parity deviation.
+    /// Suggest a reasonably good exit node to use (Go `LocalBackend.SuggestExitNode`). It is ranked by
+    /// recent DERP latency, by distance and priority, or by priority alone if control turns traffic
+    /// steering on; see the [`exit_node_suggest`] module. A node must offer both `0.0.0.0/0` and
+    /// `::/0`.
     ///
     /// Gathers the inputs the way [`status`](Self::status) and [`file_targets`](Self::file_targets)
     /// do — from the control runner, the latest [`NetcheckReport`]'s preferred DERP region plus the
@@ -4434,6 +4435,8 @@ fn suggest_exit_node_from_runtime_state(
 
     let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
         .iter()
+        // An expired peer keeps its routes and its attributes, but it has no tunnel.
+        .filter(|peer| !peer.expired)
         .map(|peer| exit_node_suggest::ExitNodeCandidate {
             node_id: peer.id,
             stable_id: peer.stable_id.clone(),
@@ -4464,6 +4467,7 @@ fn suggest_exit_node_from_runtime_state(
                 .collect()
         });
 
+    let use_routecheck = routecheck::is_enabled(self_node, force_rc);
     let ctx = exit_node_suggest::SuggestContext {
         has_netmap: self_node.is_some(),
         self_node_id: self_node.map(|n| n.id),
@@ -4474,8 +4478,9 @@ fn suggest_exit_node_from_runtime_state(
         has_client_side_reachability_routecheck: self_node.is_some_and(|n| {
             n.has_node_attr(routecheck::NODE_ATTR_CLIENT_SIDE_REACHABILITY_ROUTECHECK)
         }),
-        use_routecheck: routecheck::is_enabled(self_node, force_rc),
-        route_check,
+        use_routecheck,
+        // A report from before it was turned off says nothing about now.
+        route_check: route_check.filter(|_| use_routecheck),
         derp_regions: derp_regions.as_ref(),
     };
 
@@ -7747,6 +7752,33 @@ mod tests {
         .unwrap()
         .expect("online peer 5 wins when routecheck is forced off");
         assert_eq!(picked_rc_forced_off.id.0, "stable5");
+
+        // Turned off, a report from before does not count, also when control asks for routecheck.
+        let forced = |force: Option<&str>, peers: &[Node]| {
+            suggest_exit_node_from_runtime_state(
+                None,
+                &exit_node_suggest::RegionLatencies::new(),
+                Some(&self_node),
+                peers,
+                None,
+                Some(&rc),
+                force,
+                None,
+                None,
+            )
+            .unwrap()
+            .map(|picked| picked.id.0)
+        };
+        assert_eq!(forced(None, &rc_peers).as_deref(), Some("stable7"));
+        assert_eq!(forced(Some("false"), &rc_peers).as_deref(), Some("stable5"));
+
+        // An expired peer has no tunnel, whatever control or a report says about it.
+        let mut expired_peers = online_peers.clone();
+        expired_peers[0].expired = true;
+        assert_eq!(forced(None, &online_peers).as_deref(), Some("stable7"));
+        assert_eq!(forced(None, &expired_peers).as_deref(), Some("stable5"));
+        expired_peers[1].expired = true;
+        assert_eq!(forced(None, &expired_peers), None);
 
         //    (e) Latitude vs longitude order in FoldedDerpMap.go_regions: region 2 at (50, 10)
         //    must prefer a peer near (50, 10.2) over a peer near (10, 50.2) (which would be closer

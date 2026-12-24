@@ -93,6 +93,13 @@ pub struct config<'a> {
     ///
     /// Defaults to `false`.
     pub auto_update_check: bool,
+
+    /// The TCP port of the PeerAPI on this node's tailnet addresses, for example `41641`. Public
+    /// Funnel connections, received Taildrop files and the DNS of an exit node come over it.
+    ///
+    /// `0` (the default) turns the PeerAPI off. A Funnel listener then gets connections from the
+    /// tailnet only, and one for public connections only fails.
+    pub peerapi_port: u16,
 }
 
 impl config<'_> {
@@ -156,6 +163,7 @@ impl config<'_> {
         cfg.forward_all_ports = self.forward_all_ports;
         cfg.forward_exit_egress = self.forward_exit_egress;
         cfg.auto_update_check = self.auto_update_check;
+        cfg.peerapi_port = (self.peerapi_port != 0).then_some(self.peerapi_port);
 
         // SAFETY: validity ensured by preconditions
         cfg.exit_node = unsafe { util::str(self.exit_node) }
@@ -322,6 +330,19 @@ mod test {
         };
         // SAFETY: every pointer is null.
         assert!(unsafe { config.to_ts_config() }.auto_update_check);
+    }
+
+    /// A zeroed struct has no PeerAPI.
+    #[test]
+    fn peerapi_port_zero_is_off() {
+        for (port, expected) in [(0, None), (41641, Some(41641))] {
+            let config = config {
+                peerapi_port: port,
+                ..Default::default()
+            };
+            // SAFETY: every pointer is null.
+            assert_eq!(unsafe { config.to_ts_config() }.peerapi_port, expected);
+        }
     }
 
     #[test]

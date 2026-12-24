@@ -77,6 +77,8 @@ pub mod _internal {
     /// - `forward_tcp_ports` / `forward_udp_ports` (list[int]): ports the inbound forwarder splices.
     /// - `forward_all_ports` (bool): forward every TCP/UDP port on advertised routes.
     /// - `forward_exit_egress` (bool): actually egress exit-node flows via this host's real IP.
+    /// - `peerapi_port` (int, off by default): the TCP port of the PeerAPI, for example `41641`. Public
+    ///   Funnel connections come over it.
     ///
     /// `auto_update_check` (bool, off by default) looks for a newer client version: `status()` then
     /// has the one control offers in `client_version`. Nothing is installed.
@@ -85,7 +87,7 @@ pub mod _internal {
         key_file_path=None, /, auth_key=None, *, control_server_url=None, hostname=None, tags=None, keys=None,
         accept_routes=None, exit_node=None, advertise_routes=None, advertise_exit_node=None,
         forward_tcp_ports=None, forward_udp_ports=None, forward_all_ports=None, forward_exit_egress=None,
-        auto_update_check=None
+        auto_update_check=None, peerapi_port=None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn connect(
@@ -105,6 +107,7 @@ pub mod _internal {
         forward_all_ports: Option<bool>,
         forward_exit_egress: Option<bool>,
         auto_update_check: Option<bool>,
+        peerapi_port: Option<u16>,
     ) -> PyFut<'_> {
         static TRACING_ONCE: Once = Once::new();
         TRACING_ONCE.call_once(|| {
@@ -184,6 +187,9 @@ pub mod _internal {
                 config.auto_update_check = auto_update_check;
             }
 
+            // Port 0 turns it off, as in the C API.
+            config.peerapi_port = peerapi_port.filter(|&port| port != 0);
+
             let dev = ts::Device::new(&config, auth_key)
                 .await
                 .map_err(py_value_err)?;
@@ -195,6 +201,16 @@ pub mod _internal {
             })
         })
     }
+}
+
+/// The listeners hand their streams to the caller and never act on another target.
+fn accept_only(cfg: &ts_control::ServeConfig, call: &str) -> PyResult<()> {
+    if matches!(cfg.target, ts_control::ServeTarget::Accept) {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!(
+        "{call} only supports target \"accept\""
+    )))
 }
 
 /// Non-`Clone` wrapper around `ManuallyDrop<Arc<ts::Device>>` so `self.dev.clone()` resolves
@@ -666,7 +682,7 @@ impl Device {
     /// Listen for TLS connections on the overlay for `serve_config` (like `tsnet`'s `ListenTLS`).
     ///
     /// `serve_config` is a mapping `{"name": str, "port": int, "target": "accept"}`. Only
-    /// `"accept"` is supported; `"proxy"` is rejected (use `set_serve_config` for proxying).
+    /// `"accept"` is supported. Any other target raises `ValueError`: forward the streams yourself.
     ///
     /// Without the `acme` feature, this fails closed with `ValueError`. With `acme`, it obtains a
     /// renewing certificate, binds `0.0.0.0:port` on the overlay netstack with bounded handshake
@@ -674,13 +690,9 @@ impl Device {
     pub fn listen_tls<'p>(&self, py: Python<'p>, serve_config: ServeConfigArg) -> PyFut<'p> {
         let dev = self.dev.clone();
         let cfg = serve_config.0;
-        if !matches!(cfg.target, ts_control::ServeTarget::Accept) {
-            return Err(PyValueError::new_err(
-                "listen_tls only supports target \"accept\"; use set_serve_config for proxy",
-            ));
-        }
 
         future_into_py(py, async move {
+            accept_only(&cfg, "listen_tls")?;
             #[cfg(feature = "acme")]
             {
                 let acceptor = dev.listen_tls(&cfg).await.map_err(py_value_err)?;
@@ -897,9 +909,12 @@ impl Device {
     /// `funnel_only=True` refuses them. It changes nothing otherwise.
     ///
     /// **Fail-closed.** Enforces the node-attribute / port gates first, then obtains the node's
-    /// `*.ts.net` cert via the ACME-aware path (raising `FunnelError` on cert failure — never
+    /// `*.ts.net` cert via the ACME-aware path (raising `ValueError` on failure — never
     /// plaintext or a self-signed cert). The relay that brings in public connections is Tailscale
     /// infrastructure, present only against real Tailscale SaaS.
+    ///
+    /// **Public connections need the PeerAPI.** Pass `peerapi_port` to `connect`. Without it only
+    /// tailnet connections arrive, and `funnel_only=True` raises `ValueError`.
     ///
     /// Listeners on different ports serve side by side. A second call for a port whose listener is
     /// open, or still being set up, raises `ValueError`, and the first listener stays active: close
@@ -917,6 +932,7 @@ impl Device {
         let opts = ts_control::FunnelOptions { funnel_only };
 
         future_into_py(py, async move {
+            accept_only(&cfg, "listen_funnel")?;
             let incoming = dev.listen_funnel(&cfg, opts).await.map_err(py_value_err)?;
             Ok(FunnelListener::new(incoming))
         })
