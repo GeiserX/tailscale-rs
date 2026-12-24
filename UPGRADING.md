@@ -23,17 +23,21 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   struct, and add `..` where you match all its fields.
 - `Location::priority` is an `i64`, in `ts_control` and in `ts_control_serde`. It was a `usize`. A
   negative priority is valid and ranks below 0. Change the type where you store or compare it.
-- `ts_runtime::exit_node_suggest::ExitNodeCandidate` has the new fields `node_id` and `location`. This
-  concerns you only if you build it yourself. `Device::suggest_exit_node` does it for you.
+- `ts_runtime::exit_node_suggest::ExitNodeCandidate` has the new fields `node_id` and `location`. Add
+  them where you build the struct, and add `..` where you match all its fields.
+  `Device::suggest_exit_node` does not need this.
 - `Device::suggest_exit_node`, and `ts_suggest_exit_node` in C, suggest a node only if it offers both
   `0.0.0.0/0` and `::/0` and its key has not expired. You can still select a node that offers only
   `0.0.0.0/0` with `Device::set_exit_node`.
+- `Device::suggest_exit_node` returns `NoPreferredDerp` if the network map or its DERP map is missing.
+  It also does so if there are several candidates and the DERP map does not have the preferred region.
 
 ### Serve and Funnel
 
 - `Device::set_serve_config` returns an error for a port on which `Device::listen_funnel` listens in
   the tailnet, and the other way round. Use another port, or set `funnel_only` for the Funnel
   listener. A listener with `funnel_only` can share the port with Serve.
+  `Device::listen_funnel_with_tls` and `tsnet::Server::listen_funnel` have the same limits.
 - `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set. Set
   a port, for example `41641`. In Elixir, set the new option `peerapi_port` of `connect`.
 
