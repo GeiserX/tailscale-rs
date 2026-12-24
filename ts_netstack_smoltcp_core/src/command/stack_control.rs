@@ -48,6 +48,17 @@ pub enum Command {
         /// Whether any-IP acceptance is enabled.
         enabled: bool,
     },
+
+    /// Abort every TCP connection between a local port and a remote address.
+    ///
+    /// What is still in their buffers is dropped, also in those of a connection whose stream was
+    /// closed already. The remote gets a reset.
+    AbortTcp {
+        /// The remote address of the connections.
+        remote: IpAddr,
+        /// Their local port.
+        local_port: u16,
+    },
 }
 
 impl From<Command> for command::Command {

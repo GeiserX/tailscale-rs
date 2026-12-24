@@ -23,6 +23,11 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   exit node this node uses. So it returns `None` for an expired peer when the tailnet has an exit node,
   or a subnet router whose routes cover the address. Before, it did so only while this node used them.
 
+### Network stack commands
+
+- `stack_control::Command` of `ts_netstack_smoltcp_core` has the new variant `AbortTcp`. Add an arm for
+  it where you match all variants.
+
 ### Exit-node suggestions
 
 - `ExitNodeSuggestion` has a new field, `location: Option<Location>`. Add it where you build the
