@@ -2898,18 +2898,19 @@ impl Device {
         }
 
         // Before the certificate: a refused call orders none.
-        if !opts.funnel_only && self.tls.has_tailnet_port(cfg.port) {
-            return Err(ts_control::FunnelError::Listen {
-                port: cfg.port,
-                detail: "listener already open".to_owned(),
-            });
-        }
         let Some(reservation) = self.funnel.reserve_tailnet(cfg.port, !opts.funnel_only) else {
             return Err(ts_control::FunnelError::Listen {
                 port: cfg.port,
                 detail: "listener already open".to_owned(),
             });
         };
+        // After the reservation, so that of two calls at the same time one sees the other.
+        if !opts.funnel_only && self.tls.has_tailnet_port(cfg.port) {
+            return Err(ts_control::FunnelError::Listen {
+                port: cfg.port,
+                detail: "listener already open".to_owned(),
+            });
+        }
 
         after_reserve.await;
 
@@ -2978,13 +2979,14 @@ impl Device {
         if self.get_serve_config().has_tcp_port(cfg.port) {
             return Err(taken("port already used by serve config"));
         }
-        if self.funnel.has_tailnet_port(cfg.port) {
-            return Err(taken("listener already open"));
-        }
         let reservation = self
             .tls
             .reserve_tailnet(cfg.port, true)
             .ok_or_else(|| taken("listener already open"))?;
+        // After the reservation, as in `listen_funnel`.
+        if self.funnel.has_tailnet_port(cfg.port) {
+            return Err(taken("listener already open"));
+        }
         let acceptor = match acceptor {
             Some(acceptor) => acceptor,
             None => self

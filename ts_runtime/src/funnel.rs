@@ -474,16 +474,6 @@ impl FunnelSlot {
         }
     }
 
-    /// Hold `listener`, which is ready, on the `port` reserved for it. Ends it if the device stopped.
-    fn publish(&self, port: u16, listener: Held) {
-        let mut held = self.lock();
-        if self.stopped.load(Ordering::Relaxed) {
-            end(&mut held, port, listener.socket());
-        } else {
-            held.insert(port, listener);
-        }
-    }
-
     /// Whether the tailnet socket of a closed listener can still be open on one of `ports`. Wait with
     /// [`closed`](Self::closed) before you bind them.
     pub fn is_closing(&self, ports: &[u16]) -> bool {
@@ -527,6 +517,19 @@ impl FunnelSlot {
 }
 
 impl FunnelReservation<'_> {
+    /// Hold `listener`, which is ready, on the reserved port. Ends it if the device stopped.
+    fn publish(self, listener: Held) {
+        let (slot, port) = (self.slot, self.port);
+        // Its drop would free the port, which can already belong to the next reservation.
+        std::mem::forget(self);
+        let mut held = slot.lock();
+        if slot.stopped.load(Ordering::Relaxed) {
+            end(&mut held, port, listener.socket());
+        } else {
+            held.insert(port, listener);
+        }
+    }
+
     /// Hold the listener `start` builds. With `tailnet = Some(bind)` it also serves the tailnet on
     /// the listener `bind` returns. A failed bind or a cancelled call frees the port.
     pub async fn listen<B, F, E>(
@@ -547,7 +550,7 @@ impl FunnelReservation<'_> {
         if let Some(listener) = listener {
             manager.serve_tailnet(listener);
         }
-        self.slot.publish(self.port, Held::Live(manager));
+        self.publish(Held::Live(manager));
         Ok(receiver)
     }
 
@@ -560,7 +563,7 @@ impl FunnelReservation<'_> {
     ) -> Result<FunnelAcceptedReceiver, E> {
         self.slot.closed(&[self.port]).await;
         let (receiver, held) = start_tls(acceptor, bind.await?);
-        self.slot.publish(self.port, held);
+        self.publish(held);
         Ok(receiver)
     }
 }

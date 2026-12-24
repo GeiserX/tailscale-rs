@@ -31,7 +31,7 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   `0.0.0.0/0` with `Device::set_exit_node`.
 - Without traffic steering, `Device::suggest_exit_node` returns `NoPreferredDerp` if the network map or
   its DERP map is missing. It also does so if there are several candidates and the DERP map does not
-  have the preferred region. With traffic steering it needs neither.
+  have the preferred region. With traffic steering it needs the network map only.
 - The suggestion can be another node than before. It can also be a node that control reports offline.
   The [changelog](CHANGELOG.md) says when. Do not depend on a certain node.
 
@@ -41,6 +41,9 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   the tailnet, and the other way round. Use another port, or set `funnel_only` for the Funnel
   listener. A listener with `funnel_only` can share the port with Serve.
   `Device::listen_funnel_with_tls` and `tsnet::Server::listen_funnel` have the same limits.
+- In TUN mode, `Device::listen_funnel` without `funnel_only` also takes the connections of peers to its
+  port. A program of the host that listens on that port no longer gets them. For public connections
+  only, set `funnel_only` and `Config::peerapi_port`.
 - `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set. Set
   a port, for example `41641`. In Python and Elixir, set the new option `peerapi_port` of `connect`.
 
@@ -58,9 +61,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - `ts_config` has the new last field `peerapi_port`. Compile your code again with the new header, and
   set the field to 0 if you do not need the PeerAPI.
 - `ts_listen_tls` always returns `-1`. Build with the `acme` feature, define `TAILSCALE_ACME` before
-  you include the header, and use `ts_listen_tls_listener`.
+  you include the header, and use `ts_listen_tls_listener`. It takes only the target `Accept`: accept
+  the connections and forward them yourself, or use `ts_set_serve_config`.
 
 ### Python
 
 - `Device.listen_tls` and `Device.listen_funnel` raise `ValueError` if the target is not `"accept"`.
   Accept the connections and forward them yourself.
+- `Device.get_certificate` and `Device.listen_tls` raise `ValueError` if the binding is built without
+  its `acme` feature. With it, they return a `CertPair` and a `FunnelListener`.
