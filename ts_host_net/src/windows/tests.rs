@@ -771,8 +771,34 @@ fn exit_node_is_refused_when_ipv4_is_disabled_on_the_tun_adapter() {
         self_v6: None,
         ..exit
     };
-    let result = apply_routes(&interface, no_v4, &v4_only, &mut own);
-    assert!(matches!(result, Err(HostNetError::Route(_))), "{result:?}");
+    // The error says so for an exit node in use only, not for a first one.
+    for new_exit_node in [false, true] {
+        let routes = HostRoutes {
+            new_exit_node,
+            ..v4_only.clone()
+        };
+        let error = apply_routes(&interface, no_v4, &routes, &mut own).unwrap_err();
+        assert!(matches!(error, HostNetError::Route(_)), "{error:?}");
+        let warns = error.to_string().contains("IPv4 traffic goes around");
+        assert_eq!(warns, !new_exit_node, "{error}");
+    }
+}
+
+/// Another program deleted the exit routes of both families, and they cannot go back.
+#[test]
+fn an_exit_node_in_use_without_any_route_is_named() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    interface.routes.borrow_mut().clear();
+    interface.broken.set(Some((net("0.0.0.0/1"), true)));
+    let error = apply_routes(&interface, BOTH, &exit, &mut own).unwrap_err();
+    assert!(interface.routed().is_empty() && error.should_retry());
+    assert!(
+        error.to_string().contains("; also, traffic goes around"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -826,10 +826,8 @@ mod imp {
                 {
                     Some(reason)
                 }
-                None if failed => {
-                    crate::family_without_exit_routes(installed, routes, true, v6_usable)
-                        .map(|(reason, _)| (reason, true))
-                }
+                _ if failed => crate::family_without_exit_routes(installed, routes, v6_usable)
+                    .map(|(reason, _)| (reason, true)),
                 _ => None,
             };
             match reason {
@@ -3408,8 +3406,13 @@ mod tests {
             ..FakeIp::default()
         };
         let mut host = LinuxHostNet::new();
-        let err = fake.apply(&mut host, &routes(vec!["0.0.0.0/0".parse().unwrap()]), true);
-        assert!(matches!(err, Err(HostNetError::Route(msg)) if msg == "permission denied"));
+        let exit = routes(vec!["0.0.0.0/0".parse().unwrap()]);
+        let err = fake.apply(&mut host, &exit, true).unwrap_err();
+        let around = "permission denied; also, IPv4 traffic goes around the exit node";
+        assert!(
+            matches!(&err, HostNetError::Route(msg) if msg.starts_with(around)),
+            "{err}"
+        );
         let mut want = vec!["probe".to_owned(), "claim".to_owned()];
         want.extend(DEL_RULES.iter().map(|s| (*s).to_owned()));
         want.extend(ADD_RULES[..3].iter().map(|s| (*s).to_owned()));
