@@ -2872,15 +2872,24 @@ mod tests {
         })
         .await
         .unwrap();
-        let has_v6 = server.local_addr_v6().is_some();
-        // Once before the bind, and again in a discovery cycle.
-        let twice = |v4: bool| {
+        // Other tests bind relay sockets at the same time, but not at these ports. The IPv6 socket asks
+        // for the port that the IPv4 one got, so that port comes once before the bind already.
+        let mut ports = vec![(true, server.port_v4(), 1)];
+        if server.port_v6() != 0 {
+            let before = usize::from(server.port_v6() == server.port_v4());
+            ports.push((false, server.port_v6(), before + 1));
+        }
+        let count = |v4: bool, port: u16| {
             let calls = calls.lock().unwrap();
-            calls.iter().filter(|addr| addr.is_ipv4() == v4).count() >= 2
+            let is_it = |addr: &&SocketAddr| addr.is_ipv4() == v4 && addr.port() == port;
+            calls.iter().filter(is_it).count()
         };
-        assert_eq!(calls.lock().unwrap()[0].port(), 0, "before the bind");
+        assert!(count(true, 0) > 0, "before the bind");
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !twice(true) || (has_v6 && !twice(false)) {
+            while ports
+                .iter()
+                .any(|&(v4, port, times)| count(v4, port) < times)
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })

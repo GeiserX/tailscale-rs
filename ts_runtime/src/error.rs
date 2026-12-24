@@ -233,7 +233,7 @@ impl core::fmt::Display for ErrorKind {
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
             Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
             Self::HostRoutesFailed => {
-                write!(f, "host route programming failed; see device health")
+                write!(f, "host route programming failed; the log has the reason")
             }
         }
     }

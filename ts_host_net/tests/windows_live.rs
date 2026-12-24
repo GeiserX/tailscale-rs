@@ -18,7 +18,7 @@ use std::{
     num::NonZeroU32,
     os::windows::io::AsRawSocket,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -40,6 +40,17 @@ use windows_sys::Win32::{
     },
 };
 
+/// The process that test 10 kills. If the test fails first, this kills it and removes its DNS rule.
+struct CrashChild(Child);
+
+impl Drop for CrashChild {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+        drop(clean_up_dns());
+    }
+}
+
 /// Drop guard that always tears down `HostNet` even if a test panics.
 struct HostGuard(Box<dyn HostNet>);
 
@@ -55,9 +66,11 @@ impl Drop for HostGuard {
     }
 }
 
+/// Run `script` and return what it prints. Any error in it fails the test.
 fn ps(script: &str) -> String {
+    let stop = format!("$ErrorActionPreference = 'Stop'; {script}");
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &stop])
         .output()
         .expect("spawn powershell.exe");
     assert!(
@@ -68,6 +81,20 @@ fn ps(script: &str) -> String {
         String::from_utf8_lossy(&out.stderr),
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Whether `query` finds something. Only its own "not found" counts as absent; any other error fails
+/// the test.
+fn exists(query: &str) -> bool {
+    let found = ps(&format!(
+        "try {{ @({query}).Count -gt 0 }} catch {{ \
+         if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {{ throw }}; $false }}"
+    ));
+    match found.as_str() {
+        "True" => true,
+        "False" => false,
+        other => panic!("{query}: {other:?}"),
+    }
 }
 
 fn ps_ok(script: &str) -> bool {
@@ -98,9 +125,7 @@ fn create_async_tun(name: &str) -> AsyncDevice {
 fn wait_for_adapter_gone(if_name: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let present = ps_ok(&format!(
-            "Get-NetAdapter -Name '{if_name}' -ErrorAction Stop"
-        ));
+        let present = exists(&format!("Get-NetAdapter -Name '{if_name}'"));
         if !present {
             return;
         }
@@ -297,8 +322,8 @@ fn live_02_windows_host_net_add_read_remove_route() {
     host.0
         .apply_routes(&base_routes(if_name, &[], &[]))
         .expect("remove 192.0.2.0/24");
-    let gone = ps_ok(&format!(
-        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24' -ErrorAction Stop"
+    let gone = exists(&format!(
+        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24'"
     ));
     assert!(!gone, "192.0.2.0/24 should be removed");
 
@@ -479,12 +504,12 @@ fn live_05_ipv6_disabled_captures_ipv4_and_clears_cleanly() {
         .apply_routes(&base_routes(if_name, &["192.0.2.0/24"], &["2001:db8::/32"]))
         .expect("IPv4 route should install even with ms_tcpip6 disabled");
 
-    let v4_present = ps_ok(&format!(
-        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24' -ErrorAction Stop"
+    let v4_present = exists(&format!(
+        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24'"
     ));
     assert!(v4_present, "192.0.2.0/24 must be installed");
-    let v6_present = ps_ok(&format!(
-        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '2001:db8::/32' -ErrorAction Stop"
+    let v6_present = exists(&format!(
+        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '2001:db8::/32'"
     ));
     assert!(
         !v6_present,
@@ -495,8 +520,8 @@ fn live_05_ipv6_disabled_captures_ipv4_and_clears_cleanly() {
     host.0
         .apply_routes(&base_routes(if_name, &[], &[]))
         .expect("clear routes");
-    let v4_still = ps_ok(&format!(
-        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24' -ErrorAction Stop"
+    let v4_still = exists(&format!(
+        "Get-NetRoute -InterfaceAlias '{if_name}' -DestinationPrefix '192.0.2.0/24'"
     ));
     assert!(!v4_still, "192.0.2.0/24 must be removed on clear");
 
@@ -945,7 +970,7 @@ fn live_10_crash_leaves_nrpt_and_clean_up_dns_repairs() {
     }
 
     let exe = env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
+    let child = Command::new(exe)
         .args([
             "--exact",
             "live_10_crash_leaves_nrpt_and_clean_up_dns_repairs",
@@ -955,6 +980,7 @@ fn live_10_crash_leaves_nrpt_and_clean_up_dns_repairs() {
         .env("TS_LIVE_CRASH_CHILD", "1")
         .spawn()
         .expect("spawn crash child");
+    let mut child = CrashChild(child);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready_file.exists() {
@@ -965,14 +991,14 @@ fn live_10_crash_leaves_nrpt_and_clean_up_dns_repairs() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let pid = child.id();
+    let pid = child.0.id();
     ps(&format!("Stop-Process -Id {pid} -Force"));
-    drop(child.wait());
+    drop(child.0.wait());
     drop(fs::remove_file(&ready_file));
 
     wait_for_adapter_gone("ts-live-10");
 
-    let route_still = ps_ok("Get-NetRoute -DestinationPrefix '192.0.2.0/24' -ErrorAction Stop");
+    let route_still = exists("Get-NetRoute -DestinationPrefix '192.0.2.0/24'");
     assert!(
         !route_still,
         "192.0.2.0/24 should disappear when crashed process exits"
