@@ -502,7 +502,7 @@ fn exit_node_and_subnet_routes_are_planned() {
     assert!(!err.should_retry());
     assert!(err.to_string().contains("TCP/IPv6"), "{err}");
     assert_eq!(interface_lost_v6.routed(), ["0.0.0.0/1", "128.0.0.0/1"]);
-    assert!(OwnRoutes::live_has_exit_routes(&interface_lost_v6, no_v6));
+    assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
 
     // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
     // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes
@@ -563,18 +563,18 @@ fn exit_node_and_subnet_routes_are_planned() {
         &mut own_dropped,
     )
     .unwrap();
-    assert!(OwnRoutes::live_has_exit_routes(&interface_dropped, BOTH));
+    assert!(own_dropped.has_exit_routes(&interface_dropped, BOTH));
     // IPv4 alone is enough only for an adapter without IPv6.
     interface_dropped.set_route(&net("::/1"), false).unwrap();
-    assert!(!OwnRoutes::live_has_exit_routes(&interface_dropped, BOTH));
-    assert!(OwnRoutes::live_has_exit_routes(&interface_dropped, no_v6));
+    assert!(!own_dropped.has_exit_routes(&interface_dropped, BOTH));
+    assert!(own_dropped.has_exit_routes(&interface_dropped, no_v6));
     interface_dropped
         .set_route(&net("0.0.0.0/1"), false)
         .unwrap();
     interface_dropped
         .set_route(&net("128.0.0.0/1"), false)
         .unwrap();
-    assert!(!OwnRoutes::live_has_exit_routes(&interface_dropped, no_v6));
+    assert!(!own_dropped.has_exit_routes(&interface_dropped, no_v6));
 }
 
 #[test]
@@ -671,7 +671,7 @@ fn losing_ipv4_address_at_runtime_keeps_existing_exit_routes() {
 
     let lost_v4 = HostRoutes {
         self_v4: "0.0.0.0/32".parse().unwrap(),
-        ..exit
+        ..exit.clone()
     };
     let result = apply_routes(&interface, BOTH, &lost_v4, &mut own);
     assert!(
@@ -680,6 +680,15 @@ fn losing_ipv4_address_at_runtime_keeps_existing_exit_routes() {
         interface.routed()
     );
     assert_eq!(interface.routed(), before);
+    // The routes from before are no reason to accept another exit node.
+    assert!(!own.has_exit_routes(&interface, BOTH));
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    assert!(own.has_exit_routes(&interface, BOTH));
+    let no_v4 = Families {
+        v4: false,
+        v6: true,
+    };
+    assert!(!own.has_exit_routes(&interface, no_v4));
 }
 
 #[test]
@@ -1151,13 +1160,13 @@ fn a_default_route_of_another_program_is_no_exit_route() {
     for default in defaults {
         interface.set_route(&net(default), true).unwrap();
     }
-    assert!(!OwnRoutes::live_has_exit_routes(&interface, BOTH));
+    assert!(!own.has_exit_routes(&interface, BOTH));
     let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
     apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
     for half in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
         assert!(interface.routed().contains(&half.to_owned()), "{half}");
     }
-    assert!(OwnRoutes::live_has_exit_routes(&interface, BOTH));
+    assert!(own.has_exit_routes(&interface, BOTH));
     apply_routes(&interface, BOTH, &host_routes(&[], &[]), &mut own).unwrap();
     assert_eq!(interface.routed(), defaults, "not ours, so it stays");
 }

@@ -348,7 +348,8 @@ pub trait HostNet: Send + Sync {
     /// do not call it on an async worker thread.
     fn teardown(&mut self);
 
-    /// Whether the host currently has exit-node default routes installed on the TUN interface.
+    /// Whether the host has exit-node default routes on the TUN interface that another exit node can
+    /// use.
     ///
     /// Queried after a failed [`apply_routes`](Self::apply_routes) during an exit-node switch: an
     /// unrelated refused subnet route leaves existing exit routes in place, whereas a lost address

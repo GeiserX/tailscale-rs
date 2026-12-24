@@ -170,10 +170,12 @@ pub struct TunActor {
     /// `router_linux.go` keeps undeleted routes tracked for retry).
     route_apply_pending: bool,
 
-    /// The [`Env::exit_node_run`] whose exit node had its routes in the host while the tunnel was
-    /// not withdrawn. For any other the host has no exit node to keep, so it gets
-    /// [`ts_host_net::HostRoutes::new_exit_node`], whatever triggers the apply.
-    exit_node_run_applied: Option<u64>,
+    /// Whether an exit node had its routes in the host, while the tunnel was not withdrawn, since the
+    /// last time that one was selected and none before it. Without that the host has no exit node to
+    /// keep, so it gets [`ts_host_net::HostRoutes::new_exit_node`], whatever triggers the apply.
+    /// Only this actor selects one in TUN mode, so no other call can come between the selection and
+    /// this flag.
+    exit_node_applied: bool,
 
     /// Which host DNS operation last failed and still needs a bounded-backoff retry, if any.
     ///
@@ -2502,16 +2504,6 @@ impl TunActor {
         Ok(())
     }
 
-    /// Whether the selected exit node follows none, or has not been in use yet.
-    fn exit_node_is_new(&self) -> bool {
-        self.exit_node_run_applied != Some(self.exit_node_run())
-    }
-
-    fn exit_node_run(&self) -> u64 {
-        let run = &self.env.exit_node_run;
-        run.load(core::sync::atomic::Ordering::SeqCst)
-    }
-
     /// Recompute the host routes from the live preferences and the retained peers, and apply
     /// them on the built device. `None` before the device is built.
     ///
@@ -2526,8 +2518,7 @@ impl TunActor {
             return None;
         };
         self.host_guard.as_ref()?;
-        let run = self.exit_node_run();
-        let new_exit_node = exit_node_configured && self.exit_node_is_new();
+        let new_exit_node = exit_node_configured && !self.exit_node_applied;
         // Even an unchanged snapshot can retry a failed route deletion on this interface.
         // While withdrawn, construct the empty route set directly from the interface and self
         // addresses without scanning LAN interfaces or folding peer host routes.
@@ -2580,7 +2571,7 @@ impl TunActor {
         if routes_went_in(&result) {
             self.routes_withdrawn = self.withdrawn;
             if exit_node_configured && !self.withdrawn {
-                self.exit_node_run_applied = Some(run);
+                self.exit_node_applied = true;
             }
         }
         self.route_apply_pending = result
@@ -2652,7 +2643,7 @@ impl kameo::Actor for TunActor {
             withdrawn: false,
             routes_withdrawn: false,
             route_apply_pending: false,
-            exit_node_run_applied: None,
+            exit_node_applied: false,
             dns_retry_pending: None,
             withdrawal_cleanup_retry: None,
             withdrawal_cleanup_for_withdrawn: None,
@@ -2746,13 +2737,18 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         ApplyHostRoutesNow { candidate }: ApplyHostRoutesNow,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        // In this order: a clear that began after the caller gave up must not make it the first one.
+        let none_selected = self.env.exit_node().is_none();
         let candidate = candidate.filter(|candidate| !candidate.is_given_up());
+        if none_selected && candidate.is_some() {
+            self.exit_node_applied = false;
+        }
         let select = || {
             if let Some(candidate) = &candidate {
                 candidate.select();
             }
         };
-        let exit_node_configured = candidate.is_some() || self.env.exit_node().is_some();
+        let exit_node_configured = candidate.is_some() || !none_selected;
         if exit_node_configured
             && !self.withdrawn
             && let Some(guard) = self.host_guard.as_mut()
@@ -2761,7 +2757,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             // for installed.
             guard.host.restore_exit_routes();
         }
-        let new_exit_node = self.exit_node_is_new();
+        let new_exit_node = !self.exit_node_applied;
         let result = self.apply_host_routes(exit_node_configured);
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
         let Some(result) = result else {

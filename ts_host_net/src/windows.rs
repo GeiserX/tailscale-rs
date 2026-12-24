@@ -298,6 +298,9 @@ struct OwnRoutes {
     unread: BTreeSet<IpNet>,
     /// Whether the TUN adapter currently has a tailnet IPv6 address installed by this node.
     has_v6_address: bool,
+    /// Whether the node had no tailnet IPv4 address at the last apply. No exit node gets IPv4 then,
+    /// although the routes from before stay.
+    without_v4: bool,
 }
 
 /// Whether `row` can be a route that this node added: its metric and its protocol
@@ -313,9 +316,12 @@ impl OwnRoutes {
         self.has_v6_address
     }
 
-    /// Whether the live route table of `interface` has complete exit routes, for each IP version
-    /// that the adapter has.
-    fn live_has_exit_routes(interface: &impl Interface, have: Families) -> bool {
+    /// Whether an exit node can use what the live route table of `interface` has: complete exit
+    /// routes for IPv4, and for IPv6 if the adapter has it.
+    fn has_exit_routes(&self, interface: &impl Interface, have: Families) -> bool {
+        if self.without_v4 || !have.v4 {
+            return false;
+        }
         let Ok(rows) = interface.routes() else {
             return false;
         };
@@ -457,6 +463,7 @@ fn apply_routes(
     routes: &HostRoutes,
     own: &mut OwnRoutes,
 ) -> Result<(), HostNetError> {
+    own.without_v4 = routes.self_v4.addr().is_unspecified();
     let (addresses, plan, partial_warning) = match plan_routes(routes, have, other_has_public_v6) {
         Ok(planned) => planned,
         Err(err) => {

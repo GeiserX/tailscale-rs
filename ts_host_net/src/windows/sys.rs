@@ -164,7 +164,7 @@ impl HostNet for WindowsHostNet {
         let Ok(luid) = luid_of(self.routes.installed.if_name()) else {
             return false;
         };
-        families(luid).is_ok_and(|have| OwnRoutes::live_has_exit_routes(&Tun(luid), have))
+        families(luid).is_ok_and(|have| self.routes.has_exit_routes(&Tun(luid), have))
     }
 
     fn teardown(&mut self) {
