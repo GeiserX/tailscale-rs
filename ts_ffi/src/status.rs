@@ -246,8 +246,12 @@ unsafe fn write_current_tailnet_stable_id(
 /// that no node owns is also looked up among the connections that Serve forwards to a local backend. The
 /// answer is then the peer behind the forward.
 ///
-/// Returns a negative number on error, zero if no node owns that address (and `visit` is not
-/// called), and a positive number if a node was found and visited.
+/// If that backend is not on a loopback address, the exit node in use or a subnet router can send from
+/// the same address and port, and gets the name of the peer behind the forward. Give no rights by this
+/// lookup there, or use a loopback address.
+///
+/// Returns a negative number on error, zero if nobody was found (and `visit` is not called), and a
+/// positive number if a node was found and visited.
 ///
 /// # Safety
 ///

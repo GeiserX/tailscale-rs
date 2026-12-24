@@ -522,6 +522,10 @@ impl Device {
     /// means the same. With another port, an address that no node owns is also looked up among the
     /// connections that Serve forwards to a local backend. The answer is then the peer behind the
     /// forward.
+    ///
+    /// If that backend is not on a loopback address, the exit node in use or a subnet router can send
+    /// from the same address and port, and gets the name of the peer behind the forward. Give no rights
+    /// by this lookup there, or use a loopback address.
     pub fn whois<'p>(&self, py: Python<'p>, addr: String) -> PyFut<'p> {
         let dev = self.dev.clone();
 
