@@ -77,6 +77,24 @@ Record breaking or significant changes here. All dates are UTC.
 
 ## [0.70.0](https://github.com/GeiserX/tailscale-rs/compare/v0.69.0...v0.70.0) (2026-12-24)
 
+### Security
+
+Update if your node serves the PeerAPI, or if your program uses `whois` to decide what a peer may do.
+
+* **`whois` names a peer only if no other peer could send from the address.** For a moment after a change of accepted routes or of the exit node, `whois` could name one peer while another one sent from its address. The identity headers of Serve and the SSH policy use the same lookup. The node now also drops packets that a peer sends from a loopback address, because `whois` knows the connections of Serve to a local backend by such an address.
+  * Limit: if the backend of Serve is not on a loopback address, the exit node in use or a subnet router can still send from the address that `whois` knows. For a connection that your own tailnet listener accepted, pass port 0.
+* **The PeerAPI ends the connections of an address that moves to another peer.** When an address went to another peer, up to 256 KiB of an answer could still wait in the send buffer, and the new peer got it. A request of the earlier peer could also get the rights of the new one. The PeerAPI now ends the requests and connections of an address that changes its owner. TCP sequence numbers now start from a random seed.
+  * Limit: this makes the window much smaller, but does not close it. The tunnel can get a new network map before the PeerAPI does. Until the PeerAPI has it too, data can still go to the new peer, and a request of the new peer, for instance an upload, is treated as one of the old peer. [#1071](https://github.com/GeiserX/tailscale-rs/issues/1071) has the details.
+
+### Upgrade notes
+
+[`UPGRADING.md`](https://github.com/GeiserX/tailscale-rs/blob/v0.70.0/UPGRADING.md#0700) has every step. Look at these first:
+
+* **Loopback routes:** a route for a loopback address, such as `127.0.0.1/32`, no longer reaches the service there. Let the service listen on another address of its host, and advertise a route for that address. A dial to a loopback address through an exit node ends with a timeout.
+* **WhoIs:** an expired peer is no longer named if the tailnet has an exit node, or a subnet router whose routes cover its address.
+* **Funnel:** `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set.
+* **C:** `ts_config` has a new last field. Compile your code again with the new header.
+* **Windows:** exit nodes and accepted subnet routes are new there. A whole node with an exit node has not run on a Windows machine yet, so test it before you depend on it.
 
 ### ⚠ BREAKING CHANGES
 
