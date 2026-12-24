@@ -172,6 +172,8 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
   link-local, multicast, broadcast or tailnet IPv4 addresses, or to `0.0.0.0`.
 - **No large UDP datagrams.** A UDP datagram over IPv6 with more than 1232 bytes of data is dropped, in
   both directions. Neither side gets an error, because the node does not handle IPv6 fragments.
+- **Short UDP receive queue.** A UDP socket of the program holds at most 32 datagrams, and at most 4 KiB
+  of data, that the program did not read yet. It drops those that arrive while the queue is full.
 - **App connector.** It learns and advertises IPv4 addresses only.
 
 ### TUN mode: listeners of the program
