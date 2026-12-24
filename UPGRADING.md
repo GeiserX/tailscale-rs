@@ -35,6 +35,11 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - The suggestion can be another node than before. It can also be a node that control reports offline.
   The [changelog](CHANGELOG.md) says when. Do not depend on a certain node.
 
+### Subnet routes
+
+- `advertise_routes` keeps IPv6 prefixes, in Rust, C, Python and Elixir. They were dropped before.
+  Remove the ones that you do not want to advertise.
+
 ### Serve and Funnel
 
 - `Device::set_serve_config` returns an error for a port on which `Device::listen_funnel` listens in
