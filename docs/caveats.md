@@ -84,6 +84,10 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
     can briefly loop WireGuard packets for that peer into the TUN (for about 12 seconds, until
     direct-path trust lapses), after which no underlay path exists until LAN access is enabled; Go
     has the same limit for this loop.
+- **Peer relay server.** On Windows and macOS, the sockets of a
+  peer relay server follow the host's routes. With an exit
+  node, or with an accepted subnet that covers its clients, its packets go into the tunnel and the
+  relay does not work.
 - **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
   switching an exit node is refused; an exit node that was already in use keeps its IPv6 routes, and
   router health warns that host IPv4 leaves outside the exit node. If IPv6 is disabled on the TUN adapter while another adapter

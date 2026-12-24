@@ -494,7 +494,10 @@ fn exit_node_and_subnet_routes_are_planned() {
         &mut own_lost_v6,
     )
     .unwrap_err();
-    assert!(matches!(err, HostNetError::PartialFamily { .. }), "{err:?}");
+    assert!(
+        matches!(err, HostNetError::PartialFamily { ipv4: false, .. }),
+        "{err:?}"
+    );
     assert!(err.routes_in_place());
     assert!(!err.should_retry());
     assert!(err.to_string().contains("TCP/IPv6"), "{err}");
@@ -637,7 +640,7 @@ fn exit_node_is_refused_when_ipv4_is_disabled_on_the_tun_adapter() {
         interface.broken.set(broken);
         let error = apply_routes(&interface, no_v4, routes, &mut own).unwrap_err();
         assert!(
-            matches!(error, HostNetError::PartialFamily { .. }),
+            matches!(error, HostNetError::PartialFamily { ipv4: true, .. }),
             "{error:?}"
         );
         assert!(error.to_string().contains("TCP/IPv4"), "{error}");

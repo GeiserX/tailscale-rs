@@ -56,7 +56,6 @@ test-util = []
 # `test-util` provides the paused clock the receive-pump backoff tests run on.
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-test.workspace = true
-ts_netns = { workspace = true, features = ["test-util"] }
 ts_test_util.workspace = true
 
 [lints]

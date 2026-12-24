@@ -2758,8 +2758,13 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             return Ok(());
         };
         // While the tunnel is withdrawn, the selection is only stored. An old route that stays is no
-        // reason to refuse it.
-        if routes_went_in(&result) || self.withdrawn {
+        // reason to refuse it. An exit node that gets no IPv4 is refused, also when the one before it
+        // has lost IPv4 already: the caller must not take it for one that works.
+        let without_v4 = matches!(
+            result,
+            Err(ts_host_net::HostNetError::PartialFamily { ipv4: true, .. })
+        );
+        if (routes_went_in(&result) && !without_v4) || self.withdrawn {
             if let Err(ref e) = result {
                 log_resteer_failure(e);
             }
@@ -8350,6 +8355,7 @@ pub(crate) mod tests {
                         Some(("partial", e)) => Err(HostNetError::PartialFamily {
                             reason: e.to_owned(),
                             retry: false,
+                            ipv4: false,
                         }),
                         _ => Err(HostNetError::Route(msg)),
                     },

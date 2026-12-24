@@ -403,7 +403,11 @@ impl InstalledRoutes {
         }
         self.if_name = if_name.to_owned();
         let mut added = Vec::new();
-        for net in required {
+        // First those that are there already as far as we know. An exit node in use must not look
+        // incomplete because a new route is refused.
+        let mut first = required.to_vec();
+        first.sort_by_key(|net| !self.unverified.contains(net));
+        for net in &first {
             if self.unverified.contains(net) {
                 add(&self.if_name, net).inspect_err(|_| {
                     drop(Self::remove_except(
@@ -808,6 +812,7 @@ mod imp {
                     result,
                     reason.to_owned(),
                     retry,
+                    false,
                 )),
                 None => result,
             }
@@ -3633,6 +3638,31 @@ mod tests {
                 fake.take();
             }
         }
+    }
+
+    /// A new subnet that the kernel refuses does not make the exit node in use look incomplete, also
+    /// when it comes before the exit routes.
+    #[test]
+    fn a_refused_subnet_leaves_the_exit_routes_verified() {
+        let mut fake = FakeIp {
+            v6_usable: true,
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let exit = exit_routes();
+        fake.apply(&mut host, &exit, true).unwrap();
+        crate::HostNet::restore_exit_routes(&mut host);
+        assert!(!host.has_exit_routes_with(true));
+        let mut wider = exit.clone();
+        wider.routed.insert(0, "192.0.2.0/24".parse().unwrap());
+        fake.fail_route = Some("192.0.2.0/24");
+        let refused = fake.apply(&mut host, &wider, true);
+        assert!(
+            matches!(refused, Err(HostNetError::Route(_))),
+            "{refused:?}"
+        );
+        assert!(host.has_exit_routes_with(true));
     }
 
     /// An old route that cannot be deleted does not hide that IPv6 goes around the exit node.

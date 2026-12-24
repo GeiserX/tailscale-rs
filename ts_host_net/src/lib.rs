@@ -241,6 +241,9 @@ pub enum HostNetError {
         reason: String,
         /// Whether the next apply can succeed without a change of the host's configuration.
         retry: bool,
+        /// Whether it is IPv4 that goes around the exit node. The runtime then refuses to select
+        /// another exit node.
+        ipv4: bool,
     },
     /// A DNS programming command failed.
     #[error("dns program command failed: {0}")]
@@ -261,12 +264,18 @@ impl HostNetError {
         result: Result<(), HostNetError>,
         reason: String,
         retry: bool,
+        ipv4: bool,
     ) -> Self {
         match result {
-            Ok(()) => Self::PartialFamily { reason, retry },
+            Ok(()) => Self::PartialFamily {
+                reason,
+                retry,
+                ipv4,
+            },
             Err(e) if e.routes_in_place() => Self::PartialFamily {
                 reason: format!("{reason}; also, {e}"),
                 retry: true,
+                ipv4,
             },
             Err(e) => e,
         }

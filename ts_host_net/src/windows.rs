@@ -481,6 +481,9 @@ fn apply_routes(
             return Err(err);
         }
     };
+    let has_v4_default =
+        |routes: &HostRoutes| routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let v4_around = has_v4_default(routes) && !has_v4_default(&plan);
     let done =
         sync_addresses(interface, &addresses).map_err(|e| route_error("interface address", e))?;
     let result = own.apply(interface, plan);
@@ -494,7 +497,9 @@ fn apply_routes(
         undo_addresses(interface, &done);
     }
     match partial_warning {
-        Some(reason) => Err(HostNetError::partial_family(result, reason, false)),
+        Some(reason) => Err(HostNetError::partial_family(
+            result, reason, false, v4_around,
+        )),
         None => result,
     }
 }

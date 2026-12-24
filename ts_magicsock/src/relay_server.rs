@@ -971,24 +971,8 @@ struct StunCycle {
     in_flight: HashMap<StunTxId, usize>,
 }
 
-/// Keep what `sock` sends out of the TUN interface, so that relay traffic does not go into this
-/// node's own exit node or an accepted subnet (Go `trySetSOMark`, `net/udprelay/server.go:600-619`,
-/// for Linux). `addr` is the address the socket is bound to. On an error the socket stays as it is.
-///
-/// On Windows this binds the socket to the interface of the default route, so it must be done again
-/// when that can have changed.
-fn keep_out_of_tun(sock: &socket2::SockRef<'_>, addr: SocketAddr) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", windows, test))]
-    return ts_netns::apply_underlay_bypass(sock, addr);
-    #[cfg(not(any(target_os = "linux", windows, test)))]
-    {
-        let _ = (sock, addr);
-        Ok(())
-    }
-}
-
-/// Bind a non-blocking UDP socket on `addr`, kept out of the TUN interface, with 7 MiB buffer
-/// tuning (mirroring Go `net/udprelay/server.go:577-684`).
+/// Bind a non-blocking UDP socket on `addr`, applying the workspace's `SO_MARK` (where enabled)
+/// and 7 MiB buffer tuning (mirroring Go `net/udprelay/server.go:577-684`).
 fn bind_relay_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -1000,8 +984,14 @@ fn bind_relay_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
         drop(sock.set_only_v6(true));
     }
     sock.set_nonblocking(true)?;
-    if let Err(error) = keep_out_of_tun(&socket2::SockRef::from(&sock), addr) {
-        tracing::warn!(%error, %addr, "peer relay traffic can go into the tunnel");
+    #[cfg(target_os = "linux")]
+    {
+        // Best-effort SO_MARK so relay traffic does not route back into a TUN exit node
+        // (Go `trySetSOMark`, `net/udprelay/server.go:600-619`).
+        drop(ts_netns::apply_underlay_bypass(
+            &socket2::SockRef::from(&sock),
+            addr,
+        ));
     }
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
@@ -1135,7 +1125,6 @@ impl UdpRelayServer {
         if !config.only_static_addr_ports {
             tasks.spawn(addr_discovery_loop(
                 uc4.clone(),
-                uc6.clone(),
                 uc4_port,
                 uc6_port,
                 state.clone(),
@@ -1609,7 +1598,6 @@ fn next_stun_servers(all: &[SocketAddr], next: &mut usize) -> Vec<SocketAddr> {
 /// immediately when [`UdpRelayServer::set_stun_servers`] supplies new STUN servers.
 async fn addr_discovery_loop(
     uc4: Arc<UdpSocket>,
-    uc6: Option<Arc<UdpSocket>>,
     uc4_port: u16,
     uc6_port: u16,
     state: Arc<Mutex<RelayServerState>>,
@@ -1621,14 +1609,6 @@ async fn addr_discovery_loop(
 ) {
     let mut next_server = 0usize;
     while !*shutdown.borrow() {
-        for sock in [Some(&uc4), uc6.as_ref()].into_iter().flatten() {
-            let done = sock
-                .local_addr()
-                .and_then(|addr| keep_out_of_tun(&socket2::SockRef::from(&**sock), addr));
-            if let Err(error) = done {
-                tracing::debug!(%error, "peer relay traffic can go into the tunnel");
-            }
-        }
         let servers = next_stun_servers(
             &stun_servers.lock().unwrap_or_else(|e| e.into_inner()),
             &mut next_server,
@@ -2854,48 +2834,6 @@ mod tests {
         let sessions = st.lock().unwrap().sessions();
         assert_eq!(sessions[0].client1.endpoint, None);
         assert_eq!(sessions[0].client2.endpoint, None);
-    }
-
-    /// Both sockets stay out of the tunnel, and follow a default route that changes later.
-    #[tokio::test]
-    async fn the_relay_sockets_are_kept_out_of_the_tunnel() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let seen = calls.clone();
-        let _guard = ts_netns::test_hooks::install_bypass_hook(move |addr| {
-            seen.lock().unwrap().push(addr);
-            Ok(())
-        })
-        .await;
-        let server = UdpRelayServer::bind(RelayServerConfig {
-            enable_ipv6: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        // Other tests bind relay sockets at the same time, but not at these ports. The IPv6 socket asks
-        // for the port that the IPv4 one got, so that port comes once before the bind already.
-        let mut ports = vec![(true, server.port_v4(), 1)];
-        if server.port_v6() != 0 {
-            let before = usize::from(server.port_v6() == server.port_v4());
-            ports.push((false, server.port_v6(), before + 1));
-        }
-        let count = |v4: bool, port: u16| {
-            let calls = calls.lock().unwrap();
-            let is_it = |addr: &&SocketAddr| addr.is_ipv4() == v4 && addr.port() == port;
-            calls.iter().filter(is_it).count()
-        };
-        assert!(count(true, 0) > 0, "before the bind");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while ports
-                .iter()
-                .any(|&(v4, port, times)| count(v4, port) < times)
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("each discovery cycle does it again for both sockets");
-        server.close().await;
     }
 
     /// With one STUN server that drops the first two probes, staggered retransmission within the
