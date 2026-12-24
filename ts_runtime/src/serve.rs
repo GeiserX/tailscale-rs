@@ -124,9 +124,10 @@ struct Inner {
     running: Option<Running>,
 }
 
-/// The accept loops of one config. Dropping `stop` ends them and closes their listeners.
+/// The accept loops of one config.
 struct Running {
-    stop: oneshot::Sender<()>,
+    /// Dropping it ends them and closes their listeners.
+    _stop: oneshot::Sender<()>,
     /// Ends when the listeners are closed.
     task: tokio::task::JoinHandle<()>,
     /// Its sender is dropped when the listeners of all earlier configs are closed.
@@ -213,12 +214,12 @@ impl ServeManager {
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.state = state;
-        let old = inner.running.take();
+        // Dropping `_stop` here tells the loops to end before this returns.
+        let old = inner.running.take().map(|old| old.task);
         let task = tokio::spawn(async move {
-            if let Some(Running { stop, task, .. }) = old {
-                drop(stop);
+            if let Some(old) = old {
                 // An error means that the task is gone, and its listeners with it.
-                let _ended = task.await;
+                let _ended = old.await;
             }
             drop(earlier_open);
             // Bind here, where nothing cancels it: a cancelled bind can leave its port taken.
@@ -247,7 +248,7 @@ impl ServeManager {
             loops.shutdown().await;
         });
         inner.running = Some(Running {
-            stop,
+            _stop: stop,
             task,
             earlier_closed,
         });

@@ -2737,8 +2737,13 @@ impl Device {
         loop {
             // A listener that was just dropped can still have its tailnet socket open, and the bind of
             // Serve would fail.
-            self.funnel.closed(&ports).await;
-            self.tls.closed(&ports).await;
+            let closed = async {
+                self.funnel.closed(&ports).await;
+                self.tls.closed(&ports).await;
+                Ok(())
+            };
+            // Not without a way out: see `bind_tls_port`.
+            self.until_stop(closed).await?;
             {
                 let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
                 // Another `set_serve_config` may have stored a config while certificates were being
@@ -3015,17 +3020,25 @@ impl Device {
         if self.get_serve_config().has_tcp_port(port) {
             return Err(failed("port already used by serve config".to_owned()));
         }
-        // One of the other kind that was just dropped can still have its socket open.
-        self.funnel.closed(&[port]).await;
-        self.tls.closed(&[port]).await;
-        // So can a Serve config that was just replaced.
-        let earlier = {
-            let serve = self.serve.lock().unwrap_or_else(|e| e.into_inner());
-            serve.as_ref().map(|serve| serve.earlier_closed())
+        let closed = async {
+            // One of the other kind that was just dropped can still have its socket open.
+            self.funnel.closed(&[port]).await;
+            self.tls.closed(&[port]).await;
+            // So can a Serve config that was just replaced.
+            let earlier = {
+                let serve = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+                serve.as_ref().map(|serve| serve.earlier_closed())
+            };
+            if let Some(earlier) = earlier {
+                earlier.await;
+            }
+            Ok(())
         };
-        if let Some(earlier) = earlier {
-            earlier.await;
-        }
+        // Those sockets close in tasks of the runtime that opened them. If that one no longer runs, only
+        // the stop of the device ends this wait.
+        self.until_stop(closed)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
         self.tcp_listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
             .await
             .map_err(|e| failed(e.to_string()))
