@@ -264,7 +264,9 @@ fn refuse_ipv6(reject: Option<&Reply>, peer: SocketAddr, dst: SocketAddr, payloa
 /// the original destination the peer targeted. Each reply refreshes the flow's `last` activity.
 ///
 /// A reply the overlay socket can't send (e.g. larger than its buffer) is dropped; the pump keeps
-/// running, so one oversized datagram doesn't silence the rest of the flow.
+/// running, so one oversized datagram doesn't silence the rest of the flow. It also outlives an error
+/// of `recv`: that is an ICMP error for a datagram sent before, for example because nothing listened
+/// on the port yet. The pump ends with its flow.
 fn spawn_reply_pump(
     real: Arc<tokio::net::UdpSocket>,
     overlay: Arc<OverlayUdpSocket>,
@@ -285,7 +287,8 @@ fn spawn_reply_pump(
                 }
                 Err(e) => {
                     tracing::debug!(%peer, error = %e, "udp reply recv failed");
-                    return;
+                    // So that an error that stays does not keep a CPU busy.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
         }
@@ -352,6 +355,39 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), round_trip)
             .await
             .expect("the datagram was never relayed");
+    }
+
+    /// A datagram to a port on which nothing listens yet comes back as an error of the socket. The
+    /// flow still relays the replies of a server that starts later.
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_silence_the_flow() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        drop(server);
+
+        let real = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        real.connect(addr).await.unwrap();
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let any = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+        let overlay = Arc::new(fwd_ch.udp_bind(any).await.unwrap());
+        let peer_addr = SocketAddr::new(peer_ip.into(), 20000);
+        let peer = peer_ch.udp_bind(peer_addr).await.unwrap();
+        let last = Arc::new(AtomicU64::new(0));
+        let pump = spawn_reply_pump(real.clone(), overlay, peer_addr, addr.ip(), last, || 0);
+
+        real.send(b"too early").await.unwrap();
+        // Long enough for the pump to get the error.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let server = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        server
+            .send_to(b"pong", real.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let reply = tokio::time::timeout(Duration::from_secs(10), peer.recv_from(&mut buf));
+        let (from, n) = reply.await.expect("the flow is silent").unwrap();
+        assert_eq!((from, &buf[..n]), (addr, &b"pong"[..]));
+        pump.abort();
     }
 
     /// The timer that reaps idle flows fires while datagrams arrive, for the first time when the port
