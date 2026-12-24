@@ -455,6 +455,17 @@ fn nft_live_over_ipt(
         } else {
             vec![]
         };
+        // A rule that is replaced in place keeps its handle.
+        let shown = |objects: &[Value], handle: u64| {
+            let mut rules = nft_rules(family, table, objects);
+            let rule = rules.find(|r| r["handle"] == handle)?;
+            let mut expr = rule["expr"].as_array().cloned().unwrap_or_default();
+            expr.retain(|e| e.get("counter").is_none());
+            Some((rule["comment"].clone(), expr))
+        };
+        if old.iter().any(|h| shown(before, *h) != shown(after, *h)) {
+            return Ok(None);
+        }
         for handle in old {
             let delete = format!("delete rule {scope} {base} handle {handle}");
             if !live.unhook.contains(&delete) {
@@ -910,8 +921,11 @@ mod system {
     /// cleanup of both backends at start (wgengine/router/osrouter/router_linux.go:1944-1955,
     /// util/linuxfw/iptables.go:206-245, nftables_runner.go:2391-2446).
     fn sweep_other_stores(used: Option<Backend>) {
-        for backend in other_stores(used, iptables_is_nft(Family::V4)) {
-            sweep(backend, used.is_some());
+        // A host can have the nf_tables variant for one family and the legacy one for the other.
+        for family in Family::ALL {
+            for backend in other_stores(used, iptables_is_nft(family)) {
+                sweep(backend, family, used.is_some());
+            }
         }
     }
 
@@ -929,18 +943,24 @@ mod system {
     /// (wgengine/router/osrouter/router_linux.go:1944-1955). When the earlier process used the same
     /// one, this changes nothing.
     fn sweep_unreadable(used: Backend, target: &[Table]) {
-        let readable = |t: &Table| Backend::Ipt.live(t.family, t.name).is_ok();
-        if used == Backend::Ipt && !target.iter().all(readable) {
-            sweep(Backend::Nft, true);
+        if used != Backend::Ipt {
+            return;
+        }
+        let mut shared = Family::ALL.to_vec();
+        shared.retain(|family| iptables_is_nft(*family));
+        let unreadable =
+            |t: &Table| shared.contains(&t.family) && Backend::Ipt.live(t.family, t.name).is_err();
+        if target.iter().any(unreadable) {
+            for family in shared {
+                sweep(Backend::Nft, family, true);
+            }
         }
     }
 
-    fn sweep(backend: Backend, managed: bool) {
-        for family in Family::ALL {
-            for table in TABLES {
-                if let Err(error) = commit(&backend, backend, family, table, false, managed, None) {
-                    tracing::warn!(%error, ?family, table, "old netfilter rules remain");
-                }
+    fn sweep(backend: Backend, family: Family, managed: bool) {
+        for table in TABLES {
+            if let Err(error) = commit(&backend, backend, family, table, false, managed, None) {
+                tracing::warn!(%error, ?family, table, "old netfilter rules remain");
             }
         }
     }
@@ -964,7 +984,7 @@ mod system {
             let tables = driver.tables(routes)?;
             let enabling = routes.netfilter.mode == NetfilterMode::On
                 && !self.installed.iter().any(|t| t.name == "mangle");
-            if !self.swept && iptables_is_nft(Family::V4) {
+            if !self.swept {
                 sweep_unreadable(driver.backend, &tables);
             }
             self.replace(&tables, false)?;
@@ -1509,6 +1529,25 @@ mod tests {
         // A table that changes while it is read gives no answer, never a wrong handle.
         assert_eq!(read(&nft_view(&[4, 9]), listing, &view), None);
         assert_eq!(read(&nft_view(&[4, 8, 7]), listing, &view), None);
+
+        // A rule that is replaced in place keeps its handle, and its counter changes all the time.
+        let with = |expr: Value| {
+            let mut view = view.clone();
+            let ours = view
+                .iter_mut()
+                .find(|o| o["rule"]["handle"] == 9 && o["rule"]["family"] == "ip");
+            ours.unwrap()["rule"]["expr"] = expr;
+            view
+        };
+        let counted = |packets: u64| {
+            with(
+                serde_json::json!([{"xt":null},{"counter":{"packets":packets}},
+                {"jump":{"target":"ts-input"}}]),
+            )
+        };
+        assert!(read(&counted(1), listing, &counted(2)).is_some());
+        let replaced = with(serde_json::json!([{"accept":null}]));
+        assert_eq!(read(&view, listing, &replaced), None);
     }
 
     // iptables fails on a table with some rules of nft, or leaves rules out. The old hooks go all the
@@ -2249,6 +2288,65 @@ flush chain ip filter ts-input
                 after.contains("jump ts-input") && after.contains("dport 22"),
                 "{after}"
             );
+        }
+
+        // `iptables` can be the nf_tables variant and `ip6tables` the legacy one. The rules that an
+        // earlier process left in the legacy store have to go, or its drops stay in force.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn each_family_can_have_its_own_iptables_variant() {
+            const CHILD: &str = "TS_TEST_MIXED_IPTABLES";
+            if std::env::var_os(CHILD).is_none() {
+                for [v4, v6] in [["nft", "legacy"], ["legacy", "nft"]] {
+                    reset();
+                    let dir = sh("mktemp -d").trim().to_owned();
+                    sh(&format!(
+                        "for i in sh nft; do ln -s \"$(command -v $i)\" {dir}/$i; done
+                        for i in '' -restore -save; do
+                            ln -s \"$(command -v iptables-{v4}$i)\" {dir}/iptables$i
+                            ln -s \"$(command -v ip6tables-{v6}$i)\" {dir}/ip6tables$i
+                        done"
+                    ));
+                    let name = std::thread::current().name().unwrap().to_owned();
+                    let out = Command::new(std::env::current_exe().unwrap())
+                        .args(["--ignored", "--exact", "--test-threads=1", &name])
+                        .env("PATH", &dir)
+                        .env(CHILD, "1")
+                        .output()
+                        .unwrap();
+                    sh(&format!(
+                        "for i in iptables ip6tables; do for t in filter nat mangle; do
+                            {dir}/$i -t $t -F; {dir}/$i -t $t -X; done; done; rm -r {dir}"
+                    ));
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    assert!(text.contains("1 passed; 0 failed"), "{v4} {v6}: {out:?}");
+                }
+                return;
+            }
+            let on = with_mode(NetfilterMode::On);
+            let nft_is_v4 = sh("iptables --version").contains("nf_tables");
+            let nft_is_v6 = sh("ip6tables --version").contains("nf_tables");
+            assert_ne!(nft_is_v4, nft_is_v6);
+            let legacy = if nft_is_v4 { "ip6tables" } else { "iptables" };
+
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            let list = format!("{legacy} -t filter -S; {legacy} -t nat -S; {legacy} -t mangle -S");
+            assert!(sh(&list).contains("ts-forward"));
+            firewall(Backend::Nft).apply(&on, true).unwrap();
+            let left = sh(&list);
+            assert!(!left.contains("ts-"), "{left}");
+            let hooks = || {
+                ["ip", "ip6"].map(|family| {
+                    let table = sh(&format!("nft list table {family} filter"));
+                    table.matches("jump ts-input").count()
+                })
+            };
+            assert_eq!(hooks(), [1, 1]);
+
+            // And back: nothing of nft stays beside the rules of iptables.
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            assert!(sh(&list).contains("ts-forward"));
+            assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 1] });
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.
