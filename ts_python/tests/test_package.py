@@ -41,6 +41,29 @@ class DeviceTest(unittest.IsolatedAsyncioTestCase):
             address, port = listener.local_addr()
             self.assertEqual((str(address), port), ('0.0.0.0', 8080))
 
+    async def test_peerapi_port_is_an_option(self):
+        for port in (None, 0, 41641):
+            await tailscale.connect(control_server_url=self.control_url, peerapi_port=port)
+        with self.assertRaises(OverflowError):
+            await tailscale.connect(control_server_url=self.control_url, peerapi_port=65536)
+
+    async def test_listeners_take_only_the_target_accept(self):
+        device = await tailscale.connect(control_server_url=self.control_url)
+        serve_config = {'name': 'a.b.ts.net', 'port': 443, 'target': {'proxy': '127.0.0.1:80'}}
+
+        for listen in (device.listen_tls, device.listen_funnel):
+            with self.assertRaisesRegex(ValueError, 'only supports target "accept"'):
+                await listen(serve_config)
+
+    async def test_certificates_need_the_acme_feature(self):
+        # The package is built without the feature.
+        device = await tailscale.connect(control_server_url=self.control_url)
+        serve_config = {'name': 'a.b.ts.net', 'port': 443, 'target': 'accept'}
+
+        for call in (device.get_certificate('a.b.ts.net'), device.listen_tls(serve_config)):
+            with self.assertRaisesRegex(ValueError, 'requires the acme feature'):
+                await call
+
     async def test_invalid_route_is_refused(self):
         with self.assertRaises(ValueError):
             await tailscale.connect(control_server_url=self.control_url, advertise_routes=['no route'])

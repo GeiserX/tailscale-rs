@@ -111,8 +111,9 @@ pub unsafe extern "C" fn ts_get_certificate(dev: &device, name: *const c_char) -
 /// Legacy status-only TLS listen entry point.
 ///
 /// Always returns `-1` because this signature cannot return a listener handle (never reports
-/// success without a live listener). When built with the `acme` feature, call
-/// `ts_listen_tls_listener` instead to bind and accept TLS connections.
+/// success without a live listener). To bind and accept TLS connections, build the library with the
+/// `acme` feature, define `TAILSCALE_ACME` before you include the header, and call
+/// `ts_listen_tls_listener` instead.
 ///
 /// # Safety
 ///
