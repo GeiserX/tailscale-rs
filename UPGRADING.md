@@ -22,6 +22,11 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - `Device::whois` names a peer only if no other peer could send from the address, whichever routes and
   exit node this node uses. So it returns `None` for an expired peer when the tailnet has an exit node,
   or a subnet router whose routes cover the address. Before, it did so only while this node used them.
+- There is one exception. `Device::whois` also knows the connections that Serve forwards to a local
+  backend, by their `ip:port` on this host. If the backend is not on a loopback address, but for example
+  at a LAN address of this host, the exit node in use or a subnet router can send from that `ip:port`,
+  and gets the name of the peer behind the forward. For a connection that your own tailnet listener
+  accepted, pass port 0: then the forwards are not looked at.
 
 ### Network stack commands
 

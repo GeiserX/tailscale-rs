@@ -2114,6 +2114,10 @@ impl Runtime {
     /// router whose accepted routes cover it. A connection of that peer then gets the name of the one
     /// that the forward is for. Give no rights by this lookup there, or use a loopback address.
     ///
+    /// The other way round, that peer gets the same name in an app that accepts tailnet connections
+    /// itself and looks up their source here. So pass port 0 for a connection that your own tailnet
+    /// listener accepted: then the forwards are not looked at.
+    ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
     /// application rules authorize for traffic from the looked-up node (the flow source) to THIS
