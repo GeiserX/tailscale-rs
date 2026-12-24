@@ -17,6 +17,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   documentation of the method lists when it returns `Ok` without new routes, for example before the
   first network map.
 
+### WhoIs
+
+- `Device::whois` names a peer only if no other peer could send from the address, whichever routes and
+  exit node this node uses. So it returns `None` for an expired peer when the tailnet has an exit node,
+  or a subnet router whose routes cover the address. Before, it did so only while this node used them.
+
 ### Exit-node suggestions
 
 - `ExitNodeSuggestion` has a new field, `location: Option<Location>`. Add it where you build the

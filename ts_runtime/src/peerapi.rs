@@ -2981,7 +2981,6 @@ pub(crate) mod tests {
         let shared: IpAddr = SHARED.parse().unwrap();
         for (case, mut nodes, sender, named) in cases {
             for (accept_routes, exit) in [(true, None), (false, Some("n2")), (true, Some("n2"))] {
-                let exit_id = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
                 // Each database has an order of its own.
                 for _ in 0..8 {
                     nodes.rotate_left(1);
@@ -2990,8 +2989,7 @@ pub(crate) mod tests {
                     let got = resolve_source_peer(&v, shared).map(|peer| peer.id);
                     assert_eq!(got, sender.filter(|_| sender == named), "{case}");
                     let peers = v.peers.as_ref().unwrap();
-                    let exit = exit_id.as_ref();
-                    let got = crate::src_filter::peer_at(peers, accept_routes, exit, shared);
+                    let got = crate::src_filter::peer_at(peers, shared);
                     assert_eq!(got.map(|peer| peer.id), named, "{case}");
                 }
             }

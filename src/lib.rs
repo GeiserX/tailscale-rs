@@ -1884,7 +1884,8 @@ impl Device {
 
     /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).
     ///
-    /// Returns `Ok(None)` if no tailnet node owns that address.
+    /// Returns `Ok(None)` if no tailnet node owns that address. A peer owns it only if, whichever
+    /// routes and exit node this node uses, no other peer may send from it.
     ///
     /// A backend behind a `TCPForward` port of [`Device::set_serve_config`] sees its connections
     /// come from this host. Pass the source `ip:port` it sees, while the connection is open, and
