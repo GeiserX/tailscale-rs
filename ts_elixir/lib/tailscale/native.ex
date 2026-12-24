@@ -370,7 +370,10 @@ defmodule Tailscale.Native do
 
   @doc """
   Map a tailnet source `{ip, port}` to the node that owns its IP (like `tsnet`'s `WhoIs`).
-  Only the IP is used; the port is ignored.
+
+  For a connection that your own tailnet listener accepted, pass port 0. With another port, an address
+  that no node owns is also looked up among the connections that Serve forwards to a local backend. The
+  answer is then the peer behind the forward.
   """
   @spec whois(device(), {Tailscale.ip_addr(), :inet.port_number()}) ::
           {:ok, Tailscale.WhoIs.t() | nil} | {:error, any()}
