@@ -87,6 +87,8 @@ impl WindowsHostNet {
 
 impl HostNet for WindowsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+        // Before anything that can fail: see `OwnRoutes::has_exit_routes`.
+        self.routes.self_v4 = Some(routes.self_v4);
         let failed = |e: io::Error| HostNetError::Route(format!("interface lookup: {e}"));
         let luid = luid_of(&routes.if_name).map_err(failed)?;
         // SAFETY: `NET_LUID_LH.Value` is a plain u64 valid for any bit pattern.

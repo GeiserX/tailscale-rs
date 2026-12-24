@@ -1957,7 +1957,8 @@ impl Device {
     /// An exit node that is already in use can lose IPv6 later, for example when IPv6 comes up on an
     /// interface without IPv6 policy routing. Selecting another one then still returns `Ok`, and the
     /// router health in [`Device::status`](Self::status) says that IPv6 goes around the exit node.
-    /// Without IPv4, selecting another one fails.
+    /// On Windows, selecting another one fails while the adapter does not have the node's tailnet IPv4
+    /// address.
     /// Clearing an exit node (`None`) returns `Ok` even if the host keeps old routes;
     /// check [`Device::status`](Self::status) health warnings for route cleanup failures.
     ///

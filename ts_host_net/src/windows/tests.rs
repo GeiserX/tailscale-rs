@@ -689,6 +689,20 @@ fn losing_ipv4_address_at_runtime_keeps_existing_exit_routes() {
         v6: true,
     };
     assert!(!own.has_exit_routes(&interface, no_v4));
+
+    // Windows refuses a new address, so the old one stays with the routes.
+    let new_v4 = HostRoutes {
+        self_v4: "100.64.0.99/32".parse().unwrap(),
+        ..exit
+    };
+    interface.broken.set(Some((net("100.64.0.99/32"), true)));
+    let result = apply_routes(&interface, BOTH, &new_v4, &mut own);
+    assert!(matches!(result, Err(HostNetError::Route(_))), "{result:?}");
+    assert_eq!(interface.routed(), before);
+    assert!(!own.has_exit_routes(&interface, BOTH));
+    interface.broken.set(None);
+    apply_routes(&interface, BOTH, &new_v4, &mut own).unwrap();
+    assert!(own.has_exit_routes(&interface, BOTH));
 }
 
 #[test]
