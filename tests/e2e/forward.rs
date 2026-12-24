@@ -2,7 +2,7 @@
 //! needs root for a network namespace with addresses of its own.
 
 use core::time::Duration;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use tailscale::{Config, Device};
 use tokio::net::{TcpListener, UdpSocket};
@@ -150,9 +150,16 @@ async fn forwards_ipv6(tun: bool) {
     // Exit traffic does not reach the neighbours of the exit node, nor the node itself.
     let local = TcpListener::bind("[::]:0").await.unwrap();
     let port = local.local_addr().unwrap().port();
-    for dst in ["2001:db8:3::9", "::1", "fc00::1"] {
+    for dst in ["2001:db8:3::9", "fc00::1"] {
         is_refused_fast(&client, &format!("[{dst}]:{port}")).await;
     }
+    // The refusal for a loopback address comes from that address, and the client drops it: no peer may
+    // send from there. So this dial only ends when it gives up.
+    let loopback = client.tcp_connect((Ipv6Addr::LOCALHOST, port).into());
+    let result = tokio::time::timeout(FAST, loopback).await;
+    assert!(!matches!(result, Ok(Ok(_))), "loopback was reached");
+    let accepted = tokio::time::timeout(Duration::from_millis(100), local.accept()).await;
+    assert!(accepted.is_err(), "a connection reached the node itself");
 
     // The host loses its IPv6. Clients learn it at once and go on with IPv4.
     sh("sysctl -qw net.ipv6.conf.lan0.disable_ipv6=1 net.ipv6.conf.wan0.disable_ipv6=1");

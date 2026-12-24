@@ -28,6 +28,12 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   and gets the name of the peer behind the forward. For a connection that your own tailnet listener
   accepted, pass port 0: then the forwards are not looked at.
 
+### Loopback addresses of peers
+
+- Packets that a peer sends from a loopback address are dropped. So a connection through the tunnel to
+  `127.0.0.1` or `::1` of a peer does not work, not even if that peer advertises a route for it. Through
+  an exit node it now ends with a timeout. Before, the exit node refused it at once.
+
 ### Network stack commands
 
 - `stack_control::Command` of `ts_netstack_smoltcp_core` has the new variant `AbortTcp`. Add an arm for
