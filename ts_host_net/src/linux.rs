@@ -787,7 +787,7 @@ mod imp {
             let mut result = self.apply_route_tables(routes, v6_usable, ops);
             if result.is_ok() && self.recheck_rules {
                 result = Err(HostNetError::RouteCleanup(
-                    "a policy rule is missing and could not be added".to_owned(),
+                    "the policy rules could not be checked".to_owned(),
                 ));
             }
             if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
@@ -821,7 +821,11 @@ mod imp {
             let installed = self.installed_routes.installed();
             let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
             let reason = match self.ipv6_around_exit(routes, v6_usable) {
-                Some(reason) if !failed || crate::has_v4_exit_routes(installed) => Some(reason),
+                Some(reason)
+                    if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(installed) =>
+                {
+                    Some(reason)
+                }
                 None if failed => {
                     crate::family_without_exit_routes(installed, routes, true, v6_usable)
                         .map(|(reason, _)| (reason, true))
@@ -3699,7 +3703,8 @@ mod tests {
         wider.routed.push("192.0.2.0/24".parse().unwrap());
         fake.fail_route = Some("192.0.2.0/24");
         fake.v6_usable = true;
-        // Without an exit node in use there is nothing to go around.
+        // Without an exit node in use there is nothing to go around, also when accepted subnets cover
+        // all of IPv4.
         let error = fake.apply(&mut host, &wider, true).unwrap_err().to_string();
         assert!(!error.contains("IPv6 traffic"), "{error}");
 
@@ -3751,6 +3756,41 @@ mod tests {
             fake.apply(&mut host, &wider, policy).unwrap();
             fake.teardown(&mut host);
         }
+    }
+
+    #[test]
+    fn accepted_subnets_are_no_exit_node_for_ipv6_to_go_around() {
+        for policy_v6 in [false, true] {
+            let mut fake = FakeIp {
+                policy_v6,
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            let halves = ["0.0.0.0/1", "128.0.0.0/1"].map(|net| net.parse().unwrap());
+            fake.apply(&mut host, &routes(halves.to_vec()), true)
+                .unwrap();
+            let mut first = exit_routes();
+            first.new_exit_node = true;
+            first.routed.push("192.0.2.0/24".parse().unwrap());
+            fake.fail_route = Some("192.0.2.0/24");
+            fake.v6_usable = policy_v6;
+            let error = fake.apply(&mut host, &first, true).unwrap_err();
+            assert!(!error.to_string().contains("goes around"), "{error}");
+        }
+    }
+
+    /// An error to start `ip` names the family too, and stays one that is retried.
+    #[test]
+    fn an_io_error_does_not_hide_the_family_that_goes_around() {
+        let io = HostNetError::Io(std::io::ErrorKind::OutOfMemory.into());
+        let text = io.to_string();
+        let error = HostNetError::partial_family(Err(io), "IPv6 does".into(), false, false);
+        assert!(!error.routes_in_place() && error.should_retry());
+        let error = error.to_string();
+        assert!(
+            error.contains(&text) && error.contains("IPv6 does"),
+            "{error}"
+        );
     }
 
     /// Another exit node is refused for the one reason alone, which is said once.
