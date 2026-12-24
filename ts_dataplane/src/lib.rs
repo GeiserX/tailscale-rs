@@ -1990,11 +1990,17 @@ pub struct DataPlane {
     pub(crate) icmp_waiter_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-/// Whether `src` is a source that no peer may use: one of the node's own addresses, `own`, or an
-/// IPv4-mapped IPv6 address. The latter is another way to write an IPv4 address, and WhoIs reads it
-/// as that one, but the source filter would look it up among the IPv6 routes.
-fn is_own_or_mapped(own: &[std::net::IpAddr], src: std::net::IpAddr) -> bool {
-    own.contains(&src) || matches!(src, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+/// Whether `src` is a source that no peer may use: one of the node's own addresses, `own`, a loopback
+/// address, or an IPv4-mapped IPv6 address.
+///
+/// A loopback address is one of this host, and WhoIs knows the connections that Serve makes to a local
+/// backend by it. An exit node could else send from the address of such a connection. A mapped address
+/// is another way to write an IPv4 address, and WhoIs reads it as that one, but the source filter would
+/// look it up among the IPv6 routes.
+fn no_peer_may_use(own: &[std::net::IpAddr], src: std::net::IpAddr) -> bool {
+    own.contains(&src)
+        || src.is_loopback()
+        || matches!(src, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
 }
 
 impl DataPlane {
@@ -2247,7 +2253,7 @@ impl DataPlane {
                         return false;
                     };
                     // wireguard-go `AllowedPeerSourceIP` (`device/receive.go:521,541`).
-                    let verdict = if is_own_or_mapped(&self.self_addrs, src) {
+                    let verdict = if no_peer_may_use(&self.self_addrs, src) {
                         tracing::trace!(remote_ip = %src, "a source no peer may use");
                         false
                     } else if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
@@ -4558,6 +4564,10 @@ mod tests {
                 ("a free IPv6 tailnet address", unused_v6, b_v6, covered),
                 ("B's own IPv4 address", b_v4, b_v4, false),
                 ("B's own IPv6 address", b_v6, b_v6, false),
+                ("IPv4 loopback", [127, 0, 0, 1].into(), b_v4, false),
+                ("IPv4 loopback", [127, 9, 8, 7].into(), b_v4, false),
+                ("IPv6 loopback", "::1".parse().unwrap(), b_v6, false),
+                ("IPv4 loopback, mapped", mapped("127.0.0.1"), b_v6, false),
                 (
                     "B's IPv4 address, mapped",
                     mapped("100.64.0.2"),

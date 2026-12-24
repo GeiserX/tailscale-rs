@@ -1894,6 +1894,11 @@ impl Device {
     /// can take 360 ms to answer; port 0 skips the lookup. Use [`Device::whois_proto`] when you know
     /// the protocol.
     ///
+    /// If the backend is not on a loopback address, for example at a LAN address of this host, the
+    /// `ip:port` it sees is one that a peer can also send from: the exit node in use, or a subnet
+    /// router whose accepted routes cover it. A connection of that peer then gets the name of the one
+    /// that the forward is for. Give no rights by this lookup there, or use a loopback address.
+    ///
     /// This is how an application authorises an inbound tailnet connection by who opened it. The
     /// result carries the owning user's whole profile ([`WhoIs::user_profile`]), including the
     /// group membership control reported ([`WhoIs::user_groups`]) — the one owner attribute the
