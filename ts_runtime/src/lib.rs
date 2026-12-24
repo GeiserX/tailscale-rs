@@ -6813,6 +6813,8 @@ mod tests {
         /// Refuse any apply whose `routed` list contains this subnet (deterministic across
         /// background `PeerState` republishes).
         refuse_subnet: Arc<std::sync::Mutex<Option<ipnet::Ipv4Net>>>,
+        /// Put in every exit node for one IP family only: the other one is IPv4 (`true`) or IPv6.
+        partial: std::sync::Mutex<Option<bool>>,
         /// Whether the fake host currently has exit routes installed in its route table.
         exit_routes_present: Arc<std::sync::atomic::AtomicBool>,
         /// As `gate`, for the next apply without exit routes.
@@ -6845,6 +6847,13 @@ mod tests {
                 return Err(ts_host_net::HostNetError::Route(format!(
                     "add {bad}: File exists"
                 )));
+            }
+            if is_exit && let Some(ipv4) = *self.state.partial.lock().unwrap() {
+                return Err(ts_host_net::HostNetError::PartialFamily {
+                    reason: "one family".into(),
+                    retry: false,
+                    ipv4,
+                });
             }
             if is_exit {
                 let gate = self.state.gate.lock().unwrap().take();
@@ -6923,6 +6932,7 @@ mod tests {
             results: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             gate: Arc::new(std::sync::Mutex::new(None)),
             refuse_subnet: Arc::new(std::sync::Mutex::new(None)),
+            partial: Default::default(),
             exit_routes_present: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             clear_gate: Arc::new(std::sync::Mutex::new(None)),
             restores: Default::default(),
@@ -7286,9 +7296,20 @@ mod tests {
             .exit_routes_present
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *state.refuse_subnet.lock().unwrap() = Some("0.0.0.0/0".parse().unwrap());
-        let err = runtime.set_exit_node(Some(b)).await.unwrap_err();
+        let err = runtime.set_exit_node(Some(b.clone())).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
-        assert_eq!(runtime.exit_node(), Some(a));
+        assert_eq!(runtime.exit_node(), Some(a.clone()));
+
+        // The host can also put in the IPv6 routes alone. Without IPv4 the switch fails too; without
+        // IPv6 it does not.
+        for ipv4 in [true, false] {
+            *state.partial.lock().unwrap() = Some(ipv4);
+            *state.refuse_subnet.lock().unwrap() = None;
+            let result = runtime.set_exit_node(Some(b.clone())).await;
+            assert_eq!(result.is_err(), ipv4, "{result:?}");
+            let selected = if ipv4 { &a } else { &b };
+            assert_eq!(runtime.exit_node().as_ref(), Some(selected));
+        }
 
         Arc::try_unwrap(runtime)
             .ok()

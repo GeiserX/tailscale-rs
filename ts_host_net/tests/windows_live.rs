@@ -83,12 +83,12 @@ fn ps(script: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Whether `query` finds something. Only its own "not found" counts as absent; any other error fails
-/// the test.
+/// Whether `query` finds something. Only its own "no such object" counts as absent; any other error
+/// fails the test, a missing cmdlet too.
 fn exists(query: &str) -> bool {
     let found = ps(&format!(
         "try {{ @({query}).Count -gt 0 }} catch {{ \
-         if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {{ throw }}; $false }}"
+         if ($_.FullyQualifiedErrorId -notlike 'CmdletizationQuery_NotFound*') {{ throw }}; $false }}"
     ));
     match found.as_str() {
         "True" => true,
