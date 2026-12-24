@@ -8,7 +8,10 @@ use core::{
 
 use smoltcp::iface::SocketHandle;
 
-use crate::{command, socket_impl::tcp::ListenerHandle};
+use crate::{
+    command::{self, request::ReplyState},
+    socket_impl::tcp::ListenerHandle,
+};
 
 /// Commands to control TCP listeners.
 #[derive(Debug)]
@@ -35,6 +38,13 @@ pub enum Command {
     Accept {
         /// The handle of the listener to accept on.
         handle: ListenerHandle,
+    },
+
+    /// Internal form of Accept while its async request is pending.
+    #[doc(hidden)]
+    AcceptPending {
+        handle: ListenerHandle,
+        state: ReplyState,
     },
 
     /// Close the given listener.

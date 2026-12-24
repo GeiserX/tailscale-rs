@@ -32,6 +32,8 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 - `stack_control::Command` of `ts_netstack_smoltcp_core` has the new variant `AbortTcp`. Add an arm for
   it where you match all variants.
+- `tcp::listen::Command` has the new variant `AcceptPending`, for internal use. An `Accept` that you send
+  with `request` arrives at the stack as this one. Add a `_` arm where you match all variants.
 
 ### Exit-node suggestions
 

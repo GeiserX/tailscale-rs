@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
             ready.await.unwrap();
 
             let accept = next_tcp(&mut stack).await;
-            let Command::TcpListen(listen::Command::Accept { handle }) = accept.command
+            let Command::TcpListen(listen::Command::AcceptPending { handle, .. }) = accept.command
             else {
                 panic!("expected accept on the original listener");
             };
