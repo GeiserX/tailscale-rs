@@ -525,6 +525,18 @@ fn apply_routes(
         Some(reason) => Err(HostNetError::partial_family(
             result, reason, false, v4_around,
         )),
+        None if result.as_ref().is_err_and(|e| !e.routes_in_place()) => {
+            let installed = own.installed.installed();
+            match crate::family_without_exit_routes(installed, routes, have.v4, have.v6) {
+                Some((reason, ipv4)) => Err(HostNetError::partial_family(
+                    result,
+                    reason.to_owned(),
+                    true,
+                    ipv4,
+                )),
+                None => result,
+            }
+        }
         None => result,
     }
 }

@@ -538,6 +538,33 @@ fn exit_node_and_subnet_routes_are_planned() {
         assert!(own_lost_v6.has_exit_routes(&interface_lost_v6, no_v6));
     }
 
+    // Also when the adapter has the other family again, but the failed apply took its routes back.
+    let no_v4 = Families {
+        v4: false,
+        v6: true,
+    };
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    let wider = host_routes(&["0.0.0.0/0", "192.0.2.0/24"], &["::/0"]);
+    for (lost, around) in [(no_v6, "IPv6 traffic"), (no_v4, "IPv4 traffic")] {
+        let interface = FakeInterface::default();
+        let mut own = OwnRoutes::default();
+        let _partial = super::apply_routes(&interface, lost, false, &exit, &mut own);
+        assert_eq!(interface.routed().len(), 2);
+        interface.broken.set(Some((subnet, true)));
+        let err = super::apply_routes(&interface, BOTH, false, &wider, &mut own).unwrap_err();
+        assert!(!err.routes_in_place() && err.should_retry(), "{err:?}");
+        for part in ["192.0.2.0/24", around] {
+            assert!(err.to_string().contains(part), "{part}: {err}");
+        }
+        interface.broken.set(None);
+        super::apply_routes(&interface, BOTH, false, &wider, &mut own).unwrap();
+        // With both families in place there is nothing to add.
+        interface.broken.set(Some((net("198.51.100.0/24"), true)));
+        let more = host_routes(&["0.0.0.0/0", "198.51.100.0/24"], &["::/0"]);
+        let err = super::apply_routes(&interface, BOTH, false, &more, &mut own).unwrap_err();
+        assert!(!err.to_string().contains("traffic"), "{err}");
+    }
+
     // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
     // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes
     // with PartialFamily rather than dropping the whole tailnet.
