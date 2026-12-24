@@ -75,6 +75,270 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.70.0](https://github.com/GeiserX/tailscale-rs/compare/v0.69.0...v0.70.0) (2026-12-24)
+
+### Security
+
+Update if your node serves the PeerAPI, or if your program uses `whois` to decide what a peer may do.
+
+* **`whois` names a peer only if no other peer could send from the address.** For a moment after a change of accepted routes or of the exit node, `whois` could name one peer while another one sent from its address. The identity headers of Serve and the SSH policy use the same lookup. The node now also drops packets that a peer sends from a loopback address, because `whois` knows the connections of Serve to a local backend by such an address.
+  * Limit: if the backend of Serve is not on a loopback address, the exit node in use or a subnet router can still send from the address that `whois` knows. For a connection that your own tailnet listener accepted, pass port 0.
+* **The PeerAPI ends the connections of an address that moves to another peer.** When an address went to another peer, up to 256 KiB of an answer could still wait in the send buffer, and the new peer got it. A request of the earlier peer could also get the rights of the new one. The PeerAPI now ends the requests and connections of an address that changes its owner. TCP sequence numbers now start from a random seed.
+  * Limit: this makes the window much smaller, but does not close it. The tunnel can get a new network map before the PeerAPI does. Until the PeerAPI has it too, data can still go to the new peer, and a request of the new peer, for instance an upload, is treated as one of the old peer. [#1071](https://github.com/GeiserX/tailscale-rs/issues/1071) has the details.
+
+### Upgrade notes
+
+[`UPGRADING.md`](https://github.com/GeiserX/tailscale-rs/blob/v0.70.0/UPGRADING.md#0700) has every step. Look at these first:
+
+* **Loopback routes:** a route for a loopback address, such as `127.0.0.1/32`, no longer reaches the service there. Let the service listen on another address of its host, and advertise a route for that address. A dial to a loopback address through an exit node ends with a timeout.
+* **WhoIs:** an expired peer is no longer named if the tailnet has an exit node, or a subnet router whose routes cover its address.
+* **Funnel:** `Device::listen_funnel` with `funnel_only` returns an error if `Config::peerapi_port` is not set.
+* **C:** `ts_config` has a new last field. Compile your code again with the new header.
+* **Windows:** exit nodes and accepted subnet routes are new there. A whole node with an exit node has not run on a Windows machine yet, so test it before you depend on it.
+
+### ⚠ BREAKING CHANGES
+
+* **runtime,control:** `ExitNodeSuggestion` has a new field `location`. `Location.priority` is an `i64` and no longer a `usize`. A node is suggested only if it offers both `0.0.0.0/0` and `::/0`.
+
+### Features
+
+* advertise IPv6 subnet routes ([7ac75d6](https://github.com/GeiserX/tailscale-rs/commit/7ac75d62fe8e037c267dc3cf42ac6277e8a3a215))
+* **bindings:** offer ACME certificates and Funnel in C and Python ([93a9698](https://github.com/GeiserX/tailscale-rs/commit/93a96983fa13bdaa9c7fa256f03f59b7102d20cb))
+* **control:** allow the app connector in TUN mode ([117d6ae](https://github.com/GeiserX/tailscale-rs/commit/117d6ae56071c566e82adf6c970aee0df9c2b996))
+* **forwarder:** accept IPv6 TCP and UDP flows ([a95d1f8](https://github.com/GeiserX/tailscale-rs/commit/a95d1f8ccfe18ee18f88cbdab2a8cfe3db673139))
+* **forwarder:** answer pings to IPv6 hosts behind a subnet route ([d925fea](https://github.com/GeiserX/tailscale-rs/commit/d925feac4ea1bc406fb133b1d7db75be76d6c00b))
+* **forwarder:** dial IPv6 destinations of subnet routes and exit traffic ([3b2479b](https://github.com/GeiserX/tailscale-rs/commit/3b2479bd910901e647a5133ed61c2bf03216d4d5))
+* **funnel:** allow `funnel_only` in TUN mode with a PeerAPI ([d9e355e](https://github.com/GeiserX/tailscale-rs/commit/d9e355e8b1fb5e357e3d7bf9bfa013d026ca0568))
+* **health:** warn about a peer relay server next to an exit node ([3e759b9](https://github.com/GeiserX/tailscale-rs/commit/3e759b960a1f8ed11fd66c764547838d3eb8fd34))
+* **netstack:** report which endpoints a stack has open ([24e869b](https://github.com/GeiserX/tailscale-rs/commit/24e869ba23569a751ecc445f2a5ac22be91641c9))
+* **runtime,control:** rank exit-node suggestions by location and traffic steering ([66813bc](https://github.com/GeiserX/tailscale-rs/commit/66813bc002ea67d2e19ecb64e4a66ae39ccf53cc))
+* **runtime:** admit UnsignedPeerAPIOnly peers under tailnet lock ([21c19c9](https://github.com/GeiserX/tailscale-rs/commit/21c19c9773160530f941d4118ba97d7019ed9045))
+* **runtime:** answer the program's own DNS questions in TUN mode ([4157914](https://github.com/GeiserX/tailscale-rs/commit/415791432fa082f17aeabf7816a73e2e7f9dc816))
+* **runtime:** give IPv6 packets for advertised routes to the forwarder ([690908f](https://github.com/GeiserX/tailscale-rs/commit/690908fcb22ee3992878eeae814a9350fb4c402e))
+* **runtime:** let a program listen and dial while its node runs in TUN mode ([77a4633](https://github.com/GeiserX/tailscale-rs/commit/77a463354394821aea209b52441ca90182fb247d))
+* **runtime:** let UnsignedPeerAPIOnly peers open the PeerAPI ([f9c5569](https://github.com/GeiserX/tailscale-rs/commit/f9c5569ff24bb877ab0e82ac9d6d4bd351172d7d))
+* **runtime:** serve the PeerAPI in TUN mode ([a24394d](https://github.com/GeiserX/tailscale-rs/commit/a24394de93b6a5fe10b279eab988a5b735e1148c))
+* **windows:** support exit nodes and subnet routes in TUN mode ([6334974](https://github.com/GeiserX/tailscale-rs/commit/6334974685b7c4dbb0a0a4e136ae15274dda34aa))
+
+
+### Bug Fixes
+
+* **checks:** find sockets that the forwarder check missed ([60c56ff](https://github.com/GeiserX/tailscale-rs/commit/60c56ff3154d8017127e1bd07723dd775c68a3cf))
+* **control:** do not advertise a 4via6 route that leads nowhere ([70bed96](https://github.com/GeiserX/tailscale-rs/commit/70bed96975d1b8956ed87ebf2426d048732380a3))
+* **control:** keep the text of a web client refusal out of the error text ([3b68691](https://github.com/GeiserX/tailscale-rs/commit/3b6869154f13d4b4f7cb6b69fffbf1a4ddd2ba05))
+* **control:** retry a token exchange whose dial got no answer ([fd4991e](https://github.com/GeiserX/tailscale-rs/commit/fd4991e8cb4b50c8670affc0dfa143f0546b1e61))
+* **control:** tell a web client request that timed out from a network error ([07e9ac2](https://github.com/GeiserX/tailscale-rs/commit/07e9ac287811f1afc3daea3b165463c4b4748a41))
+* **dataplane:** refuse packets of a peer from a loopback address ([18f9761](https://github.com/GeiserX/tailscale-rs/commit/18f97617301511478a6930367a8ef5c2e66c69c7))
+* **deps:** take etherparse 0.19.2 for RUSTSEC-2026-0720 and RUSTSEC-2026-0721 ([28b44fc](https://github.com/GeiserX/tailscale-rs/commit/28b44fc72266dcbd211ac9842248c47dcc0f85d4))
+* **forwarder:** keep a UDP flow after a datagram that the destination refused ([0d06ca0](https://github.com/GeiserX/tailscale-rs/commit/0d06ca0d390e1c30e2a35099e0f4a8235f82b40e))
+* **forwarder:** reach a 4via6 address through a 4via6 route only ([30eea6d](https://github.com/GeiserX/tailscale-rs/commit/30eea6d3099c90f9169dcd1ab7b4de74e6ca9d36))
+* **forwarder:** refuse Teredo addresses for exit traffic ([63276a2](https://github.com/GeiserX/tailscale-rs/commit/63276a262be703dac7641748d57a8ad80db878d3))
+* **forwarder:** stop losing a UDP datagram when the idle timer fires ([06449cc](https://github.com/GeiserX/tailscale-rs/commit/06449cca781ab7cc8fca126efa3344ce3cf1a0d1))
+* **forwarder:** stop losing the packet that opens a port ([eeef3bb](https://github.com/GeiserX/tailscale-rs/commit/eeef3bb8f72b53a27cebe0b3d9f003b5cae745c8))
+* **funnel:** a listener that is ready after the device stopped ends too ([3c0ca11](https://github.com/GeiserX/tailscale-rs/commit/3c0ca11f32a1e294c3b1a9055b69d1c3e7cfefe5))
+* **funnel:** a listener that is ready keeps its hands off the next reservation ([e3559c1](https://github.com/GeiserX/tailscale-rs/commit/e3559c1596ad745ad969468d47290ab1dba3d5ac))
+* **funnel:** end a listener with its device and with its runtime ([93ccd58](https://github.com/GeiserX/tailscale-rs/commit/93ccd58878dd10b5e4ef90a6013d923e9122abc7))
+* **funnel:** free a port with its socket, and let TLS listeners hold theirs against Serve ([3cb325c](https://github.com/GeiserX/tailscale-rs/commit/3cb325c532f3cb16a29114c1a4f2f4a8159e15f9))
+* **funnel:** keep a closing port taken, and give the bindings a PeerAPI port ([38f2b74](https://github.com/GeiserX/tailscale-rs/commit/38f2b74df2dad3cbaec57e79bdcbfeab61f58a78))
+* **funnel:** refuse a port that Serve and Funnel both want ([1179815](https://github.com/GeiserX/tailscale-rs/commit/1179815be4232d2b01f2081aa7f58e7e93d395df))
+* **health:** see a relay server on a node without a direct socket ([dc95f53](https://github.com/GeiserX/tailscale-rs/commit/dc95f53d99a8fe58837fb698b2aa423e3577e22e))
+* **host-net:** keep Linux TUN routes and DNS when netfilter fails ([99dd133](https://github.com/GeiserX/tailscale-rs/commit/99dd13328eb5e9861d28351a41f88c8f96fa74d2))
+* **host-net:** name every bypass of the exit node in use after a failed apply ([e78a5f4](https://github.com/GeiserX/tailscale-rs/commit/e78a5f4d70b2abe5a126c9726399c624f7e38655))
+* **host-net:** name every IP version that goes around the exit node ([4f066ad](https://github.com/GeiserX/tailscale-rs/commit/4f066ad3a1410c1ec246b56ffeba477883b65ac9))
+* **host-net:** name the IP family that goes around the exit node beside a refused route ([588358b](https://github.com/GeiserX/tailscale-rs/commit/588358bc4416d83286ce24507c45f60ae4cc91d3))
+* **host-net:** name the IP family that goes around the exit node beside every failed apply ([9dc2be4](https://github.com/GeiserX/tailscale-rs/commit/9dc2be4e89e5e4261c4470e898e47c55d1247fdc))
+* **host-net:** say that a family goes around the exit node only when it does ([0e7ef95](https://github.com/GeiserX/tailscale-rs/commit/0e7ef9556d101ecd59732a1dcbd54c87364e6337))
+* **host-net:** take the family that goes around the exit node from the routes in place ([8f4b469](https://github.com/GeiserX/tailscale-rs/commit/8f4b469dfff71981be70c6eda4879080a0c59505))
+* **host-net:** use a firewall tool that is installed after the node starts ([0811a55](https://github.com/GeiserX/tailscale-rs/commit/0811a55f95f1b18adc6ea5b517a9feea986d73b6))
+* keep the UDP port without IPv6, and health messages apart ([12796cd](https://github.com/GeiserX/tailscale-rs/commit/12796cd6929330856a894b5917b01d6a0461fec5))
+* **loopback:** fail a dial to a name before the first netmap at once ([a4c6f4a](https://github.com/GeiserX/tailscale-rs/commit/a4c6f4af8dde28c00a8e24709ae7f6b7b75d118d))
+* **magic_dns:** let the highest node ID win a shared address ([852a00d](https://github.com/GeiserX/tailscale-rs/commit/852a00d7d7ab43f9f65dab60dfc1157c2daca4a7))
+* **magicdns:** name a live peer before an expired one with its address ([d540d8a](https://github.com/GeiserX/tailscale-rs/commit/d540d8a86668eaba61c94ba691e1fa2094871e8f))
+* **magicsock:** bound retries when a relay is unreachable ([ef350ef](https://github.com/GeiserX/tailscale-rs/commit/ef350efb75c3f41b104c14c2c17d72427456da1c))
+* **magicsock:** do not go back to the old port after a failed port change ([0e49238](https://github.com/GeiserX/tailscale-rs/commit/0e49238d816100a3e2c45a6d4ef58e6268a52869))
+* **magicsock:** keep an older relay out after a direct address is removed ([c595874](https://github.com/GeiserX/tailscale-rs/commit/c5958744e62f8e63772bad2c67755c88b009544d))
+* **magicsock:** keep five relay binds available after trust lapses ([de2516b](https://github.com/GeiserX/tailscale-rs/commit/de2516b85668182fc5b86f50c7a804c9b49806a8))
+* **magicsock:** keep probing the last relay until the next bind succeeds ([319f521](https://github.com/GeiserX/tailscale-rs/commit/319f521ba82a27f9f040ca2a9b6fc258bc996de9))
+* **magicsock:** ping back from the running relay bind ([4840b5f](https://github.com/GeiserX/tailscale-rs/commit/4840b5fc1a82ace2b6bef513172cfdb278cc0b06))
+* **magicsock:** reject relay pongs queued on an old socket ([202218d](https://github.com/GeiserX/tailscale-rs/commit/202218d878b57910e4dbce51092a6c56378bac5f))
+* **magicsock:** stop copies to older paths after errors and timeouts ([4e4c8f1](https://github.com/GeiserX/tailscale-rs/commit/4e4c8f13a63984aefe66ee1693a658cb293cbcda))
+* **magicsock:** stop copying to an older relay after a direct send fails ([8baec55](https://github.com/GeiserX/tailscale-rs/commit/8baec55b5824274dad1114a603df8195d59af964))
+* **magicsock:** stop periodic pings after a relay times out ([3c4ee4a](https://github.com/GeiserX/tailscale-rs/commit/3c4ee4a11586bde019a7eec967ef52961fd3c7d2))
+* **netstack:** free a connection whose accept was cancelled after the reply ([29bb833](https://github.com/GeiserX/tailscale-rs/commit/29bb833594115e296166bcfe06fa37e6098c50ff))
+* **netstack:** let a program reach its own listeners by its own address ([6376957](https://github.com/GeiserX/tailscale-rs/commit/6376957ce37b1c227c6ea3d7cb2a39170ca8d485))
+* **netstack:** send the reset of a dial that AbortTcp ends ([fb34a44](https://github.com/GeiserX/tailscale-rs/commit/fb34a44bdccaa43a4769e8e1cdbae098db2695e2))
+* **netstack:** use random TCP sequence numbers, with a new seed after AbortTcp ([ac55a92](https://github.com/GeiserX/tailscale-rs/commit/ac55a92dd941b8be8ec99432be0cc73e355c545e))
+* **peerapi:** abort for the next network map while an address waits for the filter ([cfe822f](https://github.com/GeiserX/tailscale-rs/commit/cfe822f07b7f8a49f97caf529124a6bf682efc37))
+* **peerapi:** abort the connections of an address that gets its first peer too ([78da068](https://github.com/GeiserX/tailscale-rs/commit/78da0680e879dd9cd8f4f914b311c464cf8327a9))
+* **peerapi:** check the sender at each read and write of a request ([79163ea](https://github.com/GeiserX/tailscale-rs/commit/79163eadb3e5c06195375be06b5094269a6d88c0))
+* **peerapi:** check the sender of a DNS request again after its body ([3cbc006](https://github.com/GeiserX/tailscale-rs/commit/3cbc006436dbfba825d822a7a3ad9e188a9de0e8))
+* **peerapi:** drop an unsent answer when its address goes to another peer ([2104ab6](https://github.com/GeiserX/tailscale-rs/commit/2104ab6e963b3e69e74934b227d41786a2d0a685))
+* **peerapi:** end a request when its address goes to a peer outside tailnet lock ([578fab4](https://github.com/GeiserX/tailscale-rs/commit/578fab45d7359c0515dbee709aae301f6c043e40))
+* **peerapi:** give a peer rights only at an address that no setting gives to another ([d3deffc](https://github.com/GeiserX/tailscale-rs/commit/d3deffcd089d3ce3b4d3c069b6223dfd5b479aa8))
+* **peerapi:** judge a request by the peer that sent it ([2e3a3a3](https://github.com/GeiserX/tailscale-rs/commit/2e3a3a3b02a7a863050d3a059df10bf6972c8d13))
+* **peerapi:** know a peer by every address it has ([a2bff6c](https://github.com/GeiserX/tailscale-rs/commit/a2bff6c02623ac086b5dc2dd72f9fe1b60923736))
+* **portmapper:** keep the delete target when an UPnP retry is refused ([f8bfbc5](https://github.com/GeiserX/tailscale-rs/commit/f8bfbc532369efd089b822c172013bdf56deb48e))
+* **portmapper:** retire unanswered v1 creates after a successful retry ([f890e34](https://github.com/GeiserX/tailscale-rs/commit/f890e34c4f45efed5e58eccb52ed64174b07c4a2))
+* **runtime:** answer a reverse lookup for every address of a node ([a0caff9](https://github.com/GeiserX/tailscale-rs/commit/a0caff9b73e2f24663ede54c27cbcaa5d993d21d))
+* **runtime:** find the peer that has the route to a shared address ([b84ece7](https://github.com/GeiserX/tailscale-rs/commit/b84ece759656b0787badea910198ec83d57dea5e))
+* **runtime:** give the sockets the node's address before the TUN device runs ([a558eb9](https://github.com/GeiserX/tailscale-rs/commit/a558eb92886357766a866e28e2726be619f85d07))
+* **runtime:** keep an exit node private until the host has its routes ([a3311f7](https://github.com/GeiserX/tailscale-rs/commit/a3311f7e37185129f919a96bed17a97d9aee9165))
+* **runtime:** keep concurrent relay port changes in order at control ([04760bf](https://github.com/GeiserX/tailscale-rs/commit/04760bfbb9c399ab1fe40d0b1bca52c36687c349))
+* **runtime:** keep fragments for a socket of the program from the kernel ([58d661d](https://github.com/GeiserX/tailscale-rs/commit/58d661d0327155d31068abcc773b9ddd93843370))
+* **runtime:** keep the ports of Serve when its config is set again ([71d1d8f](https://github.com/GeiserX/tailscale-rs/commit/71d1d8ff2d14f7149503315eea9e608bb0ac564a))
+* **runtime:** name a peer in WhoIs only if no setting gives its address to another ([f2bb15c](https://github.com/GeiserX/tailscale-rs/commit/f2bb15c10c5ffd473bd4034601e053f4ed939897))
+* **runtime:** name the peer that the tunnel takes an address from ([e7c5c2d](https://github.com/GeiserX/tailscale-rs/commit/e7c5c2ddf6a5cc4ca89ab8c0204aa3f2eef9d1bb))
+* **runtime:** obey debug-disable-upnp and randomize-client-port ([32a392b](https://github.com/GeiserX/tailscale-rs/commit/32a392b38444ab158d40a608a8f96ce0854256e8))
+* **runtime:** refuse to switch exit nodes when IPv4 would go around the new one ([7483add](https://github.com/GeiserX/tailscale-rs/commit/7483addc5e6d11758192004c56970796efbabb34))
+* **runtime:** return an error when the host refuses the exit routes ([f4bb621](https://github.com/GeiserX/tailscale-rs/commit/f4bb6218a66caa8ca6c1b2a0e7ac8ac337961278))
+* **runtime:** show control's health messages as plain text ([e04f254](https://github.com/GeiserX/tailscale-rs/commit/e04f254faca697eacf8552a4a8b7bd4a44e362eb))
+* **runtime:** show the messages control sends in the node's health ([242b347](https://github.com/GeiserX/tailscale-rs/commit/242b347072a0831d0fcd2a9b0456ece46d7d9ec1))
+* **runtime:** stop calling this node online after it lost control ([7283c1b](https://github.com/GeiserX/tailscale-rs/commit/7283c1b803c8b2e25d659c3c4dd3c9889bcdb10a))
+* **runtime:** take an exit node for the first one until it was in use ([7876f51](https://github.com/GeiserX/tailscale-rs/commit/7876f51c2bbe7e5a913a7d50e1c7ecfd1c0c5bc7))
+* **runtime:** tell control about the host's IPv6 and firewall ([6ddaa25](https://github.com/GeiserX/tailscale-rs/commit/6ddaa25a62e05387b52f12d0a735dbf9cff40989))
+* **serve:** end every port wait of a listener when the device stops ([3c0b04c](https://github.com/GeiserX/tailscale-rs/commit/3c0b04cd391063ce37105c3ccde7ee7a05216dec))
+* **serve:** end the wait for a port when the device stops ([ca9a970](https://github.com/GeiserX/tailscale-rs/commit/ca9a9700a1dddf5ac820c85e85bf588a1aa22fad))
+* **serve:** let a Funnel or TLS listener bind a port that Serve just gave up ([22bd843](https://github.com/GeiserX/tailscale-rs/commit/22bd8434e035d783ad428c85253d799dd9a22b5b))
+* **status:** say that this node is online before its first netmap ([e872edf](https://github.com/GeiserX/tailscale-rs/commit/e872edf3e29806d2a6e7e84e7608e73b5b177cec))
+* **taildrop:** keep the send buffer off the stack of the caller ([32de8ec](https://github.com/GeiserX/tailscale-rs/commit/32de8ec3a5ec31a65cb0650a20e0235d19195ce9))
+* **tsnet:** keep `HaveNodeKey` false after a logout and a restart ([86d5773](https://github.com/GeiserX/tailscale-rs/commit/86d5773cbc7e2fb8a827bbf2007fe5aa809040f3))
+* **tsnet:** report a stored node key before the login ([d2017ab](https://github.com/GeiserX/tailscale-rs/commit/d2017abdba241e1d6cddc001b12cc686b6ec949c))
+* **windows:** accept another exit node only with the tailnet IPv4 address on the adapter ([a3b044b](https://github.com/GeiserX/tailscale-rs/commit/a3b044b52dc9c3ec632d16399ee05b7e42e8e702))
+* **windows:** do not guess which family goes around the exit node ([5b5f0ac](https://github.com/GeiserX/tailscale-rs/commit/5b5f0ac92147fb7477e59c9145447dc54e010fbf))
+* **windows:** keep peer relay traffic and IPv6 where the exit node expects them ([dc3d7e0](https://github.com/GeiserX/tailscale-rs/commit/dc3d7e05819328c99ca865344571fca85c23cda3))
+* **windows:** say so when the state of the routes cannot be read before an apply ([558360f](https://github.com/GeiserX/tailscale-rs/commit/558360f57a018292dbb955bad85b6f14570c8cc4))
+
+<!-- changelog.d -->
+### Change details
+
+* **acme:** **Breaking:** The certificate client refuses an ACME server with an `http://` URL.
+- `advertise_app_connector = true` now also works in TUN mode, with `peerapi_port` set.
+* **bindings:** The C and Python bindings have an optional `acme` Cargo feature. With it they get certificates and accept TLS and Funnel connections.
+  In C, with `TAILSCALE_ACME` defined for the header: `ts_get_cert_pair`, `ts_cert_pair_free` (which wipes the private key), `ts_listen_tls_listener`, `ts_listen_funnel`, `ts_funnel_accept`, `ts_funnel_stream_read`, `ts_funnel_stream_write`, `ts_funnel_stream_close` and `ts_funnel_close_listener`.
+  In Python: `CertPair`, `Device.cert_pair`, and `Device.get_certificate`, `Device.listen_tls` and `Device.listen_funnel` with real certificates.
+* **bindings:** `ts_config` in C and `connect` in Python and Elixir have the new setting `peerapi_port`. Public Funnel connections need it.
+  **Breaking:** C code must be compiled again with the new header, because `ts_config` has a new field. `ts_listen_tls` always returns `-1`, because it cannot return a listener. In Python, `listen_tls` and `listen_funnel` raise `ValueError` for a target other than `"accept"`. See `UPGRADING.md`.
+* **tls:** The new `Device::listen_tls_streams` binds a port in the tailnet and returns the TLS connections. `Device::set_serve_config` refuses that port while the listener is open.
+* **runtime:** `Device::health`, `Device::health_state` and `Device::watch_health` now show the messages
+  that control asks a node to show (`DisplayMessages`, and the older `Health` list). They were
+  decoded and then dropped. Each one is a warning with the code `control-health.<id>`. A
+  message loses its action when the action's URL is not allowed: a node on Tailscale's own control
+  server takes only `tailscale.com` URLs. Control characters in a message are shown as spaces.
+* **exit-node:** `Device::suggest_exit_node` supports traffic steering. If control turns it on, exit nodes are ranked by the priority of their location, and a node that control reports offline can still be suggested if a route check has reached it. If control turns on client-side reachability without route checks, a node that control reports offline can be suggested too. An expired node is not suggested.
+  Without traffic steering, if no exit node has a home region, as with Mullvad ones, the priority decides between the nearest ones. A suggestion has the `Location` of the node if control sent one.
+  **Breaking:** `ExitNodeSuggestion` and `ts_runtime::exit_node_suggest::ExitNodeCandidate` have a new field `location: Option<Location>`, and `ExitNodeCandidate` has `node_id`. `Location.priority` is an `i64` and no longer a `usize`, so it can be negative. A node is suggested only if it offers both `0.0.0.0/0` and `::/0`. See `UPGRADING.md`.
+* **forwarder, runtime, control:** A node can be a subnet router and an exit node for IPv6.
+  `advertise_routes` and `set_advertise_routes` keep IPv6 and 4via6 prefixes, which they dropped
+  before. TCP, UDP and pings to hosts on the subnet work. If the host has no IPv6, a connection is
+  refused at once, so clients fall back to IPv4.
+  * **Changed:** an exit node with `forward_exit_egress` now carries IPv6 traffic from the host's own
+    IPv6 address. Before, it refused that traffic. With an upstream proxy it still refuses it.
+  * `ts_control` has the new functions `filter_advertise_routes` and `is_4via6`.
+  * A program with its own `ts_forwarder::RealDialer` now gets IPv6 destinations too.
+* **funnel:** `Device::listen_funnel` (without `funnel_only`) and `Device::set_serve_config` refuse a port that the other one has. Before, one of the two got no connections. With `funnel_only`, Funnel can still share a port with Serve.
+* **funnel:** `Device::listen_funnel` with `funnel_only` returns an error if `peerapi_port` is not set, because no connection could arrive.
+* **magicsock:** When a direct address becomes unreachable, packets no longer also go to an older peer relay. The same applies when a peer relay fails or either address stops answering. Packets still travel over DERP.
+* **Linux:** If netfilter setup fails, the TUN interface, routes and DNS can still
+  come up. Health warnings now name the missing firewall command. Once `nft` or
+  `iptables` is installed, the next retry uses it.
+* **control,runtime,host_net:** The node now tells control whether its host has IPv6 (`OSHasIPv6`),
+  whether IPv6 reaches the internet (`WorkingIPv6`), and which Linux firewall it uses and why
+  (`FirewallMode`, for example `nft-inuse`). `WorkingIPv6` is left out while `enable_ipv6` is off,
+  because the node sends no IPv6 probe then. New: `ts_control::Ipv6Facts`,
+  `ControlHandle::set_ipv6`, `ControlHandle::set_firewall_mode` and `HostNet::firewall_mode`.
+* **peerapi:** The PeerAPI knows a peer by every address that control gave it. It refused a peer that
+  used another address than its first IPv4 or IPv6 one.
+* **magicsock:** Traffic no longer returns too early to a peer relay after a network change. It uses DERP until the relay answers on the new connection.
+* **magicsock:** A connection through a peer relay is kept while the node sets up a new one.
+* **runtime:** When relay port changes overlap, peers now see the relay setting that matches the last change.
+* **magicsock:** When a peer loses its last direct address, traffic no longer goes back to an older peer relay that stopped answering.
+* **runtime:** MagicDNS answers a reverse lookup for every address that control gave a node. It knew
+  only the first IPv4 and the first IPv6 address.
+* **netstack:** a program without a TUN device can connect to its own listeners by its node's own
+  tailnet addresses, over TCP and UDP, IPv4 and IPv6. The connection timed out before.
+* **status:** `Device::status` and the LocalAPI status now say that this node is online while its own
+  map poll is open. They repeated what the last netmap said, so a node that lost control
+  stayed online.
+* **runtime:** A Serve port that stays in the config keeps working when the config is set again. The
+  new listener could start before the old one was closed, and then the port had none.
+* **runtime:** In TUN mode, `Device::set_exit_node` now waits until the routes are in the host, and puts
+  back those that another program deleted. When the host refuses them and has no exit routes, the call
+  returns `InternalErrorKind::HostRoutesFailed` and the node keeps the selection it had before. Before
+  the first network map and after the node key expired, the call only stores the selection.
+* **Breaking:** `ts_runtime::ErrorKind` has the new variant `HostRoutesFailed`, and
+  `ts_host_net::HostNetError` has `PartialFamily`, for an exit node that is in use although one IP
+  family goes around it. A `match` without a wildcard arm needs both. `ts_host_net::HostRoutes` has the
+  new field `new_exit_node`. The new methods `HostNet::has_exit_routes` and
+  `HostNet::restore_exit_routes` have defaults, so an own `HostNet` still builds.
+* **linux:** A node in TUN mode refuses a new exit node when the TUN interface has IPv6 and the kernel
+  has policy routing for IPv4 but not for IPv6, because IPv6 traffic would go around the exit node. Disable IPv6 on the
+  interface to use the exit node for IPv4 only.
+* **runtime:** The PeerAPI and WhoIs name the peer whose packets the tunnel takes from an address. They could
+  name another one if control gave one address to two peers, or if a route covered the address of an
+  expired peer. If the peer that sends from an address does not have it, WhoIs finds nobody.
+  MagicDNS gives the name of a live peer before the name of an expired one that has the same address.
+* **tsnet:** The LocalAPI status has `HaveNodeKey` as soon as a node starts on a key that control
+  accepted before, and no longer after a logout, also after a restart. The stored identity
+  now says whether control accepted its key. One from an earlier version does not, so there
+  `HaveNodeKey` stays false until the first netmap.
+* **tsnet:** `Server::loopback`, `Server::local_client`, `Device::loopback` and
+  `Device::http_connector` no longer need a netmap, so a program can read the login state from the
+  LocalAPI. A connection fails with `Error::NotConnected` until the node has a netmap.
+* **taildrop:** `send_file` no longer needs almost all of a 2 MiB thread stack in a debug build. Its
+  64 KiB buffer is now on the heap.
+* **control:** An OAuth or workload identity token exchange now retries a dial that got no answer in
+  30 seconds, up to `auth_exchange_attempts`. It waited for the operating system to give
+  up and then ended. An attempt with a workload identity still ends after 10 seconds, whatever it
+  waits for, and is then retried too.
+* **http:** The `connect_tcp` and `connect_tls` functions of `ts_http_util::http1` and
+  `ts_http_util::http2` give up on a dial after 30 seconds (`Error::Timeout`) and on a TLS handshake
+  after another 10. The dials around the tunnel have no such limit.
+* **runtime:** A program can now open listeners and dial while its node runs in TUN mode:
+  `tcp_listen`, `udp_bind`, `listen_tls`, `tcp_connect`, `dial`, the loopback proxy,
+  SSH and Serve. Before, all of them returned `UnsupportedInTunMode`. A listener takes the
+  connections of peers to its port, also when a program of the host listens on that port. All other
+  ports stay with the host. `listen_funnel` with `funnel_only` now returns an error in TUN mode
+  without `peerapi_port`, because public connections cannot arrive then.
+* **runtime:** `query_dns`, and `dial` with a name that is not a node's, now work in TUN mode. They
+  ask the node's own MagicDNS, as in netstack mode. Before, they returned `UnsupportedInTunMode`.
+* **runtime:** A node in TUN mode can now serve its PeerAPI. With `peerapi_port` set, peers can send
+  it files, use its DNS when it is their exit node, and pass on public Funnel connections. Before,
+  the start failed with `UnsupportedInTunMode`. Only peers reach the port, through the tunnel. The
+  packet filter and `block_incoming` apply to it.
+* **forwarder:** The relay for subnet routes and exit traffic no longer loses a UDP datagram that
+  arrives when its idle timer fires. The timer fires for the first time when a port opens, so the
+  first datagram of a flow was the most likely one to be lost. `Forwarder::all_ports` could lose the
+  packet that opens a port in the same way.
+* **forwarder:** A UDP flow goes on after a datagram that the destination refused. Before, the client got
+  no more replies on that flow, also when the destination answered later.
+* **magicsock:** If a peer relay stays unreachable for five seconds, the node stops checking it and sending it extra copies of traffic carried by DERP.
+* **runtime,dataplane:** With tailnet lock on, a peer that control marks `UnsignedPeerAPIOnly`, such as
+  a Funnel ingress node, is no longer dropped for its missing signature. It can open the
+  PeerAPI and nothing else, whatever the packet filter says. The PeerAPI takes Funnel ingress from it
+  if it has that capability, and refuses it files and DNS. New: `DataPlane::peerapi_only_peers`,
+  `DataPlane::peerapi_only_sources` and `PeerApiOnlySources`.
+* **runtime,portmapper,magicsock:** Two node attributes from control now take effect, also when they
+  change while the node runs. `debug-disable-upnp` turns UPnP off in the port mapper.
+  `randomize-client-port` moves the node from the port in `Config::wireguard_listen_port` to a random
+  one, and back when control takes the attribute away. A port that is busy then is tried again at the
+  next link change. New: `MagicSock::rebind_to_port` and
+  `PortMapper::set_upnp_enabled`. `Client::set_upnp_enabled(true)` no longer overrides
+  `TS_DISABLE_UPNP`.
+* **magicsock:** With `enable_ipv6` on a host without IPv6, a rebind now keeps the UDP port. It took a
+  random one.
+* **portmapper:** A permanent UPnP port mapping is now removed at cleanup even if the router's answer was lost and a later request was refused.
+* **Breaking:** `WebClientError` is now `#[non_exhaustive]` and has two new variants, so a `match`
+  on it needs a wildcard arm. `Timeout` tells a wait that ran out of time from a `NetworkError`.
+  `BadHttpResponse` carries the status and the text of a refusal by control. The text can name the
+  session, so it is only in the `body` field and not in the `Display` or `Debug` text. The crate
+  root now re-exports the web client types.
+* **windows:** A node in TUN mode on Windows can now use an exit node and accept subnet routes. Before,
+  a config with one of them did not start. The exit node only routes: it has no firewall that stops
+  traffic around it. `docs/caveats.md` lists what can leave outside the exit node.
+* **windows:** In TUN mode, MagicDNS now gets answers from DNS servers that it reaches over the tailnet,
+  the DNS of an exit node included. PeerAPI pings work too.
+<!-- /changelog.d -->
+
 ## [0.69.0](https://github.com/GeiserX/tailscale-rs/compare/v0.68.0...v0.69.0) (2026-12-23)
 
 ### Security
