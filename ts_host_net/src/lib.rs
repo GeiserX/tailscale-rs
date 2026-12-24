@@ -376,15 +376,14 @@ pub(crate) fn is_exit_route(net: &IpNet) -> bool {
     net.prefix_len() <= 1
 }
 
-/// After a failed apply of `routes`: why one IP family goes around the exit node in use, and whether
-/// that is IPv4. The host then keeps the routes from before, `installed`, and these can be the exit
-/// routes of one family only, because the interface did not have the other one. `v4` and `v6` tell
-/// what it has now. Without an exit node in use, such routes belong to accepted subnets.
+/// After a failed apply of `routes`: why traffic goes around the exit node in use, and whether that
+/// includes IPv4. The host then keeps the routes from before, `installed`. These can lack the exit
+/// routes of a family that the interface did not have, or that another program deleted. `v6` tells
+/// whether the host can send IPv6. Without an exit node in use, such routes belong to accepted subnets.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn family_without_exit_routes(
     installed: &[IpNet],
     routes: &HostRoutes,
-    v4: bool,
     v6: bool,
 ) -> Option<(&'static str, bool)> {
     if routes.new_exit_node {
@@ -392,17 +391,19 @@ pub(crate) fn family_without_exit_routes(
     }
     let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
     let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
-    match (has_v4_exit_routes(installed), has_v6_exit_routes(installed)) {
-        (true, false) if v6 && wants_v6 => Some((
-            "IPv6 traffic goes around the exit node until the host has its IPv6 routes",
-            false,
-        )),
-        (false, true) if v4 && wants_v4 => Some((
-            "IPv4 traffic goes around the exit node until the host has its IPv4 routes",
-            true,
-        )),
-        _ => None,
-    }
+    let v4_around = wants_v4 && !has_v4_exit_routes(installed);
+    let v6_around = v6 && wants_v6 && !has_v6_exit_routes(installed);
+    let reason = match (v4_around, v6_around) {
+        (true, true) => "traffic goes around the exit node until the host has its routes",
+        (true, false) => {
+            "IPv4 traffic goes around the exit node until the host has its IPv4 routes"
+        }
+        (false, true) => {
+            "IPv6 traffic goes around the exit node until the host has its IPv6 routes"
+        }
+        (false, false) => return None,
+    };
+    Some((reason, v4_around))
 }
 
 /// Whether `nets` contains both halves of an IPv4 exit route, `0.0.0.0/1` and `128.0.0.0/1`. A
