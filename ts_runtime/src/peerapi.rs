@@ -2980,7 +2980,7 @@ pub(crate) mod tests {
         ];
         let shared: IpAddr = SHARED.parse().unwrap();
         for (case, mut nodes, sender, named) in cases {
-            for (accept_routes, exit) in [(true, None), (false, Some("n2"))] {
+            for (accept_routes, exit) in [(true, None), (false, Some("n2")), (true, Some("n2"))] {
                 let exit_id = exit.map(|id| ts_control::StableNodeId(id.to_owned()));
                 // Each database has an order of its own.
                 for _ in 0..8 {
