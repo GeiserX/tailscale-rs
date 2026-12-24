@@ -942,16 +942,16 @@ mod system {
     /// iptables, the rules of nft have to go first, as Go cleans up before it starts
     /// (wgengine/router/osrouter/router_linux.go:1944-1955). When the earlier process used the same
     /// one, this changes nothing.
-    fn sweep_unreadable(used: Backend, target: &[Table]) {
+    ///
+    /// It looks at every table of a family, also when this process has no rules for that family: then
+    /// nothing else would remove the old ones.
+    fn sweep_unreadable(used: Backend) {
         if used != Backend::Ipt {
             return;
         }
-        let mut shared = Family::ALL.to_vec();
-        shared.retain(|family| iptables_is_nft(*family));
-        let unreadable =
-            |t: &Table| shared.contains(&t.family) && Backend::Ipt.live(t.family, t.name).is_err();
-        if target.iter().any(unreadable) {
-            for family in shared {
+        for family in Family::ALL {
+            let unreadable = |table: &&str| Backend::Ipt.live(family, table).is_err();
+            if iptables_is_nft(family) && TABLES.iter().any(unreadable) {
                 sweep(Backend::Nft, family, true);
             }
         }
@@ -985,7 +985,7 @@ mod system {
             let enabling = routes.netfilter.mode == NetfilterMode::On
                 && !self.installed.iter().any(|t| t.name == "mangle");
             if !self.swept {
-                sweep_unreadable(driver.backend, &tables);
+                sweep_unreadable(driver.backend);
             }
             self.replace(&tables, false)?;
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
@@ -2341,6 +2341,17 @@ flush chain ip filter ts-input
                     table.matches("jump ts-input").count()
                 })
             };
+            assert_eq!(hooks(), [1, 1]);
+
+            // To iptables without IPv6: its old rules go as well.
+            firewall(Backend::Ipt).apply(&on, false).unwrap();
+            assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 0] });
+            let ip6 = sh("nft list ruleset ip6; ip6tables-save");
+            assert!(
+                !ip6.contains("jump ts-") && !ip6.contains("-j ts-"),
+                "{ip6}"
+            );
+            firewall(Backend::Nft).apply(&on, true).unwrap();
             assert_eq!(hooks(), [1, 1]);
 
             // And back: nothing of nft stays beside the rules of iptables.
