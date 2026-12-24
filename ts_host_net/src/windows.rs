@@ -517,6 +517,9 @@ fn apply_routes(
     let has_v4_default =
         |routes: &HostRoutes| routes.routed.iter().any(|net| net.prefix_len() == 0);
     let v4_around = has_v4_default(routes) && !has_v4_default(&plan);
+    // What the host must have for the exit node. An IP version that the adapter lacks is not in it:
+    // `partial_warning` names that one.
+    let wanted = plan.clone();
     let ready = options
         .map_err(|e| route_error("interface options", e))
         .and_then(|()| {
@@ -538,16 +541,17 @@ fn apply_routes(
             result
         }
     };
+    let result = result.map_err(|e| {
+        if e.routes_in_place() {
+            return e;
+        }
+        name_family_around(interface, &wanted, have.v6, e)
+    });
     match partial_warning {
         Some(reason) => Err(HostNetError::partial_family(
             result, reason, false, v4_around,
         )),
-        None => result.map_err(|e| {
-            if e.routes_in_place() {
-                return e;
-            }
-            name_family_around(interface, routes, have.v6, e)
-        }),
+        None => result,
     }
 }
 

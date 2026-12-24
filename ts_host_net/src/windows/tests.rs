@@ -801,6 +801,35 @@ fn an_exit_node_in_use_without_any_route_is_named() {
     );
 }
 
+/// IPv6 is off on the adapter, and the IPv4 routes that another program deleted cannot go back.
+#[test]
+fn a_disabled_ipv6_does_not_hide_that_ipv4_goes_around_too() {
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let exit = host_routes(&["0.0.0.0/0"], &["::/0"]);
+    let no_v6 = Families {
+        v4: true,
+        v6: false,
+    };
+    apply_routes(&interface, BOTH, &exit, &mut own).unwrap();
+    interface.routes.borrow_mut().clear();
+    interface.broken.set(Some((net("0.0.0.0/1"), true)));
+    let error = super::apply_routes(&interface, no_v6, true, &exit, &mut own).unwrap_err();
+    assert!(interface.routed().is_empty());
+    assert!(error.should_retry() && !error.routes_in_place(), "{error}");
+    let error = error.to_string();
+    for part in ["IPv4 traffic goes around", "IPv6 traffic goes around"] {
+        assert_eq!(error.matches(part).count(), 1, "{part}: {error}");
+    }
+
+    // With the IPv4 routes in place, only IPv6 is named.
+    interface.broken.set(None);
+    let error = super::apply_routes(&interface, no_v6, true, &exit, &mut own).unwrap_err();
+    assert!(error.routes_in_place(), "{error}");
+    let error = error.to_string();
+    assert!(!error.contains("IPv4 traffic") && error.contains("IPv6 traffic"));
+}
+
 #[test]
 fn losing_ipv4_address_at_runtime_keeps_existing_exit_routes() {
     let interface = FakeInterface::default();
