@@ -1952,8 +1952,16 @@ impl Device {
     /// the first network map, and while the tunnel is withdrawn (for example, after the node key
     /// expires), selecting an exit node stores the preference and returns `Ok` with no exit routes
     /// installed until the tunnel is up. On macOS, a route of another program for the same
-    /// destination counts as installed. Clearing an exit node (`None`) returns `Ok` even if the host keeps old routes;
+    /// destination counts as installed.
+    ///
+    /// An exit node that is already in use can lose one IP family later, for example when IPv6 comes
+    /// up on an interface without IPv6 policy routing. This then still returns `Ok`, and the router
+    /// health in [`Device::status`](Self::status) says which traffic goes around the exit node.
+    /// Clearing an exit node (`None`) returns `Ok` even if the host keeps old routes;
     /// check [`Device::status`](Self::status) health warnings for route cleanup failures.
+    ///
+    /// If the call is dropped before it returns, the previous selection comes back at once and the
+    /// routes of the host follow shortly after.
     pub async fn set_exit_node(&self, exit_node: Option<ExitNodeSelector>) -> Result<(), Error> {
         self.runtime
             .set_exit_node(exit_node)

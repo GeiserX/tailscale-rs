@@ -170,7 +170,8 @@ jobs:
         if: always() && steps.snapshot.outcome == 'success'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
+          # A list that cannot be read is no proof that nothing changed.
+          $ErrorActionPreference = 'Stop'
           Unregister-ScheduledTask -TaskName 'ts-live-killswitch' -Confirm:$false -ErrorAction SilentlyContinue
           $dir = Join-Path $env:RUNNER_TEMP 'net-before'
           $failures = [System.Collections.Generic.List[string]]::new()
