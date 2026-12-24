@@ -823,6 +823,11 @@ mod system {
     impl Kernel for OverIptables {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
             let mut before = nft_objects()?;
+            // Without the nf_tables variant for this family there is no listing, and no rules of it
+            // to find. A host can have `iptables` and not `ip6tables`.
+            if !iptables_is_nft(family) {
+                return nft_live(family, table, &before);
+            }
             for _ in 0..5 {
                 let listing = match ipt_listing(family, table) {
                     Ok(listing) => listing,
@@ -848,11 +853,15 @@ mod system {
         }
     }
 
-    pub(super) fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
-        let program = match family {
+    fn iptables(family: Family) -> &'static str {
+        match family {
             Family::V4 => "iptables",
             Family::V6 => "ip6tables",
-        };
+        }
+    }
+
+    pub(super) fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
+        let program = iptables(family);
         let output = Command::new(program)
             .args(["--wait", "5", "-t", table, "-S"])
             .output()
@@ -870,13 +879,13 @@ mod system {
     /// cleanup of both backends at start (wgengine/router/osrouter/router_linux.go:1944-1955,
     /// util/linuxfw/iptables.go:206-245, nftables_runner.go:2391-2446).
     fn sweep_other_stores(used: Option<Backend>) {
-        for backend in other_stores(used, iptables_is_nft()) {
+        for backend in other_stores(used, iptables_is_nft(Family::V4)) {
             sweep(backend, used.is_some());
         }
     }
 
-    fn iptables_is_nft() -> bool {
-        Command::new("iptables")
+    fn iptables_is_nft(family: Family) -> bool {
+        Command::new(iptables(family))
             .arg("--version")
             .output()
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nf_tables"))
@@ -924,7 +933,7 @@ mod system {
             let tables = driver.tables(routes)?;
             let enabling = routes.netfilter.mode == NetfilterMode::On
                 && !self.installed.iter().any(|t| t.name == "mangle");
-            if !self.swept && iptables_is_nft() {
+            if !self.swept && iptables_is_nft(Family::V4) {
                 sweep_unreadable(driver.backend, &tables);
             }
             self.replace(&tables, false)?;
@@ -950,7 +959,7 @@ mod system {
             };
             let backend = driver.backend;
             let managed = !target.is_empty();
-            let shared = backend == Backend::Nft && !self.swept && managed && iptables_is_nft();
+            let shared = backend == Backend::Nft && !self.swept && managed;
             self.reconcile(
                 target,
                 cleanup,
@@ -2064,6 +2073,44 @@ flush chain ip filter ts-input
             assert_eq!(after.matches("jump ts-forward").count(), 1, "{after}");
             assert!(after.contains("ip saddr 100.64.0.0/10 drop"), "{after}");
             assert!(after.contains("dport 22"), "{after}");
+        }
+
+        // A host can have iptables and not ip6tables. A rule of the administrator for IPv6 must not
+        // make every apply fail there. The test runs itself again with a PATH that has no ip6tables.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn nft_works_without_ip6tables() {
+            const CHILD: &str = "TS_TEST_WITHOUT_IP6TABLES";
+            if std::env::var_os(CHILD).is_none() {
+                reset();
+                let dir = sh("mktemp -d").trim().to_owned();
+                sh(&format!(
+                    "for i in sh nft iptables iptables-restore; do ln -s \"$(command -v $i)\" {dir}/$i; done"
+                ));
+                let name = std::thread::current().name().unwrap().to_owned();
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "--test-threads=1", &name])
+                    .env("PATH", &dir)
+                    .env(CHILD, "1")
+                    .output()
+                    .unwrap();
+                sh(&format!("rm -r {dir}"));
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("1 passed; 0 failed"), "{out:?}");
+                return;
+            }
+            let missing = ipt_listing(Family::V6, "filter").unwrap_err();
+            sh("nft add table ip6 filter
+                nft 'add chain ip6 filter INPUT { type filter hook input priority 0; }'
+                nft add rule ip6 filter INPUT tcp dport 22 accept");
+            firewall(Backend::Nft)
+                .apply(&with_mode(NetfilterMode::On), true)
+                .unwrap_or_else(|e| panic!("{e}, after {missing}"));
+            let after = sh("nft list chain ip6 filter INPUT");
+            assert!(
+                after.contains("jump ts-input") && after.contains("dport 22"),
+                "{after}"
+            );
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.
