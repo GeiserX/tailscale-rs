@@ -818,16 +818,24 @@ mod imp {
             routes: &HostRoutes,
             v6_usable: bool,
         ) -> Result<(), HostNetError> {
-            let in_use = !result.as_ref().is_err_and(|e| !e.routes_in_place())
-                || crate::has_v4_exit_routes(self.installed_routes.installed());
-            match self.ipv6_around_exit(routes, v6_usable) {
-                Some((reason, retry)) if in_use => Err(HostNetError::partial_family(
+            let installed = self.installed_routes.installed();
+            let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
+            let reason = match self.ipv6_around_exit(routes, v6_usable) {
+                Some(reason) if !failed || crate::has_v4_exit_routes(installed) => Some(reason),
+                None if failed => {
+                    crate::family_without_exit_routes(installed, routes, true, v6_usable)
+                        .map(|(reason, _)| (reason, true))
+                }
+                _ => None,
+            };
+            match reason {
+                Some((reason, retry)) => Err(HostNetError::partial_family(
                     result,
                     reason.to_owned(),
                     retry,
                     false,
                 )),
-                _ => result,
+                None => result,
             }
         }
 
@@ -3721,7 +3729,38 @@ mod tests {
             }
         }
 
-        // Another exit node is refused for that reason alone, which is said once.
+        // Also when the kernel can take the IPv6 routes, which the failed apply took back.
+        let mut fake = FakeIp {
+            policy_v6: true,
+            ..FakeIp::default()
+        };
+        for policy in [true, false] {
+            let mut host = LinuxHostNet::new();
+            fake.v6_usable = false;
+            fake.fail_route = None;
+            fake.apply(&mut host, &exit, policy).unwrap();
+            fake.v6_usable = true;
+            fake.fail_route = Some("192.0.2.0/24");
+            let error = fake.apply(&mut host, &wider, policy).unwrap_err();
+            assert!(!error.routes_in_place() && error.should_retry(), "{error}");
+            assert!(
+                error.to_string().contains("IPv6 traffic goes around"),
+                "{error}"
+            );
+            fake.fail_route = None;
+            fake.apply(&mut host, &wider, policy).unwrap();
+            fake.teardown(&mut host);
+        }
+    }
+
+    /// Another exit node is refused for the one reason alone, which is said once.
+    #[test]
+    fn a_refused_exit_node_names_the_reason_once() {
+        let mut fake = FakeIp::default();
+        let mut host = LinuxHostNet::new();
+        let exit = exit_routes();
+        fake.apply(&mut host, &exit, true).unwrap();
+        fake.v6_usable = true;
         let new = HostRoutes {
             new_exit_node: true,
             ..exit

@@ -378,6 +378,32 @@ pub(crate) fn is_exit_route(net: &IpNet) -> bool {
     net.prefix_len() <= 1
 }
 
+/// After a failed apply of `routes`: why one IP family goes around the exit node in use, and whether
+/// that is IPv4. The host then keeps the routes from before, `installed`, and these can be the exit
+/// routes of one family only, because the interface did not have the other one. `v4` and `v6` tell
+/// what it has now.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn family_without_exit_routes(
+    installed: &[IpNet],
+    routes: &HostRoutes,
+    v4: bool,
+    v6: bool,
+) -> Option<(&'static str, bool)> {
+    let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    match (has_v4_exit_routes(installed), has_v6_exit_routes(installed)) {
+        (true, false) if v6 && wants_v6 => Some((
+            "IPv6 traffic goes around the exit node until the host has its IPv6 routes",
+            false,
+        )),
+        (false, true) if v4 && wants_v4 => Some((
+            "IPv4 traffic goes around the exit node until the host has its IPv4 routes",
+            true,
+        )),
+        _ => None,
+    }
+}
+
 /// Whether `nets` contains both halves of an IPv4 exit route, `0.0.0.0/1` and `128.0.0.0/1`. A
 /// `0.0.0.0/0` does not count: this crate never installs one, and that of another program can lose
 /// against the default route of a physical adapter.
