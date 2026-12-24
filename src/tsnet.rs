@@ -5596,6 +5596,41 @@ mod key_commit_tests {
             let _serve_rx = serve(9443).await.expect("no listener has the port");
             assert!(dev.get_serve_config().has_tcp_port(9443));
 
+            // 8. If nothing drives the runtime that set the Serve config any more, its listeners never
+            //    close. A bind that waits for them still ends when the device stops.
+            let undriven = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            {
+                // Without a call that waits: only the spawns go to the other runtime.
+                let _other = undriven.enter();
+                let serve = dev.serve.lock().unwrap();
+                let serve = serve.as_ref().expect("Serve is set up");
+                let _serve_rx = serve.set(Default::default(), Default::default());
+            }
+            // The listeners of the config before still close: they were told to before `set` returned.
+            let free = async {
+                while dev
+                    .tcp_listen((std::net::Ipv4Addr::UNSPECIFIED, 9443).into())
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let free = tokio::time::timeout(Duration::from_secs(10), free).await;
+            free.expect("the old listener closes");
+            let mut bind = Box::pin(dev.bind_tls_port(9700));
+            let waits = tokio::time::timeout(Duration::from_millis(100), &mut bind).await;
+            assert!(waits.is_err(), "the bind waits for Serve");
+            dev.stop();
+            let ended = tokio::time::timeout(Duration::from_secs(10), bind).await;
+            assert!(matches!(
+                ended.expect("the stop ends the wait"),
+                Err(ts_control::FunnelError::Listen { port: 9700, .. })
+            ));
+            undriven.shutdown_background();
+
             assert!(srv.close(Some(Duration::from_secs(10))).await);
         }
 
