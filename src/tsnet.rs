@@ -5596,11 +5596,25 @@ mod key_commit_tests {
             let _serve_rx = serve(9443).await.expect("no listener has the port");
             assert!(dev.get_serve_config().has_tcp_port(9443));
 
-            // 8. If nothing drives the runtime that set the Serve config any more, its listeners never
-            //    close. A bind that waits for them still ends when the device stops.
+            // 8. If nothing drives the runtime that opened a listener or set the Serve config any more,
+            //    those listeners never close. A new one that waits for them still ends when the device
+            //    stops.
             let undriven = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .unwrap();
+            let opens = [
+                Box::pin(tls(9700)) as std::pin::Pin<Box<dyn Future<Output = _>>>,
+                Box::pin(listen(443, false)),
+            ];
+            for mut open in opens {
+                // Only what they spawn goes to the other runtime.
+                let open = std::future::poll_fn(|cx| {
+                    let _other = undriven.enter();
+                    open.as_mut().poll(cx)
+                });
+                drop(open.await.expect("the port is free"));
+            }
             {
                 // Without a call that waits: only the spawns go to the other runtime.
                 let _other = undriven.enter();
@@ -5620,15 +5634,30 @@ mod key_commit_tests {
             };
             let free = tokio::time::timeout(Duration::from_secs(10), free).await;
             free.expect("the old listener closes");
-            let mut bind = Box::pin(dev.bind_tls_port(9700));
-            let waits = tokio::time::timeout(Duration::from_millis(100), &mut bind).await;
-            assert!(waits.is_err(), "the bind waits for Serve");
+            // The first two wait for a listener of their own kind, the last one for Serve.
+            let mut waits = [
+                (
+                    9700,
+                    Box::pin(tls(9700)) as std::pin::Pin<Box<dyn Future<Output = _>>>,
+                ),
+                (443, Box::pin(listen(443, false))),
+                (9701, Box::pin(tls(9701))),
+            ];
+            for (port, wait) in &mut waits {
+                let waits = tokio::time::timeout(Duration::from_millis(100), wait).await;
+                assert!(waits.is_err(), "{port} waits");
+            }
             dev.stop();
-            let ended = tokio::time::timeout(Duration::from_secs(10), bind).await;
-            assert!(matches!(
-                ended.expect("the stop ends the wait"),
-                Err(ts_control::FunnelError::Listen { port: 9700, .. })
-            ));
+            for (port, wait) in waits {
+                let ended = tokio::time::timeout(Duration::from_secs(10), wait).await;
+                assert!(
+                    matches!(
+                        ended.expect("the stop ends the wait"),
+                        Err(ts_control::FunnelError::Listen { port: p, .. }) if p == port
+                    ),
+                    "{port}"
+                );
+            }
             undriven.shutdown_background();
 
             assert!(srv.close(Some(Duration::from_secs(10))).await);

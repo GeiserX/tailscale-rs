@@ -2742,7 +2742,7 @@ impl Device {
                 self.tls.closed(&ports).await;
                 Ok(())
             };
-            // Not without a way out: see `bind_tls_port`.
+            // Not without a way out: see `listen_until_stop`.
             self.until_stop(closed).await?;
             {
                 let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
@@ -2937,17 +2937,16 @@ impl Device {
         // (`tsnet/tsnet.go:2239-2242`).
         let tailnet = (!opts.funnel_only).then_some(|| self.bind_tls_port(cfg.port));
         let name = cfg.name.trim_end_matches('.').to_ascii_lowercase();
-        reservation
-            .listen(tailnet, || {
-                ts_runtime::funnel::FunnelManager::advertise_with_control(
-                    format!("{name}:{}", cfg.port),
-                    acceptor,
-                    self.runtime.funnel_ingress_slot(),
-                    self.runtime.ingress_active_flag(),
-                    self.runtime.control_handle(),
-                )
-            })
-            .await
+        let listen = reservation.listen(tailnet, || {
+            ts_runtime::funnel::FunnelManager::advertise_with_control(
+                format!("{name}:{}", cfg.port),
+                acceptor,
+                self.runtime.funnel_ingress_slot(),
+                self.runtime.ingress_active_flag(),
+                self.runtime.control_handle(),
+            )
+        });
+        self.listen_until_stop(cfg.port, listen).await
     }
 
     /// Accept TLS connections from the tailnet on `cfg.port` with the certificate of `cfg.name` (Go
@@ -3000,9 +2999,23 @@ impl Device {
                 .await
                 .map_err(ts_control::FunnelError::Cert)?,
         };
-        reservation
-            .listen_tls(self.bind_tls_port(cfg.port), acceptor)
-            .await
+        let listen = reservation.listen_tls(self.bind_tls_port(cfg.port), acceptor);
+        self.listen_until_stop(cfg.port, listen).await
+    }
+
+    /// `listen`, or an error when the device stops first. It waits until earlier listeners have closed
+    /// their sockets, which they do in tasks of the runtime that opened them. If that one no longer
+    /// runs, only the stop ends the wait.
+    async fn listen_until_stop<T>(
+        &self,
+        port: u16,
+        listen: impl Future<Output = Result<T, ts_control::FunnelError>>,
+    ) -> Result<T, ts_control::FunnelError> {
+        let answer = self.runtime.until_stop(listen).await;
+        answer.unwrap_or_else(|| {
+            let detail = Error::Internal(InternalErrorKind::Actor).to_string();
+            Err(ts_control::FunnelError::Listen { port, detail })
+        })
     }
 
     /// Whether a Funnel or TLS listener has `port` in the tailnet, or is about to.
@@ -3010,7 +3023,8 @@ impl Device {
         self.funnel.has_tailnet_port(port) || self.tls.has_tailnet_port(port)
     }
 
-    /// Bind `port` for a Funnel or TLS listener that has reserved it.
+    /// Bind `port` for a Funnel or TLS listener that has reserved it, in
+    /// [`listen_until_stop`](Self::listen_until_stop).
     async fn bind_tls_port(
         &self,
         port: u16,
@@ -3020,25 +3034,17 @@ impl Device {
         if self.get_serve_config().has_tcp_port(port) {
             return Err(failed("port already used by serve config".to_owned()));
         }
-        let closed = async {
-            // One of the other kind that was just dropped can still have its socket open.
-            self.funnel.closed(&[port]).await;
-            self.tls.closed(&[port]).await;
-            // So can a Serve config that was just replaced.
-            let earlier = {
-                let serve = self.serve.lock().unwrap_or_else(|e| e.into_inner());
-                serve.as_ref().map(|serve| serve.earlier_closed())
-            };
-            if let Some(earlier) = earlier {
-                earlier.await;
-            }
-            Ok(())
+        // One of the other kind that was just dropped can still have its socket open.
+        self.funnel.closed(&[port]).await;
+        self.tls.closed(&[port]).await;
+        // So can a Serve config that was just replaced.
+        let earlier = {
+            let serve = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+            serve.as_ref().map(|serve| serve.earlier_closed())
         };
-        // Those sockets close in tasks of the runtime that opened them. If that one no longer runs, only
-        // the stop of the device ends this wait.
-        self.until_stop(closed)
-            .await
-            .map_err(|e| failed(e.to_string()))?;
+        if let Some(earlier) = earlier {
+            earlier.await;
+        }
         self.tcp_listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
             .await
             .map_err(|e| failed(e.to_string()))
