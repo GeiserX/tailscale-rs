@@ -307,12 +307,13 @@ async fn serve(
 /// And a request from before would get the rights of that peer. So when an address goes to another
 /// peer, its requests end, and its connections are aborted.
 ///
-/// A request goes by the view here, not by the newest one: only for this view does [`abort_moved`]
-/// compare the owners with those of the next view.
+/// Only for the view here does [`abort_moved`] compare the owners with those of the next view. So a
+/// request gets in only if the newest view gives the address to the same node as this one.
 #[derive(Clone)]
 struct Callers(Arc<Mutex<Known>>);
 
 struct Known {
+    /// The view that `owners` is from. Later ones with the [`same_nodes`] do not replace it.
     view: Arc<DnsView>,
     /// The [`owners`] in `view`.
     owners: HashMap<IpAddr, Owner>,
@@ -373,8 +374,8 @@ fn same_nodes(a: &DnsView, b: &DnsView) -> bool {
 
 impl Known {
     /// Whether `ip` belongs to a node here, and to the same one in `newest`.
-    fn has(&self, ip: IpAddr, newest: &watch::Receiver<Arc<DnsView>>) -> bool {
-        let now = resolve_source_node(&newest.borrow(), ip).map(Owner::from);
+    fn has(&self, ip: IpAddr, newest: &DnsView) -> bool {
+        let now = resolve_source_node(newest, ip).map(Owner::from);
         let was = self.owners.get(&ip);
         was.is_some_and(|was| !was.lost_to(now.as_ref()))
     }
@@ -426,7 +427,7 @@ impl Callers {
             callers: self.clone(),
             ip,
             id,
-            known: known.has(ip, newest),
+            known: known.has(ip, &newest.borrow()),
             handle,
         };
         Some((call, registration))
@@ -435,12 +436,11 @@ impl Callers {
     /// Go on to `view`. Gives the addresses that went from their peer to another one, or to nobody. Their
     /// requests end here, and no new one comes in until [`aborted`](Self::aborted).
     fn moved(&self, view: Arc<DnsView>) -> Vec<IpAddr> {
-        // Only `moved` changes the view, so it is still this one below.
         let before = self.lock().view.clone();
         if same_nodes(&before, &view) {
-            self.lock().view = view;
             return Vec::new();
         }
+        // Only `moved` changes what is replaced below.
         let now = owners(&view);
         let mut known = self.lock();
         let was = std::mem::replace(&mut known.owners, now);
@@ -463,14 +463,15 @@ impl Callers {
 }
 
 impl Call {
-    /// The view to judge the request by, or `None` if it must get no answer: nobody was known to have
-    /// the address, or it went to another peer, also if only `newest` says so yet. In the view, the
-    /// address belongs to the peer that had it when the connection came in, or to this node.
+    /// The newest view, to judge the request by, or `None` if it must get no answer: nobody was known
+    /// to have the address, or it went to another node. In the view, the address belongs to the node
+    /// that had it when the connection came in.
     fn view(&self, newest: &watch::Receiver<Arc<DnsView>>) -> Option<Arc<DnsView>> {
         // Under the lock, `moved` cannot come in between.
         let known = self.callers.lock();
-        let may = self.known && !self.handle.is_aborted() && known.has(self.ip, newest);
-        may.then(|| known.view.clone())
+        let newest = newest.borrow().clone();
+        let may = self.known && !self.handle.is_aborted() && known.has(self.ip, &newest);
+        may.then_some(newest)
     }
 }
 
@@ -3682,8 +3683,9 @@ pub(crate) mod tests {
             // `moved` has not seen the newest view yet.
             let next = view(now);
             newest.send_replace(next.clone());
-            let seen = call.view(&live).is_some();
-            assert_eq!(seen, was.is_some() && !lost, "{case}");
+            let seen = call.view(&live);
+            assert_eq!(seen.is_some(), was.is_some() && !lost, "{case}");
+            assert!(seen.is_none_or(|seen| Arc::ptr_eq(&seen, &next)), "{case}");
             // A connection of the next peer. The address could go back before `moved` sees that.
             let (early, _registration) = callers.enter(ip, &live).unwrap();
             newest.send_replace(view(was));
@@ -3717,7 +3719,7 @@ pub(crate) mod tests {
         let mut changed = view(None);
         Arc::make_mut(&mut changed).peers = live.borrow().peers.clone();
         assert!(callers.moved(changed.clone()).is_empty());
-        assert!(Arc::ptr_eq(&own.view(&live).unwrap(), &changed));
+        assert!(own.view(&live).is_some());
         for (outside, lost) in [(true, true), (false, false), (true, true)] {
             let me_changed = Arc::make_mut(&mut changed).self_node.as_mut().unwrap();
             me_changed.unsigned_peer_api_only = outside;
