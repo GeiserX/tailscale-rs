@@ -1899,6 +1899,10 @@ impl Device {
     /// router whose accepted routes cover it. A connection of that peer then gets the name of the one
     /// that the forward is for. Give no rights by this lookup there, or use a loopback address.
     ///
+    /// The other way round, that peer gets the same name in an app that accepts tailnet connections
+    /// itself and looks up their source here. So pass port 0 for a connection that your own tailnet
+    /// listener accepted: then the forwards are not looked at.
+    ///
     /// This is how an application authorises an inbound tailnet connection by who opened it. The
     /// result carries the owning user's whole profile ([`WhoIs::user_profile`]), including the
     /// group membership control reported ([`WhoIs::user_groups`]) — the one owner attribute the
