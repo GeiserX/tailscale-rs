@@ -42,14 +42,15 @@
 //!    are available, capability lookup returns empty (deny by default).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, ready},
     time::Duration,
 };
 
+use futures::future::{AbortHandle, AbortRegistration, Abortable};
 use kameo::actor::ActorRef;
 use netstack::{
     CreateSocket,
@@ -213,7 +214,7 @@ async fn serve(
     channel: Channel,
     dialer: OverlayDialer,
     listener: TcpListener,
-    view_rx: watch::Receiver<Arc<DnsView>>,
+    mut view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
@@ -238,7 +239,7 @@ async fn serve(
             sources.forget_oldest();
         }
     });
-    let callers = Callers::default();
+    let callers = Callers::new(view_rx.borrow_and_update().clone());
     let port = listener.local_addr().port();
     with_server.spawn(abort_moved(callers.clone(), view_rx.clone(), channel, port));
 
@@ -270,51 +271,59 @@ async fn serve(
         let app_connector = app_connector.clone();
         let peerapi_only_sources = peerapi_only_sources.clone();
         let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
-        let call = callers.enter(stream.remote_addr().ip(), &view_rx);
+        let Some((call, registration)) = callers.enter(stream.remote_addr().ip(), &view_rx) else {
+            // Dropping `stream` closes the flow, and it is about to be aborted.
+            continue;
+        };
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = timeout(
-                REQUEST_TIMEOUT,
-                route_conn(
-                    stream,
-                    &dialer,
-                    &view_rx,
-                    &filter_rx,
-                    &cap_grants_rx,
-                    forward_exit_egress,
-                    &host_resolver,
-                    taildrop,
-                    &funnel_ingress,
-                    app_connector.as_deref(),
-                    outside_lock,
-                    &peerapi_only_sources,
-                    &call,
-                ),
-            )
-            .await
-            {
+            let request = route_conn(
+                stream,
+                &dialer,
+                &view_rx,
+                &filter_rx,
+                &cap_grants_rx,
+                forward_exit_egress,
+                &host_resolver,
+                taildrop,
+                &funnel_ingress,
+                app_connector.as_deref(),
+                outside_lock,
+                &peerapi_only_sources,
+                &call,
+            );
+            let request = Abortable::new(request, registration);
+            if let Err(e) = timeout(REQUEST_TIMEOUT, request).await {
                 tracing::debug!(error = %e, "peerapi: connection timed out");
             }
         });
     }
 }
 
-/// The addresses that connected, each with the peer that has it.
+/// Which node has each address, and the requests in progress.
 ///
 /// An answer is for the peer that had the address when it was written. It can wait in the send buffer
 /// long after its request ended. If the address goes to another peer meanwhile, that one would get it.
-/// So an address stays here after its last request, until no peer has it any more.
-#[derive(Clone, Default)]
-struct Callers(Arc<Mutex<HashMap<IpAddr, Caller>>>);
+/// And a request from before would get the rights of that peer. So when an address goes to another
+/// peer, its requests end, and its connections are aborted.
+///
+/// A request goes by the view here, not by the newest one: only for this view does [`abort_moved`]
+/// compare the owners with those of the next view.
+#[derive(Clone)]
+struct Callers(Arc<Mutex<Known>>);
 
-#[derive(Default)]
-struct Caller {
-    /// `None` if the netmap here gives the address to no peer, or not yet.
-    owner: Option<Owner>,
-    /// How many requests from the address are in progress.
-    requests: usize,
+struct Known {
+    view: Arc<DnsView>,
+    /// The [`owners`] in `view`.
+    owners: HashMap<IpAddr, Owner>,
+    /// The addresses that went to another peer, and whose connections are not aborted yet.
+    aborting: HashSet<IpAddr>,
+    /// The requests in progress, each with its address.
+    requests: HashMap<u64, (IpAddr, AbortHandle)>,
+    next_request: u64,
 }
 
+#[derive(PartialEq)]
 struct Owner {
     id: ts_control::StableNodeId,
     outside_lock: bool,
@@ -336,82 +345,143 @@ impl Owner {
     }
 }
 
-/// A request in progress. When it ends, an address without a peer is forgotten.
-struct Call(Callers, IpAddr);
+/// The addresses of this node that `view` names.
+fn own_ips(view: &DnsView) -> impl Iterator<Item = (IpAddr, &ts_control::Node)> {
+    let me = view.self_node.iter();
+    me.flat_map(|me| crate::status::node_ips(me).map(move |ip| (ip.to_canonical(), me)))
+}
+
+/// The node of each address: what [`resolve_source_node`] gives for it.
+fn owners(view: &DnsView) -> HashMap<IpAddr, Owner> {
+    let mut owners: HashMap<_, _> = own_ips(view).map(|(ip, me)| (ip, me.into())).collect();
+    if let Some(peers) = view.peers.as_deref() {
+        let peer_at = crate::src_filter::peers_always_at(peers);
+        let ips = peers.peers().values().flat_map(crate::status::node_ips);
+        let ips = ips.map(|ip| ip.to_canonical());
+        owners.extend(ips.filter_map(|ip| Some((ip, peer_at(ip)?.into()))));
+    }
+    owners
+}
+
+/// Whether [`owners`] gives the same for both without a look at each peer. Many views change only
+/// something else.
+fn same_nodes(a: &DnsView, b: &DnsView) -> bool {
+    let peers = |view: &DnsView| view.peers.as_ref().map(Arc::as_ptr);
+    let own = |(ip, me): (IpAddr, &ts_control::Node)| (ip, Owner::from(me));
+    peers(a) == peers(b) && own_ips(a).map(own).eq(own_ips(b).map(own))
+}
+
+impl Known {
+    /// Whether `ip` belongs to a node here, and to the same one in `newest`.
+    fn has(&self, ip: IpAddr, newest: &watch::Receiver<Arc<DnsView>>) -> bool {
+        let now = resolve_source_node(&newest.borrow(), ip).map(Owner::from);
+        let was = self.owners.get(&ip);
+        was.is_some_and(|was| !was.lost_to(now.as_ref()))
+    }
+}
+
+/// A request in progress.
+struct Call {
+    callers: Callers,
+    ip: IpAddr,
+    id: u64,
+    /// Whether the address belonged to a peer, or to this node, when the connection came in.
+    known: bool,
+    handle: AbortHandle,
+}
 
 impl Callers {
-    fn enter(&self, ip: IpAddr, view_rx: &watch::Receiver<Arc<DnsView>>) -> Call {
-        let mut callers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // Read under the lock, so that `moved` sees each later view after this entry. An entry of an
-        // earlier peer stays for `moved` too.
-        callers
-            .entry(ip)
-            .or_insert_with(|| Caller {
-                owner: resolve_source_peer(&view_rx.borrow(), ip).map(Owner::from),
-                requests: 0,
-            })
-            .requests += 1;
-        Call(self.clone(), ip)
+    fn new(view: Arc<DnsView>) -> Self {
+        Self(Arc::new(Mutex::new(Known {
+            owners: owners(&view),
+            view,
+            aborting: HashSet::new(),
+            requests: HashMap::new(),
+            next_request: 0,
+        })))
     }
 
-    /// The addresses that went from their peer to another one, or to nobody, by the newest view.
-    fn moved(&self, view_rx: &mut watch::Receiver<Arc<DnsView>>) -> Vec<IpAddr> {
-        let mut callers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let view = view_rx.borrow_and_update().clone();
-        let peer_at = view
-            .peers
-            .as_deref()
-            .map(crate::src_filter::peers_always_at);
-        let mut moved = Vec::new();
-        callers.retain(|ip, caller| {
-            let now = peer_at.as_ref().and_then(|at| at(ip.to_canonical()));
-            let now = now.map(Owner::from);
-            let was = caller.owner.as_ref();
-            if was.is_some_and(|was| was.lost_to(now.as_ref())) {
-                moved.push(*ip);
+    fn lock(&self) -> MutexGuard<'_, Known> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A connection from `ip` came in. The request must run with the registration, which ends it when
+    /// the address goes to another peer. `None` if that is happening now: the connection can be one of
+    /// the earlier peer.
+    fn enter(
+        &self,
+        ip: IpAddr,
+        newest: &watch::Receiver<Arc<DnsView>>,
+    ) -> Option<(Call, AbortRegistration)> {
+        let ip = ip.to_canonical();
+        let mut known = self.lock();
+        if known.aborting.contains(&ip) {
+            return None;
+        }
+        let id = known.next_request;
+        known.next_request += 1;
+        let (handle, registration) = AbortHandle::new_pair();
+        known.requests.insert(id, (ip, handle.clone()));
+        let call = Call {
+            callers: self.clone(),
+            ip,
+            id,
+            known: known.has(ip, newest),
+            handle,
+        };
+        Some((call, registration))
+    }
+
+    /// Go on to `view`. Gives the addresses that went from their peer to another one, or to nobody. Their
+    /// requests end here, and no new one comes in until [`aborted`](Self::aborted).
+    fn moved(&self, view: Arc<DnsView>) -> Vec<IpAddr> {
+        // Only `moved` changes the view, so it is still this one below.
+        let before = self.lock().view.clone();
+        if same_nodes(&before, &view) {
+            self.lock().view = view;
+            return Vec::new();
+        }
+        let now = owners(&view);
+        let mut known = self.lock();
+        let was = std::mem::replace(&mut known.owners, now);
+        known.view = view;
+        let lost = |(ip, was): &(IpAddr, Owner)| was.lost_to(known.owners.get(ip));
+        let moved: Vec<_> = was.into_iter().filter(lost).map(|(ip, _)| ip).collect();
+        known.aborting.extend(&moved);
+        for (ip, request) in known.requests.values() {
+            if known.aborting.contains(ip) {
+                request.abort();
             }
-            caller.owner = now;
-            caller.owner.is_some() || caller.requests > 0
-        });
+        }
         moved
+    }
+
+    /// The connections from `ip` are aborted.
+    fn aborted(&self, ip: IpAddr) {
+        self.lock().aborting.remove(&ip);
     }
 }
 
 impl Call {
-    /// Whether a request may get an answer: the address belongs to the peer recorded here, or to
-    /// this node. Without a peer, nobody would notice when the address goes to another one. After a
-    /// move, the address could go back before `moved` runs, and `moved` would then see no change.
-    fn may_answer(&self, view_rx: &watch::Receiver<Arc<DnsView>>) -> bool {
-        let mut callers = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // Under the lock, as in `enter`.
-        let view = view_rx.borrow().clone();
-        let Some(caller) = callers.get_mut(&self.1) else {
-            return false;
-        };
-        let now = resolve_source_peer(&view, self.1).map(Owner::from);
-        let was = caller.owner.as_ref();
-        if was.is_some_and(|was| was.lost_to(now.as_ref())) {
-            return false;
-        }
-        caller.owner = now;
-        caller.owner.is_some() || resolve_source_node(&view, self.1).is_some()
+    /// The view to judge the request by, or `None` if it must get no answer: nobody was known to have
+    /// the address, or it went to another peer, also if only `newest` says so yet. In the view, the
+    /// address belongs to the peer that had it when the connection came in, or to this node.
+    fn view(&self, newest: &watch::Receiver<Arc<DnsView>>) -> Option<Arc<DnsView>> {
+        // Under the lock, `moved` cannot come in between.
+        let known = self.callers.lock();
+        let may = self.known && !self.handle.is_aborted() && known.has(self.ip, newest);
+        may.then(|| known.view.clone())
     }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let mut callers = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(caller) = callers.get_mut(&self.1) {
-            caller.requests -= 1;
-            if caller.requests == 0 && caller.owner.is_none() {
-                callers.remove(&self.1);
-            }
-        }
+        self.callers.lock().requests.remove(&self.id);
     }
 }
 
 /// Abort the connections to `port` from each address that goes to another peer. That drops what is
-/// still in their send buffers.
+/// still in their buffers.
 ///
 /// The tunnel can send to the new peer a moment before the view here names it.
 async fn abort_moved(
@@ -421,11 +491,15 @@ async fn abort_moved(
     port: u16,
 ) {
     while view_rx.changed().await.is_ok() {
-        for ip in callers.moved(&mut view_rx) {
+        let view = view_rx.borrow_and_update().clone();
+        for ip in callers.moved(view) {
             tracing::debug!(%ip, "peerapi: the address has another peer now, aborting its connections");
             if let Err(error) = channel.abort_tcp(ip, port).await {
+                // The netstack is gone, and the listener with it.
                 tracing::warn!(%error, "peerapi: cannot abort the connections of an address");
+                return;
             }
+            callers.aborted(ip);
         }
     }
 }
@@ -560,9 +634,13 @@ async fn route_conn(
         route,
         Route::Root | Route::Ingress | Route::IngressMethodNotAllowed
     );
-    if (outside_lock && !open_to_all) || (route != Route::Root && !call.may_answer(view_rx)) {
+    let view = call.view(view_rx);
+    if (outside_lock && !open_to_all) || (route != Route::Root && view.is_none()) {
         return write_status(&mut stream, "403 Forbidden").await;
     }
+    // What the peer may do goes by this view, also when the address goes to another peer meanwhile.
+    let view = view.unwrap_or_default();
+    let judged = &watch::channel(view.clone()).1;
 
     match route {
         Route::TaildropGet { encoded_name } => {
@@ -571,7 +649,7 @@ async fn route_conn(
                 inside_lock(stream),
                 encoded_name,
                 src,
-                view_rx,
+                judged,
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
@@ -595,7 +673,7 @@ async fn route_conn(
                 offset,
                 content_length,
                 src,
-                view_rx,
+                judged,
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
@@ -608,7 +686,7 @@ async fn route_conn(
         Route::TaildropMethodNotAllowed => {
             let src = stream.remote_addr();
             let allowed =
-                taildrop_allowed(view_rx, filter_rx, cap_grants_rx, src, taildrop.is_some());
+                taildrop_allowed(judged, filter_rx, cap_grants_rx, src, taildrop.is_some());
             let status = if allowed {
                 "405 Method Not Allowed"
             } else {
@@ -627,7 +705,7 @@ async fn route_conn(
                 target,
                 src_header,
                 src,
-                view_rx,
+                judged,
                 filter_rx,
                 cap_grants_rx,
                 funnel_ingress,
@@ -636,7 +714,7 @@ async fn route_conn(
         }
         Route::IngressMethodNotAllowed => {
             let src = stream.remote_addr();
-            let allowed = ingress_allowed(view_rx, filter_rx, cap_grants_rx, src);
+            let allowed = ingress_allowed(judged, filter_rx, cap_grants_rx, src);
             let status = if allowed {
                 "405 Method Not Allowed"
             } else {
@@ -657,6 +735,7 @@ async fn route_conn(
                 seed,
                 header_end,
                 dialer,
+                &view,
                 view_rx,
                 filter_rx,
                 forward_exit_egress,
@@ -969,7 +1048,7 @@ fn gate_ingress(
     }
 }
 
-/// Run [`gate_taildrop`] against the live view and grants, returning the authorized peer's
+/// Run [`gate_taildrop`] against the view of `view_rx` and the live grants, returning the authorized peer's
 /// stable node ID (Go `clientID(h.Peer().StableID())`, `feature/taildrop/peerapi.go:86,125`) when
 /// allowed.
 fn taildrop_authorized_client_id(
@@ -989,7 +1068,7 @@ fn taildrop_authorized_client_id(
     Some(peer.stable_id.0.clone())
 }
 
-/// Run [`gate_taildrop`] against the live view and grants.
+/// Run [`gate_taildrop`] against the view of `view_rx` and the live grants.
 fn taildrop_allowed(
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -1001,7 +1080,7 @@ fn taildrop_allowed(
         .is_some()
 }
 
-/// Run [`gate_ingress`] against the live view and grants.
+/// Run [`gate_ingress`] against the view of `view_rx` and the live grants.
 fn ingress_allowed(
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -3562,80 +3641,96 @@ pub(crate) mod tests {
         }
     }
 
-    /// An address stays after its last request, because an answer can still wait in a send buffer. One
-    /// that has no peer is forgotten with its last request.
+    /// A request goes by the peer that had the address when its connection came in. When the address
+    /// goes to another peer, the request ends, and no new one comes in before the abort.
     #[test]
-    fn an_address_is_kept_as_long_as_a_peer_has_it() {
+    fn a_request_belongs_to_the_peer_it_came_from() {
         let ip = src("100.64.0.9").ip();
-        let view = |id: Option<i64>| {
-            let peer = id.map(|id| node_at(&format!("n{id}"), "100.64.0.9"));
+        let view = |peer: Option<(i64, bool)>| {
+            let peer = peer.map(|(id, outside)| {
+                let mut peer = node_at(&format!("n{id}"), "100.64.0.9");
+                peer.unsigned_peer_api_only = outside;
+                peer
+            });
             Arc::new(view_with_nodes(
                 node_at("self", "100.64.0.1"),
                 peer.as_slice(),
             ))
         };
-        let (view_tx, mut view_rx) = watch::channel(view(None));
-        let callers = Callers::default();
-        let known = || callers.0.lock().unwrap().len();
-        let mut moved = |id| {
-            view_tx.send_replace(view(id));
-            callers.moved(&mut view_rx)
-        };
+        let (a, b) = (Some((2, false)), Some((3, false)));
+        let outside = Some((2, true));
+        for (was, now, lost) in [
+            (a, a, false),
+            (a, b, true),
+            (a, None, true),
+            (a, outside, true),
+            (outside, a, false),
+            (outside, outside, false),
+            (outside, b, true),
+            (None, a, false),
+            (None, None, false),
+        ] {
+            let case = format!("{was:?} {now:?}");
+            let callers = Callers::new(view(was));
+            let (newest, live) = watch::channel(view(was));
+            let (call, registration) = callers.enter(ip, &live).unwrap();
+            assert_eq!(call.view(&live).is_some(), was.is_some(), "{case}");
 
-        let first = callers.enter(ip, &view_tx.subscribe());
-        let second = callers.enter(ip, &view_tx.subscribe());
-        drop(first);
-        assert_eq!(known(), 1, "one request is left");
-        assert!(moved(None).is_empty() && known() == 1);
-        assert!(moved(Some(2)).is_empty(), "nobody had it before");
-        drop(second);
-        assert!(moved(Some(2)).is_empty() && known() == 1);
-        assert_eq!(moved(Some(3)), [ip]);
-        assert!(moved(Some(3)).is_empty(), "each move counts once");
-        assert_eq!(moved(None), [ip]);
-        assert_eq!(known(), 0);
+            // It does not matter whether a request is in progress.
+            let idle = Callers::new(view(was));
+            assert_eq!(idle.moved(view(now)).contains(&ip), lost, "{case}");
+            // `moved` has not seen the newest view yet.
+            let next = view(now);
+            newest.send_replace(next.clone());
+            let seen = call.view(&live).is_some();
+            assert_eq!(seen, was.is_some() && !lost, "{case}");
+            // A connection of the next peer. The address could go back before `moved` sees that.
+            let (early, _registration) = callers.enter(ip, &live).unwrap();
+            newest.send_replace(view(was));
+            assert_eq!(
+                early.view(&live).is_some(),
+                was.is_some() && !lost,
+                "{case}"
+            );
+            newest.send_replace(next.clone());
+            assert_eq!(callers.moved(next.clone()).contains(&ip), lost, "{case}");
 
-        let nobody = callers.enter(ip, &view_tx.subscribe());
-        assert!(!nobody.may_answer(&view_tx.subscribe()));
-        drop(nobody);
-        assert_eq!(known(), 0, "it has no peer");
+            assert_eq!(registration.handle().is_aborted(), lost, "{case}");
+            let seen = call.view(&live);
+            assert_eq!(seen.is_some(), was.is_some() && !lost, "{case}");
+            assert!(seen.is_none_or(|seen| Arc::ptr_eq(&seen, &next)), "{case}");
+            assert_eq!(callers.enter(ip, &live).is_none(), lost, "{case}");
+            callers.aborted(ip);
+            let (new, _registration) = callers.enter(ip, &live).unwrap();
+            assert_eq!(new.view(&live).is_some(), now.is_some(), "{case}");
+            assert_eq!(call.view(&live).is_some(), was.is_some() && !lost, "{case}");
 
-        // The netmap names the peer only after the connection, and `moved` does not see that before
-        // the request has ended.
-        let early = callers.enter(ip, &view_tx.subscribe());
-        view_tx.send_replace(view(Some(2)));
-        assert!(early.may_answer(&view_tx.subscribe()));
-        drop(early);
-        view_tx.send_replace(view(Some(3)));
-        assert_eq!(callers.moved(&mut view_rx), [ip]);
+            drop((call, early, new));
+            assert!(callers.lock().requests.is_empty(), "{case}");
+        }
 
-        // The address goes to another peer and back before `moved` runs. The other peer gets no answer,
-        // because `moved` would not drop it.
-        let back = callers.enter(ip, &view_tx.subscribe());
-        assert!(back.may_answer(&view_tx.subscribe()));
-        view_tx.send_replace(view(Some(4)));
-        assert!(!back.may_answer(&view_tx.subscribe()));
-        let other = callers.enter(ip, &view_tx.subscribe());
-        assert!(!other.may_answer(&view_tx.subscribe()));
-        view_tx.send_replace(view(Some(3)));
-        assert!(callers.moved(&mut view_rx).is_empty());
-        assert!(back.may_answer(&view_tx.subscribe()));
-
-        // The peer comes into tailnet lock and falls out of it again before `moved` runs.
-        let outside = || {
-            let mut peer = node_at("n3", "100.64.0.9");
-            peer.unsigned_peer_api_only = true;
-            Arc::new(view_with_nodes(node_at("self", "100.64.0.1"), &[peer]))
-        };
-        view_tx.send_replace(outside());
-        assert_eq!(callers.moved(&mut view_rx), [ip]);
-        view_tx.send_replace(view(Some(3)));
-        assert!(back.may_answer(&view_tx.subscribe()));
-        view_tx.send_replace(outside());
-        assert_eq!(callers.moved(&mut view_rx), [ip]);
-
-        let own = src("100.64.0.1").ip();
-        assert!(callers.enter(own, &view_rx).may_answer(&view_rx));
+        // This node itself, also when only something else changes, and until a peer gets the address.
+        let me = src("100.64.0.1").ip();
+        let (newest, live) = watch::channel(view(None));
+        let callers = Callers::new(live.borrow().clone());
+        let (own, _registration) = callers.enter(me, &live).unwrap();
+        let mut changed = view(None);
+        Arc::make_mut(&mut changed).peers = live.borrow().peers.clone();
+        assert!(callers.moved(changed.clone()).is_empty());
+        assert!(Arc::ptr_eq(&own.view(&live).unwrap(), &changed));
+        for (outside, lost) in [(true, true), (false, false), (true, true)] {
+            let me_changed = Arc::make_mut(&mut changed).self_node.as_mut().unwrap();
+            me_changed.unsigned_peer_api_only = outside;
+            assert_eq!(callers.moved(changed.clone()).contains(&me), lost);
+            callers.aborted(me);
+        }
+        let node = node_at("n4", "100.64.0.1");
+        newest.send_replace(Arc::new(view_with_nodes(
+            node_at("self", "100.64.0.3"),
+            &[node],
+        )));
+        assert!(callers.moved(live.borrow().clone()).contains(&me));
+        assert!(own.view(&live).is_none());
     }
 
     /// The server lets the addresses be forgotten, but none before a request of that peer has timed

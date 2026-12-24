@@ -944,6 +944,31 @@ mod tests {
         }
     }
 
+    /// After an abort, a stream does not get what came in before and was not read yet.
+    #[test]
+    fn abort_tcp_drops_what_is_not_read_yet() {
+        for abort in [false, true] {
+            let (mut stack, mut dev, client, server) = pair();
+            let buf = Bytes::from_static(b"unread");
+            let _sent = request(&mut stack, Some(client), stream::Command::Send { buf });
+            pump(&mut stack, &mut dev, Instant::ZERO);
+            assert_eq!(stack.socket_set.get::<tcp::Socket>(server).recv_queue(), 6);
+            if abort {
+                let (remote, local_port) = (endpoint(80).ip(), 80);
+                let command =
+                    crate::command::stack_control::Command::AbortTcp { remote, local_port };
+                request(&mut stack, None, command);
+            }
+            let recv = stream::Command::Recv { max_len: None };
+            let recv = request(&mut stack, Some(server), recv);
+            let got = matches!(
+                recv.try_recv(),
+                Ok(Response::TcpStream(stream::Response::Recv { .. }))
+            );
+            assert_eq!(got, !abort);
+        }
+    }
+
     /// An abort ends the wait of a stream that is still open.
     #[test]
     fn abort_tcp_unblocks_a_stream() {

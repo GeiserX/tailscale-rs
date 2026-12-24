@@ -178,6 +178,8 @@ impl Netstack {
                             .is_some_and(|e| IpAddr::from(e.addr) == remote)
                     {
                         socket.abort();
+                        // The buffer is a ring, so this can take two reads.
+                        while let Ok(1..) = socket.recv(|data| (data.len(), data.len())) {}
                     }
                 }
                 // Their streams may wait for data or for space.
