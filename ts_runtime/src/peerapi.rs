@@ -375,9 +375,14 @@ fn same_nodes(a: &DnsView, b: &DnsView) -> bool {
 impl Known {
     /// Whether `ip` belongs to a node here, and to the same one in `newest`.
     fn has(&self, ip: IpAddr, newest: &DnsView) -> bool {
-        let now = resolve_source_node(newest, ip).map(Owner::from);
-        let was = self.owners.get(&ip);
-        was.is_some_and(|was| !was.lost_to(now.as_ref()))
+        let Some(was) = self.owners.get(&ip) else {
+            return false;
+        };
+        // The search below looks at each peer, and this runs for each request.
+        if same_nodes(&self.view, newest) {
+            return true;
+        }
+        !was.lost_to(resolve_source_node(newest, ip).map(Owner::from).as_ref())
     }
 }
 
@@ -641,7 +646,7 @@ async fn route_conn(
     }
     // What the peer may do goes by this view, also when the address goes to another peer meanwhile.
     let view = view.unwrap_or_default();
-    let judged = &watch::channel(view.clone()).1;
+    let judged = &watch::channel(view).1;
 
     match route {
         Route::TaildropGet { encoded_name } => {
@@ -736,7 +741,7 @@ async fn route_conn(
                 seed,
                 header_end,
                 dialer,
-                &view,
+                || call.view(view_rx),
                 view_rx,
                 filter_rx,
                 forward_exit_egress,
