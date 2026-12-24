@@ -475,7 +475,9 @@ impl Callers {
         moved
     }
 
-    /// The connections that an earlier peer had from `ips` are aborted, and it cannot make new ones.
+    /// The connections that an earlier peer had from `ips` are aborted, and it cannot make new ones:
+    /// the source filter refuses its packets, and those that passed before cannot complete a handshake
+    /// ([`AbortTcp`](netstack::netcore::stack_control::Command::AbortTcp)).
     fn aborted(&self, ips: &[IpAddr]) {
         let mut known = self.lock();
         for ip in ips {
@@ -511,7 +513,8 @@ impl Drop for Call {
 /// peer can still set up a connection. So requests from these addresses get in only then, after one
 /// more abort.
 ///
-/// The tunnel can also be ahead of the view, and then it sends to the new peer before the abort. In TUN
+/// This does not cover a tunnel that is ahead of the view. Until the view is here too, the tunnel sends
+/// to the new peer, and a request that it takes from the new peer is judged as one of the old. In TUN
 /// mode, the actor that updates the view also runs the commands for the routes and the DNS of the host.
 /// They have no time limit, and the next view waits for them.
 async fn abort_moved(
@@ -1733,7 +1736,8 @@ pub(crate) mod tests {
             ready.await.unwrap();
 
             let accept = next_tcp(&mut stack).await;
-            let Command::TcpListen(listen::Command::Accept { handle }) = accept.command else {
+            let Command::TcpListen(listen::Command::Accept { handle }) = accept.command
+            else {
                 panic!("expected accept on the original listener");
             };
             assert_eq!(handle.port(), config.advertised_services()[0].port);

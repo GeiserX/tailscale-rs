@@ -189,6 +189,9 @@ impl Netstack {
                         }
                     }
                 }
+                // The remote can still have packets on the way in. It must not be able to complete a
+                // handshake with them, so it must not know the sequence numbers from here on.
+                self.reseed();
                 // Their streams may wait for data or for space.
                 self.pump_waiters();
                 Response::Ok

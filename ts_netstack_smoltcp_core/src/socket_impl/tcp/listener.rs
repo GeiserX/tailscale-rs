@@ -1104,6 +1104,143 @@ mod tests {
         }
     }
 
+    struct AsyncDev(crate::PipeDev);
+
+    impl smoltcp::phy::Device for AsyncDev {
+        type RxToken<'a> = <crate::PipeDev as smoltcp::phy::Device>::RxToken<'a>;
+        type TxToken<'a> = <crate::PipeDev as smoltcp::phy::Device>::TxToken<'a>;
+
+        fn receive(&mut self, now: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            self.0.receive(now)
+        }
+
+        fn transmit(&mut self, now: Instant) -> Option<Self::TxToken<'_>> {
+            self.0.transmit(now)
+        }
+
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            self.0.capabilities()
+        }
+    }
+
+    impl crate::AsyncWakeDevice for AsyncDev {
+        fn poll_rx(
+            self: core::pin::Pin<&mut Self>,
+            _: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<()> {
+            if self.0.pipe.rx.is_empty() {
+                core::task::Poll::Pending
+            } else {
+                core::task::Poll::Ready(())
+            }
+        }
+
+        fn poll_tx(
+            self: core::pin::Pin<&mut Self>,
+            _: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<()> {
+            core::task::Poll::Ready(())
+        }
+    }
+
+    /// The sequence number of the first connection that a new interface with `seed` answers.
+    fn first_sequence_number(seed: u64) -> u32 {
+        // The generator of smoltcp.
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(0xbb2efcec3c39611d)
+                .wrapping_add(0x7590ef39);
+            (state >> (29 - (state >> 61))) as u32
+        };
+        // A new interface takes one number, or more if it is 0, for the identification of IPv4.
+        while {
+            let id = next();
+            (id ^ (id >> 16)) as u16 == 0
+        } {}
+        next()
+    }
+
+    /// The packets of an earlier peer can still wait in the queue when its address is aborted. If it
+    /// knows the state of the generator, it can complete a handshake with them, without an answer.
+    #[test]
+    fn packets_from_before_abort_tcp_cannot_complete_a_handshake_after_it() {
+        use smoltcp::wire::TcpControl;
+
+        use crate::{HasChannel, stack_control::Command::AbortTcp};
+
+        const SEED: u64 = 0x0123_4567_89ab_cdef;
+        // With a budget, the driver runs the commands before each batch of packets.
+        for budget in [None, Some(128)] {
+            for abort in [false, true] {
+                let mut stack = Netstack::new(Config::default(), Instant::ZERO);
+                stack.iface = crate::new_interface(1500, SEED, Instant::ZERO);
+                stack.set_ingress_budget(budget);
+                assert!(stack.direct_set_ips([SERVER.into()]));
+                let listener = register_listener(&mut stack, 80);
+                let (net, phy) = crate::Pipe::unbounded();
+                let mut dev = AsyncDev(crate::PipeDev {
+                    pipe: net,
+                    medium: smoltcp::phy::Medium::Ip,
+                    mtu: 1500,
+                });
+
+                let ack = first_sequence_number(SEED).wrapping_add(1);
+                let syn = packet(TcpControl::Syn, 100, None, &[]);
+                // Without data: smoltcp drops data that comes before its own SYN-ACK is sent.
+                let ack = packet(TcpControl::None, 101, Some(ack), &[]);
+                phy.tx.try_send(syn).unwrap();
+                phy.tx.try_send(ack).unwrap();
+                if abort {
+                    let abort = AbortTcp {
+                        remotes: [CLIENT.into()].into(),
+                        local_port: 80,
+                    };
+                    crate::request_nonblocking(stack.command_channel(), None, abort).unwrap();
+                }
+                stack.process_cmds();
+                let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+                for _ in 0..4 {
+                    let mut io = stack.wait_io_async(Instant::ZERO, &mut dev);
+                    let _ = core::pin::Pin::new(&mut io).poll(&mut cx);
+                }
+                assert!(dev.0.pipe.rx.is_empty(), "the stack took all packets");
+
+                let accept =
+                    stack.process_tcp_listen(TcpListenCommand::Accept { handle: listener }, None);
+                let accepted = matches!(
+                    accept,
+                    Response::TcpListen(TcpListenResponse::Accepted { .. })
+                );
+                assert_eq!(accepted, !abort, "budget {budget:?}, abort {abort}");
+            }
+        }
+    }
+
+    /// The seed is another one in each stack and after each abort, and the rest stays as it was.
+    #[test]
+    fn sequence_numbers_have_a_new_seed_in_each_stack_and_after_abort_tcp() {
+        use crate::stack_control::Command::{AbortTcp, SetAnyIp};
+
+        let (a, b) = (PendingConnection::new(), PendingConnection::new());
+        assert_ne!(a.ack, b.ack);
+
+        let mut stack = a.stack;
+        assert!(matches!(
+            stack.process_stack_control(SetAnyIp { enabled: true }),
+            Response::Ok
+        ));
+        let addresses = stack.iface.ip_addrs().to_vec();
+        assert!(!addresses.is_empty());
+        let abort = AbortTcp {
+            remotes: Default::default(),
+            local_port: 80,
+        };
+        assert!(matches!(stack.process_stack_control(abort), Response::Ok));
+        assert_eq!(stack.iface.ip_addrs(), addresses);
+        assert!(stack.iface.any_ip());
+    }
+
     #[test]
     fn locally_closed_unaccepted_sockets_are_reclaimed_in_every_closing_state() {
         use smoltcp::wire::TcpControl;
