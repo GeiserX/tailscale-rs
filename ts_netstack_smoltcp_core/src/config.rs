@@ -10,7 +10,9 @@ pub struct Config {
     /// bounded by the number of outstanding socket operations (about two per socket). A bound only
     /// matters for the fire-and-forget teardown commands (`Close` on drop, TCP `ShutdownWrite`),
     /// which cannot wait for space, so a full bounded channel drops them: a peer then never gets
-    /// its FIN, and the socket lingers until the idle timeout reaps it.
+    /// its FIN, and the socket lingers until the idle timeout reaps it. A socket that
+    /// [`AbortTcp`](crate::stack_control::Command::AbortTcp) ended has no such timeout: if its
+    /// `Close` is dropped, it stays until the stack stops.
     pub command_channel_capacity: Option<usize>,
 
     /// Maximum transmission unit of the underlying net device.

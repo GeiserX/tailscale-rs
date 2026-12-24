@@ -55,6 +55,9 @@ pub enum Command {
     /// What is still in their buffers is dropped, also in those of a connection whose stream was
     /// closed already. The remote gets a reset. All of the sockets are looked at once, however many
     /// addresses there are.
+    ///
+    /// The TCP sequence numbers come from a new random seed afterwards. So a packet that was sent before
+    /// cannot complete a new handshake, unless its sender guesses a 32-bit number.
     AbortTcp {
         /// The remote addresses of the connections.
         remotes: BTreeSet<IpAddr>,

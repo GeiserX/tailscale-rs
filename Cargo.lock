@@ -2335,6 +2335,7 @@ version = "0.69.0"
 dependencies = [
  "bytes",
  "flume",
+ "getrandom 0.4.3",
  "heapless",
  "smoltcp",
  "thiserror 2.0.21",

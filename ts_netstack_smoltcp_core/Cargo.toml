@@ -19,6 +19,8 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 flume.workspace = true
+# The seed of the TCP sequence numbers comes from the OS. Already pulled in by `ts_keys`.
+getrandom = "0.4"
 heapless.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

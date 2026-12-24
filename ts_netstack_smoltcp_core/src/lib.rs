@@ -146,17 +146,9 @@ impl Netstack {
     /// # Panics
     ///
     /// If `ns_config.loopback` is set and smoltcp's `iface-max-addr-count` (feature flag)
-    /// is less than 2.
+    /// is less than 2, or if the OS gives no random number.
     pub fn new(ns_config: Config, now: smoltcp::time::Instant) -> Netstack {
-        let config = smoltcp::iface::Config::new(HardwareAddress::Ip);
-
-        let mut iface = smoltcp::iface::Interface::new(
-            config,
-            &mut NoopCapDev::with_caps(|caps| {
-                caps.max_transmission_unit = ns_config.mtu;
-            }),
-            now,
-        );
+        let mut iface = new_interface(ns_config.mtu, os_seed(), now);
 
         if ns_config.loopback {
             iface.update_ip_addrs(|addrs| {
@@ -202,6 +194,24 @@ impl Netstack {
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
+    }
+
+    /// Choose the next TCP sequence numbers from a new random seed.
+    ///
+    /// smoltcp makes them with a small generator. Whoever sees a few of them can compute the next ones,
+    /// and so complete a handshake without the answer to it. After this, what was seen before is of no
+    /// use. smoltcp has no way to set the seed again, so this makes a new interface with the same
+    /// addresses. Only a packet of which some fragments are not in or not out yet is lost.
+    ///
+    /// # Panics
+    ///
+    /// If the OS gives no random number.
+    pub(crate) fn reseed(&mut self) {
+        // The next poll sets the time.
+        let mut iface = new_interface(self.config.mtu, os_seed(), smoltcp::time::Instant::ZERO);
+        iface.update_ip_addrs(|addrs| addrs.extend(self.iface.ip_addrs().iter().copied()));
+        iface.set_any_ip(self.iface.any_ip());
+        self.iface = iface;
     }
 
     /// Add a socket to the set, stamping it with a fresh generation.
@@ -1060,6 +1070,21 @@ where
             Poll::Pending
         }
     }
+}
+
+/// A random seed from the OS.
+fn os_seed() -> u64 {
+    getrandom::u64().expect("the OS gives random numbers")
+}
+
+fn new_interface(mtu: usize, seed: u64, now: smoltcp::time::Instant) -> smoltcp::iface::Interface {
+    let mut config = smoltcp::iface::Config::new(HardwareAddress::Ip);
+    config.random_seed = seed;
+    smoltcp::iface::Interface::new(
+        config,
+        &mut NoopCapDev::with_caps(|caps| caps.max_transmission_unit = mtu),
+        now,
+    )
 }
 
 fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N>) -> bool {
