@@ -126,6 +126,21 @@ fn a_peer_outside_the_lock_opens_only_the_peerapi() {
     assert!(net.node.peerapi_only_sources.contains(from.ip()));
 }
 
+/// The mark stops only its peer. An ordinary peer opens the PeerAPI port at each address of the node,
+/// also at a further IPv4 one and at IPv6 ones, where the marked peer is refused.
+#[test]
+fn an_ordinary_peer_opens_the_peerapi_at_every_address() {
+    let (mut net, peerapi) = net_with_peerapi();
+    let further = ["100.64.0.99", "fd7a:115c:a1e0::99"].map(|ip| ip.parse::<IpAddr>().unwrap());
+    for (port, ip) in (4000..).zip(node_ips().into_iter().chain(further)) {
+        for (peer, opens) in [(UNLOCKED, ip == peerapi.ip()), (ORDINARY, true)] {
+            let from = SocketAddr::new(peer_ips(peer)[usize::from(ip.is_ipv6())], port);
+            let syn = tcp(from, SocketAddr::new(ip, peerapi.port()), TCP_SYN);
+            assert_eq!(net.peer_sends(peer, syn), opens, "from {from} to {ip}");
+        }
+    }
+}
+
 /// Nothing that a peer sends makes the PeerAPI take the address for one of an ordinary peer: not the
 /// peer itself, jailed or not, and not a peer that connects from the same address and port later.
 #[test]
