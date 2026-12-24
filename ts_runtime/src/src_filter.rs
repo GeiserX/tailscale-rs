@@ -144,6 +144,19 @@ pub(crate) fn peer_always_at(peers: &PeerDb, ip: std::net::IpAddr) -> Option<&ts
     (has_ip && sender_at(peers, true, None, ip) == Some(id)).then_some(node)
 }
 
+/// [`peer_always_at`] for many addresses: the tables are built once.
+pub(crate) fn peers_always_at<'a>(
+    peers: &'a PeerDb,
+) -> impl Fn(std::net::IpAddr) -> Option<&'a ts_control::Node> {
+    let [without, with] = [false, true].map(|accept| source_filter(peers, accept, None));
+    move |ip| {
+        let id = without.lookup(ip)?;
+        let node = peers.peers().get(id)?;
+        let has_ip = crate::status::node_ips(node).any(|own| own == ip);
+        (has_ip && with.lookup(ip) == Some(id)).then_some(node)
+    }
+}
+
 /// The peer that has the address `ip`. If, whatever the settings, only one peer may ever send from
 /// `ip`, it is that one, or nobody if it does not have `ip` as an address. If different peers may, with
 /// different settings, nobody has it.

@@ -42,9 +42,10 @@
 //!    are available, capability lookup returns empty (deny by default).
 
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -52,7 +53,7 @@ use std::{
 use kameo::actor::ActorRef;
 use netstack::{
     CreateSocket,
-    netcore::Channel,
+    netcore::{Channel, NetstackControl},
     netsock::{TcpListener, TcpStream},
 };
 use tokio::{
@@ -141,6 +142,7 @@ impl Server {
             }
         })?;
         let server = serve(
+            self.channel,
             dialer,
             listener,
             view_rx,
@@ -203,8 +205,12 @@ async fn bind(channel: &Channel, port: u16) -> std::io::Result<TcpListener> {
 /// into (see [`crate::funnel`]); a `POST /v0/ingress` is capability-gated on [`INGRESS_PEER_CAP`],
 /// hijacked with `101 Switching Protocols`, and pushed to the sink when one is present, else `404`
 /// (fail-closed).
+///
+/// `channel` is the netstack of `listener`. When an address goes to another peer, the server aborts the
+/// connections from it there ([`Callers`]).
 #[allow(clippy::too_many_arguments)]
 async fn serve(
+    channel: Channel,
     dialer: OverlayDialer,
     listener: TcpListener,
     view_rx: watch::Receiver<Arc<DnsView>>,
@@ -232,6 +238,9 @@ async fn serve(
             sources.forget_oldest();
         }
     });
+    let callers = Callers::default();
+    let port = listener.local_addr().port();
+    with_server.spawn(abort_moved(callers.clone(), view_rx.clone(), channel, port));
 
     loop {
         let stream = match listener.accept().await {
@@ -261,6 +270,7 @@ async fn serve(
         let app_connector = app_connector.clone();
         let peerapi_only_sources = peerapi_only_sources.clone();
         let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
+        let call = callers.enter(stream.remote_addr().ip(), &view_rx);
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(e) = timeout(
@@ -278,6 +288,7 @@ async fn serve(
                     app_connector.as_deref(),
                     outside_lock,
                     &peerapi_only_sources,
+                    &call,
                 ),
             )
             .await
@@ -285,6 +296,137 @@ async fn serve(
                 tracing::debug!(error = %e, "peerapi: connection timed out");
             }
         });
+    }
+}
+
+/// The addresses that connected, each with the peer that has it.
+///
+/// An answer is for the peer that had the address when it was written. It can wait in the send buffer
+/// long after its request ended. If the address goes to another peer meanwhile, that one would get it.
+/// So an address stays here after its last request, until no peer has it any more.
+#[derive(Clone, Default)]
+struct Callers(Arc<Mutex<HashMap<IpAddr, Caller>>>);
+
+#[derive(Default)]
+struct Caller {
+    /// `None` if the netmap here gives the address to no peer, or not yet.
+    owner: Option<Owner>,
+    /// How many requests from the address are in progress.
+    requests: usize,
+}
+
+struct Owner {
+    id: ts_control::StableNodeId,
+    outside_lock: bool,
+}
+
+impl From<&ts_control::Node> for Owner {
+    fn from(peer: &ts_control::Node) -> Self {
+        Self {
+            id: peer.stable_id.clone(),
+            outside_lock: peer.unsigned_peer_api_only,
+        }
+    }
+}
+
+impl Owner {
+    /// Whether `now` must not get what was meant for this peer.
+    fn lost_to(&self, now: Option<&Self>) -> bool {
+        now.is_none_or(|now| now.id != self.id || (now.outside_lock && !self.outside_lock))
+    }
+}
+
+/// A request in progress. When it ends, an address without a peer is forgotten.
+struct Call(Callers, IpAddr);
+
+impl Callers {
+    fn enter(&self, ip: IpAddr, view_rx: &watch::Receiver<Arc<DnsView>>) -> Call {
+        let mut callers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read under the lock, so that `moved` sees each later view after this entry. An entry of an
+        // earlier peer stays for `moved` too.
+        callers
+            .entry(ip)
+            .or_insert_with(|| Caller {
+                owner: resolve_source_peer(&view_rx.borrow(), ip).map(Owner::from),
+                requests: 0,
+            })
+            .requests += 1;
+        Call(self.clone(), ip)
+    }
+
+    /// The addresses that went from their peer to another one, or to nobody, by the newest view.
+    fn moved(&self, view_rx: &mut watch::Receiver<Arc<DnsView>>) -> Vec<IpAddr> {
+        let mut callers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let view = view_rx.borrow_and_update().clone();
+        let peer_at = view
+            .peers
+            .as_deref()
+            .map(crate::src_filter::peers_always_at);
+        let mut moved = Vec::new();
+        callers.retain(|ip, caller| {
+            let now = peer_at.as_ref().and_then(|at| at(ip.to_canonical()));
+            let now = now.map(Owner::from);
+            let was = caller.owner.as_ref();
+            if was.is_some_and(|was| was.lost_to(now.as_ref())) {
+                moved.push(*ip);
+            }
+            caller.owner = now;
+            caller.owner.is_some() || caller.requests > 0
+        });
+        moved
+    }
+}
+
+impl Call {
+    /// Whether a request may get an answer: the address belongs to the peer recorded here, or to
+    /// this node. Without a peer, nobody would notice when the address goes to another one. After a
+    /// move, the address could go back before `moved` runs, and `moved` would then see no change.
+    fn may_answer(&self, view_rx: &watch::Receiver<Arc<DnsView>>) -> bool {
+        let mut callers = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Under the lock, as in `enter`.
+        let view = view_rx.borrow().clone();
+        let Some(caller) = callers.get_mut(&self.1) else {
+            return false;
+        };
+        let now = resolve_source_peer(&view, self.1).map(Owner::from);
+        let was = caller.owner.as_ref();
+        if was.is_some_and(|was| was.lost_to(now.as_ref())) {
+            return false;
+        }
+        caller.owner = now;
+        caller.owner.is_some() || resolve_source_node(&view, self.1).is_some()
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut callers = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(caller) = callers.get_mut(&self.1) {
+            caller.requests -= 1;
+            if caller.requests == 0 && caller.owner.is_none() {
+                callers.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Abort the connections to `port` from each address that goes to another peer. That drops what is
+/// still in their send buffers.
+///
+/// The tunnel can send to the new peer a moment before the view here names it.
+async fn abort_moved(
+    callers: Callers,
+    mut view_rx: watch::Receiver<Arc<DnsView>>,
+    channel: Channel,
+    port: u16,
+) {
+    while view_rx.changed().await.is_ok() {
+        for ip in callers.moved(&mut view_rx) {
+            tracing::debug!(%ip, "peerapi: the address has another peer now, aborting its connections");
+            if let Err(error) = channel.abort_tcp(ip, port).await {
+                tracing::warn!(%error, "peerapi: cannot abort the connections of an address");
+            }
+        }
     }
 }
 
@@ -363,6 +505,7 @@ async fn route_conn(
     app_connector: Option<&crate::app_connector::AppConnector>,
     outside_lock: bool,
     peerapi_only_sources: &ts_dataplane::PeerApiOnlySources,
+    call: &Call,
 ) -> std::io::Result<()> {
     let (seed, header_end) = match read_headers(&mut stream).await? {
         Some(v) => v,
@@ -417,7 +560,7 @@ async fn route_conn(
         route,
         Route::Root | Route::Ingress | Route::IngressMethodNotAllowed
     );
-    if outside_lock && !open_to_all {
+    if (outside_lock && !open_to_all) || (route != Route::Root && !call.may_answer(view_rx)) {
         return write_status(&mut stream, "403 Forbidden").await;
     }
 
@@ -471,7 +614,7 @@ async fn route_conn(
             } else {
                 "403 Forbidden"
             };
-            write_status(&mut stream, status).await
+            write_status(&mut inside_lock(stream), status).await
         }
         Route::Ingress => {
             // Extract the ingress headers into owned values before `req` (which borrows `seed`) is
@@ -2989,6 +3132,8 @@ pub(crate) mod tests {
                     let got = resolve_source_peer(&v, shared).map(|peer| peer.id);
                     assert_eq!(got, sender.filter(|_| sender == named), "{case}");
                     let peers = v.peers.as_ref().unwrap();
+                    let many = crate::src_filter::peers_always_at(peers)(shared);
+                    assert_eq!(many.map(|peer| peer.id), got, "{case}");
                     let got = crate::src_filter::peer_at(peers, shared);
                     assert_eq!(got.map(|peer| peer.id), named, "{case}");
                 }
@@ -3073,6 +3218,8 @@ pub(crate) mod tests {
             let v = view_with_nodes(node_at("self", "100.64.0.1"), &[owner, other]);
             let got = resolve_source_peer(&v, ip).map(|peer| peer.id);
             assert_eq!(got, expected, "{case}");
+            let many = crate::src_filter::peers_always_at(v.peers.as_ref().unwrap())(ip);
+            assert_eq!(many.map(|peer| peer.id), expected, "{case}");
             let settings = [
                 (false, None),
                 (true, None),
@@ -3203,6 +3350,7 @@ pub(crate) mod tests {
             .unwrap()
             .insert("node.example:443".to_owned(), sink);
         tasks.spawn(serve(
+            srv.clone(),
             srv.clone().into(),
             bind(&srv, 8080).await.unwrap(),
             watch::channel(Arc::new(view)).1,
@@ -3307,6 +3455,189 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// An answer that waits in the send buffer is for the peer that asked. When the address goes to
+    /// another peer, to nobody, or its peer falls out of tailnet lock, the rest does not go out. It
+    /// does when the same peer keeps the address.
+    #[tokio::test]
+    async fn an_answer_in_the_send_buffer_does_not_reach_the_next_peer_at_the_address() {
+        use netstack::HasChannel;
+
+        let (node, address) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = |peer: Option<ts_control::Node>| {
+            let mut me = node_at("self", "100.64.0.1");
+            me.user_id = 10;
+            me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+            Arc::new(view_with_nodes(me, peer.as_slice()))
+        };
+        let peer = |id: i64| {
+            let mut peer = node_at(&format!("n{id}"), "100.64.0.9");
+            peer.id = id;
+            peer.user_id = 10;
+            peer
+        };
+        let unsigned = || {
+            let mut peer = peer(2);
+            peer.unsigned_peer_api_only = true;
+            peer
+        };
+        let renamed = || {
+            let mut peer = peer(2);
+            peer.hostname = "renamed".into();
+            peer
+        };
+        let cases = [
+            ("another peer", Some(peer(2)), Some(peer(3)), true),
+            ("nobody", Some(peer(2)), None, true),
+            ("outside the lock", Some(peer(2)), Some(unsigned()), true),
+            ("the same peer", Some(peer(2)), Some(renamed()), false),
+        ];
+        for (case, before, after, aborted) in cases {
+            // The answer does not fit in the receive buffer of the client.
+            let config = netstack::netcore::Config {
+                tcp_receive_buffer_size: Some(64),
+                ..Default::default()
+            };
+            let (mut server, mut client) = netstack::piped_pair(config);
+            let (srv, cli) = (server.command_channel(), client.command_channel());
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                let _ = server.run_tokio().await;
+            });
+            tasks.spawn(async move {
+                let _ = client.run_tokio().await;
+            });
+            srv.set_ips([node]).await.unwrap();
+            cli.set_ips([address]).await.unwrap();
+            let (view_tx, view_rx) = watch::channel(view(before));
+            let (_, store) = tmp_store();
+            tasks.spawn(serve(
+                srv.clone(),
+                srv.clone().into(),
+                bind(&srv, 8080).await.unwrap(),
+                view_rx,
+                watch::channel(None).1,
+                watch::channel(Arc::new(Vec::new())).1,
+                false,
+                watch::channel(None).1.into(),
+                Some(store),
+                FunnelIngressSlot::default(),
+                None,
+                Default::default(),
+            ));
+
+            let all = async {
+                let connect = async |port| {
+                    let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                    cli.tcp_connect(from, to).await.unwrap()
+                };
+                let mut asked = connect(40000).await;
+                let request = "GET / HTTP/1.1\r\nHost: peer\r\n\r\n";
+                asked.write_all(request.as_bytes()).await.unwrap();
+                let mut waits = connect(40001).await;
+                let mut other = connect(40002).await;
+                other.write_all(request.as_bytes()).await.unwrap();
+                other.read_u8().await.unwrap();
+
+                view_tx.send(view(after)).unwrap();
+                if aborted {
+                    // The abort is done when the connection that asked nothing ends.
+                    let end = waits.read(&mut [0; 1]).await;
+                    assert!(matches!(end, Err(_) | Ok(0)), "{case}");
+                }
+                let mut answer = Vec::new();
+                let _reset = asked.read_to_end(&mut answer).await;
+                if case == "nobody" {
+                    // It could get an answer that nothing here would drop in time.
+                    let mut unknown = connect(40003).await;
+                    let request = "GET /other HTTP/1.1\r\nHost: peer\r\n\r\n";
+                    unknown.write_all(request.as_bytes()).await.unwrap();
+                    let mut status = [0; 12];
+                    unknown.read_exact(&mut status).await.unwrap();
+                    assert_eq!(&status[9..], b"403", "no peer has the address");
+                }
+                answer
+            };
+            let answer = timeout(Duration::from_secs(20), all).await.expect(case);
+            assert_eq!(answer.ends_with(b"device.\n"), !aborted, "{case}");
+        }
+    }
+
+    /// An address stays after its last request, because an answer can still wait in a send buffer. One
+    /// that has no peer is forgotten with its last request.
+    #[test]
+    fn an_address_is_kept_as_long_as_a_peer_has_it() {
+        let ip = src("100.64.0.9").ip();
+        let view = |id: Option<i64>| {
+            let peer = id.map(|id| node_at(&format!("n{id}"), "100.64.0.9"));
+            Arc::new(view_with_nodes(
+                node_at("self", "100.64.0.1"),
+                peer.as_slice(),
+            ))
+        };
+        let (view_tx, mut view_rx) = watch::channel(view(None));
+        let callers = Callers::default();
+        let known = || callers.0.lock().unwrap().len();
+        let mut moved = |id| {
+            view_tx.send_replace(view(id));
+            callers.moved(&mut view_rx)
+        };
+
+        let first = callers.enter(ip, &view_tx.subscribe());
+        let second = callers.enter(ip, &view_tx.subscribe());
+        drop(first);
+        assert_eq!(known(), 1, "one request is left");
+        assert!(moved(None).is_empty() && known() == 1);
+        assert!(moved(Some(2)).is_empty(), "nobody had it before");
+        drop(second);
+        assert!(moved(Some(2)).is_empty() && known() == 1);
+        assert_eq!(moved(Some(3)), [ip]);
+        assert!(moved(Some(3)).is_empty(), "each move counts once");
+        assert_eq!(moved(None), [ip]);
+        assert_eq!(known(), 0);
+
+        let nobody = callers.enter(ip, &view_tx.subscribe());
+        assert!(!nobody.may_answer(&view_tx.subscribe()));
+        drop(nobody);
+        assert_eq!(known(), 0, "it has no peer");
+
+        // The netmap names the peer only after the connection, and `moved` does not see that before
+        // the request has ended.
+        let early = callers.enter(ip, &view_tx.subscribe());
+        view_tx.send_replace(view(Some(2)));
+        assert!(early.may_answer(&view_tx.subscribe()));
+        drop(early);
+        view_tx.send_replace(view(Some(3)));
+        assert_eq!(callers.moved(&mut view_rx), [ip]);
+
+        // The address goes to another peer and back before `moved` runs. The other peer gets no answer,
+        // because `moved` would not drop it.
+        let back = callers.enter(ip, &view_tx.subscribe());
+        assert!(back.may_answer(&view_tx.subscribe()));
+        view_tx.send_replace(view(Some(4)));
+        assert!(!back.may_answer(&view_tx.subscribe()));
+        let other = callers.enter(ip, &view_tx.subscribe());
+        assert!(!other.may_answer(&view_tx.subscribe()));
+        view_tx.send_replace(view(Some(3)));
+        assert!(callers.moved(&mut view_rx).is_empty());
+        assert!(back.may_answer(&view_tx.subscribe()));
+
+        // The peer comes into tailnet lock and falls out of it again before `moved` runs.
+        let outside = || {
+            let mut peer = node_at("n3", "100.64.0.9");
+            peer.unsigned_peer_api_only = true;
+            Arc::new(view_with_nodes(node_at("self", "100.64.0.1"), &[peer]))
+        };
+        view_tx.send_replace(outside());
+        assert_eq!(callers.moved(&mut view_rx), [ip]);
+        view_tx.send_replace(view(Some(3)));
+        assert!(back.may_answer(&view_tx.subscribe()));
+        view_tx.send_replace(outside());
+        assert_eq!(callers.moved(&mut view_rx), [ip]);
+
+        let own = src("100.64.0.1").ip();
+        assert!(callers.enter(own, &view_rx).may_answer(&view_rx));
+    }
+
     /// The server lets the addresses be forgotten, but none before a request of that peer has timed
     /// out. When the program stood still, for instance because the machine slept, that counts once.
     #[tokio::test(start_paused = true)]
@@ -3323,6 +3654,7 @@ pub(crate) mod tests {
         let filter =
             crate::packetfilter::PacketFilterState(Arc::new(ts_packetfilter::DropAllFilter));
         tasks.spawn(serve(
+            channel.clone(),
             channel.clone().into(),
             bind(&channel, 8080).await.unwrap(),
             watch::channel(Arc::new(view_with(true, &[]))).1,

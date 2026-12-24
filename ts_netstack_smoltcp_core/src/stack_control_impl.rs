@@ -103,6 +103,21 @@ pub trait NetstackControl: HasChannel {
                 .to_ok()
         }
     }
+
+    /// Abort every TCP connection between `local_port` and `remote`, and drop what is still in their
+    /// buffers. See [`stack_control::Command::AbortTcp`].
+    fn abort_tcp(
+        &self,
+        remote: IpAddr,
+        local_port: u16,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        let channel = self.command_channel();
+
+        async move {
+            let command = stack_control::Command::AbortTcp { remote, local_port };
+            crate::request(channel, None, command).await?.to_ok()
+        }
+    }
 }
 
 impl<T> NetstackControl for T where T: HasChannel {}
@@ -150,6 +165,23 @@ impl Netstack {
             stack_control::Command::SetAnyIp { enabled } => {
                 self.iface.set_any_ip(enabled);
                 tracing::debug!(enabled, "set any-IP acceptance");
+                Response::Ok
+            }
+            stack_control::Command::AbortTcp { remote, local_port } => {
+                for (_, socket) in self.socket_set.iter_mut() {
+                    if let smoltcp::socket::Socket::Tcp(socket) = socket
+                        && socket
+                            .local_endpoint()
+                            .is_some_and(|e| e.port == local_port)
+                        && socket
+                            .remote_endpoint()
+                            .is_some_and(|e| IpAddr::from(e.addr) == remote)
+                    {
+                        socket.abort();
+                    }
+                }
+                // Their streams may wait for data or for space.
+                self.pump_waiters();
                 Response::Ok
             }
         }

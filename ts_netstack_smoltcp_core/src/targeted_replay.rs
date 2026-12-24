@@ -897,6 +897,72 @@ mod tests {
         assert_eq!(stack.metrics.counts().safety_net_sweeps, 0);
     }
 
+    /// What a closed stream left in the send buffer does not go out after the abort. A connection of
+    /// another port or address goes on.
+    #[test]
+    fn abort_tcp_drops_what_is_not_sent_yet() {
+        use crate::command::stack_control::Command::AbortTcp;
+
+        let local = endpoint(80).ip();
+        for (remote, local_port, aborted) in [
+            (local, 80, true),
+            (local, 81, false),
+            ([127, 0, 0, 2].into(), 80, false),
+        ] {
+            let (mut stack, mut dev, client, server) = pair();
+            // The first part fills the window of the client. The second one waits for space there.
+            for (part, at) in [(b'a', 0), (b'b', 20)] {
+                let buf = Bytes::from(alloc::vec![part; 64]);
+                let sent = request(&mut stack, Some(server), stream::Command::Send { buf });
+                pump(&mut stack, &mut dev, Instant::from_millis(at));
+                pump(&mut stack, &mut dev, Instant::from_millis(at + 10));
+                assert!(matches!(
+                    sent.try_recv(),
+                    Ok(Response::TcpStream(stream::Response::Sent { n: 64 }))
+                ));
+            }
+            assert_eq!(stack.socket_set.get::<tcp::Socket>(server).send_queue(), 64);
+            request(&mut stack, Some(server), stream::Command::Close);
+
+            let abort = request(&mut stack, None, AbortTcp { remote, local_port });
+            assert!(matches!(abort.try_recv(), Ok(Response::Ok)));
+
+            let mut got = alloc::vec::Vec::new();
+            for step in 4..12 {
+                // The reset has ended it.
+                if stack.handle_gen(client).is_none() {
+                    break;
+                }
+                let socket = stack.socket_set.get_mut::<tcp::Socket>(client);
+                let _ = socket.recv(|data| {
+                    got.extend_from_slice(data);
+                    (data.len(), ())
+                });
+                pump(&mut stack, &mut dev, Instant::from_millis(step * 10));
+            }
+            assert_eq!(got.contains(&b'b'), !aborted, "{remote} {local_port}");
+        }
+    }
+
+    /// An abort ends the wait of a stream that is still open.
+    #[test]
+    fn abort_tcp_unblocks_a_stream() {
+        let (mut stack, _dev, _client, server) = pair();
+        let recv = request(
+            &mut stack,
+            Some(server),
+            stream::Command::Recv { max_len: None },
+        );
+        assert!(recv.is_empty());
+        let (remote, local_port) = (endpoint(80).ip(), 80);
+        let command = crate::command::stack_control::Command::AbortTcp { remote, local_port };
+        request(&mut stack, None, command);
+        assert!(matches!(
+            recv.try_recv(),
+            Ok(Response::Error(_)) | Ok(Response::TcpStream(stream::Response::Finished))
+        ));
+    }
+
     #[test]
     fn remote_reset_and_local_close_unblock_without_sweep() {
         let (mut stack, mut dev, client, server) = pair();
