@@ -685,7 +685,9 @@ mod acme_tests {
         });
 
         // The read holds the reader until data arrives.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while stream.reader.try_lock().is_ok() {
+            assert!(std::time::Instant::now() < deadline, "the read never began");
             std::thread::yield_now();
         }
 

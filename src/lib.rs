@@ -3104,6 +3104,9 @@ impl Device {
     /// from the cache.
     pub fn stop(&self) {
         self.runtime.stop();
+        // Their sockets are not enough: a Funnel listener for public connections only has none.
+        self.funnel.close_all();
+        self.tls.close_all();
     }
 
     /// Wait until the device has ended after a [`stop`](Self::stop), also while other callers still
