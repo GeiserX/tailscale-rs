@@ -402,35 +402,37 @@ impl InstalledRoutes {
             self.refused.clear();
         }
         self.if_name = if_name.to_owned();
-        let mut added = Vec::new();
         // First those that are there already as far as we know. An exit node in use must not look
-        // incomplete because a new route is refused.
-        let mut first = required.to_vec();
-        first.sort_by_key(|net| !self.unverified.contains(net));
-        for net in &first {
-            if self.unverified.contains(net) {
-                add(&self.if_name, net).inspect_err(|_| {
-                    drop(Self::remove_except(
-                        &self.if_name,
-                        &mut added,
-                        &[],
-                        &mut delete,
-                    ));
-                    self.prefixes.append(&mut added);
-                    // The halves of an exit route that is no longer wanted go all the same.
-                    let mut keep = self.prefixes.clone();
-                    keep.retain(|net| !crate::is_exit_route(net) || required.contains(net));
-                    drop(Self::remove_except(
-                        &self.if_name,
-                        &mut self.prefixes,
-                        &keep,
-                        &mut delete,
-                    ));
-                    self.unverified.retain(|net| self.prefixes.contains(net));
-                })?;
-                self.unverified.retain(|n| n != net);
-                continue;
+        // incomplete because a new route is refused. Every one gets its try: a refused route must not
+        // keep another one out, and afterwards `verified` tells which are really there.
+        let mut refused = None;
+        self.unverified.retain(|net| {
+            if !required.contains(net) {
+                return true;
             }
+            match add(&self.if_name, net) {
+                Ok(()) => false,
+                Err(e) => {
+                    refused.get_or_insert(e);
+                    true
+                }
+            }
+        });
+        if let Some(e) = refused {
+            // The halves of an exit route that is no longer wanted go all the same.
+            let mut keep = self.prefixes.clone();
+            keep.retain(|net| !crate::is_exit_route(net) || required.contains(net));
+            drop(Self::remove_except(
+                &self.if_name,
+                &mut self.prefixes,
+                &keep,
+                &mut delete,
+            ));
+            self.unverified.retain(|net| self.prefixes.contains(net));
+            return Err(e);
+        }
+        let mut added = Vec::new();
+        for net in required {
             if self.prefixes.contains(net) || added.contains(net) {
                 continue;
             }
@@ -818,7 +820,8 @@ mod imp {
             routes: &HostRoutes,
             v6_usable: bool,
         ) -> Result<(), HostNetError> {
-            let installed = self.installed_routes.installed();
+            // Another program can have deleted the others.
+            let installed = &self.installed_routes.verified();
             let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
             let reason = match self.ipv6_around_exit(routes, v6_usable) {
                 Some(reason)
@@ -843,7 +846,7 @@ mod imp {
 
         /// Why the IPv6 routes of an exit node in `routes` stay out although the interface has IPv6,
         /// and whether to try again: there are no IPv6 policy rules, and IPv6 traffic goes around the
-        /// exit node.
+        /// exit node, or would go around one that is new.
         fn ipv6_around_exit(
             &self,
             routes: &HostRoutes,
@@ -854,12 +857,24 @@ mod imp {
                 return None;
             }
             let no_policy_routing = self.policy_routing_v6 == Some(false);
-            let reason = if no_policy_routing {
-                "the kernel has no IPv6 policy routing, so IPv6 traffic goes around the exit node; \
-                 disable IPv6 on the TUN interface to use the exit node for IPv4 only"
-            } else {
-                "the IPv6 policy rules are not installed, so IPv6 traffic goes around the \
-                 exit node"
+            let reason = match (no_policy_routing, routes.new_exit_node) {
+                (true, false) => {
+                    "the kernel has no IPv6 policy routing, so IPv6 traffic goes around the exit \
+                     node; disable IPv6 on the TUN interface to use the exit node for IPv4 only"
+                }
+                (true, true) => {
+                    "the exit node is not used: the kernel has no IPv6 policy routing, so IPv6 \
+                     traffic would go around it; disable IPv6 on the TUN interface to use the exit \
+                     node for IPv4 only"
+                }
+                (false, false) => {
+                    "the IPv6 policy rules are not installed, so IPv6 traffic goes around the \
+                     exit node"
+                }
+                (false, true) => {
+                    "the exit node is not used: the IPv6 policy rules are not installed, so IPv6 \
+                     traffic would go around it"
+                }
             };
             Some((reason, !no_policy_routing))
         }
@@ -3473,6 +3488,43 @@ mod tests {
         }
     }
 
+    /// The error names every IP version that goes around the exit node in use when another program
+    /// deleted its routes and the kernel does not take them back. One version that goes back in is not
+    /// named, whichever comes first.
+    #[test]
+    fn lost_exit_routes_are_named_for_each_ip_version() {
+        let v4 = "IPv4 traffic goes around the exit node";
+        let v6 = "IPv6 traffic goes around the exit node";
+        let both = "; also, traffic goes around the exit node";
+        for (lost, named) in [
+            (&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"][..], both),
+            (&["128.0.0.0/1", "8000::/1"], both),
+            (&["0.0.0.0/1"], v4),
+            (&["::/1"], v6),
+        ] {
+            let fake = FakeIp {
+                v6_usable: true,
+                policy_v6: true,
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            fake.apply(&mut host, &exit_routes(), true).unwrap();
+            crate::HostNet::restore_exit_routes(&mut host);
+            *fake.fail_routes.borrow_mut() = lost.to_vec();
+            for _ in 0..2 {
+                let error = fake.apply(&mut host, &exit_routes(), true).unwrap_err();
+                assert!(error.should_retry() && !error.routes_in_place(), "{error}");
+                let error = error.to_string();
+                for text in [v4, v6, both] {
+                    assert_eq!(error.contains(text), text == named, "{lost:?}: {error}");
+                }
+            }
+            fake.fail_routes.borrow_mut().clear();
+            fake.apply(&mut host, &exit_routes(), true).unwrap();
+            assert!(host.has_exit_routes_with(true));
+        }
+    }
+
     /// An apply skips a route that it takes for installed. A selected exit node needs its routes, so
     /// they go in again, and both families count.
     #[test]
@@ -3810,10 +3862,11 @@ mod tests {
         };
         let error = fake.apply(&mut host, &new, true).unwrap_err().to_string();
         assert_eq!(
-            error.matches("IPv6 traffic goes around").count(),
+            error.matches("IPv6 traffic would go around it").count(),
             1,
             "{error}"
         );
+        assert!(!error.contains("goes around"), "{error}");
     }
 
     /// An old route that cannot be deleted does not hide that IPv6 goes around the exit node.
