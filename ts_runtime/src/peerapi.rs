@@ -511,7 +511,7 @@ impl Drop for Call {
 ///
 /// The source filter of the dataplane can be behind the view. Until it has the same peers, the earlier
 /// peer can still set up a connection. So requests from these addresses get in only then, after one
-/// more abort.
+/// more abort. The next views do not wait for that.
 ///
 /// This does not cover a tunnel that is ahead of the view. Until the view is here too, the tunnel sends
 /// to the new peer, and a request that it takes from the new peer is judged as one of the old. In TUN
@@ -523,10 +523,40 @@ async fn abort_moved(
     mut source_filter_of: watch::Receiver<u64>,
     abort: impl AsyncFn(Vec<IpAddr>) -> Result<(), netstack::netcore::Error>,
 ) {
-    while view_rx.changed().await.is_ok() {
-        let view = view_rx.borrow_and_update().clone();
-        let snapshot = view.peers.as_ref().map_or(0, |peers| peers.snapshot());
-        let moved = callers.moved(view);
+    // The addresses that wait for the source filter, with the snapshot that it must have.
+    let mut behind = HashMap::<IpAddr, u64>::new();
+    loop {
+        let first = behind.values().min().copied();
+        let caught_up = async {
+            match first {
+                Some(first) => source_filter_of
+                    .wait_for(|of| *of >= first)
+                    .await
+                    .map(|of| *of),
+                None => std::future::pending().await,
+            }
+        };
+        let (moved, waits_for) = tokio::select! {
+            biased;
+            changed = view_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let view = view_rx.borrow_and_update().clone();
+                let snapshot = view.peers.as_ref().map_or(0, |peers| peers.snapshot());
+                let moved = callers.moved(view);
+                // Before the abort: what comes in after it is then from the new peer.
+                let is_behind = *source_filter_of.borrow() < snapshot;
+                (moved, is_behind.then_some(snapshot))
+            }
+            of = caught_up => {
+                let Ok(of) = of else {
+                    return;
+                };
+                let ready = behind.iter().filter(|(_, snapshot)| **snapshot <= of);
+                (ready.map(|(ip, _)| *ip).collect(), None)
+            }
+        };
         if moved.is_empty() {
             continue;
         }
@@ -534,24 +564,19 @@ async fn abort_moved(
             addresses = moved.len(),
             "peerapi: aborting the connections of addresses with another peer"
         );
-        let behind = *source_filter_of.borrow() < snapshot;
-        let mut done = abort(moved.clone()).await;
-        if behind && done.is_ok() {
-            if source_filter_of
-                .wait_for(|of| *of >= snapshot)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            done = abort(moved.clone()).await;
-        }
-        if let Err(error) = done {
+        if let Err(error) = abort(moved.clone()).await {
             // The netstack is gone, and the listener with it.
             tracing::warn!(%error, "peerapi: cannot abort the connections of moved addresses");
             return;
         }
-        callers.aborted(&moved);
+        if let Some(snapshot) = waits_for {
+            behind.extend(moved.into_iter().map(|ip| (ip, snapshot)));
+        } else {
+            for ip in &moved {
+                behind.remove(ip);
+            }
+            callers.aborted(&moved);
+        }
     }
 }
 
@@ -3881,6 +3906,47 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// While an address waits for the source filter, the next view still aborts the connections of others.
+    /// Each address waits for the filter of its own view.
+    #[tokio::test]
+    async fn an_address_that_waits_for_the_source_filter_does_not_hold_up_the_next_view() {
+        let (first, second) = (src("100.64.0.9").ip(), src("100.64.0.10").ip());
+        let (view_tx, view_rx) = watch::channel(peers_in(6, []));
+        let (filter_tx, filter_rx) = watch::channel(6);
+        let callers = Callers::new(view_rx.borrow().clone());
+        let (aborts, mut aborted) = tokio::sync::mpsc::unbounded_channel();
+        let abort = async |ips: Vec<IpAddr>| {
+            aborts.send(ips).unwrap();
+            Ok(())
+        };
+        let run = abort_moved(callers.clone(), view_rx.clone(), filter_rx, abort);
+        let check = async {
+            view_tx.send_replace(peers_in(7, [9]));
+            assert_eq!(aborted.recv().await.unwrap(), [first]);
+            view_tx.send_replace(peers_in(8, [9, 10]));
+            assert_eq!(aborted.recv().await.unwrap(), [second]);
+
+            filter_tx.send_replace(7);
+            assert_eq!(aborted.recv().await.unwrap(), [first]);
+            while callers.lock().aborting.contains(&first) {
+                tokio::task::yield_now().await;
+            }
+            assert!(callers.enter(first, &view_rx).is_some());
+            assert!(callers.enter(second, &view_rx).is_none());
+
+            filter_tx.send_replace(8);
+            assert_eq!(aborted.recv().await.unwrap(), [second]);
+            while !callers.lock().aborting.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(callers.enter(second, &view_rx).is_some());
+            drop(view_tx);
+        };
+        timeout(Duration::from_secs(20), async { tokio::join!(run, check) })
+            .await
+            .unwrap();
     }
 
     /// Nobody has the address when a connection is set up from it. Then a peer gets the address, and
