@@ -435,6 +435,8 @@ pub struct Env {
 
     /// Initial UDP port for the peer-relay server (`Config::relay_server_port`).
     pub relay_server_port: Option<u16>,
+    /// Whether the peer-relay server runs. The direct manager writes it, and health reads it.
+    pub(crate) relay_server_running: watch::Sender<bool>,
 
     /// Initial static candidate endpoints for the peer-relay server
     /// (`Config::relay_server_static_endpoints`).
@@ -792,6 +794,7 @@ impl Env {
             network_monitor,
             port_mapper,
             relay_server_port: None,
+            relay_server_running: Default::default(),
             relay_server_static_endpoints: Vec::new(),
             persistent_keepalive_interval,
             ingress_active,

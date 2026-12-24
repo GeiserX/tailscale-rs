@@ -134,6 +134,8 @@ pub(super) struct RelayServerController {
     #[cfg(test)]
     max_endpoints_per_peer_override: Option<usize>,
     active: Option<Arc<UdpRelayServer>>,
+    /// Whether the server runs, for the health tracker.
+    running: watch::Sender<bool>,
 }
 
 impl RelayServerController {
@@ -155,7 +157,14 @@ impl RelayServerController {
             #[cfg(test)]
             max_endpoints_per_peer_override: None,
             active: None,
+            running: Default::default(),
         }
+    }
+
+    /// Tell `running` whether the server runs, from now on.
+    pub(super) fn reporting_to(mut self, running: watch::Sender<bool>) -> Self {
+        self.running = running;
+        self
     }
 
     fn should_run(&self) -> bool {
@@ -171,6 +180,7 @@ impl RelayServerController {
     async fn stop(&mut self) {
         self.bind_warned = false;
         if let Some(server) = self.active.take() {
+            self.running.send_replace(false);
             server.close().await;
         }
     }
@@ -218,6 +228,7 @@ impl RelayServerController {
                     server.set_static_addr_ports(self.static_endpoints.clone());
                     server.set_stun_servers(self.stun_servers.clone());
                     self.active = Some(Arc::new(server));
+                    self.running.send_replace(true);
                 }
                 Err(e) => {
                     if !self.bind_warned {
