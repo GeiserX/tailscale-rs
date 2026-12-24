@@ -427,24 +427,36 @@ fn nft_handles(family: Family, table: &str, chain: &str, objects: &[Value]) -> V
 /// Read a table that the nf_tables variant of iptables wrote, so that nft can take it over in one
 /// transaction. nft shows a comment of iptables without its text, so `listing`, from
 /// `iptables -t <table> -S`, says which rules of a built-in chain are ours, and nft gives the handle
-/// of the rule at the same place. `before` and `after` are what nft listed around it. If they or the
-/// numbers of rules differ, the table changed in between, and the answer is `None`.
+/// of the rule at the same place. `before` and `after` are what nft listed around it. If their rules
+/// differ, the table changed in between, and the answer is `None`.
+///
+/// iptables cannot read every rule of nft. It then fails, for which `listing` is empty, or it leaves
+/// rules out. For a chain where the numbers differ, [`old_hooks`] looks at the rules in nft instead,
+/// but only if this process sets hooks of its own (`divert`).
 fn nft_live_over_ipt(
     family: Family,
     table: &str,
     before: &[Value],
     listing: &str,
     after: &[Value],
+    divert: bool,
 ) -> Result<Option<Live>, HostNetError> {
     let mut live = nft_live(family, table, after)?;
     let scope = nft_scope(family, table);
     for (base, rules, ours) in ipt_hooks(table, listing) {
         let handles = nft_handles(family, table, base, after);
-        if handles != nft_handles(family, table, base, before) || handles.len() != rules {
+        if handles != nft_handles(family, table, base, before) {
             return Ok(None);
         }
-        for at in ours {
-            let delete = format!("delete rule {scope} {base} handle {}", handles[at]);
+        let old = if handles.len() == rules {
+            ours.into_iter().map(|at| handles[at]).collect()
+        } else if divert {
+            old_hooks(family, table, base, after)
+        } else {
+            vec![]
+        };
+        for handle in old {
+            let delete = format!("delete rule {scope} {base} handle {handle}");
             if !live.unhook.contains(&delete) {
                 live.unhook.push(delete);
             }
@@ -456,15 +468,34 @@ fn nft_live_over_ipt(
     Ok(Some(live))
 }
 
-/// Whether a hook that iptables wrote can be in a table that iptables fails to list. nft would then
-/// write beside it, and the hook would stay for good, because iptables cannot read the table any more
-/// after that. nft shows such a hook as a jump to one of our chains without the comment. If one of our
-/// own rules of nft is there, that is why iptables fails, and there is nothing of iptables to find.
+/// The hooks that iptables wrote in one built-in chain, as far as nft shows them: a comment without
+/// its text, a counter, and a jump to one of our chains. Without the text, a jump that the
+/// administrator made with iptables and a comment looks the same. It does nothing beside our own hook,
+/// so that one can replace it, but in nodivert mode it can be the only jump, and has to stay.
 /// The rules in `mangle` do not jump: if they stay, they set the same mark a second time.
-fn may_hold_old_hooks(family: Family, table: &str, objects: &[Value]) -> bool {
-    let marks = nft_marks(family, table, objects);
-    let ours = |target: &str| layout(table).0.contains(&target);
-    !marks.iter().any(|m| m.tagged) && marks.iter().any(|m| m.target.as_deref().is_some_and(ours))
+fn old_hooks(family: Family, table: &str, base: &str, objects: &[Value]) -> Vec<u64> {
+    let is_hook = |rule: &&Value| {
+        let expr = rule["expr"].as_array().map_or(&[][..], Vec::as_slice);
+        // Older versions of nft give no name.
+        let comment = |e: &Value| {
+            e.get("xt")
+                .is_some_and(|xt| xt["name"].is_null() || xt["name"] == "comment")
+        };
+        let jump = |e: &Value| {
+            let target = e["jump"]["target"].as_str();
+            target.is_some_and(|t| layout(table).0.contains(&t))
+        };
+        expr.iter().any(comment)
+            && expr.iter().any(jump)
+            && expr
+                .iter()
+                .all(|e| comment(e) || jump(e) || e.get("counter").is_some())
+    };
+    nft_rules(family, table, objects)
+        .filter(|r| r["chain"] == base)
+        .filter(is_hook)
+        .filter_map(|r| r["handle"].as_u64())
+        .collect()
 }
 
 /// One transaction that takes `table` from `live` to `new`, or that withdraws our rules.
@@ -815,7 +846,10 @@ mod system {
     /// nft over tables that the nf_tables variant of iptables may have written. It takes the old
     /// rules out in the transaction that puts the new ones in, so the spoofing guard has no gap, and
     /// it stays as it is if that transaction fails.
-    pub(super) struct OverIptables;
+    pub(super) struct OverIptables {
+        /// Whether the new rules have hooks of their own.
+        pub(super) divert: bool,
+    }
 
     impl Kernel for OverIptables {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
@@ -826,16 +860,14 @@ mod system {
                 return nft_live(family, table, &before);
             }
             for _ in 0..5 {
-                let listing = match ipt_listing(family, table) {
-                    Ok(listing) => listing,
-                    Err(error) if may_hold_old_hooks(family, table, &before) => return Err(error),
-                    Err(error) => {
-                        tracing::debug!(%error, ?family, table, "iptables cannot list this table");
-                        return nft_live(family, table, &before);
-                    }
-                };
+                let listing = ipt_listing(family, table).unwrap_or_else(|error| {
+                    tracing::debug!(%error, ?family, table, "iptables cannot list this table");
+                    String::new()
+                });
                 let after = nft_objects()?;
-                if let Some(live) = nft_live_over_ipt(family, table, &before, &listing, &after)? {
+                if let Some(live) =
+                    nft_live_over_ipt(family, table, &before, &listing, &after, self.divert)?
+                {
                     return Ok(live);
                 }
                 before = after;
@@ -958,11 +990,14 @@ mod system {
             let backend = driver.backend;
             let managed = !target.is_empty();
             let shared = backend == Backend::Nft && !self.swept && managed;
+            let over = OverIptables {
+                divert: target.iter().any(|t| !t.hooks.is_empty()),
+            };
             self.reconcile(
                 target,
                 cleanup,
                 |family, table, tracked, new| match shared {
-                    true => commit(&OverIptables, backend, family, table, tracked, managed, new),
+                    true => commit(&over, backend, family, table, tracked, managed, new),
                     false => commit(&backend, backend, family, table, tracked, managed, new),
                 },
             )
@@ -1454,7 +1489,7 @@ mod tests {
 ";
         let view = nft_view(&[4, 9, 7]);
         let read = |before: &[Value], listing: &str, after: &[Value]| {
-            nft_live_over_ipt(Family::V4, "filter", before, listing, after).unwrap()
+            nft_live_over_ipt(Family::V4, "filter", before, listing, after, true).unwrap()
         };
         let live = read(&view, listing, &view).unwrap();
         assert_eq!(live.unhook, ["delete rule ip filter INPUT handle 9"]);
@@ -1473,42 +1508,73 @@ mod tests {
         // A table that changes while it is read gives no answer, never a wrong handle.
         assert_eq!(read(&nft_view(&[4, 9]), listing, &view), None);
         assert_eq!(read(&nft_view(&[4, 8, 7]), listing, &view), None);
-        let longer = format!("{listing}-A INPUT -j ACCEPT\n");
-        assert_eq!(read(&view, &longer, &view), None);
     }
 
-    // Without the handles of the old hooks, nft would write beside them, and they would stay for good.
+    // iptables fails on a table with some rules of nft, or leaves rules out. The old hooks go all the
+    // same, and a rule of the administrator neither goes nor stops the node.
     #[test]
-    fn nft_does_not_take_over_hooks_that_iptables_fails_to_list() {
-        let may = |objects: &[Value]| may_hold_old_hooks(Family::V4, "filter", objects);
-        assert!(may(&nft_view(&[4])), "a jump to our chain");
-        assert!(!may(&nft_view(&[])), "a chain without a jump");
-        assert!(!may(&[]), "no table");
-
-        let rule = |chain: &str, extra: Value| {
-            let mut rule =
-                serde_json::json!({"family":"ip","table":"filter","chain":chain,"handle":20});
-            let fields = extra.as_object().unwrap().clone();
-            rule.as_object_mut().unwrap().extend(fields);
-            serde_json::json!({ "rule": rule })
+    fn nft_takes_over_hooks_that_iptables_does_not_list() {
+        let rule = |handle: u64, chain: &str, expr: Value| {
+            serde_json::json!({"rule":{"family":"ip",
+            "table":"filter","chain":chain,"handle":handle,"expr":expr}})
         };
-        let mut objects = nft_view(&[]);
-        objects.push(rule(
-            "INPUT",
-            serde_json::json!({"expr":[{"xt":null},{"accept":null}]}),
-        ));
-        assert!(
-            !may(&objects),
-            "a rule of the administrator must not stop the node"
+        let counter = serde_json::json!({"counter":{"packets":1,"bytes":2}});
+        let jump = serde_json::json!({"jump":{"target":"ts-input"}});
+        let named = |name: &str| serde_json::json!({"xt":{"type":"match","name":name}});
+        let mut view = nft_view(&[4]);
+        view.extend([
+            rule(
+                20,
+                "INPUT",
+                serde_json::json!([named("comment"), counter, jump]),
+            ),
+            rule(21, "INPUT", serde_json::json!([counter, jump])),
+            rule(
+                22,
+                "INPUT",
+                serde_json::json!([named("limit"), counter, jump]),
+            ),
+            rule(
+                23,
+                "INPUT",
+                serde_json::json!([{"xt":null}, counter, {"accept":null}]),
+            ),
+            rule(
+                24,
+                "INPUT",
+                serde_json::json!([{"xt":null}, {"match":{}}, counter, jump]),
+            ),
+            rule(
+                25,
+                "INPUT",
+                serde_json::json!([{"xt":null}, counter, {"jump":{"target":"other"}}]),
+            ),
+            rule(27, "INPUT", serde_json::json!([{"xt":null}, counter])),
+            rule(26, "other", serde_json::json!([{"xt":null}, counter, jump])),
+        ]);
+        let partial = "# Table `filter' contains incompatible base-chains\n-A INPUT -j ts-input\n";
+        for listing in ["", partial] {
+            let read = |divert| {
+                nft_live_over_ipt(Family::V4, "filter", &view, listing, &view, divert)
+                    .unwrap()
+                    .unwrap()
+                    .unhook
+            };
+            assert_eq!(
+                read(true),
+                [4, 20].map(|h| format!("delete rule ip filter INPUT handle {h}"))
+            );
+            // In nodivert mode that jump can be the one the administrator made for our chains.
+            assert_eq!(read(false), [""; 0]);
+        }
+
+        // A hook of nft from a move that stopped half-way does not hide the old one.
+        view.push(
+            serde_json::json!({"rule":{"family":"ip","table":"filter","chain":"INPUT",
+            "handle":30,"comment":TAG,"expr":[jump]}}),
         );
-        // An earlier run with nft: its own rules are why iptables fails.
-        objects.extend(nft_view(&[4]));
-        assert!(may(&objects));
-        objects.push(rule(
-            "ts-input",
-            serde_json::json!({"comment":TAG,"expr":[{"accept":null}]}),
-        ));
-        assert!(!may(&objects));
+        let live = nft_live_over_ipt(Family::V4, "filter", &view, "", &view, true).unwrap();
+        assert_eq!(live.unwrap().unhook.len(), 3);
     }
 
     #[test]
@@ -2060,13 +2126,20 @@ flush chain ip filter ts-input
             sh(
                 "iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT; iptables -A INPUT -p udp -j ACCEPT",
             );
-            let live = OverIptables.live(Family::V4, "filter").unwrap();
+            let over = OverIptables { divert: true };
+            let live = over.live(Family::V4, "filter").unwrap();
             assert_eq!(live.unhook.len(), 2, "{live:?}");
 
-            // If iptables failed here, the apply would have to stop: nft shows the old hooks.
-            let objects = || nft_objects().unwrap();
+            // Without a listing, nft alone finds the same hooks.
+            let objects = nft_objects().unwrap();
             for (family, table) in [(Family::V4, "filter"), (Family::V6, "nat")] {
-                assert!(may_hold_old_hooks(family, table, &objects()), "{table}");
+                let unlisted =
+                    nft_live_over_ipt(family, table, &objects, "", &objects, true).unwrap();
+                assert_eq!(
+                    unlisted.unwrap().unhook,
+                    over.live(family, table).unwrap().unhook,
+                    "{table}: {objects:?}"
+                );
             }
 
             // A transaction that fails leaves the old rules as they are.
@@ -2079,17 +2152,51 @@ flush chain ip filter ts-input
             .unwrap();
             let script = nft_batch(Family::V4, "filter", &live, Some(&tables[0]));
             let broken = format!("{script}add rule ip filter no-such-chain accept\n");
-            assert!(OverIptables.run(Family::V4, &broken).is_err());
+            assert!(over.run(Family::V4, &broken).is_err());
             assert_eq!(sh("nft -a list ruleset"), before);
 
-            OverIptables.run(Family::V4, &script).unwrap();
+            over.run(Family::V4, &script).unwrap();
             let after = sh("nft list table ip filter");
             assert_eq!(after.matches("jump ts-input").count(), 1, "{after}");
             assert_eq!(after.matches("jump ts-forward").count(), 1, "{after}");
             assert!(after.contains("ip saddr 100.64.0.0/10 drop"), "{after}");
             assert!(after.contains("dport 22"), "{after}");
-            // From here on iptables may fail to list the table, and that must not stop an apply.
-            assert!(!may_hold_old_hooks(Family::V4, "filter", &objects()));
+        }
+
+        // iptables cannot list these tables: the administrator has a rule there that only nft reads.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn nft_works_on_tables_that_iptables_cannot_list() {
+            if !sh("iptables --version").contains("nf_tables") {
+                return;
+            }
+            let only_nft = "for f in ip ip6; do nft add rule $f filter FORWARD \
+                meta mark set 'meta mark & 0xff00ffff ^ 0x40000'; done";
+            let jumps = || {
+                let input = sh("nft list chain ip filter INPUT");
+                input.matches("jump ts-input").count()
+            };
+            let on = with_mode(NetfilterMode::On);
+            reset();
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            sh(only_nft);
+            for _ in 0..2 {
+                firewall(Backend::Nft).apply(&on, true).unwrap();
+                assert_eq!(jumps(), 1, "{}", sh("nft -j list ruleset"));
+            }
+
+            // In nodivert mode the jump is the administrator's own, and it stays over restarts.
+            reset();
+            sh("iptables -N ts-input
+                iptables -A INPUT -m comment --comment mine -j ts-input
+                iptables -S FORWARD; ip6tables -S FORWARD");
+            let nodivert = with_mode(NetfilterMode::NoDivert);
+            firewall(Backend::Nft).apply(&nodivert, true).unwrap();
+            sh(only_nft);
+            for _ in 0..2 {
+                firewall(Backend::Nft).apply(&nodivert, true).unwrap();
+                assert_eq!(jumps(), 1, "{}", sh("nft -j list ruleset"));
+            }
         }
 
         // A host can have iptables and not ip6tables. A rule of the administrator for IPv6 must not
