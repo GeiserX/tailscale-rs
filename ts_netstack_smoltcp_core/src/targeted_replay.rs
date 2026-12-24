@@ -598,6 +598,44 @@ mod tests {
         }
     }
 
+    /// The remote gets a reset for a dial too, and the caller of the dial an error.
+    #[test]
+    fn abort_tcp_resets_a_dial_that_waits_for_an_answer() {
+        use smoltcp::wire::{Ipv4Packet, TcpPacket};
+
+        for targeted in [false, true] {
+            let mut stack = stack();
+            stack.targeted_replay = targeted.then(|| TargetedReplay::new(Instant::ZERO));
+            let (pipe, peer) = Pipe::unbounded();
+            let mut dev = PipeDev {
+                pipe,
+                medium: smoltcp::phy::Medium::Ip,
+                mtu: 1500,
+            };
+            let dial = request(
+                &mut stack,
+                None,
+                stream::Command::Connect {
+                    local_endpoint: endpoint(50000),
+                    remote_endpoint: endpoint(80),
+                },
+            );
+            pump(&mut stack, &mut dev, Instant::ZERO);
+            peer.rx.try_recv().expect("the SYN");
+            let command = crate::command::stack_control::Command::AbortTcp {
+                remotes: [endpoint(80).ip()].into(),
+                local_port: 50000,
+            };
+            request(&mut stack, None, command).try_recv().unwrap();
+            pump(&mut stack, &mut dev, Instant::ZERO);
+            let rst = peer.rx.try_recv().expect("a reset, targeted or not");
+            let ip = Ipv4Packet::new_checked(&rst[..]).unwrap();
+            assert!(TcpPacket::new_checked(ip.payload()).unwrap().rst());
+            assert!(matches!(dial.try_recv(), Ok(Response::Error(_))));
+            assert!(stack.socket_registry.is_empty());
+        }
+    }
+
     #[test]
     fn dial_cancel_after_buffered_success() {
         use core::task::Context;

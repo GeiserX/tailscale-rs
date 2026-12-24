@@ -184,6 +184,10 @@ impl Netstack {
                         socket.abort();
                         // The buffer is a ring, so this can take two reads.
                         while let Ok(1..) = socket.recv(|data| (data.len(), data.len())) {}
+                        // No stream has a dial yet. The stack frees it itself, once the reset is out.
+                        if self.connecting_tcp_sockets.contains(&handle) {
+                            self.pending_tcp_closes.insert(handle);
+                        }
                         if let Some(entry) = self.socket_registry.get_mut(&handle) {
                             entry.aborted = true;
                         }
