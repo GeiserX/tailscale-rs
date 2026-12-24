@@ -102,6 +102,9 @@ fn is_public_ipv6_route(net: IpNet) -> bool {
 ///   ([`HostRoutes::new_exit_node`]) with instructions to enable IPv6 on the adapter.
 /// - For an exit node that is in use, installs the IPv4 exit routes and returns a permanent warning,
 ///   so host IPv4 stays captured while router health reports that IPv6 leaves outside the exit node.
+///
+/// The same goes for IPv4 when only IPv6 is usable: a new exit node is refused, and one that is in
+/// use keeps its IPv6 routes with a warning.
 fn plan_routes(
     routes: &HostRoutes,
     have: Families,
@@ -110,10 +113,29 @@ fn plan_routes(
     let mut addresses = Vec::new();
     let mut plan = routes.clone();
     let wants_v4_default = routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let self_v6 = routes.self_v6.filter(|net| !net.addr().is_unspecified());
+    let wants_v6_default = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    let mut partial_warning = None;
     // An IPv6-only node has the unspecified address here.
     if have.v4 && !routes.self_v4.addr().is_unspecified() {
         addresses.push(IpNet::V4(routes.self_v4));
         plan.routed.retain(|net| *net != routes.self_v4);
+    } else if wants_v4_default
+        && !routes.new_exit_node
+        && wants_v6_default
+        && !have.v4
+        && have.v6
+        && self_v6.is_some()
+    {
+        partial_warning = Some(
+            "IPv4 was disabled on the TUN adapter while the exit node is active; IPv6 exit routes \
+             remain installed, but host IPv4 traffic leaves outside the exit node — enable Internet \
+             Protocol Version 4 (TCP/IPv4) on the Tailscale adapter to restore IPv4 capture (takes \
+             effect on the next network change or map update)"
+                .to_owned(),
+        );
+        plan.routed.clear();
+        plan.lan_routes.clear();
     } else if wants_v4_default {
         return Err(HostNetError::Route(
             "cannot install IPv4 exit-node default route (0.0.0.0/0): the adapter has no usable IPv4 address"
@@ -123,9 +145,6 @@ fn plan_routes(
         plan.routed.clear();
         plan.lan_routes.clear();
     }
-    let self_v6 = routes.self_v6.filter(|net| !net.addr().is_unspecified());
-    let wants_v6_default = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
-    let mut partial_warning = None;
     if let Some(self_v6) = self_v6.filter(|_| have.v6) {
         addresses.push(IpNet::V6(self_v6));
         plan.routed_v6.retain(|net| *net != self_v6);
@@ -474,12 +493,9 @@ fn apply_routes(
     } else {
         undo_addresses(interface, &done);
     }
-    match (result, partial_warning) {
-        (Ok(()), Some(reason)) => Err(HostNetError::PartialFamily {
-            reason,
-            retry: false,
-        }),
-        (res, _) => res,
+    match partial_warning {
+        Some(reason) => Err(HostNetError::partial_family(result, reason, false)),
+        None => result,
     }
 }
 

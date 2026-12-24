@@ -85,7 +85,8 @@ hosted Windows Server runner. A whole node with an exit node has not run on a Wi
     direct-path trust lapses), after which no underlay path exists until LAN access is enabled; Go
     has the same limit for this loop.
 - **Disabled IP families on the TUN adapter.** If IPv4 is disabled on the TUN adapter, selecting or
-  switching an exit node is refused. If IPv6 is disabled on the TUN adapter while another adapter
+  switching an exit node is refused; an exit node that was already in use keeps its IPv6 routes, and
+  router health warns that host IPv4 leaves outside the exit node. If IPv6 is disabled on the TUN adapter while another adapter
   routes public IPv6, starting with an exit node or selecting the first one is refused; if no other adapter routes
   public IPv6, IPv4 exit routes install cleanly without a warning; if IPv6 is turned off while an
   exit node is already active (including across a key expiry and renewal), IPv4 exit routes stay
