@@ -1,1 +1,0 @@
-* **magicsock:** When a direct address becomes unreachable, packets no longer also go to an older peer relay. The same applies when a peer relay fails or either address stops answering. Packets still travel over DERP.

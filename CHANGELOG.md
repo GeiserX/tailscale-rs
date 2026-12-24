@@ -190,6 +190,137 @@ Record breaking or significant changes here. All dates are UTC.
 * **windows:** keep peer relay traffic and IPv6 where the exit node expects them ([dc3d7e0](https://github.com/GeiserX/tailscale-rs/commit/dc3d7e05819328c99ca865344571fca85c23cda3))
 * **windows:** say so when the state of the routes cannot be read before an apply ([558360f](https://github.com/GeiserX/tailscale-rs/commit/558360f57a018292dbb955bad85b6f14570c8cc4))
 
+<!-- changelog.d -->
+### Change details
+
+* **acme:** **Breaking:** The certificate client refuses an ACME server with an `http://` URL.
+- `advertise_app_connector = true` now also works in TUN mode, with `peerapi_port` set.
+* **bindings:** The C and Python bindings have an optional `acme` Cargo feature. With it they get certificates and accept TLS and Funnel connections.
+  In C, with `TAILSCALE_ACME` defined for the header: `ts_get_cert_pair`, `ts_cert_pair_free` (which wipes the private key), `ts_listen_tls_listener`, `ts_listen_funnel`, `ts_funnel_accept`, `ts_funnel_stream_read`, `ts_funnel_stream_write`, `ts_funnel_stream_close` and `ts_funnel_close_listener`.
+  In Python: `CertPair`, `Device.cert_pair`, and `Device.get_certificate`, `Device.listen_tls` and `Device.listen_funnel` with real certificates.
+* **bindings:** `ts_config` in C and `connect` in Python and Elixir have the new setting `peerapi_port`. Public Funnel connections need it.
+  **Breaking:** C code must be compiled again with the new header, because `ts_config` has a new field. `ts_listen_tls` always returns `-1`, because it cannot return a listener. In Python, `listen_tls` and `listen_funnel` raise `ValueError` for a target other than `"accept"`. See `UPGRADING.md`.
+* **tls:** The new `Device::listen_tls_streams` binds a port in the tailnet and returns the TLS connections. `Device::set_serve_config` refuses that port while the listener is open.
+* **runtime:** `Device::health`, `Device::health_state` and `Device::watch_health` now show the messages
+  that control asks a node to show (`DisplayMessages`, and the older `Health` list). They were
+  decoded and then dropped. Each one is a warning with the code `control-health.<id>`. A
+  message loses its action when the action's URL is not allowed: a node on Tailscale's own control
+  server takes only `tailscale.com` URLs. Control characters in a message are shown as spaces.
+* **exit-node:** `Device::suggest_exit_node` supports traffic steering. If control turns it on, exit nodes are ranked by the priority of their location, and a node that control reports offline can still be suggested if a route check has reached it. If control turns on client-side reachability without route checks, a node that control reports offline can be suggested too. An expired node is not suggested.
+  Without traffic steering, if no exit node has a home region, as with Mullvad ones, the priority decides between the nearest ones. A suggestion has the `Location` of the node if control sent one.
+  **Breaking:** `ExitNodeSuggestion` and `ts_runtime::exit_node_suggest::ExitNodeCandidate` have a new field `location: Option<Location>`, and `ExitNodeCandidate` has `node_id`. `Location.priority` is an `i64` and no longer a `usize`, so it can be negative. A node is suggested only if it offers both `0.0.0.0/0` and `::/0`. See `UPGRADING.md`.
+* **forwarder, runtime, control:** A node can be a subnet router and an exit node for IPv6.
+  `advertise_routes` and `set_advertise_routes` keep IPv6 and 4via6 prefixes, which they dropped
+  before. TCP, UDP and pings to hosts on the subnet work. If the host has no IPv6, a connection is
+  refused at once, so clients fall back to IPv4.
+  * **Changed:** an exit node with `forward_exit_egress` now carries IPv6 traffic from the host's own
+    IPv6 address. Before, it refused that traffic. With an upstream proxy it still refuses it.
+  * `ts_control` has the new functions `filter_advertise_routes` and `is_4via6`.
+  * A program with its own `ts_forwarder::RealDialer` now gets IPv6 destinations too.
+* **funnel:** `Device::listen_funnel` (without `funnel_only`) and `Device::set_serve_config` refuse a port that the other one has. Before, one of the two got no connections. With `funnel_only`, Funnel can still share a port with Serve.
+* **funnel:** `Device::listen_funnel` with `funnel_only` returns an error if `peerapi_port` is not set, because no connection could arrive.
+* **magicsock:** When a direct address becomes unreachable, packets no longer also go to an older peer relay. The same applies when a peer relay fails or either address stops answering. Packets still travel over DERP.
+* **Linux:** If netfilter setup fails, the TUN interface, routes and DNS can still
+  come up. Health warnings now name the missing firewall command. Once `nft` or
+  `iptables` is installed, the next retry uses it.
+* **control,runtime,host_net:** The node now tells control whether its host has IPv6 (`OSHasIPv6`),
+  whether IPv6 reaches the internet (`WorkingIPv6`), and which Linux firewall it uses and why
+  (`FirewallMode`, for example `nft-inuse`). `WorkingIPv6` is left out while `enable_ipv6` is off,
+  because the node sends no IPv6 probe then. New: `ts_control::Ipv6Facts`,
+  `ControlHandle::set_ipv6`, `ControlHandle::set_firewall_mode` and `HostNet::firewall_mode`.
+* **peerapi:** The PeerAPI knows a peer by every address that control gave it. It refused a peer that
+  used another address than its first IPv4 or IPv6 one.
+* **magicsock:** Traffic no longer returns too early to a peer relay after a network change. It uses DERP until the relay answers on the new connection.
+* **magicsock:** A connection through a peer relay is kept while the node sets up a new one.
+* **runtime:** When relay port changes overlap, peers now see the relay setting that matches the last change.
+* **magicsock:** When a peer loses its last direct address, traffic no longer goes back to an older peer relay that stopped answering.
+* **runtime:** MagicDNS answers a reverse lookup for every address that control gave a node. It knew
+  only the first IPv4 and the first IPv6 address.
+* **netstack:** a program without a TUN device can connect to its own listeners by its node's own
+  tailnet addresses, over TCP and UDP, IPv4 and IPv6. The connection timed out before.
+* **status:** `Device::status` and the LocalAPI status now say that this node is online while its own
+  map poll is open. They repeated what the last netmap said, so a node that lost control
+  stayed online.
+* **runtime:** A Serve port that stays in the config keeps working when the config is set again. The
+  new listener could start before the old one was closed, and then the port had none.
+* **runtime:** In TUN mode, `Device::set_exit_node` now waits until the routes are in the host, and puts
+  back those that another program deleted. When the host refuses them and has no exit routes, the call
+  returns `InternalErrorKind::HostRoutesFailed` and the node keeps the selection it had before. Before
+  the first network map and after the node key expired, the call only stores the selection.
+* **Breaking:** `ts_runtime::ErrorKind` has the new variant `HostRoutesFailed`, and
+  `ts_host_net::HostNetError` has `PartialFamily`, for an exit node that is in use although one IP
+  family goes around it. A `match` without a wildcard arm needs both. `ts_host_net::HostRoutes` has the
+  new field `new_exit_node`. The new methods `HostNet::has_exit_routes` and
+  `HostNet::restore_exit_routes` have defaults, so an own `HostNet` still builds.
+* **linux:** A node in TUN mode refuses a new exit node when the TUN interface has IPv6 and the kernel
+  has policy routing for IPv4 but not for IPv6, because IPv6 traffic would go around the exit node. Disable IPv6 on the
+  interface to use the exit node for IPv4 only.
+* **runtime:** The PeerAPI and WhoIs name the peer whose packets the tunnel takes from an address. They could
+  name another one if control gave one address to two peers, or if a route covered the address of an
+  expired peer. If the peer that sends from an address does not have it, WhoIs finds nobody.
+  MagicDNS gives the name of a live peer before the name of an expired one that has the same address.
+* **tsnet:** The LocalAPI status has `HaveNodeKey` as soon as a node starts on a key that control
+  accepted before, and no longer after a logout, also after a restart. The stored identity
+  now says whether control accepted its key. One from an earlier version does not, so there
+  `HaveNodeKey` stays false until the first netmap.
+* **tsnet:** `Server::loopback`, `Server::local_client`, `Device::loopback` and
+  `Device::http_connector` no longer need a netmap, so a program can read the login state from the
+  LocalAPI. A connection fails with `Error::NotConnected` until the node has a netmap.
+* **taildrop:** `send_file` no longer needs almost all of a 2 MiB thread stack in a debug build. Its
+  64 KiB buffer is now on the heap.
+* **control:** An OAuth or workload identity token exchange now retries a dial that got no answer in
+  30 seconds, up to `auth_exchange_attempts`. It waited for the operating system to give
+  up and then ended. An attempt with a workload identity still ends after 10 seconds, whatever it
+  waits for, and is then retried too.
+* **http:** The `connect_tcp` and `connect_tls` functions of `ts_http_util::http1` and
+  `ts_http_util::http2` give up on a dial after 30 seconds (`Error::Timeout`) and on a TLS handshake
+  after another 10. The dials around the tunnel have no such limit.
+* **runtime:** A program can now open listeners and dial while its node runs in TUN mode:
+  `tcp_listen`, `udp_bind`, `listen_tls`, `tcp_connect`, `dial`, the loopback proxy,
+  SSH and Serve. Before, all of them returned `UnsupportedInTunMode`. A listener takes the
+  connections of peers to its port, also when a program of the host listens on that port. All other
+  ports stay with the host. `listen_funnel` with `funnel_only` now returns an error in TUN mode
+  without `peerapi_port`, because public connections cannot arrive then.
+* **runtime:** `query_dns`, and `dial` with a name that is not a node's, now work in TUN mode. They
+  ask the node's own MagicDNS, as in netstack mode. Before, they returned `UnsupportedInTunMode`.
+* **runtime:** A node in TUN mode can now serve its PeerAPI. With `peerapi_port` set, peers can send
+  it files, use its DNS when it is their exit node, and pass on public Funnel connections. Before,
+  the start failed with `UnsupportedInTunMode`. Only peers reach the port, through the tunnel. The
+  packet filter and `block_incoming` apply to it.
+* **forwarder:** The relay for subnet routes and exit traffic no longer loses a UDP datagram that
+  arrives when its idle timer fires. The timer fires for the first time when a port opens, so the
+  first datagram of a flow was the most likely one to be lost. `Forwarder::all_ports` could lose the
+  packet that opens a port in the same way.
+* **forwarder:** A UDP flow goes on after a datagram that the destination refused. Before, the client got
+  no more replies on that flow, also when the destination answered later.
+* **magicsock:** If a peer relay stays unreachable for five seconds, the node stops checking it and sending it extra copies of traffic carried by DERP.
+* **runtime,dataplane:** With tailnet lock on, a peer that control marks `UnsignedPeerAPIOnly`, such as
+  a Funnel ingress node, is no longer dropped for its missing signature. It can open the
+  PeerAPI and nothing else, whatever the packet filter says. The PeerAPI takes Funnel ingress from it
+  if it has that capability, and refuses it files and DNS. New: `DataPlane::peerapi_only_peers`,
+  `DataPlane::peerapi_only_sources` and `PeerApiOnlySources`.
+* **runtime,portmapper,magicsock:** Two node attributes from control now take effect, also when they
+  change while the node runs. `debug-disable-upnp` turns UPnP off in the port mapper.
+  `randomize-client-port` moves the node from the port in `Config::wireguard_listen_port` to a random
+  one, and back when control takes the attribute away. A port that is busy then is tried again at the
+  next link change. New: `MagicSock::rebind_to_port` and
+  `PortMapper::set_upnp_enabled`. `Client::set_upnp_enabled(true)` no longer overrides
+  `TS_DISABLE_UPNP`.
+* **magicsock:** With `enable_ipv6` on a host without IPv6, a rebind now keeps the UDP port. It took a
+  random one.
+* **portmapper:** A permanent UPnP port mapping is now removed at cleanup even if the router's answer was lost and a later request was refused.
+* **Breaking:** `WebClientError` is now `#[non_exhaustive]` and has two new variants, so a `match`
+  on it needs a wildcard arm. `Timeout` tells a wait that ran out of time from a `NetworkError`.
+  `BadHttpResponse` carries the status and the text of a refusal by control. The text can name the
+  session, so it is only in the `body` field and not in the `Display` or `Debug` text. The crate
+  root now re-exports the web client types.
+* **windows:** A node in TUN mode on Windows can now use an exit node and accept subnet routes. Before,
+  a config with one of them did not start. The exit node only routes: it has no firewall that stops
+  traffic around it. `docs/caveats.md` lists what can leave outside the exit node.
+* **windows:** In TUN mode, MagicDNS now gets answers from DNS servers that it reaches over the tailnet,
+  the DNS of an exit node included. PeerAPI pings work too.
+<!-- /changelog.d -->
+
 ## [0.69.0](https://github.com/GeiserX/tailscale-rs/compare/v0.68.0...v0.69.0) (2026-12-23)
 
 ### Security
