@@ -279,10 +279,8 @@ impl HostNetError {
                 retry: true,
                 ipv4,
             },
-            Err(Self::Route(e)) if !e.contains(&reason) => {
-                Self::Route(format!("{e}; also, {reason}"))
-            }
-            Err(e) => e,
+            Err(Self::Route(e)) => Self::Route(format!("{e}; also, {reason}")),
+            Err(e) => Self::Route(format!("{e}; also, {reason}")),
         }
     }
 
@@ -381,7 +379,7 @@ pub(crate) fn is_exit_route(net: &IpNet) -> bool {
 /// After a failed apply of `routes`: why one IP family goes around the exit node in use, and whether
 /// that is IPv4. The host then keeps the routes from before, `installed`, and these can be the exit
 /// routes of one family only, because the interface did not have the other one. `v4` and `v6` tell
-/// what it has now.
+/// what it has now. Without an exit node in use, such routes belong to accepted subnets.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn family_without_exit_routes(
     installed: &[IpNet],
@@ -389,6 +387,9 @@ pub(crate) fn family_without_exit_routes(
     v4: bool,
     v6: bool,
 ) -> Option<(&'static str, bool)> {
+    if routes.new_exit_node {
+        return None;
+    }
     let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
     let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
     match (has_v4_exit_routes(installed), has_v6_exit_routes(installed)) {

@@ -563,7 +563,33 @@ fn exit_node_and_subnet_routes_are_planned() {
         let more = host_routes(&["0.0.0.0/0", "198.51.100.0/24"], &["::/0"]);
         let err = super::apply_routes(&interface, BOTH, false, &more, &mut own).unwrap_err();
         assert!(!err.to_string().contains("traffic"), "{err}");
+        // Nor when another program changed one of the routes: it is not ours any more, but in use.
+        let changed = |row: &&mut RouteRow| row.net == net("::/1");
+        interface
+            .routes
+            .borrow_mut()
+            .iter_mut()
+            .find(changed)
+            .expect("the route is there")
+            .metric += 5;
+        let err = super::apply_routes(&interface, BOTH, false, &more, &mut own).unwrap_err();
+        assert!(!err.to_string().contains("traffic"), "{err}");
+        assert!(own.has_exit_routes(&interface, BOTH));
     }
+
+    // Accepted subnets that cover all of IPv4 are no exit node, so nothing goes around a first one
+    // that is refused.
+    let interface = FakeInterface::default();
+    let mut own = OwnRoutes::default();
+    let halves = host_routes(&["0.0.0.0/1", "128.0.0.0/1"], &[]);
+    super::apply_routes(&interface, BOTH, false, &halves, &mut own).unwrap();
+    interface.broken.set(Some((net("8000::/1"), true)));
+    let first = HostRoutes {
+        new_exit_node: true,
+        ..exit.clone()
+    };
+    let err = super::apply_routes(&interface, BOTH, false, &first, &mut own).unwrap_err();
+    assert!(!err.to_string().contains("traffic"), "{err}");
 
     // Key expiry withdraws all routes temporarily; renewing the key while IPv6 is still disabled
     // on the TUN adapter and another adapter has public IPv6 must restore IPv4/tailnet routes

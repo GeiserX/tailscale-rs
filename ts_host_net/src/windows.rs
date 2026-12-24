@@ -526,8 +526,13 @@ fn apply_routes(
             result, reason, false, v4_around,
         )),
         None if result.as_ref().is_err_and(|e| !e.routes_in_place()) => {
-            let installed = own.installed.installed();
-            match crate::family_without_exit_routes(installed, routes, have.v4, have.v6) {
+            // Another program can have changed one of our routes, which then is no longer ours but
+            // still in use.
+            let installed: Vec<IpNet> = match interface.routes() {
+                Ok(rows) => rows.iter().map(|row| row.net).collect(),
+                Err(_) => own.installed.installed().to_vec(),
+            };
+            match crate::family_without_exit_routes(&installed, routes, have.v4, have.v6) {
                 Some((reason, ipv4)) => Err(HostNetError::partial_family(
                     result,
                     reason.to_owned(),
