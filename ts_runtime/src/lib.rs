@@ -2424,10 +2424,6 @@ impl Runtime {
     ) -> Result<(), Error> {
         let _lock = self.exit_node_lock.lock().await;
         let previous = self.exit_node_tx.borrow().clone();
-        if selector.is_some() && previous.is_none() {
-            let run = &self.env.exit_node_run;
-            run.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        }
         #[cfg(feature = "tun")]
         let tun = self.tun.as_ref().and_then(WeakActorRef::upgrade);
         // In TUN mode the actor selects a new exit node, once the host has its routes.
@@ -7136,6 +7132,11 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Relaxed)
             );
         }
+        // The host had the routes of the last one, but it was never selected. So the next exit node
+        // is still the first one, for which the host must have all routes.
+        runtime.set_exit_node(Some(x)).await.unwrap();
+        let applies = std::mem::take(&mut *state.new_exit.lock().unwrap());
+        assert_eq!(applies[..3], [true; 3]);
         drop(tun);
 
         Arc::try_unwrap(runtime)
@@ -7285,8 +7286,10 @@ mod tests {
         let selector: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
         let rt = runtime.clone();
         let select = tokio::spawn(async move { rt.set_exit_node(Some(selector)).await });
-        // The selection waits behind the link change.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The call has begun. Its request waits behind the link change.
+        while runtime.exit_node_lock.try_lock().is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(runtime.exit_node(), None);
         release_tx.send(()).unwrap();
         let err = select.await.unwrap().unwrap_err();
