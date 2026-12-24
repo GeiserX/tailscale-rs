@@ -451,6 +451,25 @@ fn nft_live_over_ipt(
     Ok(Some(live))
 }
 
+/// Whether nft can do without the listing of iptables that failed with `error`. That is so if iptables
+/// refuses the table because nft has rules in it, or if the table has no rule and no chain that could
+/// be ours. After any other error the old hooks may be there: without their handles they would stay
+/// for good, because iptables cannot read the table any more once nft has written to it.
+fn nothing_to_take_over(
+    error: &HostNetError,
+    family: Family,
+    table: &str,
+    objects: &[Value],
+) -> bool {
+    let (chains, bases) = layout(table);
+    let has_ours = nft_live(family, table, objects).is_ok_and(|live| !live.chains.is_empty());
+    let has_rules = chains
+        .iter()
+        .chain(bases)
+        .any(|chain| !nft_handles(family, table, chain, objects).is_empty());
+    error.to_string().contains("is incompatible") || !(has_ours || has_rules)
+}
+
 /// One transaction that takes `table` from `live` to `new`, or that withdraws our rules.
 /// It replaces the old rules and hooks together, so no packet meets a mix of old and new rules
 /// or a table without either.
@@ -805,9 +824,12 @@ mod system {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
             let mut before = nft_objects()?;
             for _ in 0..5 {
-                // iptables cannot read a table with rules of nft. Then it has none to take over.
-                let Ok(listing) = ipt_listing(family, table) else {
-                    return nft_live(family, table, &before);
+                let listing = match ipt_listing(family, table) {
+                    Ok(listing) => listing,
+                    Err(error) if nothing_to_take_over(&error, family, table, &before) => {
+                        return nft_live(family, table, &before);
+                    }
+                    Err(error) => return Err(error),
                 };
                 let after = nft_objects()?;
                 if let Some(live) = nft_live_over_ipt(family, table, &before, &listing, &after)? {
@@ -826,7 +848,7 @@ mod system {
         }
     }
 
-    fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
+    pub(super) fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
         let program = match family {
             Family::V4 => "iptables",
             Family::V6 => "ip6tables",
@@ -1448,6 +1470,23 @@ mod tests {
         assert_eq!(read(&view, &longer, &view), None);
     }
 
+    // Without the handles of the old hooks, nft would write beside them, and they would stay for good.
+    #[test]
+    fn nft_does_not_take_over_what_iptables_fails_to_list() {
+        let skip = |error: &str, objects: &[Value]| {
+            let error = HostNetError::Route(format!("iptables -t filter -S: {error}"));
+            nothing_to_take_over(&error, Family::V4, "filter", objects)
+        };
+        let incompatible =
+            "iptables v1.8.10 (nf_tables): table `filter' is incompatible, use 'nft' tool.";
+        let busy = "Another app is currently holding the xtables lock";
+        assert!(skip(incompatible, &nft_view(&[4])));
+        assert!(!skip(busy, &nft_view(&[4])), "a rule can be our hook");
+        assert!(!skip(busy, &nft_view(&[])), "a chain has our name");
+        assert!(skip(busy, &nft_view(&[])[..3]), "an empty table");
+        assert!(skip(busy, &[]), "no table");
+    }
+
     #[test]
     fn a_table_that_cannot_be_read_matters_only_if_it_is_ours() {
         struct Broken;
@@ -1762,7 +1801,10 @@ flush chain ip filter ts-input
     mod on_a_real_kernel {
         use std::process::Command;
 
-        use super::{super::system::OverIptables, *};
+        use super::{
+            super::system::{OverIptables, ipt_listing},
+            *,
+        };
 
         fn sh(script: &str) -> String {
             let out = Command::new("sh").args(["-ec", script]).output().unwrap();
@@ -1996,6 +2038,12 @@ flush chain ip filter ts-input
             );
             let live = OverIptables.live(Family::V4, "filter").unwrap();
             assert_eq!(live.unhook.len(), 2, "{live:?}");
+
+            // iptables refuses a table with a rule of nft, in the words that the takeover looks for.
+            sh("nft add table ip nat; nft 'add chain ip nat own { type nat hook output priority 0; }'
+                nft add rule ip nat own meta mark set 7");
+            let refused = ipt_listing(Family::V4, "nat").unwrap_err().to_string();
+            assert!(refused.contains("is incompatible"), "{refused}");
 
             // A transaction that fails leaves the old rules as they are.
             let before = sh("nft -a list ruleset");
