@@ -638,6 +638,7 @@ impl Device {
     /// Without the `acme` feature this fails closed with `ValueError`. With `acme`, returns a
     /// [`CertPair`] carrying `cert_pem` and `key_pem` (whose `repr()` / `str()` redact `key_pem`).
     pub fn get_certificate<'p>(&self, py: Python<'p>, name: String) -> PyFut<'p> {
+        #[cfg(feature = "acme")]
         let dev = self.dev.clone();
 
         future_into_py(py, async move {
@@ -648,8 +649,11 @@ impl Device {
             }
             #[cfg(not(feature = "acme"))]
             {
-                dev.get_certificate(&name).await.map_err(py_value_err)?;
-                Ok(())
+                // Before anything is ordered: another crate of the build can turn the feature on.
+                drop(name);
+                Err::<(), _>(PyValueError::new_err(
+                    "get_certificate requires the acme feature",
+                ))
             }
         })
     }
@@ -688,6 +692,7 @@ impl Device {
     /// renewing certificate, binds `0.0.0.0:port` on the overlay netstack with bounded handshake
     /// concurrency and timeout, and returns a [`FunnelListener`] yielding TLS-terminated streams.
     pub fn listen_tls<'p>(&self, py: Python<'p>, serve_config: ServeConfigArg) -> PyFut<'p> {
+        #[cfg(feature = "acme")]
         let dev = self.dev.clone();
         let cfg = serve_config.0;
 
@@ -700,7 +705,6 @@ impl Device {
             }
             #[cfg(not(feature = "acme"))]
             {
-                dev.listen_tls(&cfg).await.map_err(py_value_err)?;
                 Err::<(), _>(PyValueError::new_err(
                     "listen_tls requires the acme feature",
                 ))

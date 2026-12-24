@@ -2,9 +2,8 @@
 //!
 //! ## Default build vs `acme` feature
 //!
-//! Without the `acme` feature, [`ts_get_certificate`] and [`ts_listen_tls`] fail closed with
-//! `CertError::Unimplemented` / `NotTailnetName`. They never self-sign and never return a
-//! placeholder.
+//! Without the `acme` feature, [`ts_get_certificate`] fails closed. It never self-signs and never
+//! returns a placeholder. [`ts_listen_tls`] fails in every build.
 //!
 //! With the `acme` feature (`TAILSCALE_ACME` in `tailscale.h`), certificate issuance runs through
 //! the engine's ACME DNS-01 client and exposes:
@@ -51,6 +50,7 @@ pub struct serve_config {
 /// # Safety
 ///
 /// `cfg.name` (and `cfg.to`, when `cfg.kind == Proxy`) must be readable per [`std::ffi::CStr`].
+#[cfg(feature = "acme")]
 unsafe fn parse_serve_config(cfg: &serve_config, caller: &str) -> Option<tailscale::ServeConfig> {
     // SAFETY: ensured by function precondition.
     let Some(name) = (unsafe { util::str(cfg.name) }) else {
@@ -121,35 +121,10 @@ pub unsafe extern "C" fn ts_get_certificate(dev: &device, name: *const c_char) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ts_listen_tls(dev: &device, cfg: &serve_config) -> ffi::c_int {
     ffi_guard(move || {
-        // SAFETY: ensured by function precondition.
-        let Some(serve_cfg) = (unsafe { parse_serve_config(cfg, "listen_tls") }) else {
-            return -1;
-        };
-
-        #[cfg(not(feature = "acme"))]
-        {
-            match TOKIO_RUNTIME.block_on(dev.inner.listen_tls(&serve_cfg)) {
-                Ok(_acceptor) => {
-                    tracing::error!(
-                        "listen_tls: cannot return a listener handle; refusing to report success"
-                    );
-                    -1
-                }
-                Err(e) => {
-                    tracing::error!(err = %e, "listen_tls failed");
-                    -1
-                }
-            }
-        }
-
-        #[cfg(feature = "acme")]
-        {
-            drop((dev, serve_cfg));
-            tracing::error!(
-                "listen_tls cannot return a listener handle; use ts_listen_tls_listener"
-            );
-            -1
-        }
+        // Nothing is read or ordered: there is nothing this function could do with a certificate.
+        let _ = (dev, cfg);
+        tracing::error!("listen_tls cannot return a listener handle; use ts_listen_tls_listener");
+        -1
     })
 }
 
