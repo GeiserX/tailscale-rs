@@ -65,6 +65,7 @@ jobs:
       github.event_name != 'pull_request'
       || startsWith(github.head_ref, 'batch/')
       || startsWith(github.head_ref, 'release-please--')
+    timeout-minutes: 15
     # Public repo: GitHub-hosted runners are free and unlimited here, and the
     # job runs on pull requests, so it must never touch a self-hosted runner.
     runs-on: ubuntu-latest
@@ -117,6 +118,7 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write

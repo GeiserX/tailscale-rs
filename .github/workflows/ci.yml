@@ -81,12 +81,11 @@ jobs:
       COMMON_FLAGS: --workspace
       # Incremental artifacts roughly double `target/` size for no benefit in a cold CI build.
       CARGO_INCREMENTAL: 0
-      # Cap codegen parallelism on the memory-constrained self-hosted runner. With unbounded jobs,
-      # several heavy rustc invocations link concurrently and the heaviest — `ts_python`'s pyo3
-      # cdylib — gets OOM-killed (SIGKILL / signal 9) mid-link, flaking the build for reasons
-      # unrelated to the change under test. 4 keeps enough parallelism for throughput while bounding
-      # peak memory below the runner's ceiling. (RUST_TEST_THREADS similarly bounds the test phase so
-      # 20 cores × unbounded test threads don't OOM rustc-spawned test binaries.)
+      # Line tables keep file and line in a backtrace. The rest of the debug info only makes each
+      # build and link slower and target/ larger. The test profile inherits this.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The hosted runner has 4 vCPUs, so this does not slow it down. It is the same cap as in
+      # `.cargo/config.toml`, and it bounds peak memory on a larger runner.
       CARGO_BUILD_JOBS: 4
       RUST_TEST_THREADS: 4
     steps:
@@ -213,10 +212,9 @@ jobs:
       # shares with the default graph (e.g. a `Decision::Forward` field) would compile-break only
       # here and ship false-green. The `tun` feature pulls no aws-lc (ts_transport_tun/ts_host_net/
       # etherparse are ring-only), so this stays on the ring-only supply-chain graph this lane guards.
-      - name: Build + lint the `tun` feature (cargo check/clippy --features tun)
-        run: |
-          cargo check -p geiserx_ts_runtime --features tun --all-targets
-          cargo clippy -p geiserx_ts_runtime --features tun --no-deps --all-targets -- -D warnings -A missing_docs
+      # Clippy type-checks too, so a `cargo check` of the same targets first would do the work twice.
+      - name: Type-check + lint the `tun` feature (cargo clippy --features tun)
+        run: cargo clippy -p geiserx_ts_runtime --features tun --no-deps --all-targets -- -D warnings -A missing_docs
       # Run the `tun` feature's unit tests too. The step above only compiles them, so the TUN-mode
       # tests in ts_runtime would otherwise never run on a fork.
       - name: Test the `tun` feature (cargo test --features tun --lib)
@@ -396,6 +394,7 @@ jobs:
   musl_static:
     name: musl static (${{ matrix.target.triple }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
