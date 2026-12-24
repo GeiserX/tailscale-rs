@@ -323,14 +323,15 @@ fn parse_response_head(buf: &[u8]) -> std::io::Result<usize> {
 ///
 /// The querying peer is gated once, here, before any resolution: see [`dns_source_allowed`], which
 /// answers `403` for a peer control's ACL does not grant internet access through this node. That goes by
-/// the view `judged`, in which the address belongs to the peer that sent the request.
+/// the view that `judged` gives when the whole request is here. In it, the address belongs to the peer
+/// that sent the request. It is `None` if the address went to another node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_conn(
     mut stream: crate::peerapi::InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
     dialer: &OverlayDialer,
-    judged: &DnsView,
+    judged: impl Fn() -> Option<Arc<DnsView>>,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
     forward_exit_egress: bool,
@@ -364,7 +365,8 @@ pub(crate) async fn handle_conn(
     // The source gate, run once for this connection *before* anything is resolved — Go's
     // `handleDNSQuery` answering `403` when `isPeerAPIDNSAllowed` says no.
     let src = stream.peer;
-    if !dns_source_allowed(judged, filter.as_ref().map(|f| &*f.0), src) {
+    let filter = filter.as_ref().map(|f| &*f.0);
+    if !judged().is_some_and(|judged| dns_source_allowed(&judged, filter, src)) {
         tracing::debug!(
             %src,
             "peerapi doh: 403, the ACL does not grant this peer internet access through us"
@@ -2170,7 +2172,7 @@ mod tests {
         client: netstack::netcore::Channel,
         view_tx: watch::Sender<Arc<DnsView>>,
         /// The view that requests are judged by, if it is not the newest one.
-        judged: Option<Arc<DnsView>>,
+        judged: Option<Option<Arc<DnsView>>>,
         filter: LiveFilterRx,
         _filter_tx: watch::Sender<Option<crate::packetfilter::PacketFilterState>>,
         _netstacks: tokio::task::JoinSet<()>,
@@ -2250,7 +2252,7 @@ mod tests {
                 let resolver = watch::channel(Some(resolver)).1.into();
                 let view_rx = self.view_tx.subscribe();
                 let newest = view_rx.borrow().clone();
-                let judged = self.judged.clone().unwrap_or(newest);
+                let judged = self.judged.clone().unwrap_or(Some(newest));
                 handle_conn(
                     crate::peerapi::InsideLock {
                         peer: stream.remote_addr().ip(),
@@ -2260,7 +2262,7 @@ mod tests {
                     seed,
                     header_end,
                     &self.server.clone().into(),
-                    &judged,
+                    || judged.clone(),
                     &view_rx,
                     &self.filter,
                     false,
@@ -2340,9 +2342,11 @@ mod tests {
         assert_eq!(doh_rcode(&response), 5, "REFUSED");
 
         // The newest view knows the peer, but not the one in which the connection came in.
-        dns.judged = Some(Arc::default());
-        let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
-        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        for judged in [Some(Arc::default()), None] {
+            dns.judged = Some(judged);
+            let response = dns.ask(DOH_PEER, resolver, Some(&connector)).await;
+            assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        }
     }
 
     /// In TUN mode the questions of peers go out through the interface, not through the netstack that
