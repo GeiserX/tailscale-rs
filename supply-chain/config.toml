@@ -678,7 +678,7 @@ version = "0.3.14"
 criteria = "safe-to-deploy"
 
 [[exemptions.etherparse]]
-version = "0.19.1"
+version = "0.19.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.event-listener]]
