@@ -222,7 +222,8 @@ impl Netstack {
                 }
                 .into()
             }
-            TcpListenCommand::Accept { handle } => {
+            TcpListenCommand::Accept { handle }
+            | TcpListenCommand::AcceptPending { handle, .. } => {
                 if !self.tcp_listeners.contains_key(&handle) {
                     tracing::error!(?handle, "listener does not exist");
                     return Error::missing_listener().into();
@@ -342,6 +343,10 @@ impl Netstack {
                     let remote = SocketAddr::new(remote.addr.into(), remote.port);
                     let local = SocketAddr::new(local.addr.into(), local.port);
                     self.register_tcp_binding(accept, TcpBinding::new(local, Some(remote)));
+                    // No stream owns the connection until the requester has the reply.
+                    if let TcpListenCommand::AcceptPending { state, .. } = cmd {
+                        self.pending_tcp_connects.insert(accept, state);
+                    }
                     return TcpListenResponse::Accepted {
                         handle: accept,
                         remote,
@@ -354,7 +359,7 @@ impl Netstack {
 
                 Response::WouldBlock {
                     handle: None,
-                    command: TcpListenCommand::Accept { handle }.into(),
+                    command: cmd.into(),
                 }
             }
             TcpListenCommand::Close { handle } => {
@@ -1239,6 +1244,55 @@ mod tests {
         assert!(matches!(stack.process_stack_control(abort), Response::Ok));
         assert_eq!(stack.iface.ip_addrs(), addresses);
         assert!(stack.iface.any_ip());
+    }
+
+    /// The caller of an Accept can go away when the reply is there, but not taken. Nobody has the
+    /// handle then, so the stack must abort the connection and free the socket.
+    #[test]
+    fn a_connection_in_a_reply_that_nobody_took_is_reclaimed() {
+        use core::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        use smoltcp::wire::TcpControl;
+
+        use crate::{HasChannel, stack_control::Command::AbortTcp};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for (taken, abort) in [(false, false), (false, true), (true, false)] {
+            let mut c = PendingConnection::new();
+            c.send(TcpControl::None, c.ack, &[]);
+            let command = TcpListenCommand::Accept { handle: c.listener };
+            let channel = c.stack.command_channel();
+            let mut accept = alloc::boxed::Box::pin(channel.request(None, command));
+            assert!(accept.as_mut().poll(&mut cx).is_pending());
+            c.stack.process_cmds();
+            if taken {
+                assert!(matches!(
+                    accept.as_mut().poll(&mut cx),
+                    Poll::Ready(Ok(Response::TcpListen(TcpListenResponse::Accepted { handle, .. })))
+                    if handle == c.handle
+                ));
+            }
+            if abort {
+                let command = AbortTcp {
+                    remotes: [CLIENT.into()].into(),
+                    local_port: 80,
+                };
+                assert!(matches!(
+                    c.stack.process_stack_control(command),
+                    Response::Ok
+                ));
+            }
+            drop(accept);
+            c.stack.process_cmds();
+            c.stack.poll_device_io(Instant::ZERO, &mut c.dev);
+            c.stack.drain_tcp_closes(c.stack.next_orphan_sweep);
+            let there = c.stack.socket_set.iter().any(|(h, _)| h == c.handle);
+            assert_eq!(there, taken, "taken {taken}, abort {abort}");
+            assert!(c.stack.pending_tcp_connects.is_empty());
+        }
     }
 
     #[test]

@@ -552,7 +552,12 @@ impl Netstack {
             Command::TcpListen(
                 tcp::listen::Command::Listen { .. } | tcp::listen::Command::ListenPending { .. },
             ) => true,
-            Command::TcpListen(tcp::listen::Command::Accept { handle: listener }) => {
+            Command::TcpListen(
+                tcp::listen::Command::Accept { handle: listener }
+                | tcp::listen::Command::AcceptPending {
+                    handle: listener, ..
+                },
+            ) => {
                 tracing::trace!(?listener, "dropping abandoned accept");
                 true
             }

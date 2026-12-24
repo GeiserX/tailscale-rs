@@ -98,6 +98,7 @@ const RECEIVED: u8 = 1;
 const CANCELLED: u8 = 2;
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ReplyState(Arc<AtomicU8>);
 
 impl ReplyState {
@@ -183,7 +184,10 @@ pub fn request(
 
     async move {
         let ch = ch?;
-        use crate::{tcp::stream, udp};
+        use crate::{
+            tcp::{listen, stream},
+            udp,
+        };
 
         let (command, guard) = match command {
             Command::Udp(udp::Command::Bind { endpoint }) => {
@@ -203,6 +207,14 @@ pub fn request(
                         state,
                     }
                     .into(),
+                    guard,
+                )
+            }
+            Command::TcpListen(listen::Command::Accept { handle }) => {
+                let (state, guard) =
+                    PendingSocket::new(&ch, || stream::Command::ReapCancelled.into());
+                (
+                    listen::Command::AcceptPending { handle, state }.into(),
                     guard,
                 )
             }
