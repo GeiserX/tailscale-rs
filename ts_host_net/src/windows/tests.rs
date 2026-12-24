@@ -581,6 +581,20 @@ fn exit_node_and_subnet_routes_are_planned() {
         assert!(!err.to_string().contains("goes around"), "{err}");
         assert!(err.to_string().contains("cannot be read"), "{err}");
     }
+    // The same for a lookup that fails before the apply, but only with an exit node in use.
+    let first = HostRoutes {
+        new_exit_node: true,
+        ..exit.clone()
+    };
+    for (routes, unsure) in [
+        (&exit, true),
+        (&first, false),
+        (&host_routes(&[], &[]), false),
+    ] {
+        let err = super::not_sure(routes, HostNetError::Route("no memory".into()));
+        assert!(!err.routes_in_place() && err.to_string().contains("no memory"));
+        assert_eq!(err.to_string().contains("cannot be read"), unsure, "{err}");
+    }
 
     // Accepted subnets that cover all of IPv4 are no exit node, so nothing goes around a first one
     // that is refused.
@@ -589,10 +603,6 @@ fn exit_node_and_subnet_routes_are_planned() {
     let halves = host_routes(&["0.0.0.0/1", "128.0.0.0/1"], &[]);
     super::apply_routes(&interface, BOTH, false, &halves, &mut own).unwrap();
     interface.broken.set(Some((net("8000::/1"), true)));
-    let first = HostRoutes {
-        new_exit_node: true,
-        ..exit.clone()
-    };
     let err = super::apply_routes(&interface, BOTH, false, &first, &mut own).unwrap_err();
     assert!(!err.to_string().contains("traffic"), "{err}");
 

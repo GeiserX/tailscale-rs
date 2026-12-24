@@ -457,6 +457,18 @@ fn delete_route(
     Ok(())
 }
 
+/// The error `e` of an apply that could not read the state of the host. It also says that this leaves
+/// an exit node in use unchecked.
+fn not_sure(routes: &HostRoutes, e: HostNetError) -> HostNetError {
+    let v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    if routes.new_exit_node || !(v4 || v6) {
+        return e;
+    }
+    let reason = "the state of the routes cannot be read, so traffic may go around the exit node";
+    HostNetError::partial_family(Err(e), reason.to_owned(), true, false)
+}
+
 /// Program the addresses and routes of the interface. An error leaves both as they were, except
 /// [`HostNetError::RouteCleanup`] and [`HostNetError::PartialFamily`], after which the new ones are
 /// in place.
@@ -499,8 +511,7 @@ fn apply_routes(
     };
     let has_v4_default =
         |routes: &HostRoutes| routes.routed.iter().any(|net| net.prefix_len() == 0);
-    let v4_exit = has_v4_default(routes);
-    let v4_around = v4_exit && !has_v4_default(&plan);
+    let v4_around = has_v4_default(routes) && !has_v4_default(&plan);
     let ready = options
         .map_err(|e| route_error("interface options", e))
         .and_then(|()| {
@@ -529,18 +540,11 @@ fn apply_routes(
         None if result.as_ref().is_err_and(|e| !e.routes_in_place()) => {
             // Another program can have changed one of our routes, which then is no longer ours but
             // still in use. So only the route table can tell.
-            let around = match interface.routes() {
-                Ok(rows) => {
-                    let installed: Vec<IpNet> = rows.iter().map(|row| row.net).collect();
-                    crate::family_without_exit_routes(&installed, routes, have.v4, have.v6)
-                }
-                Err(_) if v4_exit && !routes.new_exit_node => Some((
-                    "the routes cannot be read, so traffic may go around the exit node",
-                    false,
-                )),
-                Err(_) => None,
+            let Ok(rows) = interface.routes() else {
+                return result.map_err(|e| not_sure(routes, e));
             };
-            match around {
+            let installed: Vec<IpNet> = rows.iter().map(|row| row.net).collect();
+            match crate::family_without_exit_routes(&installed, routes, have.v4, have.v6) {
                 Some((reason, ipv4)) => Err(HostNetError::partial_family(
                     result,
                     reason.to_owned(),
