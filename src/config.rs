@@ -251,8 +251,8 @@ pub struct Config {
     /// is encrypted and carried over whichever underlay the node uses. To keep IPv6 off the
     /// interface, turn it off in the kernel, which Linux allows for one interface.
     ///
-    /// The flag has no effect on exit-node and subnet-router egress, which stays IPv4 in
-    /// `ts_forwarder`. On a host with IPv6 disabled in the kernel, the dual-stack bind fails and the
+    /// The flag has no effect on what an exit node or a subnet router sends for its peers: that uses
+    /// IPv6 when the host has it. On a host with IPv6 disabled in the kernel, the dual-stack bind fails and the
     /// node stays on IPv4.
     pub enable_ipv6: bool,
 
@@ -308,7 +308,7 @@ pub struct Config {
     /// packets through a real kernel TUN interface (for embedders that want the host OS networking
     /// stack to see the tailnet directly); it requires privileges (root / `CAP_NET_ADMIN`) and a
     /// platform with TUN support. This governs only the application data path — never the
-    /// exit-node / forwarder egress path, which keeps its own IPv4-only userspace netstack.
+    /// exit-node / forwarder egress path, which keeps its own userspace netstack.
     pub transport_mode: ts_control::TransportMode,
 
     /// Linux TUN firewall preferences. Management defaults to off and is

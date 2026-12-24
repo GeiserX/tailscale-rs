@@ -154,10 +154,12 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
   traffic from the host's own IPv6 address, as it does for IPv4. There is no switch for IPv6 alone,
   as in Go.
 - **A host without IPv6 refuses at once.** The connection gets a reset and the datagram gets an ICMPv6
-  error, so clients fall back to IPv4. If the host has an IPv6 route that leads nowhere, the refusal
-  comes only after 10 seconds.
-- **An upstream proxy carries IPv4 only.** With `exit_proxy`, IPv6 is refused. 4via6 routes work,
-  because they lead to IPv4 addresses.
+  error, so clients fall back to IPv4. If the host has an IPv6 route that leads nowhere, a connection is
+  refused only after 10 seconds. A datagram is then not refused at all, so the client waits for its own
+  timeout.
+- **An upstream proxy carries TCP to IPv4 addresses only.** With `forward_exit_egress` and `exit_proxy`,
+  IPv6 and UDP are refused, and a ping gets no answer. TCP over a 4via6 route works if the proxy can
+  reach the IPv4 address that it leads to.
 - **Exit traffic over IPv6 goes to public addresses only.** That is `2000::/3` without Teredo
   (`2001::/32`), and the NAT64 prefix `64:ff9b::/96`. A NAT64 or 6to4 address must hold a public IPv4
   address. The networks that the host is attached to are left out, except for
@@ -166,7 +168,8 @@ This works in netstack mode and in TUN mode, and does not need `enable_ipv6`.
 - **4via6 needs a 4via6 route.** A wide route such as `fd00::/8` does not open 4via6 addresses.
 - **Routes that are left out.** The node drops these prefixes with a warning: link-local, multicast,
   the tailnet's own range, and the forms that hold an IPv4 address. A 4via6 route must be at least a
-  `/96` and have a site ID of at most 65535.
+  `/96` and have a site ID of at most 65535. The node drops it too if it leads only to loopback,
+  link-local, multicast, broadcast or tailnet IPv4 addresses.
 - **No large UDP datagrams.** A UDP datagram over IPv6 with more than 1232 bytes of data is dropped, in
   both directions. Neither side gets an error, because the node does not handle IPv6 fragments.
 - **App connector.** It learns and advertises IPv4 addresses only.

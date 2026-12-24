@@ -90,8 +90,8 @@ impl Debug for ExitProxyConfig {
 /// Like the other dataplane fields this is **not read inside `ts_control`**: it is carried for
 /// transport only and converted to a `ts_transport_tun` config by the runtime at the `ts_runtime`
 /// boundary (`ts_control` must not depend on `ts_transport_tun`). The mode governs only the
-/// application data path; it never changes the exit-node / forwarder egress path, which stays its
-/// own IPv4-only userspace netstack regardless.
+/// application data path; it never changes the exit-node / forwarder egress path, which keeps its
+/// own userspace netstack regardless.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
@@ -452,7 +452,8 @@ pub struct Config {
     /// Like the other dataplane fields, this is a client-side preference not read inside
     /// `ts_control`; it is carried here only to be threaded into the runtime's underlay socket,
     /// disco candidate filter and netstack. In TUN mode, IPv6 inside the tunnel does not depend on
-    /// it. It never governs the exit-node / forwarder egress path, which stays IPv4-only.
+    /// it. It never governs the exit-node / forwarder egress path, which uses IPv6 when the host
+    /// has it.
     #[serde(default)]
     pub enable_ipv6: bool,
 
@@ -1189,7 +1190,7 @@ pub enum ConfigError {
 /// Dropped are IPv6 prefixes inside link-local, multicast, the range of the tailnet or the forms
 /// that hold an IPv4 address. In the range of the tailnet, a 4via6 prefix stays when it is valid (Go
 /// `netutil.ValidateViaPrefix`, `net/netutil/routes.go:20-39`): at least a /96, with a site ID up to
-/// 65535.
+/// 65535. It is dropped if the forwarder refuses every IPv4 address behind it, as loopback ones.
 pub fn filter_advertise_routes(
     routes: impl IntoIterator<Item = ipnet::IpNet>,
 ) -> Vec<ipnet::IpNet> {
@@ -1209,7 +1210,7 @@ fn is_never_forwarded(net: ipnet::Ipv6Net) -> bool {
     let segments = net.addr().segments();
     if net.prefix_len() >= 64 && crate::is_4via6(net.addr().into()) {
         // After the /64 come 32 bits of site ID, of which the high half is zero, and the IPv4 address.
-        return net.prefix_len() < 96 || segments[4] != 0;
+        return net.prefix_len() < 96 || segments[4] != 0 || is_forbidden_via_target(net);
     }
     let inside = |range: &str| {
         let range: ipnet::Ipv6Net = range.parse().expect("a valid prefix");
@@ -1225,6 +1226,29 @@ fn is_never_forwarded(net: ipnet::Ipv6Net) -> bool {
     .into_iter()
     .any(inside)
         || (inside("::/96") && !is_loopback)
+}
+
+/// Whether the forwarder refuses every IPv4 address behind `net`, a 4via6 prefix of at least a `/96`.
+fn is_forbidden_via_target(net: ipnet::Ipv6Net) -> bool {
+    let [.., high, low] = net.network().segments();
+    let first = core::net::Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    let target = ipnet::Ipv4Net::new(first, net.prefix_len() - 96).expect("at most 128 - 96");
+    // ChromeOS has a range of its own inside the one of the tailnet, which is not refused.
+    let chromeos: ipnet::Ipv4Net = "100.115.92.0/23".parse().expect("a valid prefix");
+    [
+        "127.0.0.0/8",
+        "224.0.0.0/4",
+        "0.0.0.0/32",
+        "255.255.255.255/32",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+    ]
+    .into_iter()
+    .any(|range| {
+        let range: ipnet::Ipv4Net = range.parse().expect("a valid prefix");
+        range.contains(&target)
+    }) && !chromeos.contains(&target)
+        && !target.contains(&chromeos)
 }
 
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
@@ -1394,6 +1418,19 @@ mod tests {
             ("fd7a:115c:a1e0:b1a:0:7::/95", false),
             ("fd7a:115c:a1e0:b1a::/64", false),
             ("fd7a:115c:a1e0:b1a:1:7:a00:0/104", false),
+            // Every IPv4 address behind these is refused.
+            ("fd7a:115c:a1e0:b1a:0:7:127.0.0.0/104", false),
+            ("fd7a:115c:a1e0:b1a:0:7:127.0.0.1/128", false),
+            ("fd7a:115c:a1e0:b1a:0:7:224.0.0.0/100", false),
+            ("fd7a:115c:a1e0:b1a:0:7:0.0.0.0/128", false),
+            ("fd7a:115c:a1e0:b1a:0:7:255.255.255.255/128", false),
+            ("fd7a:115c:a1e0:b1a:0:7:169.254.0.0/112", false),
+            ("fd7a:115c:a1e0:b1a:0:7:100.64.0.0/112", false),
+            // Not every one.
+            ("fd7a:115c:a1e0:b1a:0:7:126.0.0.0/103", true),
+            ("fd7a:115c:a1e0:b1a:0:7:100.64.0.0/106", true),
+            ("fd7a:115c:a1e0:b1a:0:7:100.115.92.0/119", true),
+            ("fd7a:115c:a1e0:b1a:0:7:100.115.93.7/128", true),
         ] {
             assert_eq!(
                 !filter_advertise_routes([v6(route)]).is_empty(),
