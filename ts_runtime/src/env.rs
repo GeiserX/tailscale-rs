@@ -559,6 +559,56 @@ pub struct Env {
     pub shutdown: watch::Receiver<bool>,
 }
 
+/// An exit node that a caller wants to select. The rest of the node does not see it until the host has
+/// its routes: the overlay router would already send traffic to an exit node that the host then refuses.
+#[cfg(feature = "tun")]
+pub(crate) struct ExitNodeCandidate {
+    selector: ts_control::ExitNodeSelector,
+    exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Changes only under the lock of `exit_node`, so that a late [`select`](Self::select) cannot
+    /// follow a [`give_up`](Self::give_up).
+    given_up: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "tun")]
+impl ExitNodeCandidate {
+    pub(crate) fn new(
+        selector: ts_control::ExitNodeSelector,
+        exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    ) -> Self {
+        Self {
+            selector,
+            exit_node,
+            given_up: Default::default(),
+        }
+    }
+
+    /// Whether the caller no longer wants this exit node.
+    pub(crate) fn is_given_up(&self) -> bool {
+        self.given_up.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Make this the selected exit node, unless the caller has given it up.
+    pub(crate) fn select(&self) {
+        self.exit_node.send_if_modified(|selected| {
+            if self.is_given_up() || selected.as_ref() == Some(&self.selector) {
+                return false;
+            }
+            *selected = Some(self.selector.clone());
+            true
+        });
+    }
+
+    /// Go back to `previous`. After this, [`select`](Self::select) does nothing.
+    pub(crate) fn give_up(&self, previous: Option<ts_control::ExitNodeSelector>) {
+        self.exit_node.send_modify(|selected| {
+            self.given_up
+                .store(true, core::sync::atomic::Ordering::SeqCst);
+            *selected = previous;
+        });
+    }
+}
+
 impl Env {
     /// The currently-selected exit-node selector, re-read live (it can change at runtime via
     /// `Device::set_exit_node`). Callers resolve it against the live peer set each time.

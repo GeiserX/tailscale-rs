@@ -2732,17 +2732,27 @@ fn tun_if_index(_name: &str) -> Option<core::num::NonZeroU32> {
 /// Ask [`TunActor`] to apply the current host routes synchronously and report whether the new
 /// routes went into the host (used by `Runtime::set_exit_node` so a caller sees an error if the
 /// host refused the exit routes).
-pub(crate) struct ApplyHostRoutesNow;
+#[derive(Default)]
+pub(crate) struct ApplyHostRoutesNow {
+    /// Apply the routes for this exit node, and select it only if they went in.
+    pub(crate) candidate: Option<Arc<crate::env::ExitNodeCandidate>>,
+}
 
 impl Message<ApplyHostRoutesNow> for TunActor {
     type Reply = Result<(), Error>;
 
     async fn handle(
         &mut self,
-        _: ApplyHostRoutesNow,
+        ApplyHostRoutesNow { candidate }: ApplyHostRoutesNow,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let exit_node_configured = self.env.exit_node().is_some();
+        let candidate = candidate.filter(|candidate| !candidate.is_given_up());
+        let select = || {
+            if let Some(candidate) = &candidate {
+                candidate.select();
+            }
+        };
+        let exit_node_configured = candidate.is_some() || self.env.exit_node().is_some();
         if exit_node_configured
             && !self.withdrawn
             && let Some(guard) = self.host_guard.as_mut()
@@ -2755,6 +2765,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         let result = self.apply_host_routes(exit_node_configured);
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
         let Some(result) = result else {
+            select();
             return Ok(());
         };
         // While the tunnel is withdrawn, the selection is only stored. An old route that stays is no
@@ -2768,10 +2779,12 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             if let Err(ref e) = result {
                 log_resteer_failure(e);
             }
+            select();
             self.reconcile_host_dns();
             self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
             Ok(())
         } else if !new_exit_node
+            && !without_v4
             && self
                 .host_guard
                 .as_ref()
@@ -2785,6 +2798,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             if let Err(ref e) = result {
                 log_resteer_failure(e);
             }
+            select();
             Ok(())
         } else {
             if let Err(ref e) = result {
@@ -12245,7 +12259,9 @@ pub(crate) mod tests {
                 let results = [if withdrawn { Ok(()) } else { refused() }, refused()];
                 log.lock().unwrap().route_results.extend(results);
                 actor.ask(state).await.unwrap();
-                let applied = actor.ask(crate::tun_actor::ApplyHostRoutesNow).await;
+                let applied = actor
+                    .ask(crate::tun_actor::ApplyHostRoutesNow::default())
+                    .await;
                 assert_eq!(applied.is_ok(), withdrawn);
                 assert_eq!(log.lock().unwrap().restores, usize::from(!withdrawn));
                 assert!(router_health_rx.borrow().is_some());
@@ -12299,7 +12315,7 @@ pub(crate) mod tests {
                 .route_results
                 .push_back(Err("IPv4 is disabled on the TUN adapter".into()));
             let err = actor
-                .ask(crate::tun_actor::ApplyHostRoutesNow)
+                .ask(crate::tun_actor::ApplyHostRoutesNow::default())
                 .await
                 .unwrap_err();
             assert!(
@@ -12335,7 +12351,7 @@ pub(crate) mod tests {
                 .route_results
                 .push_back(Err("partial: IPv6 disabled while exit node active".into()));
             actor
-                .ask(crate::tun_actor::ApplyHostRoutesNow)
+                .ask(crate::tun_actor::ApplyHostRoutesNow::default())
                 .await
                 .unwrap();
             assert_eq!(
@@ -12359,7 +12375,7 @@ pub(crate) mod tests {
 
             // Clean apply clears router health and succeeds.
             actor
-                .ask(crate::tun_actor::ApplyHostRoutesNow)
+                .ask(crate::tun_actor::ApplyHostRoutesNow::default())
                 .await
                 .unwrap();
             assert!(router_health_rx.borrow().is_none());

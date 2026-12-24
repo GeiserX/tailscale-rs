@@ -2428,18 +2428,29 @@ impl Runtime {
             let run = &self.env.exit_node_run;
             run.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
         }
-        // Update the live cell every reader borrows from. `send_replace` keeps the value current
-        // even with no active receivers (none can have dropped while the runtime is up, but it is
-        // the right non-failing primitive here).
-        self.exit_node_tx.send_replace(selector.clone());
+        #[cfg(feature = "tun")]
+        let tun = self.tun.as_ref().and_then(WeakActorRef::upgrade);
+        // In TUN mode the actor selects a new exit node, once the host has its routes.
+        #[cfg(feature = "tun")]
+        let candidate = selector.clone().filter(|_| tun.is_some()).map(|selector| {
+            let exit_node = self.exit_node_tx.clone();
+            Arc::new(env::ExitNodeCandidate::new(selector, exit_node))
+        });
+        #[cfg(feature = "tun")]
+        let select_now = candidate.is_none();
+        #[cfg(not(feature = "tun"))]
+        let select_now = true;
 
         // Restore `previous` synchronously if this future returns an error or is dropped while
         // awaiting (e.g. a caller timeout). Declared after `_lock` so Rust drops it before
-        // releasing `exit_node_lock`. A task then brings the host and the peers in line. It waits
-        // for a full mailbox, and both actors read the selection only when they get to it.
+        // releasing `exit_node_lock`. A task then brings the peers and the host in line. It waits
+        // for a full mailbox, and both actors read the selection only when they get to it. The peers
+        // come first: until then the overlay router can send to the exit node that was given up.
         struct RollbackOnDrop<'a> {
             runtime: &'a Runtime,
             previous: Option<ts_control::ExitNodeSelector>,
+            #[cfg(feature = "tun")]
+            candidate: Option<Arc<env::ExitNodeCandidate>>,
             committed: bool,
         }
         impl Drop for RollbackOnDrop<'_> {
@@ -2448,16 +2459,18 @@ impl Runtime {
                     return;
                 }
                 let runtime = self.runtime;
-                runtime.exit_node_tx.send_replace(self.previous.take());
+                let previous = self.previous.take();
+                #[cfg(feature = "tun")]
+                match &self.candidate {
+                    Some(candidate) => candidate.give_up(previous),
+                    None => drop(runtime.exit_node_tx.send_replace(previous)),
+                }
+                #[cfg(not(feature = "tun"))]
+                runtime.exit_node_tx.send_replace(previous);
                 let peer_tracker = runtime.peer_tracker.clone();
                 #[cfg(feature = "tun")]
                 let tun = runtime.tun.clone();
                 runtime.tokio.spawn(async move {
-                    #[cfg(feature = "tun")]
-                    if let Some(tun) = tun.as_ref().and_then(WeakActorRef::upgrade) {
-                        // The actor logs a failure and tries again.
-                        drop(tun.ask(tun_actor::ApplyHostRoutesNow).await);
-                    }
                     if let Some(tracker) = peer_tracker.upgrade()
                         && let Err(err) = tracker.ask(peer_tracker::RepublishState).await
                     {
@@ -2466,22 +2479,35 @@ impl Runtime {
                             "failed to republish peer state after exit-node rollback"
                         );
                     }
+                    #[cfg(feature = "tun")]
+                    if let Some(tun) = tun.as_ref().and_then(WeakActorRef::upgrade) {
+                        // The actor logs a failure and tries again.
+                        drop(tun.ask(tun_actor::ApplyHostRoutesNow::default()).await);
+                    }
                 });
             }
         }
         let mut rollback = RollbackOnDrop {
             runtime: self,
             previous,
+            #[cfg(feature = "tun")]
+            candidate: candidate.clone(),
             committed: false,
         };
+        if select_now {
+            // Update the live cell every reader borrows from. `send_replace` keeps the value current
+            // even with no active receivers (none can have dropped while the runtime is up, but it
+            // is the right non-failing primitive here).
+            self.exit_node_tx.send_replace(selector.clone());
+        }
 
         // In TUN mode, when selecting an exit node, verify the host actually has exit routes in
         // place before returning Ok; if not, `rollback` restores the previous selector and we
         // return `HostRoutesFailed`. When clearing an exit node, still apply synchronously so
         // `exit_routes_installed` is cleared before a subsequent selection, without failing clear.
         #[cfg(feature = "tun")]
-        if let Some(tun) = self.tun.as_ref().and_then(WeakActorRef::upgrade) {
-            let applied = tun.ask(tun_actor::ApplyHostRoutesNow).await;
+        if let Some(tun) = tun {
+            let applied = tun.ask(tun_actor::ApplyHostRoutesNow { candidate }).await;
             if selector.is_some()
                 && let Err(e) = applied
             {
@@ -6848,6 +6874,13 @@ mod tests {
                     "add {bad}: File exists"
                 )));
             }
+            if is_exit {
+                let gate = self.state.gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            }
             if is_exit && let Some(ipv4) = *self.state.partial.lock().unwrap() {
                 return Err(ts_host_net::HostNetError::PartialFamily {
                     reason: "one family".into(),
@@ -6856,11 +6889,6 @@ mod tests {
                 });
             }
             if is_exit {
-                let gate = self.state.gate.lock().unwrap().take();
-                if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
-                    let _ = release.recv();
-                }
                 let res = self
                     .state
                     .results
@@ -7073,27 +7101,42 @@ mod tests {
         let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
         let x: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-        *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
-        state
-            .results
-            .lock()
-            .unwrap()
-            .push_back(Err(ts_host_net::HostNetError::Route("refused X".into())));
+        let tun = runtime.tun.as_ref().and_then(WeakActorRef::upgrade);
+        let tun = tun.unwrap();
+        // The host can also take the routes after the caller has gone.
+        for result in [
+            Err(ts_host_net::HostNetError::Route("refused X".into())),
+            Ok(()),
+        ] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
+            state.results.lock().unwrap().push_back(result);
 
-        let rt = runtime.clone();
-        let handle = tokio::spawn(async move { rt.set_exit_node(Some(x)).await });
-        entered_rx.recv().unwrap();
-        handle.abort();
-        drop(handle.await);
-        release_tx.send(()).unwrap();
+            let rt = runtime.clone();
+            let selector = Some(x.clone());
+            let handle = tokio::spawn(async move { rt.set_exit_node(selector).await });
+            entered_rx.recv().unwrap();
+            handle.abort();
+            drop(handle.await);
+            release_tx.send(()).unwrap();
 
-        assert_eq!(
-            runtime.exit_node(),
-            None,
-            "dropping set_exit_node while awaiting must roll back to previous selector"
-        );
+            // The answer to this one comes after the request that was given up.
+            tun.ask(tun_actor::ApplyHostRoutesNow::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                runtime.exit_node(),
+                None,
+                "dropping set_exit_node while awaiting must roll back to previous selector"
+            );
+            assert!(
+                !state
+                    .exit_routes_present
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+        drop(tun);
 
         Arc::try_unwrap(runtime)
             .ok()
@@ -7221,18 +7264,20 @@ mod tests {
             .await;
     }
 
-    /// An update that was queued before the selection applies its routes too. It must not install a
-    /// part of them that the selection then refuses.
+    /// An update that was queued before the selection must not install the routes of an exit node that
+    /// the host can still refuse.
     #[cfg(feature = "tun")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_queued_update_takes_the_first_exit_node_for_new() {
+    async fn a_queued_update_does_not_apply_an_exit_node_that_is_not_selected() {
         let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
         let tun = runtime.tun.as_ref().and_then(WeakActorRef::upgrade);
         let tun = tun.unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         *state.clear_gate.lock().unwrap() = Some((entered_tx, release_rx));
-        tun.tell(tun_actor::ApplyHostRoutesNow).await.unwrap();
+        tun.tell(tun_actor::ApplyHostRoutesNow::default())
+            .await
+            .unwrap();
         entered_rx.recv().unwrap();
         tun.tell(MajorLinkChange).await.unwrap();
 
@@ -7240,15 +7285,14 @@ mod tests {
         let selector: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
         let rt = runtime.clone();
         let select = tokio::spawn(async move { rt.set_exit_node(Some(selector)).await });
-        while runtime.exit_node().is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The selection waits behind the link change.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(runtime.exit_node(), None);
         release_tx.send(()).unwrap();
         let err = select.await.unwrap().unwrap_err();
         assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
         let applies = std::mem::take(&mut *state.new_exit.lock().unwrap());
-        assert!(applies.len() >= 2, "the link change applies too");
-        assert!(!applies.contains(&false), "{applies:?}");
+        assert_eq!(applies, [true], "only the selection asks for exit routes");
         drop(tun);
 
         // The task of the rollback can still hold the runtime's actors for a moment.
@@ -7303,6 +7347,10 @@ mod tests {
         // The host can also put in the IPv6 routes alone. Without IPv4 the switch fails too; without
         // IPv6 it does not.
         for ipv4 in [true, false] {
+            // The refusal counts also when the host still finds the routes of A.
+            state
+                .exit_routes_present
+                .store(ipv4, std::sync::atomic::Ordering::Relaxed);
             *state.partial.lock().unwrap() = Some(ipv4);
             *state.refuse_subnet.lock().unwrap() = None;
             let result = runtime.set_exit_node(Some(b.clone())).await;
@@ -7310,6 +7358,105 @@ mod tests {
             let selected = if ipv4 { &a } else { &b };
             assert_eq!(runtime.exit_node().as_ref(), Some(selected));
         }
+
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// Until the host has the routes, and after it refused them, traffic goes to the exit node that
+    /// was in use. A new network map in between must not change that.
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_switch_never_sends_traffic_to_the_new_exit_node() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let mut db = peer_tracker::PeerDb::default();
+        for id in [1u8, 2] {
+            let mut node = tun_actor::tests::fixture_node();
+            node.id = id.into();
+            node.stable_id = ts_control::StableNodeId(format!("exit{id}"));
+            node.node_key = [id; 32].into();
+            node.expired = false;
+            node.is_wireguard_only = true;
+            node.tailnet_address.ipv4 = format!("100.64.0.{id}/32").parse().unwrap();
+            node.tailnet_address.ipv6 = format!("fd7a:115c:a1e0::{id}/128").parse().unwrap();
+            node.accepted_routes = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+            db.upsert(&node);
+        }
+        let db = Arc::new(db);
+        let id_of = |name: &str| {
+            let mut peers = db.peers().iter();
+            *peers.find(|(_, node)| node.stable_id.0 == name).unwrap().0
+        };
+        let (first, second) = (id_of("exit1"), id_of("exit2"));
+        let publish = || {
+            runtime.env.publish(Arc::new(peer_tracker::PeerState {
+                deletions: Default::default(),
+                upserts: Default::default(),
+                peers: db.clone(),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+                map: None,
+            }))
+        };
+        let exit = async || {
+            let ip = "192.0.2.1".parse().unwrap();
+            let lookup = dataplane::OutboundPeerForIp { ip };
+            runtime.dataplane.ask(lookup).await.unwrap()
+        };
+        let becomes = async |expected| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while exit().await != Some(expected) {
+                    publish().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the dataplane has the exit node");
+        };
+        let selector = |name: &str| {
+            let id = ts_control::StableNodeId(name.to_owned());
+            Some(ts_control::ExitNodeSelector::StableId(id))
+        };
+        runtime.set_exit_node(selector("exit1")).await.unwrap();
+        becomes(first).await;
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        // Every apply is refused, because one for a map can come before that of the switch.
+        *state.partial.lock().unwrap() = Some(true);
+        *state.gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let rt = runtime.clone();
+        let wanted = selector("exit2");
+        let switch = tokio::spawn(async move { rt.set_exit_node(wanted).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // The host is at work on the switch. New maps arrive.
+        for _ in 0..20 {
+            publish().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_ne!(exit().await, Some(second));
+        }
+        assert_eq!(runtime.exit_node(), selector("exit1"));
+        release_tx.send(()).unwrap();
+        let err = switch.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+        for _ in 0..20 {
+            publish().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_ne!(exit().await, Some(second));
+        }
+
+        becomes(first).await;
+
+        // The control: a switch that the host takes reaches the dataplane.
+        *state.partial.lock().unwrap() = None;
+        runtime.set_exit_node(selector("exit2")).await.unwrap();
+        becomes(second).await;
 
         Arc::try_unwrap(runtime)
             .ok()
