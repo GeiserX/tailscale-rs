@@ -483,7 +483,9 @@ impl DnsView {
 
     /// Find the node (peer or self) that owns the IP `ip`: one of the node's two tailnet addresses,
     /// or any further single address that control gave it. A peer comes before self, and the peer
-    /// with the highest ID before others, as in Go (`ipn/ipnlocal/node_backend.go:749-771`).
+    /// with the highest ID before others, as in Go (`ipn/ipnlocal/node_backend.go:749-771`). A peer
+    /// whose key has expired has no tunnel, so it comes after the live ones, as in
+    /// [`peer_at`](crate::src_filter::peer_at).
     fn node_by_ip(&self, ip: IpAddr) -> Option<Node> {
         // The placeholder for a family that a node has no address in.
         if ip.is_unspecified() {
@@ -500,7 +502,7 @@ impl DnsView {
         let peers = peers.into_iter().flat_map(|p| p.peers().values());
         peers
             .filter(has_ip)
-            .max_by_key(|n| n.id)
+            .max_by_key(|n| (!n.expired, n.id))
             .or_else(|| self.self_node.as_ref().filter(has_ip))
             .cloned()
     }
@@ -4191,6 +4193,9 @@ mod tests {
         db.upsert(&node(6, "six", &["fd7a:115c:a1e0::66/128"]));
         db.upsert(&node(5, "five", &["100.64.0.9/32"]));
         db.upsert(&node(10, "ten", &["100.64.0.6/32"]));
+        let mut expired = node(11, "expired", &["100.64.0.6/32", "100.64.1.11/32"]);
+        expired.expired = true;
+        db.upsert(&expired);
         let mut view = view_with_peer();
         view.peers = Some(Arc::new(db));
         view.self_node = Some(node(7, "me", &["100.64.1.7/32", "100.64.1.1/32"]));
@@ -4210,6 +4215,9 @@ mod tests {
             // or not.
             ("100.64.0.6", Some("ten.user.ts.net")),
             ("100.64.0.9", Some("last.user.ts.net")),
+            // An expired peer has the highest ID for `100.64.0.6` above. It keeps what only it has.
+            ("100.64.0.11", Some("expired.user.ts.net")),
+            ("100.64.1.11", Some("expired.user.ts.net")),
             ("100.64.2.0", None),
             ("100.64.2.1", None),
         ] {
