@@ -130,6 +130,8 @@ struct State {
     deltas: bool,
     /// The packet filter, or null to let everything through.
     filter: Value,
+    /// The capabilities of a node that registers, besides the defaults.
+    new_caps: Value,
     /// Why control refuses every login, if it does.
     refusal: String,
     /// Whether it closes every connection.
@@ -325,6 +327,11 @@ impl Control {
         self.inner.change_node(name, |n| n.caps = caps);
     }
 
+    /// Give every node that registers from now on these capabilities besides the defaults.
+    pub fn set_new_caps(&self, caps: Value) {
+        self.inner.lock().new_caps = caps;
+    }
+
     /// Give every node these packet filter rules, or null to let everything through.
     pub fn set_filter(&self, rules: Value) {
         self.inner.change(|s| s.filter = rules);
@@ -387,7 +394,7 @@ impl State {
                 tags: Vec::new(),
                 routes: Vec::new(),
                 jailed: false,
-                caps: Value::Null,
+                caps: self.new_caps.clone(),
                 peerapi_only: false,
             });
     }

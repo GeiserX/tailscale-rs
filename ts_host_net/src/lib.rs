@@ -101,6 +101,13 @@ pub struct HostRoutes {
     pub local_routes: Vec<Ipv4Net>,
     /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
     pub local_routes_v6: Vec<Ipv6Net>,
+    /// The addresses of the Tailscale Services that this node hosts. Only Linux needs them.
+    ///
+    /// The first apply that has a list takes the Tailscale addresses off the interface that are
+    /// neither here nor the node's own: an earlier process can have left them on an interface that
+    /// outlives it. The operator may have put the ones in this list there, so they stay. `None` means
+    /// that they are not known, and then nothing is taken off.
+    pub service_addrs: Option<Vec<IpAddr>>,
     /// Linux firewall rules for this route set. Defaults to off.
     pub netfilter: LinuxNetfilter,
     /// Whether these routes are for an exit node where none was in use before. The apply then
@@ -232,8 +239,8 @@ pub enum HostNetError {
     /// `wgengine/router/osrouter/router_userspace_bsd.go:170-174`).
     #[error("route cleanup failed: {0}")]
     RouteCleanup(String),
-    /// The routes are in place, but the node's own IPv6 address on the interface is not. IPv4 and
-    /// the routes work, and the next apply tries the address again.
+    /// The routes are in place, but the addresses on the interface are not right: one of the node is
+    /// missing, or one of an earlier node is still there. The next apply tries again.
     #[error("setting the interface address failed: {0}")]
     Address(String),
     /// Linux installed the routes but could not configure netfilter. The next apply retries it.
@@ -891,6 +898,7 @@ mod tests {
             lan_routes_v6: vec!["2001:db8:2::/64".parse().unwrap()],
             local_routes: vec!["192.168.1.0/24".parse().unwrap()],
             local_routes_v6: vec!["2001:db8:1::/64".parse().unwrap()],
+            service_addrs: Some(vec!["100.64.0.9".parse().unwrap()]),
         };
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.routed.len(), 1);

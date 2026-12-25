@@ -805,6 +805,7 @@ pub(crate) fn host_routes_from_node(
         lan_routes_v6,
         local_routes,
         local_routes_v6,
+        service_addrs: Some(node.service_addresses()),
     }
 }
 
@@ -833,6 +834,8 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
         lan_routes_v6: Vec::new(),
         local_routes: Vec::new(),
         local_routes_v6: Vec::new(),
+        // Go sends an empty config here, which skips the search for stale addresses.
+        service_addrs: None,
     }
 }
 
