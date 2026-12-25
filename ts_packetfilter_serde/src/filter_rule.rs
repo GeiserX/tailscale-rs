@@ -29,7 +29,31 @@ pub enum FilterRule<'a> {
     /// beside them mean. Go gives up on the whole packet filter then, every named ruleset included,
     /// and lets nothing in (`MatchesFromFilterRules`, `wgengine/filter/tailcfg.go`). A consumer must
     /// do the same: without the bits the other rules may say more than control meant.
+    ///
+    /// The addresses and bits as sent are not kept. It serializes as a rule that has `SrcBits` and
+    /// no addresses, which this crate refuses again.
+    #[serde(serialize_with = "serialize_refused")]
     Refused,
+}
+
+/// The wire form of [`FilterRule::Refused`]. The derived one is `null`, which a reader skips.
+fn serialize_refused<S: serde::Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Refused {
+        #[serde(rename = "SrcIPs")]
+        src_ips: [&'static str; 0],
+        src_bits: [i64; 1],
+        dst_ports: [DstPort; 0],
+    }
+    serde::Serialize::serialize(
+        &Refused {
+            src_ips: [],
+            src_bits: [0],
+            dst_ports: [],
+        },
+        serializer,
+    )
 }
 
 /// Go `tailcfg.FilterRule` as it is on the wire, with the members of both kinds of rule.
@@ -368,6 +392,16 @@ mod test {
         test_roundtrip(
             TEST_EMPTY_DST_PORTS,
             FilterRule::Network(NetworkRule::default()),
+        )
+    }
+
+    /// A refused rule must stay refused when it is written and read again: as `null` a reader would
+    /// skip it and apply the other rules.
+    #[test]
+    fn refused_rule_round_trips() -> BoxResult<()> {
+        test_roundtrip(
+            r#"{ "SrcIPs": [], "SrcBits": [0], "DstPorts": [] }"#,
+            FilterRule::Refused,
         )
     }
 
