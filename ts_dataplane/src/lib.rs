@@ -2396,9 +2396,9 @@ impl DataPlane {
             // sealed first and so hold the lower nonces, where Go would have numbered the priority
             // message first. That is invisible to the peer. A WireGuard receiver accepts an
             // earlier counter after a later one by construction, and the inversion is bounded by
-            // the send queue a session flushes on activation (`MAX_QUEUED_PER_PEER`, 32 packets) —
-            // two orders of magnitude inside the 8128-packet anti-replay window WireGuard
-            // receivers carry (`ts_tunnel`'s `ReplayWindow::WINDOW_SIZE`, wireguard-go parity).
+            // the send queue a session flushes on activation (`MAX_QUEUED_PER_PEER`, 128 packets) —
+            // far inside the 8128-packet anti-replay window WireGuard receivers carry
+            // (`ts_tunnel`'s `ReplayWindow::WINDOW_SIZE`, wireguard-go parity).
             for (peer, mut packets) in priority {
                 let queued = to_peers.entry(peer).or_default();
                 packets.append(queued);

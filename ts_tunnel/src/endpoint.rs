@@ -1,7 +1,6 @@
 use core::time::Duration;
 use std::{
-    cmp::min,
-    collections::{HashMap, VecDeque, vec_deque},
+    collections::{HashMap, VecDeque},
     time::{Instant, SystemTime},
 };
 
@@ -34,7 +33,16 @@ pub use session_state::PeerWireGuardState;
 use session_state::SessionState;
 pub use stats::PeerStats;
 
-const MAX_QUEUED_PER_PEER: usize = 32;
+/// The most packets that wait for one peer's handshake. wireguard-go keeps 128 batches for each peer
+/// (`DefaultQueueStagedSize`, `device/queueconstants_default.go`). This engine has no batches, so it
+/// counts packets, and 128 is what Go holds of packets that come one at a time.
+const MAX_QUEUED_PER_PEER: usize = 128;
+
+/// The most memory that the staged packets of all peers use together, apart from the newest packet of
+/// each peer. wireguard-go has such a limit too (`queueStagedGlobalLimit`, 4096 batches on Android).
+/// It keeps traffic to many peers that do not answer from using up the memory: 16 MiB is about 80 full
+/// queues of 1500-byte packets.
+const MAX_STAGED_BYTES: usize = 16 << 20;
 
 /// If an endpoint hasn't sent any packets to a peer for `KEEPALIVE_TIMEOUT` after receiving a
 /// packet from that peer, it must send an empty keepalive message so that the peer can distinguish
@@ -42,36 +50,56 @@ const MAX_QUEUED_PER_PEER: usize = 32;
 /// See: WireGuard spec, section 6.5
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A bounded packet queue that drops oldest packets when full.
+/// The packets that wait for a peer's handshake. When there are too many, the oldest go first.
+///
+/// Each method that adds or removes packets takes the total of all queues
+/// ([`EndpointState::staged_bytes`]) and keeps it right.
 #[derive(Default)]
-struct Queue(VecDeque<PacketMut>);
+struct Queue {
+    packets: VecDeque<PacketMut>,
+    /// What `packets` count for in the total.
+    bytes: usize,
+}
 
 impl Queue {
-    fn append(&mut self, packets: Vec<PacketMut>) {
-        let new_packets = min(packets.len(), MAX_QUEUED_PER_PEER);
-        let drop_incoming = packets.len() - new_packets;
-        let keep_queued = MAX_QUEUED_PER_PEER - new_packets;
-        let drop_queued = self.0.len().saturating_sub(keep_queued);
-        self.0.drain(..drop_queued);
-        packets
-            .into_iter()
-            .skip(drop_incoming)
-            .for_each(|packet| self.0.push_back(packet));
+    /// The memory that `packet` counts for: its whole buffer, which can be larger than its content,
+    /// and its place in the queue.
+    fn cost(packet: &PacketMut) -> usize {
+        packet.capacity() + size_of::<PacketMut>()
     }
-}
 
-impl From<Queue> for Vec<PacketMut> {
-    fn from(queue: Queue) -> Self {
-        queue.0.into()
+    /// Add `packets`, then drop the oldest while there are too many here or in `total`.
+    ///
+    /// wireguard-go also drops from the peer that just added packets (`Peer.StagePackets`). Unlike
+    /// Go, the newest packet always stays. Otherwise peers that do not answer could fill the total
+    /// and keep all other peers from staging the packet that confirms their session.
+    fn append(&mut self, packets: Vec<PacketMut>, total: &mut usize) {
+        for packet in packets {
+            let cost = Self::cost(&packet);
+            self.bytes += cost;
+            *total += cost;
+            self.packets.push_back(packet);
+            while self.packets.len() > MAX_QUEUED_PER_PEER
+                || (*total > MAX_STAGED_BYTES && self.packets.len() > 1)
+            {
+                let Some(oldest) = self.packets.pop_front() else {
+                    break;
+                };
+                let cost = Self::cost(&oldest);
+                self.bytes -= cost;
+                *total -= cost;
+            }
+        }
     }
-}
 
-impl IntoIterator for Queue {
-    type Item = PacketMut;
-    type IntoIter = vec_deque::IntoIter<PacketMut>;
+    /// Take all packets out, oldest first.
+    fn take(&mut self, total: &mut usize) -> Vec<PacketMut> {
+        *total -= core::mem::take(&mut self.bytes);
+        core::mem::take(&mut self.packets).into()
+    }
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty()
     }
 }
 
@@ -252,7 +280,7 @@ impl Peer {
     fn zero_key_material(&mut self, endpoint: &mut EndpointState) {
         self.keypairs.clear(&mut endpoint.ids);
         self.abandon_initiation(&mut endpoint.ids);
-        self.staged = Queue::default();
+        self.staged.take(&mut endpoint.staged_bytes);
         for kind in TimerKind::ALL {
             if kind != TimerKind::PersistentKeepalive {
                 self.timers.cancel(kind);
@@ -356,10 +384,10 @@ impl Peer {
             // wireguard-go stages every packet and `SendStagedPackets` sends the whole queue on
             // `current`. Staged packets go first; there are none unless `current` was installed
             // without being able to send.
-            let mut packets = if self.staged.0.is_empty() {
+            let mut packets = if self.staged.is_empty() {
                 packets
             } else {
-                let mut staged = Vec::from(core::mem::take(&mut self.staged));
+                let mut staged = self.staged.take(&mut endpoint.staged_bytes);
                 staged.extend(packets);
                 staged
             };
@@ -379,7 +407,7 @@ impl Peer {
             // Send expiry (wireguard-go `SendStagedPackets`, `device/send.go:573-578`): keep the
             // packets staged and start a handshake below. The keypairs stay: only those that can
             // no longer receive are retired.
-            self.staged.append(packets);
+            self.staged.append(packets, &mut endpoint.staged_bytes);
             self.keypairs.retire_expired(&mut endpoint.ids, now);
         }
 
@@ -402,12 +430,12 @@ impl Peer {
         now: Instant,
         out: &mut impl QueueToPeer,
     ) -> bool {
-        if self.staged.0.is_empty() {
+        if self.staged.is_empty() {
             return false;
         }
         match self.keypairs.sendable(now) {
             Some(current) => {
-                let mut packets = Vec::from(core::mem::take(&mut self.staged));
+                let mut packets = self.staged.take(&mut endpoint.staged_bytes);
                 let data_sent = packets.iter().any(|packet| !packet.as_ref().is_empty());
                 current.send.encrypt(&mut packets);
                 self.cancel_keepalive();
@@ -598,8 +626,9 @@ impl Peer {
 
         // Upon completing a handshake, the initiator must send at least one packet to confirm the
         // session: the staged packets, or an empty keepalive if there are none (Go `SendKeepalive`).
-        if self.staged.0.is_empty() {
-            self.staged.append(vec![PacketMut::new(0)]);
+        if self.staged.is_empty() {
+            self.staged
+                .append(vec![PacketMut::new(0)], &mut endpoint.staged_bytes);
         }
         let data_sent = self.send_staged(endpoint, now, out);
         // A fresh send session is live: start the persistent-keepalive clock so an idle tunnel keeps
@@ -853,7 +882,7 @@ impl Peer {
             // session (`send_keepalive`). Go's `sendKeepalive.Del()` leaves `needAnotherKeepalive`
             // set; dropping it is our rule.
             self.cancel_keepalive();
-            self.staged = Queue::default();
+            self.staged.take(&mut endpoint.staged_bytes);
             self.keypairs
                 .retire_expired(&mut endpoint.ids, Instant::now());
             self.handshake_attempts = 0;
@@ -898,8 +927,9 @@ impl Peer {
             self.queue_one(out, packet);
             return true;
         }
-        if self.staged.0.is_empty() {
-            self.staged.append(vec![PacketMut::new(0)]);
+        if self.staged.is_empty() {
+            self.staged
+                .append(vec![PacketMut::new(0)], &mut endpoint.staged_bytes);
         }
         // `current` could not send a moment ago, and only a completed handshake makes it send
         // again, so this sends no data: it starts the handshake, or finds one in flight. Nothing
@@ -926,7 +956,7 @@ impl Peer {
     fn shutdown(&mut self, endpoint: &mut EndpointState) {
         self.keypairs.clear(&mut endpoint.ids);
         self.abandon_initiation(&mut endpoint.ids);
-        self.staged = Queue::default();
+        self.staged.take(&mut endpoint.staged_bytes);
 
         // Stop every timer for a removed peer, so its events leave the scheduler. Mirrors Go
         // `timersStop` on peer removal. An event already taken out for dispatch is refused by the
@@ -1008,7 +1038,7 @@ impl Peer {
             // be secret. wireguard-go sends nothing either (`CreateMessageInitiation`). The staged
             // packets could never go out, so they are dropped, and no timer retries.
             endpoint.ids.remove_session(session_id);
-            self.staged = Queue::default();
+            self.staged.take(&mut endpoint.staged_bytes);
             tracing::warn!(peer_id = ?self.id, "the peer's node key is invalid; sending no handshake");
             return;
         };
@@ -1061,6 +1091,8 @@ struct EndpointState {
     /// whether an initiation has to carry a valid `mac2`.
     load: HandshakeLoad,
     ids: IdMap,
+    /// The memory all staged packets use ([`MAX_STAGED_BYTES`]).
+    staged_bytes: usize,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
     /// Hears each change of a peer's session state, if set.
@@ -1075,6 +1107,7 @@ impl Endpoint {
                 identity: Identity::new(my_key),
                 load: Default::default(),
                 ids: Default::default(),
+                staged_bytes: 0,
                 timestamps: Default::default(),
                 scheduler: Default::default(),
                 session_state_hook: None,
@@ -1549,7 +1582,8 @@ impl Endpoint {
 
     /// The slot/index invariant (see [`keypairs::Keypairs`]): the session ids mapped to each peer are
     /// exactly its pending initiation's id and the receive ids of its keypair slots, all distinct,
-    /// and no peer holds both a `previous` and a `next` keypair.
+    /// and no peer holds both a `previous` and a `next` keypair. Also, the total of the staged packets
+    /// is what the queues hold.
     #[cfg(test)]
     fn assert_slot_index_invariant(&self) {
         let mut owned = HashMap::new();
@@ -1567,6 +1601,13 @@ impl Endpoint {
             owned, self.state.ids.sessions,
             "slots and session index differ"
         );
+        let queues = self.peers.values().map(|peer| &peer.staged);
+        let staged = |queue: &Queue| queue.packets.iter().map(Queue::cost).sum::<usize>();
+        assert_eq!(
+            queues.clone().map(staged).sum::<usize>(),
+            self.state.staged_bytes
+        );
+        assert!(queues.clone().all(|queue| queue.bytes == staged(queue)));
     }
 }
 
@@ -1979,6 +2020,60 @@ mod tests {
         );
     }
 
+    /// wireguard-go holds 128 batches of packets for a peer while its handshake runs. Here 128 packets
+    /// wait, the oldest are dropped first, and all that wait arrive in order after the handshake.
+    #[test]
+    fn a_burst_before_the_handshake_is_delivered_after_it() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        let packet = |i: u32| PacketMut::from(&[i.to_be_bytes(); 4].concat()[..]);
+
+        let mut init = a_ep.send([(a_peer, (0..100).map(packet).collect())]);
+        a_ep.send([(a_peer, (100..130).map(packet).collect())]);
+        let mut response = b_ep.recv(init.to_peers.remove(&a_peer).unwrap());
+        let data = a_ep.recv(response.to_peers.remove(&b_peer).unwrap());
+        assert_eq!(a_ep.state.staged_bytes, 0);
+        let received = b_ep.recv(data.to_peers[&a_peer].clone());
+        let want: Vec<_> = (2..130).map(packet).collect();
+        assert_eq!(received.to_local[&b_peer], want);
+    }
+
+    /// Traffic to many peers that do not answer stays within the total, and each peer still keeps its
+    /// newest packet. Removing the peers gives the memory back.
+    #[test]
+    fn staged_packets_of_all_peers_are_bounded_together() {
+        const PEERS: u32 = 300;
+        let mut ep = Endpoint::new(NodeKeyPair::new());
+        for id in (0..PEERS).map(PeerId) {
+            let config = PeerConfig {
+                key: NodeKeyPair::new().public,
+                psk: [0; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            };
+            ep.upsert_peer(id, config);
+        }
+        let last = PacketMut::from(&[7; 1280][..]);
+        for id in (0..PEERS).map(PeerId) {
+            let mut packets = vec![PacketMut::new(1280); 199];
+            packets.push(last.clone());
+            ep.send([(id, packets)]);
+        }
+        let one_each = PEERS as usize * Queue::cost(&last);
+        assert!(ep.state.staged_bytes > MAX_STAGED_BYTES / 2);
+        assert!(ep.state.staged_bytes <= MAX_STAGED_BYTES + one_each);
+        for id in (0..PEERS).map(PeerId) {
+            let staged = &ep.peers[&id].staged.packets;
+            assert!(staged.len() <= MAX_QUEUED_PER_PEER);
+            assert_eq!(staged.back(), Some(&last));
+        }
+        for id in (0..PEERS).map(PeerId) {
+            ep.remove_peer(id);
+        }
+        assert_eq!(ep.state.staged_bytes, 0);
+    }
+
     /// A peer whose static key is of small order gets no handshake, now or later, and leaves
     /// nothing behind: no session id, no staged packet and no armed timer.
     #[test]
@@ -1997,7 +2092,7 @@ mod tests {
             assert_eq!(sent, SendResult::default());
         }
         assert_eq!(ep.session_id_count(), 0);
-        assert!(ep.peers[&peer].staged.0.is_empty());
+        assert!(ep.peers[&peer].staged.packets.is_empty());
         assert!(ep.next_event().is_none());
     }
 
@@ -2352,7 +2447,7 @@ mod tests {
                 .to_peers
                 .is_empty()
         );
-        assert!(!a.peers[&id].keypairs.has_current() && a.peers[&id].staged.0.is_empty());
+        assert!(!a.peers[&id].keypairs.has_current() && a.peers[&id].staged.packets.is_empty());
     }
 
     #[test]
@@ -2391,7 +2486,7 @@ mod tests {
             },
         );
         send_test_data(&mut ep, id, b"belongs to old identity");
-        assert_eq!(ep.peers[&id].staged.0.len(), 1);
+        assert_eq!(ep.peers[&id].staged.packets.len(), 1);
         ep.upsert_peer(
             id,
             PeerConfig {
@@ -2401,7 +2496,7 @@ mod tests {
                 hybrid: false,
             },
         );
-        assert!(ep.peers[&id].staged.0.is_empty());
+        assert!(ep.peers[&id].staged.packets.is_empty());
         assert!(ep.state.ids.sessions.is_empty());
         assert!(ep.next_event().is_none());
     }
