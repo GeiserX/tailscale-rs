@@ -24,6 +24,7 @@ use crate::{
 mod key_change;
 mod keypairs;
 mod session_state;
+mod source;
 mod stats;
 
 use key_change::Identity;
@@ -31,6 +32,7 @@ pub use key_change::KeyChanged;
 use keypairs::Keypairs;
 use session_state::SessionState;
 pub use session_state::{PeerSessionInfo, PeerWireGuardState};
+pub use source::Source;
 pub use stats::PeerStats;
 
 /// The most packets that wait for one peer's handshake. wireguard-go keeps 128 batches for each peer
@@ -1297,22 +1299,21 @@ impl Endpoint {
         self.recv_from(None, packets)
     }
 
-    /// Receive packets that the underlay attributed to peer `from`.
+    /// Receive packets that came to this node from `from`.
     ///
-    /// The attribution is what makes the WireGuard cookie mechanism (whitepaper §5.4.7) work here.
+    /// The source is what makes the WireGuard cookie mechanism (whitepaper §5.4.7) work here.
     /// A responder under load answers a handshake initiation that carries no valid `mac2` with a
-    /// cookie reply *instead of* doing the initiation's X25519 work, and the reply has to go back
-    /// to wherever the initiation came from — wireguard-go sends it to the datagram's source
-    /// address (`device.SendHandshakeCookie`). This engine is sans-io and never sees a source
-    /// address; the underlay hands it packets already attributed to a peer, so that peer is both
-    /// the return path for the reply and the cookie's binding material.
+    /// cookie reply *instead of* doing the initiation's X25519 work. The reply has to go back the way
+    /// that the initiation came ([`RecvResult::cookie_replies`]), and the cookie in it is good only for
+    /// initiations that come that way ([`Path`](ts_transport::Path)), as in wireguard-go, which binds
+    /// it to the source address.
     ///
     /// Passing `None` (what [`Endpoint::recv`] does) disables cookie issuance for the batch: with
     /// no return path there is nothing to challenge with, so demanding a `mac2` we can never issue
     /// would only deny service to ourselves. Everything else behaves identically.
     pub fn recv_from(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<Source>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
         self.recv_from_at(from, packets, Instant::now())
@@ -1323,7 +1324,7 @@ impl Endpoint {
     /// per-peer initiation rate. Tests pass a controlled time.
     fn recv_from_at(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<Source>,
         packets: impl IntoIterator<Item = PacketMut>,
         now: Instant,
     ) -> RecvResult {
@@ -1442,7 +1443,7 @@ impl Endpoint {
 
     fn process_one_handshake(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<Source>,
         packet: PacketMut,
         now: Instant,
         out: &mut RecvResult,
@@ -1471,12 +1472,12 @@ impl Endpoint {
         let identity = &mut self.state.identity;
 
         // Under load an initiation must prove return routability: it has to carry a `mac2`
-        // derived from a cookie we issued to this same underlay peer. Anything else is answered
+        // derived from a cookie we issued for this same way to us. Anything else is answered
         // with a cookie reply and costs us one Blake2s plus one XChaCha20-Poly1305 seal, not the
         // two X25519 operations the initiation is asking for. A flood with a forged origin never
         // sees the reply, so it never gets past this point.
         if under_load && let Some(from) = from {
-            let binding = cookie_binding(from);
+            let binding = from.cookie_binding();
             if !identity.cookies.check_mac2(init.as_bytes(), &binding, now) {
                 Self::send_cookie_reply(&mut identity.cookies, from, init, &binding, now, out);
                 return;
@@ -1522,7 +1523,7 @@ impl Endpoint {
     /// the exact initiation it answers, so it is useless to anyone who did not send that packet.
     fn send_cookie_reply(
         cookies: &mut CookieGenerator,
-        from: PeerId,
+        from: Source,
         init: Initiation<'_>,
         binding: &[u8],
         now: Instant,
@@ -1537,8 +1538,11 @@ impl Endpoint {
         let mut pkt = PacketMut::new(size_of::<CookieReply>());
         // Allocated with exactly the message's size directly above.
         reply.write_to(pkt.as_mut()).unwrap();
-        tracing::debug!(peer_id = ?from, "under load: answering a handshake initiation with a cookie");
-        out.queue_to_peer(from).push(pkt);
+        tracing::debug!(
+            ?from,
+            "under load: answering a handshake initiation with a cookie"
+        );
+        out.cookie_replies.push((from, pkt));
     }
 
     /// Dispatch time-based events that are due to occur at or before the given instant.
@@ -1679,6 +1683,11 @@ pub struct RecvResult {
     pub to_local: HashMap<PeerId, Vec<PacketMut>>,
     /// Packets to be sent to remote peers.
     pub to_peers: HashMap<PeerId, Vec<PacketMut>>,
+    /// Cookie replies, each with the source of the message that it answers.
+    ///
+    /// Send each one back on exactly that way, and drop it if the way is gone. Only a sender that
+    /// receives there may learn the cookie, and the best way to the peer can be another one.
+    pub cookie_replies: Vec<(Source, PacketMut)>,
     /// Peers whose WireGuard keypair became current for forward transmission while processing this
     /// batch — the moment wireguard-go calls `peer.SendPriorityMessage()` (`device/receive.go`).
     ///
@@ -2024,19 +2033,6 @@ impl HandshakeLoad {
     }
 }
 
-/// The cookie's return-routability binding for a peer (the `src` argument of wireguard-go's
-/// `CookieChecker.CreateReply`/`CheckMAC2`).
-///
-/// Go binds the cookie to the datagram's source address so that a cookie issued to one origin is
-/// worthless from another. The equivalent here is the underlay peer the datagram was attributed
-/// to, because that — not a source address — is where this engine sends the reply, and it is the
-/// underlay (magicsock's source-address-to-peer map, or a DERP frame's authenticated sender key)
-/// that decides the attribution. The property that matters is preserved: an origin that cannot
-/// receive the reply cannot compute the `mac2` we will demand.
-fn cookie_binding(peer: PeerId) -> [u8; 4] {
-    peer.0.to_le_bytes()
-}
-
 /// wireguard-go a8c4fbf2 `MaxTimerHandshakes` (90s / 5s, `device/constants.go:18-20`).
 /// The retry counter starts at zero and the timer retries while it is at or below this
 /// threshold (`device/timers.go:87-115`), for one initial send and 19 retransmits.
@@ -2060,6 +2056,7 @@ mod key_change_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Path;
     use crate::{config::PeerConfig, time::TAI64N};
 
     /// The transport send path zero-pads each payload up to a 16-byte boundary before sealing
@@ -3503,6 +3500,12 @@ mod tests {
         map.get(&peer).expect(what).clone()
     }
 
+    /// `peer` over a DERP region.
+    pub(super) fn derp(peer: PeerId) -> Option<Source> {
+        let path = Path::Authenticated(crate::UnderlayTransportId(1));
+        Some(Source { peer, path })
+    }
+
     /// A handshake initiation with a zero `mac1`, which costs no key exchange.
     fn junk_initiation(sender_id: u32) -> PacketMut {
         let init = crate::messages::HandshakeInitiation {
@@ -3586,21 +3589,15 @@ mod tests {
 
         // Flood B. None of these decrypts, so B drops them, until the last one puts it under load
         // and gets a cookie.
-        let flooded = b_ep.recv_from(Some(b_peer), flood(&b_static.public));
+        let flooded = b_ep.recv_from(derp(b_peer), flood(&b_static.public));
         assert!(flooded.to_local.is_empty());
-        assert_eq!(flooded.to_peers[&b_peer].len(), 1);
+        assert_eq!(flooded.cookie_replies.len(), 1);
 
         // A's real initiation now gets challenged rather than answered.
-        let challenged = b_ep.recv_from(Some(b_peer), init);
-        let reply = only_to_peer(&challenged.to_peers, b_peer, "B's cookie reply");
-        assert_eq!(reply.len(), 1, "exactly one cookie reply");
-        assert!(
-            matches!(
-                Message::try_from(reply[0].as_ref()),
-                Ok(Message::CookieReply(_))
-            ),
-            "under load B must answer an initiation with no valid mac2 with a cookie reply"
-        );
+        let challenged = b_ep.recv_from(derp(b_peer), init);
+        let reply = challenge(&challenged, derp(b_peer).unwrap())
+            .expect("a cookie reply for an initiation with no valid mac2");
+        let reply = vec![reply.clone()];
 
         // A opens the cookie and retransmits when the rekey timer fires.
         a_ep.recv(reply);
@@ -3621,7 +3618,7 @@ mod tests {
         );
 
         // B accepts the answered retransmit and completes the handshake.
-        let responded = b_ep.recv_from(Some(b_peer), retransmit);
+        let responded = b_ep.recv_from(derp(b_peer), retransmit);
         let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
         assert!(
             matches!(
@@ -3638,6 +3635,157 @@ mod tests {
         );
     }
 
+    /// Put `ep` under load at `now`.
+    fn put_under_load(ep: &mut Endpoint, now: Instant) {
+        let flood = flood(&ep.my_key().public);
+        ep.recv_from_at(None, flood, now);
+        assert!(ep.state.load.under_load(now));
+    }
+
+    /// The cookie reply in `out`, if it holds one cookie reply for `source` and nothing else.
+    fn challenge(out: &RecvResult, source: Source) -> Option<&PacketMut> {
+        match out.cookie_replies.as_slice() {
+            [(to, reply)] if *to == source && out.to_peers.is_empty() => matches!(
+                Message::try_from(reply.as_ref()),
+                Ok(Message::CookieReply(_))
+            )
+            .then_some(reply),
+            _ => None,
+        }
+    }
+
+    /// Someone who sends initiations and uses the cookies that it sees.
+    struct Sender {
+        key: NodeKeyPair,
+        to: NodeKeyPair,
+        macs: MACSender,
+        clock: SystemTime,
+    }
+
+    impl Sender {
+        fn new(key: &NodeKeyPair, to: &NodeKeyPair) -> Self {
+            Self {
+                key: key.clone(),
+                to: to.clone(),
+                macs: MACSender::new(&to.public),
+                clock: SystemTime::now(),
+            }
+        }
+
+        /// A new initiation, with a `mac2` if there is a cookie, and its `mac1`.
+        fn initiation(&mut self) -> (PacketMut, crate::macs::Mac) {
+            // The timestamps are coarse, so step by a whole second.
+            self.clock += Duration::from_secs(1);
+            let stamp = TAI64N::from(self.clock);
+            let mut init = signed_initiation(&self.key, &self.to, SessionId::from(1), stamp);
+            let mac1 = self.macs.write_macs(init.as_mut());
+            (init, mac1)
+        }
+
+        /// What `ep` does with a new initiation from `source`. The cookie is not kept.
+        fn send(&mut self, ep: &mut Endpoint, source: Source, now: Instant) -> RecvResult {
+            ep.recv_from_at(Some(source), [self.initiation().0], now)
+        }
+
+        /// Get a cookie for `source` and keep it.
+        fn get_cookie(&mut self, ep: &mut Endpoint, source: Source, now: Instant) {
+            self.macs = MACSender::new(&self.to.public);
+            let (init, mac1) = self.initiation();
+            let out = ep.recv_from_at(Some(source), [init], now);
+            let reply = challenge(&out, source).expect("a cookie reply");
+            let Ok(Message::CookieReply(cookie)) = Message::try_from(reply.as_ref()) else {
+                unreachable!()
+            };
+            self.macs.receive_cookie(cookie, &mac1);
+        }
+    }
+
+    fn direct(peer: PeerId, addr: &str) -> Source {
+        let path = Path::Direct(addr.parse().unwrap());
+        Source { peer, path }
+    }
+
+    fn relayed(peer: PeerId, relay: &str, vni: u32) -> Source {
+        let relay = relay.parse().unwrap();
+        let path = Path::PeerRelay { relay, vni };
+        Source { peer, path }
+    }
+
+    fn over_region(peer: PeerId, region: u32) -> Source {
+        let path = Path::Authenticated(crate::UnderlayTransportId(region));
+        Source { peer, path }
+    }
+
+    /// A cookie is good only for the way to us that it was asked on. On any other one, also of the
+    /// same peer, its owner gets a new challenge.
+    #[test]
+    fn a_cookie_of_one_source_is_refused_from_another() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (_, mut b_ep) = peered_endpoints(&a_static, &b_static, PeerId(1), PeerId(2));
+        let now = Instant::now();
+        put_under_load(&mut b_ep, now);
+        let peer = PeerId(2);
+        let sources = [
+            direct(peer, "192.0.2.1:1000"),
+            direct(peer, "192.0.2.1:1001"),
+            direct(peer, "192.0.2.2:1000"),
+            direct(peer, "[2001:db8::1]:1000"),
+            direct(peer, "[fe80::1%1]:1000"),
+            direct(peer, "[fe80::1%2]:1000"),
+            relayed(peer, "192.0.2.1:1000", 0),
+            relayed(peer, "192.0.2.1:1000", 1),
+            relayed(peer, "192.0.2.1:1000", 2),
+            relayed(peer, "192.0.2.1:1001", 1),
+            over_region(peer, 1),
+            over_region(peer, 2),
+            over_region(PeerId(3), 1),
+        ];
+        let mut sender = Sender::new(&NodeKeyPair::new(), &b_static);
+        for asked in sources {
+            sender.get_cookie(&mut b_ep, asked, now);
+            for used in sources {
+                let out = sender.send(&mut b_ep, used, now);
+                let refused = challenge(&out, used).is_some();
+                assert_eq!(refused, asked != used, "from {asked:?} used on {used:?}");
+            }
+        }
+        // An IPv4 address is the same source in its IPv6 form.
+        sender.get_cookie(&mut b_ep, sources[0], now);
+        let out = sender.send(&mut b_ep, direct(peer, "[::ffff:192.0.2.1]:1000"), now);
+        assert!(out.cookie_replies.is_empty());
+    }
+
+    /// A peer that changes its way to us while we are under load gets a new cookie there, and then
+    /// its session.
+    #[test]
+    fn a_peer_can_roam_while_the_receiver_is_under_load() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let ways = [
+            over_region(b_peer, 1),
+            direct(b_peer, "192.0.2.1:1000"),
+            relayed(b_peer, "192.0.2.9:7777", 4),
+            direct(b_peer, "192.0.2.1:2000"),
+        ];
+        for (old, new) in ways.into_iter().tuple_combinations() {
+            let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+            let now = Instant::now();
+            put_under_load(&mut b_ep, now);
+            let mut send = first_initiation(&mut a_ep, a_peer);
+            for (i, source) in [old, new].into_iter().enumerate() {
+                let out = b_ep.recv_from_at(Some(source), send, now);
+                let reply = challenge(&out, source).expect("a cookie reply for this source");
+                a_ep.recv([reply.clone()]);
+                let at = Instant::now() + REKEY_TIMEOUT * 2 * (i as u32 + 1);
+                let retry = a_ep.dispatch_events(at);
+                send = only_to_peer(&retry.to_peers, a_peer, "A's retry");
+            }
+            let answer = b_ep.recv_from_at(Some(new), send, now);
+            let answer = only_to_peer(&answer.to_peers, b_peer, "B's response");
+            assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
+        }
+    }
+
     /// The mitigation is inert on a normally-loaded node: no cookie is issued, no extra round trip
     /// is imposed, and a peer's very first initiation is answered directly. This is the ordinary
     /// path against real Tailscale / wireguard-go peers, so it must stay byte-for-byte what it was.
@@ -3648,7 +3796,7 @@ mod tests {
         let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
 
         let init = first_initiation(&mut a_ep, a_peer);
-        let responded = b_ep.recv_from(Some(b_peer), init);
+        let responded = b_ep.recv_from(derp(b_peer), init);
         let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
         assert_eq!(response.len(), 1, "exactly one reply");
         assert!(
@@ -3674,6 +3822,7 @@ mod tests {
         assert!(b_ep.state.load.under_load(Instant::now()));
 
         let responded = b_ep.recv(init);
+        assert!(responded.cookie_replies.is_empty());
         let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
         assert!(
             matches!(
@@ -3798,10 +3947,10 @@ mod tests {
         let (a_peer, b_peer) = (PeerId(1), PeerId(2));
         let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
         let junk = (0..UNDER_LOAD_INITIATIONS * 20).map(junk_initiation);
-        assert!(b_ep.recv_from(Some(b_peer), junk).to_peers.is_empty());
+        assert!(b_ep.recv_from(derp(b_peer), junk).to_peers.is_empty());
         assert!(!b_ep.state.load.under_load(Instant::now()));
 
-        let answer = b_ep.recv_from(Some(b_peer), first_initiation(&mut a_ep, a_peer));
+        let answer = b_ep.recv_from(derp(b_peer), first_initiation(&mut a_ep, a_peer));
         let answer = only_to_peer(&answer.to_peers, b_peer, "B's handshake response");
         assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
     }
@@ -4627,13 +4776,11 @@ mod tests {
         let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
         let init = first_initiation(&mut a_ep, a_peer);
         let flood = flood(&b_ep.my_key().public);
-        b_ep.recv_from(Some(b_peer), flood);
-        let reply = to(&mut b_ep.recv_from(Some(b_peer), init).to_peers, b_peer);
-        assert!(matches!(
-            Message::try_from(reply[0].as_ref()),
-            Ok(Message::CookieReply(_))
-        ));
-        a_ep.recv(reply);
+        b_ep.recv_from(derp(b_peer), flood);
+        let out = b_ep.recv_from(derp(b_peer), init);
+        a_ep.recv([challenge(&out, derp(b_peer).unwrap())
+            .expect("a cookie reply")
+            .clone()]);
         let retry = to(
             &mut a_ep
                 .dispatch_events(Instant::now() + REKEY_TIMEOUT * 2)
@@ -4642,7 +4789,7 @@ mod tests {
         );
         assert_eq!(wire(&retry), [(1348, true)]);
         assert_ne!(retry[0].as_ref()[1332..], [0; 16], "mac2 from the cookie");
-        let resp = to(&mut b_ep.recv_from(Some(b_peer), retry).to_peers, b_peer);
+        let resp = to(&mut b_ep.recv_from(derp(b_peer), retry).to_peers, b_peer);
         assert_eq!(wire(&resp), [(1196, true)]);
         assert_eq!(a_ep.recv(resp).sessions_established, [a_peer]);
     }
@@ -5028,7 +5175,7 @@ mod tests {
         tracing::subscriber::with_default(trace.clone(), || {
             tracing::callsite::rebuild_interest_cache();
             for (what, runt) in &runts {
-                for from in [Some(b_peer), None] {
+                for from in [derp(b_peer), None] {
                     let out = b.recv_from(from, [PacketMut::from(runt.as_slice())]);
                     assert!(
                         out.to_local.is_empty()
@@ -5041,7 +5188,7 @@ mod tests {
             }
             // The whole set in one batch, as a GSO-coalesced read delivers it.
             let out = b.recv_from(
-                Some(b_peer),
+                derp(b_peer),
                 runts
                     .iter()
                     .map(|(_, runt)| PacketMut::from(runt.as_slice())),
@@ -5065,7 +5212,7 @@ mod tests {
                 vec![PacketMut::from(&[0x07u8][..])],
             ]
             .concat();
-            let mut out = b.recv_from(Some(b_peer), mixed);
+            let mut out = b.recv_from(derp(b_peer), mixed);
             assert_eq!(
                 out.to_local.remove(&b_peer),
                 Some(vec![pad16(b"first"), pad16(b"second")]),
@@ -5085,7 +5232,7 @@ mod tests {
             assert_eq!(keepalive.len(), 1);
             assert_eq!(keepalive[0].len(), GO_MIN_MESSAGE_SIZE);
             assert_eq!(
-                b.recv_from(Some(b_peer), keepalive)
+                b.recv_from(derp(b_peer), keepalive)
                     .to_local
                     .remove(&b_peer),
                 Some(vec![PacketMut::from(&[][..])]),

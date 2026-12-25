@@ -85,6 +85,29 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
   update it to treat the 16 bytes as network-order octets.
 
+### Where a datagram came from
+
+These changes matter only if you use the packet engine without `Device`.
+
+- `ts_tunnel::Endpoint::recv_from` takes a `Source` instead of a `PeerId`. `source.peer` is the peer as
+  before. `source.path` is the way the datagram came: `Path::Direct` with the UDP source address,
+  `Path::PeerRelay` with the address of the relay and its virtual network identifier, or
+  `Path::Authenticated` for a transport that authenticates the peer, as DERP does.
+- `ts_tunnel::RecvResult` has the new field `cookie_replies`. Cookie replies are no longer in `to_peers`.
+  Send each one back to its `Source`, and nowhere else. If that way is gone, drop it.
+- `ts_dataplane::DataPlane::process_inbound_from` takes the peer and the `Path` together.
+  `InboundResult` has the new field `cookie_replies`, with the peer, the `Path` and the packet.
+- `new_underlay_transport` and `new_drop_oldest_underlay_transport` of the async `DataPlane` return an
+  `UnderlaySender`. Its `send` is for a transport that authenticates the peer. Any other transport must
+  use `send_with_path`.
+- The async `DataPlane` sends a cookie reply for `Path::Authenticated` to that transport. It gives the
+  others to the queue that you set with the new `install_cookie_reply_sink`, and drops them if there is
+  none. Take them from there and send them with the new `ts_magicsock::MagicSock::send_on_path`.
+- `ts_transport::UnderlayTransport` has the new method `recv_with_path`. Implement it if your transport
+  finds the peer by the source address. The default says that the transport authenticates the peer.
+- `ts_magicsock::ReceivedData` has the new field `relay_vni`. Set it to `None` where you build the struct
+  for data that did not come through a peer relay.
+
 ### Protocol of a WireGuard session
 
 - `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a

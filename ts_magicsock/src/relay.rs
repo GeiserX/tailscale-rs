@@ -1082,9 +1082,10 @@ impl RelayPaths {
     /// that port too. Drop the differing source and a path that is confirmed and live carries
     /// nothing inbound.
     ///
-    /// Nothing is ever *sent* to it, so a wrong entry cannot aim a datagram anywhere: it decides
-    /// only which peer an inbound Geneve datagram is offered to, and that datagram still has to
-    /// satisfy WireGuard's own crypto afterwards. And a source only reaches here on a pong this
+    /// It is never a path to the peer: it decides which peer an inbound Geneve datagram is offered to,
+    /// and that datagram still has to satisfy WireGuard's own crypto afterwards. Only a cookie reply
+    /// to such a datagram is sent to it, and only if its address is one that this node may send to
+    /// ([`MagicSock::send_on_path`](crate::MagicSock::send_on_path)). And a source only reaches here on a pong this
     /// endpoint accepted: while the handshake was outstanding, from the address that challenged us
     /// (see [`RelayPath::accepts_pong_from`]); afterwards, on a refresh pong sealed by the peer
     /// carrying a transaction id from a ping this node sent to an already-sanitized address. An

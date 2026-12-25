@@ -11,7 +11,7 @@ use ts_overlay_router as or;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 use ts_tunnel::{Endpoint, NodeKeyPair};
 use ts_underlay_router as ur;
 
@@ -2157,13 +2157,11 @@ impl DataPlane {
 
     /// Processes packets an underlay transport received and attributed to peer `from`.
     ///
-    /// The attribution is what lets the WireGuard layer answer a handshake initiation with a
-    /// cookie while it is under load: the reply has to go back where the initiation came from, and
-    /// in this stack that origin is a peer, not a source address. See
-    /// [`ts_tunnel::Endpoint::recv_from`].
+    /// The peer and the [`Path`] are what lets the WireGuard layer answer a handshake initiation with
+    /// a cookie while it is under load. See [`ts_tunnel::Endpoint::recv_from`].
     pub fn process_inbound_from(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<(PeerId, Path)>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
         self.process_inbound_reporting(from, packets, false).0
@@ -2189,17 +2187,22 @@ impl DataPlane {
     /// unattributed path needs them, so the hot path allocates nothing for it).
     fn process_inbound_reporting(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<(PeerId, Path)>,
         packets: impl IntoIterator<Item = PacketMut>,
         report: bool,
     ) -> (InboundResult, Vec<PeerId>) {
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
+            cookie_replies,
             sessions_established,
-        } = self
-            .wireguard
-            .recv_from(from.map(|p| ts_tunnel::PeerId(p.0)), packets);
+        } = self.wireguard.recv_from(
+            from.map(|(peer, path)| ts_tunnel::Source {
+                peer: ts_tunnel::PeerId(peer.0),
+                path,
+            }),
+            packets,
+        );
 
         let mut authenticated = Vec::new();
         if report {
@@ -2413,6 +2416,10 @@ impl DataPlane {
         let to_local = self.or_in.route(to_local.into_iter().flatten());
         // Echoed retries: a hybrid response to a retried initiation carries the retry bit.
         let to_peers = self.route_mirroring_retries(to_peers);
+        let cookie_replies = cookie_replies
+            .into_iter()
+            .map(|(from, reply)| (PeerId(from.peer.0), from.path, reply))
+            .collect();
 
         self.schedule_wireguard();
 
@@ -2420,6 +2427,7 @@ impl DataPlane {
             InboundResult {
                 to_local,
                 to_peers,
+                cookie_replies,
                 learned_disco_keys: harvest.learned_disco_keys,
                 rejected_flows: harvest.rejected_flows,
             },
@@ -2546,6 +2554,11 @@ pub struct InboundResult {
     pub to_local: HashMap<OverlayTransportId, Vec<PacketMut>>,
     /// Encrypted packets to be sent to wireguard peers by the underlay.
     pub to_peers: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+    /// Cookie replies, each with the peer and the path that its handshake message came with.
+    ///
+    /// Send each one back on exactly that path, or drop it if the path is gone. The peer's route does
+    /// not count here: a cookie proves that its holder gets what is sent on the path in it.
+    pub cookie_replies: Vec<(PeerId, Path, PacketMut)>,
     /// Disco keys peers advertised over TSMP in this batch, each paired with the WireGuard peer
     /// whose session carried it (Go `tstun.Wrapper` publishing `events.PeerDiscoKeyUpdate`, which
     /// `wgengine` turns into a `magicsock.Conn.HandleDiscoKeyAdvertisement` call).
@@ -2589,6 +2602,11 @@ mod tests {
 
     /// Records `(path, bytes)` for each capture-hook invocation in a test.
     type CaptureLog = Arc<Mutex<Vec<(CapturePath, Vec<u8>)>>>;
+
+    /// `peer` over a DERP region.
+    pub(super) fn derp(peer: PeerId) -> Option<(PeerId, Path)> {
+        Some((peer, Path::Authenticated(UnderlayTransportId(0))))
+    }
 
     /// [`inbound_filter_verdict`] against an **empty** flow cache and with **no decoded L4 header**,
     /// which is the verdict for a packet that is not a reply to anything this node sent. Every case
@@ -6615,6 +6633,131 @@ mod tests {
         (a, b, b_addr)
     }
 
+    /// Handshake initiations to `to` from someone it does not know, enough to put it under load.
+    pub(super) fn flood(to: ts_tunnel::PeerConfig) -> Vec<PacketMut> {
+        let mut stranger = Endpoint::new(NodeKeyPair::new());
+        let peer = ts_tunnel::PeerId(1);
+        stranger.upsert_peer(peer, to);
+        let mut out = stranger.send([(peer, vec![PacketMut::from(&[0u8; 32][..])])]);
+        let init = out.to_peers.remove(&peer).unwrap().remove(0);
+        vec![init; 200]
+    }
+
+    /// A handshake under load goes through after one retry on every path, whatever the best route of
+    /// the receiver is, also when that route is dead. The cookie goes back on the path of the
+    /// initiation and on no other, and it changes nothing about the route.
+    #[test]
+    fn a_cookie_reply_goes_back_on_the_path_of_the_initiation() {
+        let peer = PeerId(1);
+        let old = Path::Direct("192.0.2.1:41641".parse().unwrap());
+        let new = Path::Direct("198.51.100.7:1024".parse().unwrap());
+        let relayed = Path::PeerRelay {
+            relay: "192.0.2.9:7777".parse().unwrap(),
+            vni: 4,
+        };
+        let over_derp = Path::Authenticated(DERP);
+        // The paths of each send of A, the receiver's route to A, and the paths that work.
+        let cases: [(&str, &[Path], UnderlayTransportId, &[Path]); 6] = [
+            (
+                "DERP in, dead UDP route",
+                &[over_derp],
+                DIRECT,
+                &[over_derp],
+            ),
+            (
+                "DERP in, live UDP route",
+                &[over_derp, old],
+                DIRECT,
+                &[over_derp, old],
+            ),
+            (
+                "the same, the UDP copy first",
+                &[old, over_derp],
+                DIRECT,
+                &[over_derp, old],
+            ),
+            ("UDP in, DERP route", &[old], DERP, &[over_derp, old]),
+            ("a new address", &[new], DIRECT, &[over_derp, new]),
+            ("a peer relay", &[relayed], DIRECT, &[over_derp, relayed]),
+        ];
+        for (name, sends, route, works) in cases {
+            let (mut a, mut b, b_addr) = mirrored_pair(false);
+            b.ur_out.table.insert(peer, route);
+            let flood = flood(ts_tunnel::PeerConfig {
+                key: a.wireguard.peer_key(ts_tunnel::PeerId(1)).unwrap(),
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            });
+            let one = |out: HashMap<_, Vec<PacketMut>>| {
+                let packets = out.into_values().next().expect("a packet");
+                assert_eq!(packets.len(), 1, "{name}");
+                packets.into_iter().next().unwrap()
+            };
+
+            let init = one(a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers);
+            drop(b.process_inbound(flood.clone()));
+            for &path in sends {
+                let out = b.process_inbound_from(Some((peer, path)), vec![init.clone()]);
+                assert!(out.to_peers.is_empty(), "{name}: nothing on the route");
+                let [(to, back, reply)] = &out.cookie_replies[..] else {
+                    panic!("{name}: {} cookie replies", out.cookie_replies.len());
+                };
+                assert_eq!((*to, *back), (peer, path), "{name}");
+                assert!(works.contains(back), "{name}: the sender gets it");
+                drop(a.process_inbound_from(Some((peer, path)), vec![reply.clone()]));
+            }
+            assert_eq!(b.ur_out.table.get(&peer), Some(&route), "{name}");
+
+            let retry = one(a.process_events_at(Instant::now() + RETRY_DUE).to_peers);
+            drop(b.process_inbound(flood.clone()));
+            let mut answers = sends.iter().filter_map(|&path| {
+                let out = b.process_inbound_from(Some((peer, path)), vec![retry.clone()]);
+                (!out.to_peers.is_empty()).then(|| one(out.to_peers))
+            });
+            let answer = answers
+                .next()
+                .unwrap_or_else(|| panic!("{name}: an answer"));
+            assert!(answers.next().is_none(), "{name}: one answer");
+            let data = a.process_inbound_from(Some((peer, over_derp)), vec![answer]);
+            assert!(!data.to_peers.is_empty(), "{name}: the session is up");
+        }
+    }
+
+    /// Someone who sends with the address of another machine does not get the cookie: it goes to that
+    /// address only. Without it, no handshake message is answered.
+    #[test]
+    fn a_sender_that_is_not_at_its_address_gets_no_cookie() {
+        let peer = PeerId(1);
+        let claimed = Path::Direct("192.0.2.1:41641".parse().unwrap());
+        for route in [DIRECT, DERP] {
+            let (mut a, mut b, b_addr) = mirrored_pair(false);
+            b.ur_out.table.insert(peer, route);
+            let flood = flood(ts_tunnel::PeerConfig {
+                key: a.wireguard.peer_key(ts_tunnel::PeerId(1)).unwrap(),
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            });
+            let mut sent = a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers;
+            for retry in 1..=3 {
+                let init: Vec<_> = sent.into_values().next().unwrap();
+                drop(b.process_inbound(flood.clone()));
+                let out = b.process_inbound_from(Some((peer, claimed)), init);
+                assert!(out.to_peers.is_empty(), "nothing on another path");
+                let paths: Vec<_> = out.cookie_replies.iter().map(|r| r.1).collect();
+                assert_eq!(paths, [claimed]);
+                sent = a
+                    .process_events_at(Instant::now() + RETRY_DUE * retry)
+                    .to_peers;
+            }
+        }
+    }
+
     /// The queued event is always the endpoint's next one, and a packet that does not move that time
     /// leaves the event alone.
     #[test]
@@ -7041,10 +7184,10 @@ mod tests {
         first: PacketMut,
     ) {
         let init = to_peer(&a.process_outbound(vec![first.clone()]).to_peers, b_peer);
-        let resp = to_peer(&b.process_inbound_from(Some(a_peer), init).to_peers, a_peer);
-        let data = to_peer(&a.process_inbound_from(Some(b_peer), resp).to_peers, b_peer);
+        let resp = to_peer(&b.process_inbound_from(derp(a_peer), init).to_peers, a_peer);
+        let data = to_peer(&a.process_inbound_from(derp(b_peer), resp).to_peers, b_peer);
         assert_eq!(
-            delivered(&b.process_inbound_from(Some(a_peer), data)),
+            delivered(&b.process_inbound_from(derp(a_peer), data)),
             vec![first],
             "the session is up and carried the staged datagram"
         );
@@ -7118,7 +7261,7 @@ mod tests {
             .remove(&ts_tunnel::PeerId(1))
             .expect("the session is up");
         assert_eq!(sealed.len(), 5);
-        let at_a = a.process_inbound_from(Some(PeerId(1)), sealed);
+        let at_a = a.process_inbound_from(derp(PeerId(1)), sealed);
 
         assert_eq!(delivered(&at_a), vec![long.clone(), short.clone()]);
         assert_eq!(
@@ -7181,12 +7324,12 @@ mod tests {
             largest.clone(),
         ]);
         assert_eq!(
-            delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(1)))),
+            delivered(&b.process_inbound_from(derp(PeerId(1)), to_peer(&out.to_peers, PeerId(1)))),
             vec![largest],
             "B gets the largest packet and not the one past it"
         );
         assert_eq!(
-            delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(2)))),
+            delivered(&c.process_inbound_from(derp(PeerId(1)), to_peer(&out.to_peers, PeerId(2)))),
             vec![small]
         );
         assert_eq!(out.loopback[&OverlayTransportId(9)], vec![looped]);
@@ -7255,8 +7398,8 @@ mod tests {
                 "nothing goes anywhere but the two peers"
             );
             (
-                delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(1)))),
-                delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(2)))),
+                delivered(&b.process_inbound_from(derp(PeerId(1)), to_peer(&out, PeerId(1)))),
+                delivered(&c.process_inbound_from(derp(PeerId(1)), to_peer(&out, PeerId(2)))),
             )
         };
 
@@ -7299,7 +7442,7 @@ mod tests {
             .to_peers;
         let from_c = to_peer(&from_c, PeerId(1));
         assert_eq!(
-            delivered(&a.process_inbound_from(Some(PeerId(2)), from_c)),
+            delivered(&a.process_inbound_from(derp(PeerId(2)), from_c)),
             vec![udp(c_addr, a_addr, b"from c")]
         );
 
@@ -7317,7 +7460,7 @@ mod tests {
 
         // And what C sends now is refused: A has no session to open it with.
         let more = c.process_outbound(vec![udp(c_addr, a_addr, b"after removal")]);
-        let at_a = a.process_inbound_from(Some(PeerId(2)), to_peer(&more.to_peers, PeerId(1)));
+        let at_a = a.process_inbound_from(derp(PeerId(2)), to_peer(&more.to_peers, PeerId(1)));
         assert!(delivered(&at_a).is_empty());
         assert!(at_a.to_peers.is_empty(), "and nothing is sent back to it");
     }
