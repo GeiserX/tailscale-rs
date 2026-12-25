@@ -1437,6 +1437,8 @@ impl Runtime {
 
         let counted = self.dataplane.ask(dataplane::EnginePeers).await;
         status::join_traffic(&mut peers_with_ids, &counted.unwrap_or_default());
+        let protocols = self.env.peer_states.protocols().await;
+        status::join_protocols(&mut peers_with_ids, &protocols);
 
         let state = self.device_state();
         let backend_state = BackendState::new(&state, usable);

@@ -4,3 +4,7 @@
   `"wg-v1"` or `"wg-v1-ts-pqh-v1"`, the names Go uses.
 * **tunnel:** The hook of `Endpoint::set_session_state_hook` gets a `PeerSessionInfo`, with the state, the
   node key and whether the session is hybrid, instead of a `PeerWireGuardState`.
+* **device:** `StatusNode` has the new fields `protocol` and `last_protocol`: the protocol of the current
+  WireGuard session with a peer, and of the last one, which stays after the session ends. `last_protocol`
+  is empty again when the peer leaves the network map or changes its node key. The bindings and the
+  LocalAPI status (`Protocol`, `LastProtocol`) have them too.

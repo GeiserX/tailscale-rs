@@ -1,13 +1,16 @@
 //! The WireGuard session state of each peer by stable node id, for the
 //! [IPN bus](crate::ipn_bus): Go `LocalBackend.peerWGState` and `handlePeerWireGuardState`
-//! (`ipn/ipnlocal/local.go:401-414,6186-6250`).
+//! (`ipn/ipnlocal/local.go:401-414,6186-6250`). It also keeps the protocol of each peer's session, and
+//! of the last one after it ended, for the status: Go `nodeBackend.lastProtocols`
+//! (`ipn/ipnlocal/node_backend.go`).
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use tokio::sync::{mpsc, oneshot};
 use ts_control::StableNodeId;
+use ts_keys::NodePublicKey;
 use ts_transport::PeerId;
 use ts_tunnel::{PeerSessionInfo, PeerWireGuardState};
 
@@ -101,13 +104,15 @@ pub(crate) struct PeerStates(mpsc::UnboundedSender<Command>);
 
 /// What the worker does, in the order it is asked.
 enum Command {
-    /// A peer snapshot reached the dataplane, with these stable ids.
+    /// A peer snapshot reached the dataplane, with these peers.
     Name {
-        upserts: Vec<(PeerId, StableNodeId)>,
+        upserts: Vec<(PeerId, Name)>,
         deletions: Vec<PeerId>,
     },
-    /// The tunnel reported a change.
-    Change(PeerId, PeerState),
+    /// The tunnel reported a change for a peer it has under this key.
+    Change(PeerId, NodePublicKey, PeerState),
+    /// Tell the protocols of the sessions.
+    Protocols(oneshot::Sender<Protocols>),
     /// Send a watcher its snapshot and the changes after it.
     Follow {
         watcher: BusSink,
@@ -115,6 +120,35 @@ enum Command {
         resume: bool,
         over: oneshot::Sender<bool>,
     },
+}
+
+/// Who a peer is in the netmap.
+struct Name {
+    id: StableNodeId,
+    key: NodePublicKey,
+}
+
+/// The protocols of the sessions with the peers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Protocols {
+    /// Of the current session, with the node key it is under.
+    pub(crate) current: HashMap<PeerId, (NodePublicKey, SessionProtocol)>,
+    /// Of the last session established with each node key.
+    pub(crate) last: HashMap<NodePublicKey, SessionProtocol>,
+}
+
+impl Protocols {
+    /// The protocol of the current session with a peer, and of the last one (Go
+    /// `PeerStatus.Protocol` and `LastProtocol`). As in Go, a current session is also the last one.
+    pub(crate) fn of(
+        &self,
+        peer: PeerId,
+        key: &NodePublicKey,
+    ) -> (Option<SessionProtocol>, Option<SessionProtocol>) {
+        let current = self.current.get(&peer).filter(|(under, _)| under == key);
+        let current = current.map(|(_, protocol)| *protocol);
+        (current, current.or_else(|| self.last.get(key).copied()))
+    }
 }
 
 impl PeerStates {
@@ -125,9 +159,13 @@ impl PeerStates {
         Self(commands)
     }
 
-    /// Learn the stable ids of a peer snapshot, before the tunnel gets its peers.
+    /// Learn the stable ids and node keys of a peer snapshot, before the tunnel gets its peers.
     pub(crate) fn name(&self, msg: &crate::peer_tracker::PeerState) {
-        let name = |id: &PeerId| Some((*id, msg.peers.get(id)?.1.stable_id.clone()));
+        let name = |id: &PeerId| {
+            let node = msg.peers.get(id)?.1;
+            let (id_, key) = (node.stable_id.clone(), node.node_key);
+            Some((*id, Name { id: id_, key }))
+        };
         let command = Command::Name {
             upserts: msg.upserts.iter().filter_map(name).collect(),
             deletions: msg.deletions.iter().copied().collect(),
@@ -149,7 +187,7 @@ impl PeerStates {
             at,
             protocol: SessionProtocol::of(&info),
         };
-        let change = Command::Change(peer, state);
+        let change = Command::Change(peer, info.key, state);
         if self.0.send(change).is_err() {
             tracing::error!(
                 ?peer,
@@ -157,6 +195,17 @@ impl PeerStates {
                 "the WireGuard session state worker is gone; a change is lost"
             );
         }
+    }
+
+    /// The protocols of the sessions, with every change handed over before this call.
+    pub(crate) async fn protocols(&self) -> Protocols {
+        let (answer, protocols) = oneshot::channel();
+        // A worker that is gone drops the sender, here or there.
+        let _gone = self.0.send(Command::Protocols(answer));
+        protocols.await.unwrap_or_else(|_| {
+            tracing::error!("the WireGuard session state worker is gone; no protocol is known");
+            Protocols::default()
+        })
     }
 
     /// Send `watcher` its `snapshot` with the current states in it, and every change after that, as
@@ -185,11 +234,14 @@ impl PeerStates {
 /// The states and their watchers.
 #[derive(Default)]
 struct Worker {
-    /// The stable id of every peer the dataplane was given.
-    names: HashMap<PeerId, StableNodeId>,
+    /// Every peer the dataplane was given.
+    names: HashMap<PeerId, Name>,
     /// Every state but `None`, with the stable id it was reported under: the last change of a
     /// removed peer comes after its name is gone (Go `peerWGStableIDByKey`).
     states: HashMap<PeerId, (StableNodeId, PeerState)>,
+    /// See [`Protocols`]. `current` has the established sessions of `states`. `last` has only keys of
+    /// `names`, so it does not grow with the peers that were there once.
+    protocols: Protocols,
     /// The queue of each watcher, with its bound and its lag rules.
     watchers: Vec<BusSink>,
 }
@@ -207,13 +259,18 @@ impl Worker {
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Command>) {
         while let Some(command) = inbox.recv().await {
             match command {
-                Command::Name { upserts, deletions } => {
-                    self.names.extend(upserts);
-                    for id in deletions {
-                        self.names.remove(&id);
-                    }
+                Command::Name { upserts, deletions } => self.name(upserts, deletions),
+                Command::Change(peer, key, new) => {
+                    self.note_protocol(peer, key, new.protocol);
+                    self.change(peer, new);
                 }
-                Command::Change(peer, new) => self.change(peer, new),
+                Command::Protocols(answer) => {
+                    // The asking status call may have been dropped meanwhile.
+                    let _ended = answer.send(Protocols {
+                        current: self.protocols.current.clone(),
+                        last: self.protocols.last.clone(),
+                    });
+                }
                 Command::Follow {
                     watcher,
                     snapshot,
@@ -224,6 +281,45 @@ impl Worker {
                     let _ended = over.send(self.follow(watcher, snapshot.map(|n| *n), resume));
                 }
             }
+        }
+    }
+
+    /// Learn the peers of a snapshot. The last protocol of a node key that no peer has any more is
+    /// forgotten, and one whose key went to another peer is kept (Go `nodeBackend`,
+    /// `updatePeersLocked` and `UpdateNetmapDelta`).
+    fn name(&mut self, upserts: Vec<(PeerId, Name)>, deletions: Vec<PeerId>) {
+        let mut dropped = HashSet::new();
+        for (peer, name) in upserts {
+            let key = name.key;
+            let old = self.names.insert(peer, name);
+            dropped.extend(old.map(|old| old.key).filter(|old| *old != key));
+        }
+        let deleted = deletions.iter().filter_map(|peer| self.names.remove(peer));
+        dropped.extend(deleted.map(|old| old.key));
+        dropped.retain(|key| self.protocols.last.contains_key(key));
+        if !dropped.is_empty() {
+            for name in self.names.values() {
+                dropped.remove(&name.key);
+            }
+            self.protocols.last.retain(|key, _| !dropped.contains(key));
+        }
+    }
+
+    /// Record the protocol of a peer's session, `None` if it has none now (Go
+    /// `nodeBackend.SetPeerLastProtocol`: only for a key that a peer has).
+    fn note_protocol(
+        &mut self,
+        peer: PeerId,
+        key: NodePublicKey,
+        protocol: Option<SessionProtocol>,
+    ) {
+        let Some(protocol) = protocol else {
+            self.protocols.current.remove(&peer);
+            return;
+        };
+        self.protocols.current.insert(peer, (key, protocol));
+        if self.names.get(&peer).is_some_and(|name| name.key == key) {
+            self.protocols.last.insert(key, protocol);
         }
     }
 
@@ -242,7 +338,7 @@ impl Worker {
                 new.at = old.at;
             }
             let known = old.map(|(id, _)| id);
-            let Some(id) = known.or_else(|| self.names.get(&peer)).cloned() else {
+            let Some(id) = known.or_else(|| Some(&self.names.get(&peer)?.id)).cloned() else {
                 tracing::debug!(?peer, "a WireGuard session state for an unknown peer");
                 return;
             };
@@ -449,6 +545,77 @@ mod tests {
         assert_eq!((expired.state, expired.protocol), (Expired, None));
     }
 
+    /// Port of Go `TestPeerLastProtocol` (`ipn/ipnlocal/local_test.go`): what the status shows of the
+    /// current session, and of the last one.
+    #[tokio::test]
+    async fn the_last_protocol_is_kept_while_a_peer_has_the_key() {
+        const CLASSIC: Option<SessionProtocol> = Some(SessionProtocol::WireGuardV1);
+        const HYBRID: Option<SessionProtocol> = Some(SessionProtocol::WireGuardV1PqHybridV1);
+        let states = PeerStates::spawn();
+        let (key, new_key) = (NodePublicKey::from([7; 32]), NodePublicKey::from([8; 32]));
+        let mut db = PeerDb::default();
+        let id = db.upsert(&tka_tests::peer_node("n1", key.to_bytes(), Vec::new()));
+        let set = |db: &PeerDb, upserts: &[PeerId], deletions: &[PeerId]| {
+            states.name(&Snapshot {
+                upserts: upserts.iter().copied().collect(),
+                deletions: deletions.iter().copied().collect(),
+                withdrawn: false,
+                self_key: None,
+                map: None,
+                peers: Arc::new(db.clone()),
+                silent_disco: false,
+            });
+        };
+        let note = |state, hybrid| states.note(id, PeerSessionInfo::new(key, state, hybrid));
+        let of = async |peer, key: &NodePublicKey| states.protocols().await.of(peer, key);
+
+        // A session of a key that no peer has is not kept.
+        note(Established, true);
+        note(NONE, false);
+        assert_eq!(states.protocols().await, Protocols::default());
+
+        set(&db, &[id], &[]);
+        assert_eq!(of(id, &key).await, (None, None));
+        note(Handshake, false);
+        assert_eq!(of(id, &key).await, (None, None));
+        note(Established, false);
+        assert_eq!(of(id, &key).await, (CLASSIC, CLASSIC));
+        note(Established, true);
+        assert_eq!(of(id, &key).await, (HYBRID, HYBRID));
+        // It is kept after the session ends, and while the peer changes otherwise.
+        note(Expired, false);
+        assert_eq!(of(id, &key).await, (None, HYBRID));
+        note(NONE, false);
+        set(&db, &[id], &[]);
+        assert_eq!(of(id, &key).await, (None, HYBRID));
+        note(Established, false);
+        note(NONE, false);
+        assert_eq!(of(id, &key).await, (None, CLASSIC));
+
+        // Another node takes over the key.
+        let mut taker = tka_tests::peer_node("n2", key.to_bytes(), Vec::new());
+        taker.id += 1;
+        let taker = db.upsert(&taker);
+        assert_ne!(taker, id);
+        set(&db, &[taker], &[id]);
+        assert_eq!(of(taker, &key).await, (None, CLASSIC));
+        // It is forgotten with the last peer that has the key, and does not come back with it.
+        set(&db, &[], &[taker]);
+        assert_eq!(states.protocols().await, Protocols::default());
+        set(&db, &[id], &[]);
+        assert_eq!(of(id, &key).await, (None, None));
+
+        // The peer changes its key. The tunnel may still report the session of the old one: that is
+        // not a session of the new key, and it is not kept.
+        note(Established, true);
+        db.update_view(id, |node| node.node_key = new_key);
+        set(&db, &[id], &[]);
+        note(Established, false);
+        assert_eq!(of(id, &new_key).await, (None, None));
+        note(NONE, false);
+        assert_eq!(states.protocols().await, Protocols::default());
+    }
+
     /// The names Go has (`ipn/ipnstate/ipnstate.go`).
     #[test]
     fn a_protocol_is_written_as_go_writes_it() {
@@ -545,7 +712,8 @@ mod tests {
             panic!("the watcher asks for the states");
         };
         over.send(worker.follow(sink, None, false)).unwrap();
-        worker.names.insert(PeerId(1), StableNodeId("n1".into()));
+        let (id, key) = (StableNodeId("n1".into()), [7; 32].into());
+        worker.names.insert(PeerId(1), Name { id, key });
         let at = DateTime::UNIX_EPOCH;
         worker.change(PeerId(1), PeerState::new(Handshake, at));
         assert_eq!(state(&next(&mut watcher).await), Handshake);

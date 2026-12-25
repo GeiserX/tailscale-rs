@@ -30,7 +30,10 @@ use std::{
 pub use ts_control::Location;
 use ts_control::{Node, NodeId, StableNodeId, StableTailnetId, UserId, UserProfile};
 
-use crate::DeviceState;
+use crate::{
+    DeviceState,
+    peer_state::{Protocols, SessionProtocol},
+};
 
 /// A snapshot of the local netmap: this node plus every known peer.
 ///
@@ -407,6 +410,16 @@ pub struct StatusNode {
     /// Whether the WireGuard engine holds state for the peer (Go `ipnstate.PeerStatus.InEngine`):
     /// from its first handshake message until 540 s pass with no new keys.
     pub in_engine: bool,
+    /// The protocol of the current WireGuard session with the peer (Go
+    /// `ipnstate.PeerStatus.Protocol`): whether its handshake was a hybrid post-quantum one. It is what
+    /// the two nodes negotiated, not what this node would choose now. `None` if there is no session.
+    /// Filled, like the next field, by [`Runtime::status`](crate::Runtime::status) for peers.
+    pub protocol: Option<SessionProtocol>,
+    /// The protocol of the last WireGuard session established with the peer (Go
+    /// `ipnstate.PeerStatus.LastProtocol`). Unlike [`protocol`](Self::protocol) it stays after the
+    /// session ends. `None` if there was no session since this node started or since the peer changed
+    /// its node key.
+    pub last_protocol: Option<SessionProtocol>,
     /// The node's numeric id (Go `ipnstate.PeerStatus.NodeID`).
     pub node_id: NodeId,
     /// The node's public key (Go `ipnstate.PeerStatus.PublicKey`).
@@ -509,6 +522,17 @@ pub(crate) fn join_traffic(
         peer.tx_bytes = counted.tx_bytes;
         peer.last_handshake = counted.last_handshake;
         peer.in_engine = true;
+    }
+}
+
+/// Fill the protocol of each peer's session, and of its last one (Go `LocalBackend.populatePeerStatusLocked`,
+/// `ipn/ipnlocal/local.go`).
+pub(crate) fn join_protocols(
+    peers: &mut [(ts_transport::PeerId, StatusNode)],
+    protocols: &Protocols,
+) {
+    for (id, peer) in peers {
+        (peer.protocol, peer.last_protocol) = protocols.of(*id, &peer.node_key);
     }
 }
 
@@ -658,6 +682,8 @@ impl StatusNode {
             tx_bytes: 0,
             last_handshake: None,
             in_engine: false,
+            protocol: None,
+            last_protocol: None,
             node_id: node.id,
             node_key: node.node_key,
             host_name: host.hostname.clone(),
@@ -1572,6 +1598,39 @@ pub(crate) mod tests {
 
     /// The engine's counts land on the row the engine has: not on another row with the same node
     /// key, and not on a row whose key changed since.
+    /// A row shows the protocols of its own node key only.
+    #[test]
+    fn join_protocols_fills_the_rows_with_a_session() {
+        use ts_transport::PeerId;
+
+        use crate::{SessionProtocol::*, peer_state::Protocols};
+
+        let entry = |id: u32, key: u8| {
+            let node = node("n", "host", None, "100.64.0.7");
+            let node = StatusNode {
+                node_key: [key; 32].into(),
+                ..StatusNode::from_node(&node)
+            };
+            (PeerId(id), node)
+        };
+        let mut peers = [entry(1, 1), entry(2, 2), entry(3, 3), entry(4, 4)];
+        let protocols = Protocols {
+            current: HashMap::from([
+                (PeerId(1), ([1; 32].into(), WireGuardV1PqHybridV1)),
+                (PeerId(3), ([9; 32].into(), WireGuardV1)),
+            ]),
+            last: HashMap::from([
+                ([1; 32].into(), WireGuardV1PqHybridV1),
+                ([2; 32].into(), WireGuardV1),
+            ]),
+        };
+        join_protocols(&mut peers, &protocols);
+        let got = peers.each_ref().map(|(_, p)| (p.protocol, p.last_protocol));
+        let hybrid = Some(WireGuardV1PqHybridV1);
+        let ended = (None, Some(WireGuardV1));
+        assert_eq!(got, [(hybrid, hybrid), ended, (None, None), (None, None)]);
+    }
+
     #[test]
     fn join_traffic_fills_the_rows_the_engine_has() {
         use ts_transport::PeerId;

@@ -41,6 +41,9 @@ pub(crate) struct StatusNode {
     pub(crate) tx_bytes: Option<u64>,
     pub(crate) last_handshake: Option<i64>,
     pub(crate) in_engine: Option<bool>,
+    /// The protocols of the current and the last session, or `nil`, like the counters.
+    pub(crate) protocol: Option<&'static str>,
+    pub(crate) last_protocol: Option<&'static str>,
 }
 
 impl StatusNode {
@@ -64,16 +67,20 @@ impl StatusNode {
             tx_bytes: None,
             last_handshake: None,
             in_engine: None,
+            protocol: None,
+            last_protocol: None,
         }
     }
 
-    /// A node of the status, with its traffic counters.
+    /// A node of the status, with its traffic counters and session protocols.
     fn with_traffic(value: tailscale::StatusNode) -> Self {
         Self {
             rx_bytes: Some(value.rx_bytes),
             tx_bytes: Some(value.tx_bytes),
             last_handshake: value.last_handshake.map(|at| at.timestamp()),
             in_engine: Some(value.in_engine),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
+            last_protocol: value.last_protocol.map(tailscale::SessionProtocol::as_str),
             ..Self::from_node(value)
         }
     }
@@ -462,6 +469,8 @@ pub(crate) mod tests {
         node.tx_bytes = 22;
         node.last_handshake = Some("2026-02-03T04:05:07.5Z".parse().unwrap());
         node.in_engine = true;
+        node.protocol = Some(tailscale::SessionProtocol::WireGuardV1);
+        node.last_protocol = Some(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
         node
     }
 
@@ -480,6 +489,8 @@ pub(crate) mod tests {
             tx_bytes: None,
             last_handshake: None,
             in_engine: None,
+            protocol: None,
+            last_protocol: None,
         }
     }
 
@@ -490,6 +501,8 @@ pub(crate) mod tests {
             tx_bytes: Some(22),
             last_handshake: Some(1_770_091_507),
             in_engine: Some(true),
+            protocol: Some("wg-v1"),
+            last_protocol: Some("wg-v1-ts-pqh-v1"),
             ..node()
         };
         let status = Status::from(tailscale::Status {
