@@ -1128,10 +1128,6 @@ impl MagicSock {
         if self.only_tcp_443() {
             return Ok(false);
         }
-        #[cfg(test)]
-        if lock(&self.unreachable).contains(&addr) {
-            return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
-        }
         #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
         if lock(&self.link_mtu).is_some_and(|mtu| buf.len() + 28 > mtu) {
             return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into());
@@ -1144,6 +1140,10 @@ impl MagicSock {
             return Err(Error::Io(err));
         }
         let sock = self.sock_with_gen().await;
+        #[cfg(test)]
+        if lock(&self.unreachable).contains(&addr) {
+            return Err(Error::Io(std::io::ErrorKind::HostUnreachable.into()));
+        }
         let connected = {
             let mut c = lock(&self.connected);
             if c.enabled() {
@@ -3318,6 +3318,7 @@ impl MagicSock {
         // Relayed data carries the Geneve WireGuard protocol and never the control bit: the relay
         // server forwards it to the peer rather than terminating it.
         let wire = disco::geneve_encap_wireguard(vni, data);
+        let sent = Instant::now();
         match self.send_relay_datagram(&wire, addr).await {
             Ok(true) => {
                 m.send_peer_relay.inc();
@@ -3330,7 +3331,13 @@ impl MagicSock {
             Ok(false) => Ok(()),
             Err(e) => {
                 if is_bad_endpoint_error(&e) {
-                    lock(&self.relay_paths).note_bad_endpoint(peer, addr, vni, Instant::now());
+                    lock(&self.relay_paths).note_bad_endpoint(
+                        peer,
+                        addr,
+                        vni,
+                        sent,
+                        Instant::now(),
+                    );
                 }
                 m.send_udp_error.inc();
                 Err(e)
@@ -10352,6 +10359,29 @@ mod tests {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::HostUnreachable
         ));
         assert!(!sock.has_send_path(&peer));
+    }
+
+    /// A send waits for the socket of a rebind and then fails. The relay answered in between, so the
+    /// error does not end its trust. The next failed send does.
+    #[tokio::test]
+    async fn a_relay_that_answers_during_a_failing_send_keeps_its_trust() {
+        let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let addr = "127.0.0.1:41641".parse().unwrap();
+        sock.confirm_relay_path_for_test(peer, addr, 7);
+        lock(&sock.unreachable).insert(addr);
+
+        let bound = sock.sock.send_replace(None);
+        // The send is polled first, so it has started when the relay answers.
+        let (failed, ()) = tokio::join!(sock.send_wireguard(&peer, b"data"), async {
+            sock.confirm_relay_path_for_test(peer, addr, 7);
+            sock.sock.send_replace(bound);
+        });
+        assert!(failed.is_err_and(|e| is_bad_endpoint_error(&e)));
+        assert_eq!(sock.relay_path(&peer), Some((addr, 7)));
+
+        assert!(sock.send_wireguard(&peer, b"data").await.is_err());
+        assert_eq!(sock.relay_path(&peer), None);
     }
 
     /// The test-util seeds leave the state the real reads act on: a seeded relay path is what

@@ -516,10 +516,21 @@ impl RelayPath {
     /// Stop sending on an unreachable relay, keeping the allocation for refresh
     /// pings. Go wgengine/magicsock/endpoint.go:1887-1898 clears bestAddr for a
     /// relay without touching the direct candidates.
-    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr, vni: u32, now: Instant) {
+    ///
+    /// A send may wait, for example for a new socket. If a pong renewed the trust after `sent`,
+    /// the start of the send, the error is older than the proof that the relay works, so it
+    /// changes nothing. Go has no such check.
+    pub(crate) fn note_bad_endpoint(
+        &mut self,
+        addr: SocketAddr,
+        vni: u32,
+        sent: Instant,
+        now: Instant,
+    ) {
         if let Some(c) = &mut self.confirmed
             && c.addr == addr
             && self.endpoint.vni == vni
+            && c.trust_until <= sent + TRUST_DURATION
         {
             c.trust_until = c.trust_until.min(now);
             c.failure.get_or_insert(RelayFailure::Unreachable);
@@ -1054,17 +1065,18 @@ impl RelayPaths {
         self.by_peer.get_mut(peer)?.last_addr(now)
     }
 
-    /// A send to `peer` through `addr` on `vni` failed as unreachable (see
+    /// A send to `peer` through `addr` on `vni`, started at `sent`, failed as unreachable (see
     /// [`RelayPath::note_bad_endpoint`]).
     pub(crate) fn note_bad_endpoint(
         &mut self,
         peer: &DiscoPublicKey,
         addr: SocketAddr,
         vni: u32,
+        sent: Instant,
         now: Instant,
     ) {
         if let Some(path) = self.by_peer.get_mut(peer) {
-            path.note_bad_endpoint(addr, vni, now);
+            path.note_bad_endpoint(addr, vni, sent, now);
         }
     }
 
@@ -1474,14 +1486,14 @@ mod tests {
         let addr = path.endpoint.addr_ports[0];
         assert!(path.note_ping_sent([1; 12], addr, now));
         assert!(path.note_pong([1; 12], now).is_some());
-        path.note_bad_endpoint(addr, 7, now);
+        path.note_bad_endpoint(addr, 7, now, now);
 
         // A local send error forgets the ping, so it will never time out.
         let retry = now + Duration::from_secs(2);
         assert!(path.wants_ping(retry, Duration::ZERO));
         assert!(path.note_ping_sent([2; 12], addr, retry));
         path.forget_ping(&[2; 12], true);
-        path.note_bad_endpoint(addr, 7, retry);
+        path.note_bad_endpoint(addr, 7, retry, retry);
         assert!(!path.wants_ping(now + RELAY_PING_TIMEOUT, Duration::ZERO));
     }
 
@@ -1497,13 +1509,35 @@ mod tests {
         assert!(path.note_pong([1u8; 12], now).is_some());
         let later = now + Duration::from_secs(1);
 
-        path.note_bad_endpoint(other, 7, later);
-        path.note_bad_endpoint(relay, 8, later);
+        path.note_bad_endpoint(other, 7, later, later);
+        path.note_bad_endpoint(relay, 8, later, later);
         assert_eq!(path.usable(later), Some((relay, 7)));
 
-        path.note_bad_endpoint(relay, 7, later);
+        path.note_bad_endpoint(relay, 7, later, later);
         assert_eq!(path.usable(later), None);
         assert!(path.wants_ping(later, Duration::ZERO));
+    }
+
+    /// The error of a send that began before the last pong says nothing about the relay now.
+    #[test]
+    fn a_late_send_error_does_not_end_renewed_trust() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let relay: SocketAddr = "192.0.2.10:41641".parse().unwrap();
+        let mut path = RelayPath::new(endpoint(1, 7, "192.0.2.10:41641"), 1);
+        assert!(path.note_ping_sent([1; 12], relay, at(0)));
+        assert!(path.note_pong([1; 12], at(0)).is_some());
+
+        // A send starts at 1 s. The relay answers at 2 s, then the send fails.
+        assert!(path.note_ping_sent([2; 12], relay, at(1)));
+        assert!(path.note_pong([2; 12], at(2)).is_some());
+        path.note_bad_endpoint(relay, 7, at(1), at(3));
+        assert_eq!(path.usable(at(3)), Some((relay, 7)));
+        assert!(path.wants_ping(at(2) + TRUST_DURATION, Duration::ZERO));
+
+        // A send that started after the answer still ends the trust.
+        path.note_bad_endpoint(relay, 7, at(3), at(3));
+        assert_eq!(path.usable(at(3)), None);
     }
 
     #[test]
@@ -2158,7 +2192,7 @@ mod tests {
         assert!(path.note_ping_sent([2; 12], addr, lapsed));
         let timeout = lapsed + RELAY_PING_TIMEOUT;
         assert!(paths.wanting_ping(timeout, Duration::ZERO).is_empty());
-        paths.note_bad_endpoint(&peer, addr, 7, timeout);
+        paths.note_bad_endpoint(&peer, addr, 7, timeout, timeout);
         assert!(paths.wanting_ping(timeout, Duration::ZERO).is_empty());
     }
 
@@ -2545,9 +2579,9 @@ mod tests {
         for make in [&lapsed as &dyn Fn() -> RelayPaths, &binding] {
             let mut paths = make();
             let now = Instant::now();
-            paths.note_bad_endpoint(&peer, relay, 8, now);
+            paths.note_bad_endpoint(&peer, relay, 8, now, now);
             assert!(paths.last_addr(&peer, now).is_some(), "another VNI");
-            paths.note_bad_endpoint(&peer, relay, 7, now);
+            paths.note_bad_endpoint(&peer, relay, 7, now, now);
             assert_eq!(paths.last_addr(&peer, now), None, "bad endpoint");
 
             let mut paths = make();
