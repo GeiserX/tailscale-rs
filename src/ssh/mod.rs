@@ -34,10 +34,15 @@
 //! | Variable | Effect | Default |
 //! | --- | --- | --- |
 //! | `TS_SSH_LOGIN_GRACE_TIME` | How long a client may take to log in | 120 s |
-//! | `TS_SSH_IDLE_TIMEOUT` | Closes a connection with no traffic for this long. `0` never does | `inactivity_timeout` of the server's config |
+//! | `TS_SSH_IDLE_TIMEOUT` | Closes a connection with no traffic for this long. `0` never does | no limit, or `inactivity_timeout` of the server's config: see below |
 //! | `TS_SSH_DISABLE_PTY` | If true, [`ShellHandler`] starts no session, because each has a terminal | false |
 //! | `TS_SSH_IO_DRAIN_TIMEOUT` | How long the output of a session may go on after its shell has exited | 30 s |
 //! | `TS_SSH_HUP_ESCALATION` | How long a session that has to end may take before it is killed | 5 s |
+//!
+//! An `inactivity_timeout` of 10 minutes is the default of [`russh`], so the servers take it as not
+//! set, and a quiet session stays open, as in Go. Any other value counts. For a limit of 10 minutes,
+//! set `TS_SSH_IDLE_TIMEOUT`. A client that is gone is still noticed: the tailnet's TCP stack probes a
+//! quiet connection each minute, and closes it after 2 minutes with no answer.
 
 pub extern crate russh;
 
@@ -71,6 +76,22 @@ const MAX_HELD_CHECKS_PER_PEER: usize = 4;
 /// `ssh/tailssh/listen.go:225-234`). `TS_SSH_LOGIN_GRACE_TIME` changes it. Without it, a peer that never logs in keeps one of the
 /// [`MAX_SSH_CONNECTIONS`] slots for as long as it likes.
 const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The idle limit of a connection: `setting` (`TS_SSH_IDLE_TIMEOUT`) if there is one, or else that of
+/// the server's config, unless it is only `russh`'s default. Go has no limit then (`sshIdleTimeout`,
+/// `ssh/tailssh/listen.go:215-223`).
+fn idle_limit(
+    setting: Option<Option<std::time::Duration>>,
+    config: &russh::server::Config,
+) -> Option<std::time::Duration> {
+    let unset = russh::server::Config::default().inactivity_timeout;
+    let configured = config.inactivity_timeout;
+    setting.unwrap_or(if configured == unset {
+        None
+    } else {
+        configured
+    })
+}
 
 /// How long a connection whose access was revoked may take to deliver the notice. Its sessions are
 /// ended before that.
@@ -621,9 +642,7 @@ impl crate::Device {
         H: TailnetServer + Handler + Send + 'static,
         H::Error: Debug,
     {
-        if let Some(idle) = knobs::idle_timeout() {
-            config.inactivity_timeout = idle;
-        }
+        config.inactivity_timeout = idle_limit(knobs::idle_timeout(), &config);
         let login_grace = knobs::login_grace();
         let config = Arc::new(config);
         // Control tells the peers these host keys for as long as this future runs. A peer files
@@ -862,11 +881,12 @@ mod tests {
         pipe: usize,
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let ed25519 = russh::keys::Algorithm::Ed25519;
-        let config = std::sync::Arc::new(russh::server::Config {
+        let mut config = russh::server::Config {
             keys: vec![russh::keys::PrivateKey::random(&mut rand::rng(), ed25519).unwrap()],
-            inactivity_timeout: None,
             ..Default::default()
-        });
+        };
+        config.inactivity_timeout = super::idle_limit(None, &config);
+        let config = std::sync::Arc::new(config);
         let (near, far) = tokio::io::duplex(pipe);
         let addr = "100.64.0.1:22".parse().unwrap();
         let limiter = super::HeldCheckLimiter::default_limits();
@@ -880,6 +900,21 @@ mod tests {
             super::LOGIN_GRACE,
         );
         (near, tokio::spawn(serving))
+    }
+
+    /// Only a limit that somebody chose counts. `russh`'s own default does not.
+    #[test]
+    fn a_quiet_connection_has_no_limit_by_default() {
+        let minutes = |n: u64| Some(std::time::Duration::from_secs(n * 60));
+        let mut config = russh::server::Config::default();
+        assert_eq!(config.inactivity_timeout, minutes(10), "the docs say so");
+        assert_eq!(super::idle_limit(None, &config), None);
+        assert_eq!(super::idle_limit(Some(minutes(10)), &config), minutes(10));
+        config.inactivity_timeout = minutes(5);
+        assert_eq!(super::idle_limit(None, &config), minutes(5));
+        assert_eq!(super::idle_limit(Some(None), &config), None);
+        config.inactivity_timeout = None;
+        assert_eq!(super::idle_limit(None, &config), None);
     }
 
     /// The server closes the connection of a client that has not logged in when its deadline

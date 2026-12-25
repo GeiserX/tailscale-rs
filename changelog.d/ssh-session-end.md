@@ -8,6 +8,7 @@
   was started with. Under a daemon that ignored the hangup, for example one started with `nohup`, a
   shell ran on after its client had left.
 * **ssh:** `TS_SSH_LOGIN_GRACE_TIME`, `TS_SSH_IDLE_TIMEOUT`, `TS_SSH_DISABLE_PTY`,
-  `TS_SSH_IO_DRAIN_TIMEOUT` and `TS_SSH_HUP_ESCALATION` work as in Go. With no `TS_SSH_IDLE_TIMEOUT`,
-  the `inactivity_timeout` of the server's config still counts, which is 10 minutes by default. Go has
-  no limit then.
+  `TS_SSH_IO_DRAIN_TIMEOUT` and `TS_SSH_HUP_ESCALATION` work as in Go.
+* **ssh:** An SSH server no longer closes a connection that was quiet for 10 minutes, as in Go. That limit
+  was the default `inactivity_timeout` of `russh`, so this value now counts as not set, and any other
+  value still counts. For a limit of 10 minutes, set `TS_SSH_IDLE_TIMEOUT=10m`.
