@@ -284,7 +284,7 @@ fn decompress_frame(
     decompress_frame_within(zstd, frame, MAX_DECODED_NETMAP)
 }
 
-/// [`decompress_frame`] with a limit of `max` decompressed bytes.
+/// [`decompress_frame`] with a limit of `max` bytes, on the decompressed text and on the repaired one.
 fn decompress_frame_within(
     zstd: &mut zrip::DecompressContext,
     frame: &[u8],
@@ -292,7 +292,7 @@ fn decompress_frame_within(
 ) -> Option<alloc::vec::Vec<u8>> {
     // Not zstd-framed: a control plane that replied uncompressed. Return the bytes as-is.
     if frame.len() < ZSTD_MAGIC.len() || frame[..ZSTD_MAGIC.len()] != ZSTD_MAGIC {
-        return Some(repair_text(frame.to_vec()));
+        return repair_text(frame.to_vec(), max);
     }
 
     let header = zrip::frame::header::parse_frame_header(frame)
@@ -313,7 +313,7 @@ fn decompress_frame_within(
     // once (refusing one above the cap), and otherwise grows the `Vec` as blocks decode.
     let mut decoded = alloc::vec::Vec::new();
     match zstd.decompress_after_magic_into(&frame[ZSTD_MAGIC.len()..], &mut decoded, max as usize) {
-        Ok(_) => Some(repair_text(decoded)),
+        Ok(_) => repair_text(decoded, max),
         Err(zrip::DecompressError::OutputTooSmall) => {
             tracing::error!(
                 max,
@@ -334,7 +334,10 @@ fn decompress_frame_within(
 /// Go's `encoding/json` puts U+FFFD there and decodes the message (`decode.go`, `unquoteBytes`), one
 /// for each byte that is not UTF-8, so names that differ in the number of these bytes stay different.
 /// `serde_json` refuses the whole message, so one such name would end every map poll.
-fn repair_text(json: alloc::vec::Vec<u8>) -> alloc::vec::Vec<u8> {
+///
+/// U+FFFD is longer than the byte it replaces. `None` when the repaired text would be longer than
+/// `max` bytes, which is known before any of it is allocated.
+fn repair_text(json: alloc::vec::Vec<u8>, max: u64) -> Option<alloc::vec::Vec<u8>> {
     const REPLACEMENT: &[u8; 6] = b"\\ufffd";
     /// The UTF-16 unit that the `\uXXXX` escape at the start of `text` stands for.
     fn unit(text: &[u8]) -> Option<u32> {
@@ -347,7 +350,21 @@ fn repair_text(json: alloc::vec::Vec<u8>) -> alloc::vec::Vec<u8> {
     let mut json = match alloc::string::String::from_utf8(json) {
         Ok(text) => text.into_bytes(),
         Err(e) => {
-            let mut text = alloc::string::String::with_capacity(e.as_bytes().len());
+            let len: usize = (e.as_bytes().utf8_chunks())
+                .map(|chunk| {
+                    chunk.valid().len()
+                        + chunk.invalid().len() * char::REPLACEMENT_CHARACTER.len_utf8()
+                })
+                .sum();
+            if len as u64 > max {
+                tracing::error!(
+                    len,
+                    max,
+                    "repaired netmap frame exceeds bound; ending stream"
+                );
+                return None;
+            }
+            let mut text = alloc::string::String::with_capacity(len);
             for chunk in e.as_bytes().utf8_chunks() {
                 text.push_str(chunk.valid());
                 text.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
@@ -372,7 +389,7 @@ fn repair_text(json: alloc::vec::Vec<u8>) -> alloc::vec::Vec<u8> {
             break;
         }
     }
-    json
+    Some(json)
 }
 
 /// Runs the live map poll's per-frame work on one raw frame at a time.
@@ -1878,7 +1895,9 @@ mod tests {
     /// Go's `encoding/json` reads bytes that are not UTF-8, and half a surrogate pair, as U+FFFD.
     #[tokio::test]
     async fn text_that_is_not_unicode_is_repaired_like_go() {
-        let repaired = |json: &[u8]| String::from_utf8(repair_text(json.to_vec())).unwrap();
+        let repaired = |json: &[u8]| {
+            String::from_utf8(repair_text(json.to_vec(), MAX_DECODED_NETMAP).unwrap()).unwrap()
+        };
         for (sent, want) in [
             (&br#"plain \n \" \\ \u0026"#[..], r#"plain \n \" \\ \u0026"#),
             (br"\ud83d\ude00", r"\ud83d\ude00"),
@@ -1901,7 +1920,7 @@ mod tests {
         // Valid text is not copied.
         let valid = "a\u{e9}\\ud800".as_bytes().to_vec();
         let at = valid.as_ptr();
-        let same = repair_text(valid);
+        let same = repair_text(valid, MAX_DECODED_NETMAP).unwrap();
         assert_eq!(same.as_ptr(), at);
 
         let mut decoder = NetmapFrameDecoder::default();
@@ -2063,6 +2082,23 @@ mod tests {
         assert!(at_limit.len() < 4096, "a tiny frame on the wire");
         assert_eq!(within(&at_limit), Some(max));
         assert_eq!(within(&rle_frame(max + 1)), None);
+    }
+
+    /// The limit holds for the text after its repair too, compressed or not: exactly the limit is
+    /// taken, and one more byte ends the stream.
+    #[test]
+    fn repaired_text_has_the_limit_of_the_decompressed_text() {
+        let text = b"a\xff\xffb";
+        let mut frame = ZSTD_MAGIC.to_vec();
+        // No content size, a 1 MiB window; then the last block, stored raw.
+        frame.extend_from_slice(&[0x00, 10 << 3]);
+        frame.extend_from_slice(&((text.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(text);
+        for sent in [&frame[..], text] {
+            let repaired = "a\u{fffd}\u{fffd}b".as_bytes();
+            assert_eq!(decompress_within(sent, 8).as_deref(), Some(repaired));
+            assert_eq!(decompress_within(sent, 7), None);
+        }
     }
 
     /// A frame whose content checksum does not match its content ends the stream, as in Go
