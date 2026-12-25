@@ -695,6 +695,39 @@ fn sig_to_signum(sig: &Sig) -> Option<i32> {
     })
 }
 
+/// Start the login shell of `user` in a terminal of its own.
+async fn start_shell(
+    user: &ResolvedUser,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> std::io::Result<(pty_process::Pty, tokio::process::Child)> {
+    let (pty, pts) = pty_process::open().map_err(std::io::Error::other)?;
+
+    // Before the fork, because this reads the group database, which can also block.
+    let drop_privileges = {
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || PrivDrop::to(&user))
+            .await
+            .map_err(std::io::Error::other)??
+    };
+
+    // The child enters this directory while it is still root. `PrivDrop` goes on to the home.
+    let cmd = pty_process::Command::new(&user.shell)
+        .arg(LOGIN_SHELL_ARG)
+        .current_dir("/")
+        .env_clear()
+        .envs(env);
+
+    // SECURITY: the child becomes the user between fork and exec. If any step fails, there is no
+    // exec, so the shell never runs with the daemon's identity or groups.
+    //
+    // SAFETY: `PrivDrop::apply` makes system calls only and does not allocate, so it may run in
+    // the child of a process with several threads.
+    let cmd = unsafe { cmd.pre_exec(move || drop_privileges.apply()) };
+
+    let child = cmd.spawn(pts).map_err(std::io::Error::other)?;
+    Ok((pty, child))
+}
+
 impl ChannelHandler for ShellHandler {
     type Error = std::io::Error;
 
@@ -766,32 +799,7 @@ impl ChannelHandler for ShellHandler {
             }
         };
 
-        // Allocate the PTY master/subordinate pair.
-        let (pty, pts) = pty_process::open().map_err(std::io::Error::other)?;
-
-        // Before the fork, because this reads the group database, which can also block.
-        let drop_privileges = {
-            let user = user.clone();
-            tokio::task::spawn_blocking(move || PrivDrop::to(&user))
-                .await
-                .map_err(std::io::Error::other)??
-        };
-
-        let mut cmd = pty_process::Command::new(&user.shell);
-        cmd = cmd.arg(LOGIN_SHELL_ARG).current_dir(&user.home).env_clear();
-        for (k, v) in env {
-            cmd = cmd.env(k, v);
-        }
-
-        // SECURITY: the child becomes the user between fork and exec. If any step fails, there is no
-        // exec, so the shell never runs with the daemon's identity or groups.
-        //
-        // SAFETY: `PrivDrop::apply` makes system calls only and does not allocate, so it may run in
-        // the child of a process with several threads.
-        cmd = unsafe { cmd.pre_exec(move || drop_privileges.apply()) };
-
-        let mut child = cmd.spawn(pts).map_err(std::io::Error::other)?;
-
+        let (pty, mut child) = start_shell(&user, env).await?;
         let (pty_read, pty_write) = pty.into_split();
         let child_pid = Arc::new(ChildPid::new(child.id().unwrap_or(0)));
 
@@ -1317,6 +1325,52 @@ mod tests {
         let out = run_shell_to_eof(b"cat; cat; echo ran-$((40 + 2))\n").await;
         assert!(out.contains("ran-42"), "both `cat`s ended: {out:?}");
         run_shell_to_eof(b"cat\n").await;
+    }
+
+    /// Run `script` in the login shell of `user`, and return what its terminal showed and how it
+    /// ended.
+    async fn login_shell_of(
+        user: &ResolvedUser,
+        script: &str,
+    ) -> (String, std::process::ExitStatus) {
+        let (mut pty, mut child) = start_shell(user, build_env(user)).await.unwrap();
+        pty.write_all(script.as_bytes()).await.unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        let ended = async {
+            while let Ok(n @ 1..) = pty.read(&mut buf).await {
+                seen.extend_from_slice(&buf[..n]);
+            }
+            child.wait().await.unwrap()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(20), ended)
+            .await
+            .expect("the shell ends");
+        (String::from_utf8_lossy(&seen).into_owned(), status)
+    }
+
+    /// This user, with a plain shell that reads no settings from the home.
+    async fn me_in(home: &str) -> ResolvedUser {
+        ResolvedUser {
+            home: home.into(),
+            shell: "/bin/sh".into(),
+            ..account::resolve(&nix::unistd::Uid::current().to_string())
+                .await
+                .unwrap()
+        }
+    }
+
+    /// An account whose home is missing still gets its shell, as in Go
+    /// (`ssh/tailssh/incubator.go:894-899`).
+    #[tokio::test]
+    async fn a_shell_starts_without_a_home() {
+        for (home, want) in [("/usr", "at:/usr."), ("/no-such-home", "at:/.")] {
+            // The terminal echoes the line, so the line does not hold what it prints.
+            let script = "echo at:$(pwd -P).; exit 3\n";
+            let (seen, status) = login_shell_of(&me_in(home).await, script).await;
+            assert_eq!(status.code(), Some(3), "{home}: {seen}");
+            assert!(seen.contains(want), "{home}: {seen}");
+        }
     }
 
     /// Run `script` in a shell with a terminal of its own, wait until it prints "ready", and run

@@ -1,6 +1,6 @@
 //! Local accounts: who a session runs as, and how its process becomes that user.
 
-use std::{ffi::CString, io, path::PathBuf};
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
 
 use nix::unistd::{Gid, Uid, User};
 
@@ -24,7 +24,7 @@ pub(super) struct ResolvedUser {
     pub(super) uid: Uid,
     /// Numeric primary group id to `setgid` to.
     pub(super) gid: Gid,
-    /// Home directory (used as the shell's working directory and `$HOME`).
+    /// Home directory: `$HOME`, and where the shell starts if the user may enter it.
     pub(super) home: PathBuf,
     /// Login shell to exec (falls back to [`DEFAULT_SHELL`] if the passwd entry is empty).
     pub(super) shell: PathBuf,
@@ -234,6 +234,8 @@ enum PrivDropStep {
     SetUid(Uid),
     /// Fail unless the process now runs as this user and group.
     Verify(Uid, Gid),
+    /// Go to this directory, with the rights of the user. If that fails, stay where the process is.
+    EnterHome(CString),
 }
 
 impl PrivDropStep {
@@ -250,6 +252,10 @@ impl PrivDropStep {
                 } else {
                     Err(nix::errno::Errno::EPERM.into())
                 }
+            }
+            Self::EnterHome(home) => {
+                let _ = rustix::process::chdir(home.as_c_str());
+                Ok(())
             }
         }
     }
@@ -271,17 +277,21 @@ impl PrivDrop {
         // Only root may set groups. A daemon that is not root can still run a session as itself, if
         // there is nothing to change (Go `setGroups`, `ssh/tailssh/incubator.go:1444-1449`).
         let keep = !nix::unistd::geteuid().is_root() && has_groups(&groups);
-        Ok(Self::plan(user.uid, user.gid, (!keep).then_some(groups)))
+        let home = CString::new(user.home.as_os_str().as_bytes())?;
+        let groups = (!keep).then_some(groups);
+        Ok(Self::plan(user.uid, user.gid, groups, home))
     }
 
     /// The order is what makes it safe: the groups and the gid need the privilege that `setuid`
-    /// gives up, so the uid goes last.
-    fn plan(uid: Uid, gid: Gid, groups: Option<Vec<Gid>>) -> Self {
-        let mut steps = Vec::with_capacity(4);
+    /// gives up, so the uid goes after them. The home comes last, so that root's rights open no
+    /// directory for the user (Go `ssh/tailssh/incubator.go:894-899`).
+    fn plan(uid: Uid, gid: Gid, groups: Option<Vec<Gid>>, home: CString) -> Self {
+        let mut steps = Vec::with_capacity(5);
         steps.extend(groups.map(PrivDropStep::SetGroups));
         steps.push(PrivDropStep::SetGid(gid));
         steps.push(PrivDropStep::SetUid(uid));
         steps.push(PrivDropStep::Verify(uid, gid));
+        steps.push(PrivDropStep::EnterHome(home));
         Self(steps)
     }
 
@@ -315,7 +325,7 @@ mod tests {
 
         let drop = drop.clone();
         let mut command = std::process::Command::new(program);
-        command.args(args);
+        command.args(args).current_dir("/");
         // SAFETY: `PrivDrop::apply` is async-signal-safe.
         unsafe { command.pre_exec(move || drop.apply()) };
         let output = command.output()?;
@@ -411,10 +421,10 @@ mod tests {
 
     /// The daemon's groups go first and the uid last, on every platform, and the result is checked.
     #[test]
-    fn the_steps_are_groups_then_gid_then_uid_then_the_check() {
+    fn the_steps_are_groups_then_gid_then_uid_then_the_check_then_home() {
         let me = ResolvedUser::from(User::from_uid(Uid::current()).unwrap().unwrap());
         let groups = gids(&[me.gid.as_raw(), 12]);
-        let PrivDrop(steps) = PrivDrop::plan(me.uid, me.gid, Some(groups.clone()));
+        let PrivDrop(steps) = PrivDrop::plan(me.uid, me.gid, Some(groups.clone()), c"/home".into());
         assert_eq!(
             steps,
             [
@@ -422,8 +432,28 @@ mod tests {
                 PrivDropStep::SetGid(me.gid),
                 PrivDropStep::SetUid(me.uid),
                 PrivDropStep::Verify(me.uid, me.gid),
+                PrivDropStep::EnterHome(c"/home".into()),
             ]
         );
+    }
+
+    /// The program starts in the user's home, and still starts if the user has none that it can
+    /// enter.
+    #[test]
+    fn a_home_that_cannot_be_entered_does_not_stop_the_program() {
+        let mut me = ResolvedUser::from(User::from_uid(Uid::current()).unwrap().unwrap());
+        let home = std::env::temp_dir().canonicalize().unwrap();
+        for (home, want) in [
+            (home.clone(), home),
+            ("/no-such-home".into(), "/".into()),
+            ("/etc/passwd".into(), "/".into()),
+            ("".into(), "/".into()),
+        ] {
+            me.home = home;
+            let drop = PrivDrop::to(&me).unwrap();
+            let printed = run_as(&drop, "/bin/pwd", &["-P"]).unwrap();
+            assert_eq!(printed.trim_end(), want.to_str().unwrap(), "{:?}", me.home);
+        }
     }
 
     /// For any other user than the one it runs as, the daemon replaces its groups. The step is left
@@ -529,6 +559,28 @@ mod tests {
             let printed = run_as(&drop, "id", &[flag]).unwrap();
             assert_eq!(printed.trim(), id.to_string(), "id {flag}");
         }
+        // It enters the home with the user's rights, not with root's.
+        let home = std::env::temp_dir().join(format!("tsrs-ssh-home-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&home, private).unwrap();
+        let at = |uid: Uid| {
+            std::os::unix::fs::chown(&home, Some(uid.as_raw()), None).unwrap();
+            let user = ResolvedUser {
+                home: home.clone(),
+                ..user.clone()
+            };
+            run_as(&PrivDrop::to(&user).unwrap(), "/bin/pwd", &["-P"])
+        };
+        let (roots, own) = (at(Uid::from_raw(0)), at(user.uid));
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!(
+            roots.unwrap().trim_end(),
+            "/",
+            "a home that only root enters"
+        );
+        assert_eq!(own.unwrap().trim_end(), home.to_str().unwrap());
         // Neither can come back.
         let back = run_as(&drop, "sh", &["-c", "id -ru; id -rg"]).unwrap();
         assert_eq!(
