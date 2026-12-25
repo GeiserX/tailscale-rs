@@ -22,8 +22,9 @@
 //! (`jwk` header) → account URL (the `kid`), 4. `newOrder` → authorization + finalize URLs,
 //! 5. POST-as-GET the authorization → the `dns-01` challenge `token`, 6. compute the key
 //! authorization + TXT digest ([RFC 8555] §8.1/§8.4, [RFC 7638] §3) and publish it via the
-//! [`crate::cert::PublishTxt`] seam (control's `set-dns`), 7. signal the challenge ready, poll the
-//! authorization to `valid` and the order to `ready`, 8. finalize with a fresh-cert-key CSR, poll the order to `valid`,
+//! [`crate::cert::PublishTxt`] seam (control's `set-dns`), 7. after the last record, wait until the CA
+//! can see them ([`crate::cert::PublishTxt::settle`]), signal every challenge ready, poll the
+//! authorizations to `valid` and the order to `ready`, 8. finalize with a fresh-cert-key CSR, poll the order to `valid`,
 //! 9. download the PEM chain and assemble an [`IssuedCert`] (the chain + leaf-key PEMs and a
 //! [`CertifiedKey`] built from them via [`crate::cert::certified_key_from_pem`]).
 //!
@@ -686,11 +687,17 @@ pub async fn issue_certificate(
         .ok_or_else(|| CertError::Acme("order missing finalize URL".into()))?
         .to_string();
 
-    // 5–7. For each authorization: find dns-01, publish TXT, signal ready.
+    // 5–6. For each authorization: find dns-01, publish TXT.
+    let mut challenge_urls = Vec::new();
     for authz_url in &authorizations {
         let authz_resp = session.post("authorization", authz_url, &[]).await?;
         let authz: Value = serde_json::from_slice(&authz_resp.body)
             .map_err(|e| CertError::Acme(format!("authorization JSON: {e}")))?;
+        // The CA can reuse the authorization of an earlier order (Go `issueACMECert`,
+        // `feature/acme/cert.go:704-706`).
+        if authz.get("status").and_then(Value::as_str) == Some("valid") {
+            continue;
+        }
         let challenge = authz
             .get("challenges")
             .and_then(Value::as_array)
@@ -714,15 +721,23 @@ pub async fn issue_certificate(
             .publish_txt(&dns01.record_name, &dns01.txt_value)
             .await?;
 
-        // 7. Signal ready: POST the challenge URL with payload `{}`.
-        let challenge_url = Url::parse(&challenge_url)
-            .map_err(|e| CertError::Acme(format!("challenge URL: {e}")))?;
+        challenge_urls.push(
+            Url::parse(&challenge_url)
+                .map_err(|e| CertError::Acme(format!("challenge URL: {e}")))?,
+        );
+    }
+    // 7. Signal ready only when every record is published and had time to spread: both records of a
+    // wildcard have the same name, and a resolver of the CA can keep the first answer it gets (Go
+    // `issueACMECert`, `feature/acme/cert.go:739-751`).
+    if !challenge_urls.is_empty() {
+        publisher.settle().await;
+    }
+    for challenge_url in &challenge_urls {
+        // POST the challenge URL with payload `{}`.
         session
-            .post("challenge-ready", &challenge_url, b"{}")
+            .post("challenge-ready", challenge_url, b"{}")
             .await?;
     }
-    // Wait only after every record is published: both records of a wildcard have the same name, so
-    // the CA can then see both in one lookup (Go waits in a second loop too).
     for authz_url in &authorizations {
         poll_status(&mut session, authz_url, "authorization", &["valid"]).await?;
     }
@@ -1324,6 +1339,10 @@ mod tests {
             self.lock().unwrap().push((name.into(), value.into()));
             Box::pin(async { Ok(()) })
         }
+
+        fn settle(&self) -> Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
     }
 
     /// One HTTP answer of a [`FakeCa`]: status line, extra header lines, body.
@@ -1345,6 +1364,8 @@ mod tests {
         next_nonce: u64,
         /// The names of the order, and whether the authorization of each is valid.
         names: Vec<(String, bool)>,
+        /// How many authorizations of the order, from the first, are valid from an earlier order.
+        reused: usize,
         /// How often the order still shows `pending` after all its authorizations are valid.
         pending_polls: usize,
         ready: bool,
@@ -1500,7 +1521,8 @@ mod tests {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .map(|id| (id["value"].as_str().unwrap().to_owned(), false))
+                        .enumerate()
+                        .map(|(i, id)| (id["value"].as_str().unwrap().to_owned(), i < self.reused))
                         .collect();
                     let location = format!("Location: {base}/order\r\n");
                     ("201 Created", location, order("pending", self.names.len()))
@@ -1740,6 +1762,67 @@ mod tests {
             order_names(name),
             ["*.node.tailnet.ts.net", "node.tailnet.ts.net"]
         );
+    }
+
+    /// Publishes to a [`FakeCa`] and notes each step among the requests that the CA gets.
+    struct Noted<'a>(&'a FakeCa);
+
+    impl PublishTxt for Noted<'_> {
+        fn publish_txt(
+            &self,
+            name: &str,
+            value: &str,
+        ) -> Pin<Box<dyn core::future::Future<Output = Result<(), CertError>> + Send + '_>>
+        {
+            let (name, value) = (name.to_owned(), value.to_owned());
+            Box::pin(async move {
+                self.0.state.lock().unwrap().requests.push("publish".into());
+                self.0.records.publish_txt(&name, &value).await
+            })
+        }
+
+        fn settle(&self) -> Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async { self.0.state.lock().unwrap().requests.push("settle".into()) })
+        }
+    }
+
+    /// The CA hears of the first challenge only after every record is published and had time to
+    /// spread. An authorization that is already valid gets no record and no challenge.
+    #[tokio::test]
+    async fn challenges_start_after_all_records_and_skip_valid_authorizations() {
+        for (reused, want) in [
+            (
+                0,
+                &["publish", "publish", "settle", "/chall/0", "/chall/1"][..],
+            ),
+            (1, &["publish", "settle", "/chall/1"][..]),
+            (2, &[][..]),
+        ] {
+            let ca = FakeCa::start(CaState {
+                reused,
+                ..CaState::default()
+            })
+            .await;
+            let name = "*.node.tailnet.ts.net";
+            issue_certificate(name, &ca.directory, &fresh_key(), &Noted(&ca))
+                .await
+                .expect("the fake CA issues");
+            let state = ca.state.lock().unwrap();
+            let steps: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|step| !step.starts_with('/') || step.starts_with("/chall"))
+                .collect();
+            assert_eq!(steps, want, "{reused} valid from an earlier order");
+        }
+    }
+
+    /// A publisher that does not say otherwise waits as long as Go.
+    #[tokio::test(start_paused = true)]
+    async fn records_get_30_seconds_to_spread() {
+        let start = tokio::time::Instant::now();
+        MockPublisher::new().settle().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 
     /// A CA can refuse a nonce at any time (RFC 8555 section 6.5). The request is sent again with a

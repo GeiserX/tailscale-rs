@@ -60,6 +60,9 @@ use tokio_rustls::rustls::{
 /// the ACME engine ([`crate::acme`], `acme` feature) calls it without depending on the actor types.
 /// `name` is the FULL record name (`_acme-challenge.<host>.<tailnet>.ts.net`), `value` the
 /// base64url-unpadded DNS-01 digest. Returning `Err` fails the issuance closed (no cert).
+///
+/// One name can get more than one value: a wildcard order needs two at the same name. A publisher must
+/// keep the earlier values, as control does (Go `issueACMECert`, `feature/acme/cert.go:691-695`).
 #[cfg(feature = "acme")]
 pub trait PublishTxt {
     /// Publish the DNS-01 challenge TXT record via `POST /machine/set-dns`. Resolves once control
@@ -69,7 +72,22 @@ pub trait PublishTxt {
         name: &str,
         value: &str,
     ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<(), CertError>> + Send + '_>>;
+
+    /// Wait until the CA can see the published records. It is called once per order, after the last
+    /// record is published and before the CA is asked to look at the first one.
+    ///
+    /// The default waits [`DNS_SETTLE`]. Override it if your records are visible at once, for example
+    /// in a test.
+    fn settle(&self) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(DNS_SETTLE))
+    }
 }
+
+/// How long an order waits between the last published TXT record and the first challenge. Go
+/// `defaultDNSSettle` (`feature/acme/acme.go:185-190`), the same 30 seconds: control answers before the
+/// record is on all DNS servers of the zone, and the CA looks from several places that must all see it.
+#[cfg(feature = "acme")]
+pub const DNS_SETTLE: core::time::Duration = core::time::Duration::from_secs(30);
 
 /// Map a [`crate::tokio::SetDnsError`] into [`CertError::Acme`].
 ///
