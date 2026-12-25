@@ -16,7 +16,8 @@ use crate::tokio::{
 
 const CHALLENGE_MAGIC: [u8; 5] = [0xFF, 0xFF, 0xFF, b'T', b'S'];
 const HANDSHAKE_HEADER_KEY: &str = "X-Tailscale-Handshake";
-const MAX_CHALLENGE_LENGTH: usize = 1024;
+/// Maximum early payload length accepted before HTTP/2 (Go v1.106.8 `control/ts2021/conn.go:144`).
+const MAX_CHALLENGE_LENGTH: usize = 10 << 20;
 const UPGRADE_HEADER_VALUE: &str = "tailscale-control-protocol";
 
 lazy_static::lazy_static! {
@@ -363,11 +364,21 @@ where
         ));
     }
 
-    // Read and discard the challenge JSON.
-    let mut limited = conn.take(challenge_len as _);
-    tokio::io::copy(&mut limited, &mut tokio::io::sink())
+    // Read and discard the challenge JSON in bounded chunks without allocating the full payload.
+    let mut limited = conn.take(challenge_len as u64);
+    let copied = tokio::io::copy(&mut limited, &mut tokio::io::sink())
         .await
         .map_err(|err| ConnectionError::io_error("body", "challenge", err))?;
+    if copied != challenge_len as u64 {
+        return Err(ConnectionError::io_error(
+            "body",
+            "challenge",
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("truncated early payload: got {copied} of {challenge_len} bytes"),
+            ),
+        ));
+    }
 
     tracing::trace!(
         n_bytes = challenge_len,
@@ -565,6 +576,56 @@ mod tests {
         let mut out = Vec::new();
         conn.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, payload);
+    }
+
+    /// An early payload larger than 1024 bytes (e.g. 4 KiB) must be accepted and discarded
+    /// in chunks, matching Go's 10 MiB ceiling (`control/ts2021/conn.go:144`).
+    #[tokio::test]
+    async fn challenge_over_1024_bytes_succeeds() {
+        let json = vec![b' '; 4096];
+        let payload = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+        let mut data = make_challenge(&json);
+        data.extend_from_slice(payload);
+
+        let (mut writer, reader) = duplex(8192);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&data).await.unwrap();
+        });
+
+        let mut conn = read_challenge_packet(reader).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        write_task.await.unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[tokio::test]
+    async fn challenge_over_10_mib_is_rejected() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&CHALLENGE_MAGIC);
+        header.extend_from_slice(&((MAX_CHALLENGE_LENGTH as u32) + 1).to_be_bytes());
+        let err = read_challenge_packet(&header[..])
+            .await
+            .err()
+            .expect("oversized early payload must fail");
+        assert_eq!(
+            err,
+            ConnectionError::Internal(InternalErrorKind::ChallengeLength)
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_challenge_returns_error() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&CHALLENGE_MAGIC);
+        data.extend_from_slice(&100u32.to_be_bytes());
+        data.extend_from_slice(&[b'x'; 10]);
+        let err = read_challenge_packet(&data[..])
+            .await
+            .err()
+            .expect("truncated early payload must fail");
+        assert_eq!(err, ConnectionError::Internal(InternalErrorKind::Io));
     }
 
     /// Test that when the server skips the early challenge and goes straight to HTTP/2
