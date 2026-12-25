@@ -167,6 +167,9 @@ pub(crate) const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 /// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`).
 pub(crate) const MAGIC_DNS_IP_V6: Ipv6Addr =
     Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+/// Symbolic name for the MagicDNS service endpoint, Go `dnsSymbolicFQDN`
+/// (`net/dns/resolver/tsdns.go:45`).
+const MAGIC_DNS_SYMBOLIC_NAME: &str = "magicdns.localhost-tailscale-daemon";
 /// The DNS service port.
 const MAGIC_DNS_PORT: u16 = 53;
 
@@ -551,7 +554,7 @@ impl DnsView {
         };
         v4.into_iter().chain([ip]).find_map(|ip| {
             if ip == MAGIC_DNS_IP || ip == MAGIC_DNS_IP_V6 {
-                return Some("magicdns.localhost-tailscale-daemon".to_owned());
+                return Some(MAGIC_DNS_SYMBOLIC_NAME.to_owned());
             }
             let record = self.cfg.extra_records.iter().find(|rec| rec.addr == ip);
             record
@@ -994,6 +997,21 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     const CLASS_IN: u16 = 1;
     if q.qclass != CLASS_IN {
         return Some(forward_or_nodata(view, &canon, buf, id, q, query_flags));
+    }
+
+    // Go v1.106.8 net/dns/resolver/tsdns.go:45,763-773: answer forward A and AAAA lookups for the
+    // symbolic name returned by PTR queries on the MagicDNS service addresses.
+    if canon == MAGIC_DNS_SYMBOLIC_NAME {
+        match q.qtype {
+            QType::A => return Some(reply(Rcode::NoError, &[RData::A(MAGIC_DNS_IP.octets())])),
+            QType::Aaaa => {
+                return Some(reply(
+                    Rcode::NoError,
+                    &[RData::Aaaa(MAGIC_DNS_IP_V6.octets())],
+                ));
+            }
+            _ => {}
+        }
     }
 
     // The first of `addrs` that the query asks for. IPv6 only where this host uses it: elsewhere
@@ -9201,5 +9219,70 @@ mod tests {
             Some("extra.example"),
             "uncovered extra record zone supplies the SOA"
         );
+    }
+
+    #[test]
+    fn symbolic_magicdns_name_answers_a_and_aaaa() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("1.1.1.1:53")];
+
+        // A -> 100.100.100.100
+        for labels in [
+            &["magicdns", "localhost-tailscale-daemon"][..],
+            &["MagicDNS", "Localhost-Tailscale-Daemon"][..],
+        ] {
+            let q = build_query(0x7101, labels, 1, 1);
+            let Decision::Reply(resp) = decide(&view, &q).expect("decides") else {
+                panic!("expected local A reply for {labels:?}");
+            };
+            assert_eq!(parse_header(&resp), (0x7101, 0, 1));
+            assert_eq!(&resp[resp.len() - 4..], &MAGIC_DNS_IP.octets());
+        }
+
+        // AAAA -> fd7a:115c:a1e0::53 (even with tailnet_ipv6 off, matching Go resolveLocal)
+        let q6 = build_query(0x7102, &["magicdns", "localhost-tailscale-daemon"], 28, 1);
+        let Decision::Reply(resp6) = decide(&view, &q6).expect("decides") else {
+            panic!("expected local AAAA reply");
+        };
+        assert_eq!(parse_header(&resp6), (0x7102, 0, 1));
+        assert_eq!(&resp6[resp6.len() - 16..], &MAGIC_DNS_IP_V6.octets());
+
+        // Also works with magic_dns disabled (Go checks dnsSymbolicFQDN unconditionally).
+        let mut no_magic = view.clone();
+        no_magic.cfg.magic_dns = false;
+        let q_off = build_query(0x7103, &["magicdns", "localhost-tailscale-daemon"], 1, 1);
+        let Decision::Reply(resp_off) = decide(&no_magic, &q_off).expect("decides") else {
+            panic!("expected local A reply with magic_dns off");
+        };
+        assert_eq!(parse_header(&resp_off), (0x7103, 0, 1));
+        assert_eq!(&resp_off[resp_off.len() - 4..], &MAGIC_DNS_IP.octets());
+
+        // Still gated by accept_dns = false -> REFUSED.
+        let mut declined = view.clone();
+        declined.accept_dns = false;
+        let Decision::Reply(resp_ref) = decide(&declined, &q_off).expect("decides") else {
+            panic!("expected REFUSED when accept_dns is false");
+        };
+        assert_eq!(parse_header(&resp_ref).1, 5, "REFUSED");
+
+        // Non-A/AAAA types (e.g. TXT) fall through to forwarding as in Go.
+        let q_txt = build_query(0x7104, &["magicdns", "localhost-tailscale-daemon"], 16, 1);
+        assert!(matches!(
+            decide(&view, &q_txt),
+            Some(Decision::Forward { .. })
+        ));
+
+        // Symbolic name beats an ExtraRecord for the same FQDN (Go checks dnsSymbolicFQDN first).
+        let mut with_extra = view.clone();
+        with_extra.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: MAGIC_DNS_SYMBOLIC_NAME.to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+        });
+        let q_a = build_query(0x7105, &["magicdns", "localhost-tailscale-daemon"], 1, 1);
+        let Decision::Reply(resp_extra) = decide(&with_extra, &q_a).expect("decides") else {
+            panic!("expected symbolic A reply over extra record");
+        };
+        assert_eq!(parse_header(&resp_extra), (0x7105, 0, 1));
+        assert_eq!(&resp_extra[resp_extra.len() - 4..], &MAGIC_DNS_IP.octets());
     }
 }
