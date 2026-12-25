@@ -180,8 +180,9 @@ These changes matter only if you use the packet engine without `Device`.
 - `ts_dataplane::DataPlane::process_inbound_from` takes the peer and the `Path` together.
   `InboundResult` has the new field `cookie_replies`, with the peer, the `Path` and the packet.
 - `new_underlay_transport` and `new_drop_oldest_underlay_transport` of the async `DataPlane` return an
-  `UnderlaySender`. Its `send` is for a transport that authenticates the peer. Any other transport must
-  use `send_with_path`.
+  `UnderlaySender`. Only a transport that authenticates the peer may use `send` or pass `None` as the
+  path. Otherwise pass `Some(path)` to `send_with_path`, `send_what_fits` and `send_when_room`. When
+  passing the remainder from `send_what_fits` to `send_when_room`, keep the same peer and path.
 - The async `DataPlane` sends a cookie reply for `Path::Authenticated` to that transport. It gives the
   others to the queue that you set with the new `install_cookie_reply_sink`, and drops them if there is
   none. Take them from there and send them with the new `ts_magicsock::MagicSock::send_on_path`.
@@ -190,22 +191,24 @@ These changes matter only if you use the packet engine without `Device`.
 - `ts_magicsock::ReceivedData` has the new field `relay_vni`. Set it to `None` where you build the struct
   for data that did not come through a peer relay.
 
-### Packets that wait in the data plane
+### Receive queue limits
 
-These changes matter only if you use the packet engine without `Device`.
+The `Device` API is unchanged. For direct users of the async packet engine:
 
-- `ts_dataplane::async_tokio::DataplaneFromOverlay` is a `ts_dataplane::packet_queue::Receiver` instead of
-  tokio's `UnboundedReceiver`. `recv`, `poll_recv`, `try_recv`, `close`, `is_closed`, `len` and
-  `is_empty` work as before. The other methods of tokio's type, for example `recv_many` and
-  `blocking_recv`, are not there. Write the type as `DataplaneFromOverlay` where you name it.
-- That queue now has a limit, `OVERLAY_OUTPUT_BYTES`. Read it all the time: the data plane does not wait
-  for you, and it drops packets that do not fit. The metric
-  `dataplane_overlay_queue_full_dropped_packets` counts them.
-- `UnderlaySender::send` and `send_with_path` still return at once, but they drop packets that the data
-  plane has no room for. The metric `dataplane_underlay_queue_full_dropped_packets` counts them. If your
-  transport reads a network connection, use the new `send_when_room` and read on when it returns.
-- If you use `install_disco_key_sink`, read the sink without waiting for anything else, or use the new
-  `install_disco_key_hook` and keep only the last key of each peer.
+- Both `new_overlay_transport` and `new_bounded_overlay_transport` return a
+  `ts_dataplane::async_tokio::DataplaneFromOverlay` receiver. Use this alias for the
+  `ts_dataplane::packet_queue::Receiver`. It supports `recv`, `poll_recv`, `try_recv`, `close`,
+  `is_closed`, `len` and `is_empty`. Replace calls to Tokio's `recv_many` or `blocking_recv` with
+  a loop over `recv`. The test helper `UnderlaySender::for_test` also returns a `packet_queue::Receiver`.
+- Read the overlay queue promptly. The data plane drops packets that do not fit within
+  `OVERLAY_OUTPUT_BYTES` and counts them in `dataplane_overlay_queue_full_dropped_packets`.
+- `UnderlaySender::send` and `send_with_path` return immediately and count packets dropped at capacity
+  in `dataplane_underlay_queue_full_dropped_packets`. For a network transport, await `send_when_room`
+  before reading again. To queue a prefix immediately, use `send_what_fits` and pass any remaining
+  packets to `send_when_room` with the same peer and path.
+- `install_disco_key_sink` uses an unbounded channel. Drain it promptly or use
+  `install_disco_key_hook` with a nonblocking callback. If you combine pending advertisements, retain
+  the last two distinct keys per peer so the tracker can distinguish a rotation from a duplicate.
 
 ### Protocol of a WireGuard session
 
