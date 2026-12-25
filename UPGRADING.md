@@ -249,6 +249,11 @@ The `Device` API is unchanged. For direct users of the async packet engine:
   it to the time at which you hand the probe to the socket, after any wait for the socket.
   `ts_magicsock::NetcheckReply` has the same field, so you can copy it from there.
 
+### Host networking on Linux
+
+- `ts_host_net::LinuxNetfilter` has the new fields `udp_port_v4` and `udp_port_v6`. Set them to the port
+  of your WireGuard socket if the firewall must let it in, or to `None`. `Device` does this for you.
+
 ## 0.70.0
 
 ### Setting an exit node

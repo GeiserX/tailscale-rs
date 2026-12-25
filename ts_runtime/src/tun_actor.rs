@@ -2523,6 +2523,9 @@ impl TunActor {
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
+        // From before the routes go in, so that no change of the port is missed.
+        #[cfg(any(target_os = "linux", test))]
+        self.follow_underlay(slf.clone());
         // Host-route gating is read live from `Env` on every apply: subnet routes are gated on
         // `--accept-routes`, and the host `/0` is installed whenever an exit node is configured
         // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list arrives, so
@@ -2536,6 +2539,22 @@ impl TunActor {
         self.reconcile_host_dns();
         self.sync_withdrawal_cleanup_retry(slf);
         Ok(())
+    }
+
+    /// Apply the routes again whenever the underlay socket moves.
+    #[cfg(any(target_os = "linux", test))]
+    fn follow_underlay(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        let mut addr = self.env.underlay_addr.subscribe();
+        self.joinset.spawn(async move {
+            while addr.changed().await.is_ok() {
+                let Some(slf) = slf.upgrade() else {
+                    return;
+                };
+                if slf.tell(UnderlayMoved).await.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Recompute the host routes from the live preferences and the retained peers, and apply
@@ -2583,6 +2602,7 @@ impl TunActor {
             // Go v1.106.0 ipn/ipnlocal/local.go:6929-6945,7199-7204.
             // Withdrawal above uses the empty router config, including mode off.
             let prefs = *self.env.linux_netfilter_rx.borrow();
+            let (udp_port_v4, udp_port_v6) = udp_ports(*self.env.underlay_addr.borrow());
             routes.new_exit_node = new_exit_node;
             routes.netfilter = ts_host_net::LinuxNetfilter {
                 mode: match prefs.mode {
@@ -2593,6 +2613,8 @@ impl TunActor {
                 snat_subnet_routes: prefs.snat_subnet_routes,
                 stateful_filtering: prefs.stateful_filtering,
                 remove_cgnat_drop_rule: self_node.has_node_attr("disable-linux-cgnat-drop-rule"),
+                udp_port_v4,
+                udp_port_v6,
             };
             routes
         };
@@ -3112,6 +3134,34 @@ impl Message<RulesDeleted> for TunActor {
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
+}
+
+/// The underlay socket is at another port: let the firewall accept that one instead (Go v1.106.8
+/// `wgengine/router/osrouter/router_linux.go:710-766`).
+#[cfg(any(target_os = "linux", test))]
+struct UnderlayMoved;
+
+#[cfg(any(target_os = "linux", test))]
+impl Message<UnderlayMoved> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: UnderlayMoved, ctx: &mut Context<Self, Self::Reply>) {
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+            log_resteer_failure(&e);
+        }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// The UDP ports of the underlay socket for IPv4 and IPv6. A socket on `[::]` serves both.
+fn udp_ports(underlay: Option<SocketAddr>) -> (Option<u16>, Option<u16>) {
+    let port = |serves: bool| underlay.filter(|_| serves).map(|a| a.port());
+    let ip = underlay.map(|a| a.ip());
+    (
+        port(ip.is_some_and(|ip| ip.is_ipv4() || ip.is_unspecified())),
+        port(ip.is_some_and(|ip| ip.is_ipv6())),
+    )
 }
 
 /// Stop the TUN actor after its data path failed to start.
@@ -8423,6 +8473,39 @@ pub(crate) mod tests {
             }
             actor.ask(empty_peer_state()).await.unwrap();
             assert_eq!(*env.firewall_mode.borrow(), "ipt-default");
+        }
+
+        /// The firewall accepts the UDP port of the node, and follows it to another one.
+        #[tokio::test(start_paused = true)]
+        async fn the_firewall_follows_the_underlay_port() {
+            let (actor, env, _prefs, _health, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let v4 = |port| core::net::SocketAddr::from(([0; 4], port));
+            let v6 = |port| core::net::SocketAddr::from(([0; 16], port));
+            env.underlay_addr.send_replace(Some(v4(41641)));
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let ports = || {
+                let log = log.lock().unwrap();
+                let netfilter = log.route_calls.last().unwrap().netfilter;
+                (netfilter.udp_port_v4, netfilter.udp_port_v6)
+            };
+            assert_eq!(ports(), (Some(41641), None));
+            for (addr, expected) in [
+                (Some(v4(41642)), (Some(41642), None)),
+                (Some(v6(41643)), (Some(41643), Some(41643))),
+                (None, (None, None)),
+            ] {
+                env.underlay_addr.send_replace(addr);
+                tokio::time::sleep(core::time::Duration::from_secs(1)).await;
+                assert_eq!(ports(), expected);
+            }
         }
 
         /// The retry after a refused address brings the IPv6 nameserver along.

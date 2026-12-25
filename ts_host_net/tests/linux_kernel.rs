@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    net::UdpSocket,
     os::unix::fs::PermissionsExt as _,
     time::{Duration, Instant},
 };
@@ -151,6 +152,18 @@ fn root_slow_dns_programs_share_one_time_limit() {
     let calls = std::fs::read_to_string("/mnt/calls").unwrap();
     assert_eq!(calls.lines().last(), Some("revert ts0"), "{calls}");
 }
+
+/// Whether the firewall lets a datagram to this port of this machine in.
+fn comes_in(ip: &str, port: u16) -> bool {
+    let socket = UdpSocket::bind((ip, port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let from = UdpSocket::bind((ip, 0)).unwrap();
+    from.send_to(b"x", (ip, port)).unwrap();
+    socket.recv(&mut [0]).is_ok()
+}
+
 #[test]
 #[ignore = "needs root"]
 fn root_firewall_rules_go_in_and_out() {
@@ -158,7 +171,9 @@ fn root_firewall_rules_go_in_and_out() {
         return;
     }
     links();
-    // Rules of the administrator, in both tools, which have to survive.
+    // Rules of the administrator, in both tools, which have to survive. Nothing else comes in.
+    sh("iptables -P INPUT DROP");
+    sh("ip6tables -P INPUT DROP");
     sh("iptables -A INPUT -s 203.0.113.1 -j DROP");
     sh("nft add table inet admin");
     sh("nft add chain inet admin input");
@@ -171,8 +186,24 @@ fn root_firewall_rules_go_in_and_out() {
         snat_subnet_routes: true,
         stateful_filtering: true,
         remove_cgnat_drop_rule: false,
+        udp_port_v4: None,
+        udp_port_v6: None,
     };
     host.apply_routes(&routes).unwrap();
+    for ip in ["127.0.0.1", "::1"] {
+        assert!(!comes_in(ip, 41641), "{ip}");
+    }
+
+    // The WireGuard port comes in, and the firewall follows it to another one.
+    for (v4, v6) in [(41641, 41642), (41643, 41644)] {
+        routes.netfilter.udp_port_v4 = Some(v4);
+        routes.netfilter.udp_port_v6 = Some(v6);
+        host.apply_routes(&routes).unwrap();
+        for port in 41641..=41644 {
+            assert_eq!(comes_in("127.0.0.1", port), port == v4, "{port}");
+            assert_eq!(comes_in("::1", port), port == v6, "{port}");
+        }
+    }
     let rules = state();
     // The engine picks iptables or nftables, and `TS_DEBUG_FIREWALL_MODE` can change its choice.
     for (iptables, nftables) in [

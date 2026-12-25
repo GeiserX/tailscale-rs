@@ -7,6 +7,7 @@ use std::{
 };
 
 use futures_util::FutureExt as _;
+use serde_json::json;
 use tailscale::{Config, Device, LinuxNetfilter, NetfilterMode};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use ts_test_util::{firewall_rules, in_new_netns, sh, try_sh};
@@ -19,6 +20,8 @@ use crate::{
 
 pub const NAME: &str = "tsrs-e2e";
 const SECOND: &str = "tsrs-second";
+/// The UDP port of a node in a network namespace of its own.
+const PORT: u16 = 41641;
 /// The addresses of MagicDNS.
 const DNS_V4: &str = "100.100.100.100";
 const DNS_V6: &str = "fd7a:115c:a1e0::53";
@@ -253,6 +256,7 @@ async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
     net.control.set_routes("exit", &["0.0.0.0/0", "::/0"]);
     let config = || Config {
         accept_dns: false,
+        wireguard_listen_port: Some(PORT),
         ..tun_config(&net)
     };
     let before = network_state();
@@ -281,6 +285,29 @@ async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
     for route in &outside {
         prints(route, "lan0").await;
     }
+
+    // The firewall lets in the UDP port of the node, also after control moved it to a random one.
+    let port = |rules: String| {
+        let rule = rules.lines().find_map(|line| {
+            let iptables = line
+                .split_once("--dport ")
+                .filter(|_| line.contains("ts-input"));
+            iptables.or_else(|| line.split_once("udp dport "))
+        });
+        rule.map(|(_, end)| end.split(' ').next().unwrap().to_owned())
+    };
+    assert_eq!(
+        port(firewall_rules()).as_deref(),
+        Some(PORT.to_string().as_str())
+    );
+    net.control
+        .set_caps("tun", json!({"randomize-client-port": []}));
+    within("the firewall to accept the new port", async {
+        while port(firewall_rules()).is_none_or(|p| p == PORT.to_string()) {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
 
     // systemd-networkd deletes the rules of others when it restarts. The node puts them back.
     let rules = || sh("ip -4 rule") + &sh("ip -6 rule");
