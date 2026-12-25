@@ -25,6 +25,19 @@
 //! [`ratatui::Terminal`][::ratatui::Terminal]. The user provides an implementation of
 //! [`RatatuiApp`] that consumes input data and supports draws to the screen, and the
 //! [`RatatuiTerm`] drives it automatically.
+//!
+//! ## Environment
+//!
+//! These variables have the names and the values of Go. A duration looks like `90s` or `1h30m`, and
+//! the first two also take a bare number of seconds.
+//!
+//! | Variable | Effect | Default |
+//! | --- | --- | --- |
+//! | `TS_SSH_LOGIN_GRACE_TIME` | How long a client may take to log in | 120 s |
+//! | `TS_SSH_IDLE_TIMEOUT` | Closes a connection with no traffic for this long. `0` never does | `inactivity_timeout` of the server's config |
+//! | `TS_SSH_DISABLE_PTY` | If true, [`ShellHandler`] starts no session, because each has a terminal | false |
+//! | `TS_SSH_IO_DRAIN_TIMEOUT` | How long the output of a session may go on after its shell has exited | 30 s |
+//! | `TS_SSH_HUP_ESCALATION` | How long a session that has to end may take before it is killed | 5 s |
 
 pub extern crate russh;
 
@@ -55,7 +68,7 @@ const MAX_HELD_CHECKS: usize = 16;
 const MAX_HELD_CHECKS_PER_PEER: usize = 4;
 
 /// How long a connection may take to authenticate (Go `loginGraceTime`'s default,
-/// `ssh/tailssh/listen.go:225-234`). Without it, a peer that never logs in keeps one of the
+/// `ssh/tailssh/listen.go:225-234`). `TS_SSH_LOGIN_GRACE_TIME` changes it. Without it, a peer that never logs in keeps one of the
 /// [`MAX_SSH_CONNECTIONS`] slots for as long as it likes.
 const LOGIN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -134,6 +147,7 @@ use ts_control::{SshConnIdentity, SshRequestedUser};
 mod account;
 mod channel_server;
 mod channel_write;
+mod knobs;
 mod ratatui;
 pub mod recording;
 mod shell;
@@ -357,7 +371,7 @@ pub trait TailnetServer {
     fn set_transport(&mut self, _local: SocketAddr, _held: tokio::sync::watch::Sender<bool>) {}
 
     /// Retain the sender to have the connection closed when it does not authenticate within 120
-    /// seconds, as Go does (`ssh/tailssh/listen.go:225-234`). It holds the deadline: send another
+    /// seconds, or `TS_SSH_LOGIN_GRACE_TIME`, as Go does (`ssh/tailssh/listen.go:225-234`). It holds the deadline: send another
     /// one to move it, and drop the sender once the client has authenticated.
     ///
     /// The deadline closes the connection, but it cannot cancel a [`Handler`] method that is still
@@ -514,6 +528,7 @@ async fn serve_conn<H, T>(
     local: SocketAddr,
     mut handler: H,
     held_limiter: Arc<HeldCheckLimiter>,
+    login_grace: std::time::Duration,
 ) where
     H: TailnetServer + Handler + Send + 'static,
     H::Error: Debug,
@@ -522,7 +537,7 @@ async fn serve_conn<H, T>(
     // This sender lives as long as the connection, so a handler may drop its own.
     let (held, rx) = tokio::sync::watch::channel(false);
     handler.set_transport(local, held.clone());
-    let (login, deadline) = tokio::sync::watch::channel(Instant::now() + LOGIN_GRACE);
+    let (login, deadline) = tokio::sync::watch::channel(Instant::now() + login_grace);
     handler.set_login_deadline(login);
     let close = Arc::new(tokio::sync::Notify::new());
     handler.set_close(close.clone());
@@ -599,13 +614,17 @@ impl crate::Device {
     #[doc(hidden)]
     pub async fn serve_ssh_on<H>(
         self: Arc<Self>,
-        config: russh::server::Config,
+        mut config: russh::server::Config,
         listener: crate::netstack::TcpListener,
     ) -> Result<(), crate::Error>
     where
         H: TailnetServer + Handler + Send + 'static,
         H::Error: Debug,
     {
+        if let Some(idle) = knobs::idle_timeout() {
+            config.inactivity_timeout = idle;
+        }
+        let login_grace = knobs::login_grace();
         let config = Arc::new(config);
         // Control tells the peers these host keys for as long as this future runs. A peer files
         // them under the node's name without a port (Go `cmd/tailscale/cli/ssh.go:178-193`), so
@@ -647,7 +666,16 @@ impl crate::Device {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
-                serve_conn(config, conn, remote, local, handler, held_limiter).await;
+                serve_conn(
+                    config,
+                    conn,
+                    remote,
+                    local,
+                    handler,
+                    held_limiter,
+                    login_grace,
+                )
+                .await;
             });
         }
     }
@@ -842,7 +870,15 @@ mod tests {
         let (near, far) = tokio::io::duplex(pipe);
         let addr = "100.64.0.1:22".parse().unwrap();
         let limiter = super::HeldCheckLimiter::default_limits();
-        let serving = super::serve_conn(config, far, addr, addr, handler, limiter);
+        let serving = super::serve_conn(
+            config,
+            far,
+            addr,
+            addr,
+            handler,
+            limiter,
+            super::LOGIN_GRACE,
+        );
         (near, tokio::spawn(serving))
     }
 

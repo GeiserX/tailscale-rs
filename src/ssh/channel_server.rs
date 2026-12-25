@@ -101,6 +101,14 @@ pub trait ChannelHandler: Sized {
         &mut self,
         event: &ChannelEvent,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// End the session, because the policy no longer allows it. Nothing follows this.
+    ///
+    /// The default handles a [`ChannelEvent::Close`]. A handler that lets something run on when its
+    /// client leaves has to stop it here.
+    fn terminate(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.handle_event(&ChannelEvent::Close)
+    }
 }
 
 /// Implementation of [`russh::server::Handler`] which provides per-channel session
@@ -158,7 +166,7 @@ pub trait ChannelHandler: Sized {
 /// The policy is asked again when it changes and when the rule that matched expires, for as long as
 /// the connection is open (Go `recheckPolicy`, `ssh/tailssh/tailssh.go:1107-1146`). When it no
 /// longer gives what the login was granted, every session gets `Access revoked.` on its standard
-/// error and a [`ChannelEvent::Close`], and the connection is closed. As in Go, this check keeps
+/// error and a [`ChannelHandler::terminate`], and the connection is closed. As in Go, this check keeps
 /// the node and the owner that logged in: a new owner alone does not end a running session. For a
 /// rule that maps the user to `"="`, the local account is looked up again: a session ends if its
 /// account is gone or has become the superuser's. Unlike Go, no other rule looks at the account, so
@@ -979,8 +987,30 @@ const ACCESS_REVOKED: &[u8] = b"\r\n\r\nAccess revoked.\r\n\r\n\r\n";
 /// The SSH data type of standard error (RFC 4254 section 5.2).
 const STDERR: u32 = 1;
 
+/// Whether a channel still runs its session. Only the first end counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Running {
+    Yes,
+    /// The client is gone or has closed the channel.
+    Closed,
+    /// The policy no longer allows the session.
+    Revoked,
+}
+
+impl Running {
+    fn end(state: &tokio::sync::watch::Sender<Self>, why: Self) {
+        state.send_if_modified(|now| {
+            let first = *now == Self::Yes;
+            if first {
+                *now = why;
+            }
+            first
+        });
+    }
+}
+
 /// The shutdown signal of each open channel.
-type OpenChannels = HashMap<ChannelId, tokio::sync::watch::Sender<bool>>;
+type OpenChannels = HashMap<ChannelId, tokio::sync::watch::Sender<Running>>;
 
 /// Ends a connection and its sessions (Go `revokeConn`, `ssh/tailssh/tailssh.go:1088-1105`).
 #[derive(Clone)]
@@ -1024,7 +1054,7 @@ impl Revoker {
                     _ = &mut notice => true,
                     () = std::future::ready(()) => false,
                 };
-                shutdown.send_replace(true);
+                Running::end(&shutdown, Running::Revoked);
                 if !sent {
                     drop(notice.await);
                 }
@@ -1095,7 +1125,7 @@ struct ChannelState {
     /// Out-of-band shutdown signal separate from `tx` so dropping the channel cancels pending
     /// initialization or any blocked in-flight event immediately without waiting for queued events
     /// to drain.
-    shutdown: tokio::sync::watch::Sender<bool>,
+    shutdown: tokio::sync::watch::Sender<Running>,
     joinset: JoinSet<()>,
 }
 
@@ -1109,7 +1139,7 @@ struct ChannelState {
 /// (ssh/tailssh/tailssh.go:1090-1105, 1380-1408, 1525-1543; sessmonitor.go:83-85).
 impl Drop for ChannelState {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
+        Running::end(&self.shutdown, Running::Closed);
         // The task observes shutdown immediately, cancels pending init or in-flight work, runs
         // Close cleanup if initialized, and returns.
         self.joinset.detach_all();
@@ -1123,6 +1153,10 @@ trait EventHandler: Send {
         &mut self,
         event: &ChannelEvent,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    fn terminate(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.handle_event(&ChannelEvent::Close)
+    }
 }
 
 struct HandlerAdapter<H>(H);
@@ -1140,16 +1174,36 @@ where
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.0.handle_event(event)
     }
+
+    fn terminate(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.0.terminate()
+    }
 }
 
-async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    drop(rx.wait_for(|&closed| closed).await);
+/// Wait for the end of the session, and return why it ends.
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<Running>) -> Running {
+    match rx.wait_for(|now| *now != Running::Yes).await {
+        Ok(why) => *why,
+        Err(_) => Running::Closed,
+    }
+}
+
+/// Tell the handler that its session ends.
+async fn end_handler<H: EventHandler>(handler: &mut H, channel_id: ChannelId, why: Running) {
+    let ended = match why {
+        Running::Revoked => handler.terminate().await,
+        Running::Yes | Running::Closed => handler.handle_event(&ChannelEvent::Close).await,
+    };
+    if let Err(e) = ended {
+        let e = e.into();
+        tracing::error!(error = %e, %channel_id, "handling close");
+    }
 }
 
 async fn run_channel_worker<H, InitFut, CloseFut>(
     channel_id: ChannelId,
     mut rx: mpsc::UnboundedReceiver<Request>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<Running>,
     init: InitFut,
     close_channel: impl FnOnce() -> CloseFut,
 ) where
@@ -1159,7 +1213,7 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
 {
     let mut handler = tokio::select! {
         biased;
-        () = wait_shutdown(&mut shutdown_rx) => {
+        _ = wait_shutdown(&mut shutdown_rx) => {
             tracing::debug!(?channel_id, "channel closed during handler init");
             return;
         }
@@ -1174,23 +1228,11 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
         }
     };
 
-    if *shutdown_rx.borrow() {
-        if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
-            let e = e.into();
-            tracing::error!(error = %e, %channel_id, "handling close after init");
-        }
-        tracing::debug!(?channel_id, "closed");
-        return;
-    }
-
     loop {
         let evt = tokio::select! {
             biased;
-            () = wait_shutdown(&mut shutdown_rx) => {
-                if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
-                    let e = e.into();
-                    tracing::error!(error = %e, %channel_id, "handling close");
-                }
+            why = wait_shutdown(&mut shutdown_rx) => {
+                end_handler(&mut handler, channel_id, why).await;
                 break;
             }
             next = rx.recv() => match next {
@@ -1201,11 +1243,8 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
 
         let result = tokio::select! {
             biased;
-            () = wait_shutdown(&mut shutdown_rx) => {
-                if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
-                    let e = e.into();
-                    tracing::error!(error = %e, %channel_id, "handling close");
-                }
+            why = wait_shutdown(&mut shutdown_rx) => {
+                end_handler(&mut handler, channel_id, why).await;
                 break;
             }
             res = handler.handle_event(&evt) => res,
@@ -1218,10 +1257,7 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
             // stdin copy fails, which kills the process (ssh/tailssh/tailssh.go:1556-1561); a
             // closed channel alone would leave a shell running until its terminal or the session
             // deadline ended it.
-            if let Err(e) = handler.handle_event(&ChannelEvent::Close).await {
-                let e = e.into();
-                tracing::error!(error = %e, %channel_id, "handling close after an event error");
-            }
+            end_handler(&mut handler, channel_id, Running::Closed).await;
             close_channel().await;
             break;
         }
@@ -1243,7 +1279,7 @@ impl ChannelState {
         CloseFut: Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(Running::Yes);
         let mut joinset = JoinSet::new();
         joinset.spawn(run_channel_worker(
             channel_id,
@@ -1723,7 +1759,7 @@ where
         }
 
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(Running::Yes);
         let revoked = match &mut *revoker.channels() {
             Some(open) => {
                 open.insert(channel.id(), shutdown.clone());
@@ -2027,7 +2063,15 @@ pub(crate) mod tests {
         };
         let addr = "100.64.0.1:22".parse().unwrap();
         let limiter = crate::ssh::HeldCheckLimiter::default_limits();
-        let serving = crate::ssh::serve_conn(config, transport, addr, addr, handler, limiter);
+        let serving = crate::ssh::serve_conn(
+            config,
+            transport,
+            addr,
+            addr,
+            handler,
+            limiter,
+            crate::ssh::LOGIN_GRACE,
+        );
         let serving = tokio::spawn(serving);
         let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
             .await
@@ -3015,6 +3059,50 @@ pub(crate) mod tests {
             .expect("the handler must run to completion")
             .expect("the handler must not be aborted");
         assert_eq!(seen, ["Eof", "Close"]);
+    }
+
+    /// A session that loses its access is told so, also when its connection closes right after.
+    #[tokio::test]
+    async fn a_revoked_channel_terminates_its_handler() {
+        use russh::keys::ssh_encoding::Decode as _;
+        use tokio::sync::mpsc;
+
+        struct Ending(mpsc::UnboundedSender<&'static str>);
+
+        impl super::EventHandler for Ending {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
+                if matches!(event, super::ChannelEvent::Close) {
+                    let _ = self.0.send("closed");
+                }
+                Ok(())
+            }
+
+            async fn terminate(&mut self) -> Result<(), Self::Error> {
+                let _ = self.0.send("terminated");
+                Ok(())
+            }
+        }
+
+        for (revoked, want) in [(true, "terminated"), (false, "closed")] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
+            let init = async move { Ok(Ending(tx)) };
+            let state = super::ChannelState::spawn_worker(channel, init, async || {});
+            // Let the handler start.
+            tokio::task::yield_now().await;
+            if revoked {
+                super::Running::end(&state.shutdown, super::Running::Revoked);
+            }
+            drop(state);
+            let told = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            assert_eq!(told.expect("in time"), Some(want));
+            assert_eq!(rx.recv().await, None, "told once");
+        }
     }
 
     /// A handler that fails an event gets a Close before the channel is closed, so the session it

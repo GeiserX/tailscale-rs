@@ -705,6 +705,138 @@ async fn a_shell_login_needs_its_local_user() {
     );
 }
 
+/// The user that runs this test. A node that is not root can start a shell for nobody else.
+fn this_user() -> String {
+    let id = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    String::from_utf8(id.stdout).unwrap().trim().to_owned()
+}
+
+/// A login shell whose client hangs up gets a hangup too, and not a kill, so it can clean up (Go
+/// `hangupProcess`, `ssh/tailssh/process_unix.go:126-159`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_is_hung_up_when_its_client_leaves() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = json!({ "accept": true });
+    fixture.set_policy(vec![rule(&this_user(), accept)]).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+
+    let dir = std::env::temp_dir().join(format!("ts-ssh-hup-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let cleaned_up = dir.join("cleaned-up");
+    let mut ssh = fixture.connect_to(2222).await;
+    let login = within("the login", ssh.authenticate_none("visitor")).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let mut channel = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    // The terminal echoes the line, so what it prints is not in the line.
+    let line = format!(
+        "exec /bin/sh -c 'trap \"touch {}; exit\" HUP; echo rea\"\"dy; while :; do sleep 0.1; done'\n",
+        cleaned_up.display()
+    );
+    channel.data(line.as_bytes()).await.unwrap();
+    within("the shell", async {
+        let mut seen = String::new();
+        while !seen.contains("ready") {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => seen += &String::from_utf8_lossy(&data),
+                Some(_) => {}
+                None => panic!("the session ended: {seen:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(!cleaned_up.exists());
+    drop((channel, ssh));
+    within("the shell to clean up", async {
+        while !cleaned_up.exists() {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The settings that Go reads from the environment reach the server. They count for a whole process,
+/// so the test runs itself again, once for each.
+#[test]
+fn the_environment_limits_logins_idle_connections_and_terminals() {
+    const CHILD: &str = "TS_RS_TEST_SSH_ENVIRONMENT_CHILD";
+    if let Ok(setting) = std::env::var(CHILD) {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(limited_by(&setting));
+        return;
+    }
+    // Both times come long before the defaults of 2 and 10 minutes.
+    let children = [
+        ("TS_SSH_LOGIN_GRACE_TIME", "10"),
+        ("TS_SSH_IDLE_TIMEOUT", "10s"),
+        ("TS_SSH_DISABLE_PTY", "true"),
+    ]
+    .map(|(setting, value)| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh::the_environment_limits_logins_idle_connections_and_terminals",
+                "--nocapture",
+            ])
+            .env(CHILD, setting)
+            .env(setting, value)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        (setting, child)
+    });
+    for (setting, child) in children {
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{setting}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// What `setting` does, in a process that has it and none of the others.
+async fn limited_by(setting: &str) {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    match setting {
+        "TS_SSH_LOGIN_GRACE_TIME" => return closed(&fixture.connect().await).await,
+        "TS_SSH_IDLE_TIMEOUT" => return closed(&fixture.login("visitor").await).await,
+        _ => {}
+    }
+    let accept = json!({ "accept": true });
+    fixture.set_policy(vec![rule(&this_user(), accept)]).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+    let mut ssh = fixture.connect_to(2222).await;
+    let login = within("the login", ssh.authenticate_none("visitor")).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let channel = within("a session", ssh.channel_open_session()).await;
+    let mut channel = channel.unwrap();
+    within("the end of the session", async {
+        let mut status = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Data { data } => panic!("a shell runs: {data:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(status, Some(1));
+    })
+    .await;
+}
+
 /// `autogroup:nonroot` arrives as `"="`: it gives a client the account it asks for, if there is one
 /// and it is not the superuser's (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`).
 #[tokio::test(flavor = "multi_thread")]
