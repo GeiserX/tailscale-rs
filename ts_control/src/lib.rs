@@ -117,7 +117,7 @@ pub use service::{
 };
 pub use ssh_policy::{
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
-    SshRecorderFailureAction, SshRule,
+    SshRecorderFailureAction, SshRequestedUser, SshRule,
 };
 pub use ssh_servers::{SshServerGuard, SshServers};
 pub use tka::TkaStatus;

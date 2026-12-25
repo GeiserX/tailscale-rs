@@ -515,6 +515,43 @@ async fn a_reject_rule_for_a_user_wins_over_a_later_accept_rule() {
     );
 }
 
+/// `autogroup:nonroot` arrives as `"="`: it gives a client the account it asks for, if there is one
+/// and it is not the superuser's (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_for_every_user_but_root_refuses_root() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let every_user = |local_user| rule(local_user, json!({ "accept": true }));
+    let ip = fixture.net.control.node("client").ip();
+    let decide = async |user: &str| {
+        let decision = fixture.server.authorize_ssh((ip, 1024).into(), user).await;
+        decision.unwrap()
+    };
+
+    fixture.set_policy(vec![every_user("=")]).await;
+    for user in ["root", "0", "00", "no-such-user-xyz", ""] {
+        assert_eq!(
+            decide(user).await,
+            SshDecision::Deny(SshDenyReason::NoUserMapping),
+            "{user:?}"
+        );
+        let mut ssh = fixture.connect().await;
+        let result = within("the refusal", ssh.authenticate_none(user)).await;
+        assert!(
+            matches!(result, Ok(AuthResult::Failure { .. })),
+            "{user:?}: {result:?}"
+        );
+    }
+
+    // The next rule still counts, and a rule may name root.
+    fixture
+        .set_policy(vec![every_user("="), every_user("root")])
+        .await;
+    let SshDecision::Accept(accept) = decide("root").await else {
+        panic!("the rule that names root applies");
+    };
+    assert_eq!(accept.local_user, "root");
+}
+
 /// A policy that no longer gives a client what it logged in with ends its sessions at once and
 /// closes its connection (Go `OnPolicyChange`, `ssh/tailssh/tailssh.go:269-283`).
 #[tokio::test(flavor = "multi_thread")]

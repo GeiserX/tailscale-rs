@@ -128,9 +128,10 @@ impl Drop for HeldCheckPermit {
 }
 
 use russh::server::Handler;
-use ts_control::SshConnIdentity;
 pub use ts_control::{SshAccept, SshDecision, SshDenyReason, SshPolicy, SshRecorderFailureAction};
+use ts_control::{SshConnIdentity, SshRequestedUser};
 
+mod account;
 mod channel_server;
 mod channel_write;
 mod ratatui;
@@ -180,7 +181,9 @@ impl crate::Device {
     ///    unknown source is denied, and so is a node whose owner's profile control has not sent
     ///    (Go `LocalBackend.WhoIs`, `ipn/ipnlocal/local.go:1847-1854`);
     /// 2. fetches the current [`SshPolicy`][ts_control::SshPolicy] — **no policy means deny-all**;
-    /// 3. evaluates the policy (first-match-wins, default-deny) against the peer's identity.
+    /// 3. evaluates the policy (first-match-wins, default-deny) against the peer's identity. A rule
+    ///    that maps the user to `"="` applies only if `requested_user` is an account of this host
+    ///    and not the superuser's (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`).
     ///
     /// Returns the [`SshDecision`]. Callers MUST reject the connection on any
     /// [`SshDecision::Deny`]. Any lookup error is surfaced as `Err` and must also be treated as a
@@ -194,16 +197,19 @@ impl crate::Device {
         remote: SocketAddr,
         requested_user: &str,
     ) -> Result<SshDecision, crate::Error> {
-        self.ssh_decision(remote, requested_user)
+        self.ssh_decision(remote, requested_user, None)
             .await
             .map(|judged| judged.decision)
     }
 
     /// Judge a login from `remote`. The peer and its owner are those the policy was asked about.
+    ///
+    /// `known` is [`Judged::may_run_as_itself`] of the login, when this checks it again.
     async fn ssh_decision(
         &self,
         remote: SocketAddr,
         requested_user: &str,
+        known: Option<bool>,
     ) -> Result<Judged, crate::Error> {
         // One answer of the peer tracker, so the node and its owner come from the same netmap.
         let who = self
@@ -231,11 +237,16 @@ impl crate::Device {
             user_login: Some(owner.login_name.clone()),
         };
 
+        let requested = SshRequestedUser {
+            name: requested_user,
+            may_run_as_itself: account::may_run_as_itself(requested_user, known).await,
+        };
         let (decision, rule_end) =
-            policy.evaluate_with_end_at_unix(&id, requested_user, now_unix_secs());
+            policy.evaluate_with_end_at_unix(&id, requested, now_unix_secs());
         Ok(Judged {
             decision,
             rule_end,
+            may_run_as_itself: requested.may_run_as_itself,
             src_node: Some(peer),
             src_login: owner.login_name,
         })
@@ -247,6 +258,8 @@ struct Judged {
     decision: SshDecision,
     /// The first Unix second at which the rule that decided has expired, if it expires.
     rule_end: Option<i64>,
+    /// Whether the requested user is an account that a rule's `"="` may give.
+    may_run_as_itself: bool,
     src_node: Option<crate::NodeInfo>,
     /// The login name of the peer's owner.
     src_login: String,
@@ -258,6 +271,7 @@ impl Judged {
         Self {
             decision: SshDecision::Deny(SshDenyReason::NoRuleMatched),
             rule_end: None,
+            may_run_as_itself: false,
             src_node: None,
             src_login: String::new(),
         }

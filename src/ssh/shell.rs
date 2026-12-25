@@ -29,12 +29,11 @@
 
 use std::{
     future::Future,
-    path::PathBuf,
     sync::{Arc, PoisonError},
     time::Duration,
 };
 
-use nix::unistd::{Gid, Uid, User};
+use nix::unistd::{Gid, Uid};
 use pty_process::{OwnedWritePty, Size};
 use russh::{ChannelId, Sig, server::Handle};
 use tokio::{
@@ -46,65 +45,14 @@ use crate::{
     Device,
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler,
+        account::{self, ResolvedUser},
         recording::{CastHeader, RecordingRejected, SessionRecording, TailnetDialer},
     },
 };
 
-/// Default shell used when a resolved user has no shell set in the passwd database.
-const DEFAULT_SHELL: &str = "/bin/sh";
-
 /// Default `PATH` for the spawned login shell. The login shell itself (`-l`) will typically
 /// re-derive `PATH` from system/user profiles; this is a safe minimal baseline.
 const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// The resolved local-user facts needed to spawn and privilege-drop into a login shell.
-///
-/// Captured up front in [`ShellHandler::new`] so the security-critical values are fixed at
-/// authorization time and not re-resolved later.
-#[derive(Debug, Clone)]
-struct ResolvedUser {
-    /// Unix login name.
-    name: String,
-    /// Numeric user id to `setuid` to.
-    uid: Uid,
-    /// Numeric primary group id to `setgid` to.
-    gid: Gid,
-    /// Home directory (used as the shell's working directory and `$HOME`).
-    home: PathBuf,
-    /// Login shell to exec (falls back to [`DEFAULT_SHELL`] if the passwd entry is empty).
-    shell: PathBuf,
-}
-
-/// Resolve `local_user` against the local passwd database.
-///
-/// **Fail-closed:** a missing entry ([`Ok(None)`]) or a lookup error both yield `Err`, so callers
-/// never proceed to spawn a shell for an unresolved user. An empty shell field is normalized to
-/// [`DEFAULT_SHELL`].
-fn resolve_user(local_user: &str) -> std::io::Result<ResolvedUser> {
-    match User::from_name(local_user) {
-        Ok(Some(user)) => {
-            let shell = if user.shell.as_os_str().is_empty() {
-                PathBuf::from(DEFAULT_SHELL)
-            } else {
-                user.shell
-            };
-            Ok(ResolvedUser {
-                name: user.name,
-                uid: user.uid,
-                gid: user.gid,
-                home: user.dir,
-                shell,
-            })
-        }
-        Ok(None) => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("ssh: local user {local_user:?} not found in passwd database"),
-        )),
-        Err(e) => Err(std::io::Error::other(format!(
-            "ssh: resolving local user {local_user:?} failed: {e}"
-        ))),
-    }
-}
 
 /// Build the minimal, non-inherited environment for the login shell as `(key, value)` pairs.
 ///
@@ -792,7 +740,7 @@ impl ChannelHandler for ShellHandler {
         let accept = &ctx.accept;
         let max_duration = session_duration(accept.session_duration_nanos)?;
         // SECURITY: the identity comes solely from the fail-closed `auth_none` decision.
-        let user = resolve_user(&accept.local_user)?;
+        let user = account::resolve(&accept.local_user).await?;
         let env = build_env(&user);
 
         // SECURITY: start the recording BEFORE the shell exists. Go does the same (the session
@@ -1032,6 +980,8 @@ impl ChannelHandler for ShellHandler {
 
 #[cfg(all(test, feature = "ssh"))]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn fake_user() -> ResolvedUser {
@@ -1061,17 +1011,6 @@ mod tests {
         assert_eq!(get("PATH"), Some(DEFAULT_PATH));
         // No daemon environment leaks through: only the six known keys are present.
         assert_eq!(env.len(), 6);
-    }
-
-    #[test]
-    fn resolve_unknown_user_fails_closed() {
-        // A username that cannot exist in any passwd database must yield Err, never a shell.
-        let err = resolve_user("definitely-not-a-real-user-xyz")
-            .expect_err("bogus user must fail closed");
-        assert!(matches!(
-            err.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::Other
-        ));
     }
 
     #[test]
@@ -1315,19 +1254,6 @@ mod tests {
             ],
             "a failed message write must not short-circuit the exit status or the close",
         );
-    }
-
-    #[test]
-    fn empty_shell_falls_back_to_default() {
-        // Mirror resolve_user's normalization of an empty passwd shell field.
-        let mut u = fake_user();
-        u.shell = PathBuf::from("");
-        let shell = if u.shell.as_os_str().is_empty() {
-            PathBuf::from(DEFAULT_SHELL)
-        } else {
-            u.shell.clone()
-        };
-        assert_eq!(shell, PathBuf::from(DEFAULT_SHELL));
     }
 
     /// A client that stops reading blocks the output pump on its full window. The session cap

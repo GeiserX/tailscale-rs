@@ -17,11 +17,11 @@ use tokio::{
     time::Instant,
 };
 
-use ts_control::{SshAction, SshConnIdentity, SshPolicy};
+use ts_control::{SshAction, SshConnIdentity, SshPolicy, SshRequestedUser};
 
 use crate::{
     Device,
-    ssh::{SshAccept, SshDecision, TailnetServer},
+    ssh::{SshAccept, SshDecision, TailnetServer, account},
 };
 
 type Request = (ChannelId, ChannelEvent);
@@ -134,8 +134,10 @@ pub trait ChannelHandler: Sized {
 /// the connection is open (Go `recheckPolicy`, `ssh/tailssh/tailssh.go:1107-1146`). When it no
 /// longer gives what the login was granted, every session gets `Access revoked.` on its standard
 /// error and a [`ChannelEvent::Close`], and the connection is closed. As in Go, this check keeps
-/// the node and the owner that logged in: a new owner alone does not end a running session. Unlike
-/// Go, it does not look at the local account again, so a session outlives its deleted account.
+/// the node and the owner that logged in: a new owner alone does not end a running session. For a
+/// rule that maps the user to `"="`, the local account is looked up again: a session ends if its
+/// account is gone or has become the superuser's. Unlike Go, no other rule looks at the account, so
+/// a session with a fixed local user outlives its deleted account.
 ///
 /// [`auth_none`]: russh::server::Handler::auth_none
 pub struct ChannelServer<H> {
@@ -158,6 +160,8 @@ pub struct ChannelServer<H> {
     /// The first Unix second at which the rule that matched at login has expired, if it expires
     /// (Go `conn.latchedRule`).
     rule_end: Option<i64>,
+    /// Whether the user asked for at login was an account that a rule's `"="` may give.
+    may_run_as_itself: bool,
     /// Ends the connection when the policy no longer allows it. Set once the client has logged in.
     revoker: Option<Revoker>,
     /// The policy watch and a revocation in progress. They end with the connection.
@@ -792,6 +796,7 @@ fn material_policy_change(
 struct Grant {
     id: SshConnIdentity,
     ssh_user: String,
+    may_run_as_itself: bool,
     initial: SshAccept,
     final_accept: SshAccept,
     rule_end: Option<i64>,
@@ -813,9 +818,14 @@ async fn grant_revoked(
     mut policy: tokio::sync::watch::Receiver<Option<SshPolicy>>,
 ) -> Option<String> {
     loop {
+        let known = Some(grant.may_run_as_itself);
+        let requested = SshRequestedUser {
+            name: &grant.ssh_user,
+            may_run_as_itself: account::may_run_as_itself(&grant.ssh_user, known).await,
+        };
         let now = crate::ssh::now_unix_secs();
         let (fresh, rule_end) = match &*policy.borrow_and_update() {
-            Some(policy) => policy.evaluate_with_end_at_unix(&grant.id, &grant.ssh_user, now),
+            Some(policy) => policy.evaluate_with_end_at_unix(&grant.id, requested, now),
             None => return Some("no SSH policy".to_owned()),
         };
         let expired = rule_expired(grant.rule_end, now);
@@ -1155,6 +1165,7 @@ impl<H> TailnetServer for ChannelServer<H> {
             initial_action: None,
             final_action: None,
             rule_end: None,
+            may_run_as_itself: false,
             revoker: None,
             tasks: JoinSet::new(),
             close: None,
@@ -1249,7 +1260,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
     ) -> Result<(), String> {
         let fresh = self
             .dev
-            .ssh_decision(self.remote, ssh_user)
+            .ssh_decision(self.remote, ssh_user, Some(self.may_run_as_itself))
             .await
             .map_err(|e| format!("policy lookup failed: {e}"))?;
         let expired = rule_expired(self.rule_end, crate::ssh::now_unix_secs());
@@ -1334,7 +1345,7 @@ where
     #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
         self.pending = None;
-        let judged = match self.dev.ssh_decision(self.remote, user).await {
+        let judged = match self.dev.ssh_decision(self.remote, user, None).await {
             Ok(judged) => judged,
             Err(error) => {
                 tracing::error!(%error, "ssh: authorization failed; rejecting");
@@ -1342,6 +1353,7 @@ where
             }
         };
         self.rule_end = judged.rule_end;
+        self.may_run_as_itself = judged.may_run_as_itself;
         let accept = match judged.decision {
             SshDecision::Accept(accept) => accept,
             SshDecision::Deny(reason) => {
@@ -1404,6 +1416,7 @@ where
                 user_login: Some(ctx.src_login.clone()),
             },
             ssh_user: ctx.ssh_user.clone(),
+            may_run_as_itself: self.may_run_as_itself,
             initial: initial.clone(),
             final_accept: final_accept.clone(),
             rule_end: self.rule_end,
@@ -3172,13 +3185,18 @@ pub(crate) mod tests {
         let grant = |policy: &Option<SshPolicy>| {
             let now = crate::ssh::now_unix_secs();
             let policy = policy.as_ref().unwrap();
-            let (decision, rule_end) = policy.evaluate_with_end_at_unix(&id, "alice", now);
+            let alice = ts_control::SshRequestedUser {
+                name: "alice",
+                may_run_as_itself: true,
+            };
+            let (decision, rule_end) = policy.evaluate_with_end_at_unix(&id, alice, now);
             let super::SshDecision::Accept(accept) = decision else {
                 panic!("not let in: {decision:?}");
             };
             super::Grant {
                 id: id.clone(),
                 ssh_user: "alice".to_owned(),
+                may_run_as_itself: true,
                 initial: accept.clone(),
                 final_accept: accept,
                 rule_end,
@@ -3218,5 +3236,55 @@ pub(crate) mod tests {
         );
         drop(edit);
         assert_eq!(stays.await, None);
+    }
+    /// A session that a rule's `"="` gave ends when its account is gone or is the superuser's.
+    #[tokio::test]
+    async fn an_identity_mapped_grant_ends_with_its_account() {
+        use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
+
+        let policy = SshPolicy {
+            rules: vec![SshRule {
+                rule_expires: None,
+                principals: vec![SshPrincipal {
+                    any: true,
+                    ..Default::default()
+                }],
+                ssh_users: [("*".to_owned(), "=".to_owned())].into(),
+                action: Some(SshAction {
+                    accept: true,
+                    ..Default::default()
+                }),
+                accept_env: vec![],
+            }],
+        };
+        let me = nix::unistd::User::from_uid(nix::unistd::Uid::current());
+        let me = me.unwrap().unwrap();
+        let users = [
+            ("no-such-user-xyz".to_owned(), true),
+            ("root".to_owned(), true),
+            (me.name, me.uid.is_root()),
+        ];
+        for (user, ends) in users {
+            let accept = SshAccept {
+                local_user: user.clone(),
+                ..accept(&[], "", "")
+            };
+            let grant = super::Grant {
+                id: ts_control::SshConnIdentity {
+                    stable_id: "n1".to_owned(),
+                    src_ip: "100.64.0.1".parse().unwrap(),
+                    user_login: None,
+                },
+                ssh_user: user.clone(),
+                may_run_as_itself: true,
+                initial: accept.clone(),
+                final_accept: accept,
+                rule_end: None,
+            };
+            let (_policy, watched) = tokio::sync::watch::channel(Some(policy.clone()));
+            let judged = super::grant_revoked(&grant, watched);
+            let judged = tokio::time::timeout(Duration::from_secs(2), judged).await;
+            assert_eq!(judged.is_ok(), ends, "{user}: {judged:?}");
+        }
     }
 }

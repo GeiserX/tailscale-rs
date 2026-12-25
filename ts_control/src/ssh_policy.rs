@@ -25,8 +25,10 @@
 //!
 //! [`SshRule::ssh_users`] maps a **requested** SSH username to the **local** user the session runs
 //! as. Lookup is the requested user, falling back to the wildcard key `"*"`. A value of `"="` means
-//! "use the requested username as-is"; an **empty-string** value means the rule does **not** apply
-//! to that user (no mapping → skip the rule).
+//! "use the requested username as-is", but only for a local account that exists and is not the
+//! superuser ([`SshRequestedUser::may_run_as_itself`]); otherwise the rule does not apply. An
+//! **empty-string** value means the rule does **not** apply to that user (no mapping → skip the
+//! rule).
 
 use alloc::{
     collections::BTreeMap,
@@ -140,6 +142,20 @@ pub struct SshConnIdentity {
     pub user_login: Option<String>,
 }
 
+/// The user an SSH client asks to log in as, and whether a rule's `"="` may map it to itself.
+///
+/// The policy cannot tell on its own: control sends `"="` for every user except root
+/// (`autogroup:nonroot`), and only the local account database knows which names are root's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshRequestedUser<'a> {
+    /// The username the client asks for.
+    pub name: &'a str,
+    /// Set this only if `name` is a local account that exists and is **not** the superuser, by name
+    /// or by user ID (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`). When in doubt, leave
+    /// it `false`: a rule that maps to `"="` is then skipped.
+    pub may_run_as_itself: bool,
+}
+
 /// The outcome of evaluating an [`SshPolicy`] against a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshDecision {
@@ -229,10 +245,10 @@ impl SshPolicy {
     pub fn evaluate_at_unix(
         &self,
         id: &SshConnIdentity,
-        requested_user: &str,
+        requested: SshRequestedUser<'_>,
         now_unix_secs: i64,
     ) -> SshDecision {
-        self.evaluate_with_end_at_unix(id, requested_user, now_unix_secs)
+        self.evaluate_with_end_at_unix(id, requested, now_unix_secs)
             .0
     }
 
@@ -241,7 +257,7 @@ impl SshPolicy {
     pub fn evaluate_with_end_at_unix(
         &self,
         id: &SshConnIdentity,
-        requested_user: &str,
+        requested: SshRequestedUser<'_>,
         now_unix_secs: i64,
     ) -> (SshDecision, Option<i64>) {
         // An out-of-`DateTime`-range timestamp (e.g. the `i64::MAX` a caller uses to signal an
@@ -249,13 +265,13 @@ impl SshPolicy {
         // fail-closed. Do NOT clamp to the epoch (`unwrap_or_default`), which would make every
         // future-dated rule look live (fail-open).
         let now = DateTime::from_timestamp(now_unix_secs, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
-        let (decision, rule) = self.first_match(id, requested_user, now);
+        let (decision, rule) = self.first_match(id, requested, now);
         // A rule still matches at its expiry (Go `ruleExpired`).
         let end = rule.and_then(|r| r.rule_expires);
         (decision, end.map(|t| t.timestamp().saturating_add(1)))
     }
 
-    /// Evaluate this policy against an incoming connection requesting `requested_user`, as of
+    /// Evaluate this policy against an incoming connection requesting `requested`, as of
     /// `now`. Returns the first matching rule's outcome, or a default-deny.
     ///
     /// This is the Rust analogue of Go `evalSSHPolicy`: first-match-wins over the ordered rules,
@@ -263,23 +279,23 @@ impl SshPolicy {
     pub fn evaluate(
         &self,
         id: &SshConnIdentity,
-        requested_user: &str,
+        requested: SshRequestedUser<'_>,
         now: DateTime<Utc>,
     ) -> SshDecision {
-        self.first_match(id, requested_user, now).0
+        self.first_match(id, requested, now).0
     }
 
     /// The decision, and the rule that made it.
     fn first_match(
         &self,
         id: &SshConnIdentity,
-        requested_user: &str,
+        requested: SshRequestedUser<'_>,
         now: DateTime<Utc>,
     ) -> (SshDecision, Option<&SshRule>) {
         let mut failed_on_user = false;
 
         for rule in &self.rules {
-            match rule.try_match(id, requested_user, now) {
+            match rule.try_match(id, requested, now) {
                 Ok(decision) => return (decision, Some(rule)),
                 Err(RuleSkip::UserMatch) => failed_on_user = true,
                 Err(RuleSkip::NoMatch) => {}
@@ -314,7 +330,7 @@ impl SshRule {
     fn try_match(
         &self,
         id: &SshConnIdentity,
-        requested_user: &str,
+        requested: SshRequestedUser<'_>,
         now: DateTime<Utc>,
     ) -> Result<SshDecision, RuleSkip> {
         // A rule with no action never matches (Go `errNilAction`).
@@ -339,8 +355,7 @@ impl SshRule {
         }
 
         // Non-reject rules require a non-empty local-user mapping (Go `errUserMatch` otherwise).
-        let local_user =
-            map_local_user(&self.ssh_users, requested_user).ok_or(RuleSkip::UserMatch)?;
+        let local_user = map_local_user(&self.ssh_users, requested).ok_or(RuleSkip::UserMatch)?;
 
         // Go `clientAuth` (ssh/tailssh/tailssh.go:510-553) tests Accept, then Reject, then
         // HoldAndDelegate. Reject was handled above.
@@ -520,21 +535,24 @@ fn accept_or_hold(action: &SshAction, local_user: String, accept_env: Vec<String
     })
 }
 
-/// Mirror of Go `mapLocalUser`: look up the requested user, falling back to the `"*"` wildcard. A
-/// `"="` value maps to the requested user verbatim; an empty-string value (or no entry) yields
-/// `None` (no mapping → the rule does not apply to this user).
-fn map_local_user(ssh_users: &BTreeMap<String, String>, requested_user: &str) -> Option<String> {
+/// Mirror of Go `mapLocalUser` (`ssh/tailssh/tailssh.go:1749-1772`): look up the requested user,
+/// falling back to the `"*"` wildcard. A `"="` value maps to the requested user verbatim, unless that
+/// is the superuser or nobody. `None` means that the rule does not apply to this user.
+fn map_local_user(
+    ssh_users: &BTreeMap<String, String>,
+    requested: SshRequestedUser<'_>,
+) -> Option<String> {
     let mapped = ssh_users
-        .get(requested_user)
+        .get(requested.name)
         .or_else(|| ssh_users.get(WILDCARD_USER))?;
 
-    if mapped.is_empty() {
-        return None;
+    match mapped.as_str() {
+        "" => None,
+        IDENTITY_MAP => requested
+            .may_run_as_itself
+            .then(|| requested.name.to_string()),
+        _ => Some(mapped.clone()),
     }
-    if mapped == IDENTITY_MAP {
-        return Some(requested_user.to_string());
-    }
-    Some(mapped.clone())
 }
 
 #[cfg(test)]
@@ -557,6 +575,14 @@ mod tests {
             stable_id: stable_id.to_string(),
             src_ip: ip(src),
             user_login: login.map(|s| s.to_string()),
+        }
+    }
+
+    /// A client asks for `name`, which is a local account and only root's if it is `root`.
+    fn asks(name: &str) -> SshRequestedUser<'_> {
+        SshRequestedUser {
+            name,
+            may_run_as_itself: name != "root",
         }
     }
 
@@ -586,7 +612,7 @@ mod tests {
     #[test]
     fn empty_policy_denies() {
         let pol = SshPolicy::default();
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -595,10 +621,44 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![any_principal()], &[("*", "=")])],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "ubuntu", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("ubuntu"), now());
         match d {
             SshDecision::Accept(a) => assert_eq!(a.local_user, "ubuntu"),
             other => panic!("expected accept, got {other:?}"),
+        }
+    }
+
+    /// `autogroup:nonroot` arrives as `"="`. It never gives root, or a user that does not exist, and
+    /// the rules after it are still tried. Only `"="` asks about the account.
+    #[test]
+    fn identity_map_skips_a_user_that_may_not_run_as_itself() {
+        let nonroot = accept_rule(vec![any_principal()], &[("*", "=")]);
+        let named = accept_rule(vec![any_principal()], &[("toor", "="), ("*", "deploy")]);
+        let id = id("n1", "100.64.0.1", None);
+        for (name, may_run_as_itself, rules, want) in [
+            ("alice", true, vec![nonroot.clone()], Some("alice")),
+            ("root", false, vec![nonroot.clone()], None),
+            ("toor", false, vec![nonroot.clone()], None),
+            ("toor", false, vec![named.clone()], None),
+            (
+                "nobody-here",
+                false,
+                vec![nonroot, named.clone()],
+                Some("deploy"),
+            ),
+            ("root", false, vec![named], Some("deploy")),
+        ] {
+            let requested = SshRequestedUser {
+                name,
+                may_run_as_itself,
+            };
+            match (SshPolicy { rules }.evaluate(&id, requested, now()), want) {
+                (SshDecision::Accept(a), Some(want)) => assert_eq!(a.local_user, want, "{name}"),
+                (SshDecision::Deny(reason), None) => {
+                    assert_eq!(reason, SshDenyReason::NoUserMapping, "{name}");
+                }
+                (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
+            }
         }
     }
 
@@ -607,7 +667,7 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![any_principal()], &[("*", "deploy")])],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "anything", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("anything"), now());
         match d {
             SshDecision::Accept(a) => assert_eq!(a.local_user, "deploy"),
             other => panic!("expected accept, got {other:?}"),
@@ -621,7 +681,7 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![any_principal()], &[("root", "")])],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoUserMapping));
     }
 
@@ -631,7 +691,7 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![any_principal()], &[("alice", "alice")])],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoUserMapping));
     }
 
@@ -643,7 +703,7 @@ mod tests {
                 &[("root", "rootlocal"), ("*", "nobody")],
             )],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         match d {
             SshDecision::Accept(a) => assert_eq!(a.local_user, "rootlocal"),
             other => panic!("expected accept, got {other:?}"),
@@ -661,9 +721,9 @@ mod tests {
                 &[("*", "=")],
             )],
         };
-        let yes = pol.evaluate(&id("nABC", "100.64.0.9", None), "u", now());
+        let yes = pol.evaluate(&id("nABC", "100.64.0.9", None), asks("u"), now());
         assert!(matches!(yes, SshDecision::Accept(_)));
-        let no = pol.evaluate(&id("nXYZ", "100.64.0.9", None), "u", now());
+        let no = pol.evaluate(&id("nXYZ", "100.64.0.9", None), asks("u"), now());
         assert_eq!(no, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -678,9 +738,9 @@ mod tests {
                 &[("*", "=")],
             )],
         };
-        let yes = pol.evaluate(&id("n1", "100.64.0.7", None), "u", now());
+        let yes = pol.evaluate(&id("n1", "100.64.0.7", None), asks("u"), now());
         assert!(matches!(yes, SshDecision::Accept(_)));
-        let no = pol.evaluate(&id("n1", "100.64.0.8", None), "u", now());
+        let no = pol.evaluate(&id("n1", "100.64.0.8", None), asks("u"), now());
         assert_eq!(no, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -697,12 +757,12 @@ mod tests {
         };
         let yes = pol.evaluate(
             &id("n1", "100.64.0.1", Some("alice@example.com")),
-            "u",
+            asks("u"),
             now(),
         );
         assert!(matches!(yes, SshDecision::Accept(_)));
         // Unknown login (None) can never match a userLogin principal — fail-closed.
-        let no = pol.evaluate(&id("n1", "100.64.0.1", None), "u", now());
+        let no = pol.evaluate(&id("n1", "100.64.0.1", None), asks("u"), now());
         assert_eq!(no, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -711,7 +771,7 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![SshPrincipal::default()], &[("*", "=")])],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", Some("a@b")), "u", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", Some("a@b")), asks("u"), now());
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -729,7 +789,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert_eq!(
             d,
             SshDecision::Deny(SshDenyReason::ExplicitReject {
@@ -754,7 +814,7 @@ mod tests {
                 accept_rule(vec![any_principal()], &[("*", "=")]),
             ],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert!(matches!(
             d,
             SshDecision::Deny(SshDenyReason::ExplicitReject { .. })
@@ -773,7 +833,7 @@ mod tests {
                 accept_rule(vec![any_principal()], &[("*", "=")]),
             ],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now());
         assert!(matches!(d, SshDecision::Accept(_)));
     }
 
@@ -786,7 +846,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now());
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -799,7 +859,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "root", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now());
         assert!(matches!(d, SshDecision::Accept(_)));
     }
 
@@ -814,7 +874,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
-        let d = pol.evaluate_at_unix(&id("n1", "100.64.0.1", None), "root", i64::MAX);
+        let d = pol.evaluate_at_unix(&id("n1", "100.64.0.1", None), asks("root"), i64::MAX);
         assert_eq!(d, SshDecision::Deny(SshDenyReason::NoRuleMatched));
     }
 
@@ -845,7 +905,7 @@ mod tests {
         let serde_pol: ts_control_serde::SSHPolicy = serde_json::from_str(wire).unwrap();
         let pol = SshPolicy::from_serde(&serde_pol);
 
-        let d = pol.evaluate(&id("n1", "100.64.0.1", None), "ubuntu", now());
+        let d = pol.evaluate(&id("n1", "100.64.0.1", None), asks("ubuntu"), now());
         match d {
             SshDecision::Accept(a) => {
                 assert_eq!(a.local_user, "ubuntu");
@@ -876,7 +936,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
-        match pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()) {
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
             SshDecision::Accept(a) => {
                 assert_eq!(a.recorders, vec![recorder]);
                 assert_eq!(
@@ -902,7 +962,7 @@ mod tests {
         let pol = SshPolicy {
             rules: vec![accept_rule(vec![any_principal()], &[("*", "=")])],
         };
-        match pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()) {
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
             SshDecision::Accept(a) => {
                 assert!(a.recorders.is_empty());
                 assert!(a.on_recording_failure.is_none());
@@ -931,7 +991,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("alice", "ubuntu")])
             }],
         };
-        match pol.evaluate(&id("n1", "100.64.0.1", None), "alice", now()) {
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
             SshDecision::Accept(a) => {
                 assert_eq!(a.hold_and_delegate, "https://unused/machine/ssh/action/xyz");
                 assert_eq!(a.local_user, "ubuntu");
@@ -1067,7 +1127,7 @@ mod tests {
                 ..accept_rule(vec![any_principal()], &[("*", "=")])
             }],
         };
-        match pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()) {
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
             SshDecision::Accept(a) => assert!(
                 a.hold_and_delegate.is_empty(),
                 "an accepting action must not be held"
@@ -1091,7 +1151,7 @@ mod tests {
         };
         assert!(
             matches!(
-                pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()),
+                pol.evaluate(&id("n1", "100.64.0.1", None), asks("root"), now()),
                 SshDecision::Deny(_)
             ),
             "a malformed action must be denied, not accepted"
@@ -1142,7 +1202,7 @@ mod tests {
 
         // And evaluation surfaces both to the server: the recorders it must stream to and the
         // explicit fail-closed message to use if it cannot.
-        match pol.evaluate(&id("n1", "100.64.0.1", None), "root", now()) {
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
             SshDecision::Accept(a) => {
                 assert_eq!(a.recorders.len(), 2);
                 assert_eq!(
