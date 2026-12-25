@@ -2318,6 +2318,7 @@ pub(crate) mod tests {
             src_login: String::new(),
             conn_id: String::new(),
             account: None,
+            running: super::watch::Sender::new(super::Running::Yes),
         };
         // A check first waits for this node, which has no netmap. That wait does not move the
         // deadline, and ends with the connection.
