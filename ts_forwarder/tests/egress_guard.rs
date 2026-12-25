@@ -144,10 +144,13 @@ async fn proxy_dialer_refuses_udp() {
 #[tokio::test]
 async fn only_a_listed_local_4via6_target_is_dialed() {
     const LIST: &str = "TS_4VIA6_ALLOW_LOCAL";
-    if std::env::var_os(LIST).is_none() {
+    // Not the variable itself: it can be set where the tests run.
+    const CHILD: &str = "TS_TEST_4VIA6_CHILD";
+    if std::env::var_os(CHILD).is_none() {
         // The variable is read once per process, so the rest of the test needs its own one.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "only_a_listed_local_4via6_target_is_dialed"])
+            .env(CHILD, "1")
             .env(LIST, "127.0.0.1, 169.254.7.0/24")
             .output()
             .unwrap();

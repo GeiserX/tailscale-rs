@@ -1414,7 +1414,12 @@ mod tests {
     /// another one still gets its own.
     #[tokio::test]
     async fn syn_gate_has_no_limit_for_one_port() {
-        let mut h = Harness::with(true, room_for(1500), Timeouts::default());
+        // More attempts than connections, on every platform.
+        let limits = FlowLimits {
+            attempts: 3000,
+            ..room_for(1500)
+        };
+        let mut h = Harness::with(true, limits, Timeouts::default());
         let mut dials = Vec::new();
         for port in 1..=1000 {
             assert!(h.gate.consume(&syn(port)));
