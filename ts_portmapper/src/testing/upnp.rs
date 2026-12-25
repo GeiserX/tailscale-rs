@@ -2805,6 +2805,98 @@ async fn v2_cleanup_deletes_the_second_rule_after_the_one_at_the_requested_port(
     upnp_srv.shutdown();
 }
 
+/// A row of the table that is ours but for its protocol. Only UDP proves that we made it. Without a
+/// readable protocol it stays on the router, and so does our target, for a later scan.
+#[tokio::test]
+async fn v2_cleanup_deletes_no_row_without_the_udp_protocol() {
+    for (protocol, deleted, kept_target) in [
+        (Some("UDP"), true, false),
+        (Some("TCP"), false, false),
+        (Some(""), false, true),
+        (Some("???"), false, true),
+        (None, false, true),
+    ] {
+        let present = Arc::new(AtomicBool::new(false));
+        let p_c = present.clone();
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddAnyPortMapping" => {
+                    p_c.store(true, Ordering::SeqCst);
+                    (500, "oops".to_owned())
+                }
+                "GetSpecificPortMappingEntry" => (500, resp_fault(714, "NoSuchEntryInArray")),
+                "GetGenericPortMappingEntry" => {
+                    let index = parse_xml_u16(body, "NewPortMappingIndex").unwrap();
+                    if index > 0 || !p_c.load(Ordering::SeqCst) {
+                        return (500, resp_fault(713, "SpecifiedArrayIndexInvalid"));
+                    }
+                    let udp = "<NewProtocol>UDP</NewProtocol>";
+                    let row = resp_generic_entry(
+                        50001,
+                        "UDP",
+                        41642,
+                        "192.168.1.20",
+                        "tailscale-portmap",
+                    );
+                    assert!(row.contains(udp));
+                    let field = protocol.map(|p| format!("<NewProtocol>{p}</NewProtocol>"));
+                    (200, row.replace(udp, &field.unwrap_or_default()))
+                }
+                "DeletePortMapping" => {
+                    assert_eq!(parse_xml_u16(body, "NewExternalPort"), Some(50001));
+                    p_c.store(false, Ordering::SeqCst);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+        let upnp_srv = FakeUpnpServer::start(
+            WANIP2_ROOT_DESC.to_owned(),
+            "uuid:v2-protocol::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        client.set_upnp_enabled(false);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(12));
+            let _ = client.cleanup().await;
+        }
+
+        assert_eq!(!present.load(Ordering::SeqCst), deleted, "{protocol:?}");
+        assert_eq!(client.owned_rules() > 0, kept_target, "{protocol:?}");
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+}
+
 /// Minor 6 (`rv11`): a lost V2 renewal where the router chose a different external port stays
 /// distinct from the confirmed current target so both ports are deleted on `close()`.
 #[tokio::test]
