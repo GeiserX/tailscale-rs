@@ -5,11 +5,8 @@ use core::{
 
 use bytes::Bytes;
 use netcore::{
-    DisplayExt, HasChannel, Response, raw,
-    smoltcp::{
-        iface::SocketHandle,
-        wire::{IpProtocol, IpVersion},
-    },
+    DisplayExt, HasChannel, Response, SocketId, raw,
+    smoltcp::wire::{IpProtocol, IpVersion},
 };
 
 /// A raw IP socket.
@@ -17,7 +14,7 @@ use netcore::{
 /// This socket type intercepts all traffic for its protocol number, even if there are
 /// protocol-specific sockets connected or listening.
 pub struct RawSocket {
-    handle: SocketHandle,
+    handle: SocketId,
     ip_protocol: IpProtocol,
     ip_version: IpVersion,
     sender: netcore::Channel,
@@ -36,7 +33,7 @@ impl Debug for RawSocket {
 impl RawSocket {
     pub(crate) fn new(
         sender: netcore::Channel,
-        handle: SocketHandle,
+        handle: SocketId,
         ip_protocol: IpProtocol,
         ip_version: IpVersion,
     ) -> Self {

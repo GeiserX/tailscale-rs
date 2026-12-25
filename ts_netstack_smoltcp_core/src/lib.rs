@@ -51,6 +51,7 @@ pub use endpoint::{Endpoint, EndpointChange};
 use own_echo::OwnEchoOnly;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
+pub use registry::SocketId;
 use registry::{RegisteredSocket, SocketEntry, SocketKind, TcpBinding};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;
@@ -86,19 +87,16 @@ pub struct Netstack {
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
     ///
-    /// Each entry carries the generation of its [`Request::handle`] *captured at requeue time*
-    /// (`None` for a handle-less command, which has no socket and thus no ABA surface). On replay
-    /// (`pump_blocked_commands`) this is compared against the handle's current generation: if the
-    /// slot was freed and recycled to a *different* socket (`SocketHandle` is a bare slot index in
-    /// smoltcp 0.13 with no generation of its own), the stored gen no longer matches and the stale
-    /// command is dropped with `missing_socket` instead of being mis-delivered to the new socket.
-    blocked_commands: VecDeque<(Request, Option<u64>)>,
+    /// The socket of a command can be gone, and its slot in use by another one, when the command is
+    /// replayed. [`Request::handle`] tells them apart, see [`SocketId`].
+    blocked_commands: VecDeque<Request>,
 
     /// Per-handle generation and socket kind, stamped on every `add` and cleared on every `remove` (see
     /// [`Netstack::add_socket`] / [`Netstack::remove_socket`]). A `SocketHandle` is just a slot
     /// index that smoltcp reuses on the next `add` after a `remove`, so the index alone cannot tell
     /// a recycled socket apart from the original; this map supplies the missing generation, checked
-    /// on replay. Kind validates typed indexed access without walking socket storage.
+    /// against the [`SocketId`] of every command. Kind validates typed indexed access without walking
+    /// socket storage.
     socket_registry: BTreeMap<SocketHandle, SocketEntry>,
 
     /// Monotonic source for the next handle generation. Wraps on overflow (see
@@ -218,13 +216,12 @@ impl Netstack {
     ///
     /// This is the single chokepoint for socket creation: it pairs the slot index smoltcp hands
     /// back with a monotonically-increasing generation in [`Netstack::socket_registry`], so a later
-    /// `add` that reuses the same freed slot gets a *different* generation. The requeue-replay path
-    /// uses that to tell a recycled socket apart from the one a blocked command originally
-    /// referenced.
+    /// `add` that reuses the same freed slot gets a *different* generation. [`SocketId`] carries it, to
+    /// tell a recycled socket apart from the one that a command was sent for.
     ///
-    /// `next_gen` uses `wrapping_add`: a collision would require 2^64 intervening `add`s *and* the
-    /// same slot to be reused with the exact same generation within a single queued command's
-    /// lifetime, which is not reachable in practice.
+    /// `next_gen` uses `wrapping_add`: a collision would require 2^64 intervening `add`s while a
+    /// stream or a queued command holds the old id. At a million sockets a second, that is more than
+    /// 500,000 years.
     pub(crate) fn add_socket<T: RegisteredSocket>(&mut self, sock: T) -> SocketHandle {
         let h = self.socket_set.add(sock);
         let g = self.next_gen;
@@ -285,6 +282,23 @@ impl Netstack {
         self.socket_registry
             .get(&handle)
             .map(|entry| entry.generation)
+    }
+
+    /// The id of the live socket in `slot`.
+    ///
+    /// Precondition: there is one. The callers have just added the socket or read its state.
+    pub(crate) fn socket_id(&self, slot: SocketHandle) -> SocketId {
+        SocketId {
+            slot,
+            generation: self
+                .handle_gen(slot)
+                .expect("socket_id called for a free slot"),
+        }
+    }
+
+    /// Whether the socket `id` was given out for is still there.
+    pub(crate) fn is_live(&self, id: SocketId) -> bool {
+        self.handle_gen(id.slot) == Some(id.generation)
     }
 
     /// O(log n) membership/type validation before smoltcp's panicking indexed getter.
@@ -472,6 +486,24 @@ impl Netstack {
             resp,
         }: Request,
     ) -> bool {
+        // The stack can free a socket that its stream still holds, and another connection can have the
+        // slot by now. This is the one place where a command turns into access to a slot.
+        if let Some(id) = handle
+            && !self.is_live(id)
+        {
+            tracing::debug!(handle = %id, "the socket of the command is gone; dropping command");
+            let reply = match command {
+                Command::Udp(udp::Command::Close) | Command::Raw(raw::Command::Close) => {
+                    Response::Ok
+                }
+                _ => Error::missing_socket().into(),
+            };
+            drop(resp.send(reply));
+            return true;
+        }
+        let id = handle;
+        let handle = id.map(|id| id.slot);
+
         // Checked here, ahead of every run, so the first run and both replay paths are covered: a
         // caller can give up before the actor ever reaches its command.
         if resp.is_disconnected() && self.settle_abandoned(&command, handle) {
@@ -495,20 +527,19 @@ impl Netstack {
                 true
             }
             Response::WouldBlock { command, handle } => {
-                // Capture the generation of the handle *in the returned `WouldBlock`*, not the
-                // incoming one: a fresh `Connect` adds its socket inside the match arm above and
-                // returns that brand-new handle here, so the gen must be read *after* that add.
-                // (For an already-open handle the two coincide.) A handle-less command yields
-                // `None` and is never gen-checked on replay (it has no socket to recycle).
-                let gen_at_requeue = handle.and_then(|h| self.handle_gen(h));
+                // A fresh `Connect` has added its socket just now, so only the returned handle names it.
+                // Any other command returns the handle that it came with, or none.
+                let handle = handle.map(|slot| match id {
+                    Some(id) if id.slot == slot => id,
+                    _ => self.socket_id(slot),
+                });
                 let req = Request {
                     command,
                     handle,
                     resp,
                 };
-                match self.enqueue_targeted(req, gen_at_requeue) {
-                    Ok(()) => {}
-                    Err(req) => self.blocked_commands.push_back((req, gen_at_requeue)),
+                if let Err(req) = self.enqueue_targeted(req) {
+                    self.blocked_commands.push_back(req);
                 }
                 false
             }
@@ -579,10 +610,10 @@ impl Netstack {
     /// endpoint immediately. TCP needs to abort the connection first.
     fn reclaim_undelivered(&mut self, resp: &Response) {
         match resp {
-            Response::Udp(udp::Response::Bound { handle, .. }) => self.remove_socket(*handle),
+            Response::Udp(udp::Response::Bound { handle, .. }) => self.remove_socket(handle.slot),
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
             | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => {
-                self.abort_and_reclaim_tcp(*handle);
+                self.abort_and_reclaim_tcp(handle.slot);
             }
             _ => {}
         }
@@ -870,23 +901,16 @@ impl Netstack {
         // elements, we see everything that is currently in the deque exactly once, no matter
         // how many of them end up still blocked and pushed onto the back.
         for _ in 0..self.blocked_commands.len() {
-            let (req, queued_gen) = self.blocked_commands.pop_front().unwrap();
+            let req = self.blocked_commands.pop_front().unwrap();
 
-            // Generation guard (the ABA fix): if this command's handle was freed and its slot
-            // recycled to a *different* socket since it was queued, the handle's current
-            // generation differs from (or is absent versus) the one captured at requeue time.
-            // Re-running it would mis-deliver the command to the new socket — inject one flow's
-            // bytes into another's TX, or consume another's RX. Drop it cleanly instead.
-            //
-            // Only gen-checked when both the handle and the queued gen are `Some`: a handle-less
+            // Generation guard (the ABA fix), as in `execute_cmd`. It is also needed here, ahead of
+            // `settle_abandoned`, which can abort the socket of an abandoned connect. A handle-less
             // command has no socket to recycle, so it always replays.
-            if let (Some(h), Some(g)) = (req.handle, queued_gen)
-                && self.handle_gen(h) != Some(g)
+            if let Some(id) = req.handle
+                && !self.is_live(id)
             {
                 tracing::debug!(
-                    handle = ?h,
-                    queued_gen = g,
-                    current_gen = ?self.handle_gen(h),
+                    handle = %id,
                     "blocked command's socket was closed/recycled before replay; dropping command"
                 );
 
@@ -904,7 +928,9 @@ impl Netstack {
             // attempt (see `settle_abandoned`). The caller's retry has usually queued a fresh
             // command behind this one; running the abandoned one would starve it of one item per
             // cancellation.
-            if req.resp.is_disconnected() && self.settle_abandoned(&req.command, req.handle) {
+            if req.resp.is_disconnected()
+                && self.settle_abandoned(&req.command, req.handle.map(|id| id.slot))
+            {
                 continue;
             }
 
@@ -1138,7 +1164,7 @@ mod handle_aba_tests {
     /// `process_one_cmd` directly can both queue a command and later inspect what it was answered
     /// with (the production `request*` helpers own the receiver, so they aren't usable here).
     fn req(
-        handle: Option<smoltcp::iface::SocketHandle>,
+        handle: Option<crate::SocketId>,
         command: impl Into<Command>,
     ) -> (Request, Receiver<Response>) {
         let (resp, rx) = flume::bounded(1);
@@ -1156,7 +1182,7 @@ mod handle_aba_tests {
     /// not block / get requeued).
     fn run(
         stack: &mut Netstack,
-        handle: Option<smoltcp::iface::SocketHandle>,
+        handle: Option<crate::SocketId>,
         command: impl Into<Command>,
     ) -> Response {
         let (request, rx) = req(handle, command);
@@ -1165,7 +1191,7 @@ mod handle_aba_tests {
             .expect("command produced an immediate response")
     }
 
-    fn bind_udp(stack: &mut Netstack, port: u16) -> smoltcp::iface::SocketHandle {
+    fn bind_udp(stack: &mut Netstack, port: u16) -> crate::SocketId {
         let ep = core::net::SocketAddr::from(([127, 0, 0, 1], port));
         match run(stack, None, udp::Command::Bind { endpoint: ep }) {
             Response::Udp(udp::Response::Bound { handle, .. }) => handle,
@@ -1185,7 +1211,9 @@ mod handle_aba_tests {
 
         // Flow A: bind a UDP socket, capture its handle + generation.
         let handle_a = bind_udp(&mut stack, 1000);
-        let gen_a = stack.handle_gen(handle_a).expect("flow A has a generation");
+        let gen_a = stack
+            .handle_gen(handle_a.slot)
+            .expect("flow A has a generation");
 
         // A `Recv` on the empty socket blocks and is queued (the pre-recycle behavior).
         let (recv_req, recv_rx) = req(Some(handle_a), udp::Command::Recv { max_len: None });
@@ -1202,17 +1230,19 @@ mod handle_aba_tests {
             Response::Ok
         ));
         assert!(
-            stack.handle_gen(handle_a).is_none(),
+            stack.handle_gen(handle_a.slot).is_none(),
             "closed handle has no live generation"
         );
 
         // Flow B: a fresh bind recycles the freed slot — the SAME handle value, a DIFFERENT socket.
         let handle_b = bind_udp(&mut stack, 2000);
         assert_eq!(
-            handle_b, handle_a,
+            handle_b.slot, handle_a.slot,
             "smoltcp must recycle the freed slot index (the ABA setup)"
         );
-        let gen_b = stack.handle_gen(handle_b).expect("flow B has a generation");
+        let gen_b = stack
+            .handle_gen(handle_b.slot)
+            .expect("flow B has a generation");
         assert_ne!(
             gen_b, gen_a,
             "the recycled handle must carry a fresh generation"
@@ -1242,6 +1272,61 @@ mod handle_aba_tests {
         );
     }
 
+    /// A command that arrives after its socket was closed does nothing to the next socket in the slot,
+    /// also if that one has the same type. A second close stays harmless.
+    #[test]
+    fn late_udp_and_raw_commands_leave_the_next_socket_alone() {
+        use smoltcp::wire::{IpProtocol, IpVersion};
+
+        use crate::raw;
+
+        let mut stack = global_stack(Config::default(), Instant::ZERO);
+        let open_raw = |stack: &mut Netstack| {
+            let open = raw::Command::Open {
+                ip_version: IpVersion::Ipv4,
+                protocol: IpProtocol::Icmp,
+            };
+            match run(stack, None, open) {
+                Response::Raw(raw::Response::Opened { handle }) => handle,
+                other => panic!("expected Opened, got {other:?}"),
+            }
+        };
+        let missing = Error::missing_socket();
+
+        let old = bind_udp(&mut stack, 1000);
+        run(&mut stack, Some(old), udp::Command::Close);
+        let new = bind_udp(&mut stack, 2000);
+        assert_eq!(new.slot, old.slot);
+        let send = udp::Command::Send {
+            endpoint: ([127, 0, 0, 1], 3000).into(),
+            local: None,
+            buf: Bytes::from_static(b"late"),
+        };
+        for late in [send, udp::Command::Recv { max_len: None }] {
+            let reply = run(&mut stack, Some(old), late);
+            assert_eq!(reply.to_ok(), Err(missing));
+        }
+        let close = run(&mut stack, Some(old), udp::Command::Close);
+        assert_eq!(close.to_ok(), Ok(()));
+        assert!(stack.is_live(new));
+
+        let old = open_raw(&mut stack);
+        run(&mut stack, Some(old), raw::Command::Close);
+        let new = open_raw(&mut stack);
+        assert_eq!(new.slot, old.slot);
+        let buf = Bytes::from_static(b"late");
+        for late in [
+            raw::Command::Send { buf },
+            raw::Command::Recv { max_len: None },
+        ] {
+            let reply = run(&mut stack, Some(old), late);
+            assert_eq!(reply.to_ok(), Err(missing));
+        }
+        let close = run(&mut stack, Some(old), raw::Command::Close);
+        assert_eq!(close.to_ok(), Ok(()));
+        assert!(stack.is_live(new));
+    }
+
     /// Focused replay-drop logic: a queued command whose handle's generation changed (slot recycled)
     /// is dropped with `missing_socket`; the matching-generation case is covered by
     /// [`benign_requeue_replays_when_gen_matches`]. This pins the guard independent of the full
@@ -1260,8 +1345,12 @@ mod handle_aba_tests {
         // Forcibly bump the live socket's generation in place, simulating "this slot now holds a
         // different socket" without going through close/rebind. The queued gen (captured at requeue)
         // no longer matches the map.
-        let new_gen = stack.handle_gen(handle).unwrap().wrapping_add(1);
-        stack.socket_registry.get_mut(&handle).unwrap().generation = new_gen;
+        let new_gen = stack.handle_gen(handle.slot).unwrap().wrapping_add(1);
+        stack
+            .socket_registry
+            .get_mut(&handle.slot)
+            .unwrap()
+            .generation = new_gen;
 
         stack.pump_blocked_commands();
 
@@ -1297,7 +1386,7 @@ mod handle_aba_tests {
 
         // Bind directly (no device IO needed).
         let handle = bind_udp(&mut stack, 1000);
-        let gen_before = stack.handle_gen(handle).unwrap();
+        let gen_before = stack.handle_gen(handle.slot).unwrap();
 
         // Queue a Recv: blocks on the empty socket.
         let (recv_req, recv_rx) = req(Some(handle), udp::Command::Recv { max_len: None });
@@ -1341,7 +1430,7 @@ mod handle_aba_tests {
 
         // The generation is unchanged across the benign requeue.
         assert_eq!(
-            stack.handle_gen(handle),
+            stack.handle_gen(handle.slot),
             Some(gen_before),
             "a benign requeue must not change the socket's generation"
         );
@@ -1508,7 +1597,7 @@ mod handle_aba_tests {
             },
         );
         stack.process_one_cmd(connect);
-        let handle = stack.blocked_commands.front().unwrap().0.handle.unwrap();
+        let handle = stack.blocked_commands.front().unwrap().handle.unwrap().slot;
         stack
             .socket_set
             .get_mut::<smoltcp::socket::tcp::Socket>(handle)
@@ -1588,6 +1677,7 @@ mod handle_aba_tests {
             Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle,
             other => panic!("expected Bound, got {other:?}"),
         };
+        let udp_handle = udp_handle.slot;
         assert_eq!(udp_handle, handle, "the freed TCP slot must be reused");
 
         stack.drain_tcp_closes(stack.next_orphan_sweep);

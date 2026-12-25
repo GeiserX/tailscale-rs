@@ -348,7 +348,7 @@ impl Netstack {
                         self.pending_tcp_connects.insert(accept, state);
                     }
                     return TcpListenResponse::Accepted {
-                        handle: accept,
+                        handle: self.socket_id(accept),
                         remote,
                         local,
                     }
@@ -1013,7 +1013,7 @@ mod tests {
             );
             assert!(
                 matches!(c.accept(), Response::TcpListen(TcpListenResponse::Accepted { handle, .. })
-                if handle == c.handle),
+                if handle.slot == c.handle),
                 "CLOSE-WAIT must be accepted"
             );
             let sock = c.stack.socket_set.get_mut::<tcp::Socket>(c.handle);
@@ -1053,7 +1053,7 @@ mod tests {
             assert!(c.stack.blocked_commands.is_empty());
             assert!(
                 matches!(c.accept(), Response::TcpListen(TcpListenResponse::Accepted { handle, .. })
-                if handle == c.handle),
+                if handle.slot == c.handle),
                 "the next Accept must get the connection (blocked: {blocked})"
             );
         }
@@ -1273,7 +1273,7 @@ mod tests {
                 assert!(matches!(
                     accept.as_mut().poll(&mut cx),
                     Poll::Ready(Ok(Response::TcpListen(TcpListenResponse::Accepted { handle, .. })))
-                    if handle == c.handle
+                    if handle.slot == c.handle
                 ));
             }
             if abort {

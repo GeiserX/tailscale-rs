@@ -17,17 +17,18 @@ use smoltcp::{
     time::{Duration, Instant},
 };
 
-use crate::{Command, Error, Netstack, Request, pipeline_metrics::Metric, registry::SocketKind};
+use crate::{
+    Command, Error, Netstack, Request, SocketId, pipeline_metrics::Metric, registry::SocketKind,
+};
 
 const SWEEP_INTERVAL: Duration = Duration::from_millis(50);
-type Key = (SocketHandle, u64);
 
 // The atomic bit and notification channel form a shared, deduplicated dirty set. There is no
 // stack pointer in a waker: late notifications are harmless and generation-checked by the map.
 struct DirtyWake {
-    key: Key,
+    key: SocketId,
     dirty: AtomicBool,
-    tx: flume::Sender<Key>,
+    tx: flume::Sender<SocketId>,
 }
 impl Wake for DirtyWake {
     fn wake(self: Arc<Self>) {
@@ -46,9 +47,9 @@ struct Waiters {
     replaying: bool,
 }
 pub(super) struct TargetedReplay {
-    queues: BTreeMap<Key, Waiters>,
-    tx: flume::Sender<Key>,
-    rx: flume::Receiver<Key>,
+    queues: BTreeMap<SocketId, Waiters>,
+    tx: flume::Sender<SocketId>,
+    rx: flume::Receiver<SocketId>,
     pub(super) next_sweep: Instant,
     pub(super) pending_queues: usize,
     /// Whether `poll_at` reports `next_sweep`: set when a waiter is queued or the stack is driven
@@ -82,16 +83,11 @@ impl TargetedReplay {
     }
 }
 impl Netstack {
-    pub(super) fn enqueue_targeted(
-        &mut self,
-        req: Request,
-        generation: Option<u64>,
-    ) -> Result<(), Request> {
-        let (Some(handle), Some(generation), Some(replay)) =
-            (req.handle, generation, self.targeted_replay.as_mut())
-        else {
+    pub(super) fn enqueue_targeted(&mut self, req: Request) -> Result<(), Request> {
+        let (Some(key), Some(replay)) = (req.handle, self.targeted_replay.as_mut()) else {
             return Err(req);
         };
+        let handle = key.slot;
         let (rx, tx, kind) = match &req.command {
             Command::TcpStream(
                 crate::tcp::stream::Command::Recv { .. }
@@ -111,26 +107,23 @@ impl Netstack {
         if !self
             .socket_registry
             .get(&handle)
-            .is_some_and(|e| e.kind == kind && e.generation == generation)
+            .is_some_and(|e| e.kind == kind && e.generation == key.generation)
         {
             return Err(req);
         }
-        let queue = replay
-            .queues
-            .entry((handle, generation))
-            .or_insert_with(|| {
-                let signal = Arc::new(DirtyWake {
-                    key: (handle, generation),
-                    dirty: AtomicBool::new(false),
-                    tx: replay.tx.clone(),
-                });
-                Waiters {
-                    replaying: false,
-                    requests: VecDeque::new(),
-                    waker: Waker::from(signal.clone()),
-                    signal,
-                }
+        let queue = replay.queues.entry(key).or_insert_with(|| {
+            let signal = Arc::new(DirtyWake {
+                key,
+                dirty: AtomicBool::new(false),
+                tx: replay.tx.clone(),
             });
+            Waiters {
+                replaying: false,
+                requests: VecDeque::new(),
+                waker: Waker::from(signal.clone()),
+                signal,
+            }
+        });
         if queue.requests.is_empty() && !queue.replaying {
             replay.pending_queues += 1;
         }
@@ -173,7 +166,10 @@ impl Netstack {
             let Some(generation) = self.socket_registry.get(&handle).map(|e| e.generation) else {
                 return;
             };
-            if let Some(queue) = replay.queues.remove(&(handle, generation)) {
+            if let Some(queue) = replay.queues.remove(&SocketId {
+                slot: handle,
+                generation,
+            }) {
                 if !queue.requests.is_empty() || queue.replaying {
                     replay.pending_queues -= 1;
                 }
@@ -206,7 +202,7 @@ impl Netstack {
         }
     }
 
-    fn replay_targeted_queue(&mut self, key: Key, safety_net: bool) {
+    fn replay_targeted_queue(&mut self, key: SocketId, safety_net: bool) {
         let count = self
             .targeted_replay
             .as_ref()
@@ -233,7 +229,7 @@ impl Netstack {
             if req.command.is_receive() && req.resp.is_disconnected() {
                 continue;
             }
-            if self.handle_gen(key.0) != Some(key.1) {
+            if !self.is_live(key) {
                 drop(req.resp.send(Error::missing_socket().into()));
                 continue;
             }
@@ -253,13 +249,13 @@ impl Netstack {
             let completed = if matches!(
                 req.command,
                 Command::TcpStream(crate::tcp::stream::Command::Connect { .. })
-            ) && !self.pending_tcp_closes.contains(&key.0)
-                && self.socket_matches::<tcp::Socket>(key.0)
+            ) && !self.pending_tcp_closes.contains(&key.slot)
+                && self.socket_matches::<tcp::Socket>(key.slot)
                 && {
-                    let sock = self.socket_set.get::<tcp::Socket>(key.0);
+                    let sock = self.socket_set.get::<tcp::Socket>(key.slot);
                     sock.state() == tcp::State::Closed && !sock.can_recv()
                 } {
-                self.remove_socket(key.0);
+                self.remove_socket(key.slot);
                 drop(req.resp.send(Error::missing_socket().into()));
                 true
             } else {
@@ -293,8 +289,8 @@ impl Netstack {
             self.metrics.record(Metric::ValidationLookups, 1);
             if self
                 .socket_registry
-                .get(&key.0)
-                .is_none_or(|e| e.generation != key.1)
+                .get(&key.slot)
+                .is_none_or(|e| e.generation != key.generation)
             {
                 replay.queues.remove(&key);
             }
@@ -345,6 +341,14 @@ mod tests {
         command: impl Into<Command>,
     ) -> flume::Receiver<Response> {
         let (resp, rx) = flume::bounded(1);
+        // A free slot gets the id of no socket.
+        let handle = handle.map(|slot| SocketId {
+            slot,
+            generation: stack
+                .socket_registry
+                .get(&slot)
+                .map_or(u64::MAX, |entry| entry.generation),
+        });
         stack.process_one_cmd(Request {
             handle,
             command: command.into(),
@@ -422,11 +426,11 @@ mod tests {
         assert_eq!(stack.targeted_replay.as_ref().unwrap().queues.len(), 1);
         pump(&mut stack, &mut dev, Instant::ZERO);
         let client = match connect.try_recv().unwrap() {
-            Response::TcpStream(stream::Response::Connected { handle, .. }) => handle,
+            Response::TcpStream(stream::Response::Connected { handle, .. }) => handle.slot,
             r => panic!("{r:?}"),
         };
         let server = match accept.try_recv().unwrap() {
-            Response::TcpListen(listen::Response::Accepted { handle, .. }) => handle,
+            Response::TcpListen(listen::Response::Accepted { handle, .. }) => handle.slot,
             r => panic!("{r:?}"),
         };
         assert_eq!(stack.metrics.counts().targeted_replay_completions, 1);
@@ -720,7 +724,7 @@ mod tests {
                     next.as_mut().poll(&mut cx),
                     core::task::Poll::Ready(Ok(Response::TcpStream(
                         stream::Response::Connected { handle, .. }
-                    ))) if handle == client
+                    ))) if handle.slot == client
                 ));
                 pump(&mut stack, &mut dev, Instant::ZERO);
                 assert!(stack.pending_tcp_connects.is_empty());
@@ -1038,8 +1042,8 @@ mod tests {
         ));
     }
 
-    /// A stream knows its connection by the slot of the socket. After an abort, the next connection must
-    /// not get that slot while the stream is there: it would read and close the wrong one.
+    /// After an abort, the socket stays while the stream is there, so that a read fails and does not
+    /// look like the end of the data.
     #[test]
     fn abort_tcp_keeps_the_slot_until_the_stream_closes_it() {
         let (mut stack, mut dev, _client, server) = pair();
@@ -1124,7 +1128,7 @@ mod tests {
         .try_recv()
         .unwrap()
         {
-            Response::Udp(crate::udp::Response::Bound { handle, .. }) => handle,
+            Response::Udp(crate::udp::Response::Bound { handle, .. }) => handle.slot,
             r => panic!("{r:?}"),
         }
     }
@@ -1132,7 +1136,7 @@ mod tests {
     fn removal_answers_missing_socket_and_late_wake_cannot_cross_generation() {
         let mut stack = stack();
         let handle = bind(&mut stack, 1000);
-        let old_key = (handle, stack.handle_gen(handle).unwrap());
+        let old_key = stack.socket_id(handle);
         let recv = request(
             &mut stack,
             Some(handle),
@@ -1519,7 +1523,7 @@ mod driver_tests {
             .keys()
             .next()
             .unwrap()
-            .0;
+            .slot;
         stack.socket_set.get_mut::<tcp::Socket>(handle).abort();
         stack.pump_waiters();
         assert!(matches!(
@@ -1553,7 +1557,7 @@ mod driver_tests {
             .keys()
             .next()
             .unwrap()
-            .0;
+            .slot;
         let sock = stack.socket_set.get_mut::<tcp::Socket>(handle);
         sock.register_recv_waker(Waker::noop());
         sock.register_send_waker(Waker::noop());

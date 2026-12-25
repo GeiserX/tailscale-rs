@@ -106,7 +106,7 @@ impl crate::Netstack {
 
         UdpResponse::Bound {
             local: endpoint,
-            handle,
+            handle: self.socket_id(handle),
         }
         .into()
     }
@@ -293,7 +293,7 @@ mod tests {
         endpoint: SocketAddr,
     ) -> Result<(SocketHandle, SocketAddr), Error> {
         match stack.process_udp(UdpCommand::Bind { endpoint }, None) {
-            Response::Udp(UdpResponse::Bound { handle, local }) => Ok((handle, local)),
+            Response::Udp(UdpResponse::Bound { handle, local }) => Ok((handle.slot, local)),
             Response::Error(e) => Err(e),
             other => panic!("unexpected bind result {other:?}"),
         }

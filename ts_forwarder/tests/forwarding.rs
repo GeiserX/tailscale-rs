@@ -210,6 +210,13 @@ fn batch_experiments(stack: &mut Netstack<WakingPipeDev>) {
 /// Spawn a piped pair: `(peer_channel, forwarder_channel)`. The forwarder stack has any-IP
 /// acceptance enabled; the peer stack owns `PEER_IP`.
 async fn spawn_pair() -> (Channel, Channel) {
+    spawn_pair_observed(|_, _| {}).await
+}
+
+/// [`spawn_pair`], with the endpoints of the forwarder stack reported to `observer`.
+async fn spawn_pair_observed(
+    observer: impl Fn(netcore::Endpoint, netcore::EndpointChange) + Send + Sync + 'static,
+) -> (Channel, Channel) {
     let config = netcore::Config::default();
     let (p1, p2) = WakingPipe::new(None);
 
@@ -228,6 +235,7 @@ async fn spawn_pair() -> (Channel, Channel) {
     let mut fwd = Netstack::new(dev2, config);
     batch_experiments(&mut peer);
     batch_experiments(&mut fwd);
+    fwd.observe_endpoints(observer);
 
     let peer_ch = peer.command_channel();
     let fwd_ch = fwd.command_channel();
@@ -309,6 +317,73 @@ async fn forwarder_splices_subnet_route_to_real_socket() {
         .unwrap();
 
     assert_eq!(&buf[..n], b"hello forwarder");
+}
+
+/// A peer closes its half of a forwarded connection and then resets it, while the backend can still
+/// answer. The answer has nowhere to go: it must not reach a later connection, and the end of the old
+/// one must not close that one.
+#[tokio::test]
+async fn late_backend_data_of_a_reset_connection_reaches_no_other_one() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = backend.local_addr().unwrap();
+        let peer = |n| SocketAddr::new(PEER_IP.into(), PEER_PORT + n);
+
+        // Tells when the forwarder stack has freed the socket of the first connection.
+        let (freed, mut is_freed) = tokio::sync::mpsc::unbounded_channel();
+        let first = netcore::Endpoint::TcpFlow {
+            local: addr,
+            remote: peer(0),
+        };
+        let (peer_ch, fwd_ch) = spawn_pair_observed(move |endpoint, change| {
+            if endpoint == first && change == netcore::EndpointChange::Closed {
+                let _ = freed.send(());
+            }
+        })
+        .await;
+        let routes = RouteTable::new(["127.0.0.0/8".parse().unwrap()]);
+        let forwarder = Forwarder::new(fwd_ch, routes, DirectDialer, vec![addr.port()], vec![]);
+        tokio::spawn(async move {
+            let _ = forwarder.run().await;
+        });
+
+        let mut old = connect_with_retry(&peer_ch, peer(0), addr).await;
+        let (mut old_backend, _) = backend.accept().await.unwrap();
+        old.shutdown().await.unwrap();
+        // The forwarder has passed the end on, so its splice only waits for the backend now.
+        assert_eq!(old_backend.read(&mut [0; 8]).await.unwrap(), 0);
+        while is_freed.try_recv().is_ok() {}
+        peer_ch
+            .abort_tcp([addr.ip()], peer(0).port())
+            .await
+            .unwrap();
+        is_freed.recv().await.unwrap();
+
+        // Enough connections that one of them has the place of the old one.
+        let mut later = Vec::new();
+        for n in 1..4 {
+            let overlay = peer_ch.tcp_connect(peer(n), addr).await.unwrap();
+            later.push((overlay, backend.accept().await.unwrap().0));
+        }
+        old_backend.write_all(b"for the old one").await.unwrap();
+        old_backend.shutdown().await.unwrap();
+        // Time for the splice of the old connection to write that and to end.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        for (overlay, host) in &mut later {
+            host.write_all(b"hello").await.unwrap();
+            let mut buf = [0; 5];
+            overlay.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hello", "{}", String::from_utf8_lossy(&buf));
+            overlay.write_all(b"world").await.unwrap();
+            host.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"world");
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// Large tails cross the coalescing buffer and TCP window; FIN must follow every byte and the
