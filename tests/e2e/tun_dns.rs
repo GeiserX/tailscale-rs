@@ -31,6 +31,7 @@ const FROM_BEHIND: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
 const FROM_EXIT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const FROM_SELF: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 4);
 const FROM_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
+const FROM_DHCP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 6);
 
 #[derive(Clone, Copy, Debug)]
 enum Over {
@@ -211,7 +212,8 @@ async fn dials_by_name(tun: &Device, peer: &Device, name: &str) {
 }
 
 /// A host where programs read their name servers from `/etc/resolv.conf`, as in most containers. Its
-/// programs get the names of the tailnet and all others, and the file is back at the end.
+/// programs get the names of the tailnet and all others, also after another program replaces the file,
+/// and the file is back at the end.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
@@ -235,9 +237,9 @@ async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
     let read = || std::fs::read_to_string(RESOLV_CONF).unwrap();
     std::fs::write("/etc/nsswitch.conf", "hosts: files dns\n").unwrap();
     std::fs::remove_file(RESOLV_CONF).ok();
-    let before = "nameserver 127.0.0.2\n";
-    std::fs::write(RESOLV_CONF, before).unwrap();
+    std::fs::write(RESOLV_CONF, "nameserver 127.0.0.2\n").unwrap();
     serve_on_host((Ipv4Addr::new(127, 0, 0, 2), 53).into(), FROM_HOST).await;
+    serve_on_host((Ipv4Addr::new(127, 0, 0, 3), 53).into(), FROM_DHCP).await;
 
     let net = Net::start().await;
     let peer = net.join("peer").await;
@@ -248,16 +250,26 @@ async fn root_a_tun_device_sets_dns_without_systemd_resolved() {
     prints(&looks_up("a.example.org"), &FROM_HOST.to_string()).await;
     assert!(read().contains("nameserver 100.100.100.100\n"));
 
+    let from_dhcp = "nameserver 127.0.0.3\n";
+    std::fs::write(RESOLV_CONF, from_dhcp).unwrap();
+    prints(&looks_up("peer.example.ts.net"), &peer_v4).await;
+    prints(&looks_up("a.example.org"), &FROM_DHCP.to_string()).await;
+    prints(
+        &format!("cat {RESOLV_CONF}"),
+        "nameserver 100.100.100.100\n",
+    )
+    .await;
+
     let ours = read();
     assert!(tun.shutdown(None).await);
-    assert_eq!(read(), before);
+    assert_eq!(read(), from_dhcp);
     assert!(!std::path::Path::new(BACKUP).exists());
 
     // What a killed process leaves.
     std::fs::rename(RESOLV_CONF, BACKUP).unwrap();
     std::fs::write(RESOLV_CONF, ours).unwrap();
     tailscale::clean_up_dns().unwrap();
-    assert_eq!(read(), before);
+    assert_eq!(read(), from_dhcp);
     assert!(!std::path::Path::new(BACKUP).exists());
 }
 

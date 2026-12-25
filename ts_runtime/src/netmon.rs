@@ -1222,6 +1222,20 @@ pub(crate) async fn watch_resolved(check: impl AsyncFnMut() -> bool) {
     check_changes(watch, Duration::from_secs(1), check).await;
 }
 
+/// Call `check` after another program can have changed `/etc/resolv.conf`, as a DHCP client does (Go
+/// v1.106.8 `feature/linuxdnsfight/linuxdnsfight.go`). Ends when `check` returns `false`. Our own changes
+/// count too, so `check` must know them, and the end of a fight with the other program.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) async fn watch_resolv_conf(check: impl AsyncFnMut() -> bool) {
+    let resolv_conf = |name: &[u8]| name == b"resolv.conf";
+    let watch = async |changed| {
+        if let Err(error) = system::changed_file("/etc", resolv_conf, &changed).await {
+            tracing::warn!(%error, "cannot see whether other programs change /etc/resolv.conf");
+        }
+    };
+    check_changes(watch, Duration::ZERO, check).await;
+}
+
 /// Call `check` a little after each hint that `watch` sends, and then wait for `pause`. It ends when
 /// `check` returns `false`, and the `watch` with it. After the end of the `watch`, `check` still gets the
 /// last hint.

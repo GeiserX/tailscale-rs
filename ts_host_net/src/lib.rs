@@ -406,6 +406,7 @@ pub trait HostNet: Send + Sync {
 
     /// Whether the settings that [`Self::apply_dns`] made can be gone, because another program replaced
     /// them or the resolver of the host started again. The next `apply_dns` puts them back.
+    /// It is `false` for a program that does so again and again: see [`Self::dns_warning`].
     fn dns_overwritten(&mut self) -> bool {
         false
     }

@@ -3145,9 +3145,20 @@ impl TunActor {
                 };
                 actor.ask(CheckDns).await.is_ok()
             });
+            let actor = ctx.actor_ref().downgrade();
+            let check_file = crate::netmon::watch_resolv_conf(async move || {
+                let Some(actor) = actor.upgrade() else {
+                    return false;
+                };
+                actor.ask(CheckDns).await.is_ok()
+            });
             spawn_watches(
                 &mut self.joinset,
-                [Box::pin(restore_rules), Box::pin(check_dns)],
+                [
+                    Box::pin(restore_rules),
+                    Box::pin(check_dns),
+                    Box::pin(check_file),
+                ],
             );
         }
 
@@ -3268,8 +3279,14 @@ impl Message<CheckDns> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: CheckDns, ctx: &mut Context<Self, Self::Reply>) {
-        let guard = self.host_guard.as_mut();
-        if !guard.is_some_and(|guard| off_worker(|| guard.host.dns_overwritten())) {
+        let Some(guard) = &mut self.host_guard else {
+            return;
+        };
+        if !off_worker(|| guard.host.dns_overwritten()) {
+            // It can be the end of a fight with another program.
+            if guard.last_applied_dns.is_some() {
+                guard.publish_dns_warning(&self.dns_health_tx);
+            }
             return;
         }
         tracing::info!("the DNS settings of the host can be gone; setting them again");
@@ -8693,6 +8710,24 @@ pub(crate) mod tests {
                 [ts_host_net::PRIMARY_RESOLVER_DOMAIN]
             );
 
+            // Another program puts a resolver in the place of MagicDNS, which then asks that one. Our
+            // own change of the file is none.
+            {
+                let mut log = log.lock().unwrap();
+                log.dns_overwritten = true;
+                log.base_dns = Some(Ok(ts_host_net::BaseDns {
+                    nameservers: vec!["192.0.2.54".parse().unwrap()],
+                    search_domains: Vec::new(),
+                }));
+            }
+            let calls = || log.lock().unwrap().dns_calls.len();
+            let before = calls();
+            for _ in 0..2 {
+                actor.ask(super::super::CheckDns).await.unwrap();
+                assert_eq!(calls(), before + 1);
+                assert_eq!(base().await, ["192.0.2.54:53"]);
+            }
+
             // A resolver of the tailnet for all names takes the place of those of the host.
             let mut dns = dns_cfg(&["tailnet.ts.net"]);
             dns.resolvers = vec![ts_control::DnsResolver {
@@ -9180,6 +9215,9 @@ pub(crate) mod tests {
             warn(Some("wrong wiring"));
             let dns = Some(dns_cfg(&["../evil", "corp.example"]));
             actor.ask(state_update(None, dns)).await.unwrap();
+            // Without settings there is nothing to report.
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert_eq!(shown(), None);
             actor
                 .ask(AttachHostForTest {
                     host,
@@ -9191,10 +9229,14 @@ pub(crate) mod tests {
             let both = shown().unwrap();
             assert!(both.contains("../evil") && both.ends_with("; wrong wiring"));
 
+            // Each check of the file can change it, without new settings.
+            warn(Some("a fight"));
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert!(shown().unwrap().ends_with("; a fight"));
             warn(None);
-            let dns = Some(dns_cfg(&["corp.example"]));
-            actor.ask(state_update(None, dns)).await.unwrap();
-            assert_eq!(shown(), None);
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert!(!shown().unwrap().contains("fight"));
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 1);
         }
 
         // An invalid domain from control is skipped and reported through DNS health. The others are

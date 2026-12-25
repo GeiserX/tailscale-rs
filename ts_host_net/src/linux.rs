@@ -2795,6 +2795,12 @@ mod imp {
         }
 
         fn dns_overwritten(&mut self) -> bool {
+            #[cfg(target_os = "linux")]
+            if let Some(backend) = &mut self.dns
+                && !matches!(backend, Backend::Resolved { .. })
+            {
+                return backend.overwritten();
+            }
             self.dns_lost(|| resolved_owner(dns_end()))
         }
 

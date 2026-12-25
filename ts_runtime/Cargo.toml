@@ -104,8 +104,8 @@ libc = "0.2"
 # graph through other dependencies.
 rustix = { version = "1.1.6", features = ["process"] }
 
-# Watches the files of systemd-resolved with inotify in TUN mode, without `unsafe` here. Already in the
-# graph.
+# Watches `/etc/resolv.conf` and the files of systemd-resolved with inotify in TUN mode, without `unsafe`
+# here. Already in the graph.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }
 

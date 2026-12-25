@@ -27,6 +27,8 @@ const MAGIC_DNS: [IpAddr; 2] = [
 /// Go's words for its health warnings.
 const MISWIRED: &str = "systemd-resolved and NetworkManager are wired together incorrectly; MagicDNS \
     will probably not work. For more info, see https://tailscale.com/s/resolved-nm";
+const FIGHT: &str = "System DNS config not ideal. /etc/resolv.conf overwritten. See \
+    https://tailscale.com/s/dns-fight";
 const NOT_RELABELED: &str = "Failed to restore the SELinux label on /etc/resolv.conf; DNS may break when \
     other services manage the file. See https://github.com/tailscale/tailscale/issues/20149";
 const RESOLVED: [&str; 2] = ["org.freedesktop.resolve1", "/org/freedesktop/resolve1"];
@@ -454,6 +456,14 @@ impl Backend {
         })
     }
 
+    /// Whether another program replaced our settings and they must go in again.
+    pub(crate) fn overwritten(&mut self) -> bool {
+        match self {
+            Self::Direct(direct) => direct.overwritten(Instant::now()),
+            Self::Resolved { .. } => false,
+        }
+    }
+
     /// What the user has to know although our settings are in.
     pub(crate) fn warning(&self) -> Option<String> {
         match self {
@@ -669,8 +679,15 @@ fn system_command(program: &str, args: &[&str], end: Instant) -> bool {
 /// of the two places, and the next process finds it there.
 pub(crate) struct Direct<F = Disk> {
     files: F,
+    /// What the file must contain now, if anything of ours. Then our last write is complete.
+    want: Option<Vec<u8>>,
     /// The file could not be labelled for SELinux.
     not_relabeled: bool,
+    /// Another program replaces the file too: how often in a row, and when it did last.
+    overwrites: u32,
+    last_overwrite: Option<Instant>,
+    /// Its file, when it won.
+    lost_to: Option<Vec<u8>>,
 }
 
 /// Who wrote `/etc/resolv.conf`.
@@ -689,11 +706,18 @@ impl<F: Files> Direct<F> {
     /// The new files, until they get their names.
     const NEW: &str = "/etc/resolv.conf.tailscale-rs.tmp";
     const NEW_BACKUP: &str = "/etc/resolv.pre-tailscale-backup.conf.tmp";
+    /// Go puts the file back nine times. The count begins again after a pause this long.
+    const MAX_OVERWRITES: u32 = 10;
+    const PAUSE: Duration = Duration::from_secs(5);
 
     fn new(files: F) -> Self {
         Self {
             files,
+            want: None,
             not_relabeled: false,
+            overwrites: 0,
+            last_overwrite: None,
+            lost_to: None,
         }
     }
 
@@ -701,6 +725,8 @@ impl<F: Files> Direct<F> {
         let _lock = self.files.lock(end).map_err(|e| failed("locking", e))?;
         // If this fails, the file is still the one of the host.
         self.back_up().map_err(|e| failed("backing up", e))?;
+        self.want = None;
+        self.lost_to = None;
         if let Err(e) = self.write(text.as_bytes(), end) {
             // The host must not stay without a resolver.
             if let Err(error) = self.restore(end) {
@@ -708,6 +734,7 @@ impl<F: Files> Direct<F> {
             }
             return Err(failed("writing", e));
         }
+        self.want = Some(text.into());
         self.files.restart_resolved(end);
         Ok(())
     }
@@ -718,7 +745,10 @@ impl<F: Files> Direct<F> {
     }
 
     fn clear_locked(&mut self, end: Instant) -> Result<(), HostNetError> {
-        if self.restore(end).map_err(|e| failed("restoring", e))? {
+        let restored = self.restore(end);
+        self.want = None;
+        self.lost_to = None;
+        if restored.map_err(|e| failed("restoring", e))? {
             self.files.restart_resolved(end);
         }
         Ok(())
@@ -750,8 +780,41 @@ impl<F: Files> Direct<F> {
         !matches!(self.writer(), Ok(Writer::Nobody | Writer::Other))
     }
 
+    /// Whether another program replaced our file and it must go in again. After [`Self::MAX_OVERWRITES`]
+    /// without a pause, the other program wins until it writes something else (Go `checkForFileTrample`).
+    fn overwritten(&mut self, now: Instant) -> bool {
+        let Some(want) = &self.want else {
+            return false;
+        };
+        // A file that is missing for a moment comes back with another event.
+        let Ok(text) = self.files.read(RESOLV_CONF) else {
+            return false;
+        };
+        if text == *want {
+            self.lost_to = None;
+            return false;
+        }
+        if self.lost_to.as_ref() == Some(&text) {
+            return false;
+        }
+        if (self.last_overwrite).is_none_or(|last| now.duration_since(last) >= Self::PAUSE) {
+            self.overwrites = 0;
+        }
+        self.overwrites += 1;
+        if self.overwrites < Self::MAX_OVERWRITES {
+            self.last_overwrite = Some(now);
+            return true;
+        }
+        tracing::warn!("another program keeps replacing {RESOLV_CONF}; leaving it alone");
+        self.lost_to = Some(text);
+        false
+    }
+
     fn warning(&self) -> Option<String> {
-        (self.not_relabeled).then(|| NOT_RELABELED.to_owned())
+        let fight = self.lost_to.is_some().then_some(FIGHT);
+        let label = self.not_relabeled.then_some(NOT_RELABELED);
+        let all: Vec<_> = fight.into_iter().chain(label).collect();
+        (!all.is_empty()).then(|| all.join("; "))
     }
 
     fn writer(&self) -> io::Result<Writer> {
@@ -770,9 +833,9 @@ impl<F: Files> Direct<F> {
         if text.windows(MARK.len()).any(|part| part == MARK) {
             return Ok(Writer::Us);
         }
-        // Only a write to a file in its place can be cut off. It can end after any byte, of our text or of
-        // the backup.
-        if has_backup && conf == Kind::File {
+        // Only a write to a file in its place can be cut off, and only if this process did not complete
+        // its own. It can end after any byte, of our text or of the backup.
+        if has_backup && conf == Kind::File && self.want.is_none() {
             let mut whole = vec![FIRST_LINE.as_bytes().to_vec()];
             if backup != Kind::DanglingLink {
                 whole.push(self.files.read(BACKUP)?);
@@ -1522,18 +1585,26 @@ mod tests {
         for etc in &sandboxes() {
             etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
             let mut direct = Direct::new(etc);
+            assert!(!direct.overwritten(Instant::now()));
             direct.set(&ours(), end()).unwrap();
+            assert!(!direct.overwritten(Instant::now()));
 
             // Its servers are the ones of the host now, and the old backup is worth nothing.
             etc.disk
                 .write(RESOLV_CONF, b"nameserver 9.9.9.10\n")
                 .unwrap();
+            assert!(direct.overwritten(Instant::now()));
             assert_eq!(
                 direct.base().unwrap().nameservers,
                 ["9.9.9.10".parse::<IpAddr>().unwrap()]
             );
             direct.set(&ours(), end()).unwrap();
             assert_eq!(etc.has(BACKUP).unwrap(), "nameserver 9.9.9.10\n");
+
+            // Also if it is a part of the old file: our own write is complete, so nobody was cut off.
+            etc.disk.write(RESOLV_CONF, b"nameserver 9.9.9.1").unwrap();
+            direct.set(&ours(), end()).unwrap();
+            assert_eq!(etc.has(BACKUP).unwrap(), "nameserver 9.9.9.1");
 
             etc.disk
                 .write(RESOLV_CONF, b"nameserver 9.9.9.11\n")
@@ -1823,6 +1894,47 @@ mod tests {
             direct.clear(end()).unwrap();
             assert_eq!(mode(RESOLV_CONF), 0o644);
         }
+    }
+
+    /// Go v1.106.8 `net/dns/direct.go`, `checkForFileTrample`.
+    #[test]
+    fn a_program_that_keeps_replacing_the_file_wins_in_the_end() {
+        let etc = &Sandbox::new(false, false);
+        etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
+        let mut direct = Direct::new(etc);
+        direct.set(&ours(), end()).unwrap();
+        let theirs = |n: u32| {
+            let text = format!("nameserver 9.9.9.{n}\n");
+            etc.disk.write(RESOLV_CONF, text.as_bytes()).unwrap();
+        };
+        let start = Instant::now();
+        let at = |seconds: u32| start + Duration::from_secs(seconds.into());
+        // With a pause, for ever.
+        for n in 0..20 {
+            theirs(1);
+            assert!(direct.overwritten(at(n * 5)), "{n}");
+            direct.set(&ours(), end()).unwrap();
+        }
+        // The last one was at 95.
+        for n in 0..8 {
+            theirs(1);
+            assert!(direct.overwritten(at(96)), "{n}");
+            direct.set(&ours(), end()).unwrap();
+            assert_eq!(direct.warning(), None);
+        }
+        theirs(1);
+        for _ in 0..2 {
+            assert!(!direct.overwritten(at(97)));
+            assert_eq!(direct.warning().as_deref(), Some(FIGHT));
+        }
+        // Later, only something new counts.
+        assert!(!direct.overwritten(at(200)));
+        theirs(2);
+        assert!(direct.overwritten(at(200)));
+        // The warning ends with our file, whoever writes it.
+        etc.disk.write(RESOLV_CONF, OURS.as_bytes()).unwrap();
+        assert!(!direct.overwritten(at(201)));
+        assert_eq!(direct.warning(), None);
     }
 
     #[test]
