@@ -1511,6 +1511,7 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     deadline: Instant,
 ) -> Result<VerifyOutcome, UpnpError> {
     let self_ip = t.gateway().self_ip;
+    let mut deleted = false;
 
     if !skip_ports.contains(&requested_port) {
         let spec_body = soap_get_specific_port_mapping_entry(service.kind.urn(), requested_port);
@@ -1533,10 +1534,16 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
                 }
                 if entry.is_ours(self_ip, internal_port) {
                     delete_mapping(t, service, requested_port, deadline).await?;
-                    return Ok(VerifyOutcome::Deleted);
+                    deleted = true;
                 }
+                // On V2 the rule here can be from an earlier create, and the router can have put
+                // the lost one at another port: read the whole table before the target goes.
                 if service.kind != ServiceKind::WanIp2 {
-                    return Ok(VerifyOutcome::Absent);
+                    return Ok(if deleted {
+                        VerifyOutcome::Deleted
+                    } else {
+                        VerifyOutcome::Absent
+                    });
                 }
             }
             Err(UpnpError::SoapFault {
@@ -1602,10 +1609,10 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         }
     }
 
-    let outcome = if to_delete.is_empty() {
-        VerifyOutcome::Absent
-    } else {
+    let outcome = if deleted || !to_delete.is_empty() {
         VerifyOutcome::Deleted
+    } else {
+        VerifyOutcome::Absent
     };
     for ext_port in to_delete {
         delete_mapping(t, service, ext_port, deadline).await?;
