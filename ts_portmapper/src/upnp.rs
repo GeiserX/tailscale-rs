@@ -735,11 +735,21 @@ impl PortMappingEntry {
         proto_ok && remote_ok && client_ok && self.internal_port == internal_port.get() && desc_ok
     }
 
-    /// Whether this row could be ours: [`Self::is_ours`], with each field the router left out
-    /// taken as a match. A row with a field that proves another owner is never ours, whatever else
-    /// it lacks.
+    /// Whether this row of the whole table is ours. Unlike the answer to a question about one UDP
+    /// port, a row must name its protocol: without it, the rule can be a TCP rule.
+    fn row_is_ours(&self, internal_client: Ipv4Addr, internal_port: NonZeroU16) -> bool {
+        self.protocol.is_some() && self.is_ours(internal_client, internal_port)
+    }
+
+    /// Whether this row could be ours: [`Self::row_is_ours`], with each field that is missing, and
+    /// a protocol that is neither UDP nor TCP, taken as a match. A row with a field that proves
+    /// another owner is never ours, whatever else it lacks.
     fn may_be_ours(&self, internal_client: Ipv4Addr, internal_port: NonZeroU16) -> bool {
         let filled = Self {
+            protocol: self
+                .protocol
+                .clone()
+                .filter(|p| p.eq_ignore_ascii_case("TCP")),
             internal_client: self
                 .internal_client
                 .clone()
@@ -1499,9 +1509,10 @@ pub(crate) enum VerifyOutcome {
 /// targets still held on `service`). For `WANIPConnection:2` (`AddAnyPortMapping`), performs a
 /// bounded `GetGenericPortMappingEntry` scan (at most [`MAX_GENERIC_ENTRIES`] entries within
 /// `deadline`), skipping malformed rows and collecting every exact match of ours not in
-/// `skip_ports` before deleting them. A row that could not be read, or a table longer than the
-/// bound, may hide another rule of ours: what was found is deleted, but the result is then an
-/// error, so the caller keeps the target and scans again.
+/// `skip_ports` before deleting them. A row without a readable protocol is not deleted, as it can be
+/// a TCP rule. Such a row, one that could not be read, or a table longer than the bound, may hide
+/// another rule of ours: what was found is deleted, but the result is then an error, so the caller
+/// keeps the target and scans again.
 pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
@@ -1587,7 +1598,7 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
         {
             Ok(xml) => match parse_port_mapping_entry(&xml) {
                 Ok(entry) => match entry.external_port {
-                    Some(ext_port) if entry.is_ours(self_ip, internal_port) => {
+                    Some(ext_port) if entry.row_is_ours(self_ip, internal_port) => {
                         if !skip_ports.contains(&ext_port) && !to_delete.contains(&ext_port) {
                             to_delete.push(ext_port);
                         }
