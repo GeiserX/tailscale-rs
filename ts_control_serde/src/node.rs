@@ -41,22 +41,25 @@ pub type NodeId = i64;
 /// as documented on [`NodeId`]. But in general, Tailscale APIs can accept either a [`NodeId`]
 /// integer or a [`StableNodeId`] string when referring to a node.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct StableNodeId<'a>(#[serde(borrow)] pub &'a str);
+pub struct StableNodeId<'a>(#[serde(borrow)] pub Cow<'a, str>);
 
 /// A Tailscale device in a Tailnet.
 ///
-/// The struct-level `#[serde_with::apply]` block makes **every** `Vec`/map field tolerate a wire
-/// `null` (Go marshals empty `omitempty` slices/maps as `null`; see
-/// [`crate::util::null_to_default`]). Applying it at the struct level — rather than annotating each
-/// field — means any `Vec`/map field added later is covered automatically, closing the recurring
-/// "forgot a field" gap that broke decoding against IPv6-off control planes. `Option<Vec<…>>` fields
-/// (e.g. `allowed_ips`, `tags`) are written as `Option<Vec<…>>`, matched by none of the rules below
-/// (the `apply` macro matches the type **exactly as written**), so they keep their `null` → `None`
-/// semantics untouched. The path-qualified `ts_nodecapability::Map` rule is required because the
-/// `cap_map` field is written with that full path — a bare `Map` token would not match it.
+/// The struct-level `#[serde_with::apply]` block gives each kind of field the decoder that takes
+/// what Go takes for it, `null` and escaped text included (see [`crate::util`]). A field of a new
+/// kind needs a rule there or its own attribute.
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    ts_nodecapability::Map => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    NodeId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    UserId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    NodePublicKey => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Vec<Cow<'a, str>>> => #[serde(borrow, deserialize_with = "crate::util::texts_option")],
+    Vec<ts_nodecapability::NodeCap<'a>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
+    Vec<ipnet::IpNet> => #[serde(deserialize_with = "ts_packetfilter_serde::deserialize_prefixes")],
+    ts_nodecapability::Map<'a> => #[serde(borrow, deserialize_with = "crate::util::cap_map")],
+    Option<DateTime<Utc>> => #[serde(deserialize_with = "crate::hwattest::go_time::deserialize_pointer")],
+    Option<IpAddr> => #[serde(deserialize_with = "crate::util::addr")],
 )]
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -65,12 +68,15 @@ pub struct Node<'a> {
     #[serde(rename = "ID")]
     pub id: NodeId,
     /// A string representation of the Tailscale node's [`Node::id`] field.
-    #[serde(rename = "StableID", borrow)]
+    #[serde(
+        rename = "StableID",
+        borrow,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub stable_id: StableNodeId<'a>,
 
     /// The fully-qualified domain name (FQDN) of this node, as well as the MagicDNS name for the
     /// node. Ends with a trailing dot, e.g. "host.tail-scale.ts.net."
-    #[serde(borrow)]
     pub name: Cow<'a, str>,
 
     /// Unique ID of the [`User`][crate::User] who created the node.
@@ -115,12 +121,16 @@ pub struct Node<'a> {
     /// As of [`CapabilityVersion::V112`], this may be null/undefined on the wire to indicate the
     /// value is the same as [`Node::addresses`]. Once deserialized, it must always be populated,
     /// even if those values are identical to [`Node::addresses`].
-    #[serde(rename = "AllowedIPs")]
+    #[serde(
+        rename = "AllowedIPs",
+        deserialize_with = "crate::util::prefixes_option"
+    )]
     pub allowed_ips: Option<Vec<ipnet::IpNet>>,
     /// IP addresses/ports that this node can be reached directly on.
     ///
     /// Examples include public IP addresses/ports discovered via disco/STUN, or LAN-local IP
     /// addresses/ports.
+    #[serde(deserialize_with = "crate::util::addr_ports")]
     pub endpoints: Vec<SocketAddr>,
 
     /// Deprecated. This node's home DERP region ID, but shoved into an IP:port string for legacy
@@ -164,6 +174,7 @@ pub struct Node<'a> {
     )]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
+    #[serde(deserialize_with = "crate::hwattest::go_time::deserialize_value")]
     pub created: DateTime<Utc>,
     /// The node's [`CapabilityVersion`] (Go `tailcfg.Node.Cap`, `json:",omitzero"`).
     ///
@@ -175,8 +186,7 @@ pub struct Node<'a> {
     /// `Default` is `ZERO`, so the shared default helpers give Go's rules. Serialized only when
     /// non-zero, like Go's `omitzero`.
     #[serde(
-        default,
-        deserialize_with = "crate::util::null_to_default",
+        deserialize_with = "crate::util::cap_version_or_zero",
         skip_serializing_if = "crate::util::is_default"
     )]
     pub cap: CapabilityVersion,
@@ -188,8 +198,7 @@ pub struct Node<'a> {
     /// - `tag:prod`
     /// - `tag:database`
     /// - `tag:lab-1`
-    #[serde(borrow)]
-    pub tags: Option<Vec<&'a str>>,
+    pub tags: Option<Vec<Cow<'a, str>>>,
 
     /// The routes from [`Node::allowed_ips`] that this node is currently the primary subnet router
     /// for, as determined by the control plane. It does not include the self address values from
@@ -220,7 +229,6 @@ pub struct Node<'a> {
     /// Replaced by the [`Node::cap_map`] field since capability version 89; use that field instead
     /// (see [tailscale/tailscale#11508](https://github.com/tailscale/tailscale/issues/11508)).
     #[deprecated = "use Node::cap_map instead"]
-    #[serde(borrow)]
     pub capabilities: Vec<ts_nodecapability::NodeCap<'a>>,
 
     /// Map of capabilities to their optional argument/data values.
@@ -241,7 +249,6 @@ pub struct Node<'a> {
     /// 3. [`MapResponse::peers::cap_map`][Node::cap_map] describes attributes regarding a peer node, such as
     ///    which features the peer supports or if that peer is preferred for a particular task vs
     ///    other peers that could also be chosen.
-    #[serde(borrow)]
     pub cap_map: ts_nodecapability::Map<'a>,
 
     /// Indicates this node is not signed nor subject to Tailnet Key Authority (TKA) restrictions.
@@ -253,8 +260,8 @@ pub struct Node<'a> {
     pub unsigned_peer_api_only: bool,
 
     /// The per-node logtail ID used for data plane audit logging.
-    #[serde(rename = "DataPlaneAuditLogID", borrow)]
-    pub data_plane_audit_log_id: &'a str,
+    #[serde(rename = "DataPlaneAuditLogID")]
+    pub data_plane_audit_log_id: Cow<'a, str>,
 
     /// Whether or not this node's key has expired.
     ///
@@ -297,7 +304,11 @@ pub struct Node<'a> {
 
     /// The list of DNS servers that should be used when this node is WireGuard-only and being used
     /// as an exit node.
-    #[serde(rename = "ExitNodeDNSResolvers", borrow)]
+    #[serde(
+        rename = "ExitNodeDNSResolvers",
+        borrow,
+        deserialize_with = "crate::util::without_nulls"
+    )]
     pub exit_node_dns_resolvers: Vec<DnsResolver<'a>>,
 
     /// The stable, opaque identifier of the tailnet this node is a member of, as the Tailscale API
@@ -305,51 +316,26 @@ pub struct Node<'a> {
     ///
     /// Control only populates it on the self node (`MapResponse.Node`); it is empty for peers.
     /// Absent, `""` and `null` all read as empty, as Go's `string` field does, and the empty value
-    /// is not serialized (Go `omitzero`). Like every field of this struct, it is decoded strictly:
-    /// two inputs Go's `encoding/json` tolerates fail the whole node here, an unpaired UTF-16
-    /// surrogate escape (Go substitutes U+FFFD) and a duplicated key (Go keeps the first value when
-    /// the repeat is `null`). No Go encoder produces either.
-    #[serde(
-        rename = "StableTailnetID",
-        default,
-        deserialize_with = "crate::util::null_to_default",
-        skip_serializing_if = "str::is_empty"
-    )]
+    /// is not serialized (Go `omitzero`).
+    #[serde(rename = "StableTailnetID", skip_serializing_if = "str::is_empty")]
     pub stable_tailnet_id: Cow<'a, str>,
 }
 
 pub mod legacy_derp_string {
-    use core::num::NonZeroU32;
-
-    use serde::{Deserialize, Serialize};
+    use serde::Serialize;
 
     use crate::DerpRegionId;
 
     const PREFIX: &str = "127.3.3.40:";
 
+    /// The text is a Go `string`, so any is taken; one that names no region is `None`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<DerpRegionId>, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let s = <&'de str>::deserialize(deserializer)?;
-        if !s.starts_with(PREFIX) {
-            return Ok(None);
-        }
-
-        let Some((_pfx, port)) = s.split_at_checked(PREFIX.len()) else {
-            return Ok(None);
-        };
-
-        let port = match port.parse::<u16>() {
-            Ok(port) => port,
-            Err(e) => return Err(serde::de::Error::custom(e)),
-        };
-
-        let Some(region) = NonZeroU32::new(port as _) else {
-            return Ok(None);
-        };
-
-        Ok(Some(DerpRegionId::from(region)))
+        let text = crate::util::text(deserializer)?;
+        let region = text.strip_prefix(PREFIX).and_then(|id| id.parse().ok());
+        Ok(region.and_then(crate::util::region_id))
     }
 
     pub fn serialize<S>(val: &Option<DerpRegionId>, s: S) -> Result<S::Ok, S::Error>

@@ -1349,9 +1349,9 @@ fn service_vips_from_cap_map(
 /// [`Node`].
 fn cap_map_from_serde(wire: &ts_nodecapability::Map<'_>) -> NodeCapMap {
     wire.iter()
-        .map(|(&key, values)| {
+        .map(|(key, values)| {
             let owned_values = values.0.iter().map(|v| v.get().to_owned()).collect();
-            (key.to_owned(), owned_values)
+            (key.to_string(), owned_values)
         })
         .collect()
 }
@@ -1593,7 +1593,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                         .as_deref()
                         .unwrap_or_default()
                         .into(),
-                    os: value.host_info.os.into(),
+                    os: value.host_info.os.to_string(),
                     sharee_node: value.host_info.sharee_node,
                     location: value.host_info.location.as_ref().map(Into::into),
                 },
@@ -1918,8 +1918,8 @@ pub(crate) mod tests {
         let wire = ts_control_serde::Node {
             host_info: ts_control_serde::HostInfo {
                 ssh_host_keys: Some(vec![
-                    "ssh-ed25519 AAAAC3Nz host",
-                    "ecdsa-sha2-nistp256 AAAAE2Vj host",
+                    "ssh-ed25519 AAAAC3Nz host".into(),
+                    "ecdsa-sha2-nistp256 AAAAE2Vj host".into(),
                 ]),
                 ..Default::default()
             },
@@ -1996,7 +1996,7 @@ pub(crate) mod tests {
         unsigned: bool,
     ) -> ts_control_serde::Node<'static> {
         ts_control_serde::Node {
-            stable_id: ts_control_serde::StableNodeId(stable_id),
+            stable_id: ts_control_serde::StableNodeId(stable_id.into()),
             addresses: vec!["100.64.0.9/32".parse().unwrap()],
             allowed_ips: Some(vec![
                 "100.64.0.9/32".parse().unwrap(),

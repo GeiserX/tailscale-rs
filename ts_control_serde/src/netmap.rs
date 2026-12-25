@@ -263,20 +263,15 @@ mod endpoint_serde {
 ///
 /// [doc comment for MapResponse]: <https://github.com/tailscale/tailscale/blob/e2233b794247bf20d022d0ebefa99ad39bbad591/tailcfg/tailcfg.go#L1927-L1936>
 ///
-/// The struct-level `#[serde_with::apply]` block makes every bare `Vec`/map field tolerate a wire
-/// `null` (Go marshals empty `omitempty` slices/maps as `null`; see [`crate::util::null_to_default`])
-/// and auto-covers any such field added later. This is deliberately scoped to **non-`Option`**
-/// `Vec`/map fields: the delta-encoded fields whose `null`/absence means "unchanged from the prior
-/// poll" (`peers`, `peers_changed`, `peers_removed`, `packet_filter` singular, etc.) are all
-/// `Option<…>` — matched by none of the rules below (the `apply` macro matches the type **exactly
-/// as written**, path qualifier and all), so they are left completely untouched and keep their
-/// "unchanged" semantics. Note the path-qualified `ts_packetfilter_serde::Map` rule: a bare `Map`
-/// token would NOT match it (the field is written with its full path), which is why each alias
-/// spelling that appears on the struct needs its own rule.
+/// The struct-level `#[serde_with::apply]` block, with the attributes on single fields, gives each
+/// field the decoder that takes what Go takes for it, `null` and escaped text included (see
+/// [`crate::util`]). A field Go would decode and this struct would not costs the whole response. In
+/// an `Option` field `null` and absence stay `None`, "unchanged from the prior poll".
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    ts_packetfilter_serde::Map => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+    Option<Vec<Node<'a>>> => #[serde(borrow, deserialize_with = "crate::util::without_nulls_option")],
+    BTreeMap<NodeId, bool> => #[serde(deserialize_with = "crate::util::null_values_to_default")],
 )]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -285,13 +280,13 @@ pub struct MapResponse<'a> {
     /// Servers may choose not to send it, and it's only sent on the first [`MapResponse`] in a
     /// stream. The client can determine whether it's reattaching to a prior stream by seeing
     /// whether this value matches the requested [`MapResponse::map_session_handle`].
-    #[serde(borrow)]
-    pub map_session_handle: &'a str,
+    pub map_session_handle: Cow<'a, str>,
     /// Sequence number within a named map session (a response where the first message contains a
     /// [`MapResponse::map_session_handle`]). The sequence number may be omitted on responses that
     /// don't change the state of the stream, such as KeepAlive or certain types of PingRequests.
     /// This is the value to be sent in [`MapRequest::map_session_seq`] to resume after this
     /// message.
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub seq: i64,
     /// If set, represents an empty message just to keep the connection alive. When `true`, all
     /// other fields except [`MapResponse::ping_request`], [`MapResponse::control_time`], and
@@ -301,6 +296,10 @@ pub struct MapResponse<'a> {
     /// request to the provided URL. No auth headers are necessary. [`MapResponse::ping_request`]
     /// may be sent on any [`MapResponse`] (ones with [`MapResponse::keep_alive`] set to either
     /// `true` or `false`).
+    ///
+    /// `None` too for a request whose URL is empty or no URL: Go reports such a request and does
+    /// nothing with it (`control/controlclient/direct.go`, `answerPing`).
+    #[serde(deserialize_with = "crate::ping::deserialize_answerable")]
     pub ping_request: Option<PingRequest>,
     /// If non-`None`, a URL for the client to open to complete an action. The client should
     /// debounce identical URLs and only open it once for the same URL.
@@ -311,7 +310,6 @@ pub struct MapResponse<'a> {
     ///
     /// Wire key `PopBrowserURL` (Go's `URL` acronym), not the `PascalCase` default `PopBrowserUrl`.
     #[serde(rename = "PopBrowserURL")]
-    #[serde(borrow)]
     pub pop_browser_url: Option<Cow<'a, str>>,
 
     /// Describes the Tailscale node making the map request (ie, the "self" node). Starting with
@@ -343,6 +341,7 @@ pub struct MapResponse<'a> {
     /// This list will always be sorted by [`Node::id`] in ascending order.
     pub peers_changed: Option<Vec<Node<'a>>>,
     /// IDs of Tailscale nodes that are no longer in the peer list for the Tailnet.
+    #[serde(deserialize_with = "crate::util::null_elements_to_default_option")]
     pub peers_removed: Option<Vec<NodeId>>,
 
     /// If present, the indicated nodes have changed.
@@ -352,7 +351,7 @@ pub struct MapResponse<'a> {
     ///
     /// These are applied after `peers*`, but in practice, the control server should only
     /// send these on their own, without the `peers*` fields also set.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub peers_changed_patch: Vec<Option<PeerChange<'a>>>,
 
     /// How to update peers' [`last_seen`][crate::Node::last_seen] times (Go `PeerSeenChange`).
@@ -379,7 +378,6 @@ pub struct MapResponse<'a> {
     /// Do not depend on the exact format of this field; more forms will be added in the future. If
     /// empty, the value is unchanged. A `null` reads as empty, as Go's `encoding/json` leaves a
     /// string at its zero value for `null`.
-    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub domain: Cow<'a, str>,
 
     /// Indicates whether this node's tailnet has requested that info about services be included in
@@ -396,7 +394,10 @@ pub struct MapResponse<'a> {
     ///
     /// See [`packet_filters`][MapResponse::packet_filters] for the newer way to send
     /// `packet_filter` updates.
-    #[serde(borrow)]
+    #[serde(
+        borrow,
+        deserialize_with = "ts_packetfilter_serde::deserialize_unnamed"
+    )]
     pub packet_filter: Option<ts_packetfilter_serde::Ruleset<'a>>,
 
     /// `packet_filters` encodes incremental packet filter updates to the client
@@ -417,12 +418,13 @@ pub struct MapResponse<'a> {
     /// As a special case, the map key "*" with a value of `None` means to clear all
     /// prior named packet filters (including any implicit "base") before
     /// processing the other map entries.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "ts_packetfilter_serde::deserialize_named")]
     pub packet_filters: ts_packetfilter_serde::Map<'a>,
 
     // --------------------------------------------------------------------------------------------
     /// The [`UserProfile`]s associated with Tailscale nodes in the Tailnet. As of
     /// [`CapabilityVersion::V5`], contains only new or updated profiles.
+    #[serde(borrow, deserialize_with = "crate::util::without_nulls")]
     pub user_profiles: Vec<UserProfile<'a>>,
 
     // --------------------------------------------------------------------------------------------
@@ -435,8 +437,8 @@ pub struct MapResponse<'a> {
     ///
     /// `None` for a `null` or absent value (Go's `nil`, "no change"); `Some` of an empty list
     /// restores health to good.
-    #[serde(borrow)]
-    pub health: Option<Vec<&'a str>>,
+    #[serde(borrow, deserialize_with = "crate::util::texts_option")]
+    pub health: Option<Vec<Cow<'a, str>>>,
 
     /// Structured health/display messages from the control plane (Go capver 117).
     ///
@@ -448,9 +450,10 @@ pub struct MapResponse<'a> {
     ///
     /// Either this or [`health`][MapResponse::health] is set, but not both.
     ///
-    /// This type only decodes the map (the struct-level `apply` block tolerates a wire `null`).
+    /// This type only decodes the map.
     /// The netmap fold in `ts_control` applies the patch, the `"*"` clear and the `null` delete.
-    pub display_messages: BTreeMap<&'a str, Option<DisplayMessage<'a>>>,
+    #[serde(borrow, deserialize_with = "crate::util::text_map")]
+    pub display_messages: BTreeMap<Cow<'a, str>, Option<DisplayMessage<'a>>>,
 
     /// If non-`None`, updates the SSH policy for how incoming SSH connections should be handled.
     /// A `None` value means no change from the previous value.
@@ -459,6 +462,7 @@ pub struct MapResponse<'a> {
 
     // --------------------------------------------------------------------------------------------
     /// The current timestamp according to the control server; otherwise, `None`.
+    #[serde(deserialize_with = "crate::hwattest::go_time::deserialize_pointer")]
     pub control_time: Option<DateTime<Utc>>,
 
     /// Encodes the control plane's view of Tailnet Key Authority (TKA) state.
@@ -474,7 +478,7 @@ pub struct MapResponse<'a> {
 
     /// If populated, the per-tailnet log ID to be used when writing data plane audit logs.
     #[serde(rename = "DomainDataPlaneAuditLogID")]
-    pub domain_data_plane_audit_log_id: Option<&'a str>,
+    pub domain_data_plane_audit_log_id: Option<Cow<'a, str>>,
 
     /// Deprecated. If populated, contains debug settings from the control server that this
     /// Tailscale node should set.
@@ -508,6 +512,10 @@ pub struct MapResponse<'a> {
 /// `omitempty`, but a tolerant decode shouldn't fail on a sparse message), and there is
 /// deliberately no `deny_unknown_fields`: Go adds fields to this struct over time, and an unknown
 /// field must not fail the whole netmap decode.
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DisplayMessage<'a> {
@@ -516,16 +524,13 @@ pub struct DisplayMessage<'a> {
     /// `Cow` because admin/control-authored prose can contain a JSON escape (a literal `"`, `\`, or
     /// — since Go's `json.Marshal` escapes `&`/`<`/`>` by default — an `&`); a borrowed `&str`
     /// cannot decode an escaped string and would fail the whole `MapResponse` decode.
-    #[serde(borrow)]
     pub title: Cow<'a, str>,
     /// Longer, human-readable body text describing the message. `Cow` for the same escape-tolerance
     /// reason as [`title`][Self::title] (and body prose is the most likely to contain a newline).
-    #[serde(borrow)]
     pub text: Cow<'a, str>,
     /// Severity of the message. Go's `DisplayMessageSeverity` is a string with known values
     /// `"high"`, `"medium"`, and `"low"`; this is kept as an open `Cow<'a, str>` (rather than a
     /// closed enum) so an unrecognized future severity decodes rather than failing the netmap.
-    #[serde(borrow)]
     pub severity: Cow<'a, str>,
     /// Whether the condition this message describes impacts the node's connectivity.
     pub impacts_connectivity: bool,
@@ -536,16 +541,18 @@ pub struct DisplayMessage<'a> {
 
 /// A call-to-action attached to a [`DisplayMessage`] (Go `tailcfg.DisplayMessageAction`): a label
 /// and a URL the client may surface as a button/link.
+#[serde_with::apply(
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DisplayMessageAction<'a> {
     /// The URL to open when the user activates the action. `Cow` because a URL's query string
     /// carries `&` (which Go's `json.Marshal` escapes to `&`), which a borrowed `&str` cannot
     /// decode.
-    #[serde(borrow, rename = "URL")]
+    #[serde(rename = "URL")]
     pub url: Cow<'a, str>,
     /// The human-readable label for the action (e.g. button text). `Cow` for escape tolerance.
-    #[serde(borrow)]
     pub label: Cow<'a, str>,
 }
 
@@ -556,7 +563,7 @@ pub struct PeerChange<'a> {
     /// The ID of the node being mutated.
     ///
     /// If not known in the current netmap, this change should be ignored.
-    #[serde(rename = "NodeID")]
+    #[serde(rename = "NodeID", deserialize_with = "crate::util::null_to_default")]
     pub node_id: NodeId,
 
     /// If present, the node's home derp region is updated to the new value. A wire `0` or `null`
@@ -576,10 +583,11 @@ pub struct PeerChange<'a> {
     pub cap: Option<CapabilityVersion>,
 
     /// If present, the node's capability map has changed.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "ts_nodecapability::deserialize_map")]
     pub cap_map: Option<ts_nodecapability::Map<'a>>,
 
     /// If present, the node's UDP endpoints have changed to the new value.
+    #[serde(deserialize_with = "crate::util::addr_ports_option")]
     pub endpoints: Option<Vec<SocketAddr>>,
 
     /// If present, the node's wireguard public key has changed.
@@ -597,9 +605,11 @@ pub struct PeerChange<'a> {
     /// If present, the node's online status changed.
     pub online: Option<bool>,
     /// If present, the node's last seen time changed.
+    #[serde(deserialize_with = "crate::hwattest::go_time::deserialize_pointer")]
     pub last_seen: Option<DateTime<Utc>>,
 
     /// If present, the node's key expiry has changed to the new value.
+    #[serde(deserialize_with = "crate::hwattest::go_time::deserialize_pointer")]
     pub key_expiry: Option<DateTime<Utc>>,
 }
 
@@ -794,7 +804,7 @@ mod test {
         let resp = serde_json::from_str::<MapResponse>(TEST).expect("must decode");
         assert_eq!(
             resp.health.as_deref(),
-            Some(&["control says hello", "second warning"][..])
+            Some(&["control says hello".into(), "second warning".into()][..])
         );
     }
 

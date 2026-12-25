@@ -1,19 +1,17 @@
-use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::ToString, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserializer, Serializer};
 
 /// DNS configuration.
 ///
-/// The struct-level `#[serde_with::apply]` block makes every `Vec`/map field tolerate a wire `null`
-/// (Go marshals empty `omitempty` slices/maps as `null`; see [`crate::util::null_to_default`]) and
-/// auto-covers any such field added later. This whole struct is only reached when the parent
+/// The attributes give each field the decoder that takes what Go takes for it, `null` and escaped
+/// text included (see [`crate::util`]). This whole struct is only reached when the parent
 /// `MapResponse::dns_config` is `Some`, i.e. a present DNS snapshot; a `null` inner slice means "no
 /// resolvers / no domains / …" (empty), never "unchanged" (that is the parent `Option` being `None`).
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    Map      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    Vec<Option<Resolver<'a>>> => #[serde(borrow, deserialize_with = "crate::util::null_to_default")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
 )]
 #[derive(serde::Deserialize, Debug, Clone, Default)]
 #[serde(default, rename_all = "PascalCase")]
@@ -31,7 +29,8 @@ pub struct Config<'a> {
     /// If the value is `None` or empty, the suffix should still be handled by Tailscale's
     /// built-in resolver `100.100.100.100`, such as for the purpose of handling
     /// `extra_records`.
-    pub routes: BTreeMap<&'a str, Option<Vec<Option<Resolver<'a>>>>>,
+    #[serde(borrow, deserialize_with = "crate::util::text_map")]
+    pub routes: BTreeMap<Cow<'a, str>, Option<Vec<Option<Resolver<'a>>>>>,
 
     /// Like [`resolvers`][Config::resolvers], but only used if split DNS is requested
     /// in a configuration that doesn't work yet without explicit default resolvers.
@@ -42,27 +41,28 @@ pub struct Config<'a> {
     /// Search domains to use.
     ///
     /// Must be FQDNs _without_ the trailing dot.
-    #[serde(borrow, rename = "Domains")]
-    pub search_domains: Vec<&'a str>,
+    #[serde(rename = "Domains")]
+    pub search_domains: Vec<Cow<'a, str>>,
 
     /// Turns on MagicDNS, i.e. automatic resolution of hostnames for devices in the netmap.
     ///
     /// The legacy name in the Go codebase is `Proxied`.
-    #[serde(rename = "Proxied")]
+    #[serde(rename = "Proxied", deserialize_with = "crate::util::null_to_default")]
     pub magic_dns: bool,
 
     /// The IP addresses of the global nameservers to use.
     #[deprecated = "only used when MapRequest.version ∈ [9, 14]"]
+    #[serde(deserialize_with = "crate::util::addrs")]
     pub nameservers: Vec<IpAddr>,
 
     /// The set of DNS names for which control will assist with provisioning TLS certs.
     ///
     /// These names are FQDNs without trailing periods, and without any `_acme-challenge.`
     /// prefix.
-    #[serde(borrow)]
-    pub cert_domains: Vec<&'a str>,
+    pub cert_domains: Vec<Cow<'a, str>>,
 
     /// Extra DNS records to add to the MagicDNS config.
+    #[serde(borrow, deserialize_with = "crate::util::without_nulls")]
     pub extra_records: Vec<Record<'a>>,
 
     /// The DNS suffixes that the node, when being an exit node DNS proxy, should not
@@ -76,23 +76,15 @@ pub struct Config<'a> {
     /// If an entry does not start with a period, it's an exact match.
     ///
     /// Matches are case-insensitive.
-    #[serde(borrow)]
-    pub exit_node_filtered_set: Vec<&'a str>,
+    pub exit_node_filtered_set: Vec<Cow<'a, str>>,
 }
 
 /// Configuration for one DNS resolver.
-///
-/// The struct-level `#[serde_with::apply]` block makes the `bootstrap_resolution` list tolerate a
-/// wire `null` (Go marshals an empty `omitempty` slice as `null`; see
-/// [`crate::util::null_to_default`]) and auto-covers any `Vec` field added later.
-#[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-)]
-#[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
-#[serde(rename_all = "PascalCase")]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, Default)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct Resolver<'a> {
     /// The address of the DNS resolver, as described by [`ResolverAddr`].
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub addr: ResolverAddr<'a>,
 
     /// Optional suggested resolution for a DNS-over-TLS or DNS-over-HTTPS resolver, if the
@@ -100,6 +92,7 @@ pub struct Resolver<'a> {
     ///
     /// If empty, clients should use their local "classic" DNS resolver to look up the
     /// server IP.
+    #[serde(deserialize_with = "crate::util::addrs")]
     pub bootstrap_resolution: Vec<IpAddr>,
 
     /// Continue using this resolver while an exit node is in use.
@@ -107,7 +100,7 @@ pub struct Resolver<'a> {
     /// Normally, DNS resolution is delegated to the exit node, but there are situations
     /// where it is preferable to still use a split DNS server and/or global DNS server
     /// instead.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub use_with_exit_node: bool,
 }
 
@@ -121,15 +114,25 @@ pub enum ResolverAddr<'a> {
     ///
     /// As of 2022-09-08, only used for certain well-known resolvers, so bootstrapping isn't
     /// required.
-    Https(&'a str),
+    Https(Cow<'a, str>),
 
     /// DNS over HTTP over WireGuard.
     ///
     /// Implemented in the peer API for exit nodes and app connectors.
-    HttpWireguard(&'a str),
+    HttpWireguard(Cow<'a, str>),
 
     /// DNS over TLS.
-    Tls(&'a str),
+    Tls(Cow<'a, str>),
+
+    /// Text that is none of these. Go keeps it, and its forwarder has no way to send to it.
+    Other(Cow<'a, str>),
+}
+
+impl Default for ResolverAddr<'_> {
+    /// Go's zero value, no address.
+    fn default() -> Self {
+        Self::Other(Cow::Borrowed(""))
+    }
 }
 
 impl serde::Serialize for ResolverAddr<'_> {
@@ -144,7 +147,7 @@ impl serde::Serialize for ResolverAddr<'_> {
             }
             // Otherwise Go uses `net.ParseAddrPort`, which should be equivalent
             Self::Plaintext(addr) => addr.to_string().serialize(serializer),
-            Self::HttpWireguard(addr) | Self::Tls(addr) | Self::Https(addr) => {
+            Self::HttpWireguard(addr) | Self::Tls(addr) | Self::Https(addr) | Self::Other(addr) => {
                 addr.serialize(serializer)
             }
         }
@@ -156,29 +159,20 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for ResolverAddr<'a> {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
-
-        let s = <&'a str as serde::Deserialize>::deserialize(deserializer)?;
-
-        if s.starts_with("https://") {
-            return Ok(ResolverAddr::Https(s));
-        }
-
-        if s.starts_with("http://") {
-            return Ok(ResolverAddr::HttpWireguard(s));
-        }
-
-        if s.starts_with("tls://") {
-            return Ok(ResolverAddr::Tls(s));
-        }
-
-        if let Ok(ip) = s.parse::<IpAddr>() {
-            return Ok(ResolverAddr::Plaintext(SocketAddr::new(ip, 53)));
-        }
-
-        Ok(ResolverAddr::Plaintext(
-            s.parse::<SocketAddr>().map_err(D::Error::custom)?,
-        ))
+        let text = crate::util::text(deserializer)?;
+        Ok(if text.starts_with("https://") {
+            Self::Https(text)
+        } else if text.starts_with("http://") {
+            Self::HttpWireguard(text)
+        } else if text.starts_with("tls://") {
+            Self::Tls(text)
+        } else if let Ok(ip) = text.parse::<IpAddr>() {
+            Self::Plaintext(SocketAddr::new(ip, 53))
+        } else if let Ok(addr) = text.parse::<SocketAddr>() {
+            Self::Plaintext(addr)
+        } else {
+            Self::Other(text)
+        })
     }
 }
 
@@ -190,43 +184,44 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv4Addr,
 
         /// The raw wire `Type` field (for example `""` or `"A"`).
-        raw_type: &'a str,
+        raw_type: Cow<'a, str>,
 
         /// The raw wire `Value` field before IP parsing.
-        raw_value: &'a str,
+        raw_value: Cow<'a, str>,
     },
     /// `AAAA` record: bind an IPv6 address to a name.
     AAAA {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv6Addr,
 
         /// The raw wire `Type` field (for example `""` or `"AAAA"`).
-        raw_type: &'a str,
+        raw_type: Cow<'a, str>,
 
         /// The raw wire `Value` field before IP parsing.
-        raw_value: &'a str,
+        raw_value: Cow<'a, str>,
     },
-    /// Catchall for other record types.
+    /// Any other record: another type, or a value that is no address. Go ignores these
+    /// (`ipn/ipnlocal/node_backend.go`, `dnsConfigForNetmap`).
     Other {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
         /// The type of the record.
-        ty: &'a str,
-        /// The IP address in string form.
-        value: &'a str,
+        ty: Cow<'a, str>,
+        /// The value of the record.
+        value: Cow<'a, str>,
     },
 }
 
@@ -235,61 +230,39 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
-
         #[derive(serde::Deserialize, Default)]
         #[serde(rename_all = "PascalCase", default)]
         struct GenericRecord<'a> {
-            #[serde(borrow)]
-            name: &'a str,
-            value: &'a str,
-            #[serde(rename = "Type")]
-            ty: &'a str,
+            #[serde(borrow, deserialize_with = "crate::util::text")]
+            name: Cow<'a, str>,
+            #[serde(borrow, deserialize_with = "crate::util::text")]
+            value: Cow<'a, str>,
+            #[serde(rename = "Type", borrow, deserialize_with = "crate::util::text")]
+            ty: Cow<'a, str>,
         }
 
-        let rec = <GenericRecord as serde::Deserialize>::deserialize(deserializer)?;
+        let GenericRecord { name, value, ty } =
+            <GenericRecord as serde::Deserialize>::deserialize(deserializer)?;
 
-        if rec.ty.eq_ignore_ascii_case("a") {
-            return Ok(Record::A {
-                name: rec.name,
-                value: rec.value.parse().map_err(D::Error::custom)?,
-                raw_type: rec.ty,
-                raw_value: rec.value,
-            });
-        }
-
-        if rec.ty.eq_ignore_ascii_case("aaaa") {
-            return Ok(Record::AAAA {
-                name: rec.name,
-                value: rec.value.parse().map_err(D::Error::custom)?,
-                raw_type: rec.ty,
-                raw_value: rec.value,
-            });
-        }
-
-        if !rec.ty.is_empty() {
-            return Ok(Record::Other {
-                name: rec.name,
-                value: rec.value,
-                ty: rec.ty,
-            });
-        }
-
-        Ok(
-            match rec.value.parse::<IpAddr>().map_err(D::Error::custom)? {
-                IpAddr::V4(v4) => Record::A {
-                    name: rec.name,
-                    value: v4,
-                    raw_type: rec.ty,
-                    raw_value: rec.value,
-                },
-                IpAddr::V6(v6) => Record::AAAA {
-                    name: rec.name,
-                    value: v6,
-                    raw_type: rec.ty,
-                    raw_value: rec.value,
-                },
+        // Go goes by the value for each of these types, so an "A" record can hold an IPv6 address.
+        let ip = match &*ty {
+            "" | "A" | "AAAA" => value.parse::<IpAddr>().ok(),
+            _ => None,
+        };
+        Ok(match ip {
+            Some(IpAddr::V4(ip)) => Record::A {
+                name,
+                value: ip,
+                raw_type: ty,
+                raw_value: value,
             },
-        )
+            Some(IpAddr::V6(ip)) => Record::AAAA {
+                name,
+                value: ip,
+                raw_type: ty,
+                raw_value: value,
+            },
+            None => Record::Other { name, ty, value },
+        })
     }
 }

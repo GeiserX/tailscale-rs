@@ -208,6 +208,11 @@ fn parse_token_response(status: StatusCode, body: &[u8]) -> Result<String, IdTok
 
     let body = core::str::from_utf8(body)?;
     let resp: TokenResponse = serde_json::from_str(body)?;
+    if resp.id_token.is_empty() {
+        // Go passes such a reply on to its caller as it is. The caller here gets the token alone.
+        tracing::error!("the id-token response has no token");
+        return Err(IdTokenError::Internal(IdTokenInternalErrorKind::SerDe));
+    }
 
     Ok(resp.id_token)
 }
@@ -325,8 +330,13 @@ mod tests {
 
     #[test]
     fn parse_token_response_missing_id_token_errors() {
-        let err = parse_token_response(StatusCode::OK, b"{}").unwrap_err();
-        // Missing required `id_token` field is a deserialization failure.
-        assert_eq!(err, IdTokenError::Internal(IdTokenInternalErrorKind::SerDe));
+        for body in [
+            &br#"{}"#[..],
+            br#"{"id_token": null}"#,
+            br#"{"id_token": ""}"#,
+        ] {
+            let err = parse_token_response(StatusCode::OK, body).unwrap_err();
+            assert_eq!(err, IdTokenError::Internal(IdTokenInternalErrorKind::SerDe));
+        }
     }
 }

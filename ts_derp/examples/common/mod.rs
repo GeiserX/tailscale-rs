@@ -27,7 +27,7 @@ pub async fn load_derp_map() -> BTreeMap<RegionId, Vec<ServerConnInfo>> {
                 .into_iter()
                 .map(|server| ServerConnInfo {
                     tls_validation_config: TlsValidationConfig::from_str(
-                        server.cert_name.unwrap_or_default(),
+                        server.cert_name.as_deref().unwrap_or_default(),
                         &server.hostname,
                     ),
 

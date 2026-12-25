@@ -622,17 +622,17 @@ mod tests {
         // Mirror what register/logout do: bind the owned data, borrow its fields into a HostInfo.
         let h = HostInfoData::detect();
         let hi = HostInfo {
-            ipn_version: &h.ipn_version,
-            os: &h.os,
-            os_version: &h.os_version,
-            go_arch: &h.go_arch,
-            go_version: &h.go_version,
-            machine: &h.machine,
-            distro: &h.distro,
-            distro_version: &h.distro_version,
-            distro_code_name: &h.distro_code_name,
-            cloud: &h.cloud,
-            package: PACKAGE_TSNET,
+            ipn_version: h.ipn_version.as_str().into(),
+            os: h.os.as_str().into(),
+            os_version: h.os_version.as_str().into(),
+            go_arch: h.go_arch.as_str().into(),
+            go_version: h.go_version.as_str().into(),
+            machine: h.machine.as_str().into(),
+            distro: h.distro.as_str().into(),
+            distro_version: h.distro_version.as_str().into(),
+            distro_code_name: h.distro_code_name.as_str().into(),
+            cloud: h.cloud.as_str().into(),
+            package: PACKAGE_TSNET.into(),
             userspace: Some(true),
             ..Default::default()
         };

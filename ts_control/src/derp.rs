@@ -54,8 +54,10 @@ fn server(server: &ts_control_serde::DerpServer) -> ts_derp::ServerConnInfo {
     };
 
     #[cfg_attr(not(feature = "insecure-derp"), allow(unused_mut))]
-    let mut tls_config =
-        TlsValidationConfig::from_str(server.cert_name.unwrap_or_default(), &server.hostname);
+    let mut tls_config = TlsValidationConfig::from_str(
+        server.cert_name.as_deref().unwrap_or_default(),
+        &server.hostname,
+    );
 
     #[cfg(feature = "insecure-derp")]
     if server.insecure_for_tests {
@@ -85,5 +87,40 @@ where
         ts_control_serde::DerpIpUsage::Disable => ts_derp::IpUsage::Disable,
         ts_control_serde::DerpIpUsage::UseDns => ts_derp::IpUsage::UseDns,
         ts_control_serde::DerpIpUsage::FixedAddr(ip) => ts_derp::IpUsage::FixedAddr(ip),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A port is a number in JSON, so any number decodes. One that is no port loses its server,
+    /// not the region or the map. A STUN-only server stays: its DERP port is not used.
+    #[test]
+    fn a_server_without_a_valid_port_is_left_out() {
+        let region: ts_control_serde::DerpRegion<'_> = serde_json::from_str(
+            r#"{"RegionID": 1, "RegionCode": "r", "RegionName": "R", "Nodes": [
+                {"Name": "a", "RegionID": 1, "HostName": "a.example.com"},
+                {"Name": "b", "RegionID": 1, "HostName": "b.example.com", "DERPPort": 70000},
+                {"Name": "c", "RegionID": 1, "HostName": "c.example.com", "DERPPort": -1},
+                {"Name": "d", "RegionID": 1, "HostName": "d.example.com", "DERPPort": 8443},
+                {"Name": "e", "RegionID": 1, "HostName": "e.example.com", "DERPPort": 70000,
+                 "STUNOnly": true}
+            ]}"#,
+        )
+        .unwrap();
+        let servers: Vec<_> = Region::from(&region)
+            .servers
+            .into_iter()
+            .map(|server| (server.hostname, server.https_port, server.stun_only))
+            .collect();
+        assert_eq!(
+            servers,
+            [
+                ("a.example.com".into(), 443, false),
+                ("d.example.com".into(), 8443, false),
+                ("e.example.com".into(), 443, true)
+            ]
+        );
     }
 }

@@ -1,3 +1,5 @@
+use alloc::borrow::Cow;
+
 use serde::Deserialize;
 
 /// Encodes the control plane's view of Tailnet Key Authority (TKA) state. Transmitted as part of
@@ -11,8 +13,8 @@ pub struct TkaInfo<'a> {
     ///
     /// Encoded as a standard Base32 string with no padding; see `tka.AUMHash.MarshalText` in the
     /// Go codebase.
-    #[serde(borrow)]
-    pub head: &'a str,
+    #[serde(borrow, deserialize_with = "crate::util::text")]
+    pub head: Cow<'a, str>,
 
     /// If `true`, indicates the control plane believes TKA should be disabled, and the node should
     /// fetch a disablement secret. If the disablement secret verifies, then the node should
@@ -21,5 +23,6 @@ pub struct TkaInfo<'a> {
     /// This field exists so a value of `None` in a
     /// [`MapResponse::tka_info`][crate::MapResponse::tka_info] in a delta update can
     /// mean "no change from previous value" rather than "disable TKA on this node".
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub disabled: bool,
 }

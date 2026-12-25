@@ -246,6 +246,12 @@ struct RawFrame<'a> {
     display_messages: Option<BTreeMap<String, &'a RawValue>>,
 }
 
+/// The elements of a raw list that [`MapResponse`] keeps when it decodes the same list: it leaves
+/// out the `null` ones, so each element pairs up with the decoded one.
+fn elements<'a>(list: &Option<Vec<&'a RawValue>>) -> impl Iterator<Item = &'a RawValue> {
+    list.iter().flatten().copied().filter(|raw| !is_null(raw))
+}
+
 /// `PeersChangedPatch` field → the `Node` field it replaces, and whether the decoded patch carries
 /// it. Which values count as carried is [`PeerChange`](crate::PeerChange)'s decision, so the
 /// wire-level patch below and [`PeerChange::apply_to`](crate::PeerChange::apply_to) cannot disagree
@@ -428,7 +434,7 @@ impl NetmapAggregate {
         let mut needs_fresh_session = self.needs_fresh_session;
         let mut opening = self.opening_pending;
         if let Some(requested) = &self.stream_start {
-            let handle = typed.map_session_handle;
+            let handle = &*typed.map_session_handle;
             let resumed =
                 !handle.is_empty() && handle == requested && session.as_deref() == Some(handle);
             if resumed && needs_fresh_session {
@@ -503,11 +509,7 @@ impl NetmapAggregate {
 
         // Go keeps every profile of the session (`lastUserProfile`) and puts the netmap's users'
         // into the netmap (`addUserProfile`); `to_frame` does the second half.
-        for (profile, raw_profile) in typed
-            .user_profiles
-            .iter()
-            .zip(raw.user_profiles.iter().flatten())
-        {
+        for (profile, raw_profile) in typed.user_profiles.iter().zip(elements(&raw.user_profiles)) {
             self.user_profiles
                 .insert(profile.id, (*raw_profile).to_owned());
         }
@@ -532,6 +534,7 @@ impl NetmapAggregate {
         }
         if let Some(id) = typed
             .domain_data_plane_audit_log_id
+            .as_deref()
             .filter(|id| !id.is_empty())
         {
             self.domain_audit_log_id = id.to_string();
@@ -580,7 +583,7 @@ impl NetmapAggregate {
             // whose rows the runtime installs.
             self.peers = peers
                 .iter()
-                .zip(raw.peers.iter().flatten())
+                .zip(elements(&raw.peers))
                 .map(|(node, raw)| (node.id, peer(node, raw)))
                 .collect();
             return Ok(());
@@ -598,7 +601,7 @@ impl NetmapAggregate {
                 .peers_changed
                 .iter()
                 .flatten()
-                .zip(raw.peers_changed.iter().flatten())
+                .zip(elements(&raw.peers_changed))
             {
                 let mut row = peer(wire, raw);
                 // Only a restated known peer needs its decoded rows, decoded from the row this
@@ -1223,6 +1226,35 @@ pub(super) mod tests {
             without_profiles(live),
             without_profiles(replay),
             "live fold vs cache replay: {frames:?}"
+        );
+    }
+
+    /// The decoder leaves out a `null` row, and the raw rows after it still belong to the right
+    /// peers and users.
+    #[test]
+    fn a_null_row_does_not_shift_the_rows_after_it() {
+        let mut aggregate = aggregate(&[r#"{"Node": {"ID": 1, "User": 7},
+            "Peers": [null, {"ID": 2, "User": 8, "Name": "two."}, {"ID": 3, "Name": "three."}],
+            "UserProfiles": [null, {"ID": 7, "LoginName": "seven"}, {"ID": 8, "LoginName": "eight"}]}"#]);
+        aggregate
+            .apply(
+                br#"{"PeersChanged": [null, {"ID": 4, "Name": "four."}]}"#,
+                t0(),
+            )
+            .unwrap();
+        let frame = frame_of(&aggregate);
+        let rows = |list: &str, text: &str| {
+            let rows = value(&frame, list);
+            let row = |row: &serde_json::Value| format!("{} {}", row["ID"], row[text]);
+            rows.as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("Peers", "Name"),
+            [r#"2 "two.""#, r#"3 "three.""#, r#"4 "four.""#]
+        );
+        assert_eq!(
+            rows("UserProfiles", "LoginName"),
+            [r#"7 "seven""#, r#"8 "eight""#]
         );
     }
 
@@ -2804,9 +2836,8 @@ pub(super) mod tests {
         let chunks = |frames: &[&str]| {
             view(frames)
                 .packet_filter()
-                .named
-                .iter()
-                .map(|(name, chunk)| (name.clone(), chunk.rules.clone()))
+                .chunks()
+                .map(|(name, chunk)| (name.to_owned(), chunk.rules.clone()))
                 .collect::<Vec<_>>()
         };
         let first = format!(

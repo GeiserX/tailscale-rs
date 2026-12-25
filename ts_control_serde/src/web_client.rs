@@ -15,20 +15,23 @@ use serde::{Deserialize, Serialize};
 ///
 /// `Debug` redacts [`id`](Self::id) and [`url`](Self::url) so neither the session auth token nor
 /// the auth URL can leak into logs or panics.
+#[serde_with::apply(
+    _ => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+)]
 #[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct WebClientAuthResponse {
     /// Unique identifier for the session auth request, passed to `/machine/webclient/wait` to wait
     /// until the user completes authentication.
-    #[serde(default, rename = "ID", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "ID", skip_serializing_if = "String::is_empty")]
     pub id: String,
 
     /// Link for the user to visit to authenticate the session. Empty when no action is needed.
-    #[serde(default, rename = "URL", skip_serializing_if = "String::is_empty")]
+    #[serde(rename = "URL", skip_serializing_if = "String::is_empty")]
     pub url: String,
 
     /// True when the session authentication has been completed.
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub complete: bool,
 }
 

@@ -11,13 +11,20 @@ use crate::node::StableNodeId;
 ///
 /// Mirrors `tailcfg.SSHPolicy` in the Go client.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
 )]
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct SSHPolicy<'a> {
     /// The set of rules that apply to this node, evaluated in order. The first matching rule
     /// determines the outcome of an incoming SSH connection.
-    #[serde(borrow, rename = "rules")]
+    #[serde(
+        rename = "rules",
+        borrow,
+        deserialize_with = "crate::util::without_nulls"
+    )]
     pub rules: Vec<SSHRule<'a>>,
 }
 
@@ -26,34 +33,47 @@ pub struct SSHPolicy<'a> {
 ///
 /// Mirrors `tailcfg.SSHRule` in the Go client.
 #[serde_with::apply(
-    Vec      => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
 )]
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct SSHRule<'a> {
     /// An optional time at which this rule expires. After this time, the rule no longer matches.
-    #[serde(default, rename = "ruleExpires")]
+    #[serde(
+        rename = "ruleExpires",
+        deserialize_with = "crate::hwattest::go_time::deserialize_pointer"
+    )]
     pub rule_expires: Option<DateTime<Utc>>,
 
     /// The set of principals that this rule applies to. A connection matches this rule if it
     /// matches any of these principals.
-    #[serde(borrow, rename = "principals")]
+    #[serde(
+        rename = "principals",
+        borrow,
+        deserialize_with = "crate::util::without_nulls"
+    )]
     pub principals: Vec<SSHPrincipal<'a>>,
 
     /// A map from incoming SSH usernames to the local Unix usernames they may run as. The special
     /// key `"*"` matches any incoming username (and the value is then used verbatim as the local
     /// username, unless it is itself `"="` meaning "use the incoming username as-is").
-    #[serde(borrow, rename = "sshUsers")]
-    pub ssh_users: BTreeMap<&'a str, &'a str>,
+    #[serde(
+        rename = "sshUsers",
+        borrow,
+        deserialize_with = "crate::util::text_to_text"
+    )]
+    pub ssh_users: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
 
     /// The action to take when this rule matches. A `None` value means this rule does nothing.
-    #[serde(default, borrow, rename = "action")]
+    #[serde(rename = "action", borrow)]
     pub action: Option<SSHAction<'a>>,
 
     /// An optional allowlist of environment variable names that may be forwarded from the SSH
     /// client to the session.
-    #[serde(borrow, rename = "acceptEnv")]
-    pub accept_env: Vec<&'a str>,
+    #[serde(rename = "acceptEnv")]
+    pub accept_env: Vec<Cow<'a, str>>,
 }
 
 /// A principal that an [`SSHRule`] may match against. A principal matches if any of its populated
@@ -61,51 +81,61 @@ pub struct SSHRule<'a> {
 ///
 /// Mirrors `tailcfg.SSHPrincipal` in the Go client.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
 )]
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct SSHPrincipal<'a> {
     /// If populated, matches a specific node by its [`StableNodeId`].
-    #[serde(default, borrow, rename = "node")]
+    #[serde(
+        rename = "node",
+        borrow,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub node: StableNodeId<'a>,
 
     /// If populated, matches a node by one of its Tailscale IP addresses (as a string).
-    #[serde(default, borrow, rename = "nodeIP")]
-    pub node_ip: &'a str,
+    #[serde(rename = "nodeIP")]
+    pub node_ip: Cow<'a, str>,
 
     /// If populated, matches a node owned by a particular user login.
-    #[serde(default, borrow, rename = "userLogin")]
-    pub user_login: &'a str,
+    #[serde(rename = "userLogin")]
+    pub user_login: Cow<'a, str>,
 
     /// If `true`, matches any source.
-    #[serde(default, rename = "any")]
+    #[serde(rename = "any")]
     pub any: bool,
 
     /// Deprecated. Does nothing. Mirrors the Go field `UnusedPubKeys` (JSON tag `pubKeys`), kept
     /// only so the field round-trips on the wire.
-    #[serde(borrow, rename = "pubKeys")]
+    #[serde(rename = "pubKeys")]
     #[deprecated = "does nothing; kept for wire compatibility"]
-    pub unused_pub_keys: Vec<&'a str>,
+    pub unused_pub_keys: Vec<Cow<'a, str>>,
 }
 
 /// The action to take when an [`SSHRule`] matches.
 ///
 /// Mirrors `tailcfg.SSHAction` in the Go client.
 #[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
 )]
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct SSHAction<'a> {
     /// An optional message to show to the user when this action is applied.
-    #[serde(default, borrow, rename = "message")]
+    #[serde(rename = "message")]
     pub message: Cow<'a, str>,
 
     /// If `true`, the connection is rejected.
-    #[serde(default, rename = "reject")]
+    #[serde(rename = "reject")]
     pub reject: bool,
 
     /// If `true`, the connection is accepted.
-    #[serde(default, rename = "accept")]
+    #[serde(rename = "accept")]
     pub accept: bool,
 
     /// The maximum duration of the session, in **nanoseconds**. A value of `None`/`0` means no
@@ -119,11 +149,11 @@ pub struct SSHAction<'a> {
     /// decode of every netmap carrying an SSH policy. The wire form did not change with it (Go 1.27
     /// sets `FormatDurationAsNano` in v1 mode), so this field did not change either; see
     /// `session_duration_is_int64_nanoseconds` below.
-    #[serde(default, rename = "sessionDuration")]
+    #[serde(rename = "sessionDuration")]
     pub session_duration: Option<i64>,
 
     /// Whether to allow SSH agent forwarding for the session.
-    #[serde(default, rename = "allowAgentForwarding")]
+    #[serde(rename = "allowAgentForwarding")]
     pub allow_agent_forwarding: bool,
 
     /// If non-empty, the connection is held and the named URL is consulted to delegate the final
@@ -131,25 +161,28 @@ pub struct SSHAction<'a> {
     ///
     /// `Cow` because Go's `encoding/json` writes `&` as `\u0026`, and a check URL's query always
     /// has one: a borrowed `&str` would fail the decode of the whole netmap.
-    #[serde(default, borrow, rename = "holdAndDelegate")]
+    #[serde(rename = "holdAndDelegate")]
     pub hold_and_delegate: Cow<'a, str>,
 
     /// Whether to allow local port forwarding for the session.
-    #[serde(default, rename = "allowLocalPortForwarding")]
+    #[serde(rename = "allowLocalPortForwarding")]
     pub allow_local_port_forwarding: bool,
 
     /// Whether to allow remote port forwarding for the session.
-    #[serde(default, rename = "allowRemotePortForwarding")]
+    #[serde(rename = "allowRemotePortForwarding")]
     pub allow_remote_port_forwarding: bool,
 
     /// The list of session recorders (as `ip:port` socket addresses) that the session should be
     /// recorded to.
-    #[serde(rename = "recorders")]
+    #[serde(
+        rename = "recorders",
+        deserialize_with = "crate::util::addr_ports_in_place"
+    )]
     pub recorders: Vec<SocketAddr>,
 
     /// What to do if session recording fails. A `None` value means recording failures are ignored
     /// (the session proceeds).
-    #[serde(default, borrow, rename = "onRecordingFailure")]
+    #[serde(rename = "onRecordingFailure", borrow)]
     pub on_recording_failure: Option<SSHRecorderFailureAction<'a>>,
 }
 
@@ -157,7 +190,13 @@ pub struct SSHAction<'a> {
 /// [`SSHAction::recorders`] configured.
 ///
 /// Mirrors `tailcfg.SSHRecorderFailureAction` in the Go client.
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Vec<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::texts")],
+)]
 #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct SSHRecorderFailureAction<'a> {
     /// If non-empty, the session is rejected with this message when recording cannot start.
     ///
@@ -165,17 +204,17 @@ pub struct SSHRecorderFailureAction<'a> {
     /// (an EMPTY name), so it marshals as the PascalCase field name — NOT lowerCamel. An earlier
     /// revision used `rejectSessionWithMessage`, which never matched control's wire key, so this
     /// field silently stayed empty.
-    #[serde(default, borrow, rename = "RejectSessionWithMessage")]
+    #[serde(rename = "RejectSessionWithMessage")]
     pub reject_session_with_message: Cow<'a, str>,
 
     /// If non-empty, an in-progress session is terminated with this message when recording fails.
     /// PascalCase on the wire (Go `json:",omitempty"`, empty name); see the field above.
-    #[serde(default, borrow, rename = "TerminateSessionWithMessage")]
+    #[serde(rename = "TerminateSessionWithMessage")]
     pub terminate_session_with_message: Cow<'a, str>,
 
     /// If non-empty, a URL to notify (out of band) when recording fails.
     /// PascalCase on the wire (Go `json:",omitempty"`, empty name); see the fields above.
-    #[serde(default, borrow, rename = "NotifyURL")]
+    #[serde(rename = "NotifyURL")]
     pub notify_url: Cow<'a, str>,
 }
 
@@ -228,12 +267,12 @@ mod test {
 
         assert_eq!(rule.principals.len(), 2);
         assert!(rule.principals[0].any);
-        assert_eq!(rule.principals[1].node, StableNodeId("n123456CNTRL"));
+        assert_eq!(rule.principals[1].node, StableNodeId("n123456CNTRL".into()));
         assert_eq!(rule.principals[1].node_ip, "100.64.0.1");
         assert_eq!(rule.principals[1].user_login, "alice@example.com");
 
-        assert_eq!(rule.ssh_users.get("*"), Some(&"ubuntu"));
-        assert_eq!(rule.ssh_users.get("root"), Some(&"="));
+        assert_eq!(rule.ssh_users.get("*"), Some(&"ubuntu".into()));
+        assert_eq!(rule.ssh_users.get("root"), Some(&"=".into()));
 
         assert_eq!(rule.accept_env, ["LANG", "TERM"]);
 

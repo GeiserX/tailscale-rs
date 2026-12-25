@@ -103,7 +103,10 @@ impl TryFrom<&ControlIpCandidate<'_>> for DialCandidate {
     fn try_from(value: &ControlIpCandidate<'_>) -> Result<Self, Self::Error> {
         // Go tests `cand.ACEHost != ""` (`control/controlhttp/client.go:123`, `tryURLUpgrade` at
         // `client.go:427`), so an empty ACE host is no ACE host.
-        let mode = match (value.ace_host.filter(|h| !h.is_empty()), value.ip) {
+        let mode = match (
+            value.ace_host.as_deref().filter(|h| !h.is_empty()),
+            value.ip,
+        ) {
             (Some(ace_host), ip) => DialMode::Ace {
                 host: ace_host.to_string(),
                 ip,

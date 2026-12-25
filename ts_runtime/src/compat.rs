@@ -105,8 +105,8 @@ impl LegacyProjection {
         let (packetfilter, cap_grants) = if filter_changed {
             let mut named: BTreeMap<String, Option<ts_packetfilter::Ruleset>> =
                 BTreeMap::from([(ts_packetfilter::CLEAR_MAP_KEY.into(), None)]);
-            for (name, chunk) in &map.packet_filter.named {
-                named.insert(name.clone(), Some((*chunk.rules).clone()));
+            for (name, chunk) in map.packet_filter.chunks() {
+                named.insert(name.into(), Some((*chunk.rules).clone()));
             }
             (Some((None, named)), Some(map.packet_filter.cap_grants()))
         } else {
@@ -400,6 +400,22 @@ mod tests {
         assert!(base.is_none());
         assert_eq!(named.into_iter().collect::<Vec<_>>(), [("*".into(), None)]);
         assert_eq!(cleared.cap_grants, Some(Vec::new()));
+    }
+
+    /// A filter with a rule that Go refuses allows nothing, not what its other rules allow.
+    #[test]
+    fn a_refused_filter_is_published_empty() {
+        let mut projection = LegacyProjection::default();
+        let refused = map(&[r#"{"Node": {"ID": 1}, "PacketFilters": {
+            "good": [{"SrcIPs": ["*"],
+                "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
+            "bad": [{"SrcIPs": ["10.0.0.0"], "SrcBits": [8],
+                "DstPorts": [{"IP": "*", "Ports": {"First": 22, "Last": 22}}]}]}}"#]);
+        let update = projection.project(SessionOpen::Fresh, &refused);
+        let (base, named) = update.packetfilter.expect("the filter is published");
+        assert!(base.is_none());
+        assert_eq!(named.into_iter().collect::<Vec<_>>(), [("*".into(), None)]);
+        assert_eq!(update.cap_grants, Some(Vec::new()));
     }
 
     /// Review 88 H7: a continuing map with an explicitly empty `Regions` publishes an empty DERP

@@ -1985,6 +1985,7 @@ dependencies = [
  "ipnet",
  "lazy_static",
  "libc",
+ "memchr",
  "pin-project-lite",
  "rand 0.10.4",
  "rcgen",
@@ -2045,6 +2046,7 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "serde_with",
+ "tracing",
  "url",
 ]
 

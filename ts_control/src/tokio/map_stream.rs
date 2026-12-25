@@ -270,6 +270,9 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// a silent stall against a non-Go control plane). JSON never begins with `0x28`, so the two forms
 /// are unambiguous.
 ///
+/// Text that is not valid Unicode is repaired as Go's `encoding/json` repairs it
+/// ([`repair_text`]).
+///
 /// Returns `None` on a malformed or oversized zstd frame, or one declaring a window above
 /// [`MAX_ZSTD_WINDOW`], which the caller turns into "end the stream
 /// and reconnect" — the same recovery as every other frame-read failure in [`map_stream_with_watchdog`].
@@ -277,9 +280,18 @@ fn decompress_frame(
     zstd: &mut zrip::DecompressContext,
     frame: &[u8],
 ) -> Option<alloc::vec::Vec<u8>> {
+    decompress_frame_within(zstd, frame, MAX_DECODED_NETMAP)
+}
+
+/// [`decompress_frame`] with a limit of `max` decompressed bytes.
+fn decompress_frame_within(
+    zstd: &mut zrip::DecompressContext,
+    frame: &[u8],
+    max: u64,
+) -> Option<alloc::vec::Vec<u8>> {
     // Not zstd-framed: a control plane that replied uncompressed. Return the bytes as-is.
     if frame.len() < ZSTD_MAGIC.len() || frame[..ZSTD_MAGIC.len()] != ZSTD_MAGIC {
-        return Some(frame.to_vec());
+        return Some(repair_text(frame.to_vec()));
     }
 
     let header = zrip::frame::header::parse_frame_header(frame)
@@ -294,20 +306,16 @@ fn decompress_frame(
         return None;
     }
 
-    // zrip stops at `MAX_DECODED_NETMAP` (zip-bomb guard) instead of letting the frame drive an
+    // zrip stops at `max` (zip-bomb guard) instead of letting the frame drive an
     // unbounded allocation. The output `Vec` is NOT pre-reserved to the cap: that would force a
     // 64 MiB allocation on every keep-alive and small netmap. zrip reserves a declared content size
     // once (refusing one above the cap), and otherwise grows the `Vec` as blocks decode.
     let mut decoded = alloc::vec::Vec::new();
-    match zstd.decompress_after_magic_into(
-        &frame[ZSTD_MAGIC.len()..],
-        &mut decoded,
-        MAX_DECODED_NETMAP as usize,
-    ) {
-        Ok(_) => Some(decoded),
+    match zstd.decompress_after_magic_into(&frame[ZSTD_MAGIC.len()..], &mut decoded, max as usize) {
+        Ok(_) => Some(repair_text(decoded)),
         Err(zrip::DecompressError::OutputTooSmall) => {
             tracing::error!(
-                max = MAX_DECODED_NETMAP,
+                max,
                 "decompressed netmap frame exceeds bound; ending stream"
             );
             None
@@ -317,6 +325,53 @@ fn decompress_frame(
             None
         }
     }
+}
+
+/// `json` with U+FFFD in place of what is no Unicode text: bytes that are not UTF-8, and the escape of
+/// half a surrogate pair (`\\ud800` on its own).
+///
+/// Go's `encoding/json` puts U+FFFD there and decodes the message (`decode.go`, `unquoteBytes`), one
+/// for each byte that is not UTF-8, so names that differ in the number of these bytes stay different.
+/// `serde_json` refuses the whole message, so one such name would end every map poll.
+fn repair_text(json: alloc::vec::Vec<u8>) -> alloc::vec::Vec<u8> {
+    const REPLACEMENT: &[u8; 6] = b"\\ufffd";
+    /// The UTF-16 unit that the `\uXXXX` escape at the start of `text` stands for.
+    fn unit(text: &[u8]) -> Option<u32> {
+        let digits = text.strip_prefix(b"\\u")?.get(..4)?;
+        digits.iter().try_fold(0, |unit, digit| {
+            Some(unit << 4 | char::from(*digit).to_digit(16)?)
+        })
+    }
+
+    let mut json = match alloc::string::String::from_utf8(json) {
+        Ok(text) => text.into_bytes(),
+        Err(e) => {
+            let mut text = alloc::string::String::with_capacity(e.as_bytes().len());
+            for chunk in e.as_bytes().utf8_chunks() {
+                text.push_str(chunk.valid());
+                text.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+            }
+            text.into_bytes()
+        }
+    };
+    let mut at = 0;
+    while let Some(next) = memchr::memchr(b'\\', &json[at..]) {
+        at += next;
+        at += match (unit(&json[at..]), json.get(at + 6..).and_then(unit)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => 12,
+            (Some(0xd800..=0xdfff), _) => {
+                json[at..at + 6].copy_from_slice(REPLACEMENT);
+                6
+            }
+            (Some(_), _) => 6,
+            // An escape of two bytes. The second can be a backslash, which starts none.
+            (None, _) => 2,
+        };
+        if at >= json.len() {
+            break;
+        }
+    }
+    json
 }
 
 /// Runs the live map poll's per-frame work on one raw frame at a time.
@@ -695,7 +750,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
 
     Some(StateUpdate {
         session_handle: (!map_response.map_session_handle.is_empty())
-            .then(|| map_response.map_session_handle.to_owned()),
+            .then(|| map_response.map_session_handle.to_string()),
         seq: map_response.seq,
         // `KeepAlive` is `omitempty` on the wire, so an absent value means "not a
         // keep-alive" (a substantive response). Default `None` to `false` accordingly.
@@ -749,9 +804,31 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
     })
 }
 
+/// Whether the response has a filter rule that Go refuses, and with it the whole filter
+/// ([`PacketFilterRules::is_refused`](super::PacketFilterRules::is_refused)).
+///
+/// This looks at one response alone. A refused chunk stays in force until control replaces or removes
+/// it, so a caller that applies responses one after the other must keep the refused chunks between
+/// them, as [`FoldedMap`](super::FoldedMap) does.
+///
+/// A response with a refused `PacketFilter` and `"*": null` in `PacketFilters` is refused here. Go
+/// removes that `PacketFilter` before it reads the rules (`control/controlclient/map.go:449-469`).
+fn filter_is_refused(map_response: &MapResponse<'_>) -> bool {
+    let named = map_response.packet_filters.values().flatten();
+    map_response
+        .packet_filter
+        .iter()
+        .chain(named)
+        .flatten()
+        .any(|rule| rule.is_refused())
+}
+
 fn packet_filter(map_response: &MapResponse<'_>) -> Option<FilterUpdate> {
     if map_response.packet_filter.is_none() && map_response.packet_filters.is_empty() {
         return None;
+    }
+    if filter_is_refused(map_response) {
+        return Some((None, BTreeMap::from([(pf::CLEAR_MAP_KEY.into(), None)])));
     }
 
     Some((
@@ -786,6 +863,9 @@ fn cap_grants(map_response: &MapResponse<'_>) -> Option<Vec<ts_packetfilter_stat
     }
 
     let mut grants = Vec::new();
+    if filter_is_refused(map_response) {
+        return Some(grants);
+    }
     if let Some(rules) = map_response.packet_filter.as_ref() {
         grants.extend(pf_state::retain_cap_grants(rules));
     }
@@ -1529,7 +1609,7 @@ mod tests {
         let traced = for_trace(&map_response);
         let node = traced.node.as_ref().expect("self node");
         assert_eq!(node.capabilities, ["debug"]);
-        assert_eq!(node.cap_map.keys().copied().collect::<Vec<_>>(), ["debug"]);
+        assert_eq!(node.cap_map.keys().collect::<Vec<_>>(), ["debug"]);
 
         let peer = &traced.peers.as_ref().expect("peers")[0];
         assert!(peer.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
@@ -1656,35 +1736,88 @@ mod tests {
         assert_eq!(update.seq, 9);
     }
 
-    /// Zip-bomb guard: a small zstd frame that decompresses to MORE than `MAX_DECODED_NETMAP` must be
-    /// rejected (the stream ends, `None`) rather than driving an unbounded allocation. We build a
-    /// frame whose decompressed size is just over the bound; it declares that size, so zrip refuses
-    /// it before decoding a block (`zstd_output_limit_without_content_size` covers frames that do
-    /// not declare it). This is the decompression-amplification defense that the on-wire
-    /// `MAX_NETMAP_FRAME` (compressed-size) bound cannot provide.
+    /// Zip-bomb guard: a frame that says it decompresses to more than `MAX_DECODED_NETMAP` is refused
+    /// from its header, before a byte is reserved for it (`zstd_output_limit_without_content_size`
+    /// covers frames that do not say). The on-wire `MAX_NETMAP_FRAME` cannot give this protection.
     #[tokio::test]
     async fn rejects_zstd_bomb_exceeding_decoded_bound() {
-        // Highly compressible payload (all zero bytes) just over the decoded bound. It is NOT valid
-        // JSON, but the size guard fires during decompression, before any deserialize is attempted.
-        let oversized = alloc::vec![0u8; (MAX_DECODED_NETMAP + 1) as usize];
-        let compressed = zrip::compress(&oversized, 1).expect("compress bomb");
-        // The bomb is tiny on the wire (well under the compressed-frame cap) yet expands past the
-        // decoded cap — exactly the amplification the guard exists for.
-        assert!((compressed.len() as u32) < MAX_NETMAP_FRAME);
-
-        // The payload is not JSON, so the stream below ends even without the bound. Check the
-        // decoder itself: the frame declares its size, and that size is refused.
-        let header = zrip::frame::header::parse_frame_header(&compressed).expect("bomb header");
+        // Frame header: an 8-byte content size and a 1 MiB window; then one raw block of `{}`.
+        let mut bomb = ZSTD_MAGIC.to_vec();
+        bomb.extend_from_slice(&[0b1100_0000, 10 << 3]);
+        bomb.extend_from_slice(&(MAX_DECODED_NETMAP + 1).to_le_bytes());
+        bomb.extend_from_slice(&[(2 << 3) | 0b001, 0, 0]);
+        bomb.extend_from_slice(b"{}");
+        let header = zrip::frame::header::parse_frame_header(&bomb).expect("bomb header");
         assert_eq!(header.frame_content_size, Some(MAX_DECODED_NETMAP + 1));
-        assert_eq!(decompress(&compressed).map(|d| d.len()), None);
+        assert_eq!(decompress(&bomb).map(|d| d.len()), None);
 
-        let mut buf = (compressed.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(&compressed);
-
+        let mut buf = (bomb.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(&bomb);
         let mut stream = core::pin::pin!(map_stream(&buf[..]));
         assert!(
             stream.next().await.is_none(),
             "a frame decompressing past MAX_DECODED_NETMAP must end the stream, not allocate it"
+        );
+    }
+
+    /// A frame with a rule that Go refuses clears the filter, whatever its other rules allow.
+    #[test]
+    fn a_refused_rule_clears_the_filter() {
+        let good = r#"{"SrcIPs": ["*"],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+            "CapGrant": [{"Dsts": ["0.0.0.0/0"], "CapMap": {"example.com/cap": null}}]}"#;
+        let refused = r#"{"SrcIPs": ["10.0.0.0"], "SrcBits": [8],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 22, "Last": 22}}]}"#;
+        let filter = |json: String| {
+            let update = state_update_from_frame(json.as_bytes()).expect("decodes");
+            let (base, named) = update.packetfilter.expect("a filter");
+            let rules = named.into_values().flatten().map(|rules| rules.len());
+            let rules = rules.sum::<usize>() + base.map_or(0, |rules: pf::Ruleset| rules.len());
+            (rules, update.cap_grants.expect("a filter").len())
+        };
+        assert_eq!(filter(format!(r#"{{"PacketFilter": [{good}]}}"#)), (1, 1));
+        assert_eq!(
+            filter(format!(r#"{{"PacketFilter": [{good}, {refused}]}}"#)),
+            (0, 0)
+        );
+        let named = format!(r#"{{"PacketFilters": {{"a": [{good}], "b": [{refused}]}}}}"#);
+        assert_eq!(filter(named), (0, 0));
+    }
+
+    /// Go's `encoding/json` reads bytes that are not UTF-8, and half a surrogate pair, as U+FFFD.
+    #[tokio::test]
+    async fn text_that_is_not_unicode_is_repaired_like_go() {
+        let repaired = |json: &[u8]| String::from_utf8(repair_text(json.to_vec())).unwrap();
+        for (sent, want) in [
+            (&br#"plain \n \" \\ \u0026"#[..], r#"plain \n \" \\ \u0026"#),
+            (br"\ud83d\ude00", r"\ud83d\ude00"),
+            (br"\ud800", r"\ufffd"),
+            (br"\uDC00x", r"\ufffdx"),
+            (br"\ud800\ud83d\ude00", r"\ufffd\ud83d\ude00"),
+            (br"\ud800\n", r"\ufffd\n"),
+            // A backslash, then the text "ud800".
+            (br"\\ud800", r"\\ud800"),
+            (br"\", r"\"),
+            (br"\ud8", r"\ud8"),
+            (b"a\xffb", "a\u{fffd}b"),
+            // One for each byte, also for a sequence that is cut short.
+            (b"a\xe0\xa0b", "a\u{fffd}\u{fffd}b"),
+            (b"a\xf0\x90\x80b", "a\u{fffd}\u{fffd}\u{fffd}b"),
+        ] {
+            assert_eq!(repaired(sent), want);
+        }
+
+        // Valid text is not copied.
+        let valid = "a\u{e9}\\ud800".as_bytes().to_vec();
+        let at = valid.as_ptr();
+        let same = repair_text(valid);
+        assert_eq!(same.as_ptr(), at);
+
+        let mut decoder = NetmapFrameDecoder::default();
+        let update = decoder.state_update(b"{\"MapSessionHandle\":\"a\\ud800\xff\"}");
+        assert_eq!(
+            update.expect("decodes").session_handle.as_deref(),
+            Some("a\u{fffd}\u{fffd}")
         );
     }
 
@@ -1793,13 +1926,21 @@ mod tests {
 
         let bomb = one_block_frame(1100, true);
         assert!(bomb.len() < 4096, "a tiny frame on the wire");
-        const { assert!(1100 * 65_540 > MAX_DECODED_NETMAP) };
         assert_eq!(decompress(&bomb).map(|d| d.len()), None);
+        // Inside `MAX_DECODED_NETMAP`, so again with a limit below what the block asks for.
+        const LIMIT: u64 = 64 << 20;
+        const { assert!(1100 * 65_540 > LIMIT) };
+        assert_eq!(decompress_within(&bomb, LIMIT).map(|d| d.len()), None);
     }
 
     /// [`decompress_frame`] with a fresh zstd context.
     fn decompress(frame: &[u8]) -> Option<Vec<u8>> {
         decompress_frame(&mut zrip::DecompressContext::new(), frame)
+    }
+
+    /// [`decompress`] with another limit than `MAX_DECODED_NETMAP`, which no test can fill.
+    fn decompress_within(frame: &[u8], max: u64) -> Option<Vec<u8>> {
+        decompress_frame_within(&mut zrip::DecompressContext::new(), frame, max)
     }
 
     /// A zstd frame without a content size, holding RLE blocks of `b'a'` that add up to `len`.
@@ -1821,15 +1962,16 @@ mod tests {
     }
 
     /// The decoded-size bound holds for a frame that does not declare its content size, where the
-    /// decoder only learns the size block by block: exactly `MAX_DECODED_NETMAP` bytes decode, one
-    /// more byte ends the stream.
+    /// decoder only learns the size block by block: exactly the limit decodes, and one more byte ends
+    /// the stream.
     #[test]
     fn zstd_output_limit_without_content_size() {
-        let max = MAX_DECODED_NETMAP as usize;
+        let max = 4 << 20;
+        let within = |frame: &[u8]| decompress_within(frame, max as u64).map(|d| d.len());
         let at_limit = rle_frame(max);
         assert!(at_limit.len() < 4096, "a tiny frame on the wire");
-        assert_eq!(decompress(&at_limit).map(|d| d.len()), Some(max));
-        assert_eq!(decompress(&rle_frame(max + 1)).map(|d| d.len()), None);
+        assert_eq!(within(&at_limit), Some(max));
+        assert_eq!(within(&rle_frame(max + 1)), None);
     }
 
     /// A frame whose content checksum does not match its content ends the stream, as in Go
@@ -1884,7 +2026,7 @@ mod tests {
     }
 
     /// Accept-side of the decoded-size bound: a frame that decompresses to a LARGE but in-bounds body
-    /// (here ~1 MiB of valid JSON, well under the 64 MiB cap) must be accepted, not rejected. This
+    /// (here ~1 MiB of valid JSON, well under the cap) must be accepted, not rejected. This
     /// pins that the `take(MAX + 1)` + `len > MAX` guard does not have an off-by-one that would
     /// wrongly reject a legitimately large netmap (the silent-regression-on-big-tailnets hazard). The
     /// body is real JSON padded with an ignored field so it both decompresses big AND deserializes.
