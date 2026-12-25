@@ -22,6 +22,8 @@ pub use ping::TlsCertInfo;
 #[cfg(feature = "acme")]
 pub(crate) use ping::tls_cert_info;
 pub use ping::unescape_path;
+#[cfg(feature = "acme")]
+pub(crate) use rate_limit::parse_http_date;
 pub use rate_limit::wait_retry_after;
 use register::register;
 pub use status::{
