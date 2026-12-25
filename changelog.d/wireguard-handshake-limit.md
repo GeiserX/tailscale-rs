@@ -11,3 +11,9 @@
 * **magicsock:** With IPv6 on, an IPv4 address that is written as an IPv6 address (`::ffff:a.b.c.d`) now has to
   pass the same checks as the plain IPv4 address before the node sends to it as a peer relay or as an
   endpoint of a peer.
+* **tunnel:** A node under load now also limits how many handshake messages it takes from each source, as
+  wireguard-go does. A source is an IPv4 address, an IPv6 /64, one session of a peer relay, or one peer in
+  a DERP region. So one source does not use up the limit of a peer that comes another way. The node also
+  asks for a cookie before it processes a handshake response. An earlier version of this library cannot
+  use a cookie that it gets for a response, so a handshake with a peer on an earlier version can have to
+  wait until the load ends.

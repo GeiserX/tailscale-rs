@@ -125,11 +125,14 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
 - **mac1** (proves knowledge of the responder's public key, gates cheap DoS) and **mac2/cookie**
   (load-based return-routability; `mac2 = 0^16` until a cookie is held). Both directions are
   implemented: an initiator opens a `CookieReply` and carries the derived `mac2` on its retransmit
-  (`MACSender::receive_cookie`), and a responder that is **under load** answers an initiation with
-  no valid `mac2` with a `CookieReply` of its own instead of doing the initiation's X25519 work
-  (`CookieGenerator`, driven from `Endpoint::recv_from`). `mac1` is checked unconditionally;
-  `mac2` is checked only while under load, as in wireguard-go — a peer's non-zero `mac2` is never
-  by itself grounds for rejection. The cookie is bound to the way the initiation came
+  (`MACSender::receive_cookie`), and an endpoint that is **under load** answers an initiation or a
+  response with no valid `mac2` with a `CookieReply` of its own instead of doing the message's X25519
+  work (`CookieGenerator`, driven from `Endpoint::recv_from`). A responder opens a cookie for its
+  response too. Under load, a source with a valid `mac2` has the rate limit of wireguard-go for its
+  handshake messages (`ts_tunnel/src/endpoint/ratelimit.rs`). A source is an IPv4 address, an IPv6 /64,
+  a session of a peer relay, or a peer in a DERP region. `mac1` is checked unconditionally, and only
+  messages with a valid one count as load; `mac2` is checked only while under load, as in wireguard-go — a peer's non-zero `mac2` is never
+  by itself grounds for rejection. The cookie is bound to the way the message came
   (`ts_transport::Path`): the UDP source address, the peer relay and its virtual network identifier, or
   the DERP region and the peer that its server names. The reply goes back on that way and on no other.
   An unattributed receive path (`Endpoint::recv`) does not issue cookies.

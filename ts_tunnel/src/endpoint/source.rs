@@ -1,8 +1,8 @@
 //! Where a datagram came from, as far as the handshake checks under load tell one origin from another.
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-use ts_transport::Path;
+use ts_transport::{Path, UnderlayTransportId};
 
 use crate::config::PeerId;
 
@@ -18,7 +18,40 @@ pub struct Source {
     pub path: Path,
 }
 
+/// What the limit of handshake messages under load is counted for ([`Source::limit_key`]).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) enum LimitKey {
+    /// A host that sends UDP to us: its IPv4 address in IPv6 form, or the /64 of its IPv6 address.
+    Host(Ipv6Addr),
+    /// One session of a peer relay.
+    Relay(SocketAddr, u32),
+    /// A peer of a transport that authenticates its peers.
+    Peer(UnderlayTransportId, PeerId),
+}
+
 impl Source {
+    /// What counts as one source for the limit of handshake messages under load.
+    ///
+    /// For direct UDP it is the IP address without the port, as in wireguard-go (`DstIP`). Go counts
+    /// each IPv6 address for itself. A host commonly has a whole /64, so here a /64 is one source.
+    ///
+    /// Go also takes the address of a peer relay alone. Here each session of the relay counts for
+    /// itself, so that peers behind one relay do not share a limit. The relay's port is part of it
+    /// because two relays can have the same address and each numbers its own sessions.
+    pub(super) fn limit_key(&self) -> LimitKey {
+        match self.path {
+            Path::Direct(addr) => LimitKey::Host(match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64),
+            }),
+            Path::PeerRelay { relay, vni } => {
+                let relay = SocketAddr::new(relay.ip().to_canonical(), relay.port());
+                LimitKey::Relay(relay, vni)
+            }
+            Path::Authenticated(transport) => LimitKey::Peer(transport, self.peer),
+        }
+    }
+
     /// What a cookie for this source is bound to (the `src` argument of wireguard-go's
     /// `CookieChecker.CreateReply` and `CheckMAC2`).
     ///

@@ -13,7 +13,7 @@ use zerocopy::IntoBytes;
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, SentHandshake, initiate_handshake},
-    macs::{CookieGenerator, MACSender},
+    macs::{MACSender, Mac},
     messages::{
         CookieReply, Initiation, MIN_MESSAGE_SIZE, Message, Response, SessionId, set_retry,
     },
@@ -23,6 +23,7 @@ use crate::{
 
 mod key_change;
 mod keypairs;
+mod ratelimit;
 mod session_state;
 mod source;
 mod stats;
@@ -30,6 +31,7 @@ mod stats;
 use key_change::Identity;
 pub use key_change::KeyChanged;
 use keypairs::Keypairs;
+use ratelimit::RateLimiter;
 use session_state::SessionState;
 pub use session_state::{PeerSessionInfo, PeerWireGuardState};
 pub use source::Source;
@@ -205,6 +207,10 @@ struct Peer {
     /// whatever session id it draws).
     initiation_superseded: bool,
     cookie_sender: MACSender,
+    /// The session id and `mac1` of the last response sent to this peer. The peer answers it with a
+    /// cookie if it is under load, and the cookie is bound to that `mac1` (wireguard-go keeps the
+    /// `mac1` of the last message of either kind, `CookieGenerator.mac2.lastMAC1`).
+    last_response: Option<(SessionId, Mac)>,
     /// The peer's armed timers, one slot per [`TimerKind`]. A timer event runs only through
     /// [`PeerTimers::claim`].
     timers: PeerTimers,
@@ -240,6 +246,7 @@ impl Peer {
             last_initiation_consumption: None,
             initiation_superseded: false,
             cookie_sender: macs,
+            last_response: None,
             timers: PeerTimers::default(),
             send_another_keepalive: false,
             retry_owed: false,
@@ -274,7 +281,7 @@ impl Peer {
     /// No keypair was derived for [`ZERO_KEY_MATERIAL_TIME`] (wireguard-go
     /// `expiredZeroKeyMaterial`, `device/timers.go:134-146`). Under Tailscale that removes the peer
     /// until its next packet, so everything goes: the keypairs, all expired by now, an initiation
-    /// in flight, the staged packets, the timers and the counts.
+    /// in flight, the `mac1` of the last response, the staged packets, the timers and the counts.
     ///
     /// Two things stay. The persistent keepalive is a setting of the caller's and keeps trying,
     /// where Go's stops with the peer. The replay guard stays because it only ever refuses an
@@ -291,6 +298,7 @@ impl Peer {
         self.send_another_keepalive = false;
         self.retry_owed = false;
         self.handshake_attempts = 0;
+        self.last_response = None;
         self.stats = PeerStats::default();
         self.note_keys_zeroed(endpoint);
     }
@@ -526,6 +534,7 @@ impl Peer {
         endpoint: &mut EndpointState,
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
+        arrival: Arrival,
         out: &mut RecvResult,
     ) -> bool {
         let pre_len = packets.len();
@@ -538,8 +547,7 @@ impl Peer {
             }
             Ok(Message::TransportDataHeader(_)) => true,
             Ok(Message::HandshakeResponse(resp)) => {
-                let len = packet.len();
-                data_sent |= self.recv_handshake_response(endpoint, resp, len, out);
+                data_sent |= self.recv_handshake_response(endpoint, resp, arrival, out);
                 false
             }
             Ok(Message::CookieReply(resp)) => {
@@ -567,7 +575,16 @@ impl Peer {
     }
 
     fn recv_cookie_reply(&mut self, packet: &CookieReply) {
-        let Some(handshake_mac1) = self.handshake.mac1() else {
+        // The cookie answers our initiation in flight or our last response: its receiver id is the
+        // session id we sent in that message.
+        let last_response = self.last_response.as_ref();
+        let Some((_, handshake_mac1)) = self
+            .handshake
+            .initiated_mac1()
+            .into_iter()
+            .chain(last_response.map(|(id, mac1)| (*id, mac1)))
+            .find(|(id, _)| *id == packet.receiver_id)
+        else {
             tracing::trace!("dropping cookie reply received outside of handshake");
             return;
         };
@@ -576,7 +593,9 @@ impl Peer {
 
     /// Complete our initiation with the peer's response and send what is staged.
     ///
-    /// `len` is the size of the response's datagram.
+    /// A response has to pass the same checks as an initiation before it costs a key exchange
+    /// (`mac1`, and under load [`EndpointState::admit_under_load`]). One that is not for our
+    /// initiation in flight is dropped before that: it cannot cost a key exchange.
     ///
     /// Returns whether it sent staged data, not just the empty packet that confirms the session.
     /// That data goes out when the caller transmits the result, so [`Endpoint::recv_from_at`] arms
@@ -587,27 +606,54 @@ impl Peer {
         &mut self,
         endpoint: &mut EndpointState,
         packet: Response<'_>,
-        len: usize,
+        arrival: Arrival,
         out: &mut RecvResult,
     ) -> bool {
+        let initiated = self.handshake.initiated_mac1();
+        if initiated.is_none_or(|(id, _)| id != packet.receiver_id()) {
+            tracing::debug!(
+                peer_id = ?self.id,
+                "dropping a handshake response with no initiation in flight for it"
+            );
+            return false;
+        }
+        let msg = packet.as_bytes();
+        if !endpoint.identity.my_cookie.verify_macs(msg) {
+            tracing::trace!("dropping a handshake response with an invalid mac1");
+            return false;
+        }
+        if endpoint.load.under_load(arrival.at)
+            && !endpoint.admit_under_load(msg, packet.sender_id(), arrival, out)
+        {
+            endpoint.load.record(arrival.at);
+            return false;
+        }
         let now = Instant::now();
-        let Some(keypair) = self.handshake.finish(
+        let keypair = self.handshake.finish(
             packet,
             &self.config.psk,
             &endpoint.identity.my_cookie,
             self.config.hybrid,
             now,
-        ) else {
+        );
+        let elapsed = endpoint.since(now);
+        let Some(keypair) = keypair else {
             // Remote input that does not complete our handshake: a forged or stale response, or
             // one of the other kind. wireguard-go drops it with a verbose-only log line
             // (`device/receive.go`, "Received invalid response message").
+            //
+            // Of the responses with a valid mac1 only those that complete nothing count as load. A
+            // node that starts sends an initiation to each peer and gets a response from each, which
+            // is not a flood.
+            endpoint.load.record(arrival.at);
+            endpoint.load.record_time(arrival.at, elapsed);
             tracing::debug!(
                 peer_id = ?self.id,
                 "dropping a handshake response that does not complete the handshake"
             );
             return false;
         };
-        self.stats.received_handshake(len);
+        self.stats.received_handshake(packet.as_bytes().len());
         self.stats.last_handshake = Some(SystemTime::now());
         self.note_session_derived(endpoint, packet.is_hybrid());
         // The initiation's session id is now the keypair's receive id (Go `SwapIndexForKeypair`).
@@ -802,7 +848,7 @@ impl Peer {
 
         let hybrid = handshake.is_hybrid();
         let session_id = endpoint.ids.allocate_session(self.id);
-        let Some((keypair, packet)) =
+        let Some((keypair, packet, mac1)) =
             handshake.respond(session_id, &self.config.psk, &self.cookie_sender, now)
         else {
             // A key exchange with one of the peer's keys gives zero. Reading the initiation refuses
@@ -826,6 +872,7 @@ impl Peer {
         // packet confirms the keypair, it is dropped then.
         self.initiation_superseded = self.handshake.is_active();
         self.keypairs.install_responder(&mut endpoint.ids, keypair);
+        self.last_response = Some((session_id, mac1));
         // The accepted initiation and our response share one timer reset.
         self.arm_persistent_keepalive(&mut endpoint.scheduler);
         self.cancel_keepalive();
@@ -960,6 +1007,7 @@ impl Peer {
         self.keypairs.clear(&mut endpoint.ids);
         self.abandon_initiation(&mut endpoint.ids);
         self.staged.take(&mut endpoint.staged_bytes);
+        self.last_response = None;
 
         // Stop every timer for a removed peer, so its events leave the scheduler. Mirrors Go
         // `timersStop` on peer removal. An event already taken out for dispatch is refused by the
@@ -1086,13 +1134,21 @@ pub struct Endpoint {
     peers: HashMap<PeerId, Peer>,
 }
 
+/// Where a datagram came from, if known, and when it arrived on the monotonic clock.
+#[derive(Clone, Copy)]
+struct Arrival {
+    from: Option<Source>,
+    at: Instant,
+}
+
 struct EndpointState {
     /// Our private key, with its `mac1` receiver and responder-side cookie issuance (consulted
     /// only while [`HandshakeLoad`] says we are under load).
     identity: Identity,
-    /// Arrival counter for inbound handshake initiations: the under-load signal that decides
-    /// whether an initiation has to carry a valid `mac2`.
+    /// The load of inbound handshake messages: the under-load signal that decides whether
+    /// one has to carry a valid `mac2` and pass `limiter`.
     load: HandshakeLoad,
+    limiter: RateLimiter,
     ids: IdMap,
     /// The memory all staged packets use ([`MAX_STAGED_BYTES`]).
     staged_bytes: usize,
@@ -1119,6 +1175,72 @@ impl EndpointState {
         let elapsed = started.elapsed();
         elapsed
     }
+
+    /// Whether a handshake message with a valid `mac1` that arrived under load, an initiation or a
+    /// response, may cost key exchanges. `sender_id` is the session id its sender put in it.
+    ///
+    /// The checks and their order are wireguard-go's (`RoutineHandshake`, `device/receive.go`):
+    ///
+    /// 1. `mac2`: the sender has to prove that it receives what we send to `from`, with a cookie we
+    ///    sent there. A message without the proof gets a cookie as its answer. That costs one
+    ///    Blake2s and one XChaCha20-Poly1305 seal, not two X25519 operations. A flood from a forged
+    ///    source never sees the cookie, so it does not get past this check.
+    /// 2. The rate limit of `from`. Only a message with a valid `mac2` reaches it, so a forged
+    ///    source neither grows its table nor spends the tokens of an honest peer.
+    ///
+    /// With no source there is nowhere to send a cookie, so neither check applies: a demand for a
+    /// `mac2` that nobody can get would only lock everyone out.
+    fn admit_under_load(
+        &mut self,
+        msg: &[u8],
+        sender_id: SessionId,
+        Arrival { from, at }: Arrival,
+        out: &mut RecvResult,
+    ) -> bool {
+        let Some(from) = from else {
+            return true;
+        };
+        if !(self.identity.cookies).check_mac2(msg, &from.cookie_binding(), at) {
+            self.send_cookie_reply(msg, sender_id, from, at, out);
+            return false;
+        }
+        if !self.limiter.allow(from.limit_key(), at) {
+            tracing::debug!(peer_id = ?from.peer, "under load: dropping a handshake message over the rate limit");
+            return false;
+        }
+        true
+    }
+
+    /// Queue a cookie reply for `from` in answer to the handshake message `msg` (wireguard-go
+    /// `device.SendHandshakeCookie`, `device/send.go`).
+    ///
+    /// The reply is not itself MAC'd — it carries no `mac1`/`mac2` fields — and is authenticated
+    /// only by the AEAD, whose associated data is the message's own `mac1`. That binds it to the
+    /// exact message it answers, so it is useless to anyone who did not send that packet.
+    fn send_cookie_reply(
+        &mut self,
+        msg: &[u8],
+        sender_id: SessionId,
+        from: Source,
+        at: Instant,
+        out: &mut RecvResult,
+    ) {
+        let binding = from.cookie_binding();
+        let cookies = &mut self.identity.cookies;
+        let Some(reply) = cookies.create_reply(msg, sender_id, &binding, at) else {
+            tracing::warn!("could not build a cookie reply for a handshake message");
+            return;
+        };
+
+        let mut pkt = PacketMut::new(size_of::<CookieReply>());
+        // Allocated with exactly the message's size directly above.
+        reply.write_to(pkt.as_mut()).unwrap();
+        tracing::debug!(
+            ?from,
+            "under load: answering a handshake message with a cookie"
+        );
+        out.cookie_replies.push((from, pkt));
+    }
 }
 
 impl Endpoint {
@@ -1128,6 +1250,7 @@ impl Endpoint {
             state: EndpointState {
                 identity: Identity::new(my_key),
                 load: Default::default(),
+                limiter: Default::default(),
                 ids: Default::default(),
                 staged_bytes: 0,
                 mtu: 0,
@@ -1294,7 +1417,7 @@ impl Endpoint {
     /// Receive packets from peers, with no information about where they came from.
     ///
     /// Equivalent to [`Endpoint::recv_from`] with no attribution: see there for what the missing
-    /// attribution costs (responder-side cookie issuance, and nothing else).
+    /// attribution costs (the handshake checks under load, and nothing else).
     pub fn recv(&mut self, packets: impl IntoIterator<Item = PacketMut>) -> RecvResult {
         self.recv_from(None, packets)
     }
@@ -1302,13 +1425,14 @@ impl Endpoint {
     /// Receive packets that came to this node from `from`.
     ///
     /// The source is what makes the WireGuard cookie mechanism (whitepaper §5.4.7) work here.
-    /// A responder under load answers a handshake initiation that carries no valid `mac2` with a
-    /// cookie reply *instead of* doing the initiation's X25519 work. The reply has to go back the way
-    /// that the initiation came ([`RecvResult::cookie_replies`]), and the cookie in it is good only for
-    /// initiations that come that way ([`Path`](ts_transport::Path)), as in wireguard-go, which binds
-    /// it to the source address.
+    /// An endpoint under load answers a handshake message that carries no valid `mac2` with a
+    /// cookie reply *instead of* doing the message's X25519 work. The reply has to go back the way
+    /// that the message came ([`RecvResult::cookie_replies`]), and the cookie in it is good only for
+    /// messages that come that way ([`Path`](ts_transport::Path)), as in wireguard-go, which binds it
+    /// to the source address. Under load the messages that do carry a valid `mac2` have a rate limit
+    /// for each source.
     ///
-    /// Passing `None` (what [`Endpoint::recv`] does) disables cookie issuance for the batch: with
+    /// Passing `None` (what [`Endpoint::recv`] does) disables both for the batch: with
     /// no return path there is nothing to challenge with, so demanding a `mac2` we can never issue
     /// would only deny service to ourselves. Everything else behaves identically.
     pub fn recv_from(
@@ -1320,8 +1444,8 @@ impl Endpoint {
     }
 
     /// [`Endpoint::recv_from`] with the batch's arrival time on the monotonic clock, which the
-    /// handshake initiations in it are judged by: the load signal, the cookie check and the
-    /// per-peer initiation rate. Tests pass a controlled time.
+    /// handshake messages in it are judged by: the load signal, the cookie check, the rate limit
+    /// under load and the per-peer initiation rate. Tests pass a controlled time.
     fn recv_from_at(
         &mut self,
         from: Option<Source>,
@@ -1329,6 +1453,7 @@ impl Endpoint {
         now: Instant,
     ) -> RecvResult {
         let mut ret = RecvResult::default();
+        let arrival = Arrival { from, at: now };
 
         // Anything shorter than a keepalive cannot be a WireGuard message. wireguard-go skips it
         // silently, before it looks at the type field (`device/receive.go`: `if meta.Size <
@@ -1411,7 +1536,7 @@ impl Endpoint {
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 continue;
             };
-            if peer.recv(&mut self.state, session_id, packets, &mut ret) {
+            if peer.recv(&mut self.state, session_id, packets, arrival, &mut ret) {
                 data_sent.push(peer_id);
             }
         }
@@ -1421,7 +1546,7 @@ impl Endpoint {
         }
 
         for packet in handshakes {
-            self.process_one_handshake(from, packet, now, &mut ret);
+            self.process_one_handshake(packet, arrival, &mut ret);
         }
 
         // Staged data sent at a promotion or a completed initiation goes out when the caller
@@ -1441,13 +1566,7 @@ impl Endpoint {
         ret
     }
 
-    fn process_one_handshake(
-        &mut self,
-        from: Option<Source>,
-        packet: PacketMut,
-        now: Instant,
-        out: &mut RecvResult,
-    ) {
+    fn process_one_handshake(&mut self, packet: PacketMut, arrival: Arrival, out: &mut RecvResult) {
         // Everything below until the peer lookup rejects remote input, so it logs at debug at
         // most, as wireguard-go's verbose log does (`device/receive.go`): a datagram here that
         // is not a well-formed initiation (an unknown type, a wrong size, or another message with
@@ -1457,37 +1576,25 @@ impl Endpoint {
             return;
         };
 
-        // mac1 is the cheap authenticator and is checked first, in Go's order
-        // (`device/receive.go`: `CheckMAC1`, then `IsUnderLoad`, then `CheckMAC2`, then the
-        // expensive handshake). `ReceivedHandshake::new` re-checks it below and keeps that
-        // guarantee for its own callers; a second keyed Blake2s over 148 bytes is noise next to
-        // the X25519 it guards.
+        // mac1 is the cheap authenticator and is checked first, in Go's order (`device/receive.go`).
+        // `ReceivedHandshake::new` checks it again and keeps that guarantee for its own callers. A
+        // second keyed Blake2s is little next to the X25519 it guards.
         if !self.state.identity.my_cookie.verify_macs(init.as_bytes()) {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return;
         }
 
         // Only an initiation with a valid mac1 counts as load: any other costs no key exchange.
-        let under_load = self.state.load.record(now);
-        let identity = &mut self.state.identity;
-
-        // Under load an initiation must prove return routability: it has to carry a `mac2`
-        // derived from a cookie we issued for this same way to us. Anything else is answered
-        // with a cookie reply and costs us one Blake2s plus one XChaCha20-Poly1305 seal, not the
-        // two X25519 operations the initiation is asking for. A flood with a forged origin never
-        // sees the reply, so it never gets past this point.
-        if under_load && let Some(from) = from {
-            let binding = from.cookie_binding();
-            if !identity.cookies.check_mac2(init.as_bytes(), &binding, now) {
-                Self::send_cookie_reply(&mut identity.cookies, from, init, &binding, now, out);
-                return;
-            }
+        let under_load = self.state.load.record(arrival.at);
+        let sender = init.sender_id();
+        if under_load && !(self.state).admit_under_load(init.as_bytes(), sender, arrival, out) {
+            return;
         }
 
         let started = Instant::now();
-        self.answer_initiation(init, now, out);
+        self.answer_initiation(init, arrival.at, out);
         let elapsed = self.state.since(started);
-        self.state.load.record_time(now, elapsed);
+        self.state.load.record_time(arrival.at, elapsed);
     }
 
     /// Do the key exchanges of an initiation that passed the checks before them, and queue the
@@ -1513,36 +1620,6 @@ impl Endpoint {
         };
 
         peer.respond_to_handshake(&mut self.state, handshake, init.as_bytes().len(), now, out)
-    }
-
-    /// Queue a cookie reply to `from` in answer to `init` (wireguard-go
-    /// `device.SendHandshakeCookie`, `device/send.go`).
-    ///
-    /// The reply is not itself MAC'd — it carries no `mac1`/`mac2` fields — and is authenticated
-    /// only by the AEAD, whose associated data is the initiation's own `mac1`. That binds it to
-    /// the exact initiation it answers, so it is useless to anyone who did not send that packet.
-    fn send_cookie_reply(
-        cookies: &mut CookieGenerator,
-        from: Source,
-        init: Initiation<'_>,
-        binding: &[u8],
-        now: Instant,
-        out: &mut RecvResult,
-    ) {
-        let Some(reply) = cookies.create_reply(init.as_bytes(), init.sender_id(), binding, now)
-        else {
-            tracing::warn!("could not build a cookie reply for a handshake initiation");
-            return;
-        };
-
-        let mut pkt = PacketMut::new(size_of::<CookieReply>());
-        // Allocated with exactly the message's size directly above.
-        reply.write_to(pkt.as_mut()).unwrap();
-        tracing::debug!(
-            ?from,
-            "under load: answering a handshake initiation with a cookie"
-        );
-        out.cookie_replies.push((from, pkt));
     }
 
     /// Dispatch time-based events that are due to occur at or before the given instant.
@@ -3783,6 +3860,247 @@ mod tests {
             let answer = b_ep.recv_from_at(Some(new), send, now);
             let answer = only_to_peer(&answer.to_peers, b_peer, "B's response");
             assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
+        }
+    }
+
+    /// Under load a source with a valid cookie still gets no more than wireguard-go's rate: a burst
+    /// of 5 handshake messages and then 20 a second (`ratelimiter`, `device/receive.go`).
+    #[test]
+    fn a_source_with_a_valid_cookie_is_rate_limited_under_load() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (_, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        let start = Instant::now();
+        put_under_load(&mut b_ep, start);
+        let source = direct(b_peer, "192.0.2.1:1000");
+        let mut sender = Sender::new(&a_static, &b_static);
+        sender.get_cookie(&mut b_ep, source, start);
+
+        // One valid initiation each 25 ms, which is slow enough for the peer's own flood guard. The
+        // load has to go on for all of them.
+        let answered = (0..40)
+            .filter(|i| {
+                let at = start + Duration::from_millis(25) * *i;
+                put_under_load(&mut b_ep, at);
+                let out = sender.send(&mut b_ep, source, at);
+                assert!(out.cookie_replies.is_empty(), "the cookie is valid");
+                !out.to_peers.is_empty()
+            })
+            .count();
+        assert!((20..=25).contains(&answered), "{answered} of 40 answered");
+        assert_eq!(b_ep.state.limiter.len(), 1);
+    }
+
+    /// Spend the whole limit of `flooded` with a valid cookie that belongs to it. Then the real peer,
+    /// which comes from `real`, has to get its session.
+    fn connects_beside_a_flood(flooded: Source, real: Source) {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let a_peer = PeerId(1);
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, real.peer);
+        let now = Instant::now();
+        put_under_load(&mut b_ep, now);
+        let mut sender = Sender::new(&NodeKeyPair::new(), &b_static);
+        sender.get_cookie(&mut b_ep, flooded, now);
+        let mut flood = |b_ep: &mut Endpoint| {
+            for _ in 0..50 {
+                let out = sender.send(b_ep, flooded, now);
+                assert!(out.cookie_replies.is_empty(), "the cookie is valid");
+            }
+            assert!(!b_ep.state.limiter.allow(flooded.limit_key(), now));
+        };
+
+        flood(&mut b_ep);
+        let out = b_ep.recv_from_at(Some(real), first_initiation(&mut a_ep, a_peer), now);
+        a_ep.recv([challenge(&out, real).expect("a cookie reply").clone()]);
+        flood(&mut b_ep);
+        let retry = a_ep.dispatch_events(Instant::now() + REKEY_TIMEOUT * 2);
+        let retry = only_to_peer(&retry.to_peers, a_peer, "A's retry");
+        let answer = b_ep.recv_from_at(Some(real), retry, now);
+        let answer = answer.to_peers.get(&real.peer).cloned();
+        let answer = answer.unwrap_or_else(|| panic!("{real:?} locked out by {flooded:?}"));
+        assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
+    }
+
+    /// A flood on one way of a peer does not stop the peer on another way. The first `real` is the
+    /// only way of a peer that has no UDP.
+    #[test]
+    fn a_flood_on_one_way_leaves_the_other_ways_of_the_peer_open() {
+        let peer = PeerId(2);
+        let flooded = [
+            relayed(peer, "192.0.2.9:7777", 4),
+            direct(peer, "192.0.2.1:1000"),
+            direct(peer, "[2001:db8::1]:1000"),
+        ];
+        let real = [
+            over_region(peer, 1),
+            direct(peer, "192.0.2.2:1000"),
+            direct(peer, "[2001:db8:0:1::1]:1000"),
+            relayed(peer, "192.0.2.9:7777", 5),
+        ];
+        for (flooded, real) in flooded.into_iter().cartesian_product(real) {
+            connects_beside_a_flood(flooded, real);
+        }
+        connects_beside_a_flood(over_region(peer, 2), over_region(peer, 1));
+    }
+
+    /// Peers that share a relay do not share a limit: neither two sessions of a peer relay, nor two
+    /// peers of a DERP region.
+    #[test]
+    fn peers_behind_one_relay_do_not_share_a_limit() {
+        let (peer, other) = (PeerId(2), PeerId(3));
+        let relay = "192.0.2.9:7777";
+        connects_beside_a_flood(relayed(other, relay, 1), relayed(peer, relay, 2));
+        connects_beside_a_flood(over_region(other, 1), over_region(peer, 1));
+    }
+
+    /// What one host can change on its own does not give it a new limit: its port, and the part of an
+    /// IPv6 address that it can choose.
+    #[test]
+    fn one_host_has_one_limit() {
+        let key = |addr| direct(PeerId(1), addr).limit_key();
+        assert_eq!(key("192.0.2.1:1"), key("192.0.2.1:2"));
+        assert_eq!(key("192.0.2.1:1"), key("[::ffff:192.0.2.1]:1"));
+        assert_ne!(key("192.0.2.1:1"), key("192.0.2.2:1"));
+        assert_eq!(key("[2001:db8::1]:1"), key("[2001:db8::ffff:0:0:2]:2"));
+        assert_ne!(key("[2001:db8::1]:1"), key("[2001:db8:0:1::1]:1"));
+    }
+
+    /// A flood without a valid cookie, from many sources and from the honest peer's own, leaves the
+    /// rate limiter's table empty. The honest peer then answers the challenge and gets its session
+    /// while the flood goes on.
+    #[test]
+    fn a_spoofed_flood_neither_fills_the_table_nor_locks_out_an_honest_peer() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        let now = Instant::now();
+        put_under_load(&mut b_ep, now);
+        let spoofed = signed_initiation(
+            &NodeKeyPair::new(),
+            &b_static,
+            SessionId::from(1),
+            TAI64N::now(),
+        );
+        let flood = |b_ep: &mut Endpoint| {
+            for peer in (0..2000).chain([b_peer.0; 100]).map(PeerId) {
+                let out = b_ep.recv_from_at(derp(peer), [spoofed.clone()], now);
+                assert!(challenge(&out, derp(peer).unwrap()).is_some());
+            }
+            assert_eq!(b_ep.state.limiter.len(), 0);
+        };
+
+        flood(&mut b_ep);
+        let init = first_initiation(&mut a_ep, a_peer);
+        let challenged = b_ep.recv_from_at(derp(b_peer), init, now);
+        let reply = challenge(&challenged, derp(b_peer).unwrap()).expect("a cookie reply");
+        a_ep.recv([reply.clone()]);
+        flood(&mut b_ep);
+        let retry = a_ep.dispatch_events(Instant::now() + REKEY_TIMEOUT * 2);
+        let retry = only_to_peer(&retry.to_peers, a_peer, "A's retransmit");
+        let answer = b_ep.recv_from_at(derp(b_peer), retry, now);
+        let answer = only_to_peer(&answer.to_peers, b_peer, "B's response");
+        assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
+    }
+
+    /// An initiator under load challenges a response too, before its key exchanges, as wireguard-go
+    /// does. The responder opens that cookie, so its next response carries the `mac2` and completes
+    /// the handshake.
+    #[test]
+    fn a_response_under_load_is_challenged_and_the_responder_answers() {
+        for hybrid in [false, true] {
+            let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(hybrid, hybrid);
+            let (from_a, from_b) = (derp(b_peer), derp(a_peer));
+            let now = Instant::now();
+            let init = first_initiation(&mut a_ep, a_peer);
+            let response = to(&mut b_ep.recv_from_at(from_a, init, now).to_peers, b_peer);
+            put_under_load(&mut a_ep, now);
+            let challenged = a_ep.recv_from_at(from_b, response, now);
+            assert!(challenged.sessions_established.is_empty());
+            let reply = challenge(&challenged, from_b.unwrap()).expect("a cookie reply");
+            b_ep.recv_from_at(from_a, [reply.clone()], now);
+
+            let retry = to(
+                &mut a_ep.dispatch_events(now + REKEY_TIMEOUT * 2).to_peers,
+                a_peer,
+            );
+            let later = now + REKEY_TIMEOUT;
+            let response = to(
+                &mut b_ep.recv_from_at(from_a, retry, later).to_peers,
+                b_peer,
+            );
+            let mac2 = &response[0].as_ref()[response[0].len() - 16..];
+            assert_ne!(mac2, [0; 16], "mac2 from the cookie");
+            let done = a_ep.recv_from_at(from_b, response, now);
+            assert_eq!(done.sessions_established, [a_peer]);
+        }
+    }
+
+    /// Forged responses to an initiation in flight put the initiator under load, if their `mac1` is
+    /// valid. Real responses do not, however many peers answer at once.
+    #[test]
+    fn only_responses_that_complete_nothing_count_as_load() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        let now = Instant::now();
+        let init = first_initiation(&mut a_ep, a_peer);
+        let sent = a_ep.peers[&a_peer].handshake.initiated_session_id();
+        let forged = |mac1_for: &NodePublicKey| {
+            let mut pkt = PacketMut::from(
+                crate::messages::HandshakeResponse {
+                    sender_id: SessionId::from(1),
+                    receiver_id: sent.unwrap(),
+                    ephemeral_pub: NodeKeyPair::new().public.to_bytes(),
+                    ..Default::default()
+                }
+                .as_bytes(),
+            );
+            MACSender::new(mac1_for).write_macs(pkt.as_mut());
+            pkt
+        };
+        for _ in 0..UNDER_LOAD_INITIATIONS * 4 {
+            a_ep.recv_from_at(derp(a_peer), [forged(&b_static.public)], now);
+        }
+        assert_eq!(a_ep.state.load.busy_until, None, "a wrong mac1 is no load");
+        for i in 1..=UNDER_LOAD_INITIATIONS {
+            assert!(!a_ep.state.load.under_load(now), "{i}");
+            let out = a_ep.recv_from_at(derp(a_peer), [forged(&a_static.public)], now);
+            assert!(out.to_peers.is_empty() && out.cookie_replies.is_empty());
+        }
+        assert!(a_ep.state.load.under_load(now));
+        let out = a_ep.recv_from_at(derp(a_peer), [forged(&a_static.public)], now);
+        let challenged = challenge(&out, derp(a_peer).unwrap()).is_some();
+        assert!(challenged, "now it costs a cookie at most");
+
+        // The time that such a response takes counts too.
+        a_ep.state.load = HandshakeLoad::default();
+        a_ep.state.handshake_time = HANDSHAKE_MESSAGE_TIME * 3;
+        a_ep.recv_from_at(derp(a_peer), [forged(&a_static.public)], now);
+        let busy = a_ep.state.load.busy_until;
+        assert_eq!(busy, Some(now + HANDSHAKE_MESSAGE_TIME * 6));
+
+        a_ep.state.load = HandshakeLoad::default();
+        let mut response = b_ep.recv_from_at(derp(b_peer), init, now).to_peers;
+        let done = a_ep.recv_from_at(derp(a_peer), to(&mut response, b_peer), now);
+        assert_eq!(done.sessions_established, [a_peer]);
+        assert_eq!(a_ep.state.load.busy_until, None);
+    }
+
+    /// The `mac1` of the last response goes with the other handshake state of the peer, when its keys
+    /// are zeroed and when it is removed.
+    #[test]
+    fn the_last_response_is_forgotten_with_the_keys() {
+        let clear: [fn(&mut Peer, &mut EndpointState); 2] =
+            [Peer::zero_key_material, Peer::shutdown];
+        for clear in clear {
+            let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+            let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+            let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+            b_ep.recv(first_initiation(&mut a_ep, a_peer));
+            let peer = b_ep.peers.get_mut(&b_peer).unwrap();
+            assert!(peer.last_response.is_some());
+            clear(peer, &mut b_ep.state);
+            assert!(peer.last_response.is_none());
         }
     }
 

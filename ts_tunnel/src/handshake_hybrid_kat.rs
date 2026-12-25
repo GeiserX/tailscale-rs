@@ -238,7 +238,7 @@ fn responder_matches_go() {
         assert_eq!(rx.retry, c.retry, "{}", c.name);
 
         let kem = c.hybrid.then(|| go_kem(c, &rx));
-        let (keys, resp) = rx
+        let (keys, resp, _) = rx
             .respond_with(
                 &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
                 kem,
@@ -323,7 +323,7 @@ fn foreign_kem_ciphertext_is_rejected() {
     let c = hybrid_case();
     let init = PacketMut::from(&c.initiation[..]);
     let rx = received(&c, &init).unwrap();
-    let (_, resp) = rx
+    let (_, resp, _) = rx
         .respond_with(
             &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
             Some((
@@ -437,7 +437,7 @@ fn authentic_response_of_the_other_kind_is_rejected() {
         let macs = MACSender::new(&c.init_static.public);
         let e_r = x25519_dalek::StaticSecret::from(c.resp_ephemeral);
         // Answer without the KEM step: a classic response over this initiation's transcript.
-        let (_, classic) = rx
+        let (_, classic, _) = rx
             .respond_with(&e_r, None, c.resp_index, &psk, &macs)
             .unwrap();
         let resp = if c.hybrid {
