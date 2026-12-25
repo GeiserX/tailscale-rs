@@ -1448,15 +1448,16 @@ pub async fn delete_mapping<T: PxpTransport>(
 }
 
 /// Verify via `GetSpecificPortMappingEntry` that `external_port` still belongs to this client
-/// before sending `DeletePortMapping`. Used for any non-current confirmed target so a port later
-/// taken by another device is never deleted.
+/// before sending `DeletePortMapping`. Used for any non-current confirmed target and for each row of
+/// a table scan, so a rule of another device that took the port before this check is not deleted.
+/// Returns whether the rule was ours and is deleted.
 pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
     external_port: NonZeroU16,
     internal_port: NonZeroU16,
     deadline: Instant,
-) -> Result<(), UpnpError> {
+) -> Result<bool, UpnpError> {
     let self_ip = t.gateway().self_ip;
     let body = soap_get_specific_port_mapping_entry(service.kind.urn(), external_port);
     match soap_call(
@@ -1477,15 +1478,16 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
                 ));
             }
             if entry.is_ours(self_ip, internal_port) {
-                delete_mapping(t, service, external_port, deadline).await
+                delete_mapping(t, service, external_port, deadline).await?;
+                Ok(true)
             } else {
-                Ok(())
+                Ok(false)
             }
         }
         Err(UpnpError::SoapFault {
             code: UPNP_ERR_NO_SUCH_ENTRY,
             ..
-        }) => Ok(()),
+        }) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -1510,8 +1512,8 @@ pub(crate) enum VerifyOutcome {
 /// bounded `GetGenericPortMappingEntry` scan (at most [`MAX_GENERIC_ENTRIES`] entries within
 /// `deadline`), skipping malformed rows and collecting every exact match of ours not in
 /// `skip_ports` before deleting them. A row without a readable protocol is not deleted, as it can be
-/// a TCP rule. Such a row, one that could not be read, or a table longer than the bound, may hide
-/// another rule of ours: what was found is deleted, but the result is then an error, so the caller
+/// a TCP rule. Such a row, one that could not be read, a table longer than the bound, or one that
+/// changed before the delete, may hide another rule of ours: what was found is deleted, but the result is then an error, so the caller
 /// keeps the target and scans again.
 pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     t: &T,
@@ -1625,10 +1627,14 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     } else {
         VerifyOutcome::Absent
     };
+    // The row is from the scan. The router can have given its port to another device since then. If
+    // the port is not ours any more, the table has changed, so it must be read again.
+    let mut changed = false;
     for ext_port in to_delete {
-        delete_mapping(t, service, ext_port, deadline).await?;
+        changed |=
+            !verify_and_delete_specific(t, service, ext_port, internal_port, deadline).await?;
     }
-    if saw_malformed || !reached_end {
+    if saw_malformed || changed || !reached_end {
         return Err(UpnpError::BadHttp(
             "UPnP mapping table scan was inconclusive".to_owned(),
         ));
