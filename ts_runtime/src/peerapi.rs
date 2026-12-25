@@ -74,7 +74,7 @@ use crate::{
     magic_dns::DnsView,
     overlay_dialer::OverlayDialer,
     packetfilter::{CapGrants, LiveFilterRx},
-    peerapi_doh::{find_header_end, write_status, write_status_with_headers},
+    peerapi_doh::{find_header_end, write_status_with_headers},
     taildrop::{TaildropError, TaildropStore},
 };
 
@@ -933,7 +933,7 @@ async fn route_conn(
         Ok(httparse::Status::Complete(_)) => {}
         // We already located \r\n\r\n, so Partial/Err here means malformed headers.
         Ok(httparse::Status::Partial) | Err(_) => {
-            return write_status(&mut stream, "400 Bad Request").await;
+            return write_http_status(&mut stream, "400 Bad Request", "").await;
         }
     }
 
@@ -950,7 +950,7 @@ async fn route_conn(
             peer = %stream.remote_addr(),
             "peerapi: rejecting request that failed origin/host validation"
         );
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", "").await;
     }
 
     let method = req.method.unwrap_or("").to_owned();
@@ -983,7 +983,7 @@ async fn route_conn(
     );
     let view = call.view(view_rx);
     if (outside_lock && !open_to_all) || (route != Route::Root && view.is_none()) {
-        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     }
     // What the peer may do goes by this view, also when the address goes to another peer meanwhile.
     let view = view.unwrap_or_default();
@@ -1617,6 +1617,9 @@ fn percent_decode_strict(s: &str) -> Option<String> {
 
 /// Write an empty-body HTTP/1.1 status response to any async stream, with optional pre-formatted
 /// headers (each ending in `\r\n`).
+///
+/// Has its own time limit, because some callers have none. A request gives its slot back also when
+/// the peer does not read the answer.
 async fn write_http_status<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     status: &str,
@@ -1625,8 +1628,19 @@ async fn write_http_status<S: AsyncWriteExt + Unpin>(
     let resp = format!(
         "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    write_bounded(stream, resp.as_bytes()).await
+}
+
+/// Write and flush `resp`, or fail with [`std::io::ErrorKind::TimedOut`] after [`IDLE_TIMEOUT`].
+async fn write_bounded<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    resp: &[u8],
+) -> std::io::Result<()> {
+    timeout(IDLE_TIMEOUT, async {
+        stream.write_all(resp).await?;
+        stream.flush().await
+    })
+    .await?
 }
 
 /// Handle one `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums)
@@ -1921,58 +1935,31 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
     };
 
-    let reply = match put_res {
+    match put_res {
         Ok(_total) => {
-            timeout(IDLE_TIMEOUT, async {
-                stream
-                    .write_all(&taildrop_ok_response_with_headers(extra_headers))
-                    .await?;
-                stream.flush().await
-            })
+            write_bounded(
+                &mut stream,
+                &taildrop_ok_response_with_headers(extra_headers),
+            )
             .await
         }
         Err(TaildropError::InvalidFileName) => {
-            timeout(
-                IDLE_TIMEOUT,
-                write_http_status(&mut stream, "400 Bad Request", extra_headers),
-            )
-            .await
+            write_http_status(&mut stream, "400 Bad Request", extra_headers).await
         }
         Err(TaildropError::FileExists) => {
-            timeout(
-                IDLE_TIMEOUT,
-                write_http_status(&mut stream, "409 Conflict", extra_headers),
-            )
-            .await
+            write_http_status(&mut stream, "409 Conflict", extra_headers).await
         }
         Err(TaildropError::Busy) => {
-            timeout(
-                IDLE_TIMEOUT,
-                write_http_status(&mut stream, "503 Service Unavailable", extra_headers),
-            )
-            .await
+            write_http_status(&mut stream, "503 Service Unavailable", extra_headers).await
         }
-        Err(TaildropError::Io(e)) if is_address_moved_outside_lock(&e) => {
-            return Ok(());
-        }
+        Err(TaildropError::Io(e)) if is_address_moved_outside_lock(&e) => Ok(()),
         Err(TaildropError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
             tracing::debug!(error = %e, %src, "taildrop put: upload timed out while idle");
-            return Ok(());
+            Ok(())
         }
         Err(TaildropError::Io(e)) => {
             tracing::warn!(error = %e, %src, "taildrop put: I/O error");
-            timeout(
-                IDLE_TIMEOUT,
-                write_http_status(&mut stream, "500 Internal Server Error", extra_headers),
-            )
-            .await
-        }
-    };
-    match reply {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::debug!(%src, "taildrop put: response write timed out");
-            Ok(())
+            write_http_status(&mut stream, "500 Internal Server Error", extra_headers).await
         }
     }
 }
@@ -5462,6 +5449,70 @@ pub(crate) mod tests {
             "incomplete upload must not be finalized"
         );
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// The peer sends a request that is refused and never reads the answer, which is larger than
+    /// the buffers.
+    #[tokio::test(start_paused = true)]
+    async fn unread_refusal_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+        let (mut server, mut client) = netstack::piped_pair(netstack::netcore::Config {
+            tcp_buffer_size: 16,
+            ..Default::default()
+        });
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        let done = Arc::new(tokio::sync::Notify::new());
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(done.clone()),
+        ));
+
+        for (port, request) in [
+            (40300, "not http\r\n\r\n"),
+            (40301, "GET / HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n"),
+            (
+                40302,
+                "PUT /v0/put/a.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 1\r\n\r\n",
+            ),
+        ] {
+            let mut conn = cli
+                .tcp_connect(SocketAddr::new(peer_a, port), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            conn.write_all(request.as_bytes()).await.unwrap();
+            assert!(
+                timeout(IDLE_TIMEOUT / 2, done.notified()).await.is_err(),
+                "the answer to {request:?} must still wait for the peer"
+            );
+            timeout(IDLE_TIMEOUT, done.notified())
+                .await
+                .unwrap_or_else(|_| panic!("the refusal of {request:?} must end"));
+            drop(conn);
+        }
     }
 
     #[tokio::test(start_paused = true)]
