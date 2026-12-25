@@ -117,6 +117,10 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
             ts_tls_util::connect_pinned(server_name(&server.hostname)?.to_owned(), *sha256, conn)
                 .await?
         }
+        TlsValidationConfig::InvalidPin => {
+            tracing::error!(%server.hostname, "refusing DERP server with malformed sha256-raw pin");
+            return Err(Error::InvalidParam);
+        }
     };
 
     Ok(Some((tls_conn, server, remote_addr, local_addr)))
@@ -587,5 +591,27 @@ mod tests {
 
         assert_eq!(got, Some("v4"));
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn dial_region_tls_rejects_malformed_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = ServerConnInfo {
+            hostname: "127.0.0.1".to_owned(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::from_str("sha256-raw:zz", "127.0.0.1"),
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        };
+        let (dial_res, _accept) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dial_region_tls([&srv]), listener.accept())
+        })
+        .await
+        .expect("malformed pin must fail promptly rather than starting a TLS handshake");
+        assert!(matches!(dial_res, Err(Error::InvalidParam)));
     }
 }
