@@ -7935,9 +7935,9 @@ pub(crate) mod tests {
             port: 80,
         };
         endpoints.change(listener, EndpointChange::Opened);
-        let (queue, mut sockets) = unbounded_channel();
+        let (queue, mut sockets) = crate::dataplane::overlay_queue();
         let (written, mut device) = unbounded_channel();
-        let (dataplane, down) = unbounded_channel();
+        let (dataplane, down) = crate::dataplane::overlay_queue();
         let packets = |ports: &[u16]| -> Vec<Vec<u8>> {
             let packet = |port| {
                 let mut packet = Vec::new();
@@ -7971,7 +7971,7 @@ pub(crate) mod tests {
             let mut batch = packets(ports);
             batch.extend([disco(81), disco(9)]);
             let batch = batch.into_iter().map(Into::into).collect();
-            dataplane.send(batch).unwrap();
+            dataplane.try_send(batch).unwrap();
         }
         drop(dataplane);
         let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
@@ -7983,22 +7983,17 @@ pub(crate) mod tests {
         )
         .await;
 
-        let all = async |from: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
-            let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
-            while let Some(batch) = from.recv().await {
-                let batch: Vec<ts_packet::PacketMut> = batch;
-                batches.push(batch.iter().map(|p| p.as_ref().to_vec()).collect());
-            }
-            batches
+        let bytes = |batch: Vec<ts_packet::PacketMut>| -> Vec<Vec<u8>> {
+            batch.iter().map(|p| p.as_ref().to_vec()).collect()
         };
-        assert_eq!(
-            all(&mut sockets).await,
-            [packets(&[80, 80]), packets(&[80])]
-        );
-        assert_eq!(
-            all(&mut device).await,
-            [packets(&[22, 443]), packets(&[8080])]
-        );
+        for expected in [packets(&[80, 80]), packets(&[80])] {
+            assert_eq!(bytes(sockets.recv().await.unwrap()), expected);
+        }
+        assert!(sockets.recv().await.is_none());
+        for expected in [packets(&[22, 443]), packets(&[8080])] {
+            assert_eq!(bytes(device.recv().await.unwrap()), expected);
+        }
+        assert!(device.recv().await.is_none());
     }
 
     /// A real kernel puts fragments together for a program of the host. For the port of a socket of
@@ -8008,7 +8003,7 @@ pub(crate) mod tests {
     #[ignore = "needs root"]
     async fn root_the_kernel_puts_no_packet_for_a_socket_together() {
         use netstack::netcore::{Endpoint, EndpointChange};
-        use tokio::{net::UdpSocket, sync::mpsc::unbounded_channel, time::timeout};
+        use tokio::{net::UdpSocket, time::timeout};
         use ts_test_util::sh;
 
         if !ts_test_util::in_new_netns(
@@ -8103,8 +8098,8 @@ pub(crate) mod tests {
             port: 80,
         };
         endpoints.change(socket, EndpointChange::Opened);
-        let (queue, _sockets) = unbounded_channel();
-        let (dataplane, down) = unbounded_channel();
+        let (queue, _sockets) = crate::dataplane::overlay_queue();
+        let (dataplane, down) = crate::dataplane::overlay_queue();
         let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
         let pump = tokio::spawn(super::down_pump(device, down, to_netstack, [0; 32].into()));
 
@@ -8116,7 +8111,7 @@ pub(crate) mod tests {
                 let parts = fragments((own, port).into(), &payload, whole);
                 assert_eq!(parts.len(), if whole { 1 } else { 3 });
                 let parts = parts.into_iter().map(Into::into).collect();
-                dataplane.send(parts).unwrap();
+                dataplane.send(parts).await.unwrap();
             }
             let mut buf = [0; 200];
             // The second datagram arrives, so the kernel is done with the first one.
@@ -8540,7 +8535,7 @@ pub(crate) mod tests {
                 },
             );
             let (up, _up_rx) = OverlayToDataplane::for_test(env.datapath_activity.clone());
-            let (_down_tx, down) = tokio::sync::mpsc::unbounded_channel();
+            let (_down_tx, down) = crate::dataplane::overlay_queue();
             let (dns_health_tx, dns_health_rx) = watch::channel(None);
             let (router_health_tx, router_health_rx) = watch::channel(None);
             let actor = TunActor::spawn((
@@ -8552,7 +8547,7 @@ pub(crate) mod tests {
                 router_health_tx,
                 crate::tun_endpoints::ToNetstack {
                     endpoints: Default::default(),
-                    queue: tokio::sync::mpsc::unbounded_channel().0,
+                    queue: crate::dataplane::overlay_queue().0,
                 },
                 None,
             ));
@@ -8628,7 +8623,7 @@ pub(crate) mod tests {
                 port: 80,
             };
             endpoints.change(listener, EndpointChange::Opened);
-            let (queue, _sockets) = tokio::sync::mpsc::unbounded_channel();
+            let (queue, _sockets) = crate::dataplane::overlay_queue();
             let pump = ToNetstack {
                 endpoints: endpoints.clone(),
                 queue: queue.clone(),

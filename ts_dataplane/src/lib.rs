@@ -19,6 +19,8 @@ use ts_underlay_router as ur;
 pub mod async_tokio;
 #[cfg(feature = "async_tokio")]
 pub mod drop_oldest;
+#[cfg(feature = "async_tokio")]
+pub mod packet_queue;
 
 mod flowtrack;
 mod peerapi_only;
@@ -3231,7 +3233,7 @@ mod tests {
     /// An ACL that admits everything, the shape a permissive "allow the whole tailnet" policy has.
     /// Under it, a DROP can only have come from a rule the filter applies *ahead* of the ACL — which
     /// is exactly what makes it the right control for the fragment classification's negative cases.
-    struct AllowAll;
+    pub(super) struct AllowAll;
     impl ts_packetfilter::Filter for AllowAll {
         fn match_for(
             &self,
@@ -5060,7 +5062,7 @@ mod tests {
     /// A minimal IPv4/UDP datagram from `src` to `dst`. The control for the outbound TSMP refusal:
     /// same source, same destination, same batch as the forged advertisement — only the protocol
     /// byte differs.
-    fn v4_udp_packet(
+    pub(super) fn v4_udp_packet(
         src: std::net::SocketAddr,
         dst: std::net::SocketAddr,
         payload: &[u8],
@@ -6771,7 +6773,7 @@ mod tests {
 
     /// Two hybrid dataplanes with one peer each way: routed to [`DIRECT`], with [`DERP`] as the
     /// peer's DERP route, and A routing B's address to the peer.
-    fn mirrored_pair(hybrid: bool) -> (DataPlane, DataPlane, std::net::IpAddr) {
+    pub(super) fn mirrored_pair(hybrid: bool) -> (DataPlane, DataPlane, std::net::IpAddr) {
         let a_addr = std::net::IpAddr::from([192, 0, 2, 1]);
         let b_addr = std::net::IpAddr::from([192, 0, 2, 2]);
         let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());

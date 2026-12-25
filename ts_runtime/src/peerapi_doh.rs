@@ -2382,7 +2382,7 @@ mod tests {
         };
         let to_netstack = crate::tun_endpoints::ToNetstack {
             endpoints: Default::default(),
-            queue: tokio::sync::mpsc::unbounded_channel().0,
+            queue: crate::dataplane::overlay_queue().0,
         };
         let (guard, actor, env) =
             crate::peerapi::tests::spawn_tun(&config, Some(peerapi), to_netstack);

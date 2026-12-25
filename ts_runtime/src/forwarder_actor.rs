@@ -694,10 +694,10 @@ mod tests {
         let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
             crate::dataplane::DatapathActivity::new(),
         );
-        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (down_tx, down_rx) = crate::dataplane::overlay_queue();
         let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
         down_tx
-            .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
+            .try_send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
             .unwrap();
 
         let limit = std::time::Duration::from_secs(10);
@@ -739,10 +739,10 @@ mod tests {
         let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
             crate::dataplane::DatapathActivity::new(),
         );
-        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (down_tx, down_rx) = crate::dataplane::overlay_queue();
         let forwarder = ForwarderActor::spawn((env, Default::default(), Some(1), up, down_rx));
         down_tx
-            .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
+            .try_send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
             .unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
             .await
@@ -758,7 +758,7 @@ mod tests {
     struct SmallForwarder {
         dataplane: kameo::actor::ActorRef<crate::dataplane::DataplaneActor>,
         forwarder: kameo::actor::ActorRef<ForwarderActor>,
-        down: tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>,
+        down: ts_dataplane::packet_queue::Sender<Vec<ts_packet::PacketMut>>,
         up: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
         backend: tokio::net::TcpListener,
         _shutdown: tokio::sync::watch::Sender<bool>,
@@ -783,7 +783,7 @@ mod tests {
             let (replies, up) = crate::dataplane::OverlayToDataplane::for_test(
                 crate::dataplane::DatapathActivity::new(),
             );
-            let (down, down_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (down, down_rx) = crate::dataplane::overlay_queue();
             let memory = Some(9 * (512 << 10));
             let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
             let args = (env, Default::default(), memory, replies, down_rx);
@@ -818,7 +818,7 @@ mod tests {
             };
             let src: core::net::Ipv6Addr = src.parse().unwrap();
             let syn = ts_packet::PacketMut::from(ipv6_syn_from(src, to));
-            self.down.send(vec![syn]).unwrap();
+            self.down.try_send(vec![syn]).unwrap();
             loop {
                 let limit = std::time::Duration::from_secs(10);
                 let answer = tokio::time::timeout(limit, self.up.recv()).await;
@@ -924,13 +924,13 @@ mod tests {
         up.try_send(vec![ts_packet::PacketMut::from(vec![0xaa; 20])])
             .expect("filler occupies the bounded slot");
 
-        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (down_tx, down_rx) = crate::dataplane::overlay_queue();
         let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
 
         // Feed a burst of IPv6 packets into the forwarder ingress pump while the dataplane is full.
         for _ in 0..16 {
             down_tx
-                .send(vec![ts_packet::PacketMut::from(v6_syn.clone())])
+                .try_send(vec![ts_packet::PacketMut::from(v6_syn.clone())])
                 .expect("forwarder ingress open");
         }
 
@@ -944,7 +944,7 @@ mod tests {
         // Closing the dataplane input is handled separately from full and does not stall or panic.
         drop(rx);
         down_tx
-            .send(vec![ts_packet::PacketMut::from(v6_syn)])
+            .try_send(vec![ts_packet::PacketMut::from(v6_syn)])
             .expect("forwarder ingress still open");
         tokio::time::timeout(std::time::Duration::from_secs(5), forwarder.ask(GetChannel))
             .await

@@ -43,7 +43,7 @@ use crate::{
     Env, Error,
     control_runner::LinkState,
     dataplane::{
-        DatapathActivity, DataplaneActor, InstallCookieReplySink, NewUnderlayTransport,
+        DatapathActivity, DataplaneActor, InstallCookieReplySink, Intake, NewUnderlayTransport,
         PeerActivity, UnderlayFromDataplane, UnderlayToDataplane,
     },
     latest,
@@ -51,6 +51,8 @@ use crate::{
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
 
+#[cfg(test)]
+mod receive_tests;
 mod relay_client;
 mod relay_server;
 pub use relay_client::StartRelayClient;
@@ -926,6 +928,8 @@ impl PeerLookup<DiscoPublicKey, PeerId> for DiscoPeerLookup {
 ///
 /// A send that finds no trusted path ([`ts_magicsock::Error::NoPath`]) drops its packets and
 /// raises `path_lost`, so the route updater moves the peer back to DERP at once.
+///
+/// While the dataplane has no room, this does not receive, and it goes on sending ([`Intake`]).
 async fn run_direct(
     transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error> + Sync,
     mut from_dataplane: UnderlayFromDataplane,
@@ -943,16 +947,21 @@ async fn run_direct(
     } else {
         usize::MAX
     };
+    let mut intake = Intake::new(to_dataplane);
     while !*shutdown.borrow() {
         tokio::select! {
             _ = shutdown.changed() => break,
 
-            from_direct = transport.recv_with_path() => {
+            from_direct = intake.read(transport.recv_with_path()) => {
+                let Some(from_direct) = from_direct else {
+                    tracing::error!("underlay receive channel closed");
+                    return;
+                };
                 for ret in from_direct.batch_iter() {
                     match ret {
                         Ok(((peer_id, path), pkts)) => {
                             let pkts = pkts.into_iter().collect::<Vec<_>>();
-                            if !handoff_received(&to_dataplane, (peer_id, path), pkts, handoff_limit)
+                            if !handoff_received(&mut intake, (peer_id, path), pkts, handoff_limit)
                                 .await
                             {
                                 tracing::error!("underlay receive channel closed");
@@ -1173,21 +1182,21 @@ fn receive_batching_enabled() -> bool {
 }
 
 /// Split only downstream work; the kernel/pump batch and its owned buffers stay intact.
-/// No detached tasks or new queue: per-peer order and channel failure semantics are unchanged.
+/// Per-peer order and channel failure semantics are unchanged.
 async fn handoff_received(
-    to_dataplane: &UnderlayToDataplane,
+    intake: &mut Intake,
     (peer_id, path): (PeerId, Option<ts_transport::Path>),
     packets: Vec<ts_packet::PacketMut>,
     limit: usize,
 ) -> bool {
     debug_assert!(limit > 0);
     if packets.len() <= limit {
-        return to_dataplane.send_with_path(peer_id, path, packets).is_ok();
+        return intake.push((peer_id, path, packets));
     }
     let mut packets = packets.into_iter();
     loop {
         let chunk = packets.by_ref().take(limit).collect();
-        if to_dataplane.send_with_path(peer_id, path, chunk).is_err() {
+        if !intake.push((peer_id, path, chunk)) {
             return false;
         }
         if packets.len() == 0 {
@@ -2956,9 +2965,7 @@ mod tests {
 
         let (_id, _from_dataplane, to_dataplane) =
             stack.dataplane.ask(NewUnderlayTransport).await.unwrap();
-        to_dataplane
-            .send_with_path(PeerId(1), Some(path), vec![init; 200])
-            .unwrap();
+        assert!(Intake::new(to_dataplane).push((PeerId(1), Some(path), vec![init; 200])));
 
         let mut buf = [0u8; 256];
         let (n, _) = tokio::time::timeout(Duration::from_secs(5), source.recv_from(&mut buf))
@@ -3109,11 +3116,14 @@ mod tests {
             for count in [0, 1, 4, 5, 16, 64, 65] {
                 let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
                 let producer = tokio::spawn(async move {
+                    let mut tx = Intake::new(tx);
                     for peer in [PeerId(1), PeerId(2)] {
                         let packets = (0..count)
                             .map(|n| ts_packet::PacketMut::from(vec![n as u8]))
                             .collect();
-                        assert!(handoff_received(&tx, (peer, Some(path)), packets, limit).await);
+                        assert!(
+                            handoff_received(&mut tx, (peer, Some(path)), packets, limit).await
+                        );
                     }
                 });
                 for peer in [PeerId(1), PeerId(2)] {
@@ -3141,7 +3151,7 @@ mod tests {
         let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
         let producer = tokio::spawn(async move {
             handoff_received(
-                &tx,
+                &mut Intake::new(tx),
                 (PeerId(1), None),
                 (0..16)
                     .map(|n| ts_packet::PacketMut::from(vec![n]))
@@ -3162,7 +3172,11 @@ mod tests {
     }
 
     /// Build a minimal netmap peer with the given disco and node keys.
-    fn node_with_keys(disco: DiscoPublicKey, node_key: NodePublicKey, stable: &str) -> Node {
+    pub(super) fn node_with_keys(
+        disco: DiscoPublicKey,
+        node_key: NodePublicKey,
+        stable: &str,
+    ) -> Node {
         Node {
             id: 1,
             stable_id: StableNodeId(stable.to_string()),

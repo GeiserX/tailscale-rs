@@ -8,12 +8,13 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinSet};
 use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{
     AdvertisementTarget, DiscoAdvertisementState,
-    async_tokio::{LearnedDiscoKey, ReceivedFromPeer, UnderlaySender},
+    async_tokio::{LearnedDiscoKey, UnderlaySender},
     drop_oldest::{self, Stamp},
+    packet_queue,
 };
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
@@ -181,13 +182,19 @@ impl OverlayToDataplane {
 }
 
 /// Queue for packets entering the overlay from the dataplane.
-pub type OverlayFromDataplane = mpsc::UnboundedReceiver<Vec<PacketMut>>;
+pub type OverlayFromDataplane = packet_queue::Receiver<Vec<PacketMut>>;
+
+/// A queue as the one from the dataplane to an overlay transport, with the same limit.
+#[cfg(any(test, feature = "tun"))]
+pub(crate) fn overlay_queue() -> (packet_queue::Sender<Vec<PacketMut>>, OverlayFromDataplane) {
+    packet_queue::channel(ts_dataplane::async_tokio::OVERLAY_OUTPUT_BYTES)
+}
 
 /// Which peers have had WireGuard traffic lately — the input to Go magicsock's per-endpoint
 /// `lastSendExt`, which `endpoint.send` stamps for every packet WireGuard hands it.
 ///
 /// Recorded where every underlay crosses the dataplane: [`UnderlayFromDataplane::recv`] for
-/// packets leaving towards a peer and [`UnderlayToDataplane::send`] for packets arriving from one,
+/// packets leaving towards a peer and [`Intake::push`] for packets arriving from one,
 /// over DERP or a direct path alike. Upstream only stamps sends, but wireguard-go answers received
 /// data with data or a keepalive of its own, so in Go received data keeps a session active too.
 /// This tree's tunnel does not always answer, so received data is counted directly.
@@ -328,30 +335,17 @@ pub struct UnderlayToDataplane {
 }
 
 impl UnderlayToDataplane {
-    /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. As with
-    /// [`OverlayToDataplane::send_async`], nothing is noted when the dataplane has gone away.
-    ///
-    /// For a transport that authenticates the peer, as DERP does. Any other gives the path
-    /// ([`send_with_path`](Self::send_with_path)).
+    /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. What there is
+    /// no room for is dropped, so what reads a network connection uses an [`Intake`].
+    #[cfg(test)]
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
-    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
-        self.send_with_path(peer, None, packets)
-    }
-
-    /// [`send`](Self::send), with the way the packets came if the transport does not authenticate
-    /// the peer.
-    pub fn send_with_path(
-        &self,
-        peer: PeerId,
-        path: Option<Path>,
-        packets: Vec<PacketMut>,
-    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+    ) -> Result<(), mpsc::error::SendError<ts_dataplane::async_tokio::ReceivedFromPeer>> {
         if !self.tx.is_closed() {
             self.activity.note(peer, &packets);
         }
-        self.tx.send_with_path(peer, path, packets)
+        self.tx.send((peer, packets))
     }
 
     /// Whether the dataplane end has gone away.
@@ -363,10 +357,122 @@ impl UnderlayToDataplane {
     #[cfg(test)]
     pub(crate) fn for_test(
         activity: PeerActivity,
-    ) -> (Self, mpsc::UnboundedReceiver<ReceivedFromPeer>) {
+    ) -> (
+        Self,
+        packet_queue::Receiver<ts_dataplane::async_tokio::ReceivedFromPeer>,
+    ) {
         let (tx, rx) = UnderlaySender::for_test();
         (Self { tx, activity }, rx)
     }
+}
+
+/// Packets that a transport read, all from one peer. A transport that authenticates the peer, as DERP
+/// does, gives no path.
+pub(crate) type Read = (PeerId, Option<Path>, Vec<PacketMut>);
+
+/// Gives the packets that one network connection receives to the dataplane, in order.
+///
+/// While the dataplane has no room, the connection is not read further ([`read`](Self::read)).
+/// The kernel or the DERP server then holds what comes, as when Go's reader waits for wireguard-go
+/// (`runDerpReader`, `wgengine/magicsock/derp.go:629-639`). What the connection sends can go on.
+///
+/// A task of its own waits for the room. The transports get it in turn, and a loop that is stuck in a
+/// write to a dead connection would keep the others from it. Dropping this ends the task.
+pub(crate) struct Intake {
+    to_dataplane: UnderlayToDataplane,
+    /// Waits for room for the first packets that did not fit.
+    waiting: JoinSet<bool>,
+    /// What the connection had read already when they did not fit.
+    behind: Vec<Read>,
+}
+
+impl Intake {
+    pub(crate) fn new(to_dataplane: UnderlayToDataplane) -> Self {
+        Self {
+            to_dataplane,
+            waiting: JoinSet::new(),
+            behind: vec![],
+        }
+    }
+
+    /// Whether packets wait for room.
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Hand over what was read. What does not fit waits. Returns whether the dataplane is there.
+    pub(crate) fn push(&mut self, (peer, path, packets): Read) -> bool {
+        // As with `OverlayToDataplane::send_async`, nothing is noted when the dataplane has gone away.
+        // This comes first: the packets wake the dataplane, which then notes what it sends.
+        if !self.to_dataplane.is_closed() {
+            self.to_dataplane.activity.note(peer, &packets);
+        }
+        if self.is_waiting() {
+            self.behind.push((peer, path, packets));
+        } else {
+            match self.to_dataplane.tx.send_what_fits(peer, path, packets) {
+                Ok(rest) if rest.is_empty() => {}
+                Ok(rest) => self.wait(vec![(peer, path, rest)]),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn wait(&mut self, reads: Vec<Read>) {
+        let to_dataplane = self.to_dataplane.tx.clone();
+        self.waiting.spawn(async move {
+            for (peer, path, packets) in reads {
+                let sent = to_dataplane.send_when_room(peer, path, packets);
+                if sent.await.is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// Wait until the dataplane has taken what was read before, then `read`. Returns `None` if the
+    /// dataplane has gone away. As cancel-safe as `read`.
+    ///
+    /// Both are one branch of the `select!` of a transport. `select!` starts at a random branch, so
+    /// a branch of its own for the wait would give the branch after it more turns, and the connection
+    /// would send more often before it receives.
+    pub(crate) async fn read<T>(&mut self, read: impl Future<Output = T>) -> Option<T> {
+        if self.is_waiting() && !self.room().await {
+            return None;
+        }
+        Some(read.await)
+    }
+
+    /// Wait until the dataplane has taken what [`push`](Self::push) left. Returns whether it is still
+    /// there. Never ends while nothing waits. Cancel-safe.
+    pub(crate) async fn room(&mut self) -> bool {
+        loop {
+            match self.waiting.join_next().await {
+                Some(Ok(true)) if !self.behind.is_empty() => {
+                    let behind = std::mem::take(&mut self.behind);
+                    self.wait(behind);
+                }
+                Some(open) => return open.unwrap_or(false),
+                None => std::future::pending().await,
+            }
+        }
+    }
+}
+
+/// The two ends of an underlay transport of a dataplane without its actor.
+#[cfg(test)]
+pub(crate) fn underlay_for_test(
+    rx: ts_dataplane::async_tokio::DataplaneFromUnderlay,
+    tx: UnderlaySender,
+) -> (UnderlayFromDataplane, UnderlayToDataplane) {
+    let activity = PeerActivity::default();
+    let up = UnderlayFromDataplane {
+        rx: UnderlayQueue::Unbounded(rx),
+        activity: activity.clone(),
+    };
+    (up, UnderlayToDataplane { tx, activity })
 }
 
 /// Queue for packets entering an underlay from the dataplane, noting per-peer traffic as each
@@ -3419,5 +3525,79 @@ mod tests {
             let reply = pair.a.recv(init);
             assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod intake_tests {
+    use super::*;
+
+    /// A packet that takes half of the room, with a number.
+    fn half(n: u8) -> Vec<PacketMut> {
+        vec![PacketMut::from(vec![
+            n;
+            ts_dataplane::async_tokio::UNDERLAY_INPUT_BYTES
+                / 2
+        ])]
+    }
+
+    /// A connection whose loop does not run, because it is stuck in a write, does not keep the room
+    /// that its packets were promised from the others. Nobody polls an `Intake` here.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_connection_does_not_hold_up_the_others() {
+        let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let (mut stuck, mut other) = (Intake::new(tx.clone()), Intake::new(tx));
+        let peers = [PeerId(1), PeerId(2)];
+        for n in 0..4 {
+            assert!(stuck.push((peers[0], None, half(n))));
+        }
+        assert!(stuck.is_waiting());
+        assert!(other.push((peers[1], None, half(0))));
+        assert!(other.is_waiting());
+        // Both stand in line before there is room.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+        let mut got = vec![];
+        for _ in 0..4 {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv());
+            let (peer, _, packets) = next.await.expect("room for the next").unwrap();
+            got.push((peer, packets[0][0]));
+        }
+        assert_eq!(got[..3], [(peers[0], 0), (peers[0], 1), (peers[0], 2)]);
+        assert_eq!(
+            got[3],
+            (peers[1], 0),
+            "the other one waited behind one packet"
+        );
+        assert!(other.room().await);
+        // What the stuck one had read after that goes when its loop runs again.
+        assert!(rx.try_recv().is_err());
+        tokio::spawn(async move { assert!(stuck.room().await) });
+        assert_eq!(rx.recv().await.unwrap().2, half(3));
+    }
+
+    /// What waits ends with the connection, and a dataplane that goes away ends what waits.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_packets_end_with_the_connection_or_the_dataplane() {
+        let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let mut intake = Intake::new(tx);
+        for n in 0..3 {
+            assert!(intake.push((PeerId(1), None, half(n))));
+        }
+        drop(intake);
+        for n in 0..2 {
+            assert_eq!(rx.recv().await.unwrap().2, half(n));
+        }
+        assert!(rx.recv().await.is_none());
+
+        let (tx, rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let mut intake = Intake::new(tx);
+        for n in 0..3 {
+            assert!(intake.push((PeerId(1), None, half(n))));
+        }
+        drop(rx);
+        assert!(!intake.room().await);
+        assert!(!intake.is_waiting());
+        assert!(!intake.push((PeerId(1), None, half(0))));
     }
 }

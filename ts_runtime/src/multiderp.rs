@@ -37,7 +37,9 @@ use ts_transport::{PeerId, UnderlayTransport, UnderlayTransportId};
 
 use crate::{
     Env, Error,
-    dataplane::{DataplaneActor, NewDerpTransport, UnderlayFromDataplane, UnderlayToDataplane},
+    dataplane::{
+        DataplaneActor, Intake, NewDerpTransport, UnderlayFromDataplane, UnderlayToDataplane,
+    },
     derp_latency::DerpLatencyMeasurement,
     peer_tracker::{PeerDb, PeerState},
 };
@@ -1485,6 +1487,7 @@ where
         let mut write_turn = WriteTurn::Data;
         let mut pending_replies = ReplyQueue::default();
 
+        let mut intake = Intake::new(to_dataplane.clone());
         let mut rebind_ping: Option<AbortOnDrop<Result<(), ts_derp::Error>>> = None;
         let mut rebind_ping_needed = false;
 
@@ -1512,7 +1515,14 @@ where
                 && allow_write(WriteTurn::Data, write_turn, has_reply, has_disco, has_data);
 
             tokio::select! {
-                event = client.recv_event() => {
+                // While the dataplane has no room this reads nothing, so the server and its TCP
+                // connection hold what comes, control frames included, as in Go
+                // (wgengine/magicsock/derp.go:629-639). Everything else here goes on.
+                event = intake.read(client.recv_event()) => {
+                    let Some(event) = event else {
+                        tracing::error!(parent: &span, "underlay receive channel closed");
+                        break;
+                    };
                     match event? {
                         ts_derp::RecvEvent::PeerGone { peer, reason } => {
                             // Go v1.106.0 wgengine/magicsock/derp.go:652-666: log according to
@@ -1599,10 +1609,10 @@ where
 
                             tracing::trace!(parent: &span, %peer_id, len = data.len(), "packet from derp server");
 
-                            let Ok(()) = to_dataplane.send((peer_id, data)) else {
+                            if !intake.push((peer_id, None, data)) {
                                 tracing::error!(parent: &span, "underlay receive channel closed");
                                 break;
-                            };
+                            }
                         }
                     }
                 },
@@ -4236,6 +4246,157 @@ mod tests {
             tokio::time::sleep(span).await;
             std::iter::from_fn(|| self.dials.try_recv().ok()).collect()
         }
+    }
+
+    /// A server that always has another frame of 512 KiB for us, up to 100, and says when a session
+    /// ends.
+    struct FloodSession {
+        frames: Arc<std::sync::atomic::AtomicUsize>,
+        from: NodePublicKey,
+        chatty: ChattySession,
+    }
+
+    const FLOOD_FRAME: usize = 512 * 1024;
+
+    impl UnderlayTransport for FloodSession {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            self.chatty.send(packet_batch).await
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            self.chatty.recv().await
+        }
+    }
+
+    impl DerpSession for FloodSession {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn send_one(&self, to: NodePublicKey, msg: &[u8]) -> Result<(), ts_derp::Error> {
+            self.chatty.send_one(to, msg).await
+        }
+
+        async fn send_pong(&self, _: [u8; 8]) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            let n = self
+                .frames
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= 100 {
+                std::future::pending::<()>().await;
+            }
+            let mut frame = vec![4u8; FLOOD_FRAME];
+            frame[8..16].copy_from_slice(&n.to_be_bytes());
+            Ok(ts_derp::RecvEvent::Packet(self.from, frame.into()))
+        }
+    }
+
+    /// While the dataplane takes nothing, a connection reads no frames past the limit, so its server
+    /// has to wait. It goes on sending packets and disco frames, and it can be closed. All that it
+    /// read arrives in order when the dataplane is back, and then it reads on. What waited holds
+    /// nothing once the connection is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_derp_connection_waits_for_the_dataplane_and_still_sends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, mut received) = UnderlayToDataplane::for_test(activity);
+        let (_home, mut home_rx) = watch::channel(true);
+        let (rebind, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_link, mut link_rx) = watch::channel(Link::UP);
+        let (disco, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let (closed, mut closes) = mpsc::unbounded_channel();
+        let from = NodeKeyPair::new().public;
+        let mut peer_db = PeerDb::default();
+        let peer = peer_db.upsert(&relay_peer(from));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let read = frames.clone();
+        let task = tokio::spawn(async move {
+            run_derp_once_with(
+                region_id(7),
+                &down,
+                &mut up,
+                &mut home_rx,
+                &mut disco_rx,
+                &mut rebind_rx,
+                &mut link_rx,
+                &mut false,
+                &mut Redial::default(),
+                &RwLock::new(Some(Arc::new(peer_db))),
+                &RwLock::new(None),
+                &RwLock::new(HashMap::new()),
+                &AtomicBool::new(false),
+                || {
+                    let session = FloodSession {
+                        frames: frames.clone(),
+                        from,
+                        chatty: ChattySession {
+                            lost: false,
+                            send: Duration::ZERO,
+                            sent: sent_tx.clone(),
+                            closed: closed.clone(),
+                        },
+                    };
+                    async move { Ok(session) }
+                },
+            )
+            .await
+        });
+        let settle = async || tokio::time::sleep(Duration::from_secs(1)).await;
+        let fits = ts_dataplane::async_tokio::UNDERLAY_INPUT_BYTES / FLOOD_FRAME;
+
+        settle().await;
+        assert_eq!(read.load(Ordering::SeqCst), fits + 1);
+        for n in 0..3 {
+            let packet = PacketMut::from(&[n][..]);
+            route.send((peer, vec![packet])).unwrap();
+            disco.send((from, vec![vec![n]])).unwrap();
+            settle().await;
+            let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.contains(&Sent::Packet(n)) && sent.contains(&Sent::Disco(n)));
+        }
+        assert_eq!(read.load(Ordering::SeqCst), fits + 1);
+
+        for expected in 0..5 * fits {
+            let (from, _, packets) = received.recv().await.unwrap();
+            let n = usize::from_be_bytes(packets[0][8..16].try_into().unwrap());
+            assert_eq!((from, packets.len(), n), (peer, 1, expected));
+        }
+        settle().await;
+        assert_eq!(read.load(Ordering::SeqCst), 6 * fits + 1);
+
+        // The network is gone from under the connection, which waits: it closes and a new one reads.
+        assert!(closes.try_recv().is_err());
+        rebind.send_replace(RebindSignal::now(Some(vec!["192.0.2.1".parse().unwrap()])));
+        settle().await;
+        assert!(closes.try_recv().is_ok());
+
+        task.abort();
+        let mut left = 0;
+        while received.recv().await.is_some() {
+            left += 1;
+        }
+        assert_eq!(left, fits);
     }
 
     fn redial_region(dial: Dial) -> RedialRegion {

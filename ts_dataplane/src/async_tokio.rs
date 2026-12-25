@@ -6,7 +6,7 @@ use std::{
     net::IpAddr,
     ops::DerefMut,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -17,11 +17,27 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{EventResult, InboundResult, OutboundResult, drop_oldest};
+use crate::{EventResult, InboundResult, OutboundResult, drop_oldest, packet_queue};
 
 /// Depth of the bounded overlay-to-dataplane input queue: one queued batch, matching Go's
 /// single-slot injection queue (`net/tstun/wrap.go:313`).
 pub const BOUNDED_OVERLAY_INPUT_CAPACITY: usize = 1;
+
+/// The most memory, in bytes, that packets from the underlay transports hold while they wait for the
+/// data plane. All transports share it.
+///
+/// The data plane waits for no consumer, so this holds only what arrives while it is busy: about 2800
+/// packets of 1500 bytes. Go counts slots here, 1024 of them (`DefaultQueueInboundSize`, wireguard-go
+/// `device/queueconstants_default.go:15`). What does not fit waits in the kernel's socket buffer or at
+/// the DERP server.
+pub const UNDERLAY_INPUT_BYTES: usize = 4 << 20;
+
+/// The most memory, in bytes, that decrypted packets hold while one overlay transport does not take
+/// them. Every transport has its own share.
+///
+/// Go has no queue here: a slow TUN device makes its reader of the socket wait, and the kernel holds
+/// up to `socketBufferSize` = 7 MiB (`wgengine/magicsock/magicsock.go:90`). This is no less than that.
+pub const OVERLAY_OUTPUT_BYTES: usize = 8 << 20;
 
 /// Queue for packets leaving the data plane "up" into an overlay transport.
 pub type DataplaneToOverlay = mpsc::UnboundedSender<Vec<PacketMut>>;
@@ -30,7 +46,10 @@ pub type DataplaneToOverlay = mpsc::UnboundedSender<Vec<PacketMut>>;
 pub type BoundedDataplaneToOverlay = mpsc::Sender<Vec<PacketMut>>;
 
 /// Queue for packets entering the data plane "down" from an overlay transport.
-pub type DataplaneFromOverlay = mpsc::UnboundedReceiver<Vec<PacketMut>>;
+///
+/// It holds at most [`OVERLAY_OUTPUT_BYTES`]. The data plane does not wait for the reader. It drops
+/// what does not fit, because the other transports, the handshakes and the timers need it too.
+pub type DataplaneFromOverlay = packet_queue::Receiver<Vec<PacketMut>>;
 
 /// Queue for packets leaving the data plane "down" into an underlay transport.
 pub type DataplaneToUnderlay = mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>;
@@ -149,15 +168,22 @@ pub type ReceivedFromPeer = (PeerId, Path, Vec<PacketMut>);
 /// A function that takes the disco keys that peers advertise ([`DataPlane::install_disco_key_hook`]).
 pub type DiscoKeyHook = Arc<dyn Fn(LearnedDiscoKey) + Send + Sync>;
 
-/// The queue for packets that one underlay transport received.
+/// The queue for packets that one underlay transport received. All transports share its room
+/// ([`UNDERLAY_INPUT_BYTES`]).
+///
+/// A transport that reads a network connection uses [`send_when_room`](Self::send_when_room) and
+/// reads on when it returns. Then the kernel or the DERP server holds what does not fit, as in Go.
 #[derive(Debug, Clone)]
 pub struct UnderlaySender {
-    tx: mpsc::UnboundedSender<ReceivedFromPeer>,
+    tx: packet_queue::Sender<ReceivedFromPeer>,
     transport: UnderlayTransportId,
 }
 
 impl UnderlaySender {
     /// Queue packets from `peer`. The transport itself authenticates the peer, as DERP does.
+    ///
+    /// This does not wait: it drops the packets that there is no room for, and counts them in the
+    /// metric `dataplane_underlay_queue_full_dropped_packets`.
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
@@ -166,7 +192,7 @@ impl UnderlaySender {
     }
 
     /// Queue packets from `peer` that took `path`. `None` is for a transport that authenticates the
-    /// peer itself ([`Self::send`]).
+    /// peer itself ([`Self::send`]). This does not wait, as [`Self::send`].
     pub fn send_with_path(
         &self,
         peer: PeerId,
@@ -174,7 +200,40 @@ impl UnderlaySender {
         packets: Vec<PacketMut>,
     ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
         let path = path.unwrap_or(Path::Authenticated(self.transport));
-        self.tx.send((peer, path, packets))
+        let dropped = self.tx.try_send((peer, path, packets))?;
+        if dropped > 0 {
+            metric_underlay_queue_full_dropped().add(dropped as i64);
+            tracing::trace!(%peer, dropped, "data plane input full, dropped packets");
+        }
+        Ok(())
+    }
+
+    /// Queue the packets from `peer` that there is room for now, and return the others, to give to
+    /// [`send_when_room`](Self::send_when_room). Does not wait. Fails if the data plane has gone away.
+    pub fn send_what_fits(
+        &self,
+        peer: PeerId,
+        path: Option<Path>,
+        packets: Vec<PacketMut>,
+    ) -> Result<Vec<PacketMut>, mpsc::error::SendError<ReceivedFromPeer>> {
+        let path = path.unwrap_or(Path::Authenticated(self.transport));
+        let rest = self.tx.send_what_fits((peer, path, packets))?;
+        Ok(rest.map_or_else(Vec::new, |(_, _, rest)| rest))
+    }
+
+    /// Queue packets from `peer` that took `path`, and wait while there is no room for them. Senders
+    /// that wait take turns. Fails if the data plane has gone away, also while this waits.
+    ///
+    /// Poll the future until it is ready, and hold no lock that the data plane needs meanwhile: the
+    /// other transports wait behind this one. If it is dropped before, the packets can be lost.
+    pub async fn send_when_room(
+        &self,
+        peer: PeerId,
+        path: Option<Path>,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+        let path = path.unwrap_or(Path::Authenticated(self.transport));
+        self.tx.send((peer, path, packets)).await
     }
 
     /// Whether the data plane has gone away.
@@ -184,11 +243,27 @@ impl UnderlaySender {
 
     /// A sender with its receiver, for a test of what sends.
     #[doc(hidden)]
-    pub fn for_test() -> (Self, mpsc::UnboundedReceiver<ReceivedFromPeer>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn for_test() -> (Self, packet_queue::Receiver<ReceivedFromPeer>) {
+        let (tx, rx) = packet_queue::channel(UNDERLAY_INPUT_BYTES);
         let transport = UnderlayTransportId(0);
         (Self { tx, transport }, rx)
     }
+}
+
+/// Packets from underlay transports that [`UnderlaySender::send`] dropped because there was no room.
+fn metric_underlay_queue_full_dropped() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| {
+        ts_metrics::Metric::new_counter("dataplane_underlay_queue_full_dropped_packets")
+    })
+}
+
+/// Decrypted packets dropped because their overlay transport did not take the ones before them.
+fn metric_overlay_queue_full_dropped() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| {
+        ts_metrics::Metric::new_counter("dataplane_overlay_queue_full_dropped_packets")
+    })
 }
 
 /// Transforms packets to make tailscale happen.
@@ -198,7 +273,7 @@ pub struct DataPlane {
 
     transports_changed: tokio::sync::Notify,
 
-    underlay_down: mpsc::UnboundedSender<ReceivedFromPeer>,
+    underlay_down: packet_queue::Sender<ReceivedFromPeer>,
     overlay_up: DataplaneToOverlay,
     bounded_overlay_up: BoundedDataplaneToOverlay,
 
@@ -244,7 +319,7 @@ struct CoreState {
     sync: crate::DataPlane,
 
     /// Queues to write packets to overlay transports.
-    overlay_transports: HashMap<OverlayTransportId, DataplaneToOverlay>,
+    overlay_transports: HashMap<OverlayTransportId, packet_queue::Sender<Vec<PacketMut>>>,
     /// Queues to write packets to underlay transports.
     underlay_transports: HashMap<UnderlayTransportId, UnderlayQueue>,
 
@@ -261,11 +336,11 @@ struct CoreState {
 /// State that must be held during async polling.
 struct PollState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
-    from_overlay: DataplaneFromOverlay,
+    from_overlay: mpsc::UnboundedReceiver<Vec<PacketMut>>,
     /// Bounded queue for packets entering the data plane from runtime overlay transports.
     from_overlay_bounded: mpsc::Receiver<Vec<PacketMut>>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
-    from_underlay: mpsc::UnboundedReceiver<ReceivedFromPeer>,
+    from_underlay: packet_queue::Receiver<ReceivedFromPeer>,
 }
 
 impl DataPlane {
@@ -277,7 +352,10 @@ impl DataPlane {
         let (overlay_up, overlay_down) = mpsc::unbounded_channel();
         let (bounded_overlay_up, bounded_overlay_down) =
             mpsc::channel(BOUNDED_OVERLAY_INPUT_CAPACITY);
-        let (underlay_down, underlay_up) = mpsc::unbounded_channel();
+        let (underlay_down, underlay_up) = packet_queue::channel(UNDERLAY_INPUT_BYTES);
+        // Register before the first packet so zero is visible and drops never lock the registry.
+        metric_underlay_queue_full_dropped();
+        metric_overlay_queue_full_dropped();
 
         let mut sync = crate::DataPlane::new(my_key);
         let tsmp_waiters: Arc<TsmpWaiterMap> = Default::default();
@@ -409,7 +487,7 @@ impl DataPlane {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = packet_queue::channel(OVERLAY_OUTPUT_BYTES);
 
         {
             let mut rest = self.core_state.lock().await;
@@ -809,9 +887,18 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len());
             // As in `write_to_underlay`: a transport whose receiver is gone (its task ended, e.g. a
-            // netstack at shutdown) loses only its own batch, and the pump keeps running.
-            if queue.send(packets).is_err() {
-                tracing::debug!(overlay_id = ?id, "overlay transport closed, dropping its batch");
+            // netstack at shutdown) loses only its own batch, and the pump keeps running. The pump
+            // does not wait for a slow reader either: it also does the handshakes, the timers and the
+            // packets of the other transports, and it holds the lock of the routing tables.
+            match queue.try_send(packets) {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    metric_overlay_queue_full_dropped().add(dropped as i64);
+                    tracing::trace!(overlay_id = ?id, dropped, "overlay queue full, dropped packets");
+                }
+                Err(_) => {
+                    tracing::debug!(overlay_id = ?id, "overlay transport closed, dropping its batch");
+                }
             }
         }
     }
@@ -1228,8 +1315,8 @@ mod tests {
         let (a, b) = (OverlayTransportId(0), OverlayTransportId(1));
         let batch = || vec![PacketMut::from(&[0x45, 0, 0, 20][..])];
         for closed in [a, b] {
-            let (tx_a, rx_a) = mpsc::unbounded_channel();
-            let (tx_b, rx_b) = mpsc::unbounded_channel();
+            let (tx_a, rx_a) = packet_queue::channel(OVERLAY_OUTPUT_BYTES);
+            let (tx_b, rx_b) = packet_queue::channel(OVERLAY_OUTPUT_BYTES);
             let core = CoreState {
                 sync: crate::DataPlane::new(NodeKeyPair::new()),
                 overlay_transports: HashMap::from([(a, tx_a), (b, tx_b)]),
@@ -1255,6 +1342,184 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Two overlay transports of a node that a peer sends to, and what the peer needs for that.
+    struct Pair {
+        peer: crate::DataPlane,
+        node: DataPlane,
+        /// What the node sends to the peer.
+        to_peer: DataplaneFromUnderlay,
+        from_peer: UnderlaySender,
+        /// The address behind each transport, and what the transport gets.
+        overlays: [(IpAddr, DataplaneFromOverlay); 2],
+    }
+
+    impl Pair {
+        async fn new() -> Self {
+            use ts_bart::RoutingTable as _;
+            use ts_overlay_router as or;
+            let (mut peer, mut sync, first) = crate::tests::mirrored_pair(false);
+            let second = IpAddr::from([192, 0, 2, 3]);
+            let node = DataPlane::new(NodeKeyPair::new());
+            let (first_id, _, first_rx) = node.new_overlay_transport().await;
+            let (second_id, _, second_rx) = node.new_overlay_transport().await;
+            // The two that `mirrored_pair` routes to: direct and DERP.
+            let (_, to_peer, from_peer) = node.new_underlay_transport().await;
+            let mut outbound = ts_bart::Table::default();
+            let mut inbound = ts_bart::Table::default();
+            for (addr, id) in [(first, first_id), (second, second_id)] {
+                let to_node = or::outbound::RouteAction::Wireguard(PeerId(1));
+                outbound.insert(addr.into(), to_node);
+                inbound.insert(addr.into(), or::inbound::RouteAction::ToOverlay(id));
+            }
+            peer.or_out.swap(outbound);
+            sync.or_in.swap(inbound);
+            {
+                let mut core = node.core_state.lock().await;
+                core.sync = sync;
+                core.sync.packet_filter = Arc::new(crate::tests::AllowAll);
+            }
+            Self {
+                peer,
+                node,
+                to_peer,
+                from_peer,
+                overlays: [(first, first_rx), (second, second_rx)],
+            }
+        }
+
+        /// A datagram from the peer to the address behind overlay `to`.
+        fn datagram(&self, to: usize, payload: &[u8]) -> PacketMut {
+            PacketMut::from(crate::tests::v4_udp_packet(
+                ([192, 0, 2, 1], 4242).into(),
+                (self.overlays[to].0, 4343).into(),
+                payload,
+            ))
+        }
+
+        /// The peer sends `packets`, and the node takes what comes. Then the peer takes the answers.
+        async fn send(&mut self, packets: Vec<PacketMut>) {
+            let mut out = self.peer.process_outbound(packets).to_peers;
+            while !out.is_empty() {
+                for packets in out.into_values() {
+                    self.from_peer.send((PeerId(1), packets)).unwrap();
+                    // The clock is paused, so this ends only if the step cannot go on.
+                    tokio::time::timeout(Duration::from_secs(1), self.node.step())
+                        .await
+                        .expect("the data plane goes on");
+                }
+                let mut answers = vec![];
+                while let Ok((_, packets)) = self.to_peer.try_recv() {
+                    answers.extend(packets);
+                }
+                out = self.peer.process_inbound(answers).to_peers;
+            }
+        }
+    }
+
+    /// An overlay transport that takes nothing holds a limited number of bytes. Meanwhile the data
+    /// plane does a handshake with a peer and delivers to the other transport. When the first one
+    /// takes packets again, it gets the oldest and then what comes next.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_overlay_transport_holds_up_nobody() {
+        let mut pair = Pair::new().await;
+        let filler = || vec![PacketMut::from(vec![0u8; 64 * 1024])];
+        {
+            let core = pair.node.core_state.lock().await;
+            for _ in 0..OVERLAY_OUTPUT_BYTES / (64 * 1024) + 100 {
+                let packets = HashMap::from([(OverlayTransportId(0), filler())]);
+                let written = write_to_overlay(&core, packets);
+                let written = tokio::time::timeout(Duration::from_secs(1), written).await;
+                written.expect("the data plane does not wait");
+            }
+        }
+
+        // The first packet of the peer makes a handshake.
+        let packets = vec![pair.datagram(0, b"no room"), pair.datagram(1, b"room")];
+        pair.send(packets).await;
+        let (_, live) = &mut pair.overlays[1];
+        assert!(live.try_recv().unwrap()[0].as_ref().ends_with(b"room"));
+
+        let (_, stalled) = &mut pair.overlays[0];
+        let mut held = 0;
+        while let Ok(batch) = stalled.try_recv() {
+            assert_eq!(batch, filler());
+            held += batch[0].capacity();
+        }
+        assert_eq!(held, OVERLAY_OUTPUT_BYTES);
+
+        let packet = pair.datagram(0, b"room again");
+        pair.send(vec![packet]).await;
+        let (_, stalled) = &mut pair.overlays[0];
+        assert!(
+            stalled.try_recv().unwrap()[0]
+                .as_ref()
+                .ends_with(b"room again")
+        );
+    }
+
+    /// Packets of a peer that the stalled transport has no room for are counted, and those of small
+    /// size have a limit in number.
+    #[tokio::test(start_paused = true)]
+    async fn small_packets_to_a_stalled_overlay_transport_have_a_limit() {
+        let mut pair = Pair::new().await;
+        let first = pair.datagram(0, b"handshake");
+        pair.send(vec![first]).await;
+        let before = metric_overlay_queue_full_dropped().value();
+        let limit = OVERLAY_OUTPUT_BYTES / packet_queue::MIN_PACKET_COST;
+        for _ in 0..limit / 64 + 10 {
+            let packets = (0..64).map(|_| pair.datagram(0, b"x")).collect();
+            pair.send(packets).await;
+        }
+        let (_, stalled) = &mut pair.overlays[0];
+        let mut held = 0;
+        while let Ok(batch) = stalled.try_recv() {
+            held += batch.len();
+        }
+        assert_eq!(held, limit);
+        let dropped = metric_overlay_queue_full_dropped().value() - before;
+        assert!(dropped >= 640, "{dropped}");
+    }
+
+    /// While the data plane does not run, a transport that waits holds its place, one that does not
+    /// wait loses what does not fit, and nobody holds more than the limit. Both go on afterwards.
+    #[tokio::test]
+    async fn the_underlay_input_has_a_limit() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (_, _rx, waits) = dp.new_underlay_transport().await;
+        let (_, _rx, drops) = dp.new_underlay_transport().await;
+        let peer = PeerId(1);
+        let packet = || vec![PacketMut::from(vec![0u8; 1024])];
+        let before = metric_underlay_queue_full_dropped().value();
+        for _ in 0..UNDERLAY_INPUT_BYTES / 1024 + 50 {
+            drops.send((peer, packet())).unwrap();
+        }
+        let dropped = metric_underlay_queue_full_dropped().value() - before;
+        assert!(dropped >= 50, "{dropped}");
+
+        let mut waiting = std::pin::pin!(waits.send_when_room(peer, None, packet()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        dp.step().await;
+        drops.send((peer, packet())).unwrap();
+        assert!(waiting.as_mut().poll(&mut cx).is_ready(), "it was first");
+        assert_eq!(dp.poll_state.lock().await.from_underlay.len(), 4096);
+    }
+
+    /// A transport that waits for room ends when the data plane goes away.
+    #[tokio::test]
+    async fn a_waiting_transport_ends_with_the_data_plane() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (_, _rx, up) = dp.new_underlay_transport().await;
+        let large = || vec![PacketMut::from(vec![0u8; UNDERLAY_INPUT_BYTES])];
+        up.send_when_room(PeerId(1), None, large()).await.unwrap();
+        let waiting =
+            tokio::spawn(async move { up.send_when_room(PeerId(1), None, large()).await.is_err() });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(dp);
+        assert!(waiting.await.unwrap());
     }
 
     /// The bounded runtime overlay input stops admitting batches past its one-slot bound while
