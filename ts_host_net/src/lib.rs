@@ -23,6 +23,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 mod macos;
 // Linux also provides the route state shared by both platforms.
 mod linux;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_dns;
 #[cfg(any(target_os = "linux", test))]
 mod linux_netfilter;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

@@ -832,6 +832,9 @@ mod imp {
         dns_if: Option<String>,
         /// The systemd-resolved that has this config ([`resolved_owner`]).
         resolved: Option<String>,
+        /// Which program sets the DNS of this host, once that is known.
+        #[cfg(target_os = "linux")]
+        dns_mode: Option<crate::linux_dns::Mode>,
     }
 
     impl LinuxHostNet {
@@ -860,6 +863,8 @@ mod imp {
                 inspected: Vec::new(),
                 dns_if: None,
                 resolved: None,
+                #[cfg(target_os = "linux")]
+                dns_mode: None,
             }
         }
 
@@ -2704,6 +2709,22 @@ mod imp {
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
+            #[cfg(target_os = "linux")]
+            if !self.dns_in_reach(dns).is_withdrawal() {
+                use crate::linux_dns::{Host, Mode, mode};
+                let mode = match self.dns_mode {
+                    Some(mode) => mode,
+                    None => {
+                        let end = Instant::now() + process::DNS_LIMIT;
+                        *self.dns_mode.insert(mode(&mut Host { end })?)
+                    }
+                };
+                if !matches!(mode, Mode::Resolved { .. }) {
+                    return Err(HostNetError::Dns(format!(
+                        "systemd-resolved does not answer the DNS queries of this host ({mode:?})"
+                    )));
+                }
+            }
             // Before the change: a restart during it can lose a part of it.
             let owner = resolved_owner();
             self.apply_dns_with(dns, resolvectl())?;
