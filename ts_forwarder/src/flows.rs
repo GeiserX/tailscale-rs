@@ -183,6 +183,12 @@ pub(crate) struct Permit {
     amounts: Amounts,
 }
 
+impl Permit {
+    pub(crate) fn peer(&self) -> IpAddr {
+        self.peer
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut inner = self.flows.lock();
@@ -308,6 +314,11 @@ impl Flows {
             .usage
             .iter()
             .all(|usage| usage.total == 0 && usage.peers.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ports_of(&self, peer: IpAddr) -> usize {
+        self.lock().usage[4].peers.get(&peer).copied().unwrap_or(0)
     }
 
     #[cfg(test)]
