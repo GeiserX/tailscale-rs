@@ -168,6 +168,7 @@ impl ProbeSocket for MagicSockProbes {
                 drop(replies.send(ProbeReply {
                     packet: reply.packet,
                     generation: reply.generation,
+                    sent: reply.sent,
                     received: reply.received,
                 }));
             };

@@ -32,6 +32,9 @@ pub struct NetcheckReply {
     /// ([`MagicSock::socket_generation`](crate::MagicSock::socket_generation)). Two replies tell
     /// how the NAT maps one socket only if they have the same generation.
     pub generation: u64,
+    /// When the probe was handed to the socket. A send that first waited for a new socket does not
+    /// count that wait.
+    pub sent: Instant,
     /// When the reply was read from the socket.
     pub received: Instant,
 }
@@ -89,6 +92,7 @@ impl NetcheckProbes {
         (probe.on_reply)(NetcheckReply {
             packet: packet.to_vec(),
             generation: probe.generation,
+            sent: probe.sent,
             received: now,
         });
         true

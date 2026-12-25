@@ -206,6 +206,12 @@ These changes matter only if you use the packet engine without `Device`.
 - `ts_derp::RegionInfo` has the new field `avoid`, the old `Avoid` flag of the DERP map. Set it to
   `false` where you build the struct.
 
+### Netcheck probes from your own socket
+
+- `ts_netcheck::ProbeReply` has the new field `sent`. If you implement `ts_netcheck::ProbeSocket`, set
+  it to the time at which you hand the probe to the socket, after any wait for the socket.
+  `ts_magicsock::NetcheckReply` has the same field, so you can copy it from there.
+
 ## 0.70.0
 
 ### Setting an exit node
