@@ -2160,6 +2160,7 @@ version = "0.70.0"
 dependencies = [
  "bytes",
  "etherparse",
+ "geiserx_ts_metrics",
  "geiserx_ts_netstack_smoltcp",
  "if-addrs",
  "ipnet",

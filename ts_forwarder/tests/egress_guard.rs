@@ -138,3 +138,72 @@ async fn proxy_dialer_refuses_udp() {
         );
     }
 }
+
+/// `TS_4VIA6_ALLOW_LOCAL` opens the listed 4via6 targets on this host to subnet flows, and nothing
+/// else: no other target, no exit traffic, and nothing by way of a proxy.
+#[tokio::test]
+async fn only_a_listed_local_4via6_target_is_dialed() {
+    const LIST: &str = "TS_4VIA6_ALLOW_LOCAL";
+    if std::env::var_os(LIST).is_none() {
+        // The variable is read once per process, so the rest of the test needs its own one.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "only_a_listed_local_4via6_target_is_dialed"])
+            .env(LIST, "127.0.0.1, 169.254.7.0/24")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let via = |v4: &str| -> SocketAddr {
+        let [a, b, c, d] = v4.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        format!("[fd7a:115c:a1e0:b1a:0:7:{a:02x}{b:02x}:{c:02x}{d:02x}]:{port}")
+            .parse()
+            .unwrap()
+    };
+    let listed = via("127.0.0.1");
+    let tcp = DirectDialer.dial_tcp(FlowClass::Subnet, listed).await;
+    assert_eq!(
+        tcp.unwrap().peer_addr().unwrap(),
+        service.local_addr().unwrap()
+    );
+    let udp = DirectDialer.dial_udp(FlowClass::Subnet, listed, 0).await;
+    let udp = udp.unwrap();
+    assert_eq!(udp.sock.peer_addr().unwrap(), service.local_addr().unwrap());
+    assert_eq!(udp.spoof_src, listed.ip());
+
+    let forbidden = |result: Result<_, DialError>, what: &str| {
+        assert!(
+            matches!(result, Err(DialError::ForbiddenDestination(_))),
+            "{what}"
+        );
+    };
+    for target in ["127.0.0.2", "169.254.169.254", "100.64.0.1", "0.0.0.0"] {
+        let dst = via(target);
+        forbidden(
+            DirectDialer
+                .dial_tcp(FlowClass::Subnet, dst)
+                .await
+                .map(drop),
+            target,
+        );
+    }
+    // Neither the 4via6 address nor the listed one itself is an exit destination.
+    for dst in [listed, service.local_addr().unwrap()] {
+        let exit = HostExitDialer.dial_tcp(FlowClass::ExitNode, dst).await;
+        forbidden(exit.map(drop), "exit traffic");
+    }
+    let proxy = ProxyExitDialer::new(ProxyConfig {
+        addr: service.local_addr().unwrap(),
+        scheme: ProxyScheme::Socks5,
+        auth: None,
+    });
+    for class in [FlowClass::ExitNode, FlowClass::Subnet] {
+        let through_proxy = proxy.dial_tcp(class, listed).await;
+        forbidden(through_proxy.map(drop), "the loopback of the proxy");
+    }
+}

@@ -2,10 +2,12 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    ops::RangeInclusive,
+    sync::LazyLock,
     time::Duration,
 };
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use tokio::sync::watch;
 
 use crate::class::FlowClass;
@@ -435,13 +437,71 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
-/// The address to dial for a flow to `dst` that its class allows. Every dialer asks here.
+/// The environment variable that lists 4via6 targets to allow although they belong to this host or
+/// its link, separated by commas: IPv4 addresses, prefixes (`127.1.0.0/16`) and ranges
+/// (`127.0.0.1-127.0.0.9`). It is the same one as in Go v1.106.8 (`ipn/ipnlocal/via.go:20-28`).
+const VIA_ADDITIONS_ENV: &str = "TS_4VIA6_ALLOW_LOCAL";
+
+/// The targets of [`VIA_ADDITIONS_ENV`], read once.
+static VIA_ADDITIONS: LazyLock<Vec<RangeInclusive<Ipv4Addr>>> = LazyLock::new(|| {
+    let value = std::env::var(VIA_ADDITIONS_ENV).unwrap_or_default();
+    let (ranges, rejected) = parse_via_additions(&value);
+    for entry in rejected {
+        tracing::warn!(
+            entry,
+            "{VIA_ADDITIONS_ENV}: not an IPv4 range, prefix or address"
+        );
+    }
+    if !ranges.is_empty() {
+        ts_metrics::Metric::new_gauge("4via6_allow_local").set(1);
+    }
+    ranges
+});
+
+/// The ranges in the value of [`VIA_ADDITIONS_ENV`], and the entries that are none (Go
+/// `generateViaTargetAdditions`, `ipn/ipnlocal/via.go:44-102`).
+fn parse_via_additions(value: &str) -> (Vec<RangeInclusive<Ipv4Addr>>, Vec<&str>) {
+    let parse = |entry: &str| {
+        if let Some((from, to)) = entry.split_once('-') {
+            let (from, to): (Ipv4Addr, Ipv4Addr) = (from.parse().ok()?, to.parse().ok()?);
+            return (from <= to).then_some(from..=to);
+        }
+        let net: Ipv4Net = match entry.parse::<Ipv4Addr>() {
+            Ok(ip) => ip.into(),
+            Err(_) => entry.parse().ok()?,
+        };
+        Some(net.network()..=net.broadcast())
+    };
+    let (mut ranges, mut rejected) = (Vec::new(), Vec::new());
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        match parse(entry) {
+            Some(range) => ranges.push(range),
+            None => rejected.push(entry),
+        }
+    }
+    (ranges, rejected)
+}
+
+/// Counts refused 4via6 targets (Go `netstack.go:1534`).
+fn metric_via_host_scoped_dropped() -> &'static ts_metrics::Metric {
+    static M: LazyLock<&'static ts_metrics::Metric> =
+        LazyLock::new(|| ts_metrics::Metric::new_counter("netstack_via_host_scoped_dropped"));
+    &M
+}
+
+/// The address to dial from this host for a flow to `dst` that its class allows.
+/// [`VIA_ADDITIONS_ENV`] can make exceptions for 4via6 targets.
+pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
+    dial_target_with(dst, &VIA_ADDITIONS)
+}
+
+/// [`dial_target`] with the exceptions passed in. Every dialer asks here.
 ///
 /// IPv4 is dialed as it is. A 4via6 address stands for the IPv4 address inside it.
 /// [`RouteTable::classify`](crate::RouteTable::classify) made sure that a 4via6 route covers it. The
 /// packet filter saw only the outer address, so this is the only check of the inner one: the ranges of
 /// Go's `routelimits.IsDisallowed` (`net/routelimits/routelimits.go:96-114`, by way of
-/// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused.
+/// `viaTargetAllowed` in `ipn/ipnlocal/via.go:107`) are refused, unless `via_additions` has them.
 ///
 /// Refused whatever the operator advertises:
 /// - the rest of the tailnet's own range. A wide route such as `fd00::/8` covers it, and a peer
@@ -449,7 +509,10 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 /// - link-local and multicast, which the packet filter drops too;
 /// - the unspecified address and the forms that hold an IPv4 address (`::ffff:0:0/96`, `::/96`).
 ///   The OS connects to that IPv4 address, for which no route was checked.
-pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
+fn dial_target_with(
+    dst: SocketAddr,
+    via_additions: &[RangeInclusive<Ipv4Addr>],
+) -> Result<SocketAddr, DialError> {
     let IpAddr::V6(ip) = dst.ip() else {
         return Ok(dst);
     };
@@ -461,7 +524,8 @@ pub(crate) fn dial_target(dst: SocketAddr) -> Result<SocketAddr, DialError> {
             || v4.is_broadcast()
             || v4.is_link_local()
             || is_tailscale_v4(v4);
-        return if forbidden {
+        return if forbidden && !via_additions.iter().any(|range| range.contains(&v4)) {
+            metric_via_host_scoped_dropped().add(1);
             tracing::debug!(%dst, target = %v4, "dial refused: forbidden 4via6 target");
             Err(DialError::ForbiddenDestination(dst))
         } else {
@@ -589,7 +653,9 @@ impl ProxyExitDialer {
     /// Where the proxy is to connect for this flow, if the flow is allowed.
     fn target(&self, class: FlowClass, dst: SocketAddr) -> Result<SocketAddr, DialError> {
         refuse_exit_dst_with(class, dst, self.attached)?;
-        match dial_target(dst)? {
+        // No exceptions for 4via6 targets: they are for this host, and the proxy would connect to
+        // its own loopback or link instead.
+        match dial_target_with(dst, &[])? {
             target @ SocketAddr::V4(_) => Ok(target),
             SocketAddr::V6(_) => Err(DialError::ForbiddenDestination(dst)),
         }
@@ -1391,6 +1457,49 @@ mod tests {
                 ),
                 "{target}"
             );
+        }
+    }
+
+    /// The cases of Go's `TestGenerateViaTargetAdditions` (`ipn/ipnlocal/via_test.go`).
+    #[test]
+    fn via_additions_are_parsed_as_in_go() {
+        let range = |from: &str, to: &str| from.parse().unwrap()..=to.parse().unwrap();
+        for (value, ranges, rejected) in [
+            ("", vec![], vec![]),
+            (" , ", vec![], vec![]),
+            ("asdf,fdsa", vec![], vec!["asdf", "fdsa"]),
+            (
+                "100.0.0.0-100.1.0.0",
+                vec![range("100.0.0.0", "100.1.0.0")],
+                vec![],
+            ),
+            (
+                "127.1.0.0/16",
+                vec![range("127.1.0.0", "127.1.255.255")],
+                vec![],
+            ),
+            (
+                "255.255.255.255",
+                vec![range("255.255.255.255", "255.255.255.255")],
+                vec![],
+            ),
+            ("127.0.0.9-127.0.0.1", vec![], vec!["127.0.0.9-127.0.0.1"]),
+            (
+                "fe80::-fe80::ffff,fe80::/120,[fe80::],fe80::",
+                vec![],
+                vec!["fe80::-fe80::ffff", "fe80::/120", "[fe80::]", "fe80::"],
+            ),
+            (
+                "\n\n192.0.0.5-192.0.0.10\n ,\tasdf,\t127.1.0.0/16,      8.8.8.8\t\t",
+                vec![
+                    range("192.0.0.5", "192.0.0.10"),
+                    range("127.1.0.0", "127.1.255.255"),
+                    range("8.8.8.8", "8.8.8.8"),
+                ],
+                vec!["asdf"],
+            ),
+        ] {
+            assert_eq!(parse_via_additions(value), (ranges, rejected), "{value:?}");
         }
     }
 
