@@ -125,6 +125,10 @@ pub struct ControlRunner {
     /// region is *meaningfully* lower-latency than the current one, so jitter between near-equal
     /// regions does not flap the home relay (which would cause repeated reconnects + brief loss).
     home_region: Option<ts_derp::RegionId>,
+    /// Whether `home_region` was chosen only by fallback (`pick_derp_fallback`) when all probes
+    /// failed; while true, `None` is passed as the current home to latency selection so a real
+    /// measured region replaces the fallback without hysteresis.
+    home_is_fallback: bool,
     /// Rolling history of per-cycle DERP-latency reports within the last [`DERP_HISTORY_MAX_AGE`]
     /// (Go `netcheck` `maxAge`), each stamped with its arrival `Instant`. This is Go's one
     /// `netcheck.Client.prev` history and, like it, has two readers:
@@ -500,6 +504,7 @@ impl kameo::Actor for ControlRunner {
             pop_browser_url,
             netcheck: Default::default(),
             home_region: None,
+            home_is_fallback: false,
             derp_report_history: Vec::new(),
             client_clock,
             tasks,
@@ -3805,9 +3810,10 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         }
 
         // Record this cycle into the rolling history and evict reports older than the smoothing
-        // window, then compute each region's `bestRecent` (5-min min). `Instant::now()` is the
-        // arrival stamp; `best_recent` takes it as a param so the decision stays unit-testable.
-        let now = Instant::now();
+        // window, then compute each region's `bestRecent` (5-min min). `tokio::time::Instant::now()`
+        // is converted to `std::time::Instant` so paused Tokio time advances consistently with
+        // `DerpActivity` frame timestamps.
+        let now = tokio::time::Instant::now().into_std();
         if !measurements.is_empty() {
             self.derp_report_history
                 .push((now, msg.measurement.clone()));
@@ -3817,21 +3823,42 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         let best_recent = best_recent(&self.derp_report_history, now, DERP_HISTORY_MAX_AGE);
 
         let current = self.home_region;
-        let silent_for = current
+        // Pass `None` as the current home to latency selection while the current home is only a
+        // fallback (never measured), matching Go where fallback does not make a region sticky.
+        let current_for_choice = (!self.home_is_fallback).then_some(current).flatten();
+        let silent_for = current_for_choice
             .and_then(|id| self.params.env.derp_activity.last_heard(id))
             .map(|heard| now.saturating_duration_since(heard));
         let derp_map = self.params.env.derp_map.borrow().clone();
+        let previous_home = *self.params.home_region.borrow();
         let selected = publish_home_report(
             &self.netcheck,
-            current,
+            current_for_choice,
             silent_for,
             &measurements,
             &best_recent,
             derp_map.as_deref(),
         );
-        let Some(selected_id) = selected.filter(|_| !measurements.is_empty()) else {
-            tracing::debug!("derp latency measurements empty");
-            return;
+        let fallback_seed = u64::from_le_bytes(
+            self.handoff.keys().node_keys.public.to_bytes()[..8]
+                .try_into()
+                .expect("node public key is 32 bytes"),
+        );
+        let (selected_id, is_fallback) = match selected {
+            Some(id) => (id, false),
+            None => match pick_derp_fallback(
+                previous_home.or(current),
+                derp_map.as_deref(),
+                fallback_seed,
+            ) {
+                Some(id) => (id, true),
+                None => {
+                    tracing::debug!(
+                        "derp latency measurements empty and no fallback region in map"
+                    );
+                    return;
+                }
+            },
         };
 
         let iter = measurements.iter().map(|result| {
@@ -3844,9 +3871,8 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
         if current != Some(selected_id) {
             tracing::debug!(selected_region_id = ?selected_id, "updating home region");
         }
-        // The home region the relay uses, which a cold start may have restored from the cache.
-        let previous_home = *self.params.home_region.borrow();
         self.home_region = Some(selected_id);
+        self.home_is_fallback = is_fallback;
         // Without a live map poll, keep the home region the relay has: peers could not learn of a
         // new one (Go `maybeSetNearestDERP`, which a cached home region relies on).
         let home = relay_home(selected_id, previous_home, self.client.is_connected());
@@ -3877,6 +3903,31 @@ impl Message<DerpLatencyMeasurement> for ControlRunner {
     }
 }
 
+/// Pick a fallback home DERP region when latency probing returned no usable region
+/// (Go `Conn.pickDERPFallback`, `wgengine/magicsock/derp.go:114-152`).
+///
+/// Keeps `current` if it is still an eligible DERP region in `map`; otherwise picks a stable
+/// region from the eligible regions in `map` using `seed`.
+fn pick_derp_fallback(
+    current: Option<ts_derp::RegionId>,
+    map: Option<&ts_control::FoldedDerpMap>,
+    seed: u64,
+) -> Option<ts_derp::RegionId> {
+    let regions = map?.regions.as_ref()?;
+    let eligible: Vec<ts_derp::RegionId> = regions
+        .iter()
+        .filter(|(_, r)| ts_netcheck::region_can_serve_derp(r))
+        .map(|(&id, _)| id)
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    if let Some(id) = current.filter(|id| eligible.contains(id)) {
+        return Some(id);
+    }
+    Some(eligible[(seed as usize) % eligible.len()])
+}
+
 /// The home DERP region the relay uses after a measurement selected `selected`.
 ///
 /// Go `maybeSetNearestDERP` (`wgengine/magicsock/derp.go:159-195`): without a live map poll the
@@ -3895,11 +3946,10 @@ fn relay_home(
     }
 }
 
-/// The cadence on which this node re-measures the derp map — the fork's analog of Go netcheck's
-/// `fullReportInterval` (also 5 minutes). This fork has no netcheck timer of its own: a re-measure
-/// is triggered by control pushing a derp map and by a link change
-/// ([`MeasureNow`](crate::derp_latency::MeasureNow)), so this is the *assumed* cycle length that
-/// [`DERP_HISTORY_MAX_AGE`] is sized from, not a period anything here sleeps on.
+/// The smoothing window basis matching Go netcheck's `fullReportInterval` (5 minutes):
+/// [`DERP_HISTORY_MAX_AGE`] is sized from this plus [`ts_netcheck::REPORT_TIMEOUT`]. Periodic
+/// re-measurements run alongside the 20-26 s active-peer STUN sweeps (and on rebind, DERP errors,
+/// and DERP map updates) via [`MeasureNow`](crate::derp_latency::MeasureNow).
 const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// The window over which the rolling DERP-latency history is retained: it feeds both `best_recent`
@@ -3997,8 +4047,9 @@ pub(crate) fn wire_endpoints(eps: &[ts_magicsock::SelfEndpoint]) -> Vec<Endpoint
 }
 
 /// Tell control which firewall this node uses, now and when it changes. Go reads it into each
-/// NetInfo (`wgengine/magicsock/magicsock.go:1097`), and builds one with every netcheck report; here
-/// a report comes only with a new DERP map or network, and the first can be older than the firewall.
+/// NetInfo (`wgengine/magicsock/magicsock.go:1097`), and builds one with every netcheck report;
+/// reporting changes directly here avoids waiting for the next netcheck report when the firewall
+/// comes up after the first map.
 fn report_firewall_mode(
     mut mode: watch::Receiver<&'static str>,
     client: ts_control::ControlHandle,
@@ -9120,6 +9171,475 @@ pub(crate) mod status_handoff_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// When every latency probe fails (empty measurement) and no home region is chosen yet,
+    /// `ControlRunner` must pick a stable fallback home DERP region from the current DERP map
+    /// (Go `pickDERPFallback`), and keep it on subsequent empty measurements.
+    #[tokio::test]
+    async fn empty_derp_measurement_picks_and_keeps_fallback_home_region() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU32;
+        use ts_control::{DerpRegion, FoldedDerpMap};
+        use ts_derp::{RegionId, RegionInfo, ServerConnInfo};
+
+        tokio::time::pause();
+        let stack = Stack::start().await;
+
+        let region = |id: u32, code: &str| {
+            let rid = RegionId(NonZeroU32::new(id).unwrap());
+            let url = url::Url::parse(&format!("https://derp{id}.example.com")).unwrap();
+            let server = ServerConnInfo::default_from_url(&url).unwrap();
+            (
+                rid,
+                DerpRegion {
+                    info: RegionInfo {
+                        code: code.to_string(),
+                        name: format!("Region {id}"),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![server],
+                },
+            )
+        };
+        let r1 = RegionId(NonZeroU32::new(1).unwrap());
+        let r2 = RegionId(NonZeroU32::new(2).unwrap());
+        let mut regions = BTreeMap::new();
+        let (k1, v1) = region(1, "nyc");
+        let (k2, v2) = region(2, "sfo");
+        regions.insert(k1, v1);
+        regions.insert(k2, v2);
+        stack
+            .env
+            .derp_map
+            .send_replace(Some(Arc::new(FoldedDerpMap {
+                omit_default_regions: false,
+                home_params: None,
+                regions: Some(Arc::new(regions)),
+                go_regions: None,
+            })));
+
+        let home_tx = watch::Sender::new(None);
+        let home_rx = home_tx.subscribe();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: home_tx,
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).expect("runner waiting on hold");
+        state_rx.changed().await.unwrap();
+
+        assert_eq!(*home_rx.borrow(), None);
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(Vec::new()),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        let first = home_rx
+            .borrow()
+            .expect("empty measurement with a two-region map must pick a fallback home region");
+        assert!(first == r1 || first == r2, "unexpected region {first}");
+
+        // A second empty measurement keeps the chosen home region.
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(Vec::new()),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(*home_rx.borrow(), Some(first));
+
+        // Because `first` is only a fallback (never measured), a subsequent measurement where the
+        // other region is slightly faster (within the 10 ms / 2/3 stickiness band) must switch
+        // away from `first` immediately (passing `None` as current home while on fallback).
+        let other = if first == r1 { r2 } else { r1 };
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(vec![
+                    ts_netcheck::RegionResult {
+                        id: first,
+                        latency: Duration::from_millis(50),
+                        latency_map_key: format!("{}-v4", first.0),
+                        connected_remote: "192.0.2.1:443".parse().unwrap(),
+                    },
+                    ts_netcheck::RegionResult {
+                        id: other,
+                        latency: Duration::from_millis(45),
+                        latency_map_key: format!("{}-v4", other.0),
+                        connected_remote: "192.0.2.2:443".parse().unwrap(),
+                    },
+                ]),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.ask(Netcheck).await.unwrap().preferred_derp,
+            Some(other.0.get()),
+            "fallback home must not be sticky when a faster measured region answers"
+        );
+    }
+
+    #[cfg(test)]
+    struct HomeRegionForTest;
+
+    #[cfg(test)]
+    impl Message<HomeRegionForTest> for ControlRunner {
+        type Reply = Option<ts_derp::RegionId>;
+
+        async fn handle(
+            &mut self,
+            _msg: HomeRegionForTest,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.home_region
+        }
+    }
+
+    #[cfg(test)]
+    struct CurrentLoginForTest;
+
+    #[cfg(test)]
+    impl Message<CurrentLoginForTest> for ControlRunner {
+        type Reply = Option<LoginGen>;
+
+        async fn handle(
+            &mut self,
+            _msg: CurrentLoginForTest,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.backend.current_login()
+        }
+    }
+
+    /// When disconnected from control, `relay_home` keeps the relay's active home (`previous_home`)
+    /// even if a measurement selects another region (`self.home_region` / `current`). A subsequent
+    /// empty measurement must keep `previous_home` (Go `c.myDerp`), not `current`.
+    #[tokio::test]
+    async fn fallback_home_prefers_relay_home_over_last_measured_home() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU32;
+        use ts_control::{DerpRegion, FoldedDerpMap};
+        use ts_derp::{RegionId, RegionInfo, ServerConnInfo};
+
+        tokio::time::pause();
+        let stack = Stack::start().await;
+
+        let region = |id: u32, code: &str| {
+            let rid = RegionId(NonZeroU32::new(id).unwrap());
+            let url = url::Url::parse(&format!("https://derp{id}.example.com")).unwrap();
+            let server = ServerConnInfo::default_from_url(&url).unwrap();
+            (
+                rid,
+                DerpRegion {
+                    info: RegionInfo {
+                        code: code.to_string(),
+                        name: format!("Region {id}"),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![server],
+                },
+            )
+        };
+        let r1 = RegionId(NonZeroU32::new(1).unwrap());
+        let r2 = RegionId(NonZeroU32::new(2).unwrap());
+        let mut regions = BTreeMap::new();
+        let (k1, v1) = region(1, "nyc");
+        let (k2, v2) = region(2, "sfo");
+        regions.insert(k1, v1);
+        regions.insert(k2, v2);
+        stack
+            .env
+            .derp_map
+            .send_replace(Some(Arc::new(FoldedDerpMap {
+                omit_default_regions: false,
+                home_params: None,
+                regions: Some(Arc::new(regions)),
+                go_regions: None,
+            })));
+
+        // Relay already has home region 1 (e.g. restored from cache) while disconnected.
+        let home_tx = watch::Sender::new(Some(r1));
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: home_tx,
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).expect("runner waiting on hold");
+        state_rx.changed().await.unwrap();
+
+        // First measurement while disconnected picks region 2 as `self.home_region` (`current`),
+        // while `relay_home` keeps `params.home_region` (`previous_home`) at region 1.
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(vec![ts_netcheck::RegionResult {
+                    id: r2,
+                    latency: Duration::from_millis(10),
+                    latency_map_key: "2-v4".to_string(),
+                    connected_remote: "192.0.2.2:443".parse().unwrap(),
+                }]),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(runner.ask(Netcheck).await.unwrap().preferred_derp, Some(2));
+
+        // Now an empty measurement arrives: fallback must prefer `previous_home` (region 1,
+        // Go `c.myDerp`) over `current` (`self.home_region` = region 2).
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(Vec::new()),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.ask(HomeRegionForTest).await.unwrap(),
+            Some(r1),
+            "fallback must prefer previous_home (relay's active home) over current"
+        );
+    }
+
+    /// A refused login URL on first registration must fail startup with
+    /// `RegistrationError::Control` (without leaking the URL) instead of staying `Connecting`.
+    #[tokio::test]
+    async fn refused_first_login_url_fails_startup_without_leaking_url() {
+        let stack = Stack::start().await;
+        let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config {
+            server_url: "https://headscale.example.com".parse().unwrap(),
+            ..ts_control::Config::default()
+        };
+        let login_gen = LoginGen::next();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            login_gen,
+        );
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        let login_gen = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
+
+        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
+        runner
+            .ask(ts_control::Status {
+                source: ts_control::StatusSource::Client,
+                epoch: Epoch::initial(),
+                logged_in: false,
+                auth_cant_continue: false,
+                in_map_poll: false,
+                err: None,
+                auth: Some(ts_control::AuthOutcome {
+                    login_gen,
+                    kind: ts_control::AuthKind::Url(bad_url),
+                }),
+                map: None,
+                persist: None,
+            })
+            .await
+            .unwrap();
+
+        match state_rx.borrow().clone() {
+            crate::DeviceState::Failed(crate::RegistrationError::Control(msg)) => {
+                assert_eq!(msg, "control sent a login URL that this node may not open");
+                assert!(
+                    !msg.contains("http://"),
+                    "error must not include refused URL"
+                );
+            }
+            other => panic!(
+                "refused first login URL must fail startup with RegistrationError::Control, got {other:?}"
+            ),
+        }
+    }
+
+    /// A refused login URL on a later interactive login must reject the login with
+    /// `AuthKind::Rejected` (without leaking the URL) instead of hanging forever.
+    #[tokio::test]
+    async fn refused_later_login_url_rejects_interactive_login_without_leaking_url() {
+        let stack = Stack::start().await;
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config {
+            server_url: "https://headscale.example.com".parse().unwrap(),
+            ..ts_control::Config::default()
+        };
+        let registered = AsyncControlClient::unstarted_with_open_commands_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).unwrap();
+        state_rx.changed().await.unwrap();
+
+        let progress = runner
+            .ask(Login {
+                flags: ts_control::LoginFlags::INTERACTIVE,
+                resume: true,
+            })
+            .await
+            .unwrap();
+        let goal = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
+
+        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
+        runner
+            .ask(ts_control::Status {
+                source: ts_control::StatusSource::Client,
+                epoch: Epoch::initial(),
+                logged_in: true,
+                auth_cant_continue: false,
+                in_map_poll: true,
+                err: None,
+                auth: Some(ts_control::AuthOutcome {
+                    login_gen: goal,
+                    kind: ts_control::AuthKind::Url(bad_url),
+                }),
+                map: None,
+                persist: None,
+            })
+            .await
+            .unwrap();
+
+        match progress.borrow().clone() {
+            Some(ts_control::AuthKind::Rejected(msg)) => {
+                assert_eq!(msg, "control sent a login URL that this node may not open");
+                assert!(
+                    !msg.contains("http://"),
+                    "error must not include refused URL"
+                );
+            }
+            other => panic!(
+                "refused later login URL must reject interactive login with AuthKind::Rejected, got {other:?}"
+            ),
+        }
+    }
+
     /// Exercise the real `ControlRunner::logout` handler with a profile cache directory:
     /// 1. When control rejects/fails the logout, the cached netmap stays on disk.
     /// 2. When control confirms the logout but the file cannot be removed (simulated by a
@@ -9244,6 +9764,153 @@ pub(crate) mod status_handoff_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A brief blip on the home DERP region must not immediately move the home while a frame was
+    /// received within the last 8 s (Go `netcheck.go:1487-1522`), and once the region has been
+    /// silent past 8 s, the home must move to a reachable region.
+    #[tokio::test]
+    async fn dead_home_derp_stays_for_8s_on_blip_and_moves_after_8s() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU32;
+        use ts_control::{DerpRegion, FoldedDerpMap};
+        use ts_derp::{RegionId, RegionInfo, ServerConnInfo};
+
+        tokio::time::pause();
+        let stack = Stack::start().await;
+
+        let region = |id: u32, code: &str| {
+            let rid = RegionId(NonZeroU32::new(id).unwrap());
+            let url = url::Url::parse(&format!("https://derp{id}.example.com")).unwrap();
+            let server = ServerConnInfo::default_from_url(&url).unwrap();
+            (
+                rid,
+                DerpRegion {
+                    info: RegionInfo {
+                        code: code.to_string(),
+                        name: format!("Region {id}"),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![server],
+                },
+            )
+        };
+        let r1 = RegionId(NonZeroU32::new(1).unwrap());
+        let r2 = RegionId(NonZeroU32::new(2).unwrap());
+        let mut regions = BTreeMap::new();
+        let (k1, v1) = region(1, "nyc");
+        let (k2, v2) = region(2, "sfo");
+        regions.insert(k1, v1);
+        regions.insert(k2, v2);
+        stack
+            .env
+            .derp_map
+            .send_replace(Some(Arc::new(FoldedDerpMap {
+                omit_default_regions: false,
+                home_params: None,
+                regions: Some(Arc::new(regions)),
+                go_regions: None,
+            })));
+
+        let home_tx = watch::Sender::new(None);
+        let home_rx = home_tx.subscribe();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: home_tx,
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).expect("runner waiting on hold");
+        state_rx.changed().await.unwrap();
+
+        // Establish region 1 as home and record a fresh frame on region 1.
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(vec![ts_netcheck::RegionResult {
+                    id: r1,
+                    latency: Duration::from_millis(20),
+                    latency_map_key: "1-v4".to_owned(),
+                    connected_remote: "192.0.2.1:443".parse().unwrap(),
+                }]),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(*home_rx.borrow(), Some(r1));
+        let (_frame_tx, frame_rx) = watch::channel(tokio::time::Instant::now());
+        stack.env.derp_activity.connected(r1, frame_rx);
+
+        // Within 8 s of the last frame on region 1, a probe where only region 2 answers keeps r1.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(vec![ts_netcheck::RegionResult {
+                    id: r2,
+                    latency: Duration::from_millis(30),
+                    latency_map_key: "2-v4".to_owned(),
+                    connected_remote: "192.0.2.2:443".parse().unwrap(),
+                }]),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.ask(Netcheck).await.unwrap().preferred_derp,
+            Some(r1.0.get()),
+            "home DERP must stay on r1 within 8 s of its last received frame"
+        );
+
+        // Once 8 s have elapsed without a frame from r1, the home moves to r2.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        runner
+            .ask(crate::derp_latency::DerpLatencyMeasurement {
+                measurement: Arc::new(vec![ts_netcheck::RegionResult {
+                    id: r2,
+                    latency: Duration::from_millis(30),
+                    latency_map_key: "2-v4".to_owned(),
+                    connected_remote: "192.0.2.2:443".parse().unwrap(),
+                }]),
+                ipv6: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.ask(Netcheck).await.unwrap().preferred_derp,
+            Some(r2.0.get()),
+            "dead home DERP must move to r2 once 8 s have passed without a frame"
+        );
     }
 
     /// Each newly initialized Tailnet Lock genesis must carry distinct random `(state_id1,
@@ -9438,195 +10105,6 @@ pub(crate) mod test_support {
         )
         .await
         .home
-    }
-
-    #[cfg(test)]
-    struct CurrentLoginForTest;
-
-    #[cfg(test)]
-    impl Message<CurrentLoginForTest> for ControlRunner {
-        type Reply = Option<LoginGen>;
-
-        async fn handle(
-            &mut self,
-            _msg: CurrentLoginForTest,
-            _ctx: &mut Context<Self, Self::Reply>,
-        ) -> Self::Reply {
-            self.backend.current_login()
-        }
-    }
-
-    /// A refused login URL on first registration must fail startup with
-    /// `RegistrationError::Control` (without leaking the URL) instead of staying `Connecting`.
-    #[tokio::test]
-    async fn refused_first_login_url_fails_startup_without_leaking_url() {
-        let stack = Stack::start().await;
-        let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
-        let config = ts_control::Config {
-            server_url: "https://headscale.example.com".parse().unwrap(),
-            ..ts_control::Config::default()
-        };
-        let login_gen = LoginGen::next();
-        let registered = AsyncControlClient::unstarted_for_test(
-            &config,
-            &stack.env.keys,
-            Epoch::initial(),
-            login_gen,
-        );
-        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let runner = ControlRunner::spawn_with_mailbox(
-            Params {
-                config,
-                auth_key: None,
-                env: stack.env.clone(),
-                state_tx,
-                key_tx: stack.key_tx.clone(),
-                key_held: watch::Sender::new(None),
-                tka_authority: watch::Sender::new(None),
-                home_region: watch::Sender::new(None),
-                control_time: watch::Sender::new(None),
-                client_version: watch::Sender::new(None),
-                epoch: watch::Sender::new(Epoch::initial()),
-                tka_store: TkaChainStore::memory(),
-                direct: stack.direct.clone(),
-                multiderp: stack.multiderp.clone(),
-                dataplane: stack.dataplane.clone(),
-                health: crate::health::HealthTracker::new(),
-                registered: Some((
-                    registered.0,
-                    registered.1,
-                    registered.2,
-                    Some((hold_rx, entered_tx)),
-                )),
-            },
-            kameo::mailbox::unbounded(),
-        );
-        entered_rx.await.unwrap();
-        let login_gen = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
-
-        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
-        runner
-            .ask(ts_control::Status {
-                source: ts_control::StatusSource::Client,
-                epoch: Epoch::initial(),
-                logged_in: false,
-                auth_cant_continue: false,
-                in_map_poll: false,
-                err: None,
-                auth: Some(ts_control::AuthOutcome {
-                    login_gen,
-                    kind: ts_control::AuthKind::Url(bad_url),
-                }),
-                map: None,
-                persist: None,
-            })
-            .await
-            .unwrap();
-
-        match state_rx.borrow().clone() {
-            crate::DeviceState::Failed(crate::RegistrationError::Control(msg)) => {
-                assert_eq!(msg, "control sent a login URL that this node may not open");
-                assert!(
-                    !msg.contains("http://"),
-                    "error must not include refused URL"
-                );
-            }
-            other => panic!(
-                "refused first login URL must fail startup with RegistrationError::Control, got {other:?}"
-            ),
-        }
-    }
-
-    /// A refused login URL on a later interactive login must reject the login with
-    /// `AuthKind::Rejected` (without leaking the URL) instead of hanging forever.
-    #[tokio::test]
-    async fn refused_later_login_url_rejects_interactive_login_without_leaking_url() {
-        let stack = Stack::start().await;
-        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
-        let config = ts_control::Config {
-            server_url: "https://headscale.example.com".parse().unwrap(),
-            ..ts_control::Config::default()
-        };
-        let registered = AsyncControlClient::unstarted_with_open_commands_for_test(
-            &config,
-            &stack.env.keys,
-            Epoch::initial(),
-            LoginGen::next(),
-        );
-        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let runner = ControlRunner::spawn_with_mailbox(
-            Params {
-                config,
-                auth_key: None,
-                env: stack.env.clone(),
-                state_tx,
-                key_tx: stack.key_tx.clone(),
-                key_held: watch::Sender::new(None),
-                tka_authority: watch::Sender::new(None),
-                home_region: watch::Sender::new(None),
-                control_time: watch::Sender::new(None),
-                client_version: watch::Sender::new(None),
-                epoch: watch::Sender::new(Epoch::initial()),
-                tka_store: TkaChainStore::memory(),
-                direct: stack.direct.clone(),
-                multiderp: stack.multiderp.clone(),
-                dataplane: stack.dataplane.clone(),
-                health: crate::health::HealthTracker::new(),
-                registered: Some((
-                    registered.0,
-                    registered.1,
-                    registered.2,
-                    Some((hold_rx, entered_tx)),
-                )),
-            },
-            kameo::mailbox::unbounded(),
-        );
-        entered_rx.await.unwrap();
-        hold_tx.send(true).unwrap();
-        state_rx.changed().await.unwrap();
-
-        let progress = runner
-            .ask(Login {
-                flags: ts_control::LoginFlags::INTERACTIVE,
-                resume: true,
-            })
-            .await
-            .unwrap();
-        let goal = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
-
-        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
-        runner
-            .ask(ts_control::Status {
-                source: ts_control::StatusSource::Client,
-                epoch: Epoch::initial(),
-                logged_in: true,
-                auth_cant_continue: false,
-                in_map_poll: true,
-                err: None,
-                auth: Some(ts_control::AuthOutcome {
-                    login_gen: goal,
-                    kind: ts_control::AuthKind::Url(bad_url),
-                }),
-                map: None,
-                persist: None,
-            })
-            .await
-            .unwrap();
-
-        match progress.borrow().clone() {
-            Some(ts_control::AuthKind::Rejected(msg)) => {
-                assert_eq!(msg, "control sent a login URL that this node may not open");
-                assert!(
-                    !msg.contains("http://"),
-                    "error must not include refused URL"
-                );
-            }
-            other => panic!(
-                "refused later login URL must reject interactive login with AuthKind::Rejected, got {other:?}"
-            ),
-        }
     }
 }
 
