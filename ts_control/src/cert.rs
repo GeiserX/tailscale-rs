@@ -478,15 +478,10 @@ mod tests {
             ("*.ts.net.", true),
             ("*.host.tail1234.ts.net", false),
         ] {
-            let err = issue_certificate_via_setdns(
-                &config,
-                &keystate,
-                name,
-                &account_key,
-                &directory,
-            )
-            .await
-            .expect_err("there is no CA");
+            let err =
+                issue_certificate_via_setdns(&config, &keystate, name, &account_key, &directory)
+                    .await
+                    .expect_err("there is no CA");
             let by_name = matches!(err, CertError::NotTailnetName(_));
             assert_eq!(by_name, refused, "{name}: {err}");
         }
