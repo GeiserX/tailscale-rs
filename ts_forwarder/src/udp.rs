@@ -180,7 +180,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         };
                         let dialed = match tokio::time::timeout(
                             UDP_DIAL_TIMEOUT,
-                            dialer.dial_udp(class, dst),
+                            dialer.dial_udp(class, dst, peer.port()),
                         )
                         .await
                         {
@@ -419,6 +419,7 @@ mod tests {
                 &self,
                 _: crate::FlowClass,
                 dst: SocketAddr,
+                _: u16,
             ) -> Result<crate::DialedUdp, crate::DialError> {
                 self.0.send(dst).unwrap();
                 Err(crate::DialError::NotAdvertised)
@@ -523,6 +524,7 @@ mod tests {
                 &self,
                 _: crate::FlowClass,
                 _: SocketAddr,
+                _: u16,
             ) -> Result<crate::DialedUdp, crate::DialError> {
                 std::future::pending().await
             }

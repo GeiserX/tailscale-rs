@@ -585,6 +585,7 @@ mod tests {
                 &self,
                 _: crate::FlowClass,
                 dst: std::net::SocketAddr,
+                _: u16,
             ) -> Result<crate::DialedUdp, crate::DialError> {
                 self.0.send(dst.port()).unwrap();
                 Err(crate::DialError::NotAdvertised)

@@ -42,7 +42,7 @@ async fn direct_dialer_never_takes_exit_traffic_out() {
         );
         assert!(
             matches!(
-                DirectDialer.dial_udp(FlowClass::ExitNode, dst).await,
+                DirectDialer.dial_udp(FlowClass::ExitNode, dst, 0).await,
                 Err(DialError::ExitEgressRefused)
             ),
             "{dst}"
@@ -71,7 +71,7 @@ async fn host_exit_dialer_keeps_ipv6_exit_traffic_on_the_internet() {
         );
         assert!(
             matches!(
-                HostExitDialer.dial_udp(FlowClass::ExitNode, dst).await,
+                HostExitDialer.dial_udp(FlowClass::ExitNode, dst, 0).await,
                 Err(DialError::ForbiddenDestination(_))
             ),
             "{dst}"
@@ -104,7 +104,7 @@ async fn proxy_dialer_refuses_ipv6_and_never_dials_it_directly() {
             );
             assert!(
                 matches!(
-                    dialer.dial_udp(class, dst).await,
+                    dialer.dial_udp(class, dst, 0).await,
                     Err(DialError::ForbiddenDestination(_))
                 ),
                 "{class:?} {dst}"
@@ -130,7 +130,7 @@ async fn proxy_dialer_refuses_udp() {
         assert!(
             matches!(
                 dialer
-                    .dial_udp(FlowClass::Subnet, dst.parse().unwrap())
+                    .dial_udp(FlowClass::Subnet, dst.parse().unwrap(), 0)
                     .await,
                 Err(DialError::ProxyUdpUnsupported)
             ),

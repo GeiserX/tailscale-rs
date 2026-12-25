@@ -550,16 +550,16 @@ type UdpFuture = Pin<Box<dyn Future<Output = Result<DialedUdp, DialError>> + Sen
 
 pub(crate) struct Listeners {
     state: Shared,
-    udp: Box<dyn Fn(FlowClass, SocketAddr) -> UdpFuture + Send + Sync>,
+    udp: Box<dyn Fn(FlowClass, SocketAddr, u16) -> UdpFuture + Send + Sync>,
 }
 
 impl Owner {
     pub(crate) fn listeners<D: RealDialer>(&self, dialer: Arc<D>) -> Arc<Listeners> {
         Arc::new(Listeners {
             state: self.state.clone(),
-            udp: Box::new(move |class, dst| {
+            udp: Box::new(move |class, dst, src_port| {
                 let dialer = dialer.clone();
-                Box::pin(async move { dialer.dial_udp(class, dst).await })
+                Box::pin(async move { dialer.dial_udp(class, dst, src_port).await })
             }),
         })
     }
@@ -590,8 +590,13 @@ impl RealDialer for Listeners {
         Err(DialError::NotAdvertised)
     }
 
-    async fn dial_udp(&self, class: FlowClass, dst: SocketAddr) -> Result<DialedUdp, DialError> {
-        (self.udp)(class, dst).await
+    async fn dial_udp(
+        &self,
+        class: FlowClass,
+        dst: SocketAddr,
+        src_port: u16,
+    ) -> Result<DialedUdp, DialError> {
+        (self.udp)(class, dst, src_port).await
     }
 }
 
@@ -620,7 +625,12 @@ mod tests {
             self.0.send(tx).unwrap();
             rx.await.unwrap()
         }
-        async fn dial_udp(&self, _: FlowClass, _: SocketAddr) -> Result<DialedUdp, DialError> {
+        async fn dial_udp(
+            &self,
+            _: FlowClass,
+            _: SocketAddr,
+            _: u16,
+        ) -> Result<DialedUdp, DialError> {
             unreachable!()
         }
     }
