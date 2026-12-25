@@ -493,17 +493,43 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Create `path` (and any missing parents) with mode `0700` on Unix (Go
+/// `feature/taildrop/fileops_fs.go:35,49`), without changing the permissions of an existing
+/// directory.
+fn create_dir_all_private(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 impl TaildropStore {
-    /// Create a store rooted at `root`, creating the directory (and parents) if needed.
+    /// Create a store rooted at `root`, creating the directory (and parents) with mode `0700` on
+    /// Unix if needed, without altering an existing directory's permissions.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, TaildropError> {
         let root = root.into();
-        std::fs::create_dir_all(&root)?;
+        create_dir_all_private(&root)?;
         Ok(Self {
             canonical_root: root.canonicalize()?,
             root,
             active_hashes: Arc::new(Mutex::new(HashMap::new())),
             arrivals: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Ensure the receive directory exists before writing a partial file, recreating it with mode
+    /// `0700` on Unix if it was removed after construction (Go `fsFileOps.root`,
+    /// `feature/taildrop/fileops_fs.go:46-58`). Uses `symlink_metadata` so a dangling symlink at
+    /// `self.root` never creates its target.
+    fn ensure_root(&self) -> Result<(), TaildropError> {
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            create_dir_all_private(&self.root)?;
+        }
+        Ok(())
     }
 
     /// Acquire a concurrency permit for hashing one partial file for `client_id`.
@@ -776,6 +802,10 @@ impl TaildropStore {
         // same peer and base name cannot interleave their `set_len`/`seek`/`write_all` and corrupt
         // the shared partial (Go `incomingFiles.LoadOrInit`, `feature/taildrop/send.go:106-123`).
         let claim = self.claim_in_flight_for(client_id, base)?;
+
+        // Recreate the receive directory if it was deleted after store construction (matching Go
+        // `feature/taildrop/fileops_fs.go:46-58`), without creating a dangling symlink's target.
+        self.ensure_root()?;
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
         // equivalent): the partial must be a regular file we create/own, never a pre-existing
@@ -2468,5 +2498,72 @@ mod tests {
         drop(store.open_partial_hasher("peerOverflow", "x.bin").unwrap());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn put_file_recreates_deleted_receive_folder() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Remove the receive directory after store construction, then upload a file.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+
+        store
+            .put_file("recovered.txt", &b"content"[..], 0, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("recovered.txt")).unwrap(),
+            b"content"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receive_folder_created_and_recreated_with_mode_0700_preserving_existing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let base = tmp_root();
+        let root = base.join("nested").join("taildrop");
+        let store = TaildropStore::new(&root).unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().mode() & 0o777,
+            0o700,
+            "new receive dir must have mode 0700"
+        );
+
+        // Recreating a deleted receive directory on the next upload also uses 0700.
+        std::fs::remove_dir_all(&root).unwrap();
+        store
+            .put_file("after-delete.txt", &b"hi"[..], 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().mode() & 0o777,
+            0o700,
+            "recreated receive dir must have mode 0700"
+        );
+
+        // An existing directory keeps its permissions untouched.
+        let existing = base.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let store2 = TaildropStore::new(&existing).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().mode() & 0o777,
+            0o750,
+            "TaildropStore::new must not alter mode of an existing directory"
+        );
+        store2.put_file("keep.txt", &b"ok"[..], 0, 2).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().mode() & 0o777,
+            0o750,
+            "put_file must not alter mode of an existing directory"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
