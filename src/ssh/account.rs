@@ -631,6 +631,18 @@ mod tests {
         );
     }
 
+    /// Removes an empty directory, also after a panic.
+    struct RemoveDir(std::path::PathBuf);
+
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let removed = std::fs::remove_dir(&self.0);
+            if !std::thread::panicking() {
+                removed.unwrap();
+            }
+        }
+    }
+
     /// A session of another user has that user's groups and none of root's. Run it as root, and name
     /// the user: `sudo env TS_RS_TEST_SSH_USER=<user> <test binary> --ignored root_drops_its_groups`.
     #[test]
@@ -660,9 +672,9 @@ mod tests {
         // It enters the home with the user's rights, not with root's.
         // Not in the temporary directory of root, which only root may enter on macOS.
         let home = format!("/tmp/tsrs-ssh-home-{}", std::process::id());
-        let home = std::path::Path::new(&home);
-        std::fs::create_dir(home).unwrap();
-        let home = home.canonicalize().unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let _remove = RemoveDir(home.clone().into());
+        let home = std::fs::canonicalize(home).unwrap();
         let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::set_permissions(&home, private).unwrap();
         let at = |uid: Uid| {
@@ -674,7 +686,6 @@ mod tests {
             run_as(&PrivDrop::to(&user).unwrap(), "/bin/pwd", &["-P"])
         };
         let (roots, own) = (at(Uid::from_raw(0)), at(user.uid));
-        std::fs::remove_dir(&home).unwrap();
         assert_eq!(
             roots.unwrap().trim_end(),
             "/",
