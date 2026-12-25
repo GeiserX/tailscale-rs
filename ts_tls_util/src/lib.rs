@@ -191,6 +191,56 @@ impl ServerCertVerifier for LayeredCertVerifier {
     }
 }
 
+/// Wraps a [`ServerCertVerifier`] to validate the server certificate against `cert_name`
+/// while sending a different SNI in the ClientHello (Go `net/tlsdial/tlsdial.go:242`,
+/// `SetConfigExpectedCert`).
+#[derive(Debug)]
+struct ExpectedCertNameVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    cert_name: ServerName<'static>,
+}
+
+impl ServerCertVerifier for ExpectedCertNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.cert_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Read and PEM-decode all certificates from `path`.
 fn load_pem_certs(
     path: &str,
@@ -208,6 +258,47 @@ where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
     connect_alpn::<Io>(server_name, io, []).await
+}
+
+/// Establishes a TLS stream sending `sni_name` in the ClientHello SNI while verifying
+/// the server certificate against `cert_name` (Go `net/tlsdial/tlsdial.go:242`,
+/// `SetConfigExpectedCert`).
+pub async fn connect_with_cert_name<Io>(
+    sni_name: ServerName<'_>,
+    cert_name: ServerName<'static>,
+    io: Io,
+) -> std::io::Result<TlsStream<Io>>
+where
+    Io: AsyncRead + AsyncWrite + Unpin,
+{
+    if sni_name == cert_name {
+        return connect(sni_name, io).await;
+    }
+    let provider = Arc::new(default_provider());
+    let inner = root_stores()
+        .await?
+        .verifier(provider.clone())
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("rustls verifier setup failed: {e}"),
+            )
+        })?;
+    let verifier = Arc::new(ExpectedCertNameVerifier { inner, cert_name });
+    let rustls_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("rustls provider/protocol setup failed: {e}"),
+            )
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(rustls_config))
+        .connect(sni_name.to_owned(), io)
+        .await
 }
 
 /// Establishes a TLS stream with a server over an existing connection, with an optional set of
@@ -574,5 +665,91 @@ mod tests {
 
         assert_eq!(*got, 42);
         assert_eq!(LOADS.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn expected_cert_name_verifier_sends_sni_and_checks_cert_name() {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["cert.derp.example".to_string()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone()],
+                PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let provider = Arc::new(default_provider());
+        let base_verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
+
+        // Matching CertName with distinct SNI succeeds and server observes HostName as SNI.
+        let verifier = Arc::new(ExpectedCertNameVerifier {
+            inner: base_verifier.clone(),
+            cert_name: ServerName::try_from("cert.derp.example")
+                .unwrap()
+                .to_owned(),
+        });
+        let client_cfg = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let sni = ServerName::try_from("front.derp.example")
+            .unwrap()
+            .to_owned();
+        let (client_res, server_res) = tokio::join!(
+            TlsConnector::from(Arc::new(client_cfg)).connect(sni, client_io),
+            TlsAcceptor::from(Arc::new(server_cfg.clone())).accept(server_io),
+        );
+        client_res.expect("handshake must succeed when cert matches CertName");
+        let server_stream = server_res.expect("server accept must succeed");
+        assert_eq!(
+            server_stream.get_ref().1.server_name(),
+            Some("front.derp.example")
+        );
+
+        // Wrong CertName is rejected even when SNI matches the cert.
+        let wrong_verifier = Arc::new(ExpectedCertNameVerifier {
+            inner: base_verifier,
+            cert_name: ServerName::try_from("other.derp.example")
+                .unwrap()
+                .to_owned(),
+        });
+        let wrong_client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(wrong_verifier)
+            .with_no_client_auth();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let sni = ServerName::try_from("cert.derp.example")
+            .unwrap()
+            .to_owned();
+        let (client_res, _server_res) = tokio::join!(
+            TlsConnector::from(Arc::new(wrong_client_cfg)).connect(sni, client_io),
+            TlsAcceptor::from(Arc::new(server_cfg)).accept(server_io),
+        );
+        assert!(
+            client_res.is_err(),
+            "cert not matching expected CertName must fail"
+        );
     }
 }
