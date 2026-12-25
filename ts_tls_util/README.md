@@ -16,7 +16,11 @@ directly, or [`native-tls`].
 
 ## Root Certificates
 
-`ts_tls_util` uses [`webpki_roots::TLS_SERVER_ROOTS`] as the set of root certificates to form
-a root-of-trust. These are the same root certificates trusted by Mozilla. This crate currently
-**does not** check Certificate Revocation Lists (CRLs) to determine if any of the root
-certificates have been revoked.
+`ts_tls_util` verifies server certificates in order against:
+
+1. the operating system's root certificate store (loaded via `rustls-native-certs`, which also honors `SSL_CERT_FILE` and `SSL_CERT_DIR`),
+2. any extra trust anchors named by `TS_RS_EXTRA_CA_PEM`, and
+3. the bundled [`webpki_roots::TLS_SERVER_ROOTS`] (Mozilla's root certificates).
+
+This crate currently **does not** check Certificate Revocation Lists (CRLs) to determine if any of
+the root certificates have been revoked.

@@ -2396,11 +2396,11 @@ the page.
   are no build tags here and no equivalent unconditional accessor; the peerapi client is ordinary
   Rust state whose absence is an `Option`, not a panic.
 - **`Sys.ExtraRootCAs` plumbed through the TLS dial paths** (`net/tlsdial`: `a182b864a`) —
-  **already covered**, and by an older mechanism than upstream's. `ts_tls_util` builds its
-  `RootCertStore` from `webpki_roots::TLS_SERVER_ROOTS` and additively loads extra trust anchors from
-  the PEM file named by `TS_RS_EXTRA_CA_PEM`, which is the same capability reached by configuration
-  rather than by a `tsd.Sys` field. Failure to load is logged and non-fatal, so a bad path cannot
-  silently weaken trust — it surfaces as a handshake error.
+  **covered**. `ts_tls_util` verifies server certificates in order against the OS root store
+  (`rustls-native-certs`), then any extra trust anchors from the PEM file named by
+  `TS_RS_EXTRA_CA_PEM`, and finally the bundled `webpki_roots::TLS_SERVER_ROOTS`. Failure to load
+  the OS store or extra PEM file is logged and non-fatal, so a bad path cannot silently weaken
+  trust — it surfaces as a handshake error.
 - **LetsEncrypt Generation Y roots (`YE`, `YR`)** (`net/bakedroots`: `f65372c9b`) — **not
   applicable as a port**, but it names a real maintenance obligation. Go bakes a hand-curated root
   list into the binary because a Go client cannot rely on the OS trust store everywhere; this tree
