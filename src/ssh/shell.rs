@@ -391,6 +391,38 @@ impl ChildPid {
         .await
     }
 
+    /// Wait for the child to exit, and leave it unreaped, so its process group ID stays its own.
+    /// This never returns once somebody else has reaped it.
+    async fn exited(&self) -> std::process::ExitStatus {
+        /// `tokio` can only wait for a child by reaping it.
+        const POLL: Duration = Duration::from_millis(20);
+        loop {
+            if let Some(status) = self.unreaped_status() {
+                return status;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// The exit status of the child, if it has exited and is unreaped.
+    fn unreaped_status(&self) -> Option<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let mut found = None;
+        self.with_live(|pid| {
+            let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+            found = pid.and_then(|pid| waitid(WaitId::Pid(pid), options).ok().flatten());
+        });
+        let found = found?;
+        // The encoding of `wait`: a signal in the low byte, or else an exit code above it.
+        let code = || (found.exit_status().unwrap_or(0) & 0xff) << 8;
+        let raw = found.terminating_signal().unwrap_or_else(code);
+        Some(std::process::ExitStatus::from_raw(raw))
+    }
+
     #[cfg(test)]
     fn get(&self) -> u32 {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -424,8 +456,8 @@ enum End {
 /// the session must end (Go `killProcessOnContextDone` and `hangupProcess`,
 /// `ssh/tailssh/tailssh.go:1378-1408`, `ssh/tailssh/process_unix.go:126-159`).
 async fn supervise_session<NoticeFut>(
-    child: &mut tokio::process::Child,
-    child_pid: &ChildPid,
+    mut child: tokio::process::Child,
+    child_pid: &Arc<ChildPid>,
     output: impl Future<Output = Option<String>>,
     terminate: Option<oneshot::Receiver<String>>,
     closed: oneshot::Receiver<()>,
@@ -448,10 +480,10 @@ where
                     if message.is_some() {
                         return message;
                     }
-                    exit_status = Some(child_pid.reap(child).await);
+                    exit_status = Some(child_pid.reap(&mut child).await);
                     None
                 }
-                status = child_pid.reap(child) => {
+                status = child_pid.reap(&mut child) => {
                     exit_status = Some(status);
                     let drained = tokio::time::timeout(limits.io_drain, output.as_mut()).await;
                     output_ended = drained.is_ok();
@@ -486,15 +518,29 @@ where
                     notice(message).await;
                 }
             };
-            // The notice can block on a client that does not read, and must not delay the kill. The
-            // shell stays unreaped until then, so its group ID cannot belong to somebody else.
-            let kill = async {
-                if exit_status.is_none() {
-                    tokio::time::sleep(limits.hup_escalation).await;
-                    child_pid.with_live(|pid| signal_shell_group(pid, Signal::SIGKILL));
-                }
-            };
-            tokio::join!(notice, kill);
+            if exit_status.is_some() {
+                notice.await;
+            } else {
+                // On a task of its own. The notice can block on a client that does not read, and must
+                // not delay the kill. The session ends with its shell, and what the shell leaves in
+                // its group still has its time to clean up, and its kill. The shell stays unreaped
+                // until then, so its group ID cannot belong to somebody else.
+                let kill_at = tokio::time::Instant::now() + limits.hup_escalation;
+                let left = child_pid.clone();
+                let killed = tokio::spawn(async move {
+                    tokio::time::sleep_until(kill_at).await;
+                    left.with_live(|pid| signal_shell_group(pid, Signal::SIGKILL));
+                    left.reap(&mut child).await
+                });
+                let exit = async {
+                    tokio::select! {
+                        status = child_pid.exited() => Ok(status),
+                        status = killed => status.map_err(std::io::Error::other)?,
+                    }
+                };
+                let (status, ()) = tokio::join!(exit, notice);
+                return status;
+            }
         }
         End::ClientLeft => {
             if !output_ended {
@@ -507,7 +553,7 @@ where
 
     match exit_status {
         Some(status) => status,
-        None => child_pid.reap(child).await,
+        None => child_pid.reap(&mut child).await,
     }
 }
 
@@ -827,7 +873,7 @@ impl ChannelHandler for ShellHandler {
             }
         };
 
-        let (pty, mut child) = start_shell(&user, env).await?;
+        let (pty, child) = start_shell(&user, env).await?;
         let (pty_read, pty_write) = pty.into_split();
         let child_pid = Arc::new(ChildPid::new(child.id().unwrap_or(0)));
 
@@ -872,7 +918,7 @@ impl ChannelHandler for ShellHandler {
                 }
             };
             let status = supervise_session(
-                &mut child,
+                child,
                 &pump_child_pid,
                 output,
                 terminate,
@@ -1490,8 +1536,8 @@ mod tests {
         end: impl FnOnce(oneshot::Sender<()>),
     ) -> std::process::ExitStatus {
         let (pty, pts) = pty_process::open().expect("open pty");
-        let mut child = sh_in_pty(["-c", script]).spawn(pts).expect("spawn sh");
-        let child_pid = ChildPid::new(child.id().expect("pid"));
+        let child = sh_in_pty(["-c", script]).spawn(pts).expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (mut pty_read, pty_write) = pty.into_split();
         drop(pty_write);
         let (open, closed) = oneshot::channel();
@@ -1510,7 +1556,7 @@ mod tests {
             None
         };
         let session = supervise_session(
-            &mut child,
+            child,
             &child_pid,
             output,
             None,
@@ -1568,11 +1614,11 @@ mod tests {
         // The cap has a notice, and this one reaches the client only once the shell's process
         // group is dead: `sleep` keeps the pipe open until then.
         let (mut held, holder) = std::io::pipe().unwrap();
-        let mut child = sh("trap '' HUP; sleep 1000 & wait; sleep 1000")
+        let child = sh("trap '' HUP; sleep 1000 & wait; sleep 1000")
             .stdout(holder)
             .spawn()
             .expect("spawn sh");
-        let child_pid = ChildPid::new(child.id().expect("pid"));
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (_open, closed) = oneshot::channel();
         let limits = Limits {
             max_duration: Some(Duration::from_millis(300)),
@@ -1580,7 +1626,7 @@ mod tests {
         };
         let mut told = None;
         let session = supervise_session(
-            &mut child,
+            child,
             &child_pid,
             std::future::pending(),
             None,
@@ -1601,19 +1647,62 @@ mod tests {
         assert_eq!(told.as_deref(), Some("Session timeout of 300ms elapsed."));
     }
 
+    /// A session that must end is over as soon as its shell has exited, and does not wait for the kill.
+    /// What the shell left in its process group has its time to clean up, and is killed after it.
+    #[tokio::test]
+    async fn a_session_that_must_end_ends_with_its_shell() {
+        // The pipe is open for as long as a process of the group runs.
+        let (mut held, holder) = std::io::pipe().unwrap();
+        // The last word goes out half way through the time that the group has.
+        let script = "(trap '' HUP; sleep 1.5; echo cleaned-up; exec sleep 1000) & \
+                      trap 'exit 7' HUP; while :; do sleep 0.05; done";
+        let child = sh(script).stdout(holder).spawn().expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+        let (_open, closed) = oneshot::channel();
+        let limits = Limits {
+            max_duration: Some(Duration::from_millis(300)),
+            hup_escalation: Duration::from_secs(3),
+            ..LIMITS
+        };
+        let start = std::time::Instant::now();
+        let output = std::future::pending();
+        let session = supervise_session(
+            child,
+            &child_pid,
+            output,
+            None,
+            closed,
+            limits,
+            async |_| {},
+        );
+        let status = session.await.expect("wait");
+        assert_eq!(status.code(), Some(7), "its trap ran: {status:?}");
+        assert!(start.elapsed() < limits.hup_escalation, "it did not wait");
+
+        let read = move || {
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut held, &mut said).map(|_| said)
+        };
+        let said = tokio::task::spawn_blocking(read);
+        let said = tokio::time::timeout(Duration::from_secs(10), said)
+            .await
+            .expect("the rest of the group is killed");
+        assert_eq!(said.unwrap().unwrap(), "cleaned-up\n");
+    }
+
     /// A process that the shell left behind can hold the terminal open. The session waits for its
     /// output for a limited time (Go `ssh/tailssh/tailssh.go:1602-1618`).
     #[tokio::test]
     async fn the_output_ends_soon_after_the_shell() {
-        let mut child = tokio::process::Command::new("/bin/sh")
+        let child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "exit 3"])
             .spawn()
             .expect("spawn sh");
-        let child_pid = ChildPid::new(child.id().expect("pid"));
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (_open, closed) = oneshot::channel();
         let output = std::future::pending();
         let session = supervise_session(
-            &mut child,
+            child,
             &child_pid,
             output,
             None,
@@ -1632,13 +1721,13 @@ mod tests {
     /// running, the session deadline must remain active and end the child.
     #[tokio::test]
     async fn supervise_session_keeps_deadline_active_after_pty_ends() {
-        let mut child = sh("exec sleep 1000").spawn().expect("spawn sh");
-        let child_pid = ChildPid::new(child.id().expect("pid"));
+        let child = sh("exec sleep 1000").spawn().expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (_open, closed) = oneshot::channel();
         let status = tokio::time::timeout(
             Duration::from_secs(10),
             supervise_session(
-                &mut child,
+                child,
                 &child_pid,
                 async { None },
                 None,
@@ -1655,14 +1744,21 @@ mod tests {
         .expect("wait");
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(nix::libc::SIGHUP));
-        assert_eq!(child_pid.get(), 0);
+        assert_ne!(child_pid.get(), 0, "its group still has its time");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while child_pid.get() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it is reaped after that");
     }
 
     /// Signaling/killing via `child_pid` must work while `supervise_session` is awaiting
     /// `child.wait()` (no mutex held across the wait).
     #[tokio::test]
     async fn supervise_session_allows_close_kill_during_wait() {
-        let mut child = sh("exec sleep 1000").spawn().expect("spawn sh");
+        let child = sh("exec sleep 1000").spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let killer_pid = child_pid.clone();
         let (_open, closed) = oneshot::channel();
@@ -1675,7 +1771,7 @@ mod tests {
         let status = tokio::time::timeout(
             Duration::from_secs(2),
             supervise_session(
-                &mut child,
+                child,
                 &child_pid,
                 async { None },
                 None,
@@ -1705,8 +1801,8 @@ mod tests {
             let mut holder = sh_in_pty(["-c", "while :; do echo line; done"])
                 .spawn(pts)
                 .expect("spawn the process that holds the pty");
-            let mut child = sh("exec sleep 2").spawn().expect("spawn the shell");
-            let child_pid = ChildPid::new(child.id().expect("pid"));
+            let child = sh("exec sleep 2").spawn().expect("spawn the shell");
+            let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
             let (mut recording, mut recorder) = recorder_that_stalls().await;
             let (open, closed) = oneshot::channel();
             let (blocked_tx, mut blocked) = tokio::sync::watch::channel(0_usize);
@@ -1722,7 +1818,7 @@ mod tests {
             };
             let session = tokio::spawn(async move {
                 supervise_session(
-                    &mut child,
+                    child,
                     &child_pid,
                     output,
                     None,
@@ -1821,11 +1917,11 @@ mod tests {
     /// The output that is ready when a channel closes still reaches the recording.
     #[tokio::test]
     async fn a_closed_channel_drains_the_output_that_is_ready() {
-        let mut child = tokio::process::Command::new("/bin/sh")
+        let child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .spawn()
             .expect("spawn sh");
-        let child_pid = ChildPid::new(child.id().expect("pid"));
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (open, closed) = oneshot::channel::<()>();
         drop(open);
         let mut drained = false;
@@ -1836,7 +1932,7 @@ mod tests {
             None
         };
         let session = supervise_session(
-            &mut child,
+            child,
             &child_pid,
             output,
             None,
