@@ -698,7 +698,19 @@ where
     ) -> Result<(), Self::Error> {
         for (key, pkt) in packet_batch.batch_iter() {
             for pkt in pkt {
-                self.send_one(key, pkt.as_ref()).await?;
+                let bytes = pkt.as_ref();
+                if bytes.len() > frame::MAX_PACKET_SIZE {
+                    // Match Go `wgengine/magicsock/derp.go`: log and drop an oversized outbound
+                    // packet rather than tearing down the DERP session.
+                    tracing::warn!(
+                        %key,
+                        len = bytes.len(),
+                        max = frame::MAX_PACKET_SIZE,
+                        "derp send: dropping oversized packet"
+                    );
+                    continue;
+                }
+                self.send_one(key, bytes).await?;
             }
         }
 

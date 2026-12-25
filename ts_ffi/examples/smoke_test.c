@@ -27,6 +27,9 @@ static void addresses(void) {
     CHECK(addr.sa_family == TS_AF_INET);
     CHECK(ts_parse_ip("fd7a:115c:a1e0::1", &addr) >= 0);
     CHECK(addr.sa_family == TS_AF_INET6);
+    char text[INET6_ADDRSTRLEN] = {0};
+    CHECK(inet_ntop(AF_INET6, &addr.sa_data.sockaddr_in6.sin6_addr, text, sizeof(text)));
+    CHECK(strcmp(text, "fd7a:115c:a1e0::1") == 0);
     CHECK(ts_parse_sockaddr("no address", &addr) < 0);
 }
 

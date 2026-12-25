@@ -71,10 +71,10 @@ impl Debug for in_addr_t {
     }
 }
 
-/// IPv6 address.
+/// IPv6 address in network byte order (big-endian octets, matching POSIX `struct in6_addr`).
 #[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct in6_addr_t(pub [u16; 8]);
+pub struct in6_addr_t(pub [u8; 16]);
 
 impl Debug for in6_addr_t {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -96,13 +96,13 @@ impl From<&in6_addr_t> for Ipv6Addr {
 
 impl From<Ipv6Addr> for in6_addr_t {
     fn from(value: Ipv6Addr) -> Self {
-        Self(value.segments())
+        Self(value.octets())
     }
 }
 
 impl From<&Ipv6Addr> for in6_addr_t {
     fn from(value: &Ipv6Addr) -> Self {
-        Self(value.segments())
+        Self::from(*value)
     }
 }
 
@@ -457,5 +457,17 @@ mod tests {
             rc_ip, -1,
             "ts_parse_ip(null) must return -1, not deref null"
         );
+    }
+
+    #[test]
+    fn in6_addr_is_network_byte_order() {
+        let ip: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let ffi_addr: in6_addr_t = ip.into();
+        assert_eq!(
+            ffi_addr.0,
+            ip.octets(),
+            "in6_addr_t must store IPv6 octets in network byte order"
+        );
+        assert_eq!(Ipv6Addr::from(ffi_addr), ip);
     }
 }

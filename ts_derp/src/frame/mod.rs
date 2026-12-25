@@ -24,33 +24,19 @@ pub use header::{Header, RawHeader};
 pub use magic::Magic;
 pub use raw::RawFrame;
 
-/// Maximum size (in bytes) of a packet sent via DERP, not including any on-wire framing overhead.
-/// Equivalent to the max payload size of a [SendPacket], [ForwardPacket], or [RecvPacket] frame
-/// (Go `derp.MaxPacketSize = 64 << 10`).
+/// Maximum size (in bytes) of a packet payload sent via DERP, not including any on-wire framing
+/// overhead or key prefixes. Equivalent to the max payload size of a [SendPacket], [ForwardPacket],
+/// or [RecvPacket] frame (Go `derp.MaxPacketSize = 64 << 10`).
 ///
-/// # Intentional divergence from Go on the bound for a *known inbound* frame
-///
-/// Go applies this 64 KiB bound only on the **send** side (`send`/`ForwardPacket`: "packet too
-/// big"); on the **receive** side every frame — including `RecvPacket` and `ServerInfo` — is bounded
-/// only by the wider [`MAX_RECV_FRAME_SIZE`] (`1 << 20`, Go `recvTimeout`), with `ServerInfo`
-/// additionally validated post-parse against Go's `NonceLen + MaxInfoLen`. This fork deliberately
-/// holds **every known frame** to this tighter 64 KiB cap at decode (`Header::new` /
-/// `Header::try_from`) as well, which is *stricter* than Go on the inbound path. This is the safe
-/// direction: it bounds a single inbound frame's allocation to 64 KiB rather than 1 MiB (16× tighter
-/// anti-DoS), and it drops no real traffic — a real DERP server relays WireGuard/disco datagrams
-/// whose payload (plus a `RecvPacket`/`ForwardPacket` frame's 32-byte source-key prefix) stays well
-/// under `MAX_PACKET_SIZE`; Tailscale's tunnel MTU is ~1280 B, so the 64 KiB–1 MiB *frame-body* band
-/// is never legitimately used (a production `ServerInfo` is likewise a few hundred bytes). An unknown
-/// (forward-extension) frame is still read and skipped up to [`MAX_RECV_FRAME_SIZE`] so a newer
-/// server is never disconnected.
+/// Applied on the send side to the packet payload without the key prefix (matching Go
+/// `derp.Client.send` and `ForwardPacket`). On the receive side, complete frame bodies (including
+/// key prefixes and control frames such as `ServerInfo`) are bounded by [`MAX_RECV_FRAME_SIZE`].
 pub const MAX_PACKET_SIZE: usize = 64 << 10;
 
-/// Upper bound (in bytes) on any frame body the receive codec will read off the wire before
-/// rejecting it as malformed. Matches Go `derp.go` `recvTimeout`'s `1<<20` cap — a generous safety
-/// bound that is **larger** than [`MAX_PACKET_SIZE`] so the codec can read (and, for an unknown
-/// type, skip) a large frame a forward-extended server might emit, rather than tearing the
-/// connection down. Known frames are still bounded to [`MAX_PACKET_SIZE`] at `Header` build time
-/// (see the divergence note there); this is only the read/skip ceiling for unknown frames.
+/// Upper bound (in bytes) on any frame body the receive codec and [`Header`] will accept. Matches
+/// Go `derp_client.go` `recvTimeout`'s `1 << 20` (1 MiB) cap, which accommodates `RecvPacket` and
+/// `ForwardPacket` frames carrying a full [`MAX_PACKET_SIZE`] payload plus key prefixes, as well as
+/// large `ServerInfo` payloads and unknown forward-extension frames.
 pub const MAX_RECV_FRAME_SIZE: usize = 1 << 20;
 
 /// Minimum frequency (in seconds) at which the DERP server sends [`KeepAlive`] frames to each DERP

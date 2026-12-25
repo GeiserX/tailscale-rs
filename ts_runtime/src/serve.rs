@@ -83,6 +83,15 @@ struct Callers {
 /// TCP socket, ~512 KiB of rx+tx buffers — see `tcp_buffer_size` in AGENTS.md).
 const MAX_SERVE_CONNS_PER_PORT: usize = 256;
 
+/// Time limit for the TLS handshake on an accepted Serve connection, matching Funnel's
+/// `HANDSHAKE_TIMEOUT`. This is a deliberate difference from Go, which sets no handshake timeout
+/// here because it also has no cap on concurrent connections.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Time limit for reading the HTTP request head on a Serve connection. Like [`HANDSHAKE_TIMEOUT`],
+/// this is a deliberate difference from Go, which has no per-port connection cap.
+const HTTP_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A connection handed back to the embedder for a [`ServeTarget::Accept`] port (the in-process
 /// stand-in for Go `tsnet`'s `ListenTLS`-returned `net.Listener`).
 ///
@@ -310,8 +319,27 @@ async fn run_port(
     accept_tx: mpsc::Sender<ServeAccepted>,
     callers: Callers,
 ) -> Result<(), netstack::netcore::Error> {
+    run_port_with_cap(
+        listener,
+        port,
+        rp,
+        accept_tx,
+        callers,
+        MAX_SERVE_CONNS_PER_PORT,
+    )
+    .await
+}
+
+async fn run_port_with_cap(
+    listener: TcpListener,
+    port: u16,
+    rp: ResolvedPort,
+    accept_tx: mpsc::Sender<ServeAccepted>,
+    callers: Callers,
+    max_conns: usize,
+) -> Result<(), netstack::netcore::Error> {
     let rp = Arc::new(rp);
-    let inflight = Arc::new(Semaphore::new(MAX_SERVE_CONNS_PER_PORT));
+    let inflight = Arc::new(Semaphore::new(max_conns));
 
     loop {
         // Acquire a permit BEFORE accepting so the loop back-pressures at the cap.
@@ -353,10 +381,15 @@ async fn dispatch_conn(
                 return;
             };
             let src = overlay.remote_addr();
-            let tls = match acceptor.accept(overlay).await {
-                Ok(s) => s,
-                Err(e) => {
+            let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(overlay)).await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     tracing::debug!(%port, error = %e, "serve: TLS handshake failed; dropping conn");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%port, "serve: TLS handshake timed out; dropping conn");
                     return;
                 }
             };
@@ -467,10 +500,21 @@ const MAX_HTTP_HEAD: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 
 /// Read the HTTP request head (up to and including `\r\n\r\n`) from a TLS-terminated stream into a
-/// buffer. Returns `(buf, header_end)` where `header_end` is the offset just past the terminator, or
-/// `None` if the peer closed early or the head exceeded [`MAX_HTTP_HEAD`]. Hand-rolled (no
-/// axum/hyper); mirrors the peerAPI router's head-read style.
+/// buffer within [`HTTP_HEAD_TIMEOUT`]. Returns `(buf, header_end)` where `header_end` is the
+/// offset just past the terminator, or `None` if the peer closed early, timed out, or the head
+/// exceeded [`MAX_HTTP_HEAD`]. Hand-rolled (no axum/hyper); mirrors the peerAPI router's head-read
+/// style.
 async fn read_http_head<S>(stream: &mut S) -> Option<(Vec<u8>, usize)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(HTTP_HEAD_TIMEOUT, read_http_head_inner(stream))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_http_head_inner<S>(stream: &mut S) -> Option<(Vec<u8>, usize)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2551,6 +2595,159 @@ mod tests {
                 "expected a 400 for {target}, got {got:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_tls_handshakes_time_out_and_free_slots() {
+        use netstack::{CreateSocket as _, HasChannel as _, netcore::NetstackControl as _};
+        use tokio::io::AsyncReadExt as _;
+
+        let cert_pem = b"-----BEGIN CERTIFICATE-----
+MIIBDzCBwqADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDDA5mdW5uZWwuaW52YWxp
+ZDAeFw0yNjEyMTIxMjI2MDBaFw0zNjEyMDkxMjI2MDBaMBkxFzAVBgNVBAMMDmZ1
+bm5lbC5pbnZhbGlkMCowBQYDK2VwAyEAO2onvM62pC1io6jQKm8Nc2UyFXcd4kOm
+OsBIoYtZ2imjLzAtMB0GA1UdDgQWBBSMMMl+f9VGDOO5YttM11h57s2KvTAMBgNV
+HRMBAf8EAjAAMAUGAytlcANBAMp6zCpJFN8H5xfmIToOD4R+LqwbbF4ghqYMCLSS
+KDxrmyqjS2QfUAu03dnCd3DyjyEaupwVhbaKgnSU+oIjNAk=
+-----END CERTIFICATE-----";
+        let key_pem = b"-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+-----END PRIVATE KEY-----";
+        let acceptor = ts_control::tls_acceptor(
+            ts_control::certified_key_from_pem(cert_pem, key_pem).unwrap(),
+        )
+        .unwrap();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut stacks = tokio::task::JoinSet::new();
+        stacks.spawn(async move {
+            server.run_tokio().await;
+        });
+        stacks.spawn(async move {
+            client.run_tokio().await;
+        });
+        let local: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+        srv.set_ips([local.ip()]).await.unwrap();
+        cli.set_ips(["192.0.2.2".parse().unwrap()]).await.unwrap();
+
+        let listener = srv
+            .tcp_listen(std::net::SocketAddr::from(([0, 0, 0, 0], local.port())))
+            .await
+            .unwrap();
+        let (accept_tx, _accept_rx) = mpsc::channel(4);
+        let rp = ResolvedPort {
+            target: ServeTarget::Text {
+                body: "hello".into(),
+            },
+            acceptor: Some(acceptor),
+        };
+        let port_task = tokio::spawn(run_port_with_cap(
+            listener,
+            443,
+            rp,
+            accept_tx,
+            Callers {
+                tracker: None,
+                proxy_map: ProxyMapper::default(),
+            },
+            2,
+        ));
+
+        // Fill all 2 slots with silent connections that never send a TLS ClientHello.
+        let mut silent1 = cli
+            .tcp_connect("192.0.2.2:40001".parse().unwrap(), local)
+            .await
+            .unwrap();
+        let mut silent2 = cli
+            .tcp_connect("192.0.2.2:40002".parse().unwrap(), local)
+            .await
+            .unwrap();
+
+        // Both silent connections must be dropped once HANDSHAKE_TIMEOUT elapses.
+        let mut b = [0u8; 1];
+        let eof1 = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(5),
+            silent1.read(&mut b),
+        )
+        .await
+        .expect("silent TLS handshake 1 must time out");
+        assert!(matches!(eof1, Ok(0) | Err(_)));
+
+        let eof2 = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT + std::time::Duration::from_secs(5),
+            silent2.read(&mut b),
+        )
+        .await
+        .expect("silent TLS handshake 2 must time out");
+        assert!(matches!(eof2, Ok(0) | Err(_)));
+
+        // Now that the slots are free, a 3rd connection must be accepted and reach the TLS
+        // acceptor promptly (sending a bogus record triggers a TLS alert and close instead of
+        // waiting on a full semaphore).
+        let mut tcp3 = cli
+            .tcp_connect("192.0.2.2:40003".parse().unwrap(), local)
+            .await
+            .unwrap();
+        tcp3.write_all(b"not-tls\r\n").await.unwrap();
+        let mut resp = Vec::new();
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tcp3.read_to_end(&mut resp),
+        )
+        .await
+        .expect("3rd connection must be accepted once silent handshakes time out");
+        assert!(
+            matches!(drained, Ok(_) | Err(_)),
+            "3rd connection closed after TLS alert"
+        );
+
+        port_task.abort();
+        drop(stacks);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_http_head_times_out_and_frees_slot() {
+        let inflight = Arc::new(Semaphore::new(2));
+        let target = Arc::new(ServeTarget::Path {
+            handlers: text_mux(),
+        });
+
+        // Fill all 2 slots with silent post-TLS streams that never send an HTTP request head.
+        let mut held_clients = Vec::new();
+        for _ in 0..2 {
+            let permit = inflight.clone().acquire_owned().await.unwrap();
+            let (client, server) = tokio::io::duplex(4096);
+            held_clients.push(client);
+            let target = target.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                serve_http(443, server, &target, std::future::ready(anonymous())).await;
+            });
+        }
+
+        // All permits are held; acquiring a 3rd must wait until HTTP_HEAD_TIMEOUT fires.
+        let permit3 = tokio::time::timeout(
+            HTTP_HEAD_TIMEOUT + std::time::Duration::from_secs(5),
+            inflight.clone().acquire_owned(),
+        )
+        .await
+        .expect("silent HTTP head reads must time out and release slots")
+        .unwrap();
+
+        let (mut client3, server3) = tokio::io::duplex(4096);
+        let t = tokio::spawn(async move {
+            let _permit = permit3;
+            serve_http(443, server3, &target, std::future::ready(anonymous())).await;
+        });
+        client3
+            .write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let got = drain_to_string(client3).await;
+        t.await.unwrap();
+        assert_eq!(got, "root");
+        drop(held_clients);
     }
 
     // NOTE: a live bind+accept test needs a running netstack channel + overlay; the existing

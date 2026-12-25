@@ -67,6 +67,24 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   match all variants. `ts_control` logs the refusal text escaped and shortened, and maps it to
   `InternalErrorKind::NoiseHandshake`.
 
+### C API (`ts_ffi`) configuration validation
+
+- `ts_init` and `ts_init_from_key_file` now return `NULL` when given malformed or non-UTF-8
+  configuration text instead of falling back to defaults or dropping entries:
+  - `control_server_url` must be `NULL`, `""` (both select the default server), or a valid UTF-8
+    URL.
+  - `hostname`, `client_name`, `exit_node`, and `auth_token` must be `NULL` or valid UTF-8.
+  - Every non-`NULL` entry in `tags` must be valid UTF-8.
+  - Every non-`NULL` entry in `advertise_routes` must be valid UTF-8 and a valid CIDR prefix.
+
+### C API (`ts_ffi`) IPv6 address layout
+
+- `ts_in6_addr_t` is now `uint8_t[16]` in network byte order (matching `ts_in_addr_t` and POSIX
+  `struct in6_addr`), instead of `uint16_t[8]` in host byte order. On little-endian platforms,
+  bytes passed to or read from `inet_ntop` and `inet_pton` are no longer byte-swapped. If your C
+  caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
+  update it to treat the 16 bytes as network-order octets.
+
 ## 0.70.0
 
 ### Setting an exit node
