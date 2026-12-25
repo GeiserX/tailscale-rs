@@ -209,7 +209,7 @@ pub(crate) async fn logout_with(
     // Same Hostinfo identity as a normal register (see `register()`), so the logout request looks
     // like a genuine node rather than a skeleton. Bound before the request so the owned strings
     // outlive the borrowing `HostInfo`.
-    let host = crate::hostinfo::HostInfoData::detect();
+    let host = crate::hostinfo::HostInfoData::probe().await;
     let client_name = config.format_client_name();
     let services_hash = crate::services_hash(&config.advertised_vip_services());
     let ssh_host_keys = config.ssh_servers.host_keys();

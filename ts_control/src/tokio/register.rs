@@ -251,18 +251,6 @@ pub(super) fn register_hostinfo<'a>(
             .current_hostname(config)
             .map(std::borrow::Cow::Borrowed),
         app: client_name.into(),
-        ipn_version: host.ipn_version.as_str().into(),
-        os: host.os.as_str().into(),
-        os_version: host.os_version.as_str().into(),
-        go_arch: host.go_arch.as_str().into(),
-        go_version: host.go_version.as_str().into(),
-        machine: host.machine.as_str().into(),
-        distro: host.distro.as_str().into(),
-        distro_version: host.distro_version.as_str().into(),
-        distro_code_name: host.distro_code_name.as_str().into(),
-        container: host.container,
-        env: host.env,
-        cloud: host.cloud.as_str().into(),
         routable_ips: {
             let routes = carried.current_routes(config);
             (!routes.is_empty()).then_some(routes)
@@ -294,6 +282,7 @@ pub(super) fn register_hostinfo<'a>(
         net_info: carried.net_info(),
         ..Default::default()
     };
+    host.describe_in(&mut host_info);
     config.describe_in(&mut host_info);
     host_info
 }
@@ -405,7 +394,7 @@ async fn register_with<T>(
     // Host-environment facts (OS / version / arch / machine / a Tailscale-shaped IPNVersion), so the
     // advertised Hostinfo matches a genuine Tailscale/tsnet node rather than an empty shell. Bound
     // before the request so its owned strings outlive the borrowing `HostInfo`.
-    let host = crate::hostinfo::HostInfoData::detect();
+    let host = crate::hostinfo::HostInfoData::probe().await;
     let client_name = config.format_client_name();
 
     // Unwrap a Tailnet Lock pre-signed auth key (`<key>--TL<sig>-<priv>`, Go `doLogin`,

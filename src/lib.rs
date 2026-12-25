@@ -1027,8 +1027,8 @@ impl Device {
 
     /// The host facts this node advertises to control in every register and map request: Go
     /// `hostinfo.New()`, which `tailscale debug hostinfo` prints. They are the client version, the
-    /// OS and its version, the arch and machine, the Linux distro, and the container and
-    /// managed-environment detection.
+    /// OS and its version, the arch and machine, the Linux distro, the model of the device, and the
+    /// desktop, container, cloud and managed-environment detection.
     ///
     /// The engine detects them the same way for each request it sends, so this is what control
     /// sees. The node's own Hostinfo fields (hostname, routes, services) come from the [`Config`]

@@ -105,6 +105,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
+# The version of Windows for `Hostinfo.OSVersion`. `ts_host_net` has it already.
+windows-registry = "0.6.1"
 
 [dev-dependencies]
 # The fake DERP servers in `tests/derp_tls_fallback.rs` seal their `ServerInfo` with it.
