@@ -74,7 +74,7 @@ use crate::{
     magic_dns::DnsView,
     overlay_dialer::OverlayDialer,
     packetfilter::{CapGrants, LiveFilterRx},
-    peerapi_doh::{find_header_end, write_status},
+    peerapi_doh::{find_header_end, write_status, write_status_with_headers},
     taildrop::{TaildropError, TaildropStore},
 };
 
@@ -811,6 +811,11 @@ async fn route_conn(
     let full_path = req.path.unwrap_or("");
 
     let route = classify_route(&method, full_path);
+    let extra_headers = if request_should_get_security_headers(&req) {
+        BROWSER_SECURITY_HEADERS
+    } else {
+        ""
+    };
     let ingress_target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
     let ingress_src = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
 
@@ -832,7 +837,7 @@ async fn route_conn(
     );
     let view = call.view(view_rx);
     if (outside_lock && !open_to_all) || (route != Route::Root && view.is_none()) {
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
     }
     // What the peer may do goes by this view, also when the address goes to another peer meanwhile.
     let view = view.unwrap_or_default();
@@ -854,6 +859,7 @@ async fn route_conn(
                 inside_lock(stream),
                 seed,
                 header_end,
+                extra_headers,
                 encoded_name,
                 offset,
                 content_length,
@@ -874,6 +880,7 @@ async fn route_conn(
                 let src = stream.remote_addr();
                 handle_taildrop_get(
                     inside_lock(stream),
+                    extra_headers,
                     encoded_name,
                     src,
                     judged,
@@ -896,12 +903,13 @@ async fn route_conn(
                 } else {
                     "403 Forbidden"
                 };
-                write_status(&mut inside_lock(stream), status).await
+                write_status_with_headers(&mut inside_lock(stream), status, extra_headers).await
             }
             Route::Ingress => {
                 let src = stream.remote_addr();
                 handle_ingress(
                     stream,
+                    extra_headers,
                     ingress_target,
                     ingress_src,
                     src,
@@ -920,10 +928,10 @@ async fn route_conn(
                 } else {
                     "403 Forbidden"
                 };
-                write_status(&mut stream, status).await
+                write_status_with_headers(&mut stream, status, extra_headers).await
             }
             Route::Root => {
-                let response = root_response(&method, stream.remote_addr().ip());
+                let response = root_response(&method, stream.remote_addr().ip(), extra_headers);
                 stream.write_all(response.as_bytes()).await?;
                 stream.flush().await
             }
@@ -934,6 +942,7 @@ async fn route_conn(
                     inside_lock(stream),
                     seed,
                     header_end,
+                    extra_headers,
                     dialer,
                     || call.view(view_rx),
                     view_rx,
@@ -1013,16 +1022,44 @@ fn classify_route(method: &str, full_path: &str) -> Route {
     Route::DohOrOther
 }
 
+/// Browser-protection response headers sent on browser-like PeerAPI requests, matching Go
+/// `ipn/ipnlocal/peerapi.go:408-413`.
+const BROWSER_SECURITY_HEADERS: &str = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; script-src-elem 'none'; script-src-attr 'none'; style-src 'unsafe-inline'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\n";
+
+/// Whether a PeerAPI request looks like a browser and should receive [`BROWSER_SECURITY_HEADERS`],
+/// matching Go `peerAPIRequestShouldGetSecurityHeaders` (`ipn/ipnlocal/peerapi.go:351-369`).
+fn request_should_get_security_headers(req: &httparse::Request<'_, '_>) -> bool {
+    let has_deflate = req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
+        .filter_map(|h| std::str::from_utf8(h.value).ok())
+        .flat_map(|v| v.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("deflate"));
+    if has_deflate {
+        return true;
+    }
+    if let Some(ua) = header_value(req, "user-agent")
+        && (ua.starts_with("Mozilla/") || ua.bytes().filter(|&b| b == b' ').count() > 2)
+    {
+        return true;
+    }
+    if header_value(req, "accept-language").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    false
+}
+
 /// The answer to `/`: Go greets every peer with a small page (v1.106.0
 /// `ipn/ipnlocal/peerapi.go:453-467`), and a PeerAPI ping is a `HEAD` of it that expects a 200.
 /// A `HEAD` gets the headers only.
-fn root_response(method: &str, peer: std::net::IpAddr) -> String {
+fn root_response(method: &str, peer: std::net::IpAddr, extra_headers: &str) -> String {
     let body = format!(
         "<html>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<body>\n\
          <h1>Hello, {peer}</h1>\nThis is my Tailscale device.\n"
     );
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -1326,6 +1363,7 @@ fn ingress_101_response() -> &'static [u8] {
 #[allow(clippy::too_many_arguments)]
 async fn handle_ingress(
     mut stream: TcpStream,
+    extra_headers: &str,
     target: Option<String>,
     src_header: Option<String>,
     src: SocketAddr,
@@ -1337,12 +1375,12 @@ async fn handle_ingress(
     // (1) Capability gate first (Go `ipn/ipnlocal/serve.go:1684-1688`): deny peers without
     // `https://tailscale.com/cap/ingress` before validating headers or leaking funnel state.
     if !ingress_allowed(view_rx, filter_rx, cap_grants_rx, src) {
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
     }
 
     // (2) The target header is mandatory — it names the service this node must serve.
     let Some(target) = target.filter(|target| crate::funnel::is_host_port(target)) else {
-        return write_status(&mut stream, "400 Bad Request").await;
+        return write_status_with_headers(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
     // (3) A funnel listener must be active for that target (sink installed). Snapshot the sink under the lock, then
@@ -1352,7 +1390,7 @@ async fn handle_ingress(
         guard.get(&target).cloned()
     };
     let Some(sink) = sink else {
-        return write_status(&mut stream, "404 Not Found").await;
+        return write_status_with_headers(&mut stream, "404 Not Found", extra_headers).await;
     };
 
     // Hijack: switch the connection into a raw bidirectional stream. From here on the bytes are the
@@ -1432,20 +1470,26 @@ fn percent_decode_strict(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Write an empty-body HTTP/1.1 status response to any async stream.
+/// Write an empty-body HTTP/1.1 status response to any async stream, with optional pre-formatted
+/// headers (each ending in `\r\n`).
 async fn write_http_status<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     status: &str,
+    extra_headers: &str,
 ) -> std::io::Result<()> {
-    let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
 }
 
 /// Handle one `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums)
 /// Taildrop resume request (Go `feature/taildrop/peerapi.go:85-123`).
+#[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_get(
     stream: InsideLock<'_, TcpStream>,
+    extra_headers: &str,
     encoded_name: String,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -1455,6 +1499,7 @@ async fn handle_taildrop_get(
 ) -> std::io::Result<()> {
     handle_taildrop_get_stream(
         stream,
+        extra_headers,
         encoded_name,
         src,
         view_rx,
@@ -1467,8 +1512,10 @@ async fn handle_taildrop_get(
 
 /// Stream-generic implementation of [`handle_taildrop_get`] so tests drive the real production
 /// handler over `tokio::io::duplex`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     mut stream: S,
+    extra_headers: &str,
     encoded_name: String,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -1477,12 +1524,12 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     taildrop: Option<Arc<TaildropStore>>,
 ) -> std::io::Result<()> {
     let Some(store) = taildrop else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
     let Some(client_id) =
         taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
     else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
 
     if encoded_name.is_empty() {
@@ -1500,7 +1547,7 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
                 };
                 body.push(b'\n');
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(head.as_bytes()).await?;
@@ -1508,14 +1555,14 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
                 stream.flush().await
             }
             Err(TaildropError::InvalidFileName) => {
-                write_http_status(&mut stream, "400 Bad Request").await
+                write_http_status(&mut stream, "400 Bad Request", extra_headers).await
             }
             Err(TaildropError::Busy) => {
-                write_http_status(&mut stream, "503 Service Unavailable").await
+                write_http_status(&mut stream, "503 Service Unavailable", extra_headers).await
             }
             Err(e) => {
                 tracing::warn!(error = %e, %src, "taildrop get partial list: error");
-                write_http_status(&mut stream, "500 Internal Server Error").await
+                write_http_status(&mut stream, "500 Internal Server Error", extra_headers).await
             }
         }
     } else {
@@ -1523,7 +1570,7 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
         // Run file open, disk reads, and SHA-256 hashing on blocking threads so a peer cannot
         // starve the async runtime; enforce per-peer and global concurrency caps (`503`).
         let Some(name) = percent_decode_strict(&encoded_name) else {
-            return write_http_status(&mut stream, "400 Bad Request").await;
+            return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
         };
         let open_res =
             tokio::task::spawn_blocking(move || store.open_partial_hasher(&client_id, &name))
@@ -1532,18 +1579,21 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
         let mut hasher = match open_res {
             Ok(h) => h,
             Err(TaildropError::InvalidFileName) => {
-                return write_http_status(&mut stream, "400 Bad Request").await;
+                return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
             }
             Err(TaildropError::Busy) => {
-                return write_http_status(&mut stream, "503 Service Unavailable").await;
+                return write_http_status(&mut stream, "503 Service Unavailable", extra_headers)
+                    .await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, %src, "taildrop get partial hashes: open error");
-                return write_http_status(&mut stream, "500 Internal Server Error").await;
+                return write_http_status(&mut stream, "500 Internal Server Error", extra_headers)
+                    .await;
             }
         };
-        let head =
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(head.as_bytes()).await?;
         const BLOCKS_PER_BATCH: usize = 16;
         loop {
@@ -1585,6 +1635,7 @@ async fn handle_taildrop_put(
     stream: InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
     content_length: Option<u64>,
@@ -1598,6 +1649,7 @@ async fn handle_taildrop_put(
         stream,
         seed,
         header_end,
+        extra_headers,
         encoded_name,
         offset,
         content_length,
@@ -1617,6 +1669,7 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
     content_length: Option<u64>,
@@ -1628,52 +1681,69 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     // Access gate first — before any name decode or filesystem path is built.
     let Some(store) = taildrop else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
     let Some(client_id) =
         taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
     else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
 
     let Some(name) = percent_decode_strict(&encoded_name) else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
     let Ok(offset) = offset else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
     // Content-Length bounds the body. A missing length is a 400 (we don't support chunked uploads).
     let Some(content_length) = content_length else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
     let Some(expected_len) = offset.checked_add(content_length) else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
     // Stream the body to the store: feed the already-read seed body bytes first, then the rest of
     // the stream, capped at exactly `content_length`, with an idle deadline that resets whenever
     // body bytes arrive.
     let body_seed = seed[header_end..].to_vec();
-    let reader = IdleTimeoutReader::new(BodyReader::new(body_seed, &mut stream, content_length), IDLE_TIMEOUT);
+    let reader = IdleTimeoutReader::new(
+        BodyReader::new(body_seed, &mut stream, content_length),
+        IDLE_TIMEOUT,
+    );
 
     let reply = match store
         .put_file_for_client(&client_id, &name, reader, offset, expected_len)
         .await
     {
         Ok(_total) => timeout(IDLE_TIMEOUT, async {
-            stream.write_all(&taildrop_ok_response()).await?;
+            stream
+                .write_all(&taildrop_ok_response_with_headers(extra_headers))
+                .await?;
             stream.flush().await
         })
         .await,
         Err(TaildropError::InvalidFileName) => {
-            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "400 Bad Request")).await
+            timeout(
+                IDLE_TIMEOUT,
+                write_http_status(&mut stream, "400 Bad Request", extra_headers),
+            )
+            .await
         }
         Err(TaildropError::FileExists) => {
-            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "409 Conflict")).await
+            timeout(
+                IDLE_TIMEOUT,
+                write_http_status(&mut stream, "409 Conflict", extra_headers),
+            )
+            .await
         }
         Err(TaildropError::Busy) => {
-            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "503 Service Unavailable")).await
+            timeout(
+                IDLE_TIMEOUT,
+                write_http_status(&mut stream, "503 Service Unavailable", extra_headers),
+            )
+            .await
         }
         Err(TaildropError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
             tracing::debug!(error = %e, %src, "taildrop put: upload timed out while idle");
@@ -1681,7 +1751,11 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
         Err(TaildropError::Io(e)) => {
             tracing::warn!(error = %e, %src, "taildrop put: I/O error");
-            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "500 Internal Server Error")).await
+            timeout(
+                IDLE_TIMEOUT,
+                write_http_status(&mut stream, "500 Internal Server Error", extra_headers),
+            )
+            .await
         }
     };
     match reply {
@@ -1695,10 +1769,15 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 /// The full Taildrop success response bytes: `200 OK` with body exactly `"{}\n"` and
 /// `Content-Length: 3` (Go `taildropResp`). Pure so the exact wire bytes are unit-testable.
+#[cfg(test)]
 fn taildrop_ok_response() -> Vec<u8> {
+    taildrop_ok_response_with_headers("")
+}
+
+fn taildrop_ok_response_with_headers(extra_headers: &str) -> Vec<u8> {
     const BODY: &[u8] = b"{}\n";
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         BODY.len()
     );
     let mut out = head.into_bytes();
@@ -2571,10 +2650,10 @@ pub(crate) mod tests {
         assert_eq!(classify_route("GET", "/?x=1"), Route::Root);
 
         let peer = "192.0.2.1".parse().unwrap();
-        let head = root_response("HEAD", peer);
+        let head = root_response("HEAD", peer, "");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.ends_with("\r\n\r\n"), "a HEAD answer has no body");
-        let get = root_response("GET", peer);
+        let get = root_response("GET", peer, "");
         let body = get.strip_prefix(&head).expect("same headers");
         assert!(body.contains("Hello, 192.0.2.1"));
         assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
@@ -2663,6 +2742,7 @@ pub(crate) mod tests {
                 let h = tokio::spawn(async move {
                     handle_taildrop_get_stream(
                         server,
+                        "",
                         encoded_name,
                         src,
                         &view_rx,
@@ -2693,6 +2773,7 @@ pub(crate) mod tests {
                         server,
                         Vec::new(),
                         0,
+                        "",
                         encoded_name,
                         offset,
                         content_length,
@@ -3029,6 +3110,7 @@ pub(crate) mod tests {
                 let h = tokio::spawn(async move {
                     handle_taildrop_get_stream(
                         server,
+                        "",
                         encoded,
                         peer_src,
                         &view_rx,
@@ -3119,6 +3201,7 @@ pub(crate) mod tests {
                     server,
                     Vec::new(),
                     0,
+                    "",
                     "ok.bin".to_string(),
                     Ok(u64::MAX),
                     Some(1),
@@ -3640,6 +3723,7 @@ pub(crate) mod tests {
             let mut dialed = dialed.unwrap();
             handle_ingress(
                 accepted.unwrap(),
+                "",
                 Some(target.to_owned()),
                 None,
                 from,
@@ -4995,4 +5079,103 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn browser_like_peerapi_requests_get_security_headers_and_go_clients_do_not() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let send = |port: u16, req: &'static str| {
+            let cli = cli.clone();
+            async move {
+                let mut conn = cli
+                    .tcp_connect(SocketAddr::new(peer_a, port), SocketAddr::new(node, 8080))
+                    .await
+                    .unwrap();
+                conn.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                conn.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8(resp).unwrap()
+            }
+        };
+
+        let expected_csp = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; script-src-elem 'none'; script-src-attr 'none'; style-src 'unsafe-inline'\r\n";
+        let cases = [
+            (
+                40100,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
+                true,
+            ),
+            (
+                40101,
+                "GET / HTTP/1.1\r\nHost: peer\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+                true,
+            ),
+            (
+                40102,
+                "GET / HTTP/1.1\r\nHost: peer\r\nAccept-Language: en-US\r\n\r\n",
+                true,
+            ),
+            (
+                40103,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: one two three four\r\n\r\n",
+                true,
+            ),
+            (
+                40104,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: Go-http-client/1.1\r\n\r\n",
+                false,
+            ),
+        ];
+
+        for (port, req, want_headers) in cases {
+            let resp = timeout(Duration::from_secs(10), send(port, req))
+                .await
+                .unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp:?}");
+            assert_eq!(
+                resp.contains(expected_csp),
+                want_headers,
+                "CSP header mismatch for {req:?}: {resp:?}"
+            );
+            assert_eq!(
+                resp.contains("X-Frame-Options: DENY\r\n"),
+                want_headers,
+                "X-Frame-Options mismatch for {req:?}: {resp:?}"
+            );
+            assert_eq!(
+                resp.contains("X-Content-Type-Options: nosniff\r\n"),
+                want_headers,
+                "X-Content-Type-Options mismatch for {req:?}: {resp:?}"
+            );
+        }
+    }
 }
