@@ -482,6 +482,22 @@ pub struct IssuedCert {
     pub key_pem: String,
 }
 
+fn build_csr(name: &str) -> Result<(Vec<u8>, String), CertError> {
+    let mut cert_params = rcgen::CertificateParams::new(vec![name.to_string()])
+        .map_err(|e| CertError::Acme(format!("building CSR params: {e}")))?;
+    // Clear rcgen's default CommonName ("rcgen self signed cert"): Let's Encrypt treats a
+    // non-empty CN as a requested identifier and rejects the finalize request when it does not
+    // match the order. Leaving the subject empty lets the SAN carry the domain without hitting
+    // the 64-byte CommonName length limit.
+    cert_params.distinguished_name = rcgen::DistinguishedName::new();
+    let cert_key = rcgen::KeyPair::generate()
+        .map_err(|e| CertError::Acme(format!("generating cert key: {e}")))?;
+    let csr = cert_params
+        .serialize_request(&cert_key)
+        .map_err(|e| CertError::Acme(format!("serializing CSR: {e}")))?;
+    Ok((csr.der().to_vec(), cert_key.serialize_pem()))
+}
+
 /// Issue a real certificate for `name` via the full RFC 8555 DNS-01 flow against `directory_url`.
 ///
 /// `account_key` is the persisted ACME account key (see [`AcmeAccountKey::generate`]); `publisher`
@@ -618,15 +634,8 @@ pub async fn issue_certificate(
     }
 
     // 8. Finalize: fresh cert key + CSR for `name`.
-    let cert_params = rcgen::CertificateParams::new(vec![name.to_string()])
-        .map_err(|e| CertError::Acme(format!("building CSR params: {e}")))?;
-    let cert_key = rcgen::KeyPair::generate()
-        .map_err(|e| CertError::Acme(format!("generating cert key: {e}")))?;
-    let csr = cert_params
-        .serialize_request(&cert_key)
-        .map_err(|e| CertError::Acme(format!("serializing CSR: {e}")))?;
-    let csr_b64 = b64u(csr.der());
-    let cert_key_pem = cert_key.serialize_pem();
+    let (csr_der, cert_key_pem) = build_csr(name)?;
+    let csr_b64 = b64u(&csr_der);
 
     // Known simplification: we finalize as soon as the last authorization is `valid` without first
     // polling the order to `ready` (RFC 8555 §7.4 `pending`→`ready`). Most CAs (LE, Pebble) accept
@@ -1275,6 +1284,76 @@ mod tests {
             CsrPubKey(bit_str[1..].to_vec())
         }
 
+        // Extract the set of requested identifiers from a PKCS#10 CSR the way Let's Encrypt
+        // (Boulder) does: Subject CommonName (if any) plus all SAN dNSName entries.
+        fn csr_identifiers(csr_der: &[u8]) -> std::collections::BTreeSet<String> {
+            const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+            const OID_EXT_REQ: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+            const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+
+            let mut idents = std::collections::BTreeSet::new();
+            let (_, req_seq, _) = der_tlv(csr_der).unwrap();
+            let (_, cri, _) = der_tlv(req_seq).unwrap();
+            // version
+            let (_, _, rest) = der_tlv(cri).unwrap();
+            // subject (Name = SEQUENCE OF RDN)
+            let (_, mut subject, rest) = der_tlv(rest).unwrap();
+            while !subject.is_empty() {
+                let (_, mut rdn, next_rdn) = der_tlv(subject).unwrap();
+                subject = next_rdn;
+                while !rdn.is_empty() {
+                    let (_, atv, next_atv) = der_tlv(rdn).unwrap();
+                    rdn = next_atv;
+                    let (oid_tag, oid_val, after_oid) = der_tlv(atv).unwrap();
+                    let (_, val_bytes, _) = der_tlv(after_oid).unwrap();
+                    if oid_tag == 0x06 && oid_val == OID_COMMON_NAME && !val_bytes.is_empty() {
+                        idents.insert(String::from_utf8_lossy(val_bytes).into_owned());
+                    }
+                }
+            }
+            // subjectPKInfo
+            let (_, _, rest) = der_tlv(rest).unwrap();
+            // attributes [0] IMPLICIT
+            if let Some((0xa0, mut attrs, _)) = der_tlv(rest) {
+                while !attrs.is_empty() {
+                    let (_, attr, next_attr) = der_tlv(attrs).unwrap();
+                    attrs = next_attr;
+                    let (oid_tag, oid_val, after_oid) = der_tlv(attr).unwrap();
+                    if oid_tag != 0x06 || oid_val != OID_EXT_REQ {
+                        continue;
+                    }
+                    let (_, vals_set, _) = der_tlv(after_oid).unwrap();
+                    let (_, mut exts, _) = der_tlv(vals_set).unwrap();
+                    while !exts.is_empty() {
+                        let (_, ext, next_ext) = der_tlv(exts).unwrap();
+                        exts = next_ext;
+                        let (e_tag, e_oid, after_e_oid) = der_tlv(ext).unwrap();
+                        if e_tag != 0x06 || e_oid != OID_SAN {
+                            continue;
+                        }
+                        let (mut t, mut v, rem) = der_tlv(after_e_oid).unwrap();
+                        if t == 0x01 {
+                            // optional critical BOOLEAN
+                            let next = der_tlv(rem).unwrap();
+                            t = next.0;
+                            v = next.1;
+                        }
+                        if t == 0x04 {
+                            let (_, mut gnames, _) = der_tlv(v).unwrap();
+                            while !gnames.is_empty() {
+                                let (gn_tag, gn_val, next_gn) = der_tlv(gnames).unwrap();
+                                gnames = next_gn;
+                                if gn_tag == 0x82 {
+                                    idents.insert(String::from_utf8_lossy(gn_val).into_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idents
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -1291,6 +1370,8 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let mut nonce_n: u64 = 1;
             let mut chall_acked = false;
+            let mut order_idents: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
@@ -1351,14 +1432,28 @@ mod tests {
                         format!("Location: {base_srv}/acct/1\r\n"),
                         r#"{"status":"valid"}"#.to_owned(),
                     ),
-                    "/order" => (
-                        "201 Created",
-                        "application/json",
-                        format!("Location: {base_srv}/order/1\r\n"),
-                        format!(
-                            r#"{{"status":"pending","authorizations":["{base_srv}/authz/1"],"finalize":"{base_srv}/finalize/1"}}"#
-                        ),
-                    ),
+                    "/order" => {
+                        let jws: Value = serde_json::from_slice(body).unwrap();
+                        let payload_b64 = jws["payload"].as_str().unwrap();
+                        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
+                        let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
+                        order_idents.clear();
+                        if let Some(arr) = payload["identifiers"].as_array() {
+                            for id in arr {
+                                if let Some(v) = id["value"].as_str() {
+                                    order_idents.insert(v.to_owned());
+                                }
+                            }
+                        }
+                        (
+                            "201 Created",
+                            "application/json",
+                            format!("Location: {base_srv}/order/1\r\n"),
+                            format!(
+                                r#"{{"status":"pending","authorizations":["{base_srv}/authz/1"],"finalize":"{base_srv}/finalize/1"}}"#
+                            ),
+                        )
+                    }
                     "/authz/1" => {
                         let st = if chall_acked { "valid" } else { "pending" };
                         (
@@ -1387,19 +1482,33 @@ mod tests {
                         let csr_der = URL_SAFE_NO_PAD
                             .decode(payload["csr"].as_str().unwrap())
                             .unwrap();
-                        let pubkey = csr_pubkey(&csr_der);
-                        let leaf_params =
-                            rcgen::CertificateParams::new(vec!["node.tailnet.ts.net".into()])
-                                .unwrap();
-                        let leaf = leaf_params.signed_by(&pubkey, &ca_cert, &ca_key).unwrap();
-                        let chain = format!("{}{}", leaf.pem(), ca_pem);
-                        *issued_chain_srv.lock().unwrap() = chain;
-                        (
-                            "200 OK",
-                            "application/json",
-                            String::new(),
-                            format!(r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#),
-                        )
+                        let req_idents = csr_identifiers(&csr_der);
+                        if req_idents != order_idents {
+                            (
+                                "403 Forbidden",
+                                "application/problem+json",
+                                String::new(),
+                                format!(
+                                    r#"{{"type":"urn:ietf:params:acme:error:badCSR","detail":"CSR identifiers {req_idents:?} do not match order {order_idents:?}"}}"#
+                                ),
+                            )
+                        } else {
+                            let pubkey = csr_pubkey(&csr_der);
+                            let leaf_params =
+                                rcgen::CertificateParams::new(vec!["node.tailnet.ts.net".into()])
+                                    .unwrap();
+                            let leaf = leaf_params.signed_by(&pubkey, &ca_cert, &ca_key).unwrap();
+                            let chain = format!("{}{}", leaf.pem(), ca_pem);
+                            *issued_chain_srv.lock().unwrap() = chain;
+                            (
+                                "200 OK",
+                                "application/json",
+                                String::new(),
+                                format!(
+                                    r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#
+                                ),
+                            )
+                        }
                     }
                     "/order/1" => (
                         "200 OK",
@@ -1449,5 +1558,15 @@ mod tests {
         assert!(issued.cert_chain_pem.contains("BEGIN CERTIFICATE"));
         assert!(issued.key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(!issued.certified.cert.is_empty());
+    }
+
+    #[test]
+    fn csr_omits_rcgen_default_common_name() {
+        let (csr_der, _key_pem) = build_csr("node.tailnet.ts.net").expect("build_csr");
+        let needle = b"rcgen self signed cert";
+        assert!(
+            !csr_der.windows(needle.len()).any(|w| w == needle),
+            "CSR DER must not contain rcgen's default CommonName"
+        );
     }
 }
