@@ -980,15 +980,6 @@ async fn write_dns_response(
     stream.flush().await
 }
 
-/// Write a bodyless HTTP error response with the given status line (e.g. `"400 Bad Request"`).
-/// Shared with the peerAPI router ([`crate::peerapi`]).
-pub(crate) async fn write_status(
-    stream: &mut (impl AsyncWrite + Unpin),
-    status: &str,
-) -> std::io::Result<()> {
-    write_status_with_headers(stream, status, "").await
-}
-
 /// Write a bodyless HTTP error response with the given status line and optional pre-formatted
 /// response headers (each ending in `\r\n`).
 pub(crate) async fn write_status_with_headers(
