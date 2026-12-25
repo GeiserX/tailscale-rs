@@ -1504,6 +1504,14 @@ pub(crate) enum VerifyOutcome {
     Absent,
 }
 
+/// The time limit for one port of a clean-up that has more to do before `deadline`: half of the time
+/// that is left. A port without an answer then leaves time for the others. An equal part for each port
+/// would be too short for a slow router with many rules.
+fn half_left(deadline: Instant) -> Instant {
+    let now = Instant::now();
+    now + deadline.saturating_duration_since(now) / 2
+}
+
 /// Prove that an unconfirmed UPnP mapping (whose create reply was lost) belongs to this client
 /// before deleting it.
 ///
@@ -1531,8 +1539,8 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     let mut failed = None;
 
     if !skip_ports.contains(&requested_port) {
-        match verify_and_delete_specific(t, service, requested_port, internal_port, deadline).await
-        {
+        let until = if v2 { half_left(deadline) } else { deadline };
+        match verify_and_delete_specific(t, service, requested_port, internal_port, until).await {
             Ok(ours) => deleted = ours,
             Err(e) if v2 => failed = Some(e),
             Err(e) => return Err(e),
@@ -1605,8 +1613,15 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     // The row is from the scan. The router can have given its port to another device since then. If
     // the port is not ours any more, the table has changed, so it must be read again.
     let mut changed = false;
+    let mut left = to_delete.len();
     for ext_port in to_delete {
-        match verify_and_delete_specific(t, service, ext_port, internal_port, deadline).await {
+        left -= 1;
+        let until = if left > 0 {
+            half_left(deadline)
+        } else {
+            deadline
+        };
+        match verify_and_delete_specific(t, service, ext_port, internal_port, until).await {
             Ok(ours) => changed |= !ours,
             Err(e) => failed = failed.or(Some(e)),
         }
