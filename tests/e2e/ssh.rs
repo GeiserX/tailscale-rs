@@ -251,23 +251,27 @@ async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
     let served = async |from: &Device| {
         let mut conn = from.tcp_connect(addr).await.unwrap();
         let mut version = [0; 4];
-        let read = conn.read_exact(&mut version).await;
-        read.is_ok().then_some(conn)
+        let read = conn.read_exact(&mut version);
+        let read = tokio::time::timeout(core::time::Duration::from_secs(5), read).await;
+        matches!(read, Ok(Ok(_))).then_some(conn)
     };
     // This one waits for the server to listen.
     drop(fixture.connect().await);
 
-    // More than all the connections that the server takes.
     let silent = within("the silent connections", async {
         let mut silent = Vec::new();
-        for _ in 0..80 {
-            silent.extend(served(&fixture.client).await);
+        let mut refused = 0;
+        // It ends when the server has no slot left for anybody, or refuses again and again. A few can
+        // be refused while the server is still busy with the end of the connection above.
+        while silent.len() < 64 && refused < 2 * LOGINS {
+            match served(&fixture.client).await {
+                Some(conn) => silent.push(conn),
+                None => refused += 1,
+            }
         }
         silent
     })
     .await;
-    assert_eq!(silent.len(), LOGINS, "the share of one peer");
-
     let conn = other.tcp_connect(addr).await.unwrap();
     let login = async {
         let mut ssh = russh::client::connect_stream(Default::default(), conn, Client)
@@ -277,6 +281,8 @@ async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
     };
     let login = within("the login of the other peer", login).await;
     assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+
+    assert_eq!(silent.len(), LOGINS, "the share of one peer");
 
     // Once it has room again, the first peer gets in as often as it logs in.
     drop(silent);
