@@ -34,6 +34,16 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   match all variants. `ts_control` logs the refusal text escaped and shortened, and maps it to
   `InternalErrorKind::NoiseHandshake`.
 
+### C API (`ts_ffi`) configuration validation
+
+- `ts_init` and `ts_init_from_key_file` now return `NULL` when given malformed or non-UTF-8
+  configuration text instead of falling back to defaults or dropping entries:
+  - `control_server_url` must be `NULL`, `""` (both select the default server), or a valid UTF-8
+    URL.
+  - `hostname`, `client_name`, `exit_node`, and `auth_token` must be `NULL` or valid UTF-8.
+  - Every non-`NULL` entry in `tags` must be valid UTF-8.
+  - Every non-`NULL` entry in `advertise_routes` must be valid UTF-8 and a valid CIDR prefix.
+
 ## 0.70.0
 
 ### Setting an exit node

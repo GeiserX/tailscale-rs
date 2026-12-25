@@ -180,6 +180,11 @@ pub extern "C" fn ts_init_tracing() {
 /// device if required. If you pass `NULL`, the credentials in `config_path` must already be
 /// authorized to make a successful connection.
 ///
+/// Returns `NULL` on error, including when `auth_token` is not valid UTF-8, when any string field
+/// of `config` (`control_server_url`, `hostname`, `client_name`, `exit_node`, or any entry of
+/// `tags` or `advertise_routes`) is not valid UTF-8, when `control_server_url` is non-empty and
+/// malformed, or when an `advertise_routes` entry is not a valid CIDR prefix.
+///
 /// # Safety
 ///
 /// `auth_token`  must be able to be read according to [`CStr`] rules, i.e.
@@ -195,14 +200,20 @@ pub unsafe extern "C" fn ts_init(
         ts_init_tracing();
 
         let config = match config {
-            Some(cfg) => unsafe { cfg.to_ts_config() },
+            Some(cfg) => match unsafe { cfg.to_ts_config() } {
+                Ok(cfg) => cfg,
+                Err(_) => return None, // already logged by `to_ts_config`
+            },
             None => Default::default(),
         };
 
-        let auth_token = if auth_token.is_null() {
-            None
-        } else {
-            unsafe { util::str(auth_token).map(ToOwned::to_owned) }
+        // SAFETY: CStr invariants maintained by function precondition.
+        let auth_token = match unsafe { util::opt_str(auth_token) } {
+            Ok(tok) => tok.map(ToOwned::to_owned),
+            Err(e) => {
+                tracing::error!(err = %e, "ts_init: auth_token is not valid UTF-8");
+                return None;
+            }
         };
 
         match TOKIO_RUNTIME.block_on(tailscale::Device::new(&config, auth_token)) {
@@ -222,6 +233,9 @@ pub unsafe extern "C" fn ts_init(
 /// `auth_token` is an optional auth token (you may pass `NULL`) that is used to authenticate the
 /// device if required. If you pass `NULL`, the credentials in `key_file` must already be
 /// authorized to make a successful connection.
+///
+/// Returns `NULL` on error, including when `key_file` is `NULL`, when `key_file` or `auth_token`
+/// is not valid UTF-8, or when loading the key file fails.
 ///
 /// # Safety
 ///
@@ -247,11 +261,13 @@ pub unsafe extern "C" fn ts_init_from_key_file(
         };
         let path = PathBuf::from(path_str);
 
-        let auth_token = if auth_token.is_null() {
-            None
-        } else {
-            // SAFETY: CStr invariants maintained by function precondition.
-            unsafe { util::str(auth_token).map(ToOwned::to_owned) }
+        // SAFETY: CStr invariants maintained by function precondition.
+        let auth_token = match unsafe { util::opt_str(auth_token) } {
+            Ok(tok) => tok.map(ToOwned::to_owned),
+            Err(e) => {
+                tracing::error!(err = %e, "ts_init_from_key_file: auth_token is not valid UTF-8");
+                return None;
+            }
         };
 
         TOKIO_RUNTIME.block_on(async move {
