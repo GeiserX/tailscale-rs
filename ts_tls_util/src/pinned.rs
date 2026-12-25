@@ -361,6 +361,10 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<u64, ()> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
         return Err(());
     }
+    // The conversion below carries a day that the month does not have into the next month.
+    if day > days_in_month(year, month) {
+        return Err(());
+    }
     let days = days_from_civil(year, month, day);
     let secs = days
         .checked_mul(86_400)
@@ -369,6 +373,16 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<u64, ()> {
     // Clamp timestamps before 1970-01-01 to 0 rather than failing with BadEncoding;
     // Go's x509 accepts pre-epoch notBefore values.
     Ok(u64::try_from(secs).unwrap_or(0))
+}
+
+/// The number of days in `month` (1 to 12) of the proleptic Gregorian `year`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Howard Hinnant's civil-to-days algorithm: days since 1970-01-01 (proleptic Gregorian).
@@ -624,5 +638,35 @@ mod tests {
         assert!(parse_asn1_time_unix(0x17, "7é0101000000Z".as_bytes()).is_err());
         assert!(parse_asn1_time_unix(0x18, "205é101000000Z".as_bytes()).is_err());
         assert!(parse_asn1_time_unix(0x17, b"+10101000000Z").is_err());
+    }
+
+    #[test]
+    fn parse_asn1_time_refuses_a_day_that_the_month_does_not_have() {
+        for good in [
+            "20260131000000Z",
+            "20260228000000Z",
+            "20240229000000Z",
+            "20000229000000Z",
+            "20260430000000Z",
+            "20261231000000Z",
+        ] {
+            assert!(
+                parse_asn1_time_unix(0x18, good.as_bytes()).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            "20260100000000Z",
+            "20260132000000Z",
+            "20260229000000Z",
+            "20260231000000Z",
+            "20240230000000Z",
+            "21000229000000Z",
+            "20260431000000Z",
+            "20261131000000Z",
+        ] {
+            assert!(parse_asn1_time_unix(0x18, bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert!(parse_asn1_time_unix(0x17, b"260231000000Z").is_err());
     }
 }
