@@ -11,6 +11,20 @@
 //! [`scutil_set_script`], [`scutil_teardown_script`]), and the resolver directory and the
 //! `scutil` runner are parameters, so tests need no root and touch no system state.
 //!
+//! # A peer's subnet that is also the Mac's own LAN
+//!
+//! macOS has one route for a prefix that is not bound to an interface, and refuses a second one
+//! with "File exists". Go (v1.106.8 `wgengine/router/osrouter/router_userspace_bsd.go:177-195`)
+//! goes on without that route, so the subnet stays on the local network, and so does this. Go then
+//! keeps the route as one of its own: it never tries again, and a later `route delete`, which does
+//! not look at the interface, takes the LAN's own route away. Here a route that was refused is not
+//! ours. Each apply tries it again, and the route of another interface is never deleted
+//! ([`MacOsHostNet::delete_own`]).
+//!
+//! A subnet that is in the tunnel stays there when the Mac joins a network with the same subnet, as
+//! in Go: macOS binds the route of that network to its interface. Otherwise any network could take
+//! the traffic for the tailnet's subnets out of the tunnel.
+//!
 //! # Several nodes on one Mac
 //!
 //! Go does not support this: every `tailscaled` uses the same file header and the same `scutil` key
@@ -266,6 +280,9 @@ pub(crate) struct MacOsHostNet {
     address: InstalledRoutes,
     /// Tracked routes that may be missing: [`Self::add_again`] could not run the command.
     unsure: Vec<IpNet>,
+    /// Accepted subnets that macOS refused at the last apply, because it has another route for
+    /// them; see the [module docs](self).
+    refused: Vec<IpNet>,
     /// [`RESOLVER_DIR`], except in tests.
     resolver_dir: PathBuf,
     locks: Locks,
@@ -340,6 +357,7 @@ impl MacOsHostNet {
             installed_routes: InstalledRoutes::default(),
             address: InstalledRoutes::default(),
             unsure: Vec::new(),
+            refused: Vec::new(),
             resolver_dir,
             locks: Locks {
                 dir: lock_dir,
@@ -360,13 +378,20 @@ impl MacOsHostNet {
     /// address stays until the routes are in. macOS can drop the routes of an interface along with
     /// an address (Go adds them all again for that, lines 112-116), so each IPv6 route is then
     /// added once more: without `::/1`, an exit node's IPv6 traffic would leave outside the tunnel.
+    ///
+    /// `owner` tells which interface has the route for a prefix; see the [module docs](self).
     fn apply_routes_with(
         &mut self,
         routes: &HostRoutes,
+        owner: impl Fn(&str, &IpNet) -> RouteOwner,
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
         ifconfig: impl Fn(&[String]) -> Result<(), HostNetError>,
     ) -> Result<(), HostNetError> {
         let iface = &routes.if_name;
+        let required = crate::expand_all_routes(routes, true);
+        let (v4, v6) = (&routes.lan_routes, &routes.lan_routes_v6);
+        let best_effort = crate::expand_best_effort(v4, v6, true, &required);
+        let refused = std::cell::RefCell::new(Vec::new());
         let is_v6 = |net: &IpNet| net.addr().is_ipv6();
         let before = self.address.installed().to_vec();
         let want: Vec<IpNet> = routes.self_v6.map(IpNet::V6).into_iter().collect();
@@ -382,19 +407,41 @@ impl MacOsHostNet {
                 .map_err(|e| HostNetError::Address(e.to_string()))
         };
         let mut address = set_address(&mut self.address, &want, &before);
-        let result = self.installed_routes.apply(
-            routes,
-            true,
-            |iface, net| route(&route_add_argv(iface, net), false).map_err(|e| taken(net, e)),
-            |iface, net| route(&route_del_argv(iface, net), true),
+        let result = self.installed_routes.apply_sets(
+            iface,
+            &required,
+            &best_effort,
+            |iface, net| match route(&route_add_argv(iface, net), false) {
+                Err(HostNetError::Route(e))
+                    if e.contains("File exists")
+                        && can_be_local(net)
+                        && !best_effort.contains(net) =>
+                {
+                    refused.borrow_mut().push(*net);
+                    Ok(())
+                }
+                result => result.map_err(|e| taken(net, e)),
+            },
+            // The rollback comes here too.
+            |iface, net| match refused.borrow().contains(net) {
+                true => Ok(()),
+                false => Self::delete_own(iface, net, &owner, &route),
+            },
         );
+        // Not ours, so nothing may delete it, and the next apply tries again.
+        let refused = refused.into_inner();
+        self.installed_routes.forget(&refused);
+        for net in refused.iter().filter(|net| !self.refused.contains(net)) {
+            warn_refused(iface, net);
+        }
+        self.refused = refused;
         if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
             let added = self.address.installed().iter().any(|n| !before.contains(n));
             if added {
                 if let Err(error) = set_address(&mut self.address, &[], &before) {
                     tracing::warn!(%error, "failed to roll back the interface address");
                 }
-                if let Err(error) = self.add_again(iface, &route, is_v6, |_| true) {
+                if let Err(error) = self.add_again(iface, &owner, &route, is_v6, |_| true) {
                     tracing::warn!(%error, "failed to restore the routes after the rollback");
                 }
             }
@@ -403,15 +450,12 @@ impl MacOsHostNet {
         let mut restored = Ok(());
         // A route that is no longer wanted stays only because its delete failed. It must not go in
         // again.
-        let mut wanted = crate::expand_all_routes(routes, true);
-        let (v4, v6) = (&routes.lan_routes, &routes.lan_routes_v6);
-        wanted.extend(crate::expand_best_effort(v4, v6, true, &wanted));
-        let wanted = |net: &IpNet| wanted.contains(net);
+        let wanted = |net: &IpNet| required.contains(net) || best_effort.contains(net);
         if address.is_ok() && before.iter().any(|net| !want.contains(net)) {
             address = set_address(&mut self.address, &want, &[]);
-            restored = self.add_again(iface, &route, is_v6, wanted);
+            restored = self.add_again(iface, &owner, &route, is_v6, wanted);
         } else if !self.unsure.is_empty() {
-            restored = self.add_again(iface, &route, |_| false, wanted);
+            restored = self.add_again(iface, &owner, &route, |_| false, wanted);
         }
         // A missing route first: the other two errors say that the routes are in place.
         restored.and(result).and(address)
@@ -419,12 +463,14 @@ impl MacOsHostNet {
 
     /// Add each route that `which` picks once more: every IPv6 one after an address came off the
     /// interface, those of an exit node when one is selected. Those in `unsure` too, unless they are
-    /// no longer `wanted`. One that is still there answers "File exists". After any other error
+    /// no longer `wanted`. One that is still there answers "File exists", and so does one that
+    /// another interface has taken meanwhile: that one is no longer ours. After any other error
     /// nothing says whether the route is there: it stays tracked, so that a clear or the teardown
     /// deletes it, and the next apply comes here again.
     fn add_again(
         &mut self,
         iface: &str,
+        owner: impl Fn(&str, &IpNet) -> RouteOwner,
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
         which: impl Fn(&IpNet) -> bool,
         wanted: impl Fn(&IpNet) -> bool,
@@ -440,7 +486,13 @@ impl MacOsHostNet {
                 continue;
             }
             match route(&route_add_argv(iface, &net), false) {
-                Err(HostNetError::Route(e)) if e.contains("File exists") => {}
+                Err(HostNetError::Route(e)) if e.contains("File exists") => {
+                    if can_be_local(&net) && matches!(owner(iface, &net), RouteOwner::Other(_)) {
+                        warn_refused(iface, &net);
+                        self.installed_routes.forget(&[net]);
+                        self.refused.push(net);
+                    }
+                }
                 Err(e) => {
                     self.unsure.push(net);
                     result = result.and(Err(HostNetError::Route(format!(
@@ -460,21 +512,49 @@ impl MacOsHostNet {
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
     ) {
         let iface = self.installed_routes.if_name().to_owned();
-        if let Err(error) =
-            self.add_again(&iface, route, crate::is_exit_route, crate::is_exit_route)
-        {
+        // No network has the prefix of an exit route, so nobody asks for the owner.
+        let owner = |_: &str, _: &IpNet| RouteOwner::Unknown;
+        let exit = crate::is_exit_route;
+        if let Err(error) = self.add_again(&iface, owner, route, exit, exit) {
             tracing::warn!(%error, "an exit route is missing");
+        }
+    }
+
+    /// Delete the route for `net` if it is ours. `route delete -interface utunN` does not compare the
+    /// interface: it deletes the one route for `net`, whoever made it. Without an answer about the
+    /// owner nothing is deleted. That is an error, so the route stays on the list.
+    fn delete_own(
+        iface: &str,
+        net: &IpNet,
+        owner: impl Fn(&str, &IpNet) -> RouteOwner,
+        route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
+    ) -> Result<(), HostNetError> {
+        let owner = match can_be_local(net) {
+            true => owner(iface, net),
+            false => RouteOwner::Ours,
+        };
+        match owner {
+            RouteOwner::Ours => route(&route_del_argv(iface, net), true),
+            RouteOwner::Missing => Ok(()),
+            RouteOwner::Other(other) => {
+                tracing::info!(%iface, %net, %other, "the route belongs to another interface; it stays");
+                Ok(())
+            }
+            RouteOwner::Unknown => Err(HostNetError::Route(format!(
+                "could not tell which interface has the route for {net}, so it stays"
+            ))),
         }
     }
 
     /// Remove the routes, then the IPv6 address.
     fn teardown_routes_with(
         &mut self,
+        owner: impl Fn(&str, &IpNet) -> RouteOwner,
         route: impl Fn(&[String], bool) -> Result<(), HostNetError>,
         ifconfig: impl Fn(&[String]) -> Result<(), HostNetError>,
     ) {
         self.installed_routes
-            .teardown(|iface, net| route(&route_del_argv(iface, net), true));
+            .teardown(|iface, net| Self::delete_own(iface, net, &owner, &route));
         self.address
             .teardown(|iface, net| ifconfig(&addr_del_argv(iface, net)));
     }
@@ -793,6 +873,118 @@ fn inet_flag(net: &IpNet) -> &'static str {
     }
 }
 
+/// Whether `net` can also be a network that this Mac is on: not a tailnet address, and not half of
+/// an exit node's default route.
+fn can_be_local(net: &IpNet) -> bool {
+    !crate::is_exit_route(net) && !crate::is_tailscale_ip(net.addr())
+}
+
+/// Say once that macOS keeps a subnet out of the tunnel.
+fn warn_refused(if_name: &str, net: &IpNet) {
+    tracing::warn!(
+        %if_name,
+        %net,
+        "this Mac already has another route for an accepted subnet, such as that of its own LAN; the \
+         subnet does not go into the tunnel as long as that route is there"
+    );
+}
+
+/// Who has the route for a prefix that is not bound to an interface.
+#[derive(Debug, PartialEq)]
+enum RouteOwner {
+    Ours,
+    /// Another interface, by its name.
+    Other(String),
+    /// There is no such route.
+    Missing,
+    /// `route` gave no answer, or not one that this crate can read.
+    Unknown,
+}
+
+/// Build the argv that shows the route for `net`; see [`route_owner`].
+fn route_get_argv(net: &IpNet) -> Vec<String> {
+    vec![
+        "-n".to_owned(),
+        "get".to_owned(),
+        inet_flag(net).to_owned(),
+        net.to_string(),
+    ]
+}
+
+/// Read what `route -n get` says about exactly `net`. A route that is bound to another interface does
+/// not hide ours: `get` starts from the unbound one (xnu `bsd/net/route.c`, `rt_lookup_common`).
+/// Without a route for `net`, `route` shows the wider one that covers it, or prints "not in table".
+/// It exits 0 also then.
+fn route_owner(
+    if_name: &str,
+    net: &IpNet,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> RouteOwner {
+    if !success {
+        return RouteOwner::Unknown;
+    }
+    if stderr.contains("writing to routing socket") {
+        return match stderr.contains("not in table") {
+            true => RouteOwner::Missing,
+            false => RouteOwner::Unknown,
+        };
+    }
+    let field = |name: &str| {
+        stdout
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim())
+    };
+    let addr = |value: &str| match value {
+        "default" => Some(match net {
+            IpNet::V4(_) => IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED),
+            IpNet::V6(_) => IpAddr::V6(core::net::Ipv6Addr::UNSPECIFIED),
+        }),
+        // A link-local destination has a zone, as in `fe80::%en0`.
+        value => value.split('%').next()?.parse().ok(),
+    };
+    let found = || {
+        let len = match field("mask") {
+            Some(mask) => ipnet::ip_mask_to_prefix(addr(mask)?).ok()?,
+            // The route to one address has no mask.
+            None if field("flags")?.contains("HOST") => net.max_prefix_len(),
+            None => return None,
+        };
+        let same = addr(field("destination")?)? == net.network() && len == net.prefix_len();
+        Some((same, field("interface")?))
+    };
+    match found() {
+        None => RouteOwner::Unknown,
+        Some((false, _)) => RouteOwner::Missing,
+        Some((true, name)) if name == if_name => RouteOwner::Ours,
+        Some((true, name)) => RouteOwner::Other(name.to_owned()),
+    }
+}
+
+/// Ask `route(8)` who has the route for `net`; see [`route_owner`].
+fn run_route_get(if_name: &str, net: &IpNet) -> RouteOwner {
+    let output = Command::new(ROUTE_BIN)
+        .env("LC_ALL", "C")
+        .args(route_get_argv(net))
+        .output();
+    match output {
+        Ok(output) => route_owner(
+            if_name,
+            net,
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(error) => {
+            tracing::warn!(%net, %error, "could not look up a route");
+            RouteOwner::Unknown
+        }
+    }
+}
+
 /// Build the argv for adding `net` as a point-to-point route via `if_name`.
 pub(crate) fn route_add_argv(if_name: &str, net: &IpNet) -> Vec<String> {
     vec![
@@ -999,7 +1191,7 @@ fn check_scutil(output: Output, remove: bool) -> Result<(), HostNetError> {
 
 impl HostNet for MacOsHostNet {
     fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
-        self.apply_routes_with(routes, run_route, run_ifconfig)
+        self.apply_routes_with(routes, run_route_get, run_route, run_ifconfig)
     }
 
     fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
@@ -1021,8 +1213,12 @@ impl HostNet for MacOsHostNet {
         self.restore_exit_routes_with(run_route);
     }
 
+    fn routes_follow_lan(&self) -> bool {
+        !self.refused.is_empty()
+    }
+
     fn teardown(&mut self) {
-        self.teardown_routes_with(run_route, run_ifconfig);
+        self.teardown_routes_with(run_route_get, run_route, run_ifconfig);
         if let Err(e) = self.stop_dns_with(run_scutil) {
             tracing::warn!(error = %e, "could not remove the host DNS settings");
         }
@@ -1032,6 +1228,7 @@ impl HostNet for MacOsHostNet {
 #[cfg(test)]
 mod tests {
     use core::net::Ipv4Addr;
+    use std::collections::btree_map::Entry;
 
     use super::*;
 
@@ -1534,7 +1731,8 @@ mod tests {
         for (net, reason, second) in [
             ("100.100.100.100/32", "File exists", true),
             ("fd7a:115c:a1e0::/48", "File exists", true),
-            ("192.0.2.0/24", "File exists", false),
+            ("192.0.2.0/24", "Network is unreachable", false),
+            ("0.0.0.0/1", "File exists", false),
             ("100.100.100.100/32", "Operation not permitted", false),
         ] {
             let mut routes = v6_node(None);
@@ -1551,6 +1749,344 @@ mod tests {
             assert_eq!(error.contains("another Tailscale node"), second, "{error}");
             assert!(host.installed_routes.is_empty());
         }
+    }
+
+    /// The routes of a node that accepts `subnets` of its peers.
+    fn accepting(subnets: &[&str]) -> HostRoutes {
+        let mut routes = v6_node(None);
+        routes.routed_v6.clear();
+        for net in subnets {
+            match net.parse().unwrap() {
+                IpNet::V4(net) => routes.routed.push(net),
+                IpNet::V6(net) => routes.routed_v6.push(net),
+            }
+        }
+        routes
+    }
+
+    /// The Mac's own LAN has a route already, so macOS refuses the same subnet of a peer. The other
+    /// routes go in, the LAN stays, and nothing ever deletes its route.
+    #[test]
+    fn an_accepted_subnet_that_is_the_lan_does_not_refuse_the_other_routes() {
+        const LAN: &str = "192.168.1.0/24";
+        let exists = |line: &str| {
+            (line.contains(" add ") && line.contains(LAN))
+                .then_some("route: writing to routing socket: File exists")
+        };
+        let mut host = TestDir::new().host();
+        let routes = accepting(&["100.64.0.2/32", LAN, "10.9.0.0/16"]);
+        let (_, result) = apply_routes(&mut host, &routes, exists);
+        result.unwrap();
+        let installed = ["100.64.0.2/32", "10.9.0.0/16"].map(|n| n.parse::<IpNet>().unwrap());
+        assert_eq!(host.installed_routes.installed(), installed);
+
+        let (log, result) = apply_routes(&mut host, &accepting(&[]), exists);
+        result.unwrap();
+        assert!(!log.iter().any(|line| line.contains(LAN)), "{log:?}");
+    }
+
+    /// macOS with its one unbound route for each prefix, by prefix. `log` has the commands that ask
+    /// for a change.
+    #[derive(Default)]
+    struct Table {
+        routes: std::cell::RefCell<BTreeMap<String, String>>,
+        log: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Table {
+        fn route(&self, argv: &[String]) -> Result<(), HostNetError> {
+            self.log.borrow_mut().push(argv.join(" "));
+            let (net, iface) = (argv[4].clone(), argv[6].clone());
+            let mut routes = self.routes.borrow_mut();
+            if argv[2] == "delete" {
+                // Whoever it belongs to.
+                routes.remove(&net);
+                return Ok(());
+            }
+            match routes.entry(net) {
+                Entry::Occupied(_) => Err(HostNetError::Route("File exists".into())),
+                Entry::Vacant(free) => {
+                    free.insert(iface);
+                    Ok(())
+                }
+            }
+        }
+
+        fn owner(&self, if_name: &str, net: &IpNet) -> RouteOwner {
+            match self.routes.borrow().get(&net.to_string()) {
+                None => RouteOwner::Missing,
+                Some(name) if name == if_name => RouteOwner::Ours,
+                Some(name) => RouteOwner::Other(name.clone()),
+            }
+        }
+
+        fn apply(&self, host: &mut MacOsHostNet, routes: &HostRoutes) -> Vec<String> {
+            let owner = |if_name: &str, net: &IpNet| self.owner(if_name, net);
+            host.apply_routes_with(routes, owner, |argv, _| self.route(argv), |_| Ok(()))
+                .unwrap();
+            self.log.take()
+        }
+
+        /// The Mac joins a network with `net`. An unbound route that is there stays.
+        fn join(&self, net: &str) {
+            let mut routes = self.routes.borrow_mut();
+            routes.entry(net.into()).or_insert("en0".into());
+        }
+
+        fn leave(&self) {
+            self.routes.borrow_mut().retain(|_, name| name != "en0");
+        }
+
+        fn interface(&self, net: &str) -> Option<String> {
+            self.routes.borrow().get(net).cloned()
+        }
+    }
+
+    /// Any network can have the subnet of a peer. It must not get the traffic for the peer because
+    /// the Mac joins it.
+    #[test]
+    fn a_subnet_in_the_tunnel_stays_there_when_the_mac_joins_the_same_one() {
+        for lan in ["192.168.1.0/24", "2001:db8:1::/64"] {
+            let (mut host, mac) = (TestDir::new().host(), Table::default());
+            let routes = accepting(&["100.64.0.2/32", lan]);
+            mac.apply(&mut host, &routes);
+            let before = host.installed_routes.installed().to_vec();
+            mac.join(lan);
+            assert_eq!(mac.apply(&mut host, &routes), [""; 0]);
+            // Nor when another route of the same apply is refused.
+            let more = accepting(&["100.64.0.2/32", lan, "10.9.0.0/16", "100.64.0.3/32"]);
+            mac.routes
+                .borrow_mut()
+                .insert("100.64.0.3/32".into(), "utun3".into());
+            host.apply_routes_with(
+                &more,
+                |if_name, net| mac.owner(if_name, net),
+                |argv, _| mac.route(argv),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            let log = mac.log.take();
+            assert!(!log.iter().any(|line| line.contains(lan)), "{log:?}");
+            assert_eq!(mac.interface(lan).as_deref(), Some("utun9"));
+            assert_eq!(host.installed_routes.installed(), before);
+            assert!(!host.routes_follow_lan(), "nothing to try again");
+        }
+    }
+
+    /// A node that starts on that network leaves the subnet there, and takes it into the tunnel at
+    /// the first apply after the Mac has left.
+    #[test]
+    fn a_refused_subnet_goes_into_the_tunnel_once_the_mac_has_left_it() {
+        for lan in ["192.168.1.0/24", "2001:db8:1::/64"] {
+            let (mut host, mac) = (TestDir::new().host(), Table::default());
+            let routes = accepting(&["100.64.0.2/32", lan]);
+            let flag = inet_flag(&lan.parse().unwrap());
+            let add = format!("-n -q add {flag} {lan} -interface utun9");
+            mac.join(lan);
+            mac.apply(&mut host, &routes);
+            for _ in 0..2 {
+                assert_eq!(mac.interface(lan).as_deref(), Some("en0"));
+                assert!(host.routes_follow_lan());
+                assert_eq!(mac.apply(&mut host, &routes), [add.as_str()]);
+            }
+            mac.leave();
+            assert_eq!(mac.apply(&mut host, &routes), [add.as_str()]);
+            assert_eq!(mac.interface(lan).as_deref(), Some("utun9"));
+            assert!(!host.routes_follow_lan());
+            mac.join(lan);
+            assert_eq!(mac.apply(&mut host, &routes), [""; 0]);
+        }
+    }
+
+    /// The IPv6 routes can go with an old address. If the LAN takes one of them before it is added
+    /// again, it is the LAN's: not deleted, and tried again.
+    #[test]
+    fn a_route_that_the_lan_took_is_no_longer_ours() {
+        const LAN: &str = "2001:db8:1::/64";
+        let (mut host, mac) = (TestDir::new().host(), Table::default());
+        let mut routes = accepting(&[LAN]);
+        routes.self_v6 = Some("fd7a::1/128".parse().unwrap());
+        mac.apply(&mut host, &routes);
+        routes.self_v6 = Some("fd7a::2/128".parse().unwrap());
+        let drop_routes = |argv: &[String]| {
+            if argv.last().is_some_and(|arg| arg == "-alias") {
+                mac.routes.borrow_mut().clear();
+                mac.join(LAN);
+            }
+            Ok(())
+        };
+        let owner = |if_name: &str, net: &IpNet| mac.owner(if_name, net);
+        host.apply_routes_with(&routes, owner, |argv, _| mac.route(argv), drop_routes)
+            .unwrap();
+        assert!(host.installed_routes.is_empty() && host.routes_follow_lan());
+        mac.leave();
+        mac.apply(&mut host, &routes);
+        assert_eq!(mac.interface(LAN).as_deref(), Some("utun9"));
+    }
+
+    /// macOS may have given the prefix of one of our routes to another interface. A change of the
+    /// routes and a stop leave that route alone, and also one whose owner nobody can tell. The
+    /// latter stays on the list.
+    #[test]
+    fn only_a_route_of_our_own_is_deleted() {
+        let owner = |if_name: &str, net: &IpNet| {
+            assert_eq!(if_name, "utun9");
+            match net.to_string().as_str() {
+                "192.168.1.0/24" => RouteOwner::Other("en0".into()),
+                "10.9.0.0/16" => RouteOwner::Ours,
+                "10.8.0.0/16" => RouteOwner::Missing,
+                "10.7.0.0/16" => RouteOwner::Unknown,
+                other => panic!("nobody asks for {other}"),
+            }
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        let route = |argv: &[String], _| {
+            log.borrow_mut().push(argv.join(" "));
+            Ok(())
+        };
+        let unknown = ["10.7.0.0/16".parse::<IpNet>().unwrap()];
+        for stop in [true, false] {
+            let mut host = TestDir::new().host();
+            let subnets = [
+                "192.168.1.0/24",
+                "10.9.0.0/16",
+                "10.8.0.0/16",
+                "10.7.0.0/16",
+            ];
+            let mut routes = accepting(&subnets);
+            routes.routed.push("100.64.0.2/32".parse().unwrap());
+            apply_routes(&mut host, &routes, |_| None).1.unwrap();
+            if stop {
+                host.teardown_routes_with(owner, route, |_| Ok(()));
+            } else {
+                let result = host.apply_routes_with(&accepting(&[]), owner, route, |_| Ok(()));
+                let error = result.unwrap_err();
+                assert!(error.should_retry() && error.routes_in_place(), "{error}");
+            }
+            assert_eq!(
+                log.take(),
+                [
+                    "-n -q delete -inet 10.9.0.0/16 -interface utun9",
+                    "-n -q delete -inet 100.64.0.2/32 -interface utun9",
+                ]
+            );
+            assert_eq!(host.installed_routes.installed(), unknown);
+            // The next try has an answer.
+            let (log, result) = apply_routes(&mut host, &accepting(&[]), |_| None);
+            result.unwrap();
+            assert_eq!(log, ["-n -q delete -inet 10.7.0.0/16 -interface utun9"]);
+        }
+    }
+
+    /// The rollback of an apply does not delete a route that was refused, because it is not ours.
+    #[test]
+    fn a_rollback_leaves_the_lan_route() {
+        let mut host = TestDir::new().host();
+        let routes = accepting(&["10.9.0.0/16", "192.168.1.0/24", "10.8.0.0/16"]);
+        let (log, result) = apply_routes(&mut host, &routes, |line| match line {
+            l if l.contains("add") && l.contains("192.168.1.0/24") => Some("File exists"),
+            l if l.contains("add") && l.contains("10.8.0.0/16") => Some("no buffer"),
+            _ => None,
+        });
+        result.unwrap_err();
+        assert_eq!(
+            log[3..],
+            ["-n -q delete -inet 10.9.0.0/16 -interface utun9"]
+        );
+        assert!(host.installed_routes.is_empty());
+    }
+
+    /// Output as printed by macOS 27.2.
+    #[test]
+    fn the_owner_of_a_route_is_read_from_route_get() {
+        let get = |destination: &str, mask: &str, interface: &str| {
+            format!(
+                "   route to: 192.168.4.0\ndestination: {destination}\n       mask: {mask}\n  \
+                 interface: {interface}\n      flags: <UP,DONE,CLONING,STATIC>\n recvpipe  \
+                 sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n       0 \
+                 0         0         0         0         0      1500      -291 \n"
+            )
+        };
+        let owner =
+            |output: &str, net: &str| route_owner("utun9", &net.parse().unwrap(), true, output, "");
+        let other = |name: &str| RouteOwner::Other(name.into());
+        let lan = get("192.168.4.0", "255.255.252.0", "en0");
+        assert_eq!(owner(&lan, "192.168.4.0/22"), other("en0"));
+        assert_eq!(owner(&lan, "192.168.4.0/24"), RouteOwner::Missing);
+        assert_eq!(owner(&lan, "192.168.8.0/22"), RouteOwner::Missing);
+        let ours = get("192.168.4.0", "255.255.252.0", "utun9");
+        assert_eq!(owner(&ours, "192.168.4.0/22"), RouteOwner::Ours);
+        let longer = get("192.168.4.0", "255.255.252.0", "utun91");
+        assert_eq!(owner(&longer, "192.168.4.0/22"), other("utun91"));
+        let default = get("default", "default", "en0");
+        assert_eq!(owner(&default, "10.9.9.0/24"), RouteOwner::Missing);
+        assert_eq!(owner(&default, "0.0.0.0/8"), RouteOwner::Missing);
+        let v6 = get("2001:db8:1::", "ffff:ffff:ffff:ffff::", "en1");
+        assert_eq!(owner(&v6, "2001:db8:1::/64"), other("en1"));
+        assert_eq!(owner(&v6, "2001:db8:1::/48"), RouteOwner::Missing);
+        let v6_default = get("::", "default", "en0");
+        assert_eq!(owner(&v6_default, "2001:db8:1::/64"), RouteOwner::Missing);
+        let zone = get("fe80::%en0", "ffff:ffff:ffff:ffff::", "en0");
+        assert_eq!(owner(&zone, "fe80::/64"), other("en0"));
+        assert_eq!(owner(&zone, "2001:db8:1::/64"), RouteOwner::Missing);
+        let host = "destination: 192.0.2.1\n  interface: en0\n      flags: <UP,HOST,DONE>\n";
+        assert_eq!(owner(host, "192.0.2.1/32"), other("en0"));
+        assert_eq!(owner(host, "192.0.2.1/24"), RouteOwner::Missing);
+
+        // Nothing that `route` prints today.
+        for output in [
+            "",
+            "destination: 10.9.9.0\n  interface: en0\n      flags: <UP,DONE>\n",
+            &get("somewhere", "255.255.255.0", "en0"),
+            &get("10.9.9.0", "255.0.255.0", "en0"),
+            "destination: 10.9.9.0\n       mask: 255.255.255.0\n",
+        ] {
+            assert_eq!(
+                owner(output, "10.9.9.0/24"),
+                RouteOwner::Unknown,
+                "{output}"
+            );
+        }
+        let failed = |success, stdout: &str, stderr: &str| {
+            route_owner(
+                "utun9",
+                &"192.168.4.0/22".parse().unwrap(),
+                success,
+                stdout,
+                stderr,
+            )
+        };
+        let socket = "route: writing to routing socket: ";
+        let missing = format!("{socket}not in table\n");
+        assert_eq!(failed(true, "", &missing), RouteOwner::Missing);
+        let refused = format!("{socket}Operation not permitted\n");
+        assert_eq!(failed(true, "", &refused), RouteOwner::Unknown);
+        for stdout in [&ours, &lan, ""] {
+            assert_eq!(failed(false, stdout, &missing), RouteOwner::Unknown);
+        }
+        assert_eq!(
+            route_get_argv(&"2001:db8:1::/64".parse().unwrap()).join(" "),
+            "-n get -inet6 2001:db8:1::/64"
+        );
+    }
+
+    /// Reads this Mac's own networks and the routes macOS made for them. Changes nothing.
+    ///
+    /// Not with the others: a process that starts has the open lock files of all tests for a moment.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "starts processes; run it on its own"]
+    fn macos_tells_who_has_the_route_of_a_real_lan() {
+        let lans = crate::external_lan_subnets("utun-none").unwrap();
+        let owners: Vec<_> = (lans.iter())
+            .map(|net| run_route_get("utun-none", net))
+            .collect();
+        assert!(!owners.contains(&RouteOwner::Unknown), "{owners:?}");
+        let has_lan = owners.iter().any(|o| matches!(o, RouteOwner::Other(_)));
+        assert!(lans.is_empty() || has_lan, "{lans:?}: {owners:?}");
+        // No route is exactly this one.
+        let nowhere = "198.51.100.64/29".parse().unwrap();
+        assert_eq!(run_route_get("utun-none", &nowhere), RouteOwner::Missing);
     }
 
     fn v6_node(addr: Option<&str>) -> HostRoutes {
@@ -1576,7 +2112,8 @@ mod tests {
             log.borrow_mut().push(line);
             error.map_or(Ok(()), |e| Err(HostNetError::Route(e.into())))
         };
-        let result = host.apply_routes_with(routes, |argv, _| run(argv), run);
+        let result =
+            host.apply_routes_with(routes, |_, _| RouteOwner::Ours, |argv, _| run(argv), run);
         (log.into_inner(), result)
     }
 
@@ -1620,7 +2157,7 @@ mod tests {
             log.borrow_mut().push(argv.join(" "));
             Ok(())
         };
-        host.teardown_routes_with(|argv, _| run(argv), run);
+        host.teardown_routes_with(|_, _| RouteOwner::Ours, |argv, _| run(argv), run);
         assert_eq!(
             log.into_inner(),
             [
@@ -1663,7 +2200,7 @@ mod tests {
             true => Err(HostNetError::Io(io::ErrorKind::WouldBlock.into())),
             false => Ok(()),
         };
-        host.apply_routes_with(&one, no_route, |_| Ok(()))
+        host.apply_routes_with(&one, |_, _| RouteOwner::Ours, no_route, |_| Ok(()))
             .unwrap_err();
         assert_eq!(host.installed_routes.installed(), tracked);
         assert_eq!(in_reach(&host), 1);
