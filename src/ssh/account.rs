@@ -658,8 +658,10 @@ mod tests {
             assert_eq!(printed.trim(), id.to_string(), "id {flag}");
         }
         // It enters the home with the user's rights, not with root's.
-        let home = std::env::temp_dir().join(format!("tsrs-ssh-home-{}", std::process::id()));
-        std::fs::create_dir(&home).unwrap();
+        // Not in the temporary directory of root, which only root may enter on macOS.
+        let home = format!("/tmp/tsrs-ssh-home-{}", std::process::id());
+        let home = std::path::Path::new(&home);
+        std::fs::create_dir(home).unwrap();
         let home = home.canonicalize().unwrap();
         let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         std::fs::set_permissions(&home, private).unwrap();
