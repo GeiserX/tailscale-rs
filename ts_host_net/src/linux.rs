@@ -2002,9 +2002,16 @@ mod imp {
             }
             let previous = self.firewall.clone();
             let firewall = match self.claim_firewall_with(routes, ops) {
-                Ok(true) => {
-                    apply(&mut self.firewall).inspect_err(|_| self.firewall.restore(&previous))
-                }
+                Ok(true) => apply(&mut self.firewall).inspect_err(|_| {
+                    // Without a configuration to go back to, the tables that took their rules keep
+                    // them, as in Go, which goes on after an error (router_linux.go:457-471). They
+                    // replaced the rules of a crashed node, and the routes go in all the same: it
+                    // must not be possible to spoof tailnet addresses until the next try.
+                    // Without any rules, the next try looks for a tool that works.
+                    if !previous.is_empty() || self.firewall.is_empty() {
+                        self.firewall.restore(&previous);
+                    }
+                }),
                 Ok(false) => return self.apply_routes_with(routes, v6, ops),
                 Err(e) => Err(e),
             };
@@ -2033,6 +2040,7 @@ mod imp {
                     Err(HostNetError::Firewall(format!("{message}\n{e}")))
                 }
                 Err(e) => {
+                    self.firewall.restore(&previous);
                     let routes = match e {
                         HostNetError::Route(routes) => routes,
                         e => e.to_string(),
@@ -3377,6 +3385,27 @@ mod tests {
             );
             fake.teardown(&mut host);
             assert!(fake.kernel().is_empty());
+        }
+    }
+
+    /// The tool chosen for a first apply that put nothing in can be the wrong one: the next try looks
+    /// again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_tool_that_did_nothing_is_forgotten() {
+        let fake = FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        for _ in 0..2 {
+            host.apply_with_firewall(&desired, false, &fake, |firewall| {
+                assert!(firewall.chooses_for_test());
+                Err(HostNetError::Route("iptables failed".into()))
+            })
+            .unwrap_err();
         }
     }
 

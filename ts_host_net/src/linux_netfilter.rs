@@ -742,6 +742,18 @@ impl Firewall {
         self.mode
     }
 
+    /// Choose a tool as an apply does. Returns whether there was none.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn chooses_for_test(&mut self) -> bool {
+        let driver = Driver {
+            backend: Backend::Nft,
+            mode: "nft",
+            v6_filter: true,
+            v6_nat: true,
+        };
+        self.driver.replace(driver).is_none()
+    }
+
     /// Whether none of our rules are left.
     #[cfg(target_os = "linux")]
     pub(crate) fn is_empty(&self) -> bool {
