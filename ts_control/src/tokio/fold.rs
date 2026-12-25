@@ -596,7 +596,14 @@ impl MapSessionFold {
             m.domain_audit_log_id = Some(id.into());
         }
         if let Some(health) = &resp.health {
-            m.health = Some(health.iter().map(|h| h.to_string()).collect());
+            if health.len() > MAX_MESSAGES {
+                tracing::warn!(
+                    count = health.len(),
+                    "control sent too many health problems"
+                );
+            }
+            let kept = health.iter().take(MAX_MESSAGES);
+            m.health = Some(kept.map(|problem| capped(problem)).collect());
         }
         if !resp.display_messages.is_empty() {
             let messages = Arc::make_mut(&mut m.display_messages);
@@ -605,12 +612,19 @@ impl MapSessionFold {
             }
             for (id, msg) in resp.display_messages.iter().filter(|(id, _)| **id != "*") {
                 match msg {
-                    Some(msg) => {
+                    Some(msg) if id.len() <= MAX_MESSAGE_TEXT => {
                         messages.insert(id.to_string(), display_message(msg));
                     }
+                    Some(_) => tracing::warn!(len = id.len(), "control sent too long a message ID"),
                     None => {
                         messages.remove(&**id);
                     }
+                }
+            }
+            if messages.len() > MAX_MESSAGES {
+                tracing::warn!(count = messages.len(), "control sent too many messages");
+                while messages.len() > MAX_MESSAGES {
+                    messages.pop_last();
                 }
             }
         }
@@ -952,16 +966,31 @@ fn fold_packet_filters(filter: &mut Arc<PacketFilterRules>, resp: &MapResponse<'
     }
 }
 
+/// How many health problems, and how many display messages, the map keeps: the first in the list,
+/// and the first by ID. Go has no limit (`control/controlclient/map.go:501-512`); this one is far
+/// above what a person can read.
+const MAX_MESSAGES: usize = 256;
+
+/// How many bytes of a health problem, or of one text of a display message, the map keeps.
+const MAX_MESSAGE_TEXT: usize = 4096;
+
+/// The start of `text`, at most [`MAX_MESSAGE_TEXT`] bytes of it.
+fn capped(text: &str) -> String {
+    text[..text.floor_char_boundary(MAX_MESSAGE_TEXT)].into()
+}
+
 fn display_message(msg: &ts_control_serde::DisplayMessage<'_>) -> DisplayMessage {
     DisplayMessage {
-        title: msg.title.to_string(),
-        text: msg.text.to_string(),
-        severity: msg.severity.to_string(),
+        title: capped(&msg.title),
+        text: capped(&msg.text),
+        severity: capped(&msg.severity),
         impacts_connectivity: msg.impacts_connectivity,
         primary_action: msg
             .primary_action
             .as_ref()
-            .map(|a| (a.url.to_string(), a.label.to_string())),
+            // The start of a URL is another URL.
+            .filter(|a| a.url.len() <= MAX_MESSAGE_TEXT)
+            .map(|a| (a.url.to_string(), capped(&a.label))),
     }
 }
 
@@ -1555,6 +1584,60 @@ pub(super) mod tests {
             cleared.display_messages_with_health().is_empty(),
             "empty clears"
         );
+    }
+
+    /// However many messages control sends, and however long, the map keeps a bounded part of them.
+    #[test]
+    fn messages_from_control_are_bounded() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        // Three bytes each, so the limit falls inside a character.
+        let long = "\u{20ac}".repeat(MAX_MESSAGE_TEXT);
+        let cut = "\u{20ac}".repeat(MAX_MESSAGE_TEXT / 3);
+
+        let mut health = alloc::vec![long.clone()];
+        health.extend((0..MAX_MESSAGES * 2).map(|i| format!("problem {i}")));
+        let map = folded(&[&serde_json::json!({ "Health": health }).to_string()], at);
+        let kept = map.health.as_ref().expect("sent");
+        assert_eq!(kept.len(), MAX_MESSAGES);
+        assert_eq!(kept[0], cut);
+        assert_eq!(kept[1], "problem 0");
+        assert_eq!(map.display_messages_with_health().len(), MAX_MESSAGES);
+
+        let message = |url: &str| {
+            serde_json::json!({
+                "Title": long, "Text": long, "Severity": long,
+                "PrimaryAction": { "URL": url, "Label": long },
+            })
+        };
+        let first = serde_json::json!({ "DisplayMessages": {
+            "a": message("https://example.com/"),
+            "b": message(&format!("https://example.com/{long}")),
+            long.as_str(): message(""),
+        }});
+        let more: serde_json::Map<_, _> = (0..MAX_MESSAGES * 2)
+            .map(|i| (format!("c{i:04}"), message("")))
+            .collect();
+        let map = folded(
+            &[
+                &first.to_string(),
+                &serde_json::json!({ "DisplayMessages": more }).to_string(),
+            ],
+            at,
+        );
+        let kept = map.display_messages_with_health();
+        assert_eq!(kept.len(), MAX_MESSAGES);
+        assert_eq!(
+            kept["a"],
+            DisplayMessage {
+                title: cut.clone(),
+                text: cut.clone(),
+                severity: cut.clone(),
+                impacts_connectivity: false,
+                primary_action: Some(("https://example.com/".into(), cut)),
+            }
+        );
+        assert_eq!(kept["b"].primary_action, None);
+        assert!(kept.contains_key("c0000") && !kept.contains_key(&long));
     }
 
     /// A rule Go refuses (`SrcBits`, or a destination's `Bits`) leaves Go with no filter at all, so
