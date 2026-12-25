@@ -431,10 +431,6 @@ impl MacOsHostNet {
         // Not ours, so nothing may delete it, and the next apply tries again.
         let refused = refused.into_inner();
         self.installed_routes.forget(&refused);
-        for net in refused.iter().filter(|net| !self.refused.contains(net)) {
-            warn_refused(iface, net);
-        }
-        self.refused = refused;
         if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
             let added = self.address.installed().iter().any(|n| !before.contains(n));
             if added {
@@ -445,8 +441,13 @@ impl MacOsHostNet {
                     tracing::warn!(%error, "failed to restore the routes after the rollback");
                 }
             }
+            // This apply may have stopped before it came to a subnet that was refused earlier.
             return result;
         }
+        for net in refused.iter().filter(|net| !self.refused.contains(net)) {
+            warn_refused(iface, net);
+        }
+        self.refused = refused;
         let mut restored = Ok(());
         // A route that is no longer wanted stays only because its delete failed. It must not go in
         // again.
@@ -557,6 +558,8 @@ impl MacOsHostNet {
             .teardown(|iface, net| Self::delete_own(iface, net, &owner, &route));
         self.address
             .teardown(|iface, net| ifconfig(&addr_del_argv(iface, net)));
+        self.refused.clear();
+        self.unsure.clear();
     }
 
     /// Take [`DNS_LOCK`] for one change.
@@ -1783,6 +1786,27 @@ mod tests {
         let (log, result) = apply_routes(&mut host, &accepting(&[]), exists);
         result.unwrap();
         assert!(!log.iter().any(|line| line.contains(LAN)), "{log:?}");
+    }
+
+    /// An apply that is rolled back before it comes to a refused subnet does not forget it, and a
+    /// stopped node waits for none.
+    #[test]
+    fn a_refused_subnet_is_remembered_until_the_stop() {
+        const LAN: &str = "192.168.1.0/24";
+        let mut host = TestDir::new().host();
+        let exists = |line: &str| line.contains(LAN).then_some("File exists");
+        let (_, result) = apply_routes(&mut host, &accepting(&[LAN]), exists);
+        result.unwrap();
+        assert!(host.routes_follow_lan());
+
+        let full = |line: &str| line.contains("10.9.0.0/16").then_some("no buffer");
+        let (log, result) = apply_routes(&mut host, &accepting(&["10.9.0.0/16", LAN]), full);
+        result.unwrap_err();
+        assert!(!log.iter().any(|line| line.contains(LAN)), "{log:?}");
+        assert!(host.routes_follow_lan());
+
+        host.teardown_routes_with(|_, _| RouteOwner::Ours, |_, _| Ok(()), |_| Ok(()));
+        assert!(!host.routes_follow_lan());
     }
 
     /// macOS with its one unbound route for each prefix, by prefix. `log` has the commands that ask
