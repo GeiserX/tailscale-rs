@@ -2549,6 +2549,7 @@ dependencies = [
  "rand 0.10.4",
  "rcgen",
  "ring",
+ "rustls-native-certs",
  "rustls-pemfile",
  "rustls-webpki",
  "subtle",

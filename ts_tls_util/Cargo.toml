@@ -16,12 +16,15 @@ rust-version.workspace = true
 name = "ts_tls_util"
 [dependencies]
 # Unconditionally required dependencies.
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 tracing.workspace = true
 url.workspace = true
 webpki-roots = { version = "1.0" }
+# Platform/system root certificate store (pure Rust openssl-probe on Linux/musl,
+# security-framework on macOS, schannel on Windows). Ring-only and musl-clean.
+rustls-native-certs = "0.8"
 # Pure-Rust PEM decoder for loading a private control-plane CA into
 # the root store via TS_RS_EXTRA_CA_PEM. No C toolchain dep (keeps musl-static).
 rustls-pemfile = "2"
