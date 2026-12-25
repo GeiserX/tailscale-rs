@@ -637,6 +637,13 @@ pub struct Config {
     #[serde(default)]
     pub advertise_app_connector: bool,
 
+    /// The tailnet this node should join (Go `ipn.Prefs.Tailnet`, sent as `RegisterRequest.Tailnet`
+    /// with every registration). It is a tailnet name or ID, or several with commas between them.
+    /// Control then recommends that tailnet at login. With `required:` in front, it must refuse a
+    /// login to any other one. The value goes out as it is; `None` or an empty one sends nothing.
+    #[serde(default)]
+    pub tailnet: Option<String>,
+
     /// Whether this node opts in to control-console-triggered auto-updates (Go
     /// `Prefs.AutoUpdate.Apply` / `tailscale set --auto-update`). When `Some(true)`, this *is* read
     /// inside `ts_control`: it sets `HostInfo.AllowsUpdate = true` on registration and every map
@@ -964,6 +971,14 @@ impl Config {
                 .is_some_and(|local_api| local_api.supports_remote_config())
     }
 
+    /// What goes out as `RegisterRequest.Tailnet`: [`tailnet`](Self::tailnet), and nothing for an
+    /// empty one (Go's field is `omitempty`).
+    pub(crate) fn register_tailnet(&self) -> Option<&str> {
+        self.tailnet
+            .as_deref()
+            .filter(|tailnet| !tailnet.is_empty())
+    }
+
     /// Get the full client name as a string.
     ///
     /// This takes the form `tailscale-rs ({client_name})`, where the parenthetical is only
@@ -1157,6 +1172,7 @@ impl Default for Config {
             hosted_services: std::sync::Arc::new(crate::HostedServices::new()),
             ssh_servers: Default::default(),
             advertise_app_connector: false,
+            tailnet: None,
             auto_update_apply: None,
             auto_update_check: false,
             operator_user: None,

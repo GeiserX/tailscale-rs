@@ -486,6 +486,7 @@ async fn register_with<T>(
         followup: followup.cloned(),
         ephemeral: config.ephemeral,
         node_key_signature: effective_nks,
+        tailnet: config.register_tailnet(),
         ..Default::default()
     };
 

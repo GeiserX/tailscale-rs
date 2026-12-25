@@ -3900,6 +3900,36 @@ mod tests {
         assert_eq!(sent["Package"], crate::PACKAGE_TSNET, "{json}");
     }
 
+    /// Every registration names the tailnet the node should join, a logout too, as Go's `doLogin`
+    /// does. An empty name is left out.
+    #[tokio::test]
+    async fn every_registration_names_the_tailnet() {
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        for (tailnet, want) in [
+            (None, None),
+            (Some(""), None),
+            (Some("required:tn1,tn2"), Some("required:tn1,tn2")),
+        ] {
+            let config = crate::Config {
+                tailnet: tailnet.map(str::to_owned),
+                ..Default::default()
+            };
+            let keys = ts_keys::NodeState::generate();
+            let (conn, mut received) = crate::tokio::fake_control::connect().await;
+            register_once(&config, None, None, &keys, &conn)
+                .await
+                .expect("the fake control accepts the registration");
+            crate::tokio::logout::logout_with(&config, &control_url, &keys, &conn)
+                .await
+                .expect("the fake control accepts the logout");
+            for request in ["registration", "logout"] {
+                let (_, json, _) = received.try_recv().expect("a register request");
+                assert_eq!(json["Tailnet"].as_str(), want, "{request}: {json}");
+                assert_eq!(json.get("Tailnet").is_some(), want.is_some(), "{request}");
+            }
+        }
+    }
+
     /// The register request `register()` sends carries the carried runtime routes and hostname in
     /// its Hostinfo, not the start-up ones from `config`, so the re-register on a reconnect does
     /// not revert them at control. Read from the request body a fake control server received.
