@@ -57,6 +57,9 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   wildcards such as `*.lan` are not accepted in pinned SANs. Regenerate any self-signed DERP or test
   certificate that lacks a matching SAN or has expired. The `sha256-raw:` pin covers the whole certificate,
   so compute it again from the new certificate and update it wherever you set it.
+- `ts_netns::connect_tcp_host` and `connect_tcp_host_where` now need the time driver of Tokio when a name
+  has more than one address, and panic without it. If you build the runtime yourself, call `enable_time` or
+  `enable_all`.
 
 ### Control Noise handshake
 
