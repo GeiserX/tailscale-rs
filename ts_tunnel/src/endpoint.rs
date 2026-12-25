@@ -29,8 +29,8 @@ mod stats;
 use key_change::Identity;
 pub use key_change::KeyChanged;
 use keypairs::Keypairs;
-pub use session_state::PeerWireGuardState;
 use session_state::SessionState;
+pub use session_state::{PeerSessionInfo, PeerWireGuardState};
 pub use stats::PeerStats;
 
 /// The most packets that wait for one peer's handshake. wireguard-go keeps 128 batches for each peer
@@ -607,7 +607,7 @@ impl Peer {
         };
         self.stats.received_handshake(len);
         self.stats.last_handshake = Some(SystemTime::now());
-        self.note_session_derived(endpoint);
+        self.note_session_derived(endpoint, packet.is_hybrid());
         // The initiation's session id is now the keypair's receive id (Go `SwapIndexForKeypair`).
         // `next`, if any, moves to `previous` and can no longer be promoted.
         self.initiation_superseded = false;
@@ -798,6 +798,7 @@ impl Peer {
         // Past the guard `now` is later than `last`, so the time only moves forward.
         self.last_initiation_consumption = Some(now);
 
+        let hybrid = handshake.is_hybrid();
         let session_id = endpoint.ids.allocate_session(self.id);
         let Some((keypair, packet)) =
             handshake.respond(session_id, &self.config.psk, &self.cookie_sender, now)
@@ -809,7 +810,7 @@ impl Peer {
             return;
         };
         self.stats.received_handshake(len);
-        self.note_session_derived(endpoint);
+        self.note_session_derived(endpoint, hybrid);
 
         // An authenticated handshake INITIATION from the peer is "hearing back" too (Go
         // `timersAnyAuthenticatedPacketReceived` fires on a verified initiation, not only data /

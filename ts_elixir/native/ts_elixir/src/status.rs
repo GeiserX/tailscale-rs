@@ -151,9 +151,11 @@ impl From<tailscale::EngineStatus> for EngineStatus {
 /// WireGuard session state of one peer in an IPN bus notification (Go `ipn.PeerState`).
 #[derive(Debug, Clone, PartialEq, Eq, rustler::NifStruct)]
 #[module = "Tailscale.PeerState"]
+#[rustler(encode)]
 pub(crate) struct PeerState {
     pub(crate) state: String,
     pub(crate) at_ms: i64,
+    pub(crate) protocol: Option<&'static str>,
 }
 
 impl From<tailscale::PeerState> for PeerState {
@@ -161,6 +163,7 @@ impl From<tailscale::PeerState> for PeerState {
         Self {
             state: value.state.to_string(),
             at_ms: value.at.timestamp_millis(),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
         }
     }
 }

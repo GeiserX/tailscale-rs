@@ -85,6 +85,15 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
   update it to treat the 16 bytes as network-order octets.
 
+### Protocol of a WireGuard session
+
+- `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a
+  `PeerWireGuardState`. Read `info.state` for the state. `info.key` is the node key of the peer, and
+  `info.hybrid` says if the handshake was a hybrid post-quantum one. The hook also runs when a rekey
+  changes only that.
+- A watcher of `NotifyWatchOpt::PEER_WIREGUARD_STATE` can get a second `Established` for a peer, with
+  the same time, if the protocol changed. `PeerState::protocol` has the new one.
+
 ## 0.70.0
 
 ### Setting an exit node

@@ -248,9 +248,9 @@ pub use ts_runtime::{
     NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
     PeerState, PeerTraffic, PeerWireGuardState, PingError, PortMapFacets, PortMapProbeResult,
     PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo,
-    RelayServerSession, RelayServerStatus, Severity, Status, StatusNode, TaildropTargetStatus,
-    TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode,
-    WatchError, WhoIs, WhoIsProto,
+    RelayServerSession, RelayServerStatus, SessionProtocol, Severity, Status, StatusNode,
+    TaildropTargetStatus, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
+    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
 };
 #[cfg(feature = "tun")]
 #[doc(inline)]
