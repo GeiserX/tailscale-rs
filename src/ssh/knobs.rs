@@ -148,7 +148,7 @@ fn duration(value: &str) -> Option<i64> {
         let fraction = &fraction[..fraction.len().min(18)];
         if !fraction.is_empty() {
             let scale = 10_i128.pow(fraction.len() as u32);
-            total += fraction.parse::<i128>().ok()? * unit / scale;
+            total = total.checked_add(fraction.parse::<i128>().ok()? * unit / scale)?;
         }
     }
     i64::try_from(total * sign).ok()
@@ -173,6 +173,10 @@ mod tests {
             ("0.33333333333333333333h", Some(1_199_999_999_999)),
             ("2562047h", Some(9_223_369_200_000_000_000)),
             ("2562048h", None),
+            // The most that is counted in, with a fraction after it.
+            ("170141183460469231731687303715884105727ns", None),
+            ("170141183460469231731687303715884105727.5us", None),
+            ("170141183460469231731687303715884105727ns0.5us", None),
             ("", None),
             ("-", None),
             ("90", None),
