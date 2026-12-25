@@ -1846,7 +1846,8 @@ mod tests {
         let status = status.expect("it does not wait for the output");
         assert_eq!(status.expect("wait").code(), Some(3), "its own status");
         let mut held = tokio::net::unix::pipe::Receiver::from_owned_fd(held.into()).unwrap();
-        let read = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0]));
+        let mut buf = [0];
+        let read = tokio::time::timeout(Duration::from_secs(10), held.read(&mut buf));
         assert_eq!(read.await.expect("the group is killed").unwrap(), 0);
     }
 
