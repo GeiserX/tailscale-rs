@@ -68,8 +68,8 @@ impl tokio_util::codec::Decoder for Codec {
 
             // Parse the raw TLV header first. Its `len` is always readable regardless of whether the
             // type byte is a known `FrameType`, which is what lets us measure (and skip) an unknown
-            // frame. `RawHeader::len()` enforces nothing on its own; the `MAX_PACKET_SIZE` bound is
-            // applied below for both the known and unknown paths.
+            // frame. `RawHeader::len()` enforces nothing on its own; the `MAX_RECV_FRAME_SIZE` bound
+            // is applied below for both the known and unknown paths.
             let (raw_header, post_header_len) = {
                 let (raw_header, rest) = RawHeader::ref_from_prefix(src).map_err(|e| {
                     tracing::error!(err = %e);
@@ -82,13 +82,8 @@ impl tokio_util::codec::Decoder for Codec {
             let body_len = raw_header.len();
 
             // Bound the body length BEFORE trusting it to compute the full packet length — applied
-            // even for an unknown type so a bogus length can never drive an oversized skip. The read
-            // ceiling is Go `recvTimeout`'s `1<<20` (`MAX_RECV_FRAME_SIZE`), NOT the tighter
-            // `MAX_PACKET_SIZE`: a forward-extended server may emit a large unknown frame up to 1 MiB,
-            // and Go skips it rather than disconnecting, so we must read it to skip it. Known frames
-            // are still held to `MAX_PACKET_SIZE` below — `Header::new` re-applies that tighter bound
-            // when the type is recognized, so this wider ceiling only ever permits SKIPPING a large
-            // unknown frame, never ACCEPTING an over-`MAX_PACKET_SIZE` known one.
+            // to both known and unknown frame types, matching Go `recvTimeout`'s `1 << 20`
+            // (`MAX_RECV_FRAME_SIZE`) ceiling.
             if body_len > crate::frame::MAX_RECV_FRAME_SIZE {
                 return Err(std::io::Error::other(
                     crate::frame::Error::InvalidPacketLength(body_len),
@@ -187,9 +182,8 @@ mod tests {
         assert!(buf.is_empty(), "the unknown frame was consumed");
     }
 
-    /// A bad length (beyond `MAX_PACKET_SIZE`) is still a hard error even for an unknown type — a
-    /// bogus length beyond the receive ceiling (Go `recvTimeout`'s `1<<20`) must never drive an
-    /// oversized skip — it is a hard error even for an unknown type.
+    /// A bad length (beyond `MAX_RECV_FRAME_SIZE`, Go `recvTimeout`'s `1<<20`) is still a hard
+    /// error even for an unknown type so a bogus length can never drive an oversized skip.
     #[test]
     fn decode_rejects_oversized_length_even_for_unknown_type() {
         let mut buf = BytesMut::new();
@@ -233,22 +227,59 @@ mod tests {
         assert!(buf.is_empty(), "both frames consumed");
     }
 
-    /// A KNOWN frame whose body exceeds `MAX_PACKET_SIZE` (but is within the read ceiling) is still
-    /// rejected — the wider read ceiling only ever permits SKIPPING a large unknown frame, never
-    /// ACCEPTING an over-`MAX_PACKET_SIZE` known one (`Header::new` re-applies the tighter bound).
+    /// A known frame whose body exceeds `MAX_RECV_FRAME_SIZE` (1 MiB) is rejected as malformed.
     #[test]
-    fn decode_rejects_known_frame_over_max_packet_size() {
-        let over = crate::frame::MAX_PACKET_SIZE + 1;
+    fn decode_rejects_known_frame_over_max_recv_frame_size() {
+        let over = crate::frame::MAX_RECV_FRAME_SIZE + 1;
         let mut buf = BytesMut::new();
-        buf.put_u8(FrameType::SendPacket as u8);
+        buf.put_u8(FrameType::RecvPacket as u8);
         buf.put_u32(over as u32);
-        // Provide the full body so the completeness check passes and the bound is what fires.
-        buf.put_slice(&vec![0u8; over]);
 
         let mut codec = Codec;
+        let err = codec
+            .decode(&mut buf)
+            .expect_err("a known frame over MAX_RECV_FRAME_SIZE must be rejected");
+        let inner = err
+            .into_inner()
+            .and_then(|e| e.downcast::<crate::frame::Error>().ok());
+        assert!(matches!(
+            inner.as_deref(),
+            Some(crate::frame::Error::InvalidPacketLength(n)) if *n == over
+        ));
+    }
+
+    #[test]
+    fn header_length_checks_align_on_max_recv_frame_size() {
+        use zerocopy::FromBytes as _;
+
+        let recv_max_pkt_body = (crate::frame::MAX_PACKET_SIZE + 32) as u32;
+        let ceiling = crate::frame::MAX_RECV_FRAME_SIZE as u32;
+        let over = ceiling + 1;
+
+        let mut hdr = crate::frame::Header::new(FrameType::RecvPacket, recv_max_pkt_body).unwrap();
+        assert_eq!(hdr.len(), recv_max_pkt_body);
+        hdr.set_len(ceiling).unwrap();
+        assert_eq!(hdr.len(), ceiling);
+        assert!(hdr.set_len(over).is_err());
+        assert!(crate::frame::Header::new(FrameType::RecvPacket, over).is_err());
+
+        let mut raw_ok = [0u8; 5];
+        raw_ok[0] = FrameType::RecvPacket as u8;
+        raw_ok[1..5].copy_from_slice(&recv_max_pkt_body.to_be_bytes());
+        let parsed = crate::frame::Header::try_from(
+            crate::frame::RawHeader::ref_from_bytes(&raw_ok).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), recv_max_pkt_body);
+
+        let mut raw_over = [0u8; 5];
+        raw_over[0] = FrameType::RecvPacket as u8;
+        raw_over[1..5].copy_from_slice(&over.to_be_bytes());
         assert!(
-            codec.decode(&mut buf).is_err(),
-            "a known frame over MAX_PACKET_SIZE must be rejected, not accepted via the read ceiling"
+            crate::frame::Header::try_from(
+                crate::frame::RawHeader::ref_from_bytes(&raw_over).unwrap()
+            )
+            .is_err()
         );
     }
 
@@ -275,5 +306,33 @@ mod tests {
             9,
             "the partial unknown frame is retained, not skipped"
         );
+    }
+
+    #[test]
+    fn decode_accepts_max_packet_size_recv_packet_followed_by_ping() {
+        let mut buf = BytesMut::new();
+        let mut body = vec![0x11u8; 32];
+        body.extend_from_slice(&vec![0x22u8; crate::frame::MAX_PACKET_SIZE]);
+        put_frame(&mut buf, FrameType::RecvPacket as u8, &body);
+        put_frame(&mut buf, FrameType::Ping as u8, &[0x03; 8]);
+
+        let mut codec = Codec;
+        let first = codec
+            .decode(&mut buf)
+            .expect("RecvPacket with 32-byte key + 64 KiB packet must decode")
+            .expect("complete RecvPacket frame");
+        assert_eq!(first.get().header.typ, FrameType::RecvPacket);
+        assert_eq!(
+            first.get().raw_body.len(),
+            32 + crate::frame::MAX_PACKET_SIZE
+        );
+
+        let second = codec
+            .decode(&mut buf)
+            .expect("following Ping must decode")
+            .expect("complete Ping frame");
+        assert_eq!(second.get().header.typ, FrameType::Ping);
+        assert_eq!(second.get().raw_body, &[0x03; 8]);
+        assert!(buf.is_empty());
     }
 }

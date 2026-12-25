@@ -39,15 +39,14 @@ impl Header {
     /// The length of a header in bytes on the wire.
     pub const LEN_BYTES: usize = 5;
 
-    /// Construct a new frame of the specified type and length.
+    /// Construct a new frame header of the specified type and body length.
     ///
-    /// May fail if the `len` exceeds [`frame::MAX_PACKET_SIZE`]. This 64 KiB bound is applied to
-    /// every known frame in both directions — on encode (the Go-equivalent send-side "packet too
-    /// big" guard) and on decode, where it is deliberately *stricter* than Go's 1 MiB inbound recv
-    /// ceiling; see the divergence note on [`frame::MAX_PACKET_SIZE`] for why (tighter anti-DoS, no
-    /// real traffic dropped).
+    /// Fails with [`frame::Error::InvalidPacketLength`] if `len` exceeds
+    /// [`frame::MAX_RECV_FRAME_SIZE`] (1 MiB, matching Go's `derp_client.go` frame ceiling).
+    /// Outgoing data packet payloads are separately bounded to [`frame::MAX_PACKET_SIZE`] (64 KiB,
+    /// excluding key prefixes) by [`RawFrame::from_body`](crate::frame::RawFrame::from_body).
     pub const fn new(typ: frame::FrameType, len: u32) -> Result<Self, frame::Error> {
-        if len as usize > frame::MAX_PACKET_SIZE {
+        if len as usize > frame::MAX_RECV_FRAME_SIZE {
             return Err(frame::Error::InvalidPacketLength(len as _));
         }
 
@@ -61,8 +60,11 @@ impl Header {
     }
 
     /// Set the len to `new_len`.
+    ///
+    /// Fails with [`frame::Error::InvalidPacketLength`] if `new_len` exceeds
+    /// [`frame::MAX_RECV_FRAME_SIZE`].
     pub const fn set_len(&mut self, new_len: u32) -> Result<(), frame::Error> {
-        if new_len as usize > frame::MAX_PACKET_SIZE {
+        if new_len as usize > frame::MAX_RECV_FRAME_SIZE {
             return Err(frame::Error::InvalidPacketLength(new_len as _));
         }
 
@@ -76,7 +78,7 @@ impl TryFrom<&RawHeader> for Header {
 
     fn try_from(&RawHeader { typ, len }: &RawHeader) -> Result<Self, Self::Error> {
         let len = len.get();
-        if len as usize > frame::MAX_PACKET_SIZE {
+        if len as usize > frame::MAX_RECV_FRAME_SIZE {
             return Err(frame::Error::InvalidPacketLength(len as _));
         }
 
