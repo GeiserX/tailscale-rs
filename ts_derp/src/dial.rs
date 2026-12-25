@@ -3,10 +3,12 @@
 use core::{
     future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     time::Duration,
 };
 use std::io;
 
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -35,13 +37,24 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Dial a TLS connection to the first server that can successfully establish a TCP
-/// connection (they are tried serially in the order presented).
+/// Dial a TLS connection to a server in the region.
 ///
-/// A returned error is specifically an error constructing the TLS connection.
+/// Non-STUN-only servers are started in the order presented, each at most once. If the most
+/// recently started server fails TCP or TLS, the next server starts immediately. If it is still
+/// handshaking after [`TLS_FALLBACK_DELAY`] (3 s), the next server starts in parallel while
+/// earlier handshakes keep running; the first server to complete TLS wins and all other
+/// in-flight connections are dropped.
 ///
-/// Returns `Ok(None)` iff no server could be reached, either due to connectivity errors or
-/// because they were not configured to be reachable (see the note in [`dial_region_tcp`]).
+/// Unlike Go (`derp/derphttp/derphttp_client.go:755-780`), which returns the first TCP connection
+/// and does not try subsequent servers if TLS fails or stalls, this races later servers after
+/// [`TLS_FALLBACK_DELAY`] or on failure. The only hard deadline on TLS is the caller's.
+///
+/// A returned error is specifically an error establishing TLS when no server in the region
+/// succeeded; if at least one server reached TLS and failed, that error is returned rather than
+/// `Ok(None)`.
+///
+/// Returns `Ok(None)` iff no server could be reached over TCP, either due to connectivity errors
+/// or because they were not configured to be reachable (see the note in [`dial_region_tcp`]).
 /// Self-signed server certs are supported via SHA-256 cert pinning (see
 /// [`TlsValidationConfig::SelfSigned`]).
 pub async fn dial_region_tls<'c>(
@@ -76,6 +89,199 @@ pub async fn dial_region_tls_prefer_ipv6<'c>(
         .map(|(tls_conn, server, remote_addr, _local_addr)| (tls_conn, server, remote_addr)))
 }
 
+/// How long the most recently started server runs before the next non-STUN-only server in the
+/// region is started in parallel. Earlier handshakes keep running; the first to complete TLS wins
+/// and the others are dropped. The only hard deadline on TLS is the caller's.
+///
+/// Differs from Go (`derp/derphttp/derphttp_client.go:755-780`), which runs TLS only on the first
+/// server that accepts TCP and does not try later servers if TLS fails or stalls.
+pub const TLS_FALLBACK_DELAY: Duration = Duration::from_secs(3);
+
+enum TlsAttemptOutcome<'c, T> {
+    Connected(T, &'c ServerConnInfo),
+    TcpFailed,
+    TlsFailed(Error),
+}
+
+async fn dial_tcp_node<C, F>(server: &ServerConnInfo, dial: F) -> Option<C>
+where
+    F: Future<Output = Result<Option<C>, Error>>,
+{
+    let deadline = time::Instant::now() + DIAL_NODE_TIMEOUT;
+    match before_deadline(deadline, dial).await {
+        Some(Ok(Some(conn))) => Some(conn),
+        Some(Ok(None)) => None,
+        Some(Err(e)) => {
+            tracing::error!(error = %e, %server.hostname, "failed tcp dialing server");
+            None
+        }
+        None => {
+            tracing::error!(
+                %server.hostname,
+                timeout_ms = DIAL_NODE_TIMEOUT.as_millis() as u64,
+                "tcp dial of derp server timed out",
+            );
+            None
+        }
+    }
+}
+
+async fn tls_handshake_server(
+    server: &ServerConnInfo,
+    conn: TcpStream,
+    remote_addr: SocketAddr,
+) -> Result<ts_tls_util::TlsStream<TcpStream>, Error> {
+    let tls_result = match &server.tls_validation_config {
+        TlsValidationConfig::CommonName { common_name } => {
+            // Go `derp/derphttp/derphttp_client.go:274-279,738-750` and
+            // `net/tlsdial/tlsdial.go:242-249`: send `HostName` as TLS SNI while validating
+            // the certificate against `CertName`.
+            let sni = if server.hostname.is_empty() {
+                server_name(common_name)?
+            } else {
+                server_name(&server.hostname)?
+            };
+            let expected = server_name(common_name)?.to_owned();
+            ts_tls_util::connect_with_cert_name(sni, expected, conn).await
+        }
+        #[cfg(feature = "insecure-for-tests")]
+        TlsValidationConfig::InsecureForTests => {
+            tracing::warn!(%server.hostname, "using insecure TLS for tests");
+
+            ts_tls_util::connect_insecure(server_name(&server.hostname)?, conn).await
+        }
+        TlsValidationConfig::SelfSigned { sha256 } => {
+            // Self-hosted / self-signed DERP: accept the cert whose DER matches the SHA-256 pin.
+            // When `HostName` is empty, pass the dialed IP literal so hostname verification is
+            // skipped, matching Go `net/tlsdial/tlsdial.go:340`.
+            let sni = if server.hostname.is_empty() {
+                ServerName::IpAddress(remote_addr.ip().into())
+            } else {
+                server_name(&server.hostname)?.to_owned()
+            };
+            ts_tls_util::connect_pinned(sni, *sha256, conn).await
+        }
+        TlsValidationConfig::InvalidPin => {
+            tracing::error!(%server.hostname, "refusing DERP server with malformed sha256-raw pin");
+            return Err(Error::InvalidParam);
+        }
+    };
+
+    tls_result.map_err(|e| {
+        // Log the underlying TLS/IO error before collapsing to `Error::Io` so a failure on an
+        // earlier server stays visible even if a later server succeeds.
+        tracing::warn!(error = %e, %server.hostname, "derp server TLS handshake failed");
+        Error::from(e)
+    })
+}
+
+async fn attempt_tls_server<'c, C, T, FD, FT>(
+    idx: usize,
+    server: &'c ServerConnInfo,
+    tcp_fut: FD,
+    handshake_tls: &impl Fn(&'c ServerConnInfo, C) -> FT,
+) -> (usize, TlsAttemptOutcome<'c, T>)
+where
+    FD: Future<Output = Result<Option<C>, Error>>,
+    FT: Future<Output = Result<T, Error>>,
+{
+    let Some(conn) = dial_tcp_node(server, tcp_fut).await else {
+        return (idx, TlsAttemptOutcome::TcpFailed);
+    };
+    match handshake_tls(server, conn).await {
+        Ok(tls_conn) => (idx, TlsAttemptOutcome::Connected(tls_conn, server)),
+        Err(err) => (idx, TlsAttemptOutcome::TlsFailed(err)),
+    }
+}
+
+/// [`dial_region_tls_with_local`] with injectable TCP and TLS steps for deterministic tests.
+///
+/// Starts non-STUN-only servers in order, each at most once, bounded by the region's server count.
+/// Starts the next server immediately if the most recently started server fails, or after
+/// [`TLS_FALLBACK_DELAY`] while keeping earlier handshakes running. The first TLS success wins and
+/// dropping `in_flight` closes every losing socket (and closes every socket if the caller cancels).
+async fn dial_region_tls_with<'c, C, T, FD, FT>(
+    servers: impl IntoIterator<Item = &'c ServerConnInfo>,
+    mut dial_tcp: impl FnMut(&'c ServerConnInfo) -> FD,
+    handshake_tls: impl Fn(&'c ServerConnInfo, C) -> FT,
+) -> Result<Option<(T, &'c ServerConnInfo)>, Error>
+where
+    FD: Future<Output = Result<Option<C>, Error>>,
+    FT: Future<Output = Result<T, Error>>,
+{
+    let mut remaining = servers.into_iter().filter(|server| {
+        if server.stun_only {
+            tracing::trace!(%server.hostname, "server is stun only, skip");
+            false
+        } else {
+            true
+        }
+    });
+
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_idx: usize = 0;
+    let mut latest_idx: Option<usize> = None;
+    let mut fallback_timer: Option<Pin<Box<time::Sleep>>>;
+    let mut best_err: Option<Error> = None;
+
+    macro_rules! start_next {
+        () => {
+            if let Some(server) = remaining.next() {
+                let idx = next_idx;
+                next_idx += 1;
+                latest_idx = Some(idx);
+                let tcp_fut = dial_tcp(server);
+                in_flight.push(attempt_tls_server(idx, server, tcp_fut, &handshake_tls));
+                fallback_timer = Some(Box::pin(time::sleep(TLS_FALLBACK_DELAY)));
+            } else {
+                fallback_timer = None;
+            }
+        };
+    }
+
+    start_next!();
+
+    while !in_flight.is_empty() {
+        tokio::select! {
+            biased;
+            Some((idx, outcome)) = in_flight.next() => {
+                match outcome {
+                    TlsAttemptOutcome::Connected(tls_conn, server) => {
+                        return Ok(Some((tls_conn, server)));
+                    }
+                    TlsAttemptOutcome::TcpFailed => {
+                        if latest_idx == Some(idx) || in_flight.is_empty() {
+                            start_next!();
+                        }
+                    }
+                    TlsAttemptOutcome::TlsFailed(err) => {
+                        match (&best_err, err) {
+                            (_, Error::InvalidParam) => best_err = Some(Error::InvalidParam),
+                            (None, Error::Io) => best_err = Some(Error::Io),
+                            (Some(_), Error::Io) => {}
+                        }
+                        if latest_idx == Some(idx) || in_flight.is_empty() {
+                            start_next!();
+                        }
+                    }
+                }
+            }
+            () = async {
+                if let Some(timer) = fallback_timer.as_mut() {
+                    timer.await;
+                }
+            }, if fallback_timer.is_some() => {
+                start_next!();
+            }
+        }
+    }
+
+    match best_err {
+        Some(err) => Err(err),
+        None => Ok(None),
+    }
+}
+
 /// Like [`dial_region_tls`], also returning the underlying TCP socket's local address (if known)
 /// so the caller can detect after a network rebind whether the connection is bound to an address
 /// that left the default-route interface (Go v1.106.0 `derphttp.Client.LocalAddr`,
@@ -92,46 +298,20 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp_prefer_ipv6(servers, prefer_ipv6).await else {
+    let Some(((tls_conn, remote_addr, local_addr), server)) = dial_region_tls_with(
+        servers,
+        |s| dial_server_prefer_ipv6(s, prefer_ipv6),
+        async |server, conn| {
+            let remote_addr = conn.peer_addr()?;
+            let local_addr = conn.local_addr().ok();
+            tracing::trace!(%remote_addr, %server.hostname, "derp tcp dial ok");
+            let tls_conn = tls_handshake_server(server, conn, remote_addr).await?;
+            Ok((tls_conn, remote_addr, local_addr))
+        },
+    )
+    .await?
+    else {
         return Ok(None);
-    };
-    let remote_addr = conn.peer_addr()?;
-    let local_addr = conn.local_addr().ok();
-
-    let tls_conn = match &server.tls_validation_config {
-        TlsValidationConfig::CommonName { common_name } => {
-            // Go `derp/derphttp/derphttp_client.go:274-279,738-750` and
-            // `net/tlsdial/tlsdial.go:242-249`: send `HostName` as TLS SNI while validating
-            // the certificate against `CertName`.
-            let sni = if server.hostname.is_empty() {
-                server_name(common_name)?
-            } else {
-                server_name(&server.hostname)?
-            };
-            let expected = server_name(common_name)?.to_owned();
-            ts_tls_util::connect_with_cert_name(sni, expected, conn).await?
-        }
-        #[cfg(feature = "insecure-for-tests")]
-        TlsValidationConfig::InsecureForTests => {
-            tracing::warn!(%server.hostname, "using insecure TLS for tests");
-
-            ts_tls_util::connect_insecure(server_name(&server.hostname)?, conn).await?
-        }
-        TlsValidationConfig::SelfSigned { sha256 } => {
-            // Self-hosted / self-signed DERP: accept the cert whose DER matches the SHA-256 pin.
-            // When `HostName` is empty, pass the dialed IP literal so hostname verification is
-            // skipped, matching Go `net/tlsdial/tlsdial.go:340`.
-            let sni = if server.hostname.is_empty() {
-                ServerName::IpAddress(remote_addr.ip().into())
-            } else {
-                server_name(&server.hostname)?.to_owned()
-            };
-            ts_tls_util::connect_pinned(sni, *sha256, conn).await?
-        }
-        TlsValidationConfig::InvalidPin => {
-            tracing::error!(%server.hostname, "refusing DERP server with malformed sha256-raw pin");
-            return Err(Error::InvalidParam);
-        }
     };
 
     Ok(Some((tls_conn, server, remote_addr, local_addr)))
@@ -220,24 +400,8 @@ where
         // SelfSigned is now supported via SHA-256 cert pinning in dial_region_tls.
         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
 
-        let deadline = time::Instant::now() + DIAL_NODE_TIMEOUT;
-        match before_deadline(deadline, dial(server)).await {
-            Some(Ok(Some(conn))) => return Some((conn, server)),
-            Some(Ok(None)) => {
-                continue;
-            }
-            Some(Err(e)) => {
-                tracing::error!(error = %e, %server.hostname, "failed tcp dialing server");
-                continue;
-            }
-            None => {
-                tracing::error!(
-                    %server.hostname,
-                    timeout_ms = DIAL_NODE_TIMEOUT.as_millis() as u64,
-                    "tcp dial of derp server timed out",
-                );
-                continue;
-            }
+        if let Some(conn) = dial_tcp_node(server, dial(server)).await {
+            return Some((conn, server));
         }
     }
 
@@ -720,5 +884,277 @@ mod tests {
                 .any(|w| w == b"cert.derp.example"),
             "ClientHello must not carry CertName as SNI"
         );
+    }
+
+    /// Guard that flips an `AtomicBool` when dropped, so tests can assert that losing or
+    /// cancelled in-flight connections are closed.
+    struct CloseGuard(std::sync::Arc<core::sync::atomic::AtomicBool>);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            self.0.store(true, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A single slow server answering after `TLS_FALLBACK_DELAY` (4 s > 3 s) is not cut off.
+    #[tokio::test(start_paused = true)]
+    async fn one_slow_tls_server_succeeds_past_fallback_delay() {
+        let servers = [server("slow.example")];
+        let start = time::Instant::now();
+        let (got, chosen) = dial_region_tls_with(
+            &servers,
+            |s| {
+                let name = s.hostname.clone();
+                async move { Ok(Some(name)) }
+            },
+            async |_, name| {
+                time::sleep(Duration::from_secs(4)).await;
+                Ok(name)
+            },
+        )
+        .await
+        .expect("slow single server must succeed")
+        .expect("must connect");
+
+        assert_eq!(chosen.hostname, "slow.example");
+        assert_eq!(got, "slow.example");
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
+
+    /// Three slow servers (5 s each): server 2 starts at 3 s while server 1 keeps running;
+    /// server 1 wins at 5 s, server 2 is dropped/closed, and server 3 never starts.
+    #[tokio::test(start_paused = true)]
+    async fn all_slow_tls_servers_let_first_finish_and_close_losers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let servers = [
+            server("a.example"),
+            server("b.example"),
+            server("c.example"),
+        ];
+        let start = time::Instant::now();
+        let mut started = Vec::new();
+        let b_closed = Arc::new(AtomicBool::new(false));
+        let b_closed_bg = Arc::clone(&b_closed);
+
+        let (got, chosen) = dial_region_tls_with(
+            &servers,
+            |s| {
+                started.push((s.hostname.clone(), start.elapsed()));
+                let guard = if s.hostname == "b.example" {
+                    Some(CloseGuard(Arc::clone(&b_closed_bg)))
+                } else {
+                    None
+                };
+                let name = s.hostname.clone();
+                async move { Ok(Some((name, guard))) }
+            },
+            async |_, (name, _guard)| {
+                time::sleep(Duration::from_secs(5)).await;
+                Ok(name)
+            },
+        )
+        .await
+        .expect("slow servers must succeed")
+        .expect("must connect");
+
+        assert_eq!(chosen.hostname, "a.example");
+        assert_eq!(got, "a.example");
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(
+            started,
+            vec![
+                ("a.example".to_owned(), Duration::ZERO),
+                ("b.example".to_owned(), TLS_FALLBACK_DELAY),
+            ]
+        );
+        assert!(
+            b_closed.load(Ordering::SeqCst),
+            "losing in-flight handshake must be dropped and closed"
+        );
+    }
+
+    /// First server hangs in TLS; second starts at `TLS_FALLBACK_DELAY` (3 s) and wins, closing
+    /// the hanging first server and returning the winner's node and local address.
+    #[tokio::test(start_paused = true)]
+    async fn first_tls_hangs_second_starts_after_delay_and_wins() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let servers = [server("hung.example"), server("good.example")];
+        let start = time::Instant::now();
+        let first_closed = Arc::new(AtomicBool::new(false));
+        let first_closed_bg = Arc::clone(&first_closed);
+
+        let (local, chosen) = dial_region_tls_with(
+            &servers,
+            |s| {
+                let hung = s.hostname == "hung.example";
+                let guard = hung.then(|| CloseGuard(Arc::clone(&first_closed_bg)));
+                let local = if hung {
+                    SocketAddr::from(([127, 0, 0, 1], 40001))
+                } else {
+                    SocketAddr::from(([127, 0, 0, 1], 40002))
+                };
+                async move { Ok(Some((local, guard))) }
+            },
+            async |s, (local, _guard)| {
+                if s.hostname == "hung.example" {
+                    std::future::pending::<Result<SocketAddr, Error>>().await
+                } else {
+                    time::sleep(Duration::from_millis(100)).await;
+                    Ok(local)
+                }
+            },
+        )
+        .await
+        .expect("second server must succeed")
+        .expect("must connect to second server");
+
+        assert_eq!(chosen.hostname, "good.example");
+        assert_eq!(local, SocketAddr::from(([127, 0, 0, 1], 40002)));
+        assert_eq!(
+            start.elapsed(),
+            TLS_FALLBACK_DELAY + Duration::from_millis(100)
+        );
+        assert!(
+            first_closed.load(Ordering::SeqCst),
+            "hanging first socket must be closed when second wins"
+        );
+    }
+
+    /// First server fails TLS immediately; second server starts immediately without waiting
+    /// `TLS_FALLBACK_DELAY` and returns its own node and local address.
+    #[tokio::test(start_paused = true)]
+    async fn first_tls_fails_immediately_second_starts_without_delay() {
+        let servers = [server("bad-tls.example"), server("good.example")];
+        let start = time::Instant::now();
+        let mut started = Vec::new();
+        let (local, chosen) = dial_region_tls_with(
+            &servers,
+            |s| {
+                started.push((s.hostname.clone(), start.elapsed()));
+                let local = if s.hostname == "bad-tls.example" {
+                    SocketAddr::from(([127, 0, 0, 1], 40001))
+                } else {
+                    SocketAddr::from(([127, 0, 0, 1], 40002))
+                };
+                async move { Ok(Some(local)) }
+            },
+            async |s, local| {
+                if s.hostname == "bad-tls.example" {
+                    Err(Error::Io)
+                } else {
+                    Ok(local)
+                }
+            },
+        )
+        .await
+        .expect("second server must succeed")
+        .expect("must connect to second server");
+
+        assert_eq!(chosen.hostname, "good.example");
+        assert_eq!(local, SocketAddr::from(([127, 0, 0, 1], 40002)));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            started,
+            vec![
+                ("bad-tls.example".to_owned(), Duration::ZERO),
+                ("good.example".to_owned(), Duration::ZERO),
+            ]
+        );
+    }
+
+    /// Dropping the region-dial future while multiple handshakes are in flight closes every socket.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_region_dial_closes_all_in_flight_sockets() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let servers = [server("a.example"), server("b.example")];
+        let a_closed = Arc::new(AtomicBool::new(false));
+        let b_closed = Arc::new(AtomicBool::new(false));
+        let a_bg = Arc::clone(&a_closed);
+        let b_bg = Arc::clone(&b_closed);
+
+        let result = time::timeout(
+            Duration::from_secs(4),
+            dial_region_tls_with(
+                &servers,
+                |s| {
+                    let guard = if s.hostname == "a.example" {
+                        CloseGuard(Arc::clone(&a_bg))
+                    } else {
+                        CloseGuard(Arc::clone(&b_bg))
+                    };
+                    async move { Ok(Some(guard)) }
+                },
+                async |_, _guard| std::future::pending::<Result<(), Error>>().await,
+            ),
+        )
+        .await;
+
+        assert!(result.is_err(), "caller timeout must cancel the dial");
+        assert!(a_closed.load(Ordering::SeqCst), "socket a must be closed");
+        assert!(b_closed.load(Ordering::SeqCst), "socket b must be closed");
+    }
+
+    /// When all servers fail, `Error::InvalidParam` is kept ahead of `Error::Io` and TCP failures.
+    #[tokio::test(start_paused = true)]
+    async fn invalid_param_outranks_io_and_tcp_failure_when_all_fail() {
+        let servers = [
+            server("io-fail.example"),
+            server("bad-param.example"),
+            server("tcp-refused.example"),
+        ];
+        let err = dial_region_tls_with(
+            &servers,
+            |s| {
+                let refused = s.hostname == "tcp-refused.example";
+                async move {
+                    if refused {
+                        Err(Error::Io)
+                    } else {
+                        Ok(Some(()))
+                    }
+                }
+            },
+            async |s, ()| {
+                if s.hostname == "bad-param.example" {
+                    Err::<(), _>(Error::InvalidParam)
+                } else {
+                    Err(Error::Io)
+                }
+            },
+        )
+        .await
+        .expect_err("all failing must return the TLS error");
+        assert_eq!(err, Error::InvalidParam);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stun_only_servers_are_skipped_in_tls_dial() {
+        let mut stun = server("stun.example");
+        stun.stun_only = true;
+        let servers = [stun];
+        let mut dialed = 0usize;
+        let got = dial_region_tls_with(
+            &servers,
+            |_| {
+                dialed += 1;
+                async { Ok(Some(())) }
+            },
+            async |_, ()| Ok(()),
+        )
+        .await
+        .expect("stun-only region returns Ok(None)");
+        assert!(got.is_none());
+        assert_eq!(dialed, 0);
     }
 }
