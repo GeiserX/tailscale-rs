@@ -155,6 +155,7 @@ matrix §2.
 | `ClientSecret string` | `client_secret: Option<String>` | `client_secret` :416 | **PRESENT** | |
 | `IDToken string` | `id_token: Option<String>` | `id_token` :422 | **PRESENT** | |
 | `Audience string` | `audience: Option<String>` | `audience` :429 | **PRESENT** | |
+| `Tailnet tailcfg.StableTailnetID` | `tailnet: Option<StableTailnetId>` | `tailnet`, with `required:` in front | **PRESENT** | `Server::up` checks the tailnet of the running node too, as Go does. |
 | `Tun tun.Device` | `tun: Option<TunSpec>` | `use_tun(name, mtu)` :455 → `transport_mode` :265 | **PRESENT** (diff. shape) | Rust selects TUN by name/MTU, not a caller `tun.Device`. |
 | `Dir string` | `dir: Option<PathBuf>` | → `key_state` :22 via key file (§8) | **PARTIAL** (identity and netmap cache) | Holds the identity and a netmap cache (`src/tsnet.rs:709`), not Go's full node state; see §8. |
 | `Store ipn.StateStore` | `store: Option<Arc<dyn StateStore>>` | → `key_state` :22 (§8) | **PARTIAL** (identity and netmap cache) | Pluggable store trait; the netmap cache sits under `dir` (`src/tsnet.rs:709`); see §8. |

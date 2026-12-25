@@ -60,6 +60,7 @@
 //! | `Ephemeral` | [`Server::ephemeral`] |
 //! | `AdvertiseTags` | [`Server::advertise_tags`] |
 //! | `Port` | [`Server::port`] |
+//! | `Tailnet` | [`Server::tailnet`] |
 //! | `Dir` | [`Server::dir`] |
 //! | `Store` | [`Server::store`] (a [`StateStore`]) |
 //! | `Tun` | [`Server::tun`] |
@@ -112,7 +113,7 @@ use ts_runtime::control_runner::NodeKeyHeld;
 
 use crate::config::Config;
 use crate::netstack;
-use crate::{Device, RegistrationError, ServiceError, ServiceMode, Status};
+use crate::{Device, RegistrationError, ServiceError, ServiceMode, StableTailnetId, Status};
 
 mod ipnstate;
 
@@ -339,6 +340,23 @@ pub enum Error {
     /// The login that `TSNET_FORCE_LOGIN` asks for could not be started.
     #[error("forced login error: {0}")]
     ForceLogin(crate::LoginError),
+
+    /// The node is up, but not in the tailnet that [`Server::tailnet`] asks for (Go `checkTailnet`).
+    #[error("node is in tailnet {:?}; want tailnet {:?}", .got.0, .want.0)]
+    WrongTailnet {
+        /// The tailnet the node is in.
+        got: StableTailnetId,
+        /// The value of [`Server::tailnet`].
+        want: StableTailnetId,
+    },
+
+    /// [`Server::tailnet`] is set, but the control server does not say which tailnet the node is in
+    /// (Go `checkTailnet`).
+    #[error("control server did not report a tailnet ID; want tailnet {:?}", .want.0)]
+    UnknownTailnet {
+        /// The value of [`Server::tailnet`].
+        want: StableTailnetId,
+    },
 
     /// The loopback proxy / in-process LocalAPI HTTP server hit an I/O error (binding its
     /// `127.0.0.1` listener, or a [`LocalClient`] request to it).
@@ -670,6 +688,14 @@ pub struct Server {
     /// `TS_AUDIENCE` (Go `tsnet/tsnet.go:833-838`).
     pub audience: Option<String>,
 
+    /// The only tailnet this server may join, by its stable ID (Go `Tailnet`) → [`Config::tailnet`]
+    /// with `required:` in front. The control server then refuses a login to another tailnet.
+    ///
+    /// [`Server::up`], and the listen calls that wait for the node to be up, also return an error if
+    /// the node is already in another tailnet, as with an older state directory, or if the control
+    /// server does not say which one it is in. `None` or an empty ID allows every tailnet.
+    pub tailnet: Option<StableTailnetId>,
+
     /// State directory (Go `Dir`). Persists node **identity keys** to `dir/`[`STATE_FILE`] via the
     /// engine's key-file format. Absent `store`, this is the standard on-disk identity. When unset
     /// on a persistent node with no `store`, it defaults to Go's `UserConfigDir/tsnet-<prog>`
@@ -745,6 +771,16 @@ impl ForcedLogin {
         };
         let task = tokio::spawn(force_login(device.watch_state(), start, tx));
         Self { task, state }
+    }
+}
+
+/// Whether `got`, the tailnet the node is in, is `want`.
+fn in_tailnet(got: Option<StableTailnetId>, want: &StableTailnetId) -> Result<(), Error> {
+    let want = want.clone();
+    match got {
+        None => Err(Error::UnknownTailnet { want }),
+        Some(got) if got != want => Err(Error::WrongTailnet { got, want }),
+        Some(_) => Ok(()),
     }
 }
 
@@ -1266,6 +1302,9 @@ impl Server {
             None => default_prog_name(),
         };
         config.requested_tags = self.advertise_tags.clone();
+        config.tailnet = self
+            .required_tailnet()
+            .map(|id| format!("required:{}", id.0));
         config.wireguard_listen_port = self.port;
         config.run_web_client = self.run_web_client;
         config.auth_key = self.resolve_auth_key(&get_env);
@@ -1431,6 +1470,7 @@ impl Server {
             let needs_person =
                 |e: &RegistrationError| matches!(e, RegistrationError::NeedsLogin(_));
             wait_until_up(dev, needs_person).await?;
+            self.check_tailnet(dev).await?;
             Ok::<_, Error>(dev.status().await?)
         };
         match timeout.and_then(|t| tokio::time::Instant::now().checked_add(t)) {
@@ -1450,7 +1490,22 @@ impl Server {
     async fn running(&self) -> Result<&Arc<Device>, Error> {
         let device = self.started().await?;
         wait_until_up(device, |_| false).await?;
+        self.check_tailnet(device).await?;
         Ok(device)
+    }
+
+    /// The tailnet this server is limited to; an empty ID is none.
+    fn required_tailnet(&self) -> Option<&StableTailnetId> {
+        self.tailnet.as_ref().filter(|id| !id.0.is_empty())
+    }
+
+    /// An error if [`Server::tailnet`] is set and the running node is not in it (Go `checkTailnet`,
+    /// `tsnet/tsnet.go:680-697`).
+    async fn check_tailnet(&self, device: &Device) -> Result<(), Error> {
+        let Some(want) = self.required_tailnet() else {
+            return Ok(());
+        };
+        in_tailnet(device.self_node().await?.stable_tailnet_id, want)
     }
 
     /// Wait for the login `TSNET_FORCE_LOGIN` asked for, if any, to finish or to need a person.
@@ -3150,6 +3205,38 @@ mod tests {
         assert!(
             matches!(e, ListenServiceError::Service(ServiceError::UntaggedHost)),
             "engine ServiceError must pass through as ListenServiceError::Service, unchanged"
+        );
+    }
+
+    /// The ID goes to control as a requirement; an empty one, as Go's zero value, is none.
+    #[tokio::test]
+    async fn a_required_tailnet_goes_into_the_config() {
+        let id = |id: &str| Some(StableTailnetId(id.to_owned()));
+        for (tailnet, want) in [
+            (None, None),
+            (id(""), None),
+            (id("tn1"), Some("required:tn1")),
+        ] {
+            let mut srv = Server::new();
+            srv.ephemeral = true;
+            srv.tailnet = tailnet;
+            assert_eq!(srv.build_config().await.unwrap().tailnet.as_deref(), want);
+        }
+    }
+
+    /// Go `TestCheckTailnet`: the wrong tailnet and an unknown one are both errors.
+    #[test]
+    fn only_the_required_tailnet_will_do() {
+        let id = |id: &str| StableTailnetId(id.to_owned());
+        assert!(in_tailnet(Some(id("tn1")), &id("tn1")).is_ok());
+        let error = |got| in_tailnet(got, &id("tn1")).unwrap_err().to_string();
+        assert_eq!(
+            error(Some(id("tn2"))),
+            r#"node is in tailnet "tn2"; want tailnet "tn1""#
+        );
+        assert_eq!(
+            error(None),
+            r#"control server did not report a tailnet ID; want tailnet "tn1""#
         );
     }
 

@@ -219,6 +219,8 @@ pub(crate) async fn logout_with(
         old_node_key: node_keystate.old_node_key,
         nl_key: Some(node_keystate.network_lock_keys.public),
         expiry: Some(past_expiry()),
+        // Go's `doLogin` sets it on a logout too (`control/controlclient/direct.go`).
+        tailnet: config.register_tailnet(),
         hostinfo: HostInfo {
             hostname: config.hostname.as_deref().map(std::borrow::Cow::Borrowed),
             app: client_name.as_str().into(),

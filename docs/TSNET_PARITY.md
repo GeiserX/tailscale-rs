@@ -81,6 +81,7 @@ construction). The internal (unexported) Go fields are listed after, for complet
 | `ClientID` :267 | `string` | `client_id` :408 | **PRESENT** | |
 | `IDToken` :275 | `string` | `id_token` :422 | **PRESENT** | |
 | `Audience` :283 | `string` | `audience` :429 | **PRESENT** | |
+| `Tailnet` (v1.106.8 :366) | `tailcfg.StableTailnetID` | `tsnet::Server.tailnet`; `Config::tailnet` is Go's pref of that name | **PRESENT** | Every registration and logout sends it. `Server::up` returns an error if the node is in another tailnet. |
 | `ControlURL` :289 | `string` | `control_server_url` :32 | **PRESENT** | Defaults to `ts_control::DEFAULT_CONTROL_SERVER` (config.rs:653). |
 | `RunWebClient` :293 | `bool` | `run_web_client` :371 | **PARTIAL** | Pref is **carried through `Config`/`ts_control::Config` only — never sent to control** (config.rs:363–371), and no embedded web client runs (port 5252). Behaviorally absent. `tsr-reh3`. |
 | `Port` :298 | `uint16` | `wireguard_listen_port` :254 | **PRESENT** | WireGuard/p2p UDP port pin. (Go treats `Port` as a pin; parity nuance tracked under `tsr-reh3`.) |

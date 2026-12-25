@@ -423,6 +423,15 @@ pub struct Config {
     /// restart, each comes back with the next lookup by a peer.
     pub advertise_app_connector: bool,
 
+    /// The tailnet this node should join (Go `ipn.Prefs.Tailnet`). It is a tailnet name or ID, or
+    /// several with commas between them. Control then recommends that tailnet at login. With
+    /// `required:` in front, it must refuse a login to any other one.
+    ///
+    /// The value goes to control as it is, with every registration, so set it before the node
+    /// starts. The node itself does not compare it with the tailnet it is in;
+    /// `tsnet::Server::tailnet` does. Defaults to `None`, which sends nothing.
+    pub tailnet: Option<String>,
+
     /// Whether this node opts in to admin-console-triggered auto-updates
     /// (`tailscale set --auto-update`, Go `Prefs.AutoUpdate.Apply`). Defaults to `None`.
     ///
@@ -855,6 +864,7 @@ impl From<&Config> for ts_control::Config {
             hosted_services: std::sync::Arc::new(ts_control::HostedServices::new()),
             ssh_servers: Default::default(),
             advertise_app_connector: value.advertise_app_connector,
+            tailnet: value.tailnet.clone(),
             auto_update_apply: value.auto_update_apply,
             auto_update_check: value.auto_update_check,
             operator_user: value.operator_user.clone(),
@@ -912,6 +922,7 @@ impl Default for Config {
             wire_ingress: false,
             advertise_services: vec![],
             advertise_app_connector: false,
+            tailnet: None,
             auto_update_apply: None,
             auto_update_check: false,
             operator_user: None,
@@ -979,6 +990,7 @@ mod tests {
             requested_tags: vec!["tag:exit".to_owned()],
             advertise_services: vec!["svc:samba".to_owned()],
             advertise_app_connector: true,
+            tailnet: Some("required:tn1".to_owned()),
             auto_update_apply: Some(true),
             auto_update_check: true,
             operator_user: Some("alice".to_owned()),
@@ -1053,6 +1065,7 @@ mod tests {
         );
         // up/set pref fields cross the boundary: two advertise-side, six store-only carried prefs.
         assert!(control.advertise_app_connector);
+        assert_eq!(control.tailnet.as_deref(), Some("required:tn1"));
         assert_eq!(control.auto_update_apply, Some(true));
         assert!(control.auto_update_check);
         assert_eq!(control.operator_user.as_deref(), Some("alice"));
