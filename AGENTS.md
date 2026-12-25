@@ -61,9 +61,12 @@ connections, so it follows the buffer sizes: **1.5 GiB** with 256 KiB buffers, 3
 ones, never less than 192 MiB, and about 24.75 GiB with a `tcp_receive_buffer_size` of 8 MiB. Set
 `Config::forward_memory` if that is too much for the host. The sockets are three quarters of the
 open-file limit of the process. The ports are at most 1024, TCP and UDP together, whatever the
-memory is. A peer may hold up to twice what is still free: two
-thirds if it is alone, less when others are busy. Every flow holds a `Permit` that gives its share
-back on drop, so a new path that opens a flow must take one and keep it until the flow ends.
+memory is. A peer may hold up to twice what is still free: two thirds if it is alone, less when
+others are busy. All addresses that the peer may send from count together. `ForwarderActor` finds
+the peer in the table that the dataplane checks sources with, and counts by its control ID, not by
+`PeerId`, which changes with the node key (`Forwarder::set_peer_lookup`). Without a lookup each
+address counts as a peer. Every flow holds a `Permit` that gives its share back on drop, so a new
+path that opens a flow must take one and keep it until the flow ends.
 
 The default is not higher on a host with more memory, because the netstack looks at every socket for
 each packet. In a test with 2,000 idle connections a small write took about ten times as long as

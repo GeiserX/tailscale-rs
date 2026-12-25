@@ -28,9 +28,9 @@ impl kameo::Actor for SourceFilterUpdater {
     }
 }
 
-/// A source filter, and the [snapshot](PeerDb::snapshot) of the peers it is for.
+/// A source filter, and the peers it is for.
 #[derive(Clone)]
-pub struct SourceFilterState(pub Arc<Table<PeerId>>, pub u64);
+pub struct SourceFilterState(pub Arc<Table<PeerId>>, pub Arc<PeerDb>);
 
 impl Message<Arc<PeerState>> for SourceFilterUpdater {
     type Reply = ();
@@ -64,7 +64,7 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
 
         tracing::trace!(updated_source_filter = ?src_filter);
 
-        let state = SourceFilterState(Arc::new(src_filter), state_update.peers.snapshot());
+        let state = SourceFilterState(Arc::new(src_filter), state_update.peers.clone());
         if let Err(e) = self.env.publish(state).await {
             tracing::error!(error = %e, "publishing source filter state");
         }
@@ -72,7 +72,7 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
 }
 
 /// The inbound source filter for `peers`: which peer may send from each prefix.
-fn source_filter(
+pub(crate) fn source_filter(
     peers: &PeerDb,
     accept_routes: bool,
     exit_node: Option<&ts_control::StableNodeId>,

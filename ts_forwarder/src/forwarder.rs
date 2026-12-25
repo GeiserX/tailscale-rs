@@ -126,9 +126,26 @@ impl<D: RealDialer> Forwarder<D> {
     }
 
     /// Set what the flows of all peers may use together, instead of [`FlowLimits::default`]. A flow
-    /// over the limit is refused like one that cannot be dialed. One peer cannot use all of it.
+    /// over the limit is refused like one that cannot be dialed. One peer cannot use all of it, see
+    /// [`Self::set_peer_lookup`].
     pub fn set_flow_limits(&self, limits: FlowLimits) {
         self.flows.set_limits(limits);
+    }
+
+    /// Say which peer may send from an address, so that all addresses of a peer share its part of the
+    /// [`FlowLimits`]. `lookup` gives a number that no other peer has and that the peer keeps when
+    /// its key changes, or `None` if nobody may send from the address. All addresses without a peer count as one.
+    ///
+    /// It is called for each new flow, not for each packet, and must not block. It may answer
+    /// differently later: a flow that is open stays counted for the peer that it had at the start.
+    ///
+    /// Without this, each source address counts as a peer. Then a peer that sends from many
+    /// addresses, as a subnet router does, can use everything.
+    pub fn set_peer_lookup(
+        &self,
+        lookup: impl Fn(std::net::IpAddr) -> Option<u64> + Send + Sync + 'static,
+    ) {
+        self.flows.set_peer_lookup(Arc::new(lookup));
     }
 
     /// Construct an all-port forwarder whose ingress goes through a [`PortGate`].

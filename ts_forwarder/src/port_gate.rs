@@ -297,7 +297,7 @@ impl PortGate {
         let permit = match inner.held.get(&(proto, port)) {
             Some(held) if slot.state == State::Closing => held
                 .iter()
-                .find_map(|h| inner.port_permit(proto, h.permit.peer())),
+                .find_map(|h| inner.port_permit(proto, h.permit.source())),
             _ => None,
         };
         if let Some(permit) = permit {

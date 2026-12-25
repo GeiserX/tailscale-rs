@@ -909,7 +909,7 @@ impl Message<SourceFilterState> for DataplaneActor {
             let dp = &mut *self.dataplane.inner().await;
             dp.src_filter_in = msg.0;
         }
-        self.source_filter_of.send_replace(msg.1);
+        self.source_filter_of.send_replace(msg.1.snapshot());
 
         tracing::trace!("applied new source filter");
     }

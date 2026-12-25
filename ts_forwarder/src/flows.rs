@@ -7,7 +7,13 @@
 //!
 //! A peer may hold up to twice what is still free. Alone it gets two thirds, the share that Go gives
 //! one client of the attempts. The more is in use, the less a peer may add, so no peer can take what
-//! is left. That also holds for a peer that uses both of its addresses, which count as two peers.
+//! is left.
+//!
+//! A peer may send from many addresses: its own IPv4 and IPv6 address, and every address of a subnet
+//! that it routes. A [`PeerLookup`] tells which peer an address belongs to, and all of its addresses
+//! count together. The lookup runs once for each new flow, port or held packet. What is open stays
+//! with the peer it was counted for, also when the address moves to another peer or the peer leaves.
+//! Without a lookup, each address counts as a peer.
 
 use std::{
     collections::HashMap,
@@ -80,6 +86,20 @@ impl Default for FlowLimits {
     }
 }
 
+/// Tells which peer may send from an address, as a number that no other peer has. `None` if nobody may:
+/// all such addresses count as one peer. It is called with a lock held, so it must not block.
+pub(crate) type PeerLookup = Arc<dyn Fn(IpAddr) -> Option<u64> + Send + Sync>;
+
+/// Who a share is counted for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Holder {
+    Peer(u64),
+    /// All addresses that belong to no peer.
+    Unknown,
+    /// Without a [`PeerLookup`].
+    Address(IpAddr),
+}
+
 /// An amount of each limited resource.
 #[derive(Clone, Copy, Debug, Default)]
 struct Amounts {
@@ -106,7 +126,7 @@ impl Amounts {
 #[derive(Default)]
 struct Usage {
     total: usize,
-    peers: HashMap<IpAddr, usize>,
+    holders: HashMap<Holder, usize>,
 }
 
 enum Refusal {
@@ -115,7 +135,7 @@ enum Refusal {
 }
 
 impl Usage {
-    fn check(&self, limit: usize, peer: IpAddr, amount: usize) -> Result<(), Refusal> {
+    fn check(&self, limit: usize, holder: Holder, amount: usize) -> Result<(), Refusal> {
         if amount == 0 {
             return Ok(());
         }
@@ -123,7 +143,7 @@ impl Usage {
             .checked_sub(self.total)
             .and_then(|free| free.checked_sub(amount))
             .ok_or(Refusal::Full)?;
-        match self.peers.get(&peer) {
+        match self.holders.get(&holder) {
             Some(held) if held.saturating_add(amount) > free.saturating_mul(2) => {
                 Err(Refusal::PeerShare)
             }
@@ -131,19 +151,19 @@ impl Usage {
         }
     }
 
-    fn add(&mut self, peer: IpAddr, amount: usize) {
+    fn add(&mut self, holder: Holder, amount: usize) {
         if amount > 0 {
             self.total += amount;
-            *self.peers.entry(peer).or_default() += amount;
+            *self.holders.entry(holder).or_default() += amount;
         }
     }
 
-    fn remove(&mut self, peer: IpAddr, amount: usize) {
-        if let Some(held) = self.peers.get_mut(&peer) {
+    fn remove(&mut self, holder: Holder, amount: usize) {
+        if let Some(held) = self.holders.get_mut(&holder) {
             self.total -= amount;
             *held -= amount;
             if *held == 0 {
-                self.peers.remove(&peer);
+                self.holders.remove(&holder);
             }
         }
     }
@@ -152,11 +172,12 @@ impl Usage {
 #[derive(Default)]
 struct Inner {
     limits: FlowLimits,
+    lookup: Option<PeerLookup>,
     usage: [Usage; 5],
 }
 
 impl Inner {
-    fn check(&self, peer: IpAddr, amounts: Amounts) -> Result<(), Refusal> {
+    fn check(&self, holder: Holder, amounts: Amounts) -> Result<(), Refusal> {
         let limits = Amounts {
             memory: self.limits.memory,
             sockets: self.limits.sockets,
@@ -165,7 +186,7 @@ impl Inner {
             ports: PORTS,
         };
         for ((usage, limit), amount) in self.usage.iter().zip(limits.each()).zip(amounts.each()) {
-            usage.check(limit, peer, amount)?;
+            usage.check(limit, holder, amount)?;
         }
         Ok(())
     }
@@ -179,13 +200,16 @@ pub(crate) struct Flows(Arc<Mutex<Inner>>);
 #[must_use]
 pub(crate) struct Permit {
     flows: Flows,
-    peer: IpAddr,
+    /// It goes back to the same one, whoever has the address by then.
+    holder: Holder,
+    source: IpAddr,
     amounts: Amounts,
 }
 
 impl Permit {
-    pub(crate) fn peer(&self) -> IpAddr {
-        self.peer
+    /// The address that it was taken for.
+    pub(crate) fn source(&self) -> IpAddr {
+        self.source
     }
 }
 
@@ -193,7 +217,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut inner = self.flows.lock();
         for (usage, amount) in inner.usage.iter_mut().zip(self.amounts.each()) {
-            usage.remove(self.peer, amount);
+            usage.remove(self.holder, amount);
         }
     }
 }
@@ -208,11 +232,26 @@ impl Flows {
         self.lock().limits = limits;
     }
 
+    /// Count by peer from now on. What is open stays with its address.
+    pub(crate) fn set_peer_lookup(&self, lookup: PeerLookup) {
+        self.lock().lookup = Some(lookup);
+    }
+
+    /// Not under the lock of these flows, because the lookup is not ours. The gates hold their own one.
+    fn holder(&self, source: IpAddr) -> Holder {
+        let lookup = self.lock().lookup.clone();
+        match lookup {
+            Some(lookup) => lookup(source).map_or(Holder::Unknown, Holder::Peer),
+            None => Holder::Address(source),
+        }
+    }
+
     /// All or nothing.
-    fn take(&self, peer: IpAddr, amounts: impl FnOnce(&FlowLimits) -> Amounts) -> Option<Permit> {
+    fn take(&self, source: IpAddr, amounts: impl FnOnce(&FlowLimits) -> Amounts) -> Option<Permit> {
+        let holder = self.holder(source);
         let mut inner = self.lock();
         let amounts = amounts(&inner.limits);
-        if let Err(refusal) = inner.check(peer, amounts) {
+        if let Err(refusal) = inner.check(holder, amounts) {
             drop(inner);
             let (full, share) = if amounts.attempts > 0 {
                 &*ATTEMPTS_DROPPED
@@ -223,22 +262,23 @@ impl Flows {
                 Refusal::Full => full.add(1),
                 Refusal::PeerShare => share.add(1),
             }
-            tracing::debug!(%peer, ?amounts, "forwarder at its limit");
+            tracing::debug!(%source, ?holder, ?amounts, "forwarder at its limit");
             return None;
         }
         for (usage, amount) in inner.usage.iter_mut().zip(amounts.each()) {
-            usage.add(peer, amount);
+            usage.add(holder, amount);
         }
         Some(Permit {
             flows: self.clone(),
-            peer,
+            holder,
+            source,
             amounts,
         })
     }
 
     /// For a TCP connection, from the dial to the end of both directions.
-    pub(crate) fn tcp(&self, peer: IpAddr) -> Option<Permit> {
-        self.take(peer, |limits| Amounts {
+    pub(crate) fn tcp(&self, source: IpAddr) -> Option<Permit> {
+        self.take(source, |limits| Amounts {
             memory: limits.tcp_connection,
             sockets: 1,
             ..Default::default()
@@ -246,32 +286,33 @@ impl Flows {
     }
 
     /// For a TCP connection until it is established, in addition to [`Self::tcp`].
-    pub(crate) fn attempt(&self, peer: IpAddr) -> Option<Permit> {
-        self.take(peer, |_| Amounts {
+    pub(crate) fn attempt(&self, source: IpAddr) -> Option<Permit> {
+        self.take(source, |_| Amounts {
             attempts: 1,
             ..Default::default()
         })
     }
 
-    pub(crate) fn udp(&self, peer: IpAddr) -> Option<Permit> {
-        self.take(peer, |_| Amounts {
+    pub(crate) fn udp(&self, source: IpAddr) -> Option<Permit> {
+        self.take(source, |_| Amounts {
             memory: UDP_FLOW_BYTES,
             sockets: 1,
             ..Default::default()
         })
     }
 
-    /// For the listener of a TCP port that `peer` was the first to use. It holds a socket of the
+    /// For the listener of a TCP port that `source` was the first to use. It holds a socket of the
     /// netstack, with its buffers, ready for the next connection.
-    pub(crate) fn tcp_port(&self, peer: IpAddr) -> Option<Permit> {
-        self.take(peer, Self::tcp_port_amounts)
+    pub(crate) fn tcp_port(&self, source: IpAddr) -> Option<Permit> {
+        self.take(source, Self::tcp_port_amounts)
     }
 
     /// Whether [`Self::tcp_port`] would succeed now.
-    pub(crate) fn has_tcp_port(&self, peer: IpAddr) -> bool {
+    pub(crate) fn has_tcp_port(&self, source: IpAddr) -> bool {
+        let holder = self.holder(source);
         let inner = self.lock();
         inner
-            .check(peer, Self::tcp_port_amounts(&inner.limits))
+            .check(holder, Self::tcp_port_amounts(&inner.limits))
             .is_ok()
     }
 
@@ -283,8 +324,8 @@ impl Flows {
         }
     }
 
-    pub(crate) fn udp_port(&self, peer: IpAddr) -> Option<Permit> {
-        self.take(peer, |_| Amounts {
+    pub(crate) fn udp_port(&self, source: IpAddr) -> Option<Permit> {
+        self.take(source, |_| Amounts {
             memory: UDP_PORT_BYTES,
             ports: 1,
             ..Default::default()
@@ -292,8 +333,8 @@ impl Flows {
     }
 
     /// For a packet that waits for the listener of its port.
-    pub(crate) fn held_packet(&self, peer: IpAddr, len: usize) -> Option<Permit> {
-        self.take(peer, |_| Amounts {
+    pub(crate) fn held_packet(&self, source: IpAddr, len: usize) -> Option<Permit> {
+        self.take(source, |_| Amounts {
             held: len,
             ..Default::default()
         })
@@ -313,12 +354,17 @@ impl Flows {
         inner
             .usage
             .iter()
-            .all(|usage| usage.total == 0 && usage.peers.is_empty())
+            .all(|usage| usage.total == 0 && usage.holders.is_empty())
     }
 
     #[cfg(test)]
-    pub(crate) fn ports_of(&self, peer: IpAddr) -> usize {
-        self.lock().usage[4].peers.get(&peer).copied().unwrap_or(0)
+    pub(crate) fn ports_of(&self, source: IpAddr) -> usize {
+        let holder = self.holder(source);
+        self.lock().usage[4]
+            .holders
+            .get(&holder)
+            .copied()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -386,8 +432,7 @@ mod tests {
         assert_eq!(take_all(&flows, peer(1)).len(), 2048);
     }
 
-    /// Peers that take all they can leave room for one more peer each time, also if one of them comes
-    /// back under a second address.
+    /// Peers that take all they can leave room for one more peer each time.
     #[test]
     fn greedy_peers_leave_room_for_others() {
         for by_memory in [true, false] {
@@ -396,7 +441,7 @@ mod tests {
             assert_eq!(first.len(), 600);
             let second = take_all(&flows, peer(2));
             assert_eq!(second.len(), 200);
-            let third = take_all(&flows, "fd7a:115c:a1e0::1".parse().unwrap());
+            let third = take_all(&flows, peer(4));
             assert!(third.len() > 60, "{}", third.len());
             assert!(flows.tcp(peer(3)).is_some());
             // What the first peer gives back is for the others too.
@@ -439,6 +484,75 @@ mod tests {
             drop(ports);
             assert!(flows.is_unused());
         }
+    }
+
+    /// Both addresses of a peer and all addresses behind it count together. So do all addresses that
+    /// belong to nobody.
+    #[test]
+    fn all_addresses_of_a_peer_count_together() {
+        let routed = |n| IpAddr::from([10, 0, 0, n]);
+        let unknown = |n| IpAddr::from([192, 0, 2, n]);
+        let v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let flows = Flows::with_limits(room_for(900, true));
+        flows.set_peer_lookup(Arc::new(move |ip| match ip {
+            IpAddr::V4(v4) if v4.octets()[0] == 10 => Some(1),
+            IpAddr::V4(v4) if v4.octets()[0] == 100 => Some(v4.octets()[3].into()),
+            _ if ip == v6 => Some(1),
+            _ => None,
+        }));
+        let sources = [peer(1), v6].into_iter().chain((0..=255).map(routed));
+        let one: Vec<_> = (sources.cycle().take(5000))
+            .filter_map(|source| flows.tcp(source))
+            .collect();
+        assert_eq!(one.len(), 600);
+        let nobody: Vec<_> = ((0..=255).cycle().take(5000))
+            .filter_map(|n| flows.tcp(unknown(n)))
+            .collect();
+        assert_eq!(nobody.len(), 200);
+        assert!(flows.tcp(peer(2)).is_some());
+        drop((one, nobody));
+        assert!(flows.is_unused());
+    }
+
+    /// The network map changes while flows are open: an address moves to another peer, and a peer
+    /// leaves. The shares go back to where they came from.
+    #[test]
+    fn a_share_goes_back_to_the_peer_that_had_it() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let owner = Arc::new(AtomicU64::new(1));
+        let flows = Flows::with_limits(room_for(9, true));
+        let before = flows.tcp(peer(1)).unwrap();
+        let now = owner.clone();
+        // 0 stands for nobody.
+        flows.set_peer_lookup(Arc::new(move |_| {
+            Some(now.load(Ordering::Relaxed)).filter(|&id| id != 0)
+        }));
+        let of = |holder| {
+            let inner = flows.lock();
+            let bytes = inner.usage[0].holders.get(&holder).copied();
+            bytes.unwrap_or(0) / inner.limits.tcp_connection
+        };
+        let first = flows.tcp(peer(1)).unwrap();
+        owner.store(2, Ordering::Relaxed);
+        let second = flows.tcp(peer(1)).unwrap();
+        owner.store(0, Ordering::Relaxed);
+        let third = flows.tcp(peer(1)).unwrap();
+        let holders = [
+            Holder::Address(peer(1)),
+            Holder::Peer(1),
+            Holder::Peer(2),
+            Holder::Unknown,
+        ];
+        assert_eq!(holders.map(of), [1, 1, 1, 1]);
+        drop(first);
+        assert_eq!(holders.map(of), [1, 0, 1, 1]);
+        drop(before);
+        assert_eq!(holders.map(of), [0, 0, 1, 1]);
+        drop(second);
+        assert_eq!(holders.map(of), [0, 0, 0, 1]);
+        drop(third);
+        assert!(flows.is_unused());
     }
 
     /// A refusal takes nothing, although the memory was there and only the socket was missing.
