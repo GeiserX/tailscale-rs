@@ -146,6 +146,9 @@ pub type DiscoKeysFromDataplane = mpsc::UnboundedReceiver<LearnedDiscoKey>;
 /// Packets that an underlay transport received from a peer, and the way they came.
 pub type ReceivedFromPeer = (PeerId, Path, Vec<PacketMut>);
 
+/// A function that takes the disco keys that peers advertise ([`DataPlane::install_disco_key_hook`]).
+pub type DiscoKeyHook = Arc<dyn Fn(LearnedDiscoKey) + Send + Sync>;
+
 /// The queue for packets that one underlay transport received.
 #[derive(Debug, Clone)]
 pub struct UnderlaySender {
@@ -249,7 +252,7 @@ struct CoreState {
     /// discards them: parsing still happens and the advertisement packets are still dropped, so an
     /// embedder that does not wire a sink is not left delivering TSMP control messages to its
     /// local stack.
-    disco_key_sink: Option<DataplaneToDiscoKeySink>,
+    disco_key_sink: Option<DiscoKeyHook>,
 
     /// Where the cookie replies for UDP paths go. `None` drops them.
     cookie_reply_sink: Option<CookieReplySink>,
@@ -448,8 +451,30 @@ impl DataPlane {
     ///
     /// Install this before [`run`](Self::run) starts: an advertisement arrives immediately after a
     /// WireGuard session is established, so a sink installed later can miss the first one.
+    ///
+    /// The sink has no limit, and a peer decides how often it advertises. Read it without waiting for
+    /// anything else, or use [`install_disco_key_hook`](Self::install_disco_key_hook).
     pub async fn install_disco_key_sink(&self, sink: Option<DataplaneToDiscoKeySink>) {
-        self.core_state.lock().await.disco_key_sink = sink;
+        let hook = sink.map(|sink| -> DiscoKeyHook {
+            Arc::new(move |learned| {
+                // A closed sink means the consumer is gone (runtime shutting down); the key is
+                // simply not learned, which is the same position we were in before this existed.
+                if sink.send(learned).is_err() {
+                    tracing::debug!("disco key sink closed; dropping TSMP disco-key advertisement");
+                }
+            })
+        });
+        self.install_disco_key_hook(hook).await;
+    }
+
+    /// Install (`Some`) or clear (`None`) a function that gets each peer disco key learned from a TSMP
+    /// disco-key advertisement. It replaces a sink from
+    /// [`install_disco_key_sink`](Self::install_disco_key_sink), and the reverse.
+    ///
+    /// The data plane calls it between packets, so it must not block. It can keep only the last key
+    /// of each peer: a newer advertisement replaces the one before.
+    pub async fn install_disco_key_hook(&self, hook: Option<DiscoKeyHook>) {
+        self.core_state.lock().await.disco_key_sink = hook;
     }
 
     /// Install (`Some`) or clear (`None`) the sink for cookie replies to a handshake message that came
@@ -752,17 +777,10 @@ async fn dispatch(
         write_to_overlay(core, to_local).await;
     }
 
-    if !learned_disco_keys.is_empty()
-        && let Some(sink) = &core.disco_key_sink
-    {
-        for learned in learned_disco_keys {
-            // A closed sink means the consumer is gone (runtime shutting down); the key is
-            // simply not learned, which is the same position we were in before this existed.
-            if sink.send(learned).is_err() {
-                tracing::debug!("disco key sink closed; dropping TSMP disco-key advertisement");
-                break;
-            }
-        }
+    if let Some(hook) = &core.disco_key_sink {
+        learned_disco_keys
+            .into_iter()
+            .for_each(|learned| hook(learned));
     }
 }
 

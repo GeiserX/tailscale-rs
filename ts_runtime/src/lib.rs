@@ -57,6 +57,7 @@ pub mod health;
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
 mod key_handoff;
+mod latest;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;
 /// What the crate's benches reach inside it. Not API: see the module docs.

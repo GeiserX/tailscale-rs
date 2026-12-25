@@ -46,6 +46,7 @@ use crate::{
         DatapathActivity, DataplaneActor, InstallCookieReplySink, NewUnderlayTransport,
         PeerActivity, UnderlayFromDataplane, UnderlayToDataplane,
     },
+    latest,
     multiderp::{self, Multiderp},
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
 };
@@ -84,8 +85,9 @@ pub struct DiscoKeyObserved {
 ///
 /// [`verify_binding`] runs inside a synchronous verifier callback on the packet path, so it cannot
 /// `await` a bus publish; it hands the sighting to [`run_disco_key_observer`], which does. Sending
-/// is non-blocking and lossy-by-drop only if the forwarder has stopped, which is shutdown.
-type DiscoKeyObserver = tokio::sync::mpsc::UnboundedSender<DiscoKeyObserved>;
+/// does not wait. Only the last sighting of each peer waits for the forwarder, as only that one says
+/// which key the peer uses now.
+type DiscoKeyObserver = latest::Sender<PeerId, DiscoKeyObserved>;
 
 /// Forward inactive-key sightings from the packet path onto the bus for the peer tracker.
 ///
@@ -94,7 +96,7 @@ type DiscoKeyObserver = tokio::sync::mpsc::UnboundedSender<DiscoKeyObserved>;
 /// there. Duplicates are expected and harmless: several frames can arrive under the old key before
 /// the switch lands, and the tracker no-ops once the key is already active.
 async fn run_disco_key_observer(
-    mut observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+    mut observed: latest::Receiver<PeerId, DiscoKeyObserved>,
     env: Env,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -123,7 +125,7 @@ pub(crate) mod test_support {
 
     /// Run the real observer forwarder until its channel closes.
     pub(crate) async fn run_observer(
-        observed: tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
+        observed: latest::Receiver<PeerId, DiscoKeyObserved>,
         env: Env,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
@@ -813,7 +815,7 @@ fn verify_binding(
     claimed_node_key: Option<&NodePublicKey>,
 ) -> bool {
     // Resolve and copy out what the decision needs, so the read lock is released before the
-    // sighting is reported (the observer channel is unbounded and never blocks, but holding the
+    // sighting is reported (the observer channel never blocks, but holding the
     // peer-db lock across an unrelated send is a deadlock shape worth not having).
     let resolved = {
         let db = poisoned_read(peer_db);
@@ -837,9 +839,7 @@ fn verify_binding(
     }
 
     if matched == DiscoKeyMatch::Inactive {
-        // Best effort: a closed channel means the runtime is shutting down. The frame is still
-        // accepted — attribution is correct either way, only the active-key switch is missed.
-        let _ = observed.send(DiscoKeyObserved { peer, key: *disco });
+        observed.send(peer, DiscoKeyObserved { peer, key: *disco });
     }
 
     true
@@ -1772,7 +1772,7 @@ impl kameo::Actor for DirectManager {
         // A frame that arrives under the peer's *other* known disco key is accepted too, and the
         // sighting is forwarded to the peer tracker over `observed_tx` so that key becomes the one
         // we send to (Go `endpoint.checkAndUpdateDiscoKey`).
-        let (observed_tx, observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (observed_tx, observed_rx) = latest::channel();
         tasks.spawn(run_disco_key_observer(
             observed_rx,
             env.clone(),
@@ -3293,11 +3293,8 @@ mod tests {
     }
 
     /// An observer channel plus its receiver, for driving [`verify_binding`] in tests.
-    fn observer() -> (
-        DiscoKeyObserver,
-        tokio::sync::mpsc::UnboundedReceiver<DiscoKeyObserved>,
-    ) {
-        tokio::sync::mpsc::unbounded_channel()
+    fn observer() -> (DiscoKeyObserver, latest::Receiver<PeerId, DiscoKeyObserved>) {
+        latest::channel()
     }
 
     /// A Ping whose claimed node key matches the netmap binding is accepted; a mismatched node key
@@ -3334,7 +3331,7 @@ mod tests {
         );
 
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "a frame under the peer's ACTIVE key reports no active-key switch"
         );
     }
@@ -3429,7 +3426,7 @@ mod tests {
         );
 
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().is_none(),
             "a refused frame must never report an active-key switch"
         );
     }

@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{
     AdvertisementTarget, DiscoAdvertisementState,
-    async_tokio::{ReceivedFromPeer, UnderlaySender},
+    async_tokio::{LearnedDiscoKey, ReceivedFromPeer, UnderlaySender},
     drop_oldest::{self, Stamp},
 };
 use ts_packet::PacketMut;
@@ -21,6 +21,7 @@ use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 use crate::{
     Error,
     env::Env,
+    latest,
     packetfilter::PacketFilterState,
     peer_state::PeerStates,
     peer_tracker::PeerState,
@@ -830,8 +831,15 @@ impl kameo::Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        let (disco_key_tx, disco_key_rx) = mpsc::unbounded_channel();
-        dataplane.install_disco_key_sink(Some(disco_key_tx)).await;
+        //
+        // The dataplane does not wait for the bus, and a peer can advertise as often as it likes.
+        // Only the last key of each peer counts, so only that one waits.
+        let (disco_key_tx, disco_key_rx) = latest::channel();
+        dataplane
+            .install_disco_key_hook(Some(Arc::new(move |learned: LearnedDiscoKey| {
+                disco_key_tx.send(learned.0, learned);
+            })))
+            .await;
 
         let disco_key_task =
             tokio::task::spawn(forward_disco_key_adverts(disco_key_rx, env.clone()));
@@ -1348,9 +1356,9 @@ fn apply_tunnel_peer(
 /// Publish each TSMP disco-key advertisement the data plane learns as a
 /// [`PeerDiscoKeyAdvertisement`] for the peer tracker, under
 /// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so none lands between a map's two
-/// bus messages. Ends when the data plane drops its sink.
+/// bus messages. Ends when the data plane drops its hook.
 async fn forward_disco_key_adverts(
-    mut adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+    mut adverts: latest::Receiver<PeerId, LearnedDiscoKey>,
     env: Env,
 ) {
     while let Some((peer, advert)) = adverts.recv().await {
@@ -1373,7 +1381,7 @@ pub(crate) mod test_support {
 
     /// Run the real forwarder until its channel closes.
     pub(crate) async fn forward_adverts(
-        adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+        adverts: latest::Receiver<PeerId, LearnedDiscoKey>,
         env: Env,
     ) {
         forward_disco_key_adverts(adverts, env).await;

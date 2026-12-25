@@ -1751,21 +1751,21 @@ fn bus_is_full(env: &crate::Env) -> bool {
 /// A channel whose receiver is handed on by a relay that says when it took each item over. The
 /// relay sends the item on first and signals after, so on this runtime's FIFO queue the consumer
 /// has run up to its first wait when the signal is seen.
-fn relayed<T: Send + 'static>() -> (
+fn relayed<T: Send + 'static>(
+    peer: impl Fn(&T) -> PeerId + Send + 'static,
+) -> (
     tokio::sync::mpsc::UnboundedSender<T>,
-    tokio::sync::mpsc::UnboundedReceiver<T>,
+    crate::latest::Receiver<PeerId, T>,
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (feed, mut from) = tokio::sync::mpsc::unbounded_channel::<T>();
-    let (to, consumer) = tokio::sync::mpsc::unbounded_channel::<T>();
+    let (to, consumer) = crate::latest::channel();
     let taken = Arc::new(AtomicUsize::new(0));
     let count = taken.clone();
     tokio::spawn(async move {
         while let Some(item) = from.recv().await {
-            if to.send(item).is_err() {
-                return;
-            }
+            to.send(peer(&item), item);
             count.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -1802,7 +1802,7 @@ async fn a_disco_sighting_waiting_behind_a_map_comes_after_both_of_its_messages(
     let (_tap, seen) = order_tap(&rig).await;
     let held = plug_bus(&env).await;
 
-    let (feed, observed, taken) = relayed();
+    let (feed, observed, taken) = relayed(|seen: &crate::direct::DiscoKeyObserved| seen.peer);
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     let step = Step::Map {
         open: SessionOpen::Fresh,
@@ -1870,7 +1870,7 @@ async fn a_tsmp_advert_waiting_behind_a_map_comes_after_both_of_its_messages() {
     let (_tap, seen) = order_tap(&rig).await;
     let held = plug_bus(&env).await;
 
-    let (feed, observed, taken) = relayed();
+    let (feed, observed, taken) = relayed(|(peer, _): &(PeerId, _)| *peer);
     let step = Step::Map {
         open: SessionOpen::Fresh,
         frame: whole(&[P::new(2, 2)]),
