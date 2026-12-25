@@ -14,9 +14,9 @@ use tailscale::{
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshDecision, SshDenyReason,
         russh::{
-            self, Channel, ChannelId, ChannelMsg,
+            self, Channel, ChannelId, ChannelMsg, MethodKind,
             client::{AuthResult, KeyboardInteractiveAuthResponse as Interactive},
-            keys::{Algorithm, PrivateKey, PublicKeyOrCertificate},
+            keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
             server::Handle,
         },
     },
@@ -81,6 +81,13 @@ impl russh::client::Handler for Client {
     }
 }
 
+fn server_config() -> russh::server::Config {
+    russh::server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    }
+}
+
 /// A server node, a client node and the network between them.
 struct Fixture {
     net: Net,
@@ -112,10 +119,7 @@ impl Fixture {
         })
         .await;
         let addr = (server.ipv4_addr().await.unwrap(), 22).into();
-        let config = russh::server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
-            ..Default::default()
-        };
+        let config = server_config();
         let mut serve = JoinSet::new();
         let device = server.clone();
         serve.spawn(async move {
@@ -166,7 +170,12 @@ impl Fixture {
 
     /// Open an SSH connection and do the key exchange.
     async fn connect(&self) -> russh::client::Handle<Client> {
-        let addr = (self.server.ipv4_addr().await.unwrap(), 22).into();
+        self.connect_to(22).await
+    }
+
+    /// [`connect`](Self::connect) to a server on `port`.
+    async fn connect_to(&self, port: u16) -> russh::client::Handle<Client> {
+        let addr = (self.server.ipv4_addr().await.unwrap(), port).into();
         let handshake = async {
             // The server binds its port on its own task.
             let conn: TcpStream = loop {
@@ -185,6 +194,261 @@ impl Fixture {
 async fn who_am_i(ssh: &russh::client::Handle<Client>) -> String {
     let channel = within("the session", ssh.channel_open_session()).await;
     ask(&mut channel.unwrap()).await
+}
+
+/// Try to log in with "none" as `user`, and return the text that the client is refused with.
+async fn refused(fixture: &Fixture, user: &str) -> String {
+    refused_by(fixture.connect().await, user).await
+}
+
+/// [`refused`] on an open connection.
+async fn refused_by(mut ssh: russh::client::Handle<Client>, user: &str) -> String {
+    let result = within("the refusal", ssh.authenticate_none(user)).await;
+    let AuthResult::Failure {
+        remaining_methods, ..
+    } = result.unwrap()
+    else {
+        panic!("{user:?} got in");
+    };
+    assert_eq!(&*remaining_methods, &[MethodKind::KeyboardInteractive]);
+    let shown = ssh.authenticate_keyboard_interactive_start(user, None);
+    let shown = within("the reason", shown).await.unwrap();
+    let Interactive::InfoRequest {
+        instructions,
+        prompts,
+        ..
+    } = shown
+    else {
+        panic!("no reason: {shown:?}");
+    };
+    assert!(prompts.is_empty());
+    let end = ssh.authenticate_keyboard_interactive_respond(vec![]);
+    let end = within("the end", end).await.unwrap();
+    let Interactive::Failure {
+        remaining_methods, ..
+    } = end
+    else {
+        panic!("{user:?} got in: {end:?}");
+    };
+    assert!(remaining_methods.is_empty(), "nothing left to try");
+    instructions
+}
+
+/// How many connections that have not logged in a peer may have.
+const LOGINS: usize = 8;
+
+/// How many of them all peers together may have.
+const ALL_LOGINS: usize = 32;
+
+/// Open a connection that does not log in. `None` if the server closes it, and an error if the server
+/// lets it wait.
+async fn silent_connection(
+    from: &Device,
+    addr: std::net::SocketAddr,
+) -> Result<Option<TcpStream>, tokio::time::error::Elapsed> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut conn = from.tcp_connect(addr).await.unwrap();
+    // The server says its version first, on every connection that it serves.
+    let mut version = [0; 4];
+    let read = conn.read_exact(&mut version);
+    let read = tokio::time::timeout(core::time::Duration::from_secs(5), read).await?;
+    Ok(read.is_ok().then_some(conn))
+}
+
+/// Connections that do not log in take only a part of the places, however many peers they come from.
+/// One more is closed at once, and those that have logged in go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_that_never_log_in_leave_places_for_the_logged_in() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let addr: std::net::SocketAddr = (fixture.server.ipv4_addr().await.unwrap(), 22).into();
+    let early = fixture.login("visitor").await;
+
+    let names: Vec<_> = (0..=ALL_LOGINS / LOGINS)
+        .map(|n| format!("peer{n}"))
+        .collect();
+    let mut peers = Vec::new();
+    for name in &names {
+        peers.push(fixture.net.join(name).await);
+        sees_peer(&fixture.server, |p| p.display_name.starts_with(name)).await;
+    }
+    let (late, silent_peers) = peers.split_last().unwrap();
+
+    let mut silent = Vec::new();
+    for peer in silent_peers {
+        for _ in 0..LOGINS {
+            let conn = within("a silent connection", silent_connection(peer, addr)).await;
+            silent.push(conn.unwrap().expect("there is room"));
+        }
+    }
+    assert_eq!(silent.len(), ALL_LOGINS);
+    let refused = silent_connection(late, addr).await;
+    assert!(matches!(refused, Ok(None)), "closed at once: {refused:?}");
+
+    // The server has places left, and the one that logged in has not lost its own.
+    within("a session", early.channel_open_session())
+        .await
+        .unwrap();
+
+    // With one silent connection less, the other peer logs in. Then its login no longer counts, so
+    // there is room for a silent one again beside it.
+    drop(silent.pop());
+    let (late_ssh, login) = within("the late login", async {
+        loop {
+            let conn = late.tcp_connect(addr).await.unwrap();
+            // The server can still be busy with the end of the silent one.
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client).await;
+            let Ok(mut ssh) = ssh else { continue };
+            let login = ssh.authenticate_none("visitor").await;
+            break (ssh, login);
+        }
+    })
+    .await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let again = silent_connection(late, addr).await;
+    silent.push(again.unwrap().expect("the login no longer counts"));
+    within("a session", late_ssh.channel_open_session())
+        .await
+        .unwrap();
+}
+
+/// A peer that opens many connections and never logs in keeps nobody else out. It gets its
+/// share, and a login that is over does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let other = fixture.net.join("other").await;
+    sees_peer(&fixture.server, |p| p.display_name.starts_with("other")).await;
+    let addr: std::net::SocketAddr = (fixture.server.ipv4_addr().await.unwrap(), 22).into();
+    // This one waits for the server to listen.
+    drop(fixture.connect().await);
+
+    let silent = within("the silent connections", async {
+        let mut silent = Vec::new();
+        let mut refused = 0;
+        // It ends when the server has no slot left for anybody, or refuses again and again. A few can
+        // be refused while the server is still busy with the end of the connection above.
+        while silent.len() < 64 && refused < 2 * LOGINS {
+            match silent_connection(&fixture.client, addr).await {
+                Ok(Some(conn)) => silent.push(conn),
+                Ok(None) | Err(_) => refused += 1,
+            }
+        }
+        silent
+    })
+    .await;
+    let conn = other.tcp_connect(addr).await.unwrap();
+    let login = async {
+        let mut ssh = russh::client::connect_stream(Default::default(), conn, Client)
+            .await
+            .unwrap();
+        ssh.authenticate_none("visitor").await
+    };
+    let login = within("the login of the other peer", login).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+
+    assert_eq!(silent.len(), LOGINS, "the share of one peer");
+
+    // Once it has room again, the first peer gets in as often as it logs in.
+    drop(silent);
+    let mut open = Vec::new();
+    within("the logins after that", async {
+        while open.len() < 2 * LOGINS {
+            let conn = fixture.client.tcp_connect(addr).await.unwrap();
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client).await;
+            // The server can still be busy with the end of the silent ones.
+            let Ok(mut ssh) = ssh else { continue };
+            let login = ssh.authenticate_none("visitor").await;
+            assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+            open.push(ssh);
+        }
+    })
+    .await;
+    assert!(open.iter().all(|ssh| !ssh.is_closed()));
+}
+
+/// A peer has one share, whichever of its addresses it uses: of the logins, and of the held checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_addresses_of_a_peer_share_its_limits() {
+    use tokio::io::AsyncReadExt as _;
+
+    /// How many checks of one peer may be held.
+    const CHECKS: usize = 4;
+
+    let fixture = Fixture::start(json!({ "holdAndDelegate": DELEGATE })).await;
+    let dual_stack = |name| {
+        fixture.net.join_with(Config {
+            enable_ipv6: true,
+            ..fixture.net.config(name)
+        })
+    };
+    let (peer, server) = tokio::join!(dual_stack("peer"), dual_stack("dual-stack"));
+    sees_peer(&peer, |p| p.display_name.starts_with("dual-stack")).await;
+    sees_peer(&server, |p| p.display_name.starts_with("peer")).await;
+    let server = Arc::new(server);
+    // This listens on the addresses of both families.
+    let any = (std::net::Ipv4Addr::UNSPECIFIED, 22).into();
+    let mut serve = JoinSet::new();
+    let device = server.clone();
+    serve.spawn(async move {
+        let served = device.serve_ssh::<ChannelServer<WhoAmI>>(server_config(), any);
+        served.await.unwrap();
+    });
+    let addrs: [std::net::SocketAddr; 2] = [
+        (server.ipv4_addr().await.unwrap(), 22).into(),
+        (server.ipv6_addr().await.unwrap(), 22).into(),
+    ];
+    let connect = async |addr| {
+        within("the connection", async {
+            loop {
+                // The server binds its port on its own task.
+                if let Ok(conn) = peer.tcp_connect(addr).await {
+                    break conn;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+
+    // As many held checks as each address could have if it had a share of its own.
+    let mut logins = JoinSet::new();
+    for addr in addrs.into_iter().cycle().take(2 * CHECKS) {
+        let conn = connect(addr).await;
+        logins.spawn(async move {
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client);
+            ssh.await.unwrap().authenticate_none("visitor").await
+        });
+    }
+    for _ in 0..CHECKS {
+        let ended = within("the checks over the limit to end", logins.join_next()).await;
+        let ended = ended.unwrap().unwrap();
+        assert!(!matches!(ended, Ok(AuthResult::Success)), "{ended:?}");
+    }
+    let next = tokio::time::timeout(core::time::Duration::from_secs(1), logins.join_next());
+    assert!(next.await.is_err(), "the others are still held");
+    logins.shutdown().await;
+
+    // The logins, on one address after the other. A few can be refused while the server is still
+    // busy with the end of the checks.
+    let silent = within("the silent connections", async {
+        let mut silent = Vec::new();
+        let mut refused = 0;
+        for addr in addrs.into_iter().cycle() {
+            let mut conn = connect(addr).await;
+            let mut version = [0; 4];
+            match conn.read_exact(&mut version).await {
+                Ok(_) => silent.push(conn),
+                Err(_) => refused += 1,
+            }
+            if silent.len() > LOGINS || refused == 2 * LOGINS {
+                break;
+            }
+        }
+        silent
+    })
+    .await;
+    assert_eq!(silent.len(), LOGINS, "both addresses together");
 }
 
 /// Ask an open session who it runs as.
@@ -513,6 +777,318 @@ async fn a_reject_rule_for_a_user_wins_over_a_later_accept_rule() {
         decide("10.9.0.5".parse().unwrap()).await,
         SshDecision::Deny(SshDenyReason::NoRuleMatched)
     );
+}
+
+/// A refused client reads why, with Go's text (`ssh/tailssh/tailssh.go:408-434,471-508`), and one that
+/// gets in reads the message of its rule, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_why_it_is_refused_and_its_welcome() {
+    let fixture =
+        Fixture::start(json!({ "accept": true, "message": "Welcome.\nBe kind.\n" })).await;
+
+    let ssh = fixture.login("visitor").await;
+    let mut first = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    first.data(&b"?"[..]).await.unwrap();
+    let mut seen = Vec::new();
+    within("the welcome and the answer", async {
+        while seen.len() < 2 {
+            match first.wait().await.unwrap() {
+                ChannelMsg::ExtendedData { data, ext: 1 } => seen.push(data.to_vec()),
+                ChannelMsg::Data { data } => seen.push(data.to_vec()),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(seen, [&b"Welcome.\r\nBe kind.\r\n"[..], b"guest"]);
+    let mut second = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    second.data(&b"?"[..]).await.unwrap();
+    within("the answer alone", async {
+        loop {
+            match second.wait().await.unwrap() {
+                ChannelMsg::Data { .. } => break,
+                ChannelMsg::ExtendedData { data, .. } => panic!("again: {data:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(
+        refused(&fixture, "bob").await,
+        "tailscale: tailnet policy does not permit you to SSH as user \"bob\"\n"
+    );
+    let not_me = json!({
+        "principals": [{ "userLogin": "other@example.com" }],
+        "sshUsers": { "*": "guest" },
+        "action": { "accept": true },
+    });
+    fixture.set_policy(vec![not_me]).await;
+    assert_eq!(
+        refused(&fixture, "visitor").await,
+        "tailscale: tailnet policy does not permit you to SSH to this node\n"
+    );
+    for (message, want) in [("not you", "not you"), ("", "tailscale: access denied")] {
+        let reject = json!({ "reject": true, "message": message });
+        fixture.set_policy(vec![rule("guest", reject)]).await;
+        assert_eq!(refused(&fixture, "visitor").await, want);
+    }
+}
+
+/// The policy decides for a client that never asks for "none", also when the server offers nothing
+/// else. The password and the key do not matter (Go `ServerConfig`, `ssh/tailssh/tailssh.go:590-640`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_or_a_key_logs_in_whom_the_policy_accepts() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let config = russh::server::Config {
+        methods: (&[MethodKind::None][..]).into(),
+        ..server_config()
+    };
+    let mut serve = JoinSet::new();
+    let device = fixture.server.clone();
+    serve.spawn(async move {
+        let served = device.serve_ssh::<ChannelServer<WhoAmI>>(config, addr);
+        served.await.unwrap();
+    });
+    let key = || {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        PrivateKeyWithHashAlg::new(Arc::new(key), None)
+    };
+
+    // "visitor" is the only user that the policy maps.
+    for user in ["visitor", "visitor+password", "bob", "bob+password"] {
+        let mut by_password = fixture.connect_to(2222).await;
+        let login = by_password.authenticate_password(user, "any");
+        let password = within("a login by password", login).await.unwrap();
+        let mut by_key = fixture.connect_to(2222).await;
+        let login = by_key.authenticate_publickey(user, key());
+        let key = within("a login by key", login).await.unwrap();
+        for (result, ssh) in [(password, by_password), (key, by_key)] {
+            if user.starts_with("visitor") {
+                assert!(matches!(result, AuthResult::Success), "{user}: {result:?}");
+                assert_eq!(who_am_i(&ssh).await, "guest");
+            } else {
+                assert!(
+                    matches!(result, AuthResult::Failure { .. }),
+                    "{user}: {result:?}"
+                );
+            }
+        }
+    }
+
+    // The suffix asks for a password after "none", from the same user only.
+    let mut ssh = fixture.connect_to(2222).await;
+    for _ in 0..2 {
+        let first = within("none", ssh.authenticate_none("visitor+password")).await;
+        let AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        } = first.unwrap()
+        else {
+            panic!("a password is still needed");
+        };
+        assert_eq!(&*remaining_methods, &[MethodKind::Password]);
+        let other = within("bob", ssh.authenticate_password("bob+password", "any")).await;
+        assert!(matches!(other, Ok(AuthResult::Failure { .. })), "{other:?}");
+    }
+    let first = within("none", ssh.authenticate_none("visitor+password")).await;
+    assert!(matches!(first, Ok(AuthResult::Failure { .. })), "{first:?}");
+    let login = ssh.authenticate_password("visitor+password", "any");
+    let last = within("the password", login).await;
+    assert!(matches!(last, Ok(AuthResult::Success)), "{last:?}");
+    assert_eq!(who_am_i(&ssh).await, "guest");
+}
+
+/// The shell server refuses a login whose local user does not exist. The client reads it at login, not
+/// as a session that closes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_login_needs_its_local_user() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = json!({ "accept": true });
+    fixture
+        .set_policy(vec![rule("no-such-user-xyz", accept)])
+        .await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+    assert_eq!(
+        refused_by(fixture.connect_to(2222).await, "visitor").await,
+        "tailscale: failed to look up local user \"no-such-user-xyz\" \n"
+    );
+}
+
+/// The user that runs this test. A node that is not root can start a shell for nobody else.
+fn this_user() -> String {
+    let id = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    String::from_utf8(id.stdout).unwrap().trim().to_owned()
+}
+
+/// A login shell whose client hangs up gets a hangup too, and not a kill, so it can clean up (Go
+/// `hangupProcess`, `ssh/tailssh/process_unix.go:126-159`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_is_hung_up_when_its_client_leaves() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = json!({ "accept": true });
+    fixture.set_policy(vec![rule(&this_user(), accept)]).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+
+    let dir = std::env::temp_dir().join(format!("ts-ssh-hup-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let cleaned_up = dir.join("cleaned-up");
+    let mut ssh = fixture.connect_to(2222).await;
+    let login = within("the login", ssh.authenticate_none("visitor")).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let mut channel = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    // The terminal echoes the line, so what it prints is not in the line.
+    let line = format!(
+        "exec /bin/sh -c 'trap \"touch {}; exit\" HUP; echo rea\"\"dy; while :; do sleep 0.1; done'\n",
+        cleaned_up.display()
+    );
+    channel.data(line.as_bytes()).await.unwrap();
+    within("the shell", async {
+        let mut seen = String::new();
+        while !seen.contains("ready") {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => seen += &String::from_utf8_lossy(&data),
+                Some(_) => {}
+                None => panic!("the session ended: {seen:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(!cleaned_up.exists());
+    drop((channel, ssh));
+    within("the shell to clean up", async {
+        while !cleaned_up.exists() {
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The settings that Go reads from the environment reach the server. They count for a whole process,
+/// so the test runs itself again, once for each.
+#[test]
+fn the_environment_limits_logins_idle_connections_and_terminals() {
+    const CHILD: &str = "TS_RS_TEST_SSH_ENVIRONMENT_CHILD";
+    if let Ok(setting) = std::env::var(CHILD) {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(limited_by(&setting));
+        return;
+    }
+    // Both times come long before the defaults of 2 and 10 minutes.
+    let children = [
+        ("TS_SSH_LOGIN_GRACE_TIME", "10"),
+        ("TS_SSH_IDLE_TIMEOUT", "10s"),
+        ("TS_SSH_DISABLE_PTY", "true"),
+    ]
+    .map(|(setting, value)| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh::the_environment_limits_logins_idle_connections_and_terminals",
+                "--nocapture",
+            ])
+            .env(CHILD, setting)
+            .env(setting, value)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        (setting, child)
+    });
+    for (setting, child) in children {
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{setting}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// What `setting` does, in a process that has it and none of the others.
+async fn limited_by(setting: &str) {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    match setting {
+        "TS_SSH_LOGIN_GRACE_TIME" => return closed(&fixture.connect().await).await,
+        "TS_SSH_IDLE_TIMEOUT" => return closed(&fixture.login("visitor").await).await,
+        _ => {}
+    }
+    let accept = json!({ "accept": true });
+    fixture.set_policy(vec![rule(&this_user(), accept)]).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+    let mut ssh = fixture.connect_to(2222).await;
+    let login = within("the login", ssh.authenticate_none("visitor")).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let channel = within("a session", ssh.channel_open_session()).await;
+    let mut channel = channel.unwrap();
+    within("the end of the session", async {
+        let mut status = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Data { data } => panic!("a shell runs: {data:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(status, Some(1));
+    })
+    .await;
+}
+
+/// `autogroup:nonroot` arrives as `"="`: it gives a client the account it asks for, if there is one
+/// and it is not the superuser's (Go `mapLocalUser`, `ssh/tailssh/tailssh.go:1749-1772`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_for_every_user_but_root_refuses_root() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let every_user = |local_user| rule(local_user, json!({ "accept": true }));
+    let ip = fixture.net.control.node("client").ip();
+    let decide = async |user: &str| {
+        let decision = fixture.server.authorize_ssh((ip, 1024).into(), user).await;
+        decision.unwrap()
+    };
+
+    fixture.set_policy(vec![every_user("=")]).await;
+    for user in ["root", "0", "00", "no-such-user-xyz", ""] {
+        assert_eq!(
+            decide(user).await,
+            SshDecision::Deny(SshDenyReason::NoUserMapping),
+            "{user:?}"
+        );
+        let mut ssh = fixture.connect().await;
+        let result = within("the refusal", ssh.authenticate_none(user)).await;
+        assert!(
+            matches!(result, Ok(AuthResult::Failure { .. })),
+            "{user:?}: {result:?}"
+        );
+    }
+
+    // The next rule still counts, and a rule may name root.
+    fixture
+        .set_policy(vec![every_user("="), every_user("root")])
+        .await;
+    let SshDecision::Accept(accept) = decide("root").await else {
+        panic!("the rule that names root applies");
+    };
+    assert_eq!(accept.local_user, "root");
 }
 
 /// A policy that no longer gives a client what it logged in with ends its sessions at once and
