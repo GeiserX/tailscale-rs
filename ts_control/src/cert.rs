@@ -79,7 +79,8 @@ pub trait PublishTxt {
     /// The default waits [`DNS_SETTLE`]. Override it if your records are visible at once, for example
     /// in a test.
     fn settle(&self) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(tokio::time::sleep(DNS_SETTLE))
+        // Tokio makes a timer only inside a runtime, so make it when the future runs, not before.
+        Box::pin(async { tokio::time::sleep(DNS_SETTLE).await })
     }
 }
 

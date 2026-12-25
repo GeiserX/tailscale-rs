@@ -1825,6 +1825,19 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 
+    /// The default wait can be made before a runtime runs it, as in `block_on(publisher.settle())`.
+    #[test]
+    fn the_default_wait_can_be_made_outside_a_runtime() {
+        let publisher = MockPublisher::new();
+        let wait = publisher.settle();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(wait);
+    }
+
     /// A CA can refuse a nonce at any time (RFC 8555 section 6.5). The request is sent again with a
     /// new one, also `newAccount`, which has no account URL yet.
     #[tokio::test]
