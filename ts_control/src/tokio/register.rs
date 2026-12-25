@@ -246,7 +246,7 @@ pub(super) fn register_hostinfo<'a>(
     ssh_host_keys: &'a [String],
 ) -> HostInfo<'a> {
     let ingress_enabled = carried.current_ingress_enabled(config);
-    HostInfo {
+    let mut host_info = HostInfo {
         hostname: carried
             .current_hostname(config)
             .map(std::borrow::Cow::Borrowed),
@@ -283,15 +283,6 @@ pub(super) fn register_hostinfo<'a>(
         wire_ingress: config.wire_ingress && !ingress_enabled,
         ingress_enabled,
         peer_relay: carried.current_peer_relay(config),
-        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` unconditionally
-        // (explicit `true`/`false`, never omitted).
-        app_connector: Some(config.advertise_app_connector),
-        // Auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `hi.AllowsUpdate`): the node
-        // accepts admin-console remote update triggers. This fork runs no updater; advertise only.
-        allows_update: config.auto_update_apply == Some(true),
-        // Go `hi.RemoteConfig` (capability version 142): the pref and a registered
-        // `/remoteapi/localapi/*` handler, which here is an installed LocalAPI.
-        remote_config: config.advertises_remote_config(),
         // Advertise-side VIP services hash (empty when no services are advertised).
         services_hash: services_hash.into(),
         // The host keys of the SSH servers now running (Go `ipn/ipnlocal/local.go:7087-7100`).
@@ -303,7 +294,9 @@ pub(super) fn register_hostinfo<'a>(
         // reconnect does not blank them.
         net_info: carried.net_info(),
         ..Default::default()
-    }
+    };
+    config.describe_in(&mut host_info);
+    host_info
 }
 
 /// Register `node_keystate`'s node key with control, as a reconnect does. An expired key or a

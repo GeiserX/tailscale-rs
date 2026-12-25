@@ -26,10 +26,11 @@ use std::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ts_capabilityversion::CapabilityVersion;
-use ts_control_serde::{HostInfo, RegisterRequest};
+use ts_control_serde::RegisterRequest;
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt, StatusCode};
 use url::Url;
 
+use super::client::CarriedNodeState;
 use crate::tokio::connect::ConnectionError;
 
 const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
@@ -168,7 +169,14 @@ pub async fn logout(
             config.allow_http_key_fetch,
         )
         .await?;
-        logout_with(config, control_url, node_keystate, &http2_conn).await
+        logout_with(
+            config,
+            &CarriedNodeState::default(),
+            control_url,
+            node_keystate,
+            &http2_conn,
+        )
+        .await
     };
 
     match tokio::time::timeout(LOGOUT_TIMEOUT, rpc).await {
@@ -186,6 +194,7 @@ pub async fn logout(
 /// independent of the Noise connect.
 pub(crate) async fn logout_with(
     config: &crate::Config,
+    carried: &CarriedNodeState,
     control_url: &Url,
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
@@ -202,6 +211,8 @@ pub(crate) async fn logout_with(
     // outlive the borrowing `HostInfo`.
     let host = crate::hostinfo::HostInfoData::detect();
     let client_name = config.format_client_name();
+    let services_hash = crate::services_hash(&config.advertised_vip_services());
+    let ssh_host_keys = config.ssh_servers.host_keys();
 
     let logout_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
@@ -221,28 +232,15 @@ pub(crate) async fn logout_with(
         expiry: Some(past_expiry()),
         // Go's `doLogin` sets it on a logout too (`control/controlclient/direct.go`).
         tailnet: config.register_tailnet(),
-        hostinfo: HostInfo {
-            hostname: config.hostname.as_deref().map(std::borrow::Cow::Borrowed),
-            app: client_name.as_str().into(),
-            ipn_version: host.ipn_version.as_str().into(),
-            os: host.os.as_str().into(),
-            os_version: host.os_version.as_str().into(),
-            go_arch: host.go_arch.as_str().into(),
-            go_version: host.go_version.as_str().into(),
-            machine: host.machine.as_str().into(),
-            distro: host.distro.as_str().into(),
-            distro_version: host.distro_version.as_str().into(),
-            distro_code_name: host.distro_code_name.as_str().into(),
-            container: host.container,
-            env: host.env,
-            cloud: host.cloud.as_str().into(),
-            package: crate::hostinfo::PACKAGE_TSNET.into(),
-            userspace: Some(true),
-            // Go's `TryLogout` goes through `doLogin` with the current Hostinfo, so the logout
-            // request advertises `RemoteConfig` exactly as the register and the map poll do.
-            remote_config: config.advertises_remote_config(),
-            ..Default::default()
-        },
+        // The current one, as in every other request: Go's `TryLogout` goes through `doLogin` too.
+        hostinfo: super::register::register_hostinfo(
+            config,
+            carried,
+            &client_name,
+            &host,
+            &services_hash,
+            &ssh_host_keys,
+        ),
         ..Default::default()
     };
 
@@ -404,9 +402,15 @@ mod tests {
             let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
             let control_url: Url = "http://control.example/".parse().unwrap();
             let node_keys = ts_keys::NodeState::generate();
-            logout_with(&config, &control_url, &node_keys, &h2_client)
-                .await
-                .expect("control accepts the logout");
+            logout_with(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                &node_keys,
+                &h2_client,
+            )
+            .await
+            .expect("control accepts the logout");
             let (path, json, _) = received.try_recv().expect("the logout was sent");
             assert_eq!(path, "/machine/register");
             assert!(json["Expiry"].is_string(), "{json}");
@@ -431,9 +435,15 @@ mod tests {
                 node_keys.rotate_node_key();
             }
             let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
-            logout_with(&config, &control_url, &node_keys, &h2_client)
-                .await
-                .expect("control accepts the logout");
+            logout_with(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                &node_keys,
+                &h2_client,
+            )
+            .await
+            .expect("control accepts the logout");
             let (_, json, _) = received.try_recv().expect("the logout was sent");
             let current = node_keys.node_keys.public.to_string();
             assert_eq!(json["NodeKey"], current, "{json}");
