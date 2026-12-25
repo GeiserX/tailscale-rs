@@ -43,6 +43,10 @@ pub enum RecvEvent {
         /// Why the peer is gone (defaults to [`PeerGoneReason::Disconnected`] for 32-byte frames).
         reason: PeerGoneReason,
     },
+    /// A server-initiated DERP `Ping` frame that the caller should answer with
+    /// [`Client::send_pong`] off the read path (Go v1.106.0 `derp.PingMessage`,
+    /// derp/derp_client.go:740-748).
+    Ping([u8; 8]),
 }
 
 type DecodedFrame = <frame::Codec as Decoder>::Item;
@@ -375,6 +379,12 @@ where
         .await
     }
 
+    /// Reply to a server-initiated DERP `Ping` frame with a matching `Pong`
+    /// (Go v1.106.0 `derp.Client.SendPong`, derp/derp_client.go:400-409).
+    pub async fn send_pong(&self, payload: [u8; 8]) -> Result<(), Error> {
+        self.send_frame(&frame::Pong { payload }).await
+    }
+
     /// Send a data packet to a nodekey on the derp server.
     ///
     /// Gated by the server-advertised send rate-limit (if any): when over the limit the packet is
@@ -444,17 +454,22 @@ where
                 RecvEvent::PeerGone { peer, reason } => {
                     tracing::debug!(%peer, %reason, "peer gone from derp server");
                 }
+                RecvEvent::Ping(payload) => {
+                    self.send_pong(payload).await?;
+                }
             }
         }
     }
 
-    /// Waits for the next actionable DERP message: either a relayed peer packet or a
-    /// [`RecvEvent::PeerGone`] notification (Go v1.106.0 `derp.Client.Recv`,
-    /// derp/derp_client.go:647-760).
+    /// Waits for the next actionable DERP message: a relayed peer packet, a
+    /// [`RecvEvent::PeerGone`] notification, or a server-initiated [`RecvEvent::Ping`]
+    /// (Go v1.106.0 `derp.Client.Recv`, derp/derp_client.go:647-760).
     ///
-    /// KeepAlive, Ping, Pong, Health, Restarting, and unknown control frames are handled inline.
-    /// Each complete frame renews the 120-second read deadline. After a read error, including a
-    /// timeout, reconnect before receiving more frames.
+    /// KeepAlive, Pong, Health, Restarting, and unknown control frames are handled inline.
+    /// `Ping` is returned as [`RecvEvent::Ping`] so callers can answer it with
+    /// [`send_pong`](Self::send_pong) off the read path. Each complete frame renews the
+    /// 120-second read deadline. After a read error, including a timeout, reconnect before
+    /// receiving more frames.
     pub async fn recv_event(&self) -> Result<RecvEvent, Error> {
         loop {
             let frame = self.read_conn.lock().await.next_frame().await?;
@@ -475,11 +490,7 @@ where
                     };
 
                     tracing::trace!(payload = ?ping.payload, "ping");
-
-                    let pong: frame::Pong = ping.into();
-                    self.send_frame(&pong).await?;
-
-                    tracing::trace!(payload = ?pong.payload, "pong");
+                    return Ok(RecvEvent::Ping(ping.payload));
                 }
                 FrameType::Pong => {
                     // Go v1.106.0 derp/derp_client.go:750-758, derphttp_client.go:1053-1074.
@@ -1482,6 +1493,24 @@ mod tests {
                 assert_eq!(pkt.as_ref(), b"hello");
             }
             other => panic!("expected Packet, got {other:?}"),
+        }
+    }
+
+    /// Receiving a server Ping via `recv_event` must not acquire `write_conn` or block when the
+    /// write half is stalled.
+    #[tokio::test(start_paused = true)]
+    async fn recv_event_returns_ping_without_blocking_on_write_conn() {
+        let payload = [1, 2, 3, 4, 5, 6, 7, 8];
+        let client = client_fed(&[(FrameType::Ping, &payload)]).await;
+        // Hold the write lock to simulate a blocked writer task.
+        let _write_guard = client.write_conn.lock().await;
+        let event = tokio::time::timeout(Duration::from_secs(1), client.recv_event())
+            .await
+            .expect("recv_event must not block on write_conn")
+            .expect("ping frame decodes");
+        match event {
+            RecvEvent::Ping(got) => assert_eq!(got, payload),
+            other => panic!("expected Ping, got {other:?}"),
         }
     }
 }
