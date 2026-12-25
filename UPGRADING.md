@@ -3,6 +3,18 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### Forwarder
+
+- `ts_forwarder::RealDialer::dial_udp` has a third argument, `src_port: u16`: the source port that the
+  client uses. Add it where you implement the trait. Bind that port if it is free, as `DirectDialer`
+  does, or ignore it. Add it where you call the method too, and pass 0 if any port will do.
+- `tailscale::Config` and `ts_control::Config` have the new field `forward_memory: Option<usize>`. Set it
+  to `None` where you list all fields of the struct.
+- With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
+  you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
+
 ## 0.70.0
 
 ### Setting an exit node
