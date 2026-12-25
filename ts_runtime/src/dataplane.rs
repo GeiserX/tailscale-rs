@@ -787,6 +787,7 @@ impl kameo::Actor for DataplaneActor {
             let mut dp = dataplane.inner().await;
             dp.peerapi_port = env.peerapi_port;
             dp.peerapi_only_sources = env.peerapi_only_sources.clone();
+            dp.wireguard.set_mtu(env.overlay_mtu);
         }
 
         // Before the first peer, so no transition is missed (Go sets it early in `NewLocalBackend`,
@@ -1445,6 +1446,19 @@ pub(crate) mod test_support {
             let mut dp = self.dataplane.inner().await;
             let packets = vec![PacketMut::new(20)];
             drop(dp.wireguard.send([(ts_tunnel::PeerId(to.0.0), packets)]));
+        }
+    }
+
+    /// The MTU that limits the tunnel's padding.
+    #[cfg(feature = "tun")]
+    pub(crate) struct TunnelMtu;
+
+    #[cfg(feature = "tun")]
+    impl Message<TunnelMtu> for DataplaneActor {
+        type Reply = usize;
+
+        async fn handle(&mut self, _: TunnelMtu, _ctx: &mut Context<Self, usize>) -> usize {
+            self.dataplane.inner().await.wireguard.mtu()
         }
     }
 

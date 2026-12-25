@@ -75,30 +75,24 @@ pub(crate) const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 /// inner IP header's total-length field and ignores the trailing pad, so over-padding is harmless.
 pub(crate) const PADDING_MULTIPLE: usize = 16;
 
-/// The number of zero bytes to append to a `len`-byte transport payload so the padded length is the
-/// next multiple of [`PADDING_MULTIPLE`]: `((len + m - 1) & !(m - 1)) - len`. An empty payload (a
-/// keepalive) rounds to 0, so keepalives stay empty.
+/// The number of zero bytes to append to a `len`-byte transport payload: up to the next multiple of
+/// [`PADDING_MULTIPLE`], but not past `mtu` (wireguard-go `calculatePaddingSize`, `device/send.go`).
+/// An `mtu` of 0 means there is no limit. An empty payload (a keepalive) stays empty.
 ///
-/// Relationship to wireguard-go `device/send.go` `calculatePaddingSize(packetSize, mtu)`: Go's
-/// *production* send path passes the live TUN MTU, taking the MTU-aware branch (reduce
-/// `lastUnit %= mtu` for over-MTU packets, then cap `paddedSize` at `mtu`). This is the plain
-/// round-up — equivalent to Go's `mtu == 0` early-return, NOT to the branch Go actually runs. The
-/// two are nevertheless **byte-identical for this layer's contract**: the payloads reaching
-/// [`TransmitSession::encrypt`] are single IP packets already bounded to the tunnel MTU by the
-/// netstack/TUN, and whenever that MTU is a multiple of `PADDING_MULTIPLE` (the default tunnel MTU,
-/// 1280 = 80·16, is) a `<= mtu` payload rounds up to `<= mtu`, so Go's cap never fires and its
-/// `%= mtu` branch is never reached. The forms diverge only at a non-16-aligned MTU (e.g. 1500),
-/// which this crate never configures; making the padding MTU-aware for that case is a tracked
-/// follow-up. So this is faithful for every MTU the fork actually uses, but it is deliberately the
-/// round-up form, not a transcription of Go's MTU-aware function.
-const fn padding_size(len: usize) -> usize {
+/// The limit matters if the MTU is not a multiple of 16, for example 1420. A full packet padded past
+/// it gives a datagram larger than the path was sized for.
+///
+/// A payload larger than `mtu` cannot come from an interface with that MTU. As in Go, only what is
+/// left of it after whole MTUs is padded then.
+const fn padding_size(len: usize, mtu: usize) -> usize {
     let m = PADDING_MULTIPLE;
-    ((len + m - 1) & !(m - 1)) - len
+    if mtu == 0 {
+        return len.next_multiple_of(m) - len;
+    }
+    let last_unit = if len > mtu { len % mtu } else { len };
+    let padded = last_unit.next_multiple_of(m);
+    (if padded > mtu { mtu } else { padded }) - last_unit
 }
-
-// `padding_size`'s `& !(m - 1)` round-up is only a valid "round up to a multiple of m" when m is a
-// power of two; guard that invariant at compile time (mirrors the message-count ordering assert).
-const _: () = assert!(PADDING_MULTIPLE.is_power_of_two());
 
 /// A generator of monotonically increasing 64-bit nonces.
 #[derive(Default)]
@@ -242,8 +236,9 @@ impl TransmitSession {
         }
     }
 
-    /// Encrypt a batch of packets.
-    pub fn encrypt<'a, Into, Iter>(&self, packets: Into)
+    /// Encrypt a batch of packets. Their padding does not go past `mtu`, the MTU of the interface they
+    /// come from; 0 means there is no limit.
+    pub fn encrypt<'a, Into, Iter>(&self, packets: Into, mtu: usize)
     where
         Iter: ExactSizeIterator<Item = &'a mut PacketMut>,
         Into: IntoIterator<Item = &'a mut PacketMut, IntoIter = Iter>,
@@ -257,7 +252,7 @@ impl TransmitSession {
             // frames length-indistinguishable from real WireGuard. A keepalive (empty payload) pads
             // by 0, staying empty. The receiver recovers the true packet from the inner IP header and
             // ignores the trailing pad.
-            let pad = padding_size(packet.len());
+            let pad = padding_size(packet.len(), mtu);
             if pad != 0 {
                 // Appending may reallocate; PacketMut (BytesMut) grows as needed.
                 packet.extend_from_slice(&[0u8; PADDING_MULTIPLE][..pad]);
@@ -639,7 +634,7 @@ mod tests {
         for (in_len, padded_len) in cases {
             let session = TransmitSession::new(key.into(), SessionId::from(0), Instant::now());
             let mut pkt = [PacketMut::from(vec![0xABu8; in_len].as_slice())];
-            session.encrypt(&mut pkt);
+            session.encrypt(&mut pkt, 0);
 
             // Frame = TransportDataHeader(16) || ciphertext(padded_len) || tag(16).
             assert_eq!(
@@ -679,7 +674,7 @@ mod tests {
         for input in [&payload[..], &short[..]] {
             let session = TransmitSession::new(key.into(), SessionId::from(7), Instant::now());
             let mut pkt = [PacketMut::from(input)];
-            session.encrypt(&mut pkt);
+            session.encrypt(&mut pkt, 0);
 
             // The first emitted nonce is counter 0.
             let nonce = Nonce::from(U64::from(0u64));
@@ -700,6 +695,34 @@ mod tests {
         }
     }
 
+    /// The results of wireguard-go's `calculatePaddingSize` (`device/send.go`), also for packets
+    /// larger than the MTU.
+    #[test]
+    fn padding_stops_at_the_mtu() {
+        for (len, mtu, want) in [
+            // No limit: the plain round-up.
+            (0, 0, 0),
+            (1, 0, 15),
+            (1420, 0, 4),
+            // The MTU is a multiple of 16, so it changes nothing.
+            (1270, 1280, 10),
+            (1280, 1280, 0),
+            // It is not: the last step up would go past it.
+            (0, 1420, 0),
+            (1400, 1420, 8),
+            (1408, 1420, 0),
+            (1409, 1420, 11),
+            (1420, 1420, 0),
+            // Larger than the MTU: the rest after whole MTUs counts.
+            (1421, 1420, 15),
+            (2840, 1420, 0),
+            (2839, 1420, 1),
+            (5, 7, 2),
+        ] {
+            assert_eq!(padding_size(len, mtu), want, "{len} bytes, MTU {mtu}");
+        }
+    }
+
     #[test]
     fn test_session() {
         let k: [u8; 32] = rand::random();
@@ -716,7 +739,7 @@ mod tests {
         padded.resize(16, 0);
         let mut pkt = [PacketMut::from(CLEARTEXT)];
 
-        send.encrypt(&mut pkt);
+        send.encrypt(&mut pkt, 0);
         assert_eq!(pkt[0].len(), 48);
         let Ok(Message::TransportDataHeader(msg)) = Message::try_from(pkt[0].as_ref()) else {
             panic!("packet is not a valid TransportData message");
@@ -727,7 +750,7 @@ mod tests {
         assert!(recv.decrypt_one(&mut pkt[0]));
         assert_eq!(pkt[0].as_ref(), padded.as_slice());
 
-        send.encrypt(&mut pkt);
+        send.encrypt(&mut pkt, 0);
         assert_eq!(pkt[0].len(), 48);
         let Ok(Message::TransportDataHeader(msg)) = Message::try_from(pkt[0].as_ref()) else {
             panic!("packet is not a valid TransportData message");
@@ -771,7 +794,7 @@ mod tests {
                 let send = TransmitSession::new(key.into(), id, now);
                 send.nonce.set_count(counter);
                 let mut frames = [PacketMut::from(input.as_slice())];
-                send.encrypt(&mut frames);
+                send.encrypt(&mut frames, 0);
                 assert_eq!(frames[0].as_ref(), expected_frame);
                 frames[0].truncate_front(size_of::<TransportDataHeader>());
                 rustcrypto
@@ -790,7 +813,7 @@ mod tests {
         let send = TransmitSession::new(key.into(), id, now);
         let mut recv = ReceiveSession::new(key.into(), id, now);
         let mut frames = [PacketMut::from(&b"authenticated payload"[..])];
-        send.encrypt(&mut frames);
+        send.encrypt(&mut frames, 0);
         let wire = frames[0].as_ref().to_vec();
 
         let mut bad = PacketMut::from(wire.as_slice());
@@ -916,7 +939,7 @@ mod tests {
         let mut t = |counter: u64, expected: bool| {
             send.nonce.set_count(counter);
             let mut frames = [PacketMut::from(&b"authenticated"[..])];
-            send.encrypt(&mut frames);
+            send.encrypt(&mut frames, 0);
             let [mut frame] = frames;
             let header = TransportDataHeader::try_ref_from_prefix(frame.as_ref())
                 .unwrap()
@@ -985,7 +1008,7 @@ mod tests {
         // Emit several empty keepalives (the `encapsulate(&[])` path the endpoint uses).
         for _ in 0..5 {
             let mut keepalive = [PacketMut::new(0)];
-            send.encrypt(&mut keepalive);
+            send.encrypt(&mut keepalive, 0);
             // It really is an (encrypted) empty payload: header(16) + tag(16), no plaintext body.
             assert_eq!(keepalive[0].len(), size_of::<TransportDataHeader>() + 16);
         }

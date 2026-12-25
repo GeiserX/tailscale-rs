@@ -99,14 +99,14 @@ fn main() {
             let mut packets = vec![packet];
             // Register tracing callsites / initialize lazy thread-local state once,
             // outside timing. That existing one-time allocation is not packet work.
-            send.encrypt(&mut packets);
+            send.encrypt(&mut packets, 0);
             packets = recv.decrypt(packets);
             assert_eq!(packets.len(), 1);
             ALLOCATIONS.store(0, Ordering::Relaxed);
             let start = Instant::now();
             for _ in 0..n {
                 packets[0].truncate(size);
-                send.encrypt(black_box(&mut packets));
+                send.encrypt(black_box(&mut packets), 0);
                 packets = recv.decrypt(black_box(packets));
                 assert_eq!(packets.len(), 1);
                 black_box(&packets);

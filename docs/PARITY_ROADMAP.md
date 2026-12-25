@@ -322,7 +322,7 @@ except two: #616 replaced #600 by taking the fix from smoltcp 0.14.0, and #604 c
 | `tsr-ohp` | P3 | task | open | packetfilter: stateless filter has no runIn conntrack (non-SYN-accept / ICMP-resp / UDP-LRU), design decision |
 | `tsr-pyc9` | P3 | bug | open | acme: no cert cache, every listen_tls/get_certificate re-issues from Let's Encrypt (rate-limit risk) |
 | `tsr-qc3o` | P3 | bug | open | magicsock disco: send-path NoPath should kick a wantFullPing-gated demand ping (Go endpoint.send) |
-| `tsr-qn2` | P3 | task | open | tunnel: make transport padding MTU-aware to match wireguard-go at non-16-aligned MTUs + recv-pad invariant doc |
+| `tsr-qn2` | P3 | task | done | tunnel: make transport padding MTU-aware to match wireguard-go at non-16-aligned MTUs + recv-pad invariant doc |
 | `tsr-re6d8674` | P3 | bug | open | Port Go's CallMeMaybe admission refusals: DERP only, bound to the DERP sender, Via only from relay-capable peers |
 | `tsr-reh3` | P3 | bug | open | tsnet-api: small surface gaps, no Logf injection, no Port-pin, no RunWebClient, no Sys(); confirm ListenPacket/GetRootPath/OAuth-key |
 | `tsr-rsu` | P3 | bug | done | netstack: enable auto-icmp-echo-reply (node doesn't answer pings to its own IP vs Go gVisor) |
