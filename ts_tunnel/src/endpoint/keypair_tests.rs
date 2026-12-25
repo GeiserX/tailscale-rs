@@ -1256,6 +1256,6 @@ pub(super) mod seam {
     }
 
     pub(in crate::endpoint) fn staged(ep: &Endpoint) -> usize {
-        ep.peers[&ID].staged.0.len()
+        ep.peers[&ID].staged.packets.len()
     }
 }

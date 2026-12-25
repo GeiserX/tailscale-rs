@@ -175,5 +175,5 @@ fn an_unanswered_peer_ends_540_s_after_its_first_packet() {
     let last = pair.a.dispatch_events(start + Duration::from_secs(545));
     assert!(last.to_peers.is_empty(), "no retry of a dropped handshake");
     assert!(stats(&pair.a).is_none());
-    assert!(pair.a.peers[&ID].staged.0.is_empty());
+    assert!(pair.a.peers[&ID].staged.packets.is_empty());
 }
