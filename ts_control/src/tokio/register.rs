@@ -263,8 +263,6 @@ pub(super) fn register_hostinfo<'a>(
         container: host.container,
         env: host.env,
         cloud: host.cloud.as_str().into(),
-        package: crate::hostinfo::PACKAGE_TSNET.into(),
-        userspace: Some(true),
         routable_ips: {
             let routes = carried.current_routes(config);
             (!routes.is_empty()).then_some(routes)

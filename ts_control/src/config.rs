@@ -103,6 +103,35 @@ pub enum TransportMode {
     Tun(TunConfig),
 }
 
+/// What the program that runs this node says about itself to control.
+///
+/// The default describes a program that embeds this library, as Go's `tsnet` does. A program that is
+/// something else, such as a daemon with an updater of its own, says so here.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProgramInfo {
+    /// How the program is packaged (Go `hostinfo.SetPackage`, sent as `Hostinfo.Package`). Defaults
+    /// to [`PACKAGE_TSNET`](crate::PACKAGE_TSNET). Go's daemon sends nothing here, which an empty
+    /// string does, or the kind of its package, such as `container`.
+    pub package: String,
+
+    /// Whether the program can install an update of itself when control asks for one. Only then does
+    /// [`Config::auto_update_apply`] reach control. Defaults to `false`: this library has no updater.
+    ///
+    /// Control asks with the c2n request `/update`. This library does not pass it on to the program
+    /// yet, so a program that sets this must learn of updates in another way.
+    pub can_update: bool,
+}
+
+impl Default for ProgramInfo {
+    fn default() -> Self {
+        Self {
+            package: crate::PACKAGE_TSNET.to_owned(),
+            can_update: false,
+        }
+    }
+}
+
 /// Firewall integration on a Linux TUN router. Go v1.106.0
 /// `wgengine/router/osrouter/router_linux.go:748-888`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -644,18 +673,15 @@ pub struct Config {
     #[serde(default)]
     pub tailnet: Option<String>,
 
+    /// What the program says about itself to control. Defaults to a program that embeds this library.
+    #[serde(default)]
+    pub program: ProgramInfo,
+
     /// Whether this node opts in to control-console-triggered auto-updates (Go
-    /// `Prefs.AutoUpdate.Apply` / `tailscale set --auto-update`). When `Some(true)`, this *is* read
-    /// inside `ts_control`: it sets `HostInfo.AllowsUpdate = true` on registration and every map
-    /// request, mirroring Go's `applyPrefsToHostinfoLocked`
-    /// (`hi.AllowsUpdate = … || prefs.AutoUpdate().Apply.EqualBool(true)`), so the admin console knows
-    /// the node accepts remote update triggers.
-    ///
-    /// Advertising the bool is the faithful engine minimum: this fork runs **no updater** (it is an
-    /// embeddable engine, not a packaged daemon), so it never *applies* an update — the actual
-    /// self-update machinery is a daemon/OS-package concern. `Some(false)` and `None` both leave
-    /// `AllowsUpdate` at its default `false` (the node advertises it does not accept remote updates);
-    /// the tri-state mirrors Go's `opt.Bool` (unset vs explicitly-off vs on). Defaults to `None`.
+    /// `Prefs.AutoUpdate.Apply` / `tailscale set --auto-update`). The node reports it to control as
+    /// `Hostinfo.AllowsUpdate`, and only if the program has an updater
+    /// ([`ProgramInfo::can_update`]). The preference keeps Go's three states; only `Some(true)`
+    /// allows updates. Defaults to `None`.
     #[serde(default)]
     pub auto_update_apply: Option<bool>,
 
@@ -975,10 +1001,19 @@ impl Config {
     /// (Go `applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go`). Registrations, logouts and map
     /// requests all use it, so they say the same.
     pub(crate) fn describe_in<'a>(&'a self, host_info: &mut ts_control_serde::HostInfo<'a>) {
+        host_info.package = self.program.package.as_str().into();
+        // Go tells its own container package from the others in `inContainer`.
+        if cfg!(target_os = "linux") && self.program.package == "container" {
+            host_info.container = Some(true);
+        }
+        host_info.userspace = Some(self.transport_mode == TransportMode::Netstack);
+        // The forwarder runs in user space with a TUN device too.
+        host_info.userspace_router = Some(true);
         host_info.shields_up = self.block_incoming;
         // Go always sets it, so `false` goes out too.
         host_info.app_connector = Some(self.advertise_app_connector);
-        host_info.allows_update = self.auto_update_apply == Some(true);
+        // Go asks for a linked updater too (`feature.CanAutoUpdate`).
+        host_info.allows_update = self.program.can_update && self.auto_update_apply == Some(true);
         host_info.remote_config = self.advertises_remote_config();
     }
 
@@ -1184,6 +1219,7 @@ impl Default for Config {
             ssh_servers: Default::default(),
             advertise_app_connector: false,
             tailnet: None,
+            program: ProgramInfo::default(),
             auto_update_apply: None,
             auto_update_check: false,
             operator_user: None,
@@ -1897,26 +1933,48 @@ mod tests {
             config.describe_in(&mut host_info);
             serde_json::to_value(&host_info).unwrap()
         };
-        assert_eq!(
-            sent(&Config::default()),
-            serde_json::json!({"AppConnector": false})
-        );
-        assert_eq!(
-            sent(&Config {
-                auto_update_apply: Some(false),
+        let embedded = serde_json::json!({
+            "Package": "tsnet",
+            "Userspace": true,
+            "UserspaceRouter": true,
+            "AppConnector": false,
+        });
+        assert_eq!(sent(&Config::default()), embedded);
+        // The library has no updater, so the preference alone promises nothing.
+        for auto_update_apply in [None, Some(false), Some(true)] {
+            let config = Config {
+                auto_update_apply,
                 ..Default::default()
+            };
+            assert_eq!(sent(&config), embedded);
+        }
+        let daemon = |auto_update_apply| Config {
+            program: ProgramInfo {
+                package: String::new(),
+                can_update: true,
+            },
+            transport_mode: TransportMode::Tun(TunConfig {
+                name: None,
+                mtu: None,
             }),
-            serde_json::json!({"AppConnector": false})
-        );
+            block_incoming: true,
+            advertise_app_connector: true,
+            auto_update_apply,
+            ..Default::default()
+        };
         assert_eq!(
-            sent(&Config {
-                block_incoming: true,
-                advertise_app_connector: true,
-                auto_update_apply: Some(true),
-                ..Default::default()
-            }),
-            serde_json::json!({"ShieldsUp": true, "AppConnector": true, "AllowsUpdate": true})
+            sent(&daemon(Some(true))),
+            serde_json::json!({
+                "Userspace": false,
+                "UserspaceRouter": true,
+                "ShieldsUp": true,
+                "AppConnector": true,
+                "AllowsUpdate": true,
+            })
         );
+        for off in [None, Some(false)] {
+            assert!(sent(&daemon(off)).get("AllowsUpdate").is_none());
+        }
     }
 
     #[test]
