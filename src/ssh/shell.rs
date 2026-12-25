@@ -659,6 +659,8 @@ impl ChannelHandler for ShellHandler {
     // shell process group when it elapses (Go `ssh/tailssh/tailssh.go:1464-1472`).
     const ENFORCES_SESSION_DURATION: bool = true;
 
+    const NEEDS_LOCAL_USER: bool = true;
+
     async fn new(
         rt: tokio::runtime::Handle,
         channel_id: ChannelId,
@@ -942,7 +944,7 @@ mod tests {
                 recorders: Vec::new(),
                 on_recording_failure: None,
                 hold_and_delegate: String::new(),
-                recording_refusal_message: String::new(),
+                message: String::new(),
             },
             ssh_user: "operator".to_string(),
             remote: "100.64.0.7:52344".parse().unwrap(),

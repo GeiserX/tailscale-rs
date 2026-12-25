@@ -195,12 +195,9 @@ pub struct SshAccept {
     /// is never set together with an accepting action: Go accepts those at once. The common case
     /// leaves it empty.
     pub hold_and_delegate: String,
-    /// While held, the check instructions from control. Otherwise the message to
-    /// surface when the session must be refused for an action the server cannot
-    /// honor: the policy's `on_recording_failure.reject_session_with_message` when set (Go's
-    /// explicit fail-closed message), else the action `message`, else empty (the caller
-    /// substitutes a default).
-    pub recording_refusal_message: String,
+    /// The action's message for the user: a welcome, or while held, the check instructions. Empty
+    /// when the policy has none.
+    pub message: String,
 }
 
 /// Why a connection was denied. Mirrors Go's `rejected` / `rejectedUser` results plus an explicit
@@ -445,20 +442,6 @@ impl SshAction {
             hold_and_delegate: a.hold_and_delegate.to_string(),
         }
     }
-
-    /// The message to surface when a session this action describes must be refused because the
-    /// server cannot honor it. Prefers the policy's explicit fail-closed message
-    /// (`on_recording_failure.reject_session_with_message`), then the action `message`, else empty
-    /// (the server substitutes a sensible default). Empty strings are skipped so a present-but-blank
-    /// field does not mask a useful fallback.
-    fn recording_refusal_message(&self) -> String {
-        if let Some(orf) = &self.on_recording_failure
-            && !orf.reject_session_with_message.is_empty()
-        {
-            return orf.reject_session_with_message.clone();
-        }
-        self.message.clone()
-    }
 }
 
 impl SshRecorderFailureAction {
@@ -482,7 +465,7 @@ impl SshAccept {
     ///   forwarding, recorders) from `delegated`, as Go's `finalAction` does.
     /// * Reject: [`SshDenyReason::ExplicitReject`] with the delegated message.
     /// * Another hold: an [`SshDecision::Accept`] whose `hold_and_delegate` is the next URL and
-    ///   whose `recording_refusal_message` carries the delegated message, to be held again.
+    ///   whose `message` carries the delegated message, to be held again.
     /// * Neither: [`SshDenyReason::ExplicitReject`] with Go's malformed-action message.
     pub fn after_delegate(&self, delegated: &SshAction) -> SshDecision {
         if !delegated.accept && delegated.reject {
@@ -497,7 +480,7 @@ impl SshAccept {
 /// Go's banner for an action with neither `Accept`, `Reject` nor `HoldAndDelegate`
 /// (ssh/tailssh/tailssh.go:551).
 const MALFORMED_ACTION: &str =
-    "reached Action that had neither Accept, Reject, nor HoldAndDelegate";
+    "tailscale: reached Action that had neither Accept, Reject, nor HoldAndDelegate\n";
 
 /// The non-reject half of Go `clientAuth`'s action loop (ssh/tailssh/tailssh.go:510-553): accept
 /// (Accept wins over HoldAndDelegate), hold, or refuse an action that is neither.
@@ -524,13 +507,7 @@ fn accept_or_hold(action: &SshAction, local_user: String, accept_env: Vec<String
         allow_remote_port_forwarding: action.allow_remote_port_forwarding,
         recorders: action.recorders.clone(),
         on_recording_failure: action.on_recording_failure.clone(),
-        // Go displays the hold action's Message before fetching the final
-        // action. A recorder error on the hold must not hide the approval URL.
-        recording_refusal_message: if hold_and_delegate.is_empty() {
-            action.recording_refusal_message()
-        } else {
-            action.message.clone()
-        },
+        message: action.message.clone(),
         hold_and_delegate,
     })
 }
@@ -967,7 +944,7 @@ mod tests {
                 assert!(a.recorders.is_empty());
                 assert!(a.on_recording_failure.is_none());
                 assert!(a.hold_and_delegate.is_empty());
-                assert!(a.recording_refusal_message.is_empty());
+                assert!(a.message.is_empty());
             }
             other => panic!("expected accept, got {other:?}"),
         }
@@ -995,7 +972,7 @@ mod tests {
             SshDecision::Accept(a) => {
                 assert_eq!(a.hold_and_delegate, "https://unused/machine/ssh/action/xyz");
                 assert_eq!(a.local_user, "ubuntu");
-                assert_eq!(a.recording_refusal_message, "check required");
+                assert_eq!(a.message, "check required");
             }
             other => panic!("expected a held accept, got {other:?}"),
         }
@@ -1012,7 +989,7 @@ mod tests {
             recorders: vec![],
             on_recording_failure: None,
             hold_and_delegate: "https://unused/machine/ssh/action/1".to_string(),
-            recording_refusal_message: String::new(),
+            message: String::new(),
         }
     }
 
@@ -1068,7 +1045,7 @@ mod tests {
         }) {
             SshDecision::Accept(a) => {
                 assert_eq!(a.hold_and_delegate, "https://unused/machine/ssh/action/2");
-                assert_eq!(a.recording_refusal_message, "still waiting");
+                assert_eq!(a.message, "still waiting");
                 assert_eq!(a.local_user, "ubuntu");
             }
             other => panic!("expected another hold, got {other:?}"),
@@ -1211,29 +1188,25 @@ mod tests {
                         .map(|f| f.reject_session_with_message.as_str()),
                     Some("recording required by policy"),
                 );
-                assert_eq!(a.recording_refusal_message, "recording required by policy");
             }
             other => panic!("expected accept, got {other:?}"),
         }
     }
 
-    /// Refusal-message precedence: with no `RejectSessionWithMessage`, fall back to the action
-    /// `message`.
+    /// An accept carries the action's own message, whatever it says about recordings.
     #[test]
-    fn recording_refusal_message_falls_back_to_action_message() {
-        let action = SshAction {
-            accept: true,
-            message: "see your admin".to_string(),
-            recorders: vec!["1.2.3.4:5678".parse().unwrap()],
+    fn an_accept_carries_the_message_of_its_action() {
+        let mut rule = accept_rule(vec![any_principal()], &[("*", "=")]);
+        let action = rule.action.as_mut().unwrap();
+        action.message = "Welcome.".to_string();
+        action.on_recording_failure = Some(SshRecorderFailureAction {
+            reject_session_with_message: "must record".to_string(),
             ..Default::default()
-        };
-        assert_eq!(action.recording_refusal_message(), "see your admin");
-
-        // An empty RejectSessionWithMessage must NOT mask the action message fallback.
-        let action = SshAction {
-            on_recording_failure: Some(SshRecorderFailureAction::default()),
-            ..action
-        };
-        assert_eq!(action.recording_refusal_message(), "see your admin");
+        });
+        let pol = SshPolicy { rules: vec![rule] };
+        match pol.evaluate(&id("n1", "100.64.0.1", None), asks("alice"), now()) {
+            SshDecision::Accept(a) => assert_eq!(a.message, "Welcome."),
+            other => panic!("expected accept, got {other:?}"),
+        }
     }
 }

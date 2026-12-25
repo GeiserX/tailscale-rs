@@ -228,7 +228,11 @@ impl crate::Device {
 
         let Some(policy) = self.ssh_policy().await? else {
             tracing::warn!(remote = %remote, "ssh: no SSH policy pushed by control; deny-all");
-            return Ok(Judged::unknown());
+            return Ok(Judged {
+                src_node: Some(peer),
+                src_login: owner.login_name,
+                ..Judged::unknown()
+            });
         };
 
         let id = SshConnIdentity {
@@ -260,13 +264,14 @@ struct Judged {
     rule_end: Option<i64>,
     /// Whether the requested user is an account that a rule's `"="` may give.
     may_run_as_itself: bool,
+    /// `None` if the source is no node of the tailnet, or one with no owner.
     src_node: Option<crate::NodeInfo>,
     /// The login name of the peer's owner.
     src_login: String,
 }
 
 impl Judged {
-    /// Denied before any rule was asked.
+    /// Denied, because nobody knows where it comes from.
     fn unknown() -> Self {
         Self {
             decision: SshDecision::Deny(SshDenyReason::NoRuleMatched),

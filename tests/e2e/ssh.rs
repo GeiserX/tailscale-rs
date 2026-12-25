@@ -14,7 +14,7 @@ use tailscale::{
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshDecision, SshDenyReason,
         russh::{
-            self, Channel, ChannelId, ChannelMsg,
+            self, Channel, ChannelId, ChannelMsg, MethodKind,
             client::{AuthResult, KeyboardInteractiveAuthResponse as Interactive},
             keys::{Algorithm, PrivateKey, PublicKeyOrCertificate},
             server::Handle,
@@ -81,6 +81,13 @@ impl russh::client::Handler for Client {
     }
 }
 
+fn server_config() -> russh::server::Config {
+    russh::server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    }
+}
+
 /// A server node, a client node and the network between them.
 struct Fixture {
     net: Net,
@@ -112,10 +119,7 @@ impl Fixture {
         })
         .await;
         let addr = (server.ipv4_addr().await.unwrap(), 22).into();
-        let config = russh::server::Config {
-            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
-            ..Default::default()
-        };
+        let config = server_config();
         let mut serve = JoinSet::new();
         let device = server.clone();
         serve.spawn(async move {
@@ -166,7 +170,12 @@ impl Fixture {
 
     /// Open an SSH connection and do the key exchange.
     async fn connect(&self) -> russh::client::Handle<Client> {
-        let addr = (self.server.ipv4_addr().await.unwrap(), 22).into();
+        self.connect_to(22).await
+    }
+
+    /// [`connect`](Self::connect) to a server on `port`.
+    async fn connect_to(&self, port: u16) -> russh::client::Handle<Client> {
+        let addr = (self.server.ipv4_addr().await.unwrap(), port).into();
         let handshake = async {
             // The server binds its port on its own task.
             let conn: TcpStream = loop {
@@ -185,6 +194,44 @@ impl Fixture {
 async fn who_am_i(ssh: &russh::client::Handle<Client>) -> String {
     let channel = within("the session", ssh.channel_open_session()).await;
     ask(&mut channel.unwrap()).await
+}
+
+/// Try to log in with "none" as `user`, and return the text that the client is refused with.
+async fn refused(fixture: &Fixture, user: &str) -> String {
+    refused_by(fixture.connect().await, user).await
+}
+
+/// [`refused`] on an open connection.
+async fn refused_by(mut ssh: russh::client::Handle<Client>, user: &str) -> String {
+    let result = within("the refusal", ssh.authenticate_none(user)).await;
+    let AuthResult::Failure {
+        remaining_methods, ..
+    } = result.unwrap()
+    else {
+        panic!("{user:?} got in");
+    };
+    assert_eq!(&*remaining_methods, &[MethodKind::KeyboardInteractive]);
+    let shown = ssh.authenticate_keyboard_interactive_start(user, None);
+    let shown = within("the reason", shown).await.unwrap();
+    let Interactive::InfoRequest {
+        instructions,
+        prompts,
+        ..
+    } = shown
+    else {
+        panic!("no reason: {shown:?}");
+    };
+    assert!(prompts.is_empty());
+    let end = ssh.authenticate_keyboard_interactive_respond(vec![]);
+    let end = within("the end", end).await.unwrap();
+    let Interactive::Failure {
+        remaining_methods, ..
+    } = end
+    else {
+        panic!("{user:?} got in: {end:?}");
+    };
+    assert!(remaining_methods.is_empty(), "nothing left to try");
+    instructions
 }
 
 /// Ask an open session who it runs as.
@@ -512,6 +559,84 @@ async fn a_reject_rule_for_a_user_wins_over_a_later_accept_rule() {
     assert_eq!(
         decide("10.9.0.5".parse().unwrap()).await,
         SshDecision::Deny(SshDenyReason::NoRuleMatched)
+    );
+}
+
+/// A refused client reads why, with Go's text (`ssh/tailssh/tailssh.go:408-434,471-508`), and one that
+/// gets in reads the message of its rule, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_why_it_is_refused_and_its_welcome() {
+    let fixture =
+        Fixture::start(json!({ "accept": true, "message": "Welcome.\nBe kind.\n" })).await;
+
+    let ssh = fixture.login("visitor").await;
+    let mut first = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    first.data(&b"?"[..]).await.unwrap();
+    let mut seen = Vec::new();
+    within("the welcome and the answer", async {
+        while seen.len() < 2 {
+            match first.wait().await.unwrap() {
+                ChannelMsg::ExtendedData { data, ext: 1 } => seen.push(data.to_vec()),
+                ChannelMsg::Data { data } => seen.push(data.to_vec()),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(seen, [&b"Welcome.\r\nBe kind.\r\n"[..], b"guest"]);
+    let mut second = within("a session", ssh.channel_open_session())
+        .await
+        .unwrap();
+    second.data(&b"?"[..]).await.unwrap();
+    within("the answer alone", async {
+        loop {
+            match second.wait().await.unwrap() {
+                ChannelMsg::Data { .. } => break,
+                ChannelMsg::ExtendedData { data, .. } => panic!("again: {data:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(
+        refused(&fixture, "bob").await,
+        "tailscale: tailnet policy does not permit you to SSH as user \"bob\"\n"
+    );
+    let not_me = json!({
+        "principals": [{ "userLogin": "other@example.com" }],
+        "sshUsers": { "*": "guest" },
+        "action": { "accept": true },
+    });
+    fixture.set_policy(vec![not_me]).await;
+    assert_eq!(
+        refused(&fixture, "visitor").await,
+        "tailscale: tailnet policy does not permit you to SSH to this node\n"
+    );
+    for (message, want) in [("not you", "not you"), ("", "tailscale: access denied")] {
+        let reject = json!({ "reject": true, "message": message });
+        fixture.set_policy(vec![rule("guest", reject)]).await;
+        assert_eq!(refused(&fixture, "visitor").await, want);
+    }
+}
+
+/// The shell server refuses a login whose local user does not exist. The client reads it at login, not
+/// as a session that closes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_login_needs_its_local_user() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let accept = json!({ "accept": true });
+    fixture
+        .set_policy(vec![rule("no-such-user-xyz", accept)])
+        .await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let mut serve = JoinSet::new();
+    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+    assert_eq!(
+        refused_by(fixture.connect_to(2222).await, "visitor").await,
+        "tailscale: failed to look up local user \"no-such-user-xyz\" \n"
     );
 }
 

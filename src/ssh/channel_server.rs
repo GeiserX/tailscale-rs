@@ -21,7 +21,7 @@ use ts_control::{SshAction, SshConnIdentity, SshPolicy, SshRequestedUser};
 
 use crate::{
     Device,
-    ssh::{SshAccept, SshDecision, TailnetServer, account},
+    ssh::{SshAccept, SshDecision, SshDenyReason, TailnetServer, account},
 };
 
 type Request = (ChannelId, ChannelEvent);
@@ -71,6 +71,11 @@ pub trait ChannelHandler: Sized {
     /// `sessionDuration` is refused for any handler that leaves this `false`, so a session never
     /// outlives its authorized cap.
     const ENFORCES_SESSION_DURATION: bool = false;
+
+    /// Whether a session runs as the local account that the policy names. A login is then refused,
+    /// with the reason, if this host does not have the account (Go `clientAuth`,
+    /// `ssh/tailssh/tailssh.go:488-508`). Leave it `false` in a handler that runs in-process.
+    const NEEDS_LOCAL_USER: bool = false;
 
     /// Construct a new per-channel handler.
     ///
@@ -128,6 +133,13 @@ pub trait ChannelHandler: Sized {
 /// cannot send an auth banner from inside a hold, so the server uses instructions
 /// with zero prompts. Holds without a message can complete with none authentication.
 ///
+/// # Messages
+///
+/// A refused client gets the reason in the same way, with Go's text. A client without
+/// keyboard-interactive (`ssh -o BatchMode=yes`, for example) is refused all the same, but sees no
+/// reason. The message of an accept action goes to the standard error of the connection's first
+/// session, where Go sends it as a banner before the login ends.
+///
 /// # Revocation
 ///
 /// The policy is asked again when it changes and when the rule that matched expires, for as long as
@@ -175,7 +187,9 @@ pub struct ChannelServer<H> {
     held: Option<tokio::sync::watch::Sender<bool>>,
     /// The login deadline. Dropped when the client has authenticated, which ends it.
     login: Option<tokio::sync::watch::Sender<Instant>>,
-    pending: Option<PendingCheck>,
+    pending: Option<Pending>,
+    /// The welcome that the first session shows.
+    welcome: String,
     _handler: PhantomSend<H>,
 }
 
@@ -511,11 +525,55 @@ impl InitialRecording {
         }
         final_accept.recorders = self.recorders.clone();
         final_accept.on_recording_failure = self.on_recording_failure.clone();
-        if let Some(orf) = &self.on_recording_failure
-            && !orf.reject_session_with_message.is_empty()
-        {
-            final_accept.recording_refusal_message = orf.reject_session_with_message.clone();
+    }
+}
+
+/// Why a login was refused.
+#[derive(Debug)]
+struct Refusal {
+    /// For the log of this node.
+    reason: String,
+    /// For the client. It says nothing about this node that the policy does not say already.
+    text: String,
+}
+
+impl Refusal {
+    /// Go `errBanner` (`ssh/tailssh/tailssh.go:419-434`).
+    fn new(text: &str, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            text: format!("tailscale: {text}\n"),
         }
+    }
+
+    /// Control did not decide a check.
+    fn no_next_action(reason: impl std::fmt::Display) -> Self {
+        let text = "failed to fetch next SSH action";
+        Self::new(text, format!("{text}: {reason}"))
+    }
+
+    /// The policy, or control's answer to a check, says no to a client that asks for `ssh_user`.
+    fn denied(reason: &SshDenyReason, ssh_user: &str) -> Self {
+        let text = match reason {
+            // Go `errDenied` (`ssh/tailssh/tailssh.go:404-417`) sends it as it is.
+            SshDenyReason::ExplicitReject { message } => {
+                let text = match message.as_str() {
+                    "" => "tailscale: access denied",
+                    message => message,
+                };
+                return Self {
+                    reason: format!("denied: {reason:?}"),
+                    text: text.to_owned(),
+                };
+            }
+            SshDenyReason::NoUserMapping => {
+                format!("tailnet policy does not permit you to SSH as user {ssh_user:?}")
+            }
+            SshDenyReason::NoRuleMatched => {
+                "tailnet policy does not permit you to SSH to this node".to_owned()
+            }
+        };
+        Self::new(&text, format!("denied: {reason:?}"))
     }
 }
 
@@ -532,7 +590,7 @@ async fn resolve_hold(
     fetcher: &dyn SshActionFetcher,
     login: Option<&tokio::sync::watch::Sender<Instant>>,
     client_gone: impl Future<Output = ()>,
-) -> Result<SshAccept, String> {
+) -> Result<SshAccept, Refusal> {
     tokio::pin!(client_gone);
     let mut hold = fetcher.open_hold();
     loop {
@@ -540,12 +598,12 @@ async fn resolve_hold(
             login.send_replace(Instant::now() + HOLD_LOGIN_GRACE);
         }
         let url = expand_delegate_url(&held.hold_and_delegate, vars);
-        let target =
-            delegate_target(&url).map_err(|e| format!("failed to fetch next SSH action: {e}"))?;
+        let target = delegate_target(&url).map_err(Refusal::no_next_action)?;
         let fetched = tokio::select! {
             biased;
             () = &mut client_gone => {
-                return Err("client disconnected while the connection was held".to_string());
+                let gone = "client disconnected while the connection was held";
+                return Err(Refusal::no_next_action(gone));
             }
             fetched = tokio::time::timeout(
                 DELEGATE_FETCH_TIMEOUT,
@@ -553,21 +611,21 @@ async fn resolve_hold(
             ) => fetched,
         };
         let action = fetched.map_err(|_| {
-            format!(
-                "failed to fetch next SSH action: no answer from control within {} minutes",
+            Refusal::no_next_action(format_args!(
+                "no answer from control within {} minutes",
                 DELEGATE_FETCH_TIMEOUT.as_secs() / 60
-            )
+            ))
         })?;
         match held.after_delegate(&action) {
             SshDecision::Accept(next) if next.hold_and_delegate.is_empty() => {
                 return Ok(next);
             }
-            SshDecision::Accept(next) if !next.recording_refusal_message.is_empty() => {
+            SshDecision::Accept(next) if !next.message.is_empty() => {
                 return Ok(next);
             }
             SshDecision::Accept(next) => held = next,
             SshDecision::Deny(reason) => {
-                return Err(format!("control denied the connection: {reason:?}"));
+                return Err(Refusal::denied(&reason, &vars.ssh_user));
             }
         }
     }
@@ -576,48 +634,63 @@ async fn resolve_hold(
 // russh 0.65 sends its one-shot banner before it knows the user, and
 // only keyboard-interactive can send instructions during authentication.
 // Ask for no input. The empty reply only resumes polling, never admits a user.
-fn check_instructions(message: String) -> Auth {
+fn instructions(message: &str) -> Auth {
     Auth::Partial {
         name: "".into(),
-        instructions: message.into(),
+        instructions: message.to_owned().into(),
         prompts: Vec::new().into(),
     }
 }
 
-struct PendingCheck {
-    context: ChannelContext,
-    initial_action: SshAccept,
-    awaiting_reply: bool,
+/// Refuse the request, and name the methods that can go on.
+fn go_on_with(methods: &[russh::MethodKind]) -> Auth {
+    Auth::Reject {
+        proceed_with_methods: Some(methods.into()),
+        partial_success: false,
+    }
 }
 
-impl PendingCheck {
+/// A text that the client has to see before the login goes on or ends.
+struct Pending {
+    /// The username as the client sent it.
+    user: String,
+    /// The text is out. The client answers with nothing, which only says that it has it.
+    awaiting_reply: bool,
+    then: Then,
+}
+
+/// What follows the text of a [`Pending`].
+enum Then {
+    /// Ask control. The text is the message of the held action.
+    Check {
+        context: Box<ChannelContext>,
+        initial_action: Box<SshAccept>,
+    },
+    /// Refuse the login. The text says why.
+    Refuse { text: String },
+}
+
+impl Pending {
     fn matches(&self, user: &str, reply: bool) -> bool {
-        self.context.ssh_user == user && self.awaiting_reply == reply
+        self.user == user && self.awaiting_reply == reply
     }
 
-    fn offer(
-        context: ChannelContext,
-        initial_action: SshAccept,
-        interactive: bool,
-    ) -> (Self, Auth) {
+    /// Show the text, or ask the client for the one method that can show it.
+    fn offer(user: &str, then: Then, interactive: bool) -> (Self, Auth) {
         let auth = if interactive {
-            check_instructions(context.accept.recording_refusal_message.clone())
+            instructions(match &then {
+                Then::Check { context, .. } => &context.accept.message,
+                Then::Refuse { text } => text,
+            })
         } else {
-            let mut methods = russh::MethodSet::empty();
-            methods.push(russh::MethodKind::KeyboardInteractive);
-            Auth::Reject {
-                proceed_with_methods: Some(methods),
-                partial_success: false,
-            }
+            go_on_with(&[russh::MethodKind::KeyboardInteractive])
         };
-        (
-            Self {
-                context,
-                initial_action,
-                awaiting_reply: interactive,
-            },
-            auth,
-        )
+        let pending = Self {
+            user: user.to_owned(),
+            awaiting_reply: interactive,
+            then,
+        };
+        (pending, auth)
     }
 }
 
@@ -939,9 +1012,8 @@ impl Revoker {
 /// admitted here and the recorder is dialed by the handler, which then applies Go's
 /// `onRecordingFailure` semantics (fail-open unless `rejectSessionWithMessage` is set).
 ///
-/// The message is the policy's
-/// [`recording_refusal_message`][crate::ssh::SshAccept::recording_refusal_message] when non-empty,
-/// else [`DEFAULT_UNSUPPORTED_REFUSAL`].
+/// The message is the policy's `onRecordingFailure.rejectSessionWithMessage` when it has one, else
+/// [`DEFAULT_UNSUPPORTED_REFUSAL`].
 fn unsupported_action_refusal(
     accept: &SshAccept,
     handler_records: bool,
@@ -955,11 +1027,11 @@ fn unsupported_action_refusal(
     if !unsupported {
         return None;
     }
-    if accept.recording_refusal_message.is_empty() {
-        Some(DEFAULT_UNSUPPORTED_REFUSAL.to_string())
-    } else {
-        Some(accept.recording_refusal_message.clone())
-    }
+    let failure = accept.on_recording_failure.as_ref();
+    let message = failure
+        .map(|f| f.reject_session_with_message.as_str())
+        .filter(|message| !message.is_empty());
+    Some(message.unwrap_or(DEFAULT_UNSUPPORTED_REFUSAL).to_owned())
 }
 
 #[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
@@ -1174,6 +1246,7 @@ impl<H> TailnetServer for ChannelServer<H> {
             held: None,
             login: None,
             pending: None,
+            welcome: String::new(),
             _handler: PhantomSend(PhantomData),
         }
     }
@@ -1213,30 +1286,38 @@ pub enum ChannelEvent {
 }
 
 impl<H: ChannelHandler> ChannelServer<H> {
-    fn offer_check(
-        &mut self,
-        ctx: ChannelContext,
-        initial_action: SshAccept,
-        interactive: bool,
-    ) -> Auth {
-        let (pending, auth) = PendingCheck::offer(ctx, initial_action, interactive);
+    /// Show the client a text by keyboard-interactive, now if this request is that already.
+    fn offer(&mut self, user: &str, then: Then, interactive: bool) -> Auth {
+        let (pending, auth) = Pending::offer(user, then, interactive);
         self.pending = Some(pending);
         auth
+    }
+
+    /// Refuse a login, and tell the client why.
+    fn refuse(&mut self, user: &str, refusal: Refusal, interactive: bool) -> Auth {
+        let Refusal { reason, text } = refusal;
+        tracing::warn!(remote = %self.remote, %reason, "ssh: refusing the login");
+        self.offer(user, Then::Refuse { text }, interactive)
     }
 
     async fn poll_check(
         &self,
         ctx: &ChannelContext,
         held: &tokio::sync::watch::Sender<bool>,
-    ) -> Result<SshAccept, String> {
-        let fetcher = self.delegate.as_deref().ok_or("missing control fetcher")?;
-        let src = ctx.src_node.as_ref().ok_or("missing source node")?;
+    ) -> Result<SshAccept, Refusal> {
+        let missing = |what: &str| Refusal::no_next_action(format_args!("missing {what}"));
+        let fetcher = self.delegate.as_deref();
+        let fetcher = fetcher.ok_or_else(|| missing("control fetcher"))?;
+        let src = ctx.src_node.as_ref();
+        let src = src.ok_or_else(|| missing("source node"))?;
         let me = tokio::select! {
             biased;
-            () = held.closed() => return Err("client disconnected before the check".to_owned()),
-            node = self.dev.self_node() => node.map_err(|e| e.to_string())?,
+            () = held.closed() => {
+                return Err(Refusal::no_next_action("client disconnected before the check"));
+            }
+            node = self.dev.self_node() => node.map_err(Refusal::no_next_action)?,
         };
-        let local = self.local.ok_or("missing local SSH endpoint")?;
+        let local = self.local.ok_or_else(|| missing("local SSH endpoint"))?;
         let vars = DelegateUrlVars {
             src_node_ip: ctx.remote.ip(),
             src_node_id: src.id,
@@ -1270,8 +1351,63 @@ impl<H: ChannelHandler> ChannelServer<H> {
         }
     }
 
+    /// Judge a login as `user`, whatever method it uses (Go `clientAuth`,
+    /// `ssh/tailssh/tailssh.go:446-555`).
+    async fn log_in(&mut self, user: &str) -> std::io::Result<Auth> {
+        self.pending = None;
+        let judged = match self.dev.ssh_decision(self.remote, user, None).await {
+            Ok(judged) => judged,
+            Err(error) => {
+                let refusal = Refusal::new(
+                    "failed to evaluate tailnet policy",
+                    format!("lookup: {error}"),
+                );
+                return Ok(self.refuse(user, refusal, false));
+            }
+        };
+        if judged.src_node.is_none() {
+            let refusal = Refusal::new("failed to get connection info", "unknown source node");
+            return Ok(self.refuse(user, refusal, false));
+        }
+        self.rule_end = judged.rule_end;
+        self.may_run_as_itself = judged.may_run_as_itself;
+        let accept = match judged.decision {
+            SshDecision::Accept(accept) => accept,
+            SshDecision::Deny(reason) => {
+                return Ok(self.refuse(user, Refusal::denied(&reason, user), false));
+            }
+        };
+        if H::NEEDS_LOCAL_USER
+            && let Err(error) = account::resolve(&accept.local_user).await
+        {
+            // The same text for every cause, so it does not tell which users exist.
+            let text = format!("failed to look up local user {:?} ", accept.local_user);
+            return Ok(self.refuse(user, Refusal::new(&text, error.to_string()), false));
+        }
+        let initial_action = accept.clone();
+        let ctx = ChannelContext {
+            accept,
+            ssh_user: user.to_owned(),
+            remote: self.remote,
+            src_node: judged.src_node,
+            src_login: judged.src_login,
+            conn_id: self.conn_id.clone(),
+        };
+        if !ctx.accept.hold_and_delegate.is_empty() && !ctx.accept.message.is_empty() {
+            let check = Then::Check {
+                context: Box::new(ctx),
+                initial_action: Box::new(initial_action),
+            };
+            return Ok(self.offer(user, check, false));
+        }
+        self.finish_auth(user, ctx, initial_action, false).await
+    }
+
+    /// Follow the action of `ctx` to its end. `user` is the username as the client sent it, and
+    /// `interactive` says that the request is keyboard-interactive.
     async fn finish_auth(
         &mut self,
+        user: &str,
         mut ctx: ChannelContext,
         initial_action: SshAccept,
         interactive: bool,
@@ -1279,7 +1415,8 @@ impl<H: ChannelHandler> ChannelServer<H> {
         let was_held = !ctx.accept.hold_and_delegate.is_empty();
         if was_held {
             let Some(held) = &self.held else {
-                return Ok(Auth::reject());
+                let refusal = Refusal::no_next_action("missing transport");
+                return Ok(self.refuse(user, refusal, interactive));
             };
             held.send_replace(true);
             let result = self.poll_check(&ctx, held).await;
@@ -1290,13 +1427,14 @@ impl<H: ChannelHandler> ChannelServer<H> {
             }
             match result {
                 Ok(next) => ctx.accept = next,
-                Err(reason) => {
-                    tracing::warn!(%reason, "ssh: check rule refused the connection");
-                    return Ok(Auth::reject());
-                }
+                Err(refusal) => return Ok(self.refuse(user, refusal, interactive)),
             }
             if !ctx.accept.hold_and_delegate.is_empty() {
-                return Ok(self.offer_check(ctx, initial_action, interactive));
+                let check = Then::Check {
+                    context: Box::new(ctx),
+                    initial_action: Box::new(initial_action),
+                };
+                return Ok(self.offer(user, check, interactive));
             }
         }
         // Control's final action as sent (Go `conn.finalAction`); rechecks compare against it.
@@ -1313,8 +1451,9 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 .recheck_policy(&initial_action, &final_action, &ctx.ssh_user)
                 .await
         {
-            tracing::warn!(%reason, "ssh: policy changed during held check; refusing");
-            return Ok(Auth::reject());
+            let reason = format!("policy changed during held check: {reason}");
+            let refusal = Refusal::new("access revoked", reason);
+            return Ok(self.refuse(user, refusal, interactive));
         }
         // Gate the final action, including any recording obligation or duration cap inherited or
         // added by control.
@@ -1323,10 +1462,12 @@ impl<H: ChannelHandler> ChannelServer<H> {
             H::RECORDS_SESSION,
             H::ENFORCES_SESSION_DURATION,
         ) {
-            tracing::warn!(%message, "ssh: policy requires an unsupported capability");
-            return Ok(Auth::reject());
+            let reason = "the policy requires an unsupported capability";
+            let refusal = Refusal::new(&message, reason);
+            return Ok(self.refuse(user, refusal, interactive));
         }
         tracing::debug!(local_user = %ctx.accept.local_user, "ssh: policy accepted connection");
+        self.welcome = ctx.accept.message.clone();
         self.initial_action = Some(initial_action);
         self.final_action = Some(final_action);
         self.accepted = Some(ctx);
@@ -1344,38 +1485,7 @@ where
 
     #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        self.pending = None;
-        let judged = match self.dev.ssh_decision(self.remote, user, None).await {
-            Ok(judged) => judged,
-            Err(error) => {
-                tracing::error!(%error, "ssh: authorization failed; rejecting");
-                return Ok(Auth::reject());
-            }
-        };
-        self.rule_end = judged.rule_end;
-        self.may_run_as_itself = judged.may_run_as_itself;
-        let accept = match judged.decision {
-            SshDecision::Accept(accept) => accept,
-            SshDecision::Deny(reason) => {
-                tracing::warn!(?reason, "ssh: policy denied connection");
-                return Ok(Auth::reject());
-            }
-        };
-        let initial_action = accept.clone();
-        let ctx = ChannelContext {
-            accept,
-            ssh_user: user.to_string(),
-            remote: self.remote,
-            src_node: judged.src_node,
-            src_login: judged.src_login,
-            conn_id: self.conn_id.clone(),
-        };
-        if !ctx.accept.hold_and_delegate.is_empty()
-            && !ctx.accept.recording_refusal_message.is_empty()
-        {
-            return Ok(self.offer_check(ctx, initial_action, false));
-        }
-        Ok(self.finish_auth(ctx, initial_action, false).await?)
+        Ok(self.log_in(user).await?)
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -1384,21 +1494,28 @@ where
         _submethods: &str,
         response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
-        let Some(check) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             return Ok(Auth::reject());
         };
-        if !check.matches(user, response.is_some()) {
+        if !pending.matches(user, response.is_some()) {
             return Ok(Auth::reject());
         }
-        if let Some(mut answers) = response {
-            if answers.next().is_some() {
-                return Ok(Auth::reject());
-            }
-            return Ok(self
-                .finish_auth(check.context, check.initial_action, true)
-                .await?);
+        let Some(mut answers) = response else {
+            return Ok(self.offer(user, pending.then, true));
+        };
+        if answers.next().is_some() {
+            return Ok(Auth::reject());
         }
-        Ok(self.offer_check(check.context, check.initial_action, true))
+        match pending.then {
+            Then::Check {
+                context,
+                initial_action,
+            } => Ok(self
+                .finish_auth(user, *context, *initial_action, true)
+                .await?),
+            // No method is left, so the client gives up.
+            Then::Refuse { .. } => Ok(go_on_with(&[])),
+        }
     }
 
     /// Watch the grant for as long as the connection is open.
@@ -1526,9 +1643,18 @@ where
         }
         let mut joinset = JoinSet::new();
 
+        // `accept()` is what confirms the channel. No `channel_success` here: until the accept is
+        // processed the channel is still inside the pending open (held by `reply`), never in the
+        // session's channel map, so a pre-accept `channel_success` is a silent no-op — and would
+        // hit its `assert!(channel.confirmed)` if russh ever registered the channel earlier.
+        //
+        // It goes first, so nothing that the session writes can overtake it.
+        reply.accept().await;
+
         let (channel_id, session_handle) = (channel.id(), session.handle());
         let close_handle = session_handle.clone();
         let dev = self.dev.clone();
+        let welcome = std::mem::take(&mut self.welcome);
 
         joinset.spawn(async move {
             let rt = tokio::runtime::Handle::current();
@@ -1537,6 +1663,11 @@ where
                 rx,
                 shutdown_rx,
                 async move {
+                    if !welcome.is_empty() {
+                        let text = welcome.replace("\r\n", "\n").replace('\n', "\r\n");
+                        // A failure means that the client is gone, which ends the session anyway.
+                        drop(session_handle.extended_data(channel_id, STDERR, text).await);
+                    }
                     H::new(rt, channel_id, session_handle, dev, &ctx)
                         .await
                         .map(HandlerAdapter)
@@ -1559,12 +1690,6 @@ where
                 joinset,
             },
         );
-
-        // `accept()` is what confirms the channel. No `channel_success` here: until the accept is
-        // processed the channel is still inside the pending open (held by `reply`), never in the
-        // session's channel map, so a pre-accept `channel_success` is a silent no-op — and would
-        // hit its `assert!(channel.confirmed)` if russh ever registered the channel earlier.
-        reply.accept().await;
 
         Ok(())
     }
@@ -1841,7 +1966,9 @@ pub(crate) mod tests {
         fetcher: &dyn SshActionFetcher,
         client_gone: impl Future<Output = ()>,
     ) -> Result<SshAccept, String> {
-        let mut next = super::resolve_hold(held, vars, fetcher, None, client_gone).await?;
+        let mut next = super::resolve_hold(held, vars, fetcher, None, client_gone)
+            .await
+            .map_err(|refusal| refusal.reason)?;
         if next.hold_and_delegate.is_empty() {
             initial.apply_to(&mut next);
         }
@@ -1933,7 +2060,7 @@ pub(crate) mod tests {
             ..ctx.clone()
         };
         {
-            let waiting = server.finish_auth(check, held(FIRST), false);
+            let waiting = server.finish_auth("alice", check, held(FIRST), false);
             tokio::pin!(waiting);
             let polled = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
             assert!(polled.is_err(), "it waits");
@@ -1943,7 +2070,10 @@ pub(crate) mod tests {
         assert_eq!(*deadline.borrow(), start);
         assert!(deadline.has_changed().is_ok(), "the deadline still counts");
 
-        let auth = server.finish_auth(ctx, accept, false).await.unwrap();
+        let auth = server
+            .finish_auth("alice", ctx, accept, false)
+            .await
+            .unwrap();
         assert!(matches!(auth, Auth::Accept));
         assert!(deadline.has_changed().is_err(), "the sender is gone");
     }
@@ -1952,7 +2082,7 @@ pub(crate) mod tests {
     fn held(url: &str) -> SshAccept {
         SshAccept {
             hold_and_delegate: url.to_string(),
-            recording_refusal_message: "visit the check URL".to_string(),
+            message: "visit the check URL".to_string(),
             local_user: "ubuntu".to_string(),
             ..accept(&[], "", "")
         }
@@ -2036,7 +2166,7 @@ pub(crate) mod tests {
             instructions,
             prompts,
             ..
-        } = super::check_instructions(message.to_owned())
+        } = super::instructions(message)
         else {
             panic!("missing instructions")
         };
@@ -2044,20 +2174,16 @@ pub(crate) mod tests {
         assert!(prompts.is_empty());
     }
 
+    /// A text goes to the user it is for, first as an offer of keyboard-interactive, then as
+    /// instructions.
     #[test]
-    fn check_is_bound_to_the_authorized_user_and_expected_round() {
-        use super::{Auth, ChannelContext, PendingCheck};
+    fn a_pending_text_is_bound_to_its_user_and_round() {
+        use super::{Auth, Pending, Then};
 
-        let ctx = ChannelContext {
-            accept: held(FIRST),
-            ssh_user: "alice".to_owned(),
-            remote: "192.0.2.1:1234".parse().unwrap(),
-            src_node: None,
-            src_login: String::new(),
-            conn_id: String::new(),
+        let refuse = || Then::Refuse {
+            text: "no".to_owned(),
         };
-        let initial = ctx.accept.clone();
-        let (check, auth) = PendingCheck::offer(ctx, initial, false);
+        let (pending, auth) = Pending::offer("alice", refuse(), false);
         let Auth::Reject {
             proceed_with_methods: Some(methods),
             partial_success: false,
@@ -2066,14 +2192,57 @@ pub(crate) mod tests {
             panic!("none must offer keyboard-interactive");
         };
         assert_eq!(&*methods, &[russh::MethodKind::KeyboardInteractive]);
-        assert!(check.matches("alice", false));
-        assert!(!check.matches("bob", false));
-        assert!(!check.matches("alice", true));
-        let (check, auth) = PendingCheck::offer(check.context, check.initial_action, true);
-        assert!(matches!(auth, Auth::Partial { .. }));
-        assert!(check.matches("alice", true));
-        assert!(!check.matches("bob", true));
-        assert!(!check.matches("alice", false));
+        assert!(pending.matches("alice", false));
+        assert!(!pending.matches("bob", false));
+        assert!(!pending.matches("alice", true));
+        let (pending, auth) = Pending::offer("alice", refuse(), true);
+        let Auth::Partial { instructions, .. } = auth else {
+            panic!("no text");
+        };
+        assert_eq!(instructions, "no");
+        assert!(pending.matches("alice", true));
+        assert!(!pending.matches("bob", true));
+        assert!(!pending.matches("alice", false));
+    }
+
+    /// What a refused client reads (Go `ssh/tailssh/tailssh.go:408-434,476-486,526,551`).
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_has_the_text_of_go() {
+        use super::Refusal;
+        use crate::ssh::SshDenyReason;
+
+        let explicit = |message: &str| SshDenyReason::ExplicitReject {
+            message: message.to_owned(),
+        };
+        for (reason, want) in [
+            (
+                SshDenyReason::NoUserMapping,
+                "tailscale: tailnet policy does not permit you to SSH as user \"bob\"\n",
+            ),
+            (
+                SshDenyReason::NoRuleMatched,
+                "tailscale: tailnet policy does not permit you to SSH to this node\n",
+            ),
+            (explicit(""), "tailscale: access denied"),
+            (explicit("not you"), "not you"),
+        ] {
+            assert_eq!(Refusal::denied(&reason, "bob").text, want);
+        }
+
+        for (answer, want) in [
+            (Some(r#"{"reject":true}"#), "tailscale: access denied"),
+            (Some(r#"{"reject":true,"message":"ask us"}"#), "ask us"),
+            (
+                Some("{}"),
+                "tailscale: reached Action that had neither Accept, Reject, nor HoldAndDelegate\n",
+            ),
+            (None, "tailscale: failed to fetch next SSH action\n"),
+        ] {
+            let control = FakeControl::new(answer.map(ok).into_iter().collect());
+            let gone = std::future::pending();
+            let refusal = super::resolve_hold(held(FIRST), &vars(), &control, None, gone).await;
+            assert_eq!(refusal.expect_err("refused").text, want);
+        }
     }
 
     /// Control approves: the hold ends in an accept built from the delegated action, and the
@@ -2147,7 +2316,7 @@ pub(crate) mod tests {
         let next = resolve_hold(held(FIRST), &vars(), &control, std::future::pending())
             .await
             .expect("second hold has instructions");
-        assert_eq!(next.recording_refusal_message, "still waiting");
+        assert_eq!(next.message, "still waiting");
         assert_eq!(control.targets(), [FIRST_TARGET]);
         let got = resolve_hold(next, &vars(), &control, std::future::pending())
             .await
@@ -2407,9 +2576,14 @@ pub(crate) mod tests {
             allow_local_port_forwarding: false,
             allow_remote_port_forwarding: false,
             recorders: recorders.iter().map(|r| r.parse().unwrap()).collect(),
-            on_recording_failure: None,
+            on_recording_failure: (!refusal_message.is_empty()).then(|| {
+                ts_control::SshRecorderFailureAction {
+                    reject_session_with_message: refusal_message.to_string(),
+                    ..Default::default()
+                }
+            }),
             hold_and_delegate: hold_and_delegate.to_string(),
-            recording_refusal_message: refusal_message.to_string(),
+            message: String::new(),
         }
     }
 
@@ -2531,11 +2705,11 @@ pub(crate) mod tests {
         )
         .await
         .expect("second hold with instructions");
-        assert_eq!(round2.recording_refusal_message, "approve again");
+        assert_eq!(round2.message, "approve again");
         assert!(round2.recorders.is_empty());
 
-        // PendingCheck preserves initial_action (and thus its recording config) across the
-        // keyboard-interactive exchange.
+        // The initial action (and thus its recording config) goes through the keyboard-interactive
+        // exchange.
         let ctx = super::ChannelContext {
             accept: round2,
             ssh_user: "alice".to_owned(),
@@ -2544,13 +2718,24 @@ pub(crate) mod tests {
             src_login: String::new(),
             conn_id: String::new(),
         };
-        let (pending, _) = super::PendingCheck::offer(ctx, initial_hold, true);
+        let check = super::Then::Check {
+            context: Box::new(ctx),
+            initial_action: Box::new(initial_hold),
+        };
+        let (pending, _) = super::Pending::offer("alice", check, true);
+        let super::Then::Check {
+            context,
+            initial_action,
+        } = pending.then
+        else {
+            unreachable!()
+        };
 
         // Round 2 follows the message-free third hold to the final accept and restores action0's
         // recording config.
-        let round2_initial_recording = InitialRecording::from_accept(&pending.initial_action);
+        let round2_initial_recording = InitialRecording::from_accept(&initial_action);
         let final_accept = resolve_hold_with_initial(
-            pending.context.accept,
+            context.accept,
             &round2_initial_recording,
             &vars(),
             &control,
