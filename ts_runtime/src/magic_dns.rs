@@ -8,14 +8,17 @@
 //! split-DNS and recursive resolution:
 //!
 //! - Non-PTR queries below `.onion` get a local NXDOMAIN before any record or route lookup.
-//! - **Split DNS** ([`DnsConfig::routes`]): the longest matching suffix route forwards the query
-//!   to one of that route's upstream resolvers. A route with an **empty** upstream list is a
-//!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
-//!   us that means fail-closed unless an overlay/extra record matched first).
+//! - **Local zones** ([`authoritative_zone_for`]): this node's own MagicDNS suffix (unless replaced
+//!   by an exact control split-DNS route), negative split-DNS routes (empty upstream list),
+//!   uncovered extra records, and tailnet reverse zones are answered locally before split-DNS
+//!   routes are consulted (Go `resolveLocal`, `tsdns.go:803`). Unknown names under them get
+//!   `NXDOMAIN` with the zone's `SOA`.
+//! - **Split DNS** ([`DnsConfig::routes`]): for names outside every local zone, the longest
+//!   matching suffix route forwards the query to one of that route's upstream resolvers.
 //! - **Recursive** ([`default_resolvers`]): names matching no route are forwarded to the active
 //!   exit node's DoH proxy, else the global resolvers ([`DnsConfig::resolvers`]), else, only with an
 //!   exit node selected, the fallback resolvers ([`DnsConfig::fallback_resolvers`]).
-//! - **Fail closed**: if no route and no resolver is configured, an unknown name is `NXDOMAIN`.
+//! - **Fail closed**: if no route and no resolver is configured, an unknown name gets `SERVFAIL`.
 //! - **A refusing upstream does not end a forward**: a `REFUSED` or `SERVFAIL` from one upstream is
 //!   a *soft* error — the next upstream on the route (or in the fallback list) is tried. A refusal
 //!   is relayed to the client only when every upstream refused; a mix of failures is a SERVFAIL
@@ -23,12 +26,13 @@
 //!
 //! Anti-leak / IPv6-off posture: upstream forwarding — UDP for the query, TCP for the hop raced
 //! against it — goes only through an [`OverlayDialer`], so never over the network of the host. An
-//! IPv6 upstream follows [`DnsView::enable_ipv6`]. AAAA handling is gated on [`DnsView::tailnet_ipv6`] (default
-//! off): with the gate OFF an AAAA query for a tailnet/overlay/self name returns NoError with an
-//! empty answer (NODATA) rather than the overlay v6 address — answering a v6 the IPv4-only client
-//! can't route would only create dead connections and a fingerprint. With the gate ON, AAAA is
-//! answered from overlay data (the v6 overlay addr), as historically. AAAA for tailnet names is
-//! never forwarded to a recursive upstream regardless of the gate.
+//! IPv6 upstream follows [`DnsView::enable_ipv6`]. AAAA handling for overlay peer/self/extra
+//! records is gated on [`DnsView::tailnet_ipv6`] (default off): with the gate OFF an AAAA query
+//! for a peer/self/extra record returns NoError with an empty answer (NODATA) rather than the
+//! overlay v6 address — answering a v6 the IPv4-only client can't route would only create dead
+//! connections and a fingerprint. With the gate ON, AAAA is answered from overlay data (the v6
+//! overlay addr), as historically. AAAA for names in a local zone is never forwarded to a
+//! recursive upstream regardless of the gate.
 //!
 //! - The node does not accept the tailnet DNS config ([`DnsView::accept_dns`] is `false`, i.e.
 //!   `--accept-dns` / `CorpDNS` off) => `REFUSED` for every query (the responder serves nothing,
@@ -36,19 +40,20 @@
 //! - MagicDNS disabled (`magic_dns == false`) => extra records, split-DNS routes, resolvers and the
 //!   full names of nodes still work, but the tailnet's zones are not ours.
 //! - A qtype/class we don't serve authoritatively (anything but IN-class A/AAAA/PTR — TXT, SRV, MX,
-//!   HTTPS/SVCB, a CHAOS-class query, …) => NODATA (empty NOERROR) for a tailnet-authoritative name,
-//!   forwarded verbatim to upstream for an off-tailnet name — exactly like Go's resolver, NOT
-//!   `REFUSED` (a stub reads REFUSED as "won't serve me" and abandons the resolver). An unknown name
-//!   in the reverse zones of the tailnet's IPv4 and IPv6 ranges is NXDOMAIN for every qtype (never
-//!   forwarded — anti-leak).
+//!   HTTPS/SVCB, a CHAOS-class query, …) => NODATA (empty NOERROR) for a known local name (or
+//!   `NOTIMP` for `NS`/`SOA`/`HINFO`/`AXFR`), `NXDOMAIN` (with SOA) for an unknown name inside a
+//!   local zone, and forwarded verbatim to upstream for an off-tailnet name — exactly like Go's
+//!   resolver, NOT `REFUSED` (a stub reads REFUSED as "won't serve me" and abandons the resolver).
+//!   An unknown name in the reverse zones of the tailnet's IPv4 and IPv6 ranges is NXDOMAIN for
+//!   every qtype (never forwarded — anti-leak).
 //! - A **negative** answer this node is authoritative for — an NXDOMAIN for a name inside a zone we
-//!   serve (a tailnet search domain, a negative split-DNS route, or a tailnet reverse zone), or a
-//!   NODATA for such a name — carries that zone's `SOA` in the authority section, advertising a
-//!   10-second negative-caching bound (RFC 2308). Without one, macOS `mDNSResponder` keeps an
-//!   SOA-less negative answer on its own schedule, so a name queried shortly *before* a node was
-//!   renamed to it stays unresolvable until something flushes the cache. Positive answers carry a
-//!   5-second TTL for the same reason in the other direction. `SERVFAIL` and `REFUSED` claim no zone and carry
-//!   no SOA.
+//!   serve (this node's own MagicDNS suffix, a negative split-DNS route, an uncovered extra record,
+//!   or a tailnet reverse zone), or a NODATA for such a name — carries that zone's `SOA` in the
+//!   authority section, advertising a 10-second negative-caching bound (RFC 2308). Without one,
+//!   macOS `mDNSResponder` keeps an SOA-less negative answer on its own schedule, so a name queried
+//!   shortly *before* a node was renamed to it stays unresolvable until something flushes the cache.
+//!   Positive answers carry a 5-second TTL for the same reason in the other direction. `SERVFAIL`
+//!   and `REFUSED` claim no zone and carry no SOA.
 //! - Malformed query => dropped (no response).
 //! - A reply larger than the UDP payload size the query advertised — its EDNS(0) OPT record, or 512
 //!   bytes when it carried none or carried one this node will not act on (RFC 1035) — comes back
@@ -336,6 +341,22 @@ impl DnsView {
         (self.live_exit_node.as_ref()).is_none_or(|rx| *rx.borrow() == self.exit_selector)
     }
 
+    /// This node's own MagicDNS zone suffix when MagicDNS is enabled and a self node with a
+    /// tailnet is known (Go v1.106.8 `ipn/ipnlocal/node_backend.go:1644-1647`,
+    /// `ipn/ipnlocal/local.go:6997-7019` `magicDNSRootDomains`).
+    ///
+    /// Only this node's own tailnet suffix is a local zone; custom search domains in
+    /// [`DnsConfig::search_domains`] belong to the OS search list only. Without a self node there
+    /// is no local zone.
+    fn magic_dns_zone(&self) -> Option<String> {
+        if !self.cfg.magic_dns {
+            return None;
+        }
+        let tailnet = self.self_node.as_ref()?.tailnet.as_deref()?;
+        let trimmed = tailnet.trim_end_matches('.');
+        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    }
+
     /// Find the node (peer or self) that answers to `name`, case/dot-insensitively. With MagicDNS
     /// off only its full name counts (Go v1.106.0 `ipn/ipnlocal`, `nodeByFQDNLocked`).
     fn node_by_name(&self, name: &str) -> Option<Node> {
@@ -369,8 +390,9 @@ impl DnsView {
     ///
     /// Two bounds keep the walk from becoming a wildcard:
     ///
-    /// - It stops at a **tailnet search domain**. `user.ts.net` is the zone apex, not a host under
-    ///   it, so the walk never climbs past it into names this node is not authoritative for.
+    /// - It stops at this node's **MagicDNS zone** ([`DnsView::magic_dns_zone`]). `user.ts.net` is
+    ///   the zone apex, not a host under it, so the walk never climbs past it into names this node
+    ///   is not authoritative for.
     /// - A candidate parent must be **fully qualified** (at least two labels) and is matched
     ///   *exactly*, with no search-domain qualification. Unlike [`DnsView::local_addrs`]'s exact
     ///   lookup, the walk must not expand a short name against the search list: the peer-name index
@@ -380,6 +402,7 @@ impl DnsView {
     ///   A stub resolver qualifies a short name against the search list before asking, so the
     ///   fully-qualified form is what arrives here anyway.
     fn subdomain_host_for(&self, canon: &str) -> Option<Node> {
+        let magic_zone = self.magic_dns_zone();
         let mut parent = canon;
         while let Some((_, rest)) = parent.split_once('.') {
             parent = rest;
@@ -388,7 +411,7 @@ impl DnsView {
                 return None;
             }
             // The tailnet zone apex itself: stop rather than climb out of the zone we serve.
-            if self.cfg.search_domains.iter().any(|zone| zone == parent) {
+            if magic_zone.as_deref() == Some(parent) {
                 return None;
             }
             if let Some(node) = self.node_by_name(parent)
@@ -546,6 +569,12 @@ impl DnsView {
     /// NXDOMAIN). With no route match, the [`default_resolvers`] resolve recursively; without any we
     /// stay fail-closed ([`Upstreams::None`] => SERVFAIL).
     fn route_for(&self, name: &str) -> Upstreams<'_> {
+        // Go v1.106.8 net/dns/resolver/tsdns.go:803-809: resolveLocal checks every local domain
+        // (MagicDNS suffix unless replaced by an exact route, negative split-DNS routes, uncovered
+        // extra records, and tailnet reverse zones) BEFORE the forwarder sees the name.
+        if authoritative_zone_for(self, name).is_some() {
+            return Upstreams::Block;
+        }
         // Go v1.106.0 ipn/ipnlocal/node_backend.go:1468-1486, 1685: when an exit node proxies DNS,
         // filter split-DNS routes BEFORE longest-suffix selection. Negative routes (empty lists)
         // are always kept; non-empty routes keep only `use_with_exit_node` resolvers and are
@@ -728,21 +757,6 @@ fn suffix_matches(name: &str, suffix: &str) -> bool {
             && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
 }
 
-/// Returns `true` if `name` falls under one of the tailnet search domains. Such names are
-/// authoritative MagicDNS names and are NEVER forwarded to an upstream resolver — anti-leak: a
-/// tailnet name (and the fact that it was queried) must not escape to a third-party resolver.
-///
-/// With MagicDNS off there are none: a search domain can then belong to a split-DNS route or to a
-/// public zone (Go v1.106.0 `ipn/ipnlocal/node_backend.go:1603-1615`).
-fn is_tailnet_name(view: &DnsView, name: &str) -> bool {
-    view.cfg.magic_dns
-        && view
-            .cfg
-            .search_domains
-            .iter()
-            .any(|suffix| suffix_matches(name, suffix))
-}
-
 /// The reverse zone of the tailnet IPv6 range `fd7a:115c:a1e0::/48`, which Go answers itself
 /// (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
 const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
@@ -812,8 +826,8 @@ fn tailnet_reverse_zone(canon: &str) -> Option<String> {
 /// Go's `localDomains` is exactly the set of control-pushed routes with **no** resolvers
 /// (`net/dns/manager.go` `compileConfig`), so the equivalent set here is the union of:
 ///
-/// - the tailnet search domains — what [`is_tailnet_name`] tests, and the zone a tailnet-suffix
-///   NXDOMAIN belongs to;
+/// - this node's own MagicDNS zone ([`DnsView::magic_dns_zone`]), unless a control-sent split-DNS
+///   route for that exact suffix replaces it (Go `ipn/ipnlocal/node_backend.go:1644-1681`);
 /// - the negative split-DNS routes (a route with an empty upstream list), the literal shape of
 ///   Go's `localDomains`;
 /// - the extra records that neither of these nor another route covers, each a zone of its own (Go
@@ -829,12 +843,15 @@ fn authoritative_zone_for(view: &DnsView, canon: &str) -> Option<String> {
     }
 
     let routes = &view.cfg.routes;
+    let magic_zone = view.magic_dns_zone().filter(|zone| {
+        !routes
+            .iter()
+            .any(|(suffix, up)| suffix == zone && !up.is_empty() && view.route_applies(up))
+    });
     let records = view.cfg.extra_records.iter().map(|rec| rec.name.as_str());
-    view.cfg
-        .search_domains
-        .iter()
-        .filter(|_| view.cfg.magic_dns)
-        .map(String::as_str)
+    magic_zone
+        .as_deref()
+        .into_iter()
         .chain(
             routes
                 .iter()
@@ -843,7 +860,9 @@ fn authoritative_zone_for(view: &DnsView, canon: &str) -> Option<String> {
         )
         .chain(records.filter(|name| {
             suffix_matches(canon, name)
-                && !is_tailnet_name(view, name)
+                && !magic_zone
+                    .as_deref()
+                    .is_some_and(|zone| suffix_matches(name, zone))
                 && !routes
                     .iter()
                     .any(|(suffix, up)| suffix_matches(name, suffix) && view.route_applies(up))
@@ -1004,7 +1023,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         // ANY: one address is enough (Go v1.106.0 `net/dns/resolver/tsdns.go:840-849`).
         QType::Other(QTYPE_ANY) => match view.local_addrs(&canon) {
             Some(addrs) => reply_addr(addrs, |_| true),
-            None => forward_or_nodata(view, &canon, buf, id, q, query_flags),
+            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         QType::Ptr if has_rdns_bonjour_prefix(&canon) => {
             // Go v1.106.0 net/dns/resolver/tsdns.go:1447-1450 delegates Bonjour PTR queries out
@@ -1046,9 +1065,9 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
 /// (SERVFAIL) when an off-tailnet name simply can't be forwarded.
 ///
 /// Rcode parity with Go's resolver (`net/dns/resolver/tsdns.go` resolution order + `forwarder.go`):
-/// - A **tailnet-authoritative** name (search-domain suffix) or a **negative split-DNS route**
-///   (`Upstreams::Block` — a route configured with no resolvers, which Go answers authoritatively
-///   from Hosts, so an unmatched name under it is authoritatively absent) → **NXDOMAIN**.
+/// - A **local-zone** name (this node's MagicDNS suffix unless replaced by an exact route, a
+///   negative split-DNS route, an uncovered extra record, or a tailnet reverse zone —
+///   `Upstreams::Block`) → **NXDOMAIN** with the zone's SOA.
 /// - An **off-tailnet** name we cannot forward — no route and no resolver configured
 ///   (`Upstreams::None`), or a route whose resolvers are all filtered out (IPv6-only under the
 ///   IPv4-only egress) → **SERVFAIL**, matching Go forwarder.go:1207 ("no upstream resolvers set,
@@ -1082,7 +1101,7 @@ fn forward_or_nxdomain(
     };
     let servfail = servfail_for_query(buf, id, q);
 
-    if is_tailnet_name(view, canon) || tailnet_reverse_zone(canon).is_some() {
+    if tailnet_reverse_zone(canon).is_some() {
         return Decision::Reply(nxdomain(canon));
     }
 
@@ -1202,22 +1221,18 @@ fn is_unimplemented_tailnet_qtype(qtype: &ts_dns_wire::QType) -> bool {
 }
 
 /// For a query whose *qtype/qclass* we don't serve authoritatively (anything other than an IN-class
-/// A/AAAA/PTR — e.g. TXT, SRV, MX, HTTPS/SVCB, or a CHAOS-class query): forward it to upstream like
-/// any other name, but for a tailnet-authoritative name return an empty NOERROR (NODATA) instead of
-/// NXDOMAIN — except the NS/SOA/HINFO/AXFR types Go answers NOTIMP for
-/// ([`is_unimplemented_tailnet_qtype`]).
+/// A/AAAA/PTR — e.g. TXT, SRV, MX, HTTPS/SVCB, or a CHAOS-class query): for a **known local name**
+/// ([`DnsView::local_addrs`] is `Some`) return an empty NOERROR (NODATA) — except the
+/// NS/SOA/HINFO/AXFR types Go answers NOTIMP for ([`is_unimplemented_tailnet_qtype`]). For an
+/// unknown name, delegate to [`forward_or_nxdomain`] so unknown names in a local zone return
+/// NXDOMAIN with SOA and off-tailnet names forward verbatim.
 ///
-/// This mirrors Go's resolver: an authoritative name with no record of the requested type returns
-/// `RCodeSuccess` with no answers ("the name exists, but no records of that type"), NOT NXDOMAIN and
-/// NOT REFUSED; a non-authoritative name is forwarded verbatim regardless of qtype. The fork
-/// previously REFUSED every non-A/AAAA/PTR qtype (and every non-IN class) for *all* names, which a
-/// stub resolver reads as "this server won't serve me" — so it would abandon the resolver, breaking
-/// ordinary client lookups (HTTPS/SVCB type 65 issued routinely by browsers for HTTP/3 + ECH, plus
-/// MX/TXT/SRV) for off-tailnet names that A/AAAA queries already forward. Refusing these was never an
-/// anti-leak measure (the same name's A/AAAA already egresses); it was just broken interop.
+/// This mirrors Go's resolver (`net/dns/resolver/tsdns.go:786-869`): a known name with no record
+/// of the requested type returns `RCodeSuccess` with no answers (or `NOTIMP` for
+/// NS/SOA/HINFO/AXFR), an unknown name under a local domain returns `NXDOMAIN`, and a name outside
+/// every local domain is forwarded verbatim regardless of qtype — never `REFUSED`.
 ///
-/// Anti-leak is preserved: a tailnet-suffix name still never leaves this node (NODATA, not forward),
-/// exactly as the A/AAAA path keeps a positive overlay match authoritative.
+/// Anti-leak is preserved: names under this node's local zones never leave this node.
 fn forward_or_nodata(
     view: &DnsView,
     canon: &str,
@@ -1235,7 +1250,7 @@ fn forward_or_nodata(
     // unaffected (they forward below regardless of type); this NOTIMP applies only to a name we are
     // authoritative for. Any other name that has an address here exists too: the full name of a node
     // with MagicDNS off, or of an extra record.
-    if is_tailnet_name(view, canon) || view.local_addrs(canon).is_some() {
+    if view.local_addrs(canon).is_some() {
         let rcode = if is_unimplemented_tailnet_qtype(&q.qtype) {
             Rcode::NotImpl
         } else {
@@ -3064,7 +3079,7 @@ mod tests {
                 ..Default::default()
             },
             peers: Some(Arc::new(db)),
-            self_node: None,
+            self_node: Some(self_node_in("user.ts.net")),
             exit_doh: None,
             exit_node_id: None,
             accept_routes: false,
@@ -3668,7 +3683,7 @@ mod tests {
                 ..Default::default()
             },
             peers: Some(Arc::new(db)),
-            self_node: None,
+            self_node: Some(self_node_in("user.ts.net")),
             exit_doh: None,
             exit_node_id: None,
             accept_routes: false,
@@ -4889,7 +4904,7 @@ mod tests {
                 ..Default::default()
             },
             peers: None,
-            self_node: None,
+            self_node: Some(self_node_in("user.ts.net")),
             exit_doh: None,
             exit_node_id: None,
             accept_routes: false,
@@ -7930,6 +7945,7 @@ mod tests {
         let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
         let mut view = view_with_peer();
         view.cfg.search_domains = vec![zone.clone()];
+        view.self_node = Some(self_node_in(&zone));
 
         let buf = build_query(0xC, &["x", &long, &long, &long], 1, 1);
         let resp = answer(&view, &buf).expect("answers");
@@ -8156,7 +8172,8 @@ mod tests {
         let long = "a".repeat(63);
         let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
         let mut view = view_with_peer();
-        view.cfg.search_domains = vec![zone];
+        view.cfg.search_domains = vec![zone.clone()];
+        view.self_node = Some(self_node_in(&zone));
 
         let buf = build_query(0x902, &["x", &long, &long, &long], 1, 1);
         let resp = answer(&view, &buf).expect("answers");
@@ -8457,5 +8474,732 @@ mod tests {
             transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
             use_with_exit_node: false,
         }
+    }
+
+    fn self_node_in(tailnet: &str) -> Node {
+        let mut node = test_node();
+        node.id = 9999;
+        node.stable_id = StableNodeId("self-node".to_string());
+        node.hostname = "self-host".to_string();
+        node.tailnet = Some(tailnet.to_string());
+        node.tailnet_address = TailnetAddress {
+            ipv4: "100.64.254.254/32".parse().unwrap(),
+            ipv6: "fd7a:115c:a1e0::fe/128".parse().unwrap(),
+        };
+        node.addresses = vec![
+            "100.64.254.254/32".parse().unwrap(),
+            "fd7a:115c:a1e0::fe/128".parse().unwrap(),
+        ];
+        node
+    }
+
+    #[test]
+    fn custom_search_domain_decision_table() {
+        const A: u16 = 1;
+        const SOA: u16 = 6;
+        const PTR: u16 = 12;
+        const MX: u16 = 15;
+        const TXT: u16 = 16;
+        const AAAA: u16 = 28;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Expect {
+            Forward { addr: &'static str, recursive: bool },
+            NxDomain { soa: Option<&'static str> },
+            NoData { soa: Option<&'static str> },
+            NotImpl,
+            ServFail,
+            AnswerV4([u8; 4]),
+            AnswerPtr(&'static str),
+        }
+
+        let make_view = |self_tailnet: Option<&str>,
+                         search_domains: &[&str],
+                         routes: &[(&str, &[&str])],
+                         resolvers: &[&str],
+                         exit_proxies_dns: bool| {
+            let mut db = PeerDb::default();
+            db.upsert(&test_node()); // host.user.ts.net -> 100.64.0.1
+            let mut shared = test_node();
+            shared.id = 42;
+            shared.stable_id = StableNodeId("shared-peer".to_string());
+            shared.hostname = "alice".to_string();
+            shared.tailnet = Some("other.ts.net".to_string());
+            shared.tailnet_address = TailnetAddress {
+                ipv4: "100.64.0.42/32".parse().unwrap(),
+                ipv6: "fd7a:115c:a1e0::42/128".parse().unwrap(),
+            };
+            shared.addresses = vec![
+                "100.64.0.42/32".parse().unwrap(),
+                "fd7a:115c:a1e0::42/128".parse().unwrap(),
+            ];
+            db.upsert(&shared);
+
+            let route_map = routes
+                .iter()
+                .map(|(suffix, addrs)| {
+                    (
+                        (*suffix).to_string(),
+                        addrs.iter().map(|a| udp(a)).collect(),
+                    )
+                })
+                .collect();
+
+            DnsView {
+                cfg: DnsConfig {
+                    magic_dns: true,
+                    search_domains: search_domains.iter().map(|s| (*s).to_string()).collect(),
+                    routes: route_map,
+                    resolvers: resolvers.iter().map(|a| udp(a)).collect(),
+                    ..Default::default()
+                },
+                peers: Some(Arc::new(db)),
+                self_node: self_tailnet.map(self_node_in),
+                exit_proxies_dns,
+                exit_doh: exit_proxies_dns.then(|| "100.64.0.99:41234".parse().unwrap()),
+                accept_dns: true,
+                ..Default::default()
+            }
+        };
+
+        let query_name = |name: &str, qtype: u16| {
+            let trimmed = name.trim_end_matches('.');
+            let labels: Vec<&str> = trimmed.split('.').collect();
+            build_query(0x7001, &labels, qtype, 1)
+        };
+
+        struct Case<'a> {
+            desc: &'a str,
+            self_tailnet: Option<&'a str>,
+            search: &'a [&'a str],
+            routes: &'a [(&'a str, &'a [&'a str])],
+            resolvers: &'a [&'a str],
+            exit_proxies_dns: bool,
+            name: &'a str,
+            qtype: u16,
+            expect: Expect,
+        }
+
+        let cases = [
+            // Custom search domain with a split-DNS route: forwards for every record type.
+            Case {
+                desc: "custom search domain with split route A",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "custom search domain with split route AAAA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: AAAA,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "custom search domain with split route MX",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: MX,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "custom search domain with split route TXT",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: TXT,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "custom search domain with split route PTR",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: PTR,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "custom search domain with split route SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: SOA,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            // Trailing dot and mixed case on custom search domain.
+            Case {
+                desc: "custom search domain mixed case and trailing dot",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "WiKi.CoRp.ExAmPlE.CoM.",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            // Custom search domain without a split route goes to default resolvers.
+            Case {
+                desc: "custom search domain without route uses default resolver",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "1.1.1.1:53",
+                    recursive: true,
+                },
+            },
+            Case {
+                desc: "custom search domain without route and without resolvers is SERVFAIL",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &[],
+                exit_proxies_dns: false,
+                name: "wiki.corp.example.com",
+                qtype: A,
+                expect: Expect::ServFail,
+            },
+            // Name that only ends in the same letters (no label boundary) does not match route.
+            Case {
+                desc: "notcorp.example.com does not match corp.example.com route",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("corp.example.com", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "notcorp.example.com",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "1.1.1.1:53",
+                    recursive: true,
+                },
+            },
+            // Own MagicDNS suffix stays local and never leaks to a shorter route or default resolver.
+            Case {
+                desc: "own MagicDNS suffix unknown A stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("ts.net", &["10.0.0.99:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix unknown AAAA stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[("ts.net", &["10.0.0.99:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: AAAA,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix unknown MX stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: MX,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix unknown TXT stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: TXT,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix unknown SOA stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: SOA,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix unknown PTR stays NXDOMAIN with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net", "corp.example.com"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: PTR,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "own MagicDNS suffix mixed case trailing dot unknown A",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "NoSuCh.UsEr.Ts.NeT.",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            // Known host in own MagicDNS suffix.
+            Case {
+                desc: "known host A",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "host.user.ts.net",
+                qtype: A,
+                expect: Expect::AnswerV4([100, 64, 0, 1]),
+            },
+            Case {
+                desc: "known host AAAA with tailnet_ipv6 off is NODATA with SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "host.user.ts.net",
+                qtype: AAAA,
+                expect: Expect::NoData {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "known host MX is NODATA without SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "host.user.ts.net",
+                qtype: MX,
+                expect: Expect::NoData { soa: None },
+            },
+            Case {
+                desc: "known host SOA is NOTIMP",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "host.user.ts.net",
+                qtype: SOA,
+                expect: Expect::NotImpl,
+            },
+            Case {
+                desc: "known host reverse PTR answers fqdn",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "1.0.64.100.in-addr.arpa",
+                qtype: PTR,
+                expect: Expect::AnswerPtr("host.user.ts.net"),
+            },
+            // Control route for the MagicDNS suffix itself wins over the local zone.
+            Case {
+                desc: "control route for MagicDNS suffix itself wins for unknown A",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            Case {
+                desc: "control route for MagicDNS suffix itself wins for unknown TXT",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: TXT,
+                expect: Expect::Forward {
+                    addr: "10.0.0.53:53",
+                    recursive: false,
+                },
+            },
+            // A control route for a longer suffix under the MagicDNS suffix does NOT override the
+            // local zone: Go checks localDomains in resolveLocal before forwarding (tsdns.go:803).
+            Case {
+                desc: "control route for longer suffix under MagicDNS suffix stays NXDOMAIN",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("sub.user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "app.sub.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            // Shorter negative route (ts.net -> []) still wins in resolveLocal even with an exact
+            // route on user.ts.net.
+            Case {
+                desc: "shorter negative route beats exact route on MagicDNS suffix",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("ts.net", &[]), ("user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("ts.net"),
+                },
+            },
+            // Longer route below a negative route still gets NXDOMAIN from the negative route.
+            Case {
+                desc: "longer route below a negative route stays NXDOMAIN",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("neg.example", &[]), ("sub.neg.example", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "a.sub.neg.example",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("neg.example"),
+                },
+            },
+            // Exact route replacing the MagicDNS suffix removes its SOA on a known-host NODATA.
+            Case {
+                desc: "exact route on MagicDNS suffix clears SOA on known host AAAA NODATA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "host.user.ts.net",
+                qtype: AAAA,
+                expect: Expect::NoData { soa: None },
+            },
+            // Upper-case and trailing-dot self tailnet suffixes still act as the local zone.
+            Case {
+                desc: "upper-case self tailnet suffix stays local NXDOMAIN with lowercase SOA",
+                self_tailnet: Some("USER.TS.NET"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "trailing-dot self tailnet suffix stays local NXDOMAIN with clean SOA",
+                self_tailnet: Some("user.ts.net."),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            Case {
+                desc: "sibling outside longer control route stays NXDOMAIN with local SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("sub.user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "other.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            // With exit node proxying DNS, a non-UseWithExitNode route on user.ts.net does not
+            // override the local zone (never leaks to exit node).
+            Case {
+                desc: "exit node drops non-exit route on suffix so local zone still blocks",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[("user.ts.net", &["10.0.0.53:53"])],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: true,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::NxDomain {
+                    soa: Some("user.ts.net"),
+                },
+            },
+            // Without a self node there is no local zone.
+            Case {
+                desc: "no self node means no local zone",
+                self_tailnet: None,
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.user.ts.net",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "1.1.1.1:53",
+                    recursive: true,
+                },
+            },
+            // Shared-in node from another tailnet: known peer resolves, unknown sibling does not
+            // belong to a local zone.
+            Case {
+                desc: "shared-in node resolves A locally",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "alice.other.ts.net",
+                qtype: A,
+                expect: Expect::AnswerV4([100, 64, 0, 42]),
+            },
+            Case {
+                desc: "shared-in node MX is NODATA without SOA",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "alice.other.ts.net",
+                qtype: MX,
+                expect: Expect::NoData { soa: None },
+            },
+            Case {
+                desc: "unknown sibling of shared-in node is not a local zone and forwards",
+                self_tailnet: Some("user.ts.net"),
+                search: &["user.ts.net"],
+                routes: &[],
+                resolvers: &["1.1.1.1:53"],
+                exit_proxies_dns: false,
+                name: "nosuch.other.ts.net",
+                qtype: A,
+                expect: Expect::Forward {
+                    addr: "1.1.1.1:53",
+                    recursive: true,
+                },
+            },
+        ];
+
+        for case in cases {
+            let view = make_view(
+                case.self_tailnet,
+                case.search,
+                case.routes,
+                case.resolvers,
+                case.exit_proxies_dns,
+            );
+            let q = query_name(case.name, case.qtype);
+            let dec = decide(&view, &q).expect("decides");
+            match (case.expect, dec) {
+                (
+                    Expect::Forward { addr, recursive },
+                    Decision::Forward {
+                        upstreams,
+                        recursive: got_rec,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(
+                        upstreams,
+                        vec![addr.parse::<SocketAddr>().unwrap()],
+                        "{}",
+                        case.desc
+                    );
+                    assert_eq!(got_rec, recursive, "{}", case.desc);
+                }
+                (Expect::NxDomain { soa }, Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (3, 0), "{}", case.desc);
+                    let got_soa = parse_soa(&resp).map(|(z, ..)| z);
+                    assert_eq!(got_soa.as_deref(), soa, "{}", case.desc);
+                }
+                (Expect::NoData { soa }, Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (0, 0), "{}", case.desc);
+                    let got_soa = parse_soa(&resp).map(|(z, ..)| z);
+                    assert_eq!(got_soa.as_deref(), soa, "{}", case.desc);
+                }
+                (Expect::NotImpl, Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (4, 0), "{}", case.desc);
+                }
+                (Expect::ServFail, Decision::Reply(resp)) => {
+                    let (_, rcode, _) = parse_header(&resp);
+                    assert_eq!(rcode, 2, "{}", case.desc);
+                }
+                (Expect::AnswerV4(ip), Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (0, 1), "{}", case.desc);
+                    assert_eq!(&resp[resp.len() - 4..], &ip, "{}", case.desc);
+                }
+                (Expect::AnswerPtr(target), Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (0, 1), "{}", case.desc);
+                    let mut expected = Vec::new();
+                    for label in target.split('.') {
+                        expected.push(label.len() as u8);
+                        expected.extend_from_slice(label.as_bytes());
+                    }
+                    expected.push(0);
+                    assert_eq!(
+                        &resp[resp.len() - expected.len()..],
+                        expected.as_slice(),
+                        "{}",
+                        case.desc
+                    );
+                }
+                (expect, Decision::Reply(resp)) => {
+                    panic!(
+                        "{}: expected {expect:?}, got Reply rcode={} ancount={}",
+                        case.desc,
+                        parse_header(&resp).1,
+                        parse_header(&resp).2
+                    );
+                }
+                (
+                    expect,
+                    Decision::Forward {
+                        upstreams,
+                        recursive,
+                        ..
+                    },
+                ) => {
+                    panic!(
+                        "{}: expected {expect:?}, got Forward({upstreams:?}, recursive={recursive})",
+                        case.desc
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extra_record_zone_and_longer_route_match_go_local_domains() {
+        // 1. An extra record inside the MagicDNS zone is NOT a zone of its own: a missing name
+        //    below it gets the MagicDNS zone's SOA, not the extra record's name.
+        let mut view = view_with_peer();
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "db.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        });
+        let q_in = build_query(0x7301, &["sub", "db", "user", "ts", "net"], 1, 1);
+        let Decision::Reply(resp_in) = decide(&view, &q_in).expect("decides") else {
+            panic!("expected NXDOMAIN");
+        };
+        assert_eq!(parse_header(&resp_in).1, 3, "NXDOMAIN");
+        assert_eq!(
+            parse_soa(&resp_in).map(|(z, ..)| z).as_deref(),
+            Some("user.ts.net"),
+            "extra record inside MagicDNS zone must not replace the zone's SOA"
+        );
+
+        // 2. A longer split-DNS route below an uncovered extra record does NOT beat the extra
+        //    record's local zone: Go checks localDomains in resolveLocal before forwarding.
+        let mut view2 = view_with_peer();
+        view2.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "extra.example".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        });
+        view2
+            .cfg
+            .routes
+            .insert("sub.extra.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let q_sub = build_query(0x7302, &["a", "sub", "extra", "example"], 1, 1);
+        let Decision::Reply(resp_sub) = decide(&view2, &q_sub).expect("decides") else {
+            panic!("longer route below uncovered extra record must stay NXDOMAIN");
+        };
+        assert_eq!(parse_header(&resp_sub).1, 3, "NXDOMAIN");
+        assert_eq!(
+            parse_soa(&resp_sub).map(|(z, ..)| z).as_deref(),
+            Some("extra.example"),
+            "uncovered extra record zone supplies the SOA"
+        );
     }
 }

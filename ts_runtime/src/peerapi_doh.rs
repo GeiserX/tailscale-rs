@@ -1172,6 +1172,11 @@ mod tests {
                 exit_node_filtered_set: filtered.iter().map(|s| s.to_string()).collect(),
                 ..Default::default()
             },
+            self_node: Some(peer_node(
+                "self-host",
+                "100.64.254.254/32",
+                "fd7a:115c:a1e0::fe/128",
+            )),
             // The accept-dns gate defaults to `false` (Default); set it true so these DoH tests
             // exercise the serving/forwarding path, not the gated-off REFUSED path.
             accept_dns: true,
