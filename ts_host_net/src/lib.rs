@@ -405,13 +405,7 @@ pub(crate) fn family_without_exit_routes(
     routes: &HostRoutes,
     v6: bool,
 ) -> Option<(&'static str, bool)> {
-    if routes.new_exit_node {
-        return None;
-    }
-    let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
-    let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
-    let v4_around = wants_v4 && !has_v4_exit_routes(installed);
-    let v6_around = v6 && wants_v6 && !has_v6_exit_routes(installed);
+    let (v4_around, v6_around) = families_without_exit_routes(installed, routes, v6);
     let reason = match (v4_around, v6_around) {
         (true, true) => "traffic goes around the exit node until the host has its routes",
         (true, false) => {
@@ -423,6 +417,50 @@ pub(crate) fn family_without_exit_routes(
         (false, false) => return None,
     };
     Some((reason, v4_around))
+}
+
+/// Whether the exit node in use lacks its IPv4 and its IPv6 routes in `installed`.
+#[cfg(any(target_os = "linux", windows, test))]
+fn families_without_exit_routes(
+    installed: &[IpNet],
+    routes: &HostRoutes,
+    v6: bool,
+) -> (bool, bool) {
+    let in_use = !routes.new_exit_node;
+    let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    (
+        in_use && wants_v4 && !has_v4_exit_routes(installed),
+        in_use && v6 && wants_v6 && !has_v6_exit_routes(installed),
+    )
+}
+
+/// Like [`family_without_exit_routes`], for a host that cannot tell whether all `installed` routes are
+/// still there. The ones in `verified` are. An unknown route is not a missing one, so the text for it
+/// does not say that traffic goes around the exit node.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn exit_routes_in_doubt(
+    installed: &[IpNet],
+    verified: &[IpNet],
+    routes: &HostRoutes,
+    v6: bool,
+) -> Option<String> {
+    let missing = family_without_exit_routes(installed, routes, v6).map(|(reason, _)| reason);
+    let (no_v4, no_v6) = families_without_exit_routes(installed, routes, v6);
+    let (not_v4, not_v6) = families_without_exit_routes(verified, routes, v6);
+    let family = match (not_v4 && !no_v4, not_v6 && !no_v6) {
+        (true, true) => "",
+        (true, false) => "IPv4 ",
+        (false, true) => "IPv6 ",
+        (false, false) => return missing.map(str::to_owned),
+    };
+    let doubt = format!(
+        "the {family}routes of the exit node could not be checked, so {family}traffic may go around it"
+    );
+    Some(match missing {
+        Some(missing) => format!("{missing}; also, {doubt}"),
+        None => doubt,
+    })
 }
 
 /// Whether `nets` contains both halves of an IPv4 exit route, `0.0.0.0/1` and `128.0.0.0/1`. A
@@ -882,6 +920,41 @@ mod tests {
         ] {
             assert!(!is_tailnet_reverse_zone(other), "{other}");
         }
+    }
+
+    /// Routes that are missing and routes that nobody could check are two different reports.
+    #[test]
+    fn a_route_in_doubt_is_not_called_missing() {
+        let nets =
+            |nets: &[&str]| -> Vec<IpNet> { nets.iter().map(|n| n.parse().unwrap()).collect() };
+        let (v4, v6) = (["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]);
+        let (v4, all) = (nets(&v4), [nets(&v4), nets(&v6)].concat());
+        let routes = HostRoutes {
+            routed: vec!["0.0.0.0/0".parse().unwrap()],
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..Default::default()
+        };
+        let text = |installed: &[IpNet], verified: &[IpNet]| {
+            exit_routes_in_doubt(installed, verified, &routes, true).unwrap_or_default()
+        };
+        assert_eq!(text(&all, &all), "");
+        assert_eq!(
+            text(&all, &v4),
+            "the IPv6 routes of the exit node could not be checked, so IPv6 traffic may go around it"
+        );
+        assert_eq!(
+            text(&all, &[]),
+            "the routes of the exit node could not be checked, so traffic may go around it"
+        );
+        assert_eq!(
+            text(&v4, &[]),
+            "IPv6 traffic goes around the exit node until the host has its IPv6 routes; also, the \
+             IPv4 routes of the exit node could not be checked, so IPv4 traffic may go around it"
+        );
+        assert_eq!(
+            text(&[], &[]),
+            "traffic goes around the exit node until the host has its routes"
+        );
     }
 
     #[test]

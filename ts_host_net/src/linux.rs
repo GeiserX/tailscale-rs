@@ -900,25 +900,25 @@ mod imp {
             v6_usable: bool,
         ) -> Result<(), HostNetError> {
             // Another program can have deleted the others.
-            let installed = &self.installed_routes.verified();
+            let verified = &self.installed_routes.verified();
             let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
             let reason = match self.ipv6_around_exit(routes, v6_usable) {
-                Some(reason)
-                    if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(installed) =>
+                Some((reason, retry))
+                    if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(verified) =>
                 {
-                    Some(reason)
+                    Some((reason.to_owned(), retry))
                 }
-                _ if failed => crate::family_without_exit_routes(installed, routes, v6_usable)
-                    .map(|(reason, _)| (reason, true)),
+                _ if failed => {
+                    let installed = self.installed_routes.installed();
+                    crate::exit_routes_in_doubt(installed, verified, routes, v6_usable)
+                        .map(|reason| (reason, true))
+                }
                 _ => None,
             };
             match reason {
-                Some((reason, retry)) => Err(HostNetError::partial_family(
-                    result,
-                    reason.to_owned(),
-                    retry,
-                    false,
-                )),
+                Some((reason, retry)) => {
+                    Err(HostNetError::partial_family(result, reason, retry, false))
+                }
                 None => result,
             }
         }
@@ -3652,9 +3652,11 @@ mod tests {
     /// named, whichever comes first.
     #[test]
     fn lost_exit_routes_are_named_for_each_ip_version() {
-        let v4 = "IPv4 traffic goes around the exit node";
-        let v6 = "IPv6 traffic goes around the exit node";
-        let both = "; also, traffic goes around the exit node";
+        let v4 =
+            "; also, the IPv4 routes of the exit node could not be checked, so IPv4 traffic may";
+        let v6 =
+            "; also, the IPv6 routes of the exit node could not be checked, so IPv6 traffic may";
+        let both = "; also, the routes of the exit node could not be checked, so traffic may";
         for (lost, named) in [
             (&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"][..], both),
             (&["128.0.0.0/1", "8000::/1"], both),
@@ -3677,6 +3679,8 @@ mod tests {
                 for text in [v4, v6, both] {
                     assert_eq!(error.contains(text), text == named, "{lost:?}: {error}");
                 }
+                // The kernel may still have them.
+                assert!(!error.contains("goes around"), "{error}");
             }
             fake.fail_routes.borrow_mut().clear();
             fake.apply(&mut host, &exit_routes(), true).unwrap();
