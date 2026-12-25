@@ -195,7 +195,7 @@ reference**. It is not a free-standing claim about our code.
 ### D — Side-channel resistance (detection posture only)
 
 - **Constant-time comparisons.** Certificate-pin equality uses `subtle::ConstantTimeEq`
-  ([`ts_tls_util/src/pinned.rs:99`](../ts_tls_util/src/pinned.rs) — `got.as_ref().ct_eq(&self.pin_sha256)`).
+  (`PinnedCertVerifier::pin_matches` in [`ts_tls_util/src/pinned.rs`](../ts_tls_util/src/pinned.rs) — `got.as_ref().ct_eq(&self.pin_sha256)`).
 - **Key-material zeroization.** `Zeroizing` wraps secrets in
   [`ts_keys/src/keystate.rs`](../ts_keys/src/keystate.rs) and
   [`ts_control_noise/src/handshake.rs`](../ts_control_noise/src/handshake.rs).

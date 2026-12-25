@@ -4,8 +4,10 @@ use std::{
     io,
     net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
@@ -182,12 +184,22 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
 
 /// Resolve `(host, port)` and dial the first address that connects, applying
 /// [`apply_underlay_bypass`] to each socket before `connect(2)`.
+///
+/// # Panics
+///
+/// Panics if at least two different addresses are left to dial and the Tokio runtime has no time
+/// driver (`enable_time` or `enable_all`).
 pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
     connect_tcp_host_where(host, port, |_| true).await
 }
 
 /// [`connect_tcp_host`], but only to the resolved addresses that `wanted` accepts, such as those
 /// of one address family.
+///
+/// # Panics
+///
+/// Panics if at least two different addresses are left to dial and the Tokio runtime has no time
+/// driver (`enable_time` or `enable_all`).
 pub async fn connect_tcp_host_where(
     host: &str,
     port: u16,
@@ -198,19 +210,126 @@ pub async fn connect_tcp_host_where(
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     let addrs = tokio::net::lookup_host((host, port)).await?;
-    let mut last_err = None;
-    for addr in addrs.filter(wanted) {
-        match connect_tcp(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = Some(e),
+    dial_addrs_with(addrs.filter(wanted), connect_tcp).await
+}
+
+/// Delay between starting consecutive dial attempts when a hostname resolves to multiple
+/// addresses (Go v1.106.8 `net/dnscache/dnscache.go:680`, `fallbackDelay = 300ms`).
+pub const RACE_DIAL_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+
+/// Deduplicate `addrs` and interleave IPv6 and IPv4 addresses v6-first,
+/// matching Go v1.106.8 `net/netx/racedial.go:25-34` (`slicesx.Interleave(v6, v4)`).
+fn interleave_v6_first(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            if !v6.contains(&addr) {
+                v6.push(addr);
+            }
+        } else if !v4.contains(&addr) {
+            v4.push(addr);
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let mut i6 = v6.into_iter();
+    let mut i4 = v4.into_iter();
+    loop {
+        match (i6.next(), i4.next()) {
+            (Some(a), Some(b)) => {
+                ordered.push(a);
+                ordered.push(b);
+            }
+            (Some(a), None) => ordered.push(a),
+            (None, Some(b)) => ordered.push(b),
+            (None, None) => break,
+        }
+    }
+    ordered
+}
+
+/// Race dial attempts across `addrs` with Happy-Eyeballs-style staggering:
+/// addresses are interleaved v6-first, a new dial starts every [`RACE_DIAL_FALLBACK_DELAY`]
+/// (or immediately when an in-flight dial fails), the first success wins and drops losers,
+/// and if all fail the first error is returned (Go v1.106.8 `net/netx/racedial.go:21-90`).
+async fn dial_addrs_with<T>(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    dial: impl AsyncFn(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    let ordered = interleave_v6_first(addrs);
+    if ordered.is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "could not resolve to any addresses",
-        )
-    }))
+        ));
+    }
+    if ordered.len() == 1 {
+        return dial(ordered[0]).await;
+    }
+
+    let mut remaining = ordered.into_iter();
+    let mut in_flight = FuturesUnordered::new();
+    if let Some(first) = remaining.next() {
+        in_flight.push(dial(first));
+    }
+
+    let mut first_err: Option<io::Error> = None;
+    let mut next_timer = Box::pin(tokio::time::sleep(RACE_DIAL_FALLBACK_DELAY));
+    let mut have_more = true;
+
+    loop {
+        if have_more {
+            tokio::select! {
+                biased;
+                res = in_flight.next(), if !in_flight.is_empty() => {
+                    match res {
+                        Some(Ok(stream)) => return Ok(stream),
+                        Some(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            if let Some(next_addr) = remaining.next() {
+                                in_flight.push(dial(next_addr));
+                                next_timer
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + RACE_DIAL_FALLBACK_DELAY);
+                            } else {
+                                have_more = false;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                () = &mut next_timer => {
+                    if let Some(next_addr) = remaining.next() {
+                        in_flight.push(dial(next_addr));
+                        next_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + RACE_DIAL_FALLBACK_DELAY);
+                    } else {
+                        have_more = false;
+                    }
+                }
+            }
+        } else {
+            match in_flight.next().await {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                None => {
+                    return Err(first_err.unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "could not resolve to any addresses",
+                        )
+                    }));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -357,5 +476,83 @@ mod tests {
         let err = connect_tcp_host("[::1]", 8443).await.unwrap_err();
         assert!(err.to_string().contains("intercepted"), "{err}");
         assert_eq!(*recorded.lock().unwrap(), vec![target]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn black_hole_first_address_does_not_block_second_address() {
+        let black_hole = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let live = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 443));
+        let start = tokio::time::Instant::now();
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(1),
+            dial_addrs_with([black_hole, live], async move |addr| {
+                if addr == black_hole {
+                    std::future::pending::<io::Result<SocketAddr>>().await
+                } else {
+                    Ok(addr)
+                }
+            }),
+        )
+        .await
+        .expect("a black-hole first address must not block the second address")
+        .expect("second address must succeed");
+
+        assert_eq!(got, live);
+        assert_eq!(start.elapsed(), RACE_DIAL_FALLBACK_DELAY);
+    }
+
+    #[test]
+    fn interleave_v6_first_and_deduplicates() {
+        use std::net::Ipv6Addr;
+
+        let v4_a = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let v4_b = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 443));
+        let v6_a = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
+        let v6_b = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 443));
+
+        assert_eq!(
+            interleave_v6_first([v4_a, v4_b, v6_a, v6_b, v4_a, v6_a]),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_failure_boosts_next_address_immediately() {
+        let first = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let second = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 443));
+        let start = tokio::time::Instant::now();
+
+        let got = dial_addrs_with([first, second], async move |addr| {
+            if addr == first {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+            } else {
+                Ok(addr)
+            }
+        })
+        .await
+        .expect("second address must succeed after fast failure");
+
+        assert_eq!(got, second);
+        assert_eq!(start.elapsed(), Duration::from_millis(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_failed_dials_return_first_error() {
+        let first = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let second = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 443));
+
+        let err = dial_addrs_with([first, second], async move |addr| {
+            if addr == first {
+                Err::<(), _>(io::Error::other("first error"))
+            } else {
+                Err(io::Error::other("second error"))
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("first error"), "{err}");
     }
 }

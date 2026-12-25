@@ -100,7 +100,16 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {
-            ts_tls_util::connect(server_name(common_name)?, conn).await?
+            // Go `derp/derphttp/derphttp_client.go:274-279,738-750` and
+            // `net/tlsdial/tlsdial.go:242-249`: send `HostName` as TLS SNI while validating
+            // the certificate against `CertName`.
+            let sni = if server.hostname.is_empty() {
+                server_name(common_name)?
+            } else {
+                server_name(&server.hostname)?
+            };
+            let expected = server_name(common_name)?.to_owned();
+            ts_tls_util::connect_with_cert_name(sni, expected, conn).await?
         }
         #[cfg(feature = "insecure-for-tests")]
         TlsValidationConfig::InsecureForTests => {
@@ -109,13 +118,19 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
             ts_tls_util::connect_insecure(server_name(&server.hostname)?, conn).await?
         }
         TlsValidationConfig::SelfSigned { sha256 } => {
-            // Self-hosted / self-signed DERP (e.g. embedded in a self-hosted control plane): accept
-            // exactly the cert whose DER matches the configured SHA-256 pin. The
-            // SNI still uses the configured hostname (typically an IP literal),
-            // but trust is the pin, not the public PKI. Fail-closed: a mismatched
-            // cert is a hard handshake error, never a downgrade.
-            ts_tls_util::connect_pinned(server_name(&server.hostname)?.to_owned(), *sha256, conn)
-                .await?
+            // Self-hosted / self-signed DERP: accept the cert whose DER matches the SHA-256 pin.
+            // When `HostName` is empty, pass the dialed IP literal so hostname verification is
+            // skipped, matching Go `net/tlsdial/tlsdial.go:340`.
+            let sni = if server.hostname.is_empty() {
+                ServerName::IpAddress(remote_addr.ip().into())
+            } else {
+                server_name(&server.hostname)?.to_owned()
+            };
+            ts_tls_util::connect_pinned(sni, *sha256, conn).await?
+        }
+        TlsValidationConfig::InvalidPin => {
+            tracing::error!(%server.hostname, "refusing DERP server with malformed sha256-raw pin");
+            return Err(Error::InvalidParam);
         }
     };
 
@@ -603,5 +618,107 @@ mod tests {
 
         assert_eq!(got, Some("v4"));
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn dial_region_tls_rejects_malformed_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = ServerConnInfo {
+            hostname: "127.0.0.1".to_owned(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::from_str("sha256-raw:zz", "127.0.0.1"),
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        };
+        let (dial_res, _accept) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dial_region_tls([&srv]), listener.accept())
+        })
+        .await
+        .expect("malformed pin must fail promptly rather than starting a TLS handshake");
+        assert!(matches!(dial_res, Err(Error::InvalidParam)));
+    }
+
+    #[tokio::test]
+    async fn pinned_tls_dial_with_empty_hostname_starts_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = ServerConnInfo {
+            hostname: String::new(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::SelfSigned { sha256: [0; 32] },
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        };
+        let hello = async {
+            let mut conn = listener.accept().await.unwrap().0;
+            conn.read_u8().await.expect("client starts a TLS handshake")
+        };
+        let dial = async {
+            let ended = dial_region_tls([&srv]).await.map(|_| ());
+            panic!("dial ended before handshake: {ended:?}")
+        };
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! { biased; first = hello => first, never = dial => never }
+        })
+        .await
+        .expect("handshake starts in time");
+        assert_eq!(first, 22, "TLS handshake record");
+    }
+
+    #[tokio::test]
+    async fn dial_region_tls_sends_hostname_as_sni_not_cert_name() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = ServerConnInfo {
+            hostname: "front.derp.example".to_owned(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "cert.derp.example".to_owned(),
+            },
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        };
+
+        let read_client_hello = async {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 5];
+            conn.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 22, "TLS handshake record");
+            let len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).await.unwrap();
+            body
+        };
+
+        let dial = async {
+            drop(dial_region_tls([&srv]).await);
+        };
+
+        let (body, ()) = tokio::join!(read_client_hello, dial);
+        assert!(
+            body.windows(b"front.derp.example".len())
+                .any(|w| w == b"front.derp.example"),
+            "ClientHello must carry HostName as SNI"
+        );
+        assert!(
+            !body
+                .windows(b"cert.derp.example".len())
+                .any(|w| w == b"cert.derp.example"),
+            "ClientHello must not carry CertName as SNI"
+        );
     }
 }

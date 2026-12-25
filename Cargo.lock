@@ -2303,6 +2303,7 @@ dependencies = [
 name = "geiserx_ts_netns"
 version = "0.70.0"
 dependencies = [
+ "futures-util",
  "libc",
  "socket2",
  "tokio",
@@ -2551,7 +2552,9 @@ dependencies = [
  "rand 0.10.4",
  "rcgen",
  "ring",
+ "rustls-native-certs",
  "rustls-pemfile",
+ "rustls-webpki",
  "subtle",
  "tokio",
  "tokio-rustls",
