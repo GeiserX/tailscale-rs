@@ -237,24 +237,89 @@ async fn refused_by(mut ssh: russh::client::Handle<Client>, user: &str) -> Strin
 /// How many connections that have not logged in a peer may have.
 const LOGINS: usize = 8;
 
+/// How many of them all peers together may have.
+const ALL_LOGINS: usize = 32;
+
+/// Open a connection that does not log in. `None` if the server closes it, and an error if the server
+/// lets it wait.
+async fn silent_connection(
+    from: &Device,
+    addr: std::net::SocketAddr,
+) -> Result<Option<TcpStream>, tokio::time::error::Elapsed> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut conn = from.tcp_connect(addr).await.unwrap();
+    // The server says its version first, on every connection that it serves.
+    let mut version = [0; 4];
+    let read = conn.read_exact(&mut version);
+    let read = tokio::time::timeout(core::time::Duration::from_secs(5), read).await?;
+    Ok(read.is_ok().then_some(conn))
+}
+
+/// Connections that do not log in take only a part of the places, however many peers they come from.
+/// One more is closed at once, and those that have logged in go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_that_never_log_in_leave_places_for_the_logged_in() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let addr: std::net::SocketAddr = (fixture.server.ipv4_addr().await.unwrap(), 22).into();
+    let early = fixture.login("visitor").await;
+
+    let names: Vec<_> = (0..=ALL_LOGINS / LOGINS)
+        .map(|n| format!("peer{n}"))
+        .collect();
+    let mut peers = Vec::new();
+    for name in &names {
+        peers.push(fixture.net.join(name).await);
+        sees_peer(&fixture.server, |p| p.display_name.starts_with(name)).await;
+    }
+    let (late, silent_peers) = peers.split_last().unwrap();
+
+    let mut silent = Vec::new();
+    for peer in silent_peers {
+        for _ in 0..LOGINS {
+            let conn = within("a silent connection", silent_connection(peer, addr)).await;
+            silent.push(conn.unwrap().expect("there is room"));
+        }
+    }
+    assert_eq!(silent.len(), ALL_LOGINS);
+    let refused = silent_connection(late, addr).await;
+    assert!(matches!(refused, Ok(None)), "closed at once: {refused:?}");
+
+    // The server has places left, and the one that logged in has not lost its own.
+    within("a session", early.channel_open_session())
+        .await
+        .unwrap();
+
+    // With one silent connection less, the other peer logs in. Then its login no longer counts, so
+    // there is room for a silent one again beside it.
+    drop(silent.pop());
+    let (late_ssh, login) = within("the late login", async {
+        loop {
+            let conn = late.tcp_connect(addr).await.unwrap();
+            // The server can still be busy with the end of the silent one.
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client).await;
+            let Ok(mut ssh) = ssh else { continue };
+            let login = ssh.authenticate_none("visitor").await;
+            break (ssh, login);
+        }
+    })
+    .await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+    let again = silent_connection(late, addr).await;
+    silent.push(again.unwrap().expect("the login no longer counts"));
+    within("a session", late_ssh.channel_open_session())
+        .await
+        .unwrap();
+}
+
 /// A peer that opens many connections and never logs in keeps nobody else out. It gets its
 /// share, and a login that is over does not count.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
-    use tokio::io::AsyncReadExt as _;
-
     let fixture = Fixture::start(json!({ "accept": true })).await;
     let other = fixture.net.join("other").await;
     sees_peer(&fixture.server, |p| p.display_name.starts_with("other")).await;
     let addr: std::net::SocketAddr = (fixture.server.ipv4_addr().await.unwrap(), 22).into();
-    // The server says its version first, on every connection that it serves.
-    let served = async |from: &Device| {
-        let mut conn = from.tcp_connect(addr).await.unwrap();
-        let mut version = [0; 4];
-        let read = conn.read_exact(&mut version);
-        let read = tokio::time::timeout(core::time::Duration::from_secs(5), read).await;
-        matches!(read, Ok(Ok(_))).then_some(conn)
-    };
     // This one waits for the server to listen.
     drop(fixture.connect().await);
 
@@ -264,9 +329,9 @@ async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
         // It ends when the server has no slot left for anybody, or refuses again and again. A few can
         // be refused while the server is still busy with the end of the connection above.
         while silent.len() < 64 && refused < 2 * LOGINS {
-            match served(&fixture.client).await {
-                Some(conn) => silent.push(conn),
-                None => refused += 1,
+            match silent_connection(&fixture.client, addr).await {
+                Ok(Some(conn)) => silent.push(conn),
+                Ok(None) | Err(_) => refused += 1,
             }
         }
         silent

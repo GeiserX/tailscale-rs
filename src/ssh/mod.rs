@@ -107,6 +107,11 @@ const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// A held check counts too, so this is more than [`MAX_HELD_CHECKS_PER_PEER`].
 const MAX_LOGINS_PER_PEER: usize = 8;
 
+/// Upper bound on the connections of all peers together that have not logged in. It is below
+/// [`MAX_SSH_CONNECTIONS`], so they never take the places of all connections, and one that is too
+/// many is closed at once and does not wait for a place.
+const MAX_LOGINS: usize = MAX_SSH_CONNECTIONS / 2;
+
 /// Bounds how much of something all peers together and each peer may hold, so that no peer can
 /// take all of [`MAX_SSH_CONNECTIONS`].
 #[derive(Debug)]
@@ -144,7 +149,7 @@ impl PeerLimiter {
 
     /// The limits of connections that have not logged in.
     pub(crate) fn logins() -> Arc<Self> {
-        Self::new(MAX_SSH_CONNECTIONS, MAX_LOGINS_PER_PEER)
+        Self::new(MAX_LOGINS, MAX_LOGINS_PER_PEER)
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<PeerPermit> {
@@ -745,7 +750,7 @@ impl crate::Device {
                 let Some(login_permit) = logins.try_acquire(device.ssh_share_of(remote).await)
                 else {
                     // Off by default: the peer decides how often this happens.
-                    tracing::debug!(%remote, "ssh: too many logins of this peer in progress");
+                    tracing::debug!(%remote, "ssh: too many logins in progress");
                     return;
                 };
                 serve_conn(
