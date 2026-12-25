@@ -93,6 +93,8 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   changes only that.
 - A watcher of `NotifyWatchOpt::PEER_WIREGUARD_STATE` can get a second `Established` for a peer, with
   the same time, if the protocol changed. `PeerState::protocol` has the new one.
+- `StatusNode` has the new fields `protocol` and `last_protocol`, both `Option<SessionProtocol>`. Add them
+  where you build the struct, and add `..` where you match all its fields.
 
 ## 0.70.0
 
