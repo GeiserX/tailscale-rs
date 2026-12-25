@@ -25,7 +25,8 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   dates, verify a matching DNS SAN when dialed by hostname (IP literals and empty DERP hostnames skip
   the SAN check), and reject extra certificates unless they are DERP metadata certificates. Single-label
   wildcards such as `*.lan` are not accepted in pinned SANs. Regenerate any self-signed DERP or test
-  certificate that lacks a matching SAN or has expired.
+  certificate that lacks a matching SAN or has expired. The `sha256-raw:` pin covers the whole certificate,
+  so compute it again from the new certificate and update it wherever you set it.
 
 ### Control Noise handshake
 
