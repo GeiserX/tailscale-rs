@@ -206,8 +206,19 @@ fn env_truthy(key: &str) -> bool {
     )
 }
 
+// Pebble issues for any name by default, so these are stable DNS names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pebble_issues_a_real_certificate() {
+    issue_from_pebble("test-host.example.com").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pebble_issues_a_wildcard_certificate() {
+    issue_from_pebble("*.wildcard-host.example.com").await;
+}
+
+/// Issue a certificate for `name` from Pebble and check it. Does nothing if Pebble is not set up.
+async fn issue_from_pebble(name: &str) {
     // --- Runtime guard: no-op unless explicitly enabled with a CA + directory ---
     if !env_truthy("TS_RS_TEST_PEBBLE") {
         eprintln!(
@@ -257,9 +268,6 @@ async fn pebble_issues_a_real_certificate() {
         AcmeAccountKey::generate().expect("generating ACME account key failed");
     let account_key =
         AcmeAccountKey::from_pkcs8(&der).expect("reloading ACME account key from PKCS#8 failed");
-
-    // Pebble issues for any name by default. Use a stable DNS name.
-    let name = "test-host.example.com";
 
     // --- The whole integration: real RFC 8555 issuance against Pebble ---
     // `issue_certificate` returns an `IssuedCert`: the ready-to-serve `CertifiedKey` PLUS the raw
