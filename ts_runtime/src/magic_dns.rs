@@ -31,8 +31,9 @@
 //! for a peer/self/extra record returns NoError with an empty answer (NODATA) rather than the
 //! overlay v6 address — answering a v6 the IPv4-only client can't route would only create dead
 //! connections and a fingerprint. With the gate ON, AAAA is answered from overlay data (the v6
-//! overlay addr), as historically. AAAA for names in a local zone is never forwarded to a
-//! recursive upstream regardless of the gate.
+//! overlay addr), as historically. Special-case AAAA answers (`magicdns.localhost-tailscale-daemon`
+//! and 4via6 names) are answered directly as in Go. AAAA for names in a local zone is never
+//! forwarded to a recursive upstream regardless of the gate.
 //!
 //! - The node does not accept the tailnet DNS config ([`DnsView::accept_dns`] is `false`, i.e.
 //!   `--accept-dns` / `CorpDNS` off) => `REFUSED` for every query (the responder serves nothing,
@@ -764,6 +765,96 @@ fn suffix_matches(name: &str, suffix: &str) -> bool {
 /// (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
 const TAILNET_IPV6_REVERSE_ZONE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
 
+/// Parse an unsigned 32-bit integer using Go `strconv.ParseUint(s, 0, 32)` base-0 rules:
+/// `0x` hex, `0b` binary, `0o` or leading `0` octal, otherwise decimal, with Go's `underscoreOK`
+/// rules for `_` separators (allowed between digits or right after a base prefix, never leading,
+/// trailing, doubled, or between `0` and `x`/`b`/`o`). Leading `+`/`-` are rejected.
+fn parse_go_uint32(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let (radix, rest, has_base_prefix) =
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            (16, rest, true)
+        } else if let Some(rest) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+            (2, rest, true)
+        } else if let Some(rest) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+            (8, rest, true)
+        } else if bytes[0] == b'0' && bytes.len() > 1 {
+            (8, &s[1..], true)
+        } else {
+            (10, s, false)
+        };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(rest.len());
+    let mut prev_underscore = !has_base_prefix;
+    for b in rest.bytes() {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else if char::from(b).is_digit(radix) {
+            cleaned.push(char::from(b));
+            prev_underscore = false;
+        } else {
+            return None;
+        }
+    }
+    if prev_underscore || cleaned.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(&cleaned, radix).ok()
+}
+
+/// Map an IPv4 address and 32-bit site ID into Tailscale's 4via6 range
+/// `fd7a:115c:a1e0:b1a::/64` (Go v1.106.8 `net/tsaddr/tsaddr.go:311-322` `MapVia`).
+fn map_via(site_id: u32, ip4: Ipv4Addr) -> Ipv6Addr {
+    let mut octets = [0u8; 16];
+    octets[..8].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0x0b, 0x1a]);
+    octets[8..12].copy_from_slice(&site_id.to_be_bytes());
+    octets[12..16].copy_from_slice(&ip4.octets());
+    Ipv6Addr::from(octets)
+}
+
+/// Map a 4via6 DNS name of the form `<ipv4-with-hyphens>-via-<site-id>[.<tailscale-domain>]` to
+/// its IPv6 address (Go v1.106.8 `net/dns/resolver/tsdns.go:880-930` `resolveViaDomain`).
+///
+/// Returns `None` if `canon` is not a valid 4via6 name or `qtype` is not `A`, `AAAA`, or `ANY`.
+/// Returns `Some(None)` for a valid 4via6 name queried with `A` (NODATA: the name exists but has
+/// no IPv4 address), and `Some(Some(v6))` for `AAAA` or `ANY`.
+fn resolve_via_domain(canon: &str, qtype: &QType) -> Option<Option<Ipv6Addr>> {
+    if !matches!(qtype, QType::A | QType::Aaaa | QType::Other(QTYPE_ANY)) {
+        return None;
+    }
+    if canon.len() < "0-0-0-0-via-0".len() || !canon.contains("-via-") {
+        return None;
+    }
+    let (first_label, domain) = canon.split_once('.').unwrap_or((canon, ""));
+    // Go dnsname.HasSuffix(domain, "ts.net") / "tailscale.net" requires a label before the suffix
+    // (util/dnsname/dnsname.go:207-213), so bare "ts.net" and "tailscale.net" do not match.
+    if !(domain.is_empty()
+        || domain
+            .strip_suffix(".ts.net")
+            .is_some_and(|b| !b.is_empty())
+        || domain
+            .strip_suffix(".tailscale.net")
+            .is_some_and(|b| !b.is_empty()))
+    {
+        return None;
+    }
+    let (v4_hyphens, site_id) = first_label.split_once("-via-")?;
+    let ip4: Ipv4Addr = v4_hyphens.replace('-', ".").parse().ok()?;
+    let site_id = parse_go_uint32(site_id)?;
+    if matches!(qtype, QType::A) {
+        return Some(None);
+    }
+    Some(Some(map_via(site_id, ip4)))
+}
+
 /// The address an `ip6.arpa` name stands for, if it is a whole one: 32 hex digits, the last digit
 /// first (Go v1.106.0 `net/dns/resolver/tsdns.go:1386-1428`).
 fn ptr_to_ipv6(canon: &str) -> Option<Ipv6Addr> {
@@ -1012,6 +1103,15 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             }
             _ => {}
         }
+    }
+
+    // Go v1.106.8 net/dns/resolver/tsdns.go:774-777,880-930: synthesize 4via6 AAAA/ANY answers and
+    // A NODATA replies for `<ipv4-with-hyphens>-via-<site-id>` names.
+    if let Some(via) = resolve_via_domain(&canon, &q.qtype) {
+        return Some(match via {
+            Some(v6) => reply(Rcode::NoError, &[RData::Aaaa(v6.octets())]),
+            None => reply_negative(Rcode::NoError, &canon),
+        });
     }
 
     // The first of `addrs` that the query asks for. IPv6 only where this host uses it: elsewhere
@@ -9179,49 +9279,6 @@ mod tests {
     }
 
     #[test]
-    fn extra_record_zone_and_longer_route_match_go_local_domains() {
-        // 1. An extra record inside the MagicDNS zone is NOT a zone of its own: a missing name
-        //    below it gets the MagicDNS zone's SOA, not the extra record's name.
-        let mut view = view_with_peer();
-        view.cfg.extra_records.push(ts_control::ExtraRecord {
-            name: "db.user.ts.net".to_string(),
-            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        });
-        let q_in = build_query(0x7301, &["sub", "db", "user", "ts", "net"], 1, 1);
-        let Decision::Reply(resp_in) = decide(&view, &q_in).expect("decides") else {
-            panic!("expected NXDOMAIN");
-        };
-        assert_eq!(parse_header(&resp_in).1, 3, "NXDOMAIN");
-        assert_eq!(
-            parse_soa(&resp_in).map(|(z, ..)| z).as_deref(),
-            Some("user.ts.net"),
-            "extra record inside MagicDNS zone must not replace the zone's SOA"
-        );
-
-        // 2. A longer split-DNS route below an uncovered extra record does NOT beat the extra
-        //    record's local zone: Go checks localDomains in resolveLocal before forwarding.
-        let mut view2 = view_with_peer();
-        view2.cfg.extra_records.push(ts_control::ExtraRecord {
-            name: "extra.example".to_string(),
-            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        });
-        view2
-            .cfg
-            .routes
-            .insert("sub.extra.example".to_string(), vec![udp("10.0.0.53:53")]);
-        let q_sub = build_query(0x7302, &["a", "sub", "extra", "example"], 1, 1);
-        let Decision::Reply(resp_sub) = decide(&view2, &q_sub).expect("decides") else {
-            panic!("longer route below uncovered extra record must stay NXDOMAIN");
-        };
-        assert_eq!(parse_header(&resp_sub).1, 3, "NXDOMAIN");
-        assert_eq!(
-            parse_soa(&resp_sub).map(|(z, ..)| z).as_deref(),
-            Some("extra.example"),
-            "uncovered extra record zone supplies the SOA"
-        );
-    }
-
-    #[test]
     fn symbolic_magicdns_name_answers_a_and_aaaa() {
         let mut view = view_with_peer();
         view.cfg.resolvers = vec![udp("1.1.1.1:53")];
@@ -9284,5 +9341,322 @@ mod tests {
         };
         assert_eq!(parse_header(&resp_extra), (0x7105, 0, 1));
         assert_eq!(&resp_extra[resp_extra.len() - 4..], &MAGIC_DNS_IP.octets());
+    }
+
+    #[test]
+    fn via_4via6_domain_resolution_table() {
+        const A: u16 = 1;
+        const TXT: u16 = 16;
+        const AAAA: u16 = 28;
+        const ALL: u16 = QTYPE_ANY;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Expect {
+            V6(&'static str),
+            NoData { soa: Option<&'static str> },
+            Forward,
+        }
+
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("1.1.1.1:53")];
+
+        // Exact Go TestResolveLocal 4via6 table (net/dns/resolver/tsdns_test.go:397-417)
+        // plus extra boundary cases (octal/binary/overflow/signed/TXT/local-zone SOA).
+        let cases: &[(&str, &str, u16, Expect)] = &[
+            ("via_invalid", "via-.", AAAA, Expect::Forward),
+            ("via_invalid_2", "2-3-4-5-via-.", AAAA, Expect::Forward),
+            (
+                "via_form3_hex_bare",
+                "1-2-3-4-via-0xff.",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:ff:1.2.3.4"),
+            ),
+            (
+                "via_form3_dec_bare",
+                "1-2-3-4-via-1.",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:1:1.2.3.4"),
+            ),
+            (
+                "via_form3_dec_ts.net",
+                "1-2-3-4-via-1.foo.ts.net.",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:1:1.2.3.4"),
+            ),
+            (
+                "via_form3_dec_tailscale.net",
+                "1-2-3-4-via-1.foo.tailscale.net.",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:1:1.2.3.4"),
+            ),
+            (
+                "via_form3_dec_example.com",
+                "1-2-3-4-via-1.example.com.",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_form3_dec_examplets.net",
+                "1-2-3-4-via-1.examplets.net.",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_type_a",
+                "1-2-3-4-via-1.",
+                A,
+                Expect::NoData { soa: None },
+            ),
+            ("via_invalid_type_a", "1-2-3-4-via-.", A, Expect::Forward),
+            (
+                "via_type_all",
+                "1-2-3-4-via-1.",
+                ALL,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:1:1.2.3.4"),
+            ),
+            (
+                "via_invalid_type_all",
+                "1-2-3-4-via-.",
+                ALL,
+                Expect::Forward,
+            ),
+            // Extra edge cases.
+            (
+                "via_192_168_1_2_via_7",
+                "192-168-1-2-via-7",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:7:192.168.1.2"),
+            ),
+            (
+                "via_type_a_in_local_zone_has_soa",
+                "192-168-1-2-via-7.user.ts.net.",
+                A,
+                Expect::NoData {
+                    soa: Some("user.ts.net"),
+                },
+            ),
+            (
+                "via_octal_010",
+                "1-2-3-4-via-010",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:8:1.2.3.4"),
+            ),
+            (
+                "via_binary_0b101",
+                "1-2-3-4-via-0b101",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:5:1.2.3.4"),
+            ),
+            (
+                "via_octal_0o10",
+                "1-2-3-4-via-0o10",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:8:1.2.3.4"),
+            ),
+            (
+                "via_zero",
+                "1-2-3-4-via-0",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:0:1.2.3.4"),
+            ),
+            (
+                "via_u32_overflow",
+                "1-2-3-4-via-4294967296",
+                AAAA,
+                Expect::Forward,
+            ),
+            ("via_plus_sign", "1-2-3-4-via-+1", AAAA, Expect::Forward),
+            (
+                "via_txt_falls_through",
+                "1-2-3-4-via-1",
+                TXT,
+                Expect::Forward,
+            ),
+            // Go dnsname.HasSuffix requires a label before "ts.net" / "tailscale.net".
+            (
+                "via_bare_ts_net_suffix_not_matched",
+                "1-2-3-4-via-7.ts.net.",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_bare_tailscale_net_suffix_not_matched",
+                "1-2-3-4-via-7.tailscale.net.",
+                AAAA,
+                Expect::Forward,
+            ),
+            // Underscores in site IDs (Go strconv.ParseUint base-0 / underscoreOK).
+            (
+                "via_underscore_dec",
+                "1-2-3-4-via-1_0",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:a:1.2.3.4"),
+            ),
+            (
+                "via_underscore_hex_after_prefix",
+                "1-2-3-4-via-0x_1f",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:1f:1.2.3.4"),
+            ),
+            (
+                "via_underscore_octal_leading_zero",
+                "1-2-3-4-via-0_7",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:7:1.2.3.4"),
+            ),
+            (
+                "via_underscore_bin_after_prefix",
+                "1-2-3-4-via-0b_101",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:5:1.2.3.4"),
+            ),
+            (
+                "via_underscore_oct_prefix",
+                "1-2-3-4-via-0o_10",
+                AAAA,
+                Expect::V6("fd7a:115c:a1e0:b1a:0:8:1.2.3.4"),
+            ),
+            (
+                "via_underscore_leading_rejected",
+                "1-2-3-4-via-_1",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_trailing_rejected",
+                "1-2-3-4-via-1_",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_double_rejected",
+                "1-2-3-4-via-1__0",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_hex_trailing_rejected",
+                "1-2-3-4-via-0x_",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_hex_double_rejected",
+                "1-2-3-4-via-0x__1",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_between_0_and_x_rejected",
+                "1-2-3-4-via-0_x1",
+                AAAA,
+                Expect::Forward,
+            ),
+            (
+                "via_underscore_zero_trailing_rejected",
+                "1-2-3-4-via-0_",
+                AAAA,
+                Expect::Forward,
+            ),
+        ];
+
+        for &(name, qname, qtype, ref expect) in cases {
+            let trimmed = qname.trim_end_matches('.');
+            let labels: Vec<&str> = trimmed.split('.').collect();
+            let q = build_query(0x7201, &labels, qtype, 1);
+            let dec = decide(&view, &q).expect("decides");
+            match (expect, dec) {
+                (Expect::V6(addr), Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (0, 1), "{name}");
+                    let expected: Ipv6Addr = addr.parse().unwrap();
+                    assert_eq!(&resp[resp.len() - 16..], &expected.octets(), "{name}");
+                }
+                (Expect::NoData { soa }, Decision::Reply(resp)) => {
+                    let (_, rcode, ancount) = parse_header(&resp);
+                    assert_eq!((rcode, ancount), (0, 0), "{name}");
+                    let got_soa = parse_soa(&resp).map(|(z, ..)| z);
+                    assert_eq!(got_soa.as_deref(), *soa, "{name}");
+                }
+                (Expect::Forward, Decision::Forward { .. }) => {}
+                (expect, Decision::Reply(resp)) => {
+                    panic!(
+                        "{name}: expected {expect:?}, got Reply rcode={} ancount={}",
+                        parse_header(&resp).1,
+                        parse_header(&resp).2
+                    );
+                }
+                (expect, Decision::Forward { .. }) => {
+                    panic!("{name}: expected {expect:?}, got Forward");
+                }
+            }
+        }
+
+        // 4via6 beats an ExtraRecord or host with the same name (Go checks resolveViaDomain before
+        // hosts/magicHosts).
+        let mut with_extra = view.clone();
+        with_extra.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "1-2-3-4-via-1.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
+        });
+        let q_aaaa = build_query(0x7202, &["1-2-3-4-via-1", "user", "ts", "net"], AAAA, 1);
+        let Decision::Reply(resp_aaaa) = decide(&with_extra, &q_aaaa).expect("decides") else {
+            panic!("expected 4via6 AAAA over extra record");
+        };
+        assert_eq!(parse_header(&resp_aaaa), (0x7202, 0, 1));
+        let expected: Ipv6Addr = "fd7a:115c:a1e0:b1a:0:1:1.2.3.4".parse().unwrap();
+        assert_eq!(
+            &resp_aaaa[resp_aaaa.len() - 16..],
+            &expected.octets(),
+            "4via6 AAAA wins over extra record"
+        );
+        let q_a = build_query(0x7203, &["1-2-3-4-via-1", "user", "ts", "net"], A, 1);
+        let Decision::Reply(resp_a) = decide(&with_extra, &q_a).expect("decides") else {
+            panic!("expected 4via6 A NODATA over extra record");
+        };
+        assert_eq!(parse_header(&resp_a), (0x7203, 0, 0), "4via6 A is NODATA");
+    }
+
+    #[test]
+    fn extra_record_zone_and_longer_route_match_go_local_domains() {
+        // 1. An extra record inside the MagicDNS zone is NOT a zone of its own: a missing name
+        //    below it gets the MagicDNS zone's SOA, not the extra record's name.
+        let mut view = view_with_peer();
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "db.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        });
+        let q_in = build_query(0x7301, &["sub", "db", "user", "ts", "net"], 1, 1);
+        let Decision::Reply(resp_in) = decide(&view, &q_in).expect("decides") else {
+            panic!("expected NXDOMAIN");
+        };
+        assert_eq!(parse_header(&resp_in).1, 3, "NXDOMAIN");
+        assert_eq!(
+            parse_soa(&resp_in).map(|(z, ..)| z).as_deref(),
+            Some("user.ts.net"),
+            "extra record inside MagicDNS zone must not replace the zone's SOA"
+        );
+
+        // 2. A longer split-DNS route below an uncovered extra record does NOT beat the extra
+        //    record's local zone: Go checks localDomains in resolveLocal before forwarding.
+        let mut view2 = view_with_peer();
+        view2.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "extra.example".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        });
+        view2
+            .cfg
+            .routes
+            .insert("sub.extra.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let q_sub = build_query(0x7302, &["a", "sub", "extra", "example"], 1, 1);
+        let Decision::Reply(resp_sub) = decide(&view2, &q_sub).expect("decides") else {
+            panic!("longer route below uncovered extra record must stay NXDOMAIN");
+        };
+        assert_eq!(parse_header(&resp_sub).1, 3, "NXDOMAIN");
+        assert_eq!(
+            parse_soa(&resp_sub).map(|(z, ..)| z).as_deref(),
+            Some("extra.example"),
+            "uncovered extra record zone supplies the SOA"
+        );
     }
 }

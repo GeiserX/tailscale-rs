@@ -226,7 +226,7 @@ Services, listed at `ts_control/src/serve/ipn.rs:386-394`), the loopback HTTP-pr
 ASSOCIATE and BIND (`tsr-ask7`), the facade's missing `Logf`, `UserLogf`, `GetRootPath`, `Sys()` and
 `LogtailWriter`, plus `RunWebClient` carried but never sent (`tsr-reh3`, `ts_control/src/config.rs:539`),
 the missing certificate cache (`tsr-pyc9`, `src/lib.rs:1815-1817`), the Funnel public relay leg (`tsr-am9.11`, external), `WhoIsForIP` and
-`WhoIsForService`, SSH login-shell only and check mode (`tsr-v5gw`, `tsr-0h2`), 4via6 MagicDNS and app
+`WhoIsForService`, SSH login-shell only and check mode (`tsr-v5gw`, `tsr-0h2`), app
 connectors (`tsr-o7m8`), exit-node DoH answering MagicDNS (`tsr-i2w`), encrypted upstream resolvers
 (`tsr-3l78`), PeerAPI resume, headers and capability scope (`tsr-cvh`, `tsr-dlzn`), the
 `AllowedSuggestedExitNodes` policy (`ts_runtime/src/exit_node_suggest.rs:6-8`, `:95-97`, `:195-196`) and
