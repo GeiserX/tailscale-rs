@@ -48,7 +48,7 @@ use ts_netstack_smoltcp::{
 use crate::{
     class::RouteTable,
     dialer::RealDialer,
-    flows::{Flows, Permit},
+    flows::Flows,
     port_gate::{OpenRequests, PortGate, PortRef, Proto},
     syn_gate::Reply,
     tcp::{SpliceSpawner, run_tcp_port},
@@ -70,9 +70,6 @@ struct PortEntry {
     handle: tokio::task::AbortHandle,
     /// Last time an inbound packet for this port was observed (for idle eviction).
     last: Instant,
-    /// Charged to the peer that opened the port. A peer cannot open ports without end, as each one
-    /// costs memory and a look at every packet.
-    _permit: Permit,
 }
 
 impl Drop for PortEntry {
@@ -130,6 +127,7 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                 let exit_tx = exit_tx.clone();
                 let flows = flows.clone();
                 let splices = splices.clone();
+                // The task keeps the permit: the port counts until its listener is really gone.
                 let handle = tokio::spawn(async move {
                     if let Err(e) = run_tcp_port(
                         channel,
@@ -145,10 +143,11 @@ pub(crate) async fn run_tcp_all_ports<D: RealDialer>(
                         // Listener bind/accept error: free the port so a retransmit re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port tcp listener exited");
                     }
+                    drop(permit);
                     let _ = exit_tx.send(port);
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { handle, last: Instant::now(), _permit: permit });
+                ports.insert(port, PortEntry { handle, last: Instant::now() });
             }
             Some(port) = exit_rx.recv() => {
                 // The listener task exited; drop bookkeeping so the port can re-trigger (#2).
@@ -213,6 +212,7 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                 let exit_tx = exit_tx.clone();
                 let flows = flows.clone();
                 let reject = reject.clone();
+                // The task keeps the permit: the port counts until its listener is really gone.
                 let handle = tokio::spawn(async move {
                     if let Err(e) =
                         run_udp_port(channel, port, routes, dialer, flows, reject, None, None).await
@@ -220,10 +220,11 @@ pub(crate) async fn run_udp_all_ports<D: RealDialer>(
                         // Relay bind error: free the port so a later datagram re-triggers it.
                         tracing::warn!(%port, error = %e, "all-port udp relay exited");
                     }
+                    drop(permit);
                     let _ = exit_tx.send(port);
                 })
                 .abort_handle();
-                ports.insert(port, PortEntry { handle, last: Instant::now(), _permit: permit });
+                ports.insert(port, PortEntry { handle, last: Instant::now() });
             }
             Some(port) = exit_rx.recv() => {
                 ports.remove(&port);
@@ -527,13 +528,24 @@ mod tests {
         runtime.block_on(send_while_the_reap_timer_fires(IpProtocol::Udp));
     }
 
-    async fn send_while_the_reap_timer_fires(proto: IpProtocol) {
+    /// A manager on its own netstack, not polled yet.
+    struct Manager {
+        run: std::pin::Pin<
+            Box<dyn Future<Output = Result<(), ts_netstack_smoltcp::netcore::Error>> + Send>,
+        >,
+        wire: ts_netstack_smoltcp::WakingPipe,
+        /// The port of each datagram. It is refused.
+        dials: tokio::sync::mpsc::UnboundedReceiver<u16>,
+        _routes: tokio::sync::watch::Sender<RouteTable>,
+        _splices: crate::tcp::SpliceTasks,
+    }
+
+    async fn manager(proto: IpProtocol, flows: Flows) -> Manager {
         use ts_netstack_smoltcp::{
             Netstack, WakingPipe, WakingPipeDev,
             netcore::{HasChannel, NetstackControl, smoltcp},
         };
 
-        /// Reports the port of each datagram, and refuses it.
         struct Report(tokio::sync::mpsc::UnboundedSender<u16>);
         impl RealDialer for Report {
             async fn dial_tcp(
@@ -554,7 +566,7 @@ mod tests {
             }
         }
 
-        let (pipe, mut wire) = WakingPipe::unbounded();
+        let (pipe, wire) = WakingPipe::unbounded();
         let mut stack = Netstack::new(
             WakingPipeDev {
                 pipe,
@@ -567,40 +579,79 @@ mod tests {
         tokio::spawn(async move { stack.run_tokio().await });
         channel.set_any_ip(true).await.unwrap();
         let routes = RouteTable::new(["192.0.2.0/24".parse().unwrap()]);
-        let (_routes_tx, routes) = tokio::sync::watch::channel(routes);
-        let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let (_routes, routes) = tokio::sync::watch::channel(routes);
+        let (dialed, dials) = tokio::sync::mpsc::unbounded_channel();
         let dialer = Arc::new(Report(dialed));
-        let splices = crate::tcp::SpliceTasks::default();
-        if proto == IpProtocol::Tcp {
-            tokio::spawn(run_tcp_all_ports(
-                channel,
-                routes,
-                dialer,
-                splices.spawner(),
-                Flows::default(),
-            ));
+        let _splices = crate::tcp::SpliceTasks::default();
+        let run: std::pin::Pin<Box<dyn Future<Output = _> + Send>> = if proto == IpProtocol::Tcp {
+            let splices = _splices.spawner();
+            Box::pin(run_tcp_all_ports(channel, routes, dialer, splices, flows))
         } else {
-            tokio::spawn(run_udp_all_ports(
-                channel,
-                routes,
-                dialer,
-                None,
-                Flows::default(),
-            ));
+            Box::pin(run_udp_all_ports(channel, routes, dialer, None, flows))
+        };
+        Manager {
+            run,
+            wire,
+            dials,
+            _routes,
+            _splices,
         }
+    }
+
+    /// The first packet of a flow from 100.64.0.1 to `port`.
+    fn first_packet(proto: IpProtocol, port: u16) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64);
+        let mut packet = Vec::new();
+        if proto == IpProtocol::Tcp {
+            let syn = builder.tcp(20000, port, 1, 1000).syn();
+            syn.write(&mut packet, &[]).unwrap();
+        } else {
+            builder.udp(20000, port).write(&mut packet, b"hi").unwrap();
+        }
+        packet
+    }
+
+    /// A port has its socket until the task of its listener has ended, which is later than the end of the
+    /// manager. Until then it counts for the peer that opened it.
+    #[tokio::test(start_paused = true)]
+    async fn a_port_counts_until_its_listener_has_ended() {
+        for proto in [IpProtocol::Tcp, IpProtocol::Udp] {
+            let flows = Flows::default();
+            let held = || flows.ports_of([100, 64, 0, 1].into());
+            let mut manager = manager(proto, flows.clone()).await;
+            // Polled here and not in a task of its own, so that it ends right at the drop.
+            let mut run = async || {
+                let limit = Duration::from_millis(1);
+                let ended = tokio::time::timeout(limit, &mut manager.run).await;
+                assert!(ended.is_err(), "the {proto} manager ended");
+            };
+            run().await;
+            assert!(manager.wire.tx.try_send(&first_packet(proto, 1234)));
+            run().await;
+            assert_eq!(held(), 1, "{proto}");
+
+            drop(manager.run);
+            assert_eq!(held(), 1, "{proto}: the listener has not ended yet");
+            settle().await;
+            assert_eq!(held(), 0, "{proto}");
+        }
+    }
+
+    async fn send_while_the_reap_timer_fires(proto: IpProtocol) {
+        let Manager {
+            run,
+            mut wire,
+            mut dials,
+            _routes,
+            _splices,
+        } = manager(proto, Flows::default()).await;
+        tokio::spawn(run);
         settle().await;
 
         // The timer fires at the first steps of the way of a packet through the stack to the manager.
         for round in 0..60u16 {
             let port = 1000 + round;
-            let builder = etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [192, 0, 2, 1], 64);
-            let mut packet = Vec::new();
-            if proto == IpProtocol::Tcp {
-                let syn = builder.tcp(20000, port, 1, 1000).syn();
-                syn.write(&mut packet, &[]).unwrap();
-            } else {
-                builder.udp(20000, port).write(&mut packet, b"hi").unwrap();
-            }
+            let packet = first_packet(proto, port);
             assert!(wire.tx.try_send(&packet));
             for _ in 0..round % 5 {
                 tokio::task::yield_now().await;
