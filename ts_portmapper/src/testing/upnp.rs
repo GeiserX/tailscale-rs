@@ -29,6 +29,10 @@ use crate::{
 type SoapHandler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 type RuleTable = Arc<Mutex<Vec<(u16, u16, String, String)>>>;
 
+/// The port that a fake `WANIPConnection:2` router chooses itself. The client asks for a random port
+/// from 1024 up, so a fixed port in these tests is below that: it can never be the requested one.
+const ROUTER_PORT: u16 = 501;
+
 struct FakeUpnpServer {
     ssdp_addr: SocketAddr,
     http_port: u16,
@@ -2127,7 +2131,7 @@ async fn v2_add_any_lost_answer_finds_router_chosen_port_via_generic_entry() {
             }
             "GetSpecificPortMappingEntry" => {
                 let (ip, desc) = match parse_xml_u16(body, "NewExternalPort") {
-                    Some(55123) => ("192.168.1.20", "tailscale-portmap"),
+                    Some(ROUTER_PORT) => ("192.168.1.20", "tailscale-portmap"),
                     _ => ("192.168.1.99", "someone-else"),
                 };
                 (200, resp_specific_entry(41642, ip, desc))
@@ -2138,12 +2142,12 @@ async fn v2_add_any_lost_answer_finds_router_chosen_port_via_generic_entry() {
                 match idx {
                     0 => (
                         200,
-                        resp_generic_entry(40000, "UDP", 41642, "192.168.1.99", "someone-else"),
+                        resp_generic_entry(400, "UDP", 41642, "192.168.1.99", "someone-else"),
                     ),
                     1 => (
                         200,
                         resp_generic_entry(
-                            55123,
+                            ROUTER_PORT,
                             "UDP",
                             41642,
                             "192.168.1.20",
@@ -2196,7 +2200,7 @@ async fn v2_add_any_lost_answer_finds_router_chosen_port_via_generic_entry() {
 
     assert!(requested_port.lock().unwrap().is_some());
     assert!(generic_calls.load(Ordering::SeqCst) >= 2);
-    assert_eq!(*deleted_ports.lock().unwrap(), vec![55123]);
+    assert_eq!(*deleted_ports.lock().unwrap(), vec![ROUTER_PORT]);
     assert_eq!(client.owned_rules(), 0);
 
     client.close(Duration::from_secs(1)).await;
@@ -2465,7 +2469,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
     let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
     let lose = Arc::new(AtomicUsize::new(1));
     let broken = Arc::new(AtomicBool::new(true));
-    let choose = Arc::new(Mutex::new(Some(50001u16)));
+    let choose = Arc::new(Mutex::new(Some(ROUTER_PORT)));
 
     let t_c = table.clone();
     let l_c = lose.clone();
@@ -2550,7 +2554,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
     client.set_upnp_enabled(true);
     client.set_local_port(41642).unwrap();
 
-    // First create loses reply (installed 50001) and initial cleanup fails while router is broken.
+    // First create loses reply (installed at `ROUTER_PORT`) and initial cleanup fails while router is broken.
     let _ = client.tick().await;
     settle_client(&client).await;
     // Second create succeeds with a live port.
@@ -2582,7 +2586,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
 async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
     for bad_row in [true, false] {
         let table: RuleTable = Arc::new(Mutex::new(vec![(
-            40000,
+            400,
             5000,
             "192.168.1.99".to_owned(),
             "other".to_owned(),
@@ -2590,7 +2594,7 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
         let shift = Arc::new(AtomicBool::new(!bad_row));
         let garbled = Arc::new(AtomicBool::new(bad_row));
         let lose = Arc::new(AtomicUsize::new(1));
-        let choose = Arc::new(Mutex::new(Some(50001u16)));
+        let choose = Arc::new(Mutex::new(Some(ROUTER_PORT)));
 
         let t_c = table.clone();
         let s_c = shift.clone();
@@ -2688,15 +2692,15 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
         settle_client(&client).await;
 
         if !bad_row {
-            // Table shift hid 50001 on the first scan -> must NOT be forgotten; recheck finds it.
+            // Table shift hid `ROUTER_PORT` on the first scan -> must NOT be forgotten; recheck finds it.
             assert_eq!(client.owned_rules(), 1);
             clock.advance(Duration::from_secs(6));
             let _ = client.cleanup().await;
         }
 
         assert!(
-            !table.lock().unwrap().iter().any(|x| x.0 == 50001),
-            "bad_row={bad_row}: our rule 50001 must be deleted"
+            !table.lock().unwrap().iter().any(|x| x.0 == ROUTER_PORT),
+            "bad_row={bad_row}: our rule at the port the router chose must be deleted"
         );
         if bad_row {
             // The garbled row could hide another rule of ours, so the target is not retired yet.
@@ -2723,9 +2727,9 @@ async fn v2_cleanup_deletes_the_second_rule_after_the_one_at_the_requested_port(
     let me = "192.168.1.20";
     let desc = "tailscale-portmap";
     let foreign = [
-        (40000, 41642, "192.168.1.99", desc),
-        (40001, 41643, me, desc),
-        (40002, 41642, me, "other-app"),
+        (400, 41642, "192.168.1.99", desc),
+        (401, 41643, me, desc),
+        (402, 41642, me, "other-app"),
     ]
     .map(|(ext, int, ip, d)| (ext, int, ip.to_owned(), d.to_owned()));
     let table: RuleTable = Arc::new(Mutex::new(foreign.to_vec()));
@@ -2742,7 +2746,7 @@ async fn v2_cleanup_deletes_the_second_rule_after_the_one_at_the_requested_port(
                 let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
                 *i_c.lock().unwrap() = Some(ext);
                 let mut t = t_c.lock().unwrap();
-                for port in [ext, 50001] {
+                for port in [ext, ROUTER_PORT] {
                     t.push((port, 41642, me.to_owned(), desc.to_owned()));
                 }
                 (500, "oops".to_owned())
@@ -2819,7 +2823,14 @@ async fn v2_cleanup_deletes_the_second_rule_after_the_one_at_the_requested_port(
 /// again before it forgets our rule.
 #[tokio::test]
 async fn v2_cleanup_checks_a_row_again_before_it_deletes() {
-    let rule = |ip: &str| (50001, 41642, ip.to_owned(), "tailscale-portmap".to_owned());
+    let rule = |ip: &str| {
+        (
+            ROUTER_PORT,
+            41642,
+            ip.to_owned(),
+            "tailscale-portmap".to_owned(),
+        )
+    };
     let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
     let asked = Arc::new(Mutex::new(Vec::new()));
 
@@ -2891,7 +2902,7 @@ async fn v2_cleanup_checks_a_row_again_before_it_deletes() {
     settle_client(&client).await;
 
     assert_eq!(*table.lock().unwrap(), [rule("192.168.1.99")]);
-    assert!(asked.lock().unwrap().contains(&50001));
+    assert!(asked.lock().unwrap().contains(&ROUTER_PORT));
     assert_eq!(client.owned_rules(), 1);
 
     for _ in 0..4 {
@@ -2930,7 +2941,7 @@ async fn v2_cleanup_deletes_no_row_without_the_udp_protocol() {
                 }
                 "GetSpecificPortMappingEntry" => {
                     let ext = parse_xml_u16(body, "NewExternalPort");
-                    if ext == Some(50001) && p_c.load(Ordering::SeqCst) {
+                    if ext == Some(ROUTER_PORT) && p_c.load(Ordering::SeqCst) {
                         let row = resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap");
                         (200, row)
                     } else {
@@ -2944,7 +2955,7 @@ async fn v2_cleanup_deletes_no_row_without_the_udp_protocol() {
                     }
                     let udp = "<NewProtocol>UDP</NewProtocol>";
                     let row = resp_generic_entry(
-                        50001,
+                        ROUTER_PORT,
                         "UDP",
                         41642,
                         "192.168.1.20",
@@ -2955,7 +2966,7 @@ async fn v2_cleanup_deletes_no_row_without_the_udp_protocol() {
                     (200, row.replace(udp, &field.unwrap_or_default()))
                 }
                 "DeletePortMapping" => {
-                    assert_eq!(parse_xml_u16(body, "NewExternalPort"), Some(50001));
+                    assert_eq!(parse_xml_u16(body, "NewExternalPort"), Some(ROUTER_PORT));
                     p_c.store(false, Ordering::SeqCst);
                     (200, RESP_DEL_OK.to_owned())
                 }
@@ -3098,8 +3109,8 @@ async fn v2_lost_renewal_on_different_port_is_cleaned_up() {
     let _ = client.tick().await;
     settle_client(&client).await;
 
-    // Renewal chooses 50002 and loses its reply.
-    *choose.lock().unwrap() = Some(50002);
+    // Renewal gets `ROUTER_PORT` and loses its reply.
+    *choose.lock().unwrap() = Some(ROUTER_PORT);
     lose.store(1, Ordering::SeqCst);
     clock.advance(Duration::from_secs(3700));
     let _ = client.tick().await;
@@ -3109,7 +3120,7 @@ async fn v2_lost_renewal_on_different_port_is_cleaned_up() {
     client.close(Duration::from_secs(2)).await;
     assert!(
         table.lock().unwrap().is_empty(),
-        "both current and lost V2 renewal port 50002 must be deleted at close"
+        "both current and lost V2 renewal ports must be deleted at close"
     );
     assert_eq!(client.owned_rules(), 0);
 
