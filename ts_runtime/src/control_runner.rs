@@ -449,6 +449,7 @@ impl kameo::Actor for ControlRunner {
             spawn_sideband_reader(
                 sideband,
                 epoch_rx,
+                params.config.server_url.clone(),
                 params.control_time.clone(),
                 pop_browser_url.clone(),
                 params.client_version.clone(),
@@ -2959,6 +2960,7 @@ fn spawn_status_pump(
 fn spawn_sideband_reader(
     mut sideband: Sideband,
     epoch: watch::Receiver<Epoch>,
+    server: url::Url,
     control_time: watch::Sender<Option<ControlTimeSample>>,
     pop_browser_url: watch::Sender<Option<url::Url>>,
     client_version: watch::Sender<Option<ClientVersion>>,
@@ -2985,7 +2987,11 @@ fn spawn_sideband_reader(
                     };
                     let current = epoch.borrow();
                     if at == *current {
-                        sticky_update_pop_browser_url(&pop_browser_url, Some(&url));
+                        if valid_pop_browser_url(url.as_str(), &server) {
+                            sticky_update_pop_browser_url(&pop_browser_url, Some(&url));
+                        } else {
+                            tracing::warn!("ignoring invalid PopBrowserURL from control");
+                        }
                     }
                     drop(current);
                 }
@@ -3166,6 +3172,14 @@ impl ControlRunner {
         match kind {
             AuthKind::Succeeded => self.on_first_registration().await,
             AuthKind::Url(url) => {
+                if !valid_pop_browser_url(url.as_str(), &self.params.config.server_url) {
+                    const MSG: &str = "control sent a login URL that this node may not open";
+                    tracing::warn!("{MSG}");
+                    self.backend.on_startup(StartupEvent::Failed(
+                        crate::RegistrationError::Control(MSG.into()),
+                    ));
+                    return;
+                }
                 // The URL lets whoever has it approve this node, so it is not logged.
                 tracing::info!(
                     "control asks a person to authorize this machine at the login URL; an auth key \
@@ -3245,6 +3259,16 @@ impl ControlRunner {
 
     /// A login result for the current goal.
     fn on_auth(&mut self, kind: AuthKind) {
+        let kind = match kind {
+            AuthKind::Url(url)
+                if !valid_pop_browser_url(url.as_str(), &self.params.config.server_url) =>
+            {
+                const MSG: &str = "control sent a login URL that this node may not open";
+                tracing::warn!("{MSG}");
+                AuthKind::Rejected(MSG.into())
+            }
+            other => other,
+        };
         self.backend.login_event(&kind);
         match kind {
             AuthKind::Url(url) => {
@@ -3550,19 +3574,40 @@ fn valid_pop_browser_url(url: &str, server: &url::Url) -> bool {
     if !url.chars().all(|c| c.is_ascii_graphic() && c != '\\') {
         return false;
     }
-    let Ok(url) = url::Url::parse(url) else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
+    // Require `scheme://` verbatim so missing slashes (`https:host`, `https:/host`) and extra
+    // slashes (`https:///host`) that WHATWG normalizes are refused, and reject userinfo (`@`) or
+    // percent-encoding (`%`) in the authority/host before normalization hides them.
+    let Some(after_scheme) = url
+        .get(parsed.scheme().len()..)
+        .and_then(|rest| rest.strip_prefix("://"))
+    else {
+        return false;
+    };
+    let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.is_empty()
+        || raw_authority.contains('@')
+        || raw_authority.contains('%')
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
     // Go `IsLoginServerSynonym` (`ipn/prefs.go:52`).
     let tailscale = matches!(
         server.as_str(),
         "https://login.tailscale.com/" | "https://controlplane.tailscale.com/"
     );
-    let host = url.host_str().unwrap_or_default();
+    let host = parsed.host_str().unwrap_or_default();
+    if host.is_empty() || host.contains('%') {
+        return false;
+    }
     if tailscale && host != "tailscale.com" && !host.ends_with(".tailscale.com") {
         return false;
     }
-    match url.scheme() {
+    match parsed.scheme() {
         "https" => true,
         "http" => server.scheme() == "http",
         _ => false,
@@ -4545,6 +4590,27 @@ mod valid_pop_browser_url_tests {
             ("https://example.com", "javascript:alert(1)", false),
             ("https://example.com", "/a/foo", false),
             ("https://example.com", "", false),
+            // Headscale, OIDC, custom ports, and IPv6 login URLs remain valid.
+            (
+                "https://headscale.example.com:8443",
+                "https://headscale.example.com:8443/register/mkey:abc",
+                true,
+            ),
+            (
+                "https://headscale.example.com",
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=x&redirect_uri=https%3A%2F%2Fheadscale.example.com%2Foidc%2Fcallback",
+                true,
+            ),
+            (
+                "https://[::1]:8443",
+                "https://[::1]:8443/register/nodekey",
+                true,
+            ),
+            (
+                "https://controlplane.tailscale.com",
+                "https://login.tailscale.com:443/a/foo",
+                true,
+            ),
         ] {
             assert_eq!(
                 super::valid_pop_browser_url(url, &server.parse().unwrap()),
@@ -4577,6 +4643,49 @@ mod valid_pop_browser_url_tests {
             r"https://tailscale.com\a",
         ] {
             assert!(!super::valid_pop_browser_url(url, &server), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_userinfo_missing_slashes_and_percent_hosts() {
+        let ts_server: url::Url = "https://controlplane.tailscale.com".parse().unwrap();
+        let custom_server: url::Url = "https://example.com".parse().unwrap();
+
+        for server in [&ts_server, &custom_server] {
+            for bad in [
+                "https://user@tailscale.com/a",
+                "https://user:pass@tailscale.com/a",
+                "https://:pass@tailscale.com/a",
+                "https://@tailscale.com/a",
+                "https://evil.example@tailscale.com/a",
+                "https:tailscale.com/a",
+                "https:/tailscale.com/a",
+                "https:///tailscale.com/a",
+                "https://%74ailscale.com/a",
+                "https://tailscale.com%2e/a",
+                "https://foo%20bar.tailscale.com/a",
+            ] {
+                assert!(
+                    !super::valid_pop_browser_url(bad, server),
+                    "server={server} url={bad:?}"
+                );
+            }
+        }
+
+        // Normal URLs, including `@` and `%` outside the authority, remain valid.
+        for (server, ok) in [
+            (
+                &ts_server,
+                "https://login.tailscale.com/a/user@example.com?next=%2Fadmin#frag@1",
+            ),
+            (&ts_server, "https://tailscale.com:443/a"),
+            (&custom_server, "https://login.example.com/a?x=%20"),
+            (&custom_server, "https://[::1]:8443/a"),
+        ] {
+            assert!(
+                super::valid_pop_browser_url(ok, server),
+                "server={server} url={ok:?}"
+            );
         }
     }
 
@@ -8264,6 +8373,7 @@ mod sideband_reader_tests {
                 client_version: version.subscribe(),
             },
             watch::channel(Epoch::initial().next()).1,
+            "https://controlplane.tailscale.com".parse().unwrap(),
             watch::Sender::new(None),
             watch::Sender::new(None),
             cell.clone(),
@@ -8274,6 +8384,68 @@ mod sideband_reader_tests {
         drop((clock, urls, version));
         reader.await.unwrap();
         assert_eq!(*cell.borrow(), Some(offered));
+    }
+
+    /// `spawn_sideband_reader` must refuse `PopBrowserURL` values that fail
+    /// `valid_pop_browser_url` for the configured control server and forward valid ones.
+    #[tokio::test]
+    async fn sideband_reader_filters_invalid_pop_browser_urls() {
+        // First, send ONLY invalid URLs and confirm the cell stays `None` after each one.
+        for bad in [
+            "https://evil.example/phish",
+            "https://user@tailscale.com/a",
+            "http://login.tailscale.com/a/consent",
+        ] {
+            let clock = watch::Sender::new(None);
+            let (urls, consent_urls) = tokio::sync::mpsc::channel(2);
+            let version = watch::Sender::new(None);
+            let pop_cell = watch::Sender::new(None);
+            let epoch = Epoch::initial();
+            let reader = spawn_sideband_reader(
+                Sideband {
+                    control_time: clock.subscribe(),
+                    consent_urls,
+                    client_version: version.subscribe(),
+                },
+                watch::channel(epoch).1,
+                "https://controlplane.tailscale.com".parse().unwrap(),
+                watch::Sender::new(None),
+                pop_cell.clone(),
+                watch::Sender::new(None),
+            );
+            urls.send((epoch, bad.parse().unwrap())).await.unwrap();
+            drop((clock, urls, version));
+            reader.await.unwrap();
+            assert_eq!(
+                *pop_cell.borrow(),
+                None,
+                "bad PopBrowserURL {bad:?} must not be stored in the cell"
+            );
+        }
+
+        // Next, send a valid URL and confirm it is forwarded.
+        let clock = watch::Sender::new(None);
+        let (urls, consent_urls) = tokio::sync::mpsc::channel(2);
+        let version = watch::Sender::new(None);
+        let pop_cell = watch::Sender::new(None);
+        let epoch = Epoch::initial();
+        let reader = spawn_sideband_reader(
+            Sideband {
+                control_time: clock.subscribe(),
+                consent_urls,
+                client_version: version.subscribe(),
+            },
+            watch::channel(epoch).1,
+            "https://controlplane.tailscale.com".parse().unwrap(),
+            watch::Sender::new(None),
+            pop_cell.clone(),
+            watch::Sender::new(None),
+        );
+        let valid: url::Url = "https://login.tailscale.com/a/consent".parse().unwrap();
+        urls.send((epoch, valid.clone())).await.unwrap();
+        drop((clock, urls, version));
+        reader.await.unwrap();
+        assert_eq!(*pop_cell.borrow(), Some(valid));
     }
 }
 
@@ -8866,6 +9038,195 @@ pub(crate) mod test_support {
         )
         .await
         .home
+    }
+
+    #[cfg(test)]
+    struct CurrentLoginForTest;
+
+    #[cfg(test)]
+    impl Message<CurrentLoginForTest> for ControlRunner {
+        type Reply = Option<LoginGen>;
+
+        async fn handle(
+            &mut self,
+            _msg: CurrentLoginForTest,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            self.backend.current_login()
+        }
+    }
+
+    /// A refused login URL on first registration must fail startup with
+    /// `RegistrationError::Control` (without leaking the URL) instead of staying `Connecting`.
+    #[tokio::test]
+    async fn refused_first_login_url_fails_startup_without_leaking_url() {
+        let stack = Stack::start().await;
+        let (state_tx, state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config {
+            server_url: "https://headscale.example.com".parse().unwrap(),
+            ..ts_control::Config::default()
+        };
+        let login_gen = LoginGen::next();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            login_gen,
+        );
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        let login_gen = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
+
+        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
+        runner
+            .ask(ts_control::Status {
+                source: ts_control::StatusSource::Client,
+                epoch: Epoch::initial(),
+                logged_in: false,
+                auth_cant_continue: false,
+                in_map_poll: false,
+                err: None,
+                auth: Some(ts_control::AuthOutcome {
+                    login_gen,
+                    kind: ts_control::AuthKind::Url(bad_url),
+                }),
+                map: None,
+                persist: None,
+            })
+            .await
+            .unwrap();
+
+        match state_rx.borrow().clone() {
+            crate::DeviceState::Failed(crate::RegistrationError::Control(msg)) => {
+                assert_eq!(msg, "control sent a login URL that this node may not open");
+                assert!(
+                    !msg.contains("http://"),
+                    "error must not include refused URL"
+                );
+            }
+            other => panic!(
+                "refused first login URL must fail startup with RegistrationError::Control, got {other:?}"
+            ),
+        }
+    }
+
+    /// A refused login URL on a later interactive login must reject the login with
+    /// `AuthKind::Rejected` (without leaking the URL) instead of hanging forever.
+    #[tokio::test]
+    async fn refused_later_login_url_rejects_interactive_login_without_leaking_url() {
+        let stack = Stack::start().await;
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config {
+            server_url: "https://headscale.example.com".parse().unwrap(),
+            ..ts_control::Config::default()
+        };
+        let registered = AsyncControlClient::unstarted_with_open_commands_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).unwrap();
+        state_rx.changed().await.unwrap();
+
+        let progress = runner
+            .ask(Login {
+                flags: ts_control::LoginFlags::INTERACTIVE,
+                resume: true,
+            })
+            .await
+            .unwrap();
+        let goal = runner.ask(CurrentLoginForTest).await.unwrap().unwrap();
+
+        let bad_url: url::Url = "http://headscale.example.com/register/abc".parse().unwrap();
+        runner
+            .ask(ts_control::Status {
+                source: ts_control::StatusSource::Client,
+                epoch: Epoch::initial(),
+                logged_in: true,
+                auth_cant_continue: false,
+                in_map_poll: true,
+                err: None,
+                auth: Some(ts_control::AuthOutcome {
+                    login_gen: goal,
+                    kind: ts_control::AuthKind::Url(bad_url),
+                }),
+                map: None,
+                persist: None,
+            })
+            .await
+            .unwrap();
+
+        match progress.borrow().clone() {
+            Some(ts_control::AuthKind::Rejected(msg)) => {
+                assert_eq!(msg, "control sent a login URL that this node may not open");
+                assert!(
+                    !msg.contains("http://"),
+                    "error must not include refused URL"
+                );
+            }
+            other => panic!(
+                "refused later login URL must reject interactive login with AuthKind::Rejected, got {other:?}"
+            ),
+        }
     }
 }
 
