@@ -255,7 +255,7 @@ struct Dns01Challenge {
 /// The names to order for `name`: `name`, and for a wildcard also the name below it, which the
 /// wildcard does not cover. Go `issueACMECert` and `certRequest` (`feature/acme/cert.go:517-526`,
 /// `feature/acme/certstore.go:312-320`).
-fn order_names(name: &str) -> Vec<String> {
+pub(crate) fn order_names(name: &str) -> Vec<String> {
     core::iter::once(name)
         .chain(name.strip_prefix("*."))
         .map(str::to_owned)
