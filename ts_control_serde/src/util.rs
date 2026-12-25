@@ -82,7 +82,7 @@ crate::mk_option_deserializer!(
 /// [`CapabilityVersion`][ts_capabilityversion::CapabilityVersion], with Go's patch semantics: Go
 /// applies `pc.Cap` only `if pc.Cap != 0` (`control/controlclient/map.go`), so a wire `0` (or
 /// `null`, which Go's `encoding/json` leaves at zero) is `None` ("no change"), and every nonzero
-/// integer is the new version, verbatim. Without the zero rule a wire `"Cap":0` would clobber the
+/// integer is the new version, as [`cap_version_or_zero`] holds it. Without the zero rule a wire `"Cap":0` would clobber the
 /// peer's real capability version.
 ///
 /// This deliberately does not go through
@@ -95,8 +95,12 @@ pub fn cap_version<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Some(cap_version_or_zero(d)?)
-        .filter(|cap| *cap != ts_capabilityversion::CapabilityVersion::ZERO))
+    // The wire number decides, not the version it becomes: Go applies a negative number, which
+    // becomes the version zero here.
+    Option::<i64>::deserialize(d)?
+        .filter(|cap| *cap != 0)
+        .map(nearest_cap_version)
+        .transpose()
 }
 
 /// Deserialize a Go `tailcfg.CapabilityVersion`, an `int`. `null` is zero, and a number this
@@ -107,9 +111,15 @@ pub fn cap_version_or_zero<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
+    nearest_cap_version(Option::<i64>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The capability version `cap`, or the nearest one that the type can hold.
+fn nearest_cap_version<E: serde::de::Error>(
+    cap: i64,
+) -> Result<ts_capabilityversion::CapabilityVersion, E> {
     use serde::de::value::SeqDeserializer;
 
-    let cap = Option::<i64>::deserialize(d)?.unwrap_or_default();
     let cap = cap.clamp(0, u16::MAX.into()) as u16;
     // `CapabilityVersion::new` refuses the numbers before the first capability version. The type's
     // own decoder takes them, and takes a tuple struct as the sequence of its fields.
