@@ -699,6 +699,8 @@ mod imp {
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
+        /// The addresses on the interface.
+        fn addrs(&self, if_name: &str) -> Result<Vec<IpNet>, HostNetError>;
     }
 
     /// Linux host-networking implementation.
@@ -710,6 +712,11 @@ mod imp {
         installed_routes: InstalledRoutes,
         /// The node's IPv6 address on the TUN, while it is there.
         address: InstalledRoutes,
+        /// The interface and the IPv4 address that the device came with, from the first claim until the
+        /// teardown took the address off. The interface can outlive the node.
+        own_v4: Option<(String, IpNet)>,
+        /// Whether the interface has no stale addresses ([`Self::sweep_addrs`]).
+        swept: bool,
         #[cfg(target_os = "linux")]
         firewall: crate::linux_netfilter::Firewall,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
@@ -752,6 +759,8 @@ mod imp {
             Self {
                 installed_routes: InstalledRoutes::default(),
                 address: InstalledRoutes::default(),
+                own_v4: None,
+                swept: false,
                 #[cfg(target_os = "linux")]
                 firewall: Default::default(),
                 throw_routes: InstalledRoutes::default(),
@@ -826,8 +835,60 @@ mod imp {
                 |iface, net| ops.addr_add(iface, net),
                 |iface, net| ops.addr_del(iface, net),
             );
-            let result = result.and(address.map_err(|e| HostNetError::Address(e.to_string())));
+            let swept = self.sweep_addrs(routes, ops);
+            let result = result
+                .and(address.map_err(|e| HostNetError::Address(e.to_string())))
+                .and(swept);
             self.name_ipv6_around_exit(result, routes, v6_usable)
+        }
+
+        /// Take the Tailscale addresses off the interface that an earlier process left there (Go
+        /// v1.106.8 `wgengine/router/osrouter/router_linux.go:487-545`). Once is enough: from then on
+        /// this process knows its own.
+        ///
+        /// The node's own IPv4 address goes on first if it is not there with this prefix. Only then can
+        /// the same address with another one go.
+        fn sweep_addrs(
+            &mut self,
+            routes: &HostRoutes,
+            ops: &impl IpOps,
+        ) -> Result<(), HostNetError> {
+            let (false, Some(services), Some((if_name, own_v4))) =
+                (self.swept, &routes.service_addrs, &self.own_v4)
+            else {
+                return Ok(());
+            };
+            let found = match ops.addrs(if_name) {
+                Ok(found) => found,
+                // As in Go, only the next apply looks again.
+                Err(error) => {
+                    tracing::warn!(%error, "cannot look for stale addresses on the TUN");
+                    return Ok(());
+                }
+            };
+            if !found.contains(own_v4) {
+                (ops.addr_add(if_name, own_v4))
+                    .map_err(|e| HostNetError::Address(e.to_string()))?;
+            }
+            let own = [Some(*own_v4), routes.self_v6.map(IpNet::from)];
+            let mut failed = Vec::new();
+            for net in found {
+                if own.contains(&Some(net))
+                    || !crate::is_tailscale_ip(net.addr())
+                    || services.contains(&net.addr())
+                {
+                    continue;
+                }
+                match ops.addr_del(if_name, &net) {
+                    Ok(()) => tracing::info!(%net, "took a stale address off the TUN"),
+                    Err(error) => failed.push(format!("{net} of an earlier node stays: {error}")),
+                }
+            }
+            self.swept = failed.is_empty();
+            match self.swept {
+                true => Ok(()),
+                false => Err(HostNetError::Address(failed.join("; "))),
+            }
         }
 
         /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use. A
@@ -936,6 +997,9 @@ mod imp {
                     routes.if_name
                 )));
             }
+            // Before all that can fail.
+            self.own_v4
+                .get_or_insert_with(|| (routes.if_name.clone(), routes.self_v4.into()));
             for tracked in [&self.installed_routes, &self.throw_routes] {
                 if !tracked.is_empty() && tracked.if_name() != routes.if_name {
                     return Err(HostNetError::Route(format!(
@@ -1505,6 +1569,14 @@ mod imp {
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
             self.address.teardown(|iface, net| ops.addr_del(iface, net));
+            if let Some((iface, net)) = &self.own_v4 {
+                match ops.addr_del(iface, net) {
+                    Ok(()) => self.own_v4 = None,
+                    Err(error) => {
+                        tracing::warn!(%error, %net, "the node's address stays on the TUN");
+                    }
+                }
+            }
             self.applied_throws.clear();
             self.pending_throw_restores.clear();
             self.fallback_throws.clear();
@@ -1523,7 +1595,7 @@ mod imp {
             #[cfg(not(target_os = "linux"))]
             let firewall = false;
             let routes = !self.installed_routes.is_empty() || !self.throw_routes.is_empty();
-            let addresses = !self.address.is_empty();
+            let addresses = !self.address.is_empty() || self.own_v4.is_some();
             [
                 (self.any_rule_installed(), "policy rules"),
                 (routes, "routes"),
@@ -1890,6 +1962,27 @@ mod imp {
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
             run_ip_addr_del(&addr_del_argv(if_name, net))
         }
+
+        fn addrs(&self, if_name: &str) -> Result<Vec<IpNet>, HostNetError> {
+            let output = ip(["-oneline", "addr", "show", "dev", if_name])?;
+            if !output.status.success() {
+                return Err(HostNetError::Address(
+                    String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                ));
+            }
+            Ok(parse_addrs(&String::from_utf8_lossy(&output.stdout)))
+        }
+    }
+
+    /// The addresses in what `ip -oneline addr show` prints: one on each line, as `inet <cidr>` or
+    /// `inet6 <cidr>`.
+    pub(super) fn parse_addrs(listing: &str) -> Vec<IpNet> {
+        let addr = |line: &str| {
+            let mut words = line.split_whitespace();
+            words.find(|w| matches!(*w, "inet" | "inet6"))?;
+            words.next()?.parse().ok()
+        };
+        listing.lines().filter_map(addr).collect()
     }
 
     #[cfg(target_os = "linux")]
@@ -2865,6 +2958,9 @@ mod tests {
         fail_addr_add: std::cell::Cell<bool>,
         fail_addr_del: std::cell::Cell<bool>,
         table_dump: &'static [u8],
+        /// What is on the interface.
+        addrs: &'static [&'static str],
+        fail_addrs: bool,
         /// Model of table 52: prefix -> `"unicast"` (a TUN route) or `"throw"`. Each successful
         /// add replaces the entry, as `ip route replace` does; a successful delete removes only
         /// a route of its own kind.
@@ -3055,6 +3151,13 @@ mod tests {
             Ok(())
         }
 
+        fn addrs(&self, _: &str) -> Result<Vec<IpNet>, HostNetError> {
+            if self.fail_addrs {
+                return Err(HostNetError::Address("no answer".into()));
+            }
+            Ok(self.addrs.iter().map(|a| a.parse().unwrap()).collect())
+        }
+
         fn addr_del(&self, iface: &str, net: &IpNet) -> Result<(), HostNetError> {
             self.log
                 .borrow_mut()
@@ -3108,7 +3211,10 @@ mod tests {
         }
 
         fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.log.borrow_mut())
+            let mut log = std::mem::take(&mut *self.log.borrow_mut());
+            // Most tests have routes without an address of the node.
+            log.retain(|call| call != "addr-del tun0 0.0.0.0/0");
+            log
         }
     }
 
@@ -4174,6 +4280,170 @@ mod tests {
         assert_eq!(addr_calls(&fake), ["addr-del tun0 fd7a::2/128"]);
     }
 
+    /// An interface that outlives the node loses the addresses of an earlier process, but not those of
+    /// the Services of this node, which the operator put there, nor those of the operator (Go v1.106.8
+    /// `TestSetRemovesOrphanedTailscaleAddrs`, `TestSetKeepsServiceAddrs`).
+    #[test]
+    fn stale_addresses_go_and_service_addresses_stay() {
+        let fake = FakeIp {
+            policy_v6: true,
+            addrs: &[
+                "100.64.0.1/32",
+                "100.99.1.1/32",
+                "100.64.0.99/32",
+                "192.0.2.1/24",
+                "fe80::1/64",
+                "fd7a:115c:a1e0::1/128",
+                "fd7a:115c:a1e0::9901/128",
+                "fd7a:115c:a1e0::99/128",
+            ],
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        let deleted = |fake: &FakeIp| -> Vec<String> {
+            let log = fake.take();
+            log.into_iter().filter(|c| c.contains("addr-del")).collect()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            ..v6_node("fd7a:115c:a1e0::1")
+        };
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert!(deleted(&fake).is_empty(), "the Services are not known");
+
+        routes.service_addrs = Some(vec![
+            "100.99.1.1".parse().unwrap(),
+            "fd7a:115c:a1e0::9901".parse().unwrap(),
+        ]);
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert_eq!(
+            deleted(&fake),
+            [
+                "addr-del tun0 100.64.0.99/32",
+                "addr-del tun0 fd7a:115c:a1e0::99/128"
+            ]
+        );
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert!(deleted(&fake).is_empty(), "once");
+
+        fake.teardown(&mut host);
+        assert_eq!(
+            deleted(&fake),
+            [
+                "addr-del tun0 fd7a:115c:a1e0::1/128",
+                "addr-del tun0 100.64.0.1/32"
+            ]
+        );
+    }
+
+    /// The address that the device came with goes, also if the node stopped before it looked for stale
+    /// ones or could not (Go v1.106.8 router_linux.go:391-421,482-487).
+    #[test]
+    fn the_nodes_ipv4_address_goes_whatever_happened_before() {
+        let good = || FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let withdrawn = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            ..routes(vec![])
+        };
+        let services = HostRoutes {
+            service_addrs: Some(vec![]),
+            ..withdrawn.clone()
+        };
+        let claimed = FakeIp {
+            fail_claim: true,
+            ..good()
+        };
+        let hangs = good();
+        hangs.probe_hangs.set(true);
+        let unlisted = FakeIp {
+            fail_addrs: true,
+            ..good()
+        };
+        for (fake, routes, works) in [
+            (good(), &withdrawn, true),
+            (claimed, &services, false),
+            (hangs, &services, false),
+            (unlisted, &services, true),
+        ] {
+            let mut host = LinuxHostNet::new();
+            assert_eq!(host.apply_routes_with(routes, false, &fake).is_ok(), works);
+            fake.take();
+            host.teardown_routes_with(&fake);
+            assert!(fake.take().contains(&"addr-del tun0 100.64.0.1/32".into()));
+            host.teardown_routes_with(&fake);
+            assert!(fake.take().is_empty(), "once");
+        }
+    }
+
+    /// The kernel can refuse the node's address while the same one with another prefix is there. That
+    /// one goes only once the node has its own.
+    #[test]
+    fn an_address_with_another_prefix_is_not_the_nodes() {
+        let fake = FakeIp {
+            policy: true.into(),
+            addrs: &["100.64.0.1/24"],
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        fake.fail_addr_add.set(true);
+        let error = host.apply_routes_with(&routes, false, &fake).unwrap_err();
+        assert!(matches!(error, HostNetError::Address(_)), "{error}");
+        assert_eq!(
+            fake.take().last().unwrap(),
+            "addr-add tun0 100.64.0.1/32",
+            "nothing is deleted"
+        );
+
+        fake.fail_addr_add.set(false);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert_eq!(
+            fake.take(),
+            ["addr-add tun0 100.64.0.1/32", "addr-del tun0 100.64.0.1/24"]
+        );
+    }
+
+    /// Go v1.106.8 router_linux.go:532-536 reports it too.
+    #[test]
+    fn a_stale_address_that_stays_is_reported_and_tried_again() {
+        let fake = FakeIp {
+            policy: true.into(),
+            addrs: &["100.64.0.1/32", "100.64.0.98/32", "100.64.0.99/32"],
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        let both = [
+            "addr-del tun0 100.64.0.98/32",
+            "addr-del tun0 100.64.0.99/32",
+        ];
+        fake.fail_addr_del.set(true);
+        let error = host.apply_routes_with(&routes, false, &fake).unwrap_err();
+        assert!(error.routes_in_place() && error.should_retry());
+        for ip in ["100.64.0.98/32", "100.64.0.99/32"] {
+            assert!(error.to_string().contains(ip), "{error}");
+        }
+        assert!(fake.take().ends_with(&both.map(String::from)));
+
+        fake.fail_addr_del.set(false);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert_eq!(fake.take(), both);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert!(fake.take().is_empty());
+    }
+
     /// The route of an `ip` that was killed can go in after all. Without an exit node behind it, it takes
     /// the host off the network, so it must go, also if that does not work at once.
     #[test]
@@ -4256,6 +4526,7 @@ mod tests {
         host.teardown_routes_with(&fake);
         assert_eq!(host.left_behind(), ["policy rules"]);
     }
+
     /// An `ip` that hangs says nothing about the kernel. Without policy rules the traffic of the node
     /// itself could go into the tunnel.
     #[test]
@@ -4272,6 +4543,22 @@ mod tests {
         host.apply_routes_with(&exit_routes(), false, &fake)
             .unwrap();
         assert!(fake.take().contains(&ADD_RULES[0].to_owned()));
+    }
+
+    #[test]
+    fn addresses_are_read_from_ip() {
+        let listing = "\
+7: tun0    inet 100.64.0.1/32 scope global tun0\\       valid_lft forever preferred_lft forever
+7: tun0    inet 192.0.2.1 peer 192.0.2.2/32 scope global tun0\\       valid_lft forever
+7: tun0    inet6 fd7a:115c:a1e0::1/128 scope global \\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            imp::parse_addrs(listing),
+            [
+                "100.64.0.1/32".parse::<IpNet>().unwrap(),
+                "fd7a:115c:a1e0::1/128".parse().unwrap()
+            ]
+        );
     }
 
     /// No address where the IPv6 routes stay out: IPv6 off on the TUN, or no IPv6 policy routing.

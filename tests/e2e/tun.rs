@@ -360,6 +360,42 @@ async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
     is_clean(network_state, &before).await;
 }
 
+/// An interface that the operator made, and that outlives the node, keeps the operator's addresses,
+/// also the ones for a Tailscale Service of this node. Those of an earlier node go.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn root_a_persistent_tun_device_keeps_service_addresses() {
+    if !in_new_netns("tun::root_a_persistent_tun_device_keeps_service_addresses") {
+        return;
+    }
+    sh("ip link set lo up");
+    sh(&format!("ip tuntap add dev {NAME} mode tun"));
+    let others = ["100.99.1.1/32", "192.0.2.50/32"];
+    let stale = "100.64.0.99/32";
+    for ip in others.into_iter().chain([stale]) {
+        sh(&format!("ip addr add {ip} dev {NAME}"));
+    }
+    let net = Net::start().await;
+    let caps = json!({ "service-host": [{ "svc:web": ["100.99.1.1"] }] });
+    net.control.set_new_caps(caps);
+    let config = Config {
+        accept_dns: false,
+        ..tun_config(&net)
+    };
+    let tun = net.join_with(config).await;
+    let own = format!("{}/32", tun.ipv4_addr().await.unwrap());
+    prints(&addresses(), &own).await;
+    prints_no(&addresses(), stale).await;
+    for ip in others {
+        assert!(sh(&addresses()).contains(ip), "{}", sh(&addresses()));
+    }
+
+    assert!(tun.shutdown(None).await);
+    let left = sh(&addresses());
+    assert!(!left.contains(&own), "{left}");
+    assert!(others.iter().all(|ip| left.contains(ip)), "{left}");
+}
+
 /// The exit node sends to programs of this machine under the machine's own tailnet address. The
 /// kernel lets that in for IPv6, so the device has to refuse it.
 #[tokio::test(flavor = "multi_thread")]

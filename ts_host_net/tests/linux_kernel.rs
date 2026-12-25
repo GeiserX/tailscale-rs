@@ -38,6 +38,7 @@ fn routes(routed: &[&str]) -> HostRoutes {
         lan_routes_v6: vec![],
         local_routes: vec![],
         local_routes_v6: vec![],
+        service_addrs: None,
         netfilter: LinuxNetfilter::default(),
         new_exit_node: false,
     }
@@ -55,6 +56,14 @@ fn state() -> String {
         state += &sh(command);
     }
     state + &firewall_rules()
+}
+
+/// `state` without the address of the node, which goes with the node.
+fn without_address(state: &str) -> String {
+    let lines = state.split_inclusive('\n');
+    lines
+        .filter(|line| !line.starts_with("local 100.64.0.1 dev ts0 "))
+        .collect()
 }
 
 /// The interface the kernel picks for a packet to `to`; `mark` is a firewall mark.
@@ -104,7 +113,7 @@ fn root_routes_steer_packets_until_teardown() {
     assert_eq!(device("192.0.2.9", "0"), "lan0");
 
     host.teardown();
-    assert_eq!(state(), before);
+    assert_eq!(state(), without_address(&before));
 }
 
 #[test]
@@ -121,6 +130,42 @@ fn root_a_failed_apply_leaves_nothing_behind() {
     bad.netfilter.mode = NetfilterMode::On;
     host.apply_routes(&bad).unwrap_err();
     assert_eq!(state(), before);
+}
+
+/// The IPv4 addresses on the interface that stands for the TUN.
+fn addresses() -> Vec<String> {
+    let listing = sh("ip -4 -oneline addr show dev ts0");
+    let address = |line: &str| line.split_whitespace().nth(3).unwrap().to_owned();
+    listing.lines().map(address).collect()
+}
+
+/// Making the device can leave it without the node's address: the interface was there before and has
+/// the same address with another prefix. The node must have its own at any time, and none afterwards.
+#[test]
+#[ignore = "needs root"]
+fn root_the_nodes_address_comes_and_goes() {
+    if !in_new_netns("root_the_nodes_address_comes_and_goes") {
+        return;
+    }
+    links();
+    sh("ip addr del 100.64.0.1/32 dev ts0");
+    sh("ip addr add 100.64.0.1/24 dev ts0");
+    sh("ip addr add 192.0.2.50/32 dev ts0");
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.service_addrs = Some(vec![]);
+    host.apply_routes(&routes).unwrap();
+    assert_eq!(addresses(), ["192.0.2.50/32", "100.64.0.1/32"]);
+    host.teardown();
+    assert_eq!(addresses(), ["192.0.2.50/32"]);
+
+    // Also when nobody told this node about the Services.
+    sh("ip addr add 100.64.0.1/32 dev ts0");
+    let mut host = host_net().unwrap();
+    routes.service_addrs = None;
+    host.apply_routes(&routes).unwrap();
+    host.teardown();
+    assert_eq!(addresses(), ["192.0.2.50/32"]);
 }
 
 /// A systemd-resolved that answers late holds the node up only for a short time.
@@ -218,5 +263,5 @@ fn root_firewall_rules_go_in_and_out() {
     assert!(rules.contains("ip saddr 203.0.113.2 drop"), "{rules}");
 
     host.teardown();
-    assert_eq!(state(), before);
+    assert_eq!(state(), without_address(&before));
 }
