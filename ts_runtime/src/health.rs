@@ -1476,6 +1476,12 @@ impl HealthTracker {
         self.publisher.wake();
     }
 
+    /// The cell of [`attach_router_health`](Self::attach_router_health), if there is one.
+    pub(crate) fn router_health(&self) -> Option<FailureRx> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.router_health_rx.clone()
+    }
+
     /// Warn while the peer relay server runs (`relay`) and an exit node is selected (`exit`). Both are
     /// sampled on reads and followed on change like
     /// [`attach_invalid_filter`](Self::attach_invalid_filter). For a node whose exit node changes the

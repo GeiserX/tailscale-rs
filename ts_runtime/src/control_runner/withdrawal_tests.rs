@@ -149,6 +149,20 @@ impl Message<SentNetInfo> for ControlRunner {
     }
 }
 
+/// Reads whether the control client tells of an unhealthy router.
+struct SentRouterUnhealthy;
+
+impl Message<SentRouterUnhealthy> for ControlRunner {
+    type Reply = bool;
+    async fn handle(
+        &mut self,
+        _: SentRouterUnhealthy,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.client.router_unhealthy_for_test()
+    }
+}
+
 /// Reads the exit node ID the control client sends.
 struct SentExitNode;
 
@@ -178,6 +192,7 @@ struct Rig {
     env: crate::Env,
     exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
     health: crate::health::HealthTracker,
+    router_health: crate::failure::FailureTx,
     state: watch::Receiver<DeviceState>,
     states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
     blocks: Arc<std::sync::atomic::AtomicUsize>,
@@ -335,6 +350,8 @@ impl Rig {
         };
         let (state_tx, state) = watch::channel(DeviceState::Connecting);
         let health = crate::health::HealthTracker::new();
+        let router_health = watch::Sender::new(None);
+        health.attach_router_health(router_health.subscribe());
         let runner = ControlRunner::spawn_with_mailbox(
             Params {
                 config,
@@ -370,6 +387,7 @@ impl Rig {
             _gate: gate,
             env,
             exit_node,
+            router_health,
             health,
             state,
             states,
@@ -1626,6 +1644,24 @@ async fn control_hears_about_icmp_after_every_report() {
         rig.runner.ask(measured).await.unwrap();
         let info = rig.runner.ask(SentNetInfo).await.unwrap().0;
         assert_eq!(info["WorkingICMPv4"].as_bool(), want, "{icmpv4:?}");
+    }
+}
+
+/// Control learns that the host refused the node's network settings, and when it takes them again.
+#[tokio::test]
+async fn control_gets_the_health_of_the_router() {
+    let rig = Rig::start().await;
+    for error in [Some("no route"), None] {
+        let error = error.map(str::to_owned);
+        let want = error.is_some();
+        crate::failure::publish_failure(&rig.router_health, error);
+        let told = async {
+            while rig.runner.ask(SentRouterUnhealthy).await.unwrap() != want {
+                tokio::task::yield_now().await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        told.unwrap_or_else(|_| panic!("{want} never reached the client"));
     }
 }
 

@@ -88,6 +88,22 @@ impl HostInfoData {
     }
 }
 
+/// Whether an upgrade of the distribution turned off the package source of Tailscale (Go
+/// `DisabledEtcAptSource`, `hostinfo/hostinfo.go:454-480`). The admin console tells the user then.
+pub(crate) fn apt_source_is_disabled() -> bool {
+    const PATH: &str = "/etc/apt/sources.list.d/tailscale.list";
+    cfg!(target_os = "linux")
+        && std::path::Path::new(PATH).is_file()
+        && std::fs::read_to_string(PATH).is_ok_and(|list| apt_list_is_disabled(&list))
+}
+
+/// Whether `list` has the comment that the upgrade leaves, and no source.
+fn apt_list_is_disabled(list: &str) -> bool {
+    let mut lines = list.lines().map(str::trim);
+    list.contains("# disabled on upgrade")
+        && lines.all(|line| line.is_empty() || line.starts_with('#'))
+}
+
 /// Detect the cloud provider from Linux DMI sysfs files, mirroring Go `util/cloudenv/cloudenv.go:133-164`.
 ///
 /// Off Linux (macOS, iOS, Windows, etc.) Go returns `""` (`cloudenv.go:136-138,166-172`). On Linux
@@ -506,6 +522,27 @@ mod tests {
             "aarch64" => assert_eq!(arch, "arm64"),
             "x86" => assert_eq!(arch, "386"),
             other => assert_eq!(arch, other),
+        }
+    }
+
+    /// The cases of Go `TestEtcAptSourceFileIsDisabled` (`hostinfo/hostinfo_test.go`).
+    #[test]
+    fn an_apt_list_is_disabled_by_the_comment_of_an_upgrade() {
+        let source = "deb https://pkgs.tailscale.com/stable/ubuntu focal main";
+        for (list, disabled) in [
+            ("", false),
+            ("\n", false),
+            ("#foo\n# bar", false),
+            (source, false),
+            (&format!("{source} # disabled on upgrade to jammy"), false),
+            ("# disabled on upgrade to jammy", true),
+            (
+                &format!("# {source} # disabled on upgrade to jammy\n\n"),
+                true,
+            ),
+            (&format!("# disabled on upgrade to jammy\n {source}"), false),
+        ] {
+            assert_eq!(apt_list_is_disabled(list), disabled, "{list:?}");
         }
     }
 
