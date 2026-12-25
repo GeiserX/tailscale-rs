@@ -44,6 +44,8 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   CA nothing and returns the same error, with the time that is left. A cached certificate that is
   still good enough for the call is returned as before. If you answer HTTP requests, send status 429
   with `Retry-After`, as Go's LocalAPI does.
+- A new certificate takes about 30 seconds longer. The node now gives the DNS records for the CA time to
+  spread, as Go does. Check your own time limits around the calls that can order one.
 
 ### Network stack handles
 

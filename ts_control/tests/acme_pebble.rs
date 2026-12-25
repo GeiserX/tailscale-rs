@@ -190,6 +190,11 @@ impl PublishTxt for ChalltestsrvPublisher {
             Ok(())
         })
     }
+
+    /// challtestsrv serves a record as soon as it has it.
+    fn settle(&self) -> Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// Minimal JSON string escaping for the two values we emit (dns name + base64url
