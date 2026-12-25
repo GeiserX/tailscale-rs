@@ -198,6 +198,9 @@ pub(crate) struct DnsView {
     /// [`Self::accept_routes`] and [`crate::src_filter::peer_routes`] so encrypted DNS dialing
     /// knows the exact installed overlay route set.
     pub(crate) exit_node_id: Option<ts_control::StableNodeId>,
+    /// Per-address ownership change counters updated on every node/peer transition so PeerAPI
+    /// detects an address that left its owner and returned between two observed views.
+    pub(crate) address_epochs: crate::peerapi::AddressEpochs,
     /// The exit node selector this view was built for, also when the exit node is gone from the netmap
     /// or the selector matches no peer. Mirrors Go v1.106.0
     /// `routemanager.Prefs.ExitNodeSelected` (`ipn/ipnlocal/node_backend.go:971-975`,
@@ -279,12 +282,19 @@ impl DnsView {
         if let Some(cfg) = map.and_then(|map| map.dns_config.as_ref()) {
             self.cfg = cfg.clone();
         }
+        let mut nodes_changed = false;
         if let Some(node) = map.and_then(|map| map.node.as_ref()) {
             self.self_node = Some(node.clone());
+            nodes_changed = true;
         }
         if let Some(state) = state {
             self.peers = Some(state.peers.clone());
             self.withdrawn = state.withdrawn;
+            nodes_changed = true;
+        }
+        if nodes_changed {
+            self.address_epochs
+                .record(self.self_node.as_ref(), self.peers.as_deref());
         }
         self.accept_dns = env.accept_dns();
         self.accept_routes = env.accept_routes();

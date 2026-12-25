@@ -428,11 +428,65 @@ async fn serve(
 #[derive(Clone)]
 struct Callers(Arc<Mutex<Known>>);
 
+/// Per-address ownership generation stored on [`DnsView`].
+///
+/// A `watch` channel coalesces intermediate updates, so comparing only the last view PeerAPI saw
+/// against the newest view would miss an address that moved away from a peer and returned before
+/// PeerAPI woke up. Storing each live address's `(Owner, owned_since)` generation keeps the map
+/// bounded to currently-live addresses while ensuring any move away and back (including through
+/// nobody or merged views) assigns a newer `owned_since` generation and still aborts old requests.
+#[derive(Clone, Default)]
+pub(crate) struct AddressEpochs {
+    owners: Arc<HashMap<IpAddr, (Owner, u64)>>,
+    generation: u64,
+    /// Whether [`record`](Self::record) has populated `owners` for this view. When `true`,
+    /// `Callers` reuses `owners` directly without recomputing the map from `DnsView`.
+    recorded: bool,
+}
+
+impl AddressEpochs {
+    /// Update live per-address ownership generations from the current self node and peer database.
+    pub(crate) fn record(
+        &mut self,
+        self_node: Option<&ts_control::Node>,
+        peers: Option<&crate::peer_tracker::PeerDb>,
+    ) {
+        let now = owners_of(self_node, peers);
+        let next_gen = self.generation.wrapping_add(1);
+        let mut changed = self.owners.keys().any(|ip| !now.contains_key(ip));
+        let mut next = HashMap::with_capacity(now.len());
+        for (ip, new_owner) in now {
+            let owned_since = match self.owners.get(&ip) {
+                Some((was_owner, since)) if !was_owner.lost_to(Some(&new_owner)) => *since,
+                _ => {
+                    changed = true;
+                    next_gen
+                }
+            };
+            next.insert(ip, (new_owner, owned_since));
+        }
+        self.owners = Arc::new(next);
+        self.recorded = true;
+        if changed {
+            self.generation = next_gen;
+        }
+    }
+
+    fn owned_since(&self, ip: IpAddr) -> u64 {
+        self.owners.get(&ip).map_or(0, |(_, since)| *since)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.owners.len()
+    }
+}
+
 struct Known {
     /// The view that `owners` is from. Later ones with the [`same_nodes`] do not replace it.
     view: Arc<DnsView>,
-    /// The [`owners`] in `view`.
-    owners: HashMap<IpAddr, Owner>,
+    /// The [`owners`] in `view`, paired with each address's `owned_since` generation.
+    owners: Arc<HashMap<IpAddr, (Owner, u64)>>,
     /// The addresses that went to another peer, and from which the earlier one can still have a
     /// connection.
     aborting: HashSet<IpAddr>,
@@ -441,7 +495,7 @@ struct Known {
     next_request: u64,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Owner {
     id: ts_control::StableNodeId,
     outside_lock: bool,
@@ -471,8 +525,18 @@ fn own_ips(view: &DnsView) -> impl Iterator<Item = (IpAddr, &ts_control::Node)> 
 
 /// The node of each address: what [`resolve_source_node`] gives for it.
 fn owners(view: &DnsView) -> HashMap<IpAddr, Owner> {
-    let mut owners: HashMap<_, _> = own_ips(view).map(|(ip, me)| (ip, me.into())).collect();
-    if let Some(peers) = view.peers.as_deref() {
+    owners_of(view.self_node.as_ref(), view.peers.as_deref())
+}
+
+fn owners_of(
+    self_node: Option<&ts_control::Node>,
+    peers: Option<&crate::peer_tracker::PeerDb>,
+) -> HashMap<IpAddr, Owner> {
+    let mut owners: HashMap<_, _> = self_node
+        .iter()
+        .flat_map(|me| crate::status::node_ips(me).map(move |ip| (ip.to_canonical(), (*me).into())))
+        .collect();
+    if let Some(peers) = peers {
         let peer_at = crate::src_filter::peers_always_at(peers);
         let ips = peers.peers().values().flat_map(crate::status::node_ips);
         let ips = ips.map(|ip| ip.to_canonical());
@@ -481,20 +545,38 @@ fn owners(view: &DnsView) -> HashMap<IpAddr, Owner> {
     owners
 }
 
+fn owners_with_epochs(view: &DnsView) -> Arc<HashMap<IpAddr, (Owner, u64)>> {
+    if view.address_epochs.recorded {
+        return view.address_epochs.owners.clone();
+    }
+    Arc::new(
+        owners(view)
+            .into_iter()
+            .map(|(ip, owner)| (ip, (owner, view.address_epochs.owned_since(ip))))
+            .collect(),
+    )
+}
+
 /// Whether [`owners`] gives the same for both without a look at each peer. Many views change only
 /// something else.
 fn same_nodes(a: &DnsView, b: &DnsView) -> bool {
     let peers = |view: &DnsView| view.peers.as_ref().map(Arc::as_ptr);
     let own = |(ip, me): (IpAddr, &ts_control::Node)| (ip, Owner::from(me));
-    peers(a) == peers(b) && own_ips(a).map(own).eq(own_ips(b).map(own))
+    a.address_epochs.generation == b.address_epochs.generation
+        && peers(a) == peers(b)
+        && own_ips(a).map(own).eq(own_ips(b).map(own))
 }
 
 impl Known {
-    /// Whether `ip` belongs to a node here, and to the same one in `newest`.
+    /// Whether `ip` belongs to a node here, and to the same one in `newest` without having left
+    /// and returned in between.
     fn has(&self, ip: IpAddr, newest: &DnsView) -> bool {
-        let Some(was) = self.owners.get(&ip) else {
+        let Some((was, was_epoch)) = self.owners.get(&ip) else {
             return false;
         };
+        if newest.address_epochs.owned_since(ip) != *was_epoch {
+            return false;
+        }
         // The search below looks at each peer, and this runs for each request.
         if same_nodes(&self.view, newest) {
             return true;
@@ -518,7 +600,7 @@ struct Call {
 impl Callers {
     fn new(view: Arc<DnsView>) -> Self {
         Self(Arc::new(Mutex::new(Known {
-            owners: owners(&view),
+            owners: owners_with_epochs(&view),
             view,
             aborting: HashSet::new(),
             requests: HashMap::new(),
@@ -549,7 +631,7 @@ impl Callers {
         known.requests.insert(id, (ip, handle.clone()));
         let is_known = known.has(ip, &newest.borrow());
         let owner = is_known
-            .then(|| known.owners.get(&ip).map(|o| o.id.clone()))
+            .then(|| known.owners.get(&ip).map(|(o, _)| o.id.clone()))
             .flatten();
         let call = Call {
             callers: self.clone(),
@@ -570,13 +652,18 @@ impl Callers {
             return Vec::new();
         }
         // Only `moved` changes what is replaced below.
-        let now = owners(&view);
+        let now = owners_with_epochs(&view);
         let mut known = self.lock();
         let was = std::mem::replace(&mut known.owners, now);
         known.view = view;
         let lost = was
             .iter()
-            .filter(|(ip, was)| was.lost_to(known.owners.get(ip)));
+            .filter(|(ip, (was_owner, was_epoch))| match known.owners.get(ip) {
+                None => true,
+                Some((now_owner, now_epoch)) => {
+                    was_owner.lost_to(Some(now_owner)) || now_epoch != was_epoch
+                }
+            });
         let gained = known.owners.keys().filter(|ip| !was.contains_key(ip));
         let moved: Vec<_> = lost.map(|(ip, _)| ip).chain(gained).copied().collect();
         known.aborting.extend(&moved);
@@ -5553,5 +5640,76 @@ pub(crate) mod tests {
         };
         timeout(Duration::from_secs(15), all).await.unwrap();
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn address_that_leaves_and_returns_between_views_still_aborts_old_request() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig::from_control_config(&ts_control::Config::default()),
+        );
+        let ip = src("100.64.0.9").ip();
+        let make_state = |peer: ts_control::Node| {
+            let mut db = crate::peer_tracker::PeerDb::default();
+            db.upsert(&reachable(peer));
+            crate::peer_tracker::PeerState {
+                upserts: Default::default(),
+                deletions: Default::default(),
+                peers: Arc::new(db),
+                silent_disco: false,
+                withdrawn: false,
+                map: None,
+                self_key: None,
+            }
+        };
+        let peer = |id: i64, hostname: &str| {
+            let mut p = node_at(&format!("n{id}"), "100.64.0.9");
+            p.id = id;
+            p.hostname = hostname.to_owned();
+            p
+        };
+
+        let mut view = DnsView::new(&env, false);
+        let state_a = make_state(peer(2, "alpha"));
+        view.update(&env, None, Some(&state_a));
+        let v1 = Arc::new(view.clone());
+
+        let callers = Callers::new(v1.clone());
+        let (view_tx, view_rx) = watch::channel(v1);
+        let (call, _reg) = callers.enter(ip, &view_rx).unwrap();
+        assert!(call.view(&view_rx).is_some());
+
+        // Move the address to peer B and immediately back to peer A before `callers.moved` runs.
+        let state_b = make_state(peer(3, "beta"));
+        view.update(&env, None, Some(&state_b));
+        let state_a2 = make_state(peer(2, "alpha"));
+        view.update(&env, None, Some(&state_a2));
+        let v3 = Arc::new(view.clone());
+        view_tx.send_replace(v3.clone());
+
+        // Even before `moved` runs, `call.view` must see the address left and returned.
+        assert!(
+            call.view(&view_rx).is_none(),
+            "old call must not get a view after its address left and returned"
+        );
+        let moved = callers.moved(v3);
+        assert!(
+            moved.contains(&ip),
+            "address that left and returned between views must be aborted, got {moved:?}"
+        );
+        assert!(call.handle.is_aborted());
+        callers.aborted(&moved);
+
+        // A rename of the same peer without losing the address must NOT abort a new call.
+        let (call2, _reg2) = callers.enter(ip, &view_rx).unwrap();
+        let state_a_renamed = make_state(peer(2, "alpha-renamed"));
+        view.update(&env, None, Some(&state_a_renamed));
+        let v4 = Arc::new(view);
+        view_tx.send_replace(v4.clone());
+        assert!(call2.view(&view_rx).is_some());
+        assert!(callers.moved(v4).is_empty());
+        assert!(!call2.handle.is_aborted());
     }
 }
