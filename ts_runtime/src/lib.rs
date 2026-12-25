@@ -873,7 +873,11 @@ impl Runtime {
         // Starting it after control publishes could deadlock its second Register behind
         // delivery to its first subscription while on_start cannot drain its mailbox.
         let sock = direct.ask(direct::SockHandle).await?;
-        let latency = derp_latency::DerpLatencyMeasurer::spawn((env.clone(), sock));
+        let latency = derp_latency::DerpLatencyMeasurer::spawn((
+            env.clone(),
+            sock,
+            home_region_tx.subscribe(),
+        ));
         security.watch(&latency);
         security.ready(&latency).await?;
 
