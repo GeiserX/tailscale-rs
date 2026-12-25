@@ -169,7 +169,11 @@ pub async fn issue_cert_pair_via_setdns(
     account_key: &crate::acme::AcmeAccountKey,
     directory_url: &url::Url,
 ) -> Result<crate::acme::IssuedCert, CertError> {
-    if !is_tailnet_name(name) {
+    // The order for a wildcard also has the name below it: `*.ts.net` would ask for `ts.net`.
+    if !crate::acme::order_names(name)
+        .iter()
+        .all(|name| is_tailnet_name(name))
+    {
         return Err(CertError::NotTailnetName(name.to_string()));
     }
     let publisher = SetDnsPublisher::new(config, node_keystate);
@@ -457,6 +461,35 @@ mod tests {
         .await
         .expect_err("must refuse a non-tailnet name without touching the network");
         assert!(matches!(err, CertError::NotTailnetName(_)));
+    }
+
+    /// Every name of the order must be a tailnet name, also the one that a wildcard adds. A wildcard
+    /// below a tailnet passes the check, and fails only at the CA, which nobody runs here.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn issue_via_setdns_checks_every_name_of_the_order() {
+        let config = crate::Config::default();
+        let keystate = ts_keys::NodeState::generate();
+        let (account_key, _der) = crate::acme::AcmeAccountKey::generate().expect("generate");
+        let directory = "http://127.0.0.1:1/dir".parse().unwrap();
+
+        for (name, refused) in [
+            ("*.ts.net", true),
+            ("*.ts.net.", true),
+            ("*.host.tail1234.ts.net", false),
+        ] {
+            let err = issue_certificate_via_setdns(
+                &config,
+                &keystate,
+                name,
+                &account_key,
+                &directory,
+            )
+            .await
+            .expect_err("there is no CA");
+            let by_name = matches!(err, CertError::NotTailnetName(_));
+            assert_eq!(by_name, refused, "{name}: {err}");
+        }
     }
 
     /// `SetDnsPublisher` implements [`PublishTxt`] (compile-level assertion).
