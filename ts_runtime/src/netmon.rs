@@ -277,7 +277,7 @@ async fn reactions<A>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use kameo::{
@@ -886,6 +886,96 @@ mod tests {
         assert_eq!(Arc::strong_count(&socket), 1);
     }
 
+    /// The watch of the policy rules, which cannot open, and one of a file that changes every 5 s. Each
+    /// gives its number to `check`.
+    pub(crate) fn watches<F>(check: F) -> [std::pin::Pin<Box<dyn Future<Output = ()> + Send>>; 2]
+    where
+        F: Fn(usize) -> bool + Clone + Send + Sync + 'static,
+    {
+        let never = |_| Err::<TestWatch, _>(std::io::ErrorKind::Unsupported.into());
+        let dns = check.clone();
+        let file = async |tx: tokio::sync::mpsc::Sender<()>| {
+            while tx.send(()).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        [
+            Box::pin(restore_with(never, async move || check(0))),
+            Box::pin(check_changes(file, Duration::ZERO, async move || dns(1))),
+        ]
+    }
+
+    /// After every change of a file there is a check, and changes that wait are one.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_is_checked_after_every_change() {
+        for (pause, count) in [(0, 30), (1, 12)] {
+            let start = tokio::time::Instant::now();
+            let mut checks = 0;
+            let watch = async |tx: tokio::sync::mpsc::Sender<()>| {
+                for _ in 0..30 {
+                    tx.try_send(()).ok();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            let check = async || {
+                checks += 1;
+                true
+            };
+            check_changes(watch, Duration::from_secs(pause), check).await;
+            assert!((count..=count + 1).contains(&checks), "{checks}");
+            // No change waited in a line.
+            assert!(start.elapsed() < Duration::from_secs(18));
+        }
+    }
+
+    /// A check that wants no more ends the watch. A watch that ends takes no hint with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_of_a_file_ends_with_its_checks() {
+        for more in [false, true] {
+            let mut checks = 0;
+            let watch = async |tx: tokio::sync::mpsc::Sender<()>| {
+                tx.send(()).await.unwrap();
+                if !more {
+                    std::future::pending().await
+                }
+            };
+            let check = async || {
+                checks += 1;
+                more
+            };
+            let end = Duration::from_secs(60);
+            tokio::time::timeout(end, check_changes(watch, Duration::ZERO, check))
+                .await
+                .expect("nothing is left to watch for");
+            assert_eq!(checks, 1);
+        }
+    }
+
+    /// A file that is written beside the old one and moved there, as most programs do.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[tokio::test]
+    async fn a_replaced_file_is_a_hint() {
+        let dir = std::env::temp_dir().join(format!("ts-watch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, mut hints) = tokio::sync::mpsc::channel(1);
+        let path = dir.to_str().unwrap().to_owned();
+        let watch = tokio::spawn(async move {
+            system::changed_file(&path, |name| name == b"resolv.conf", &tx).await
+        });
+        let hint = async |hints: &mut tokio::sync::mpsc::Receiver<()>, millis| {
+            tokio::time::timeout(Duration::from_millis(millis), hints.recv()).await
+        };
+        hint(&mut hints, 5000).await.expect("one for the start");
+        std::fs::write(dir.join("stub-resolv.conf"), "").unwrap();
+        hint(&mut hints, 100).await.expect_err("another file");
+        std::fs::rename(dir.join("stub-resolv.conf"), dir.join("resolv.conf")).unwrap();
+        assert_eq!(hint(&mut hints, 5000).await, Ok(Some(())));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), watch).await;
+        ended.unwrap().unwrap().unwrap_err();
+    }
+
     /// End-to-end through the REAL `NetmonSupervisor` actor and a REAL `ManualLinkMonitor`, driving
     /// a REAL `DirectManager` (full underlay stack: dataplane + multiderp + direct). Fires ONE
     /// synthetic link event and asserts the reaction actually happened: the underlay socket is
@@ -1114,6 +1204,60 @@ async fn keep_watching<W: Future<Output = std::io::Result<()>>>(
     }
 }
 
+/// Call `check` after systemd-resolved can have started again. It then writes its `resolv.conf`, but
+/// also at other times. Ends when `check` returns `false`.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) async fn watch_resolved(check: impl AsyncFnMut() -> bool) {
+    const DIR: &str = "/run/systemd/resolve";
+    // It writes `.#resolv.conf<random>` first, and since version 249 only that if nothing changed.
+    let written_to = |name: &[u8]| name.starts_with(b".#resolv.conf");
+    let watch = async |written| {
+        while let Err(error) = system::changed_file(DIR, written_to, &written).await {
+            // The directory is there once systemd-resolved has run.
+            tracing::debug!(%error, "cannot see whether systemd-resolved starts again");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    };
+    // The check runs a program, so there is one each second at most.
+    check_changes(watch, Duration::from_secs(1), check).await;
+}
+
+/// Call `check` a little after each hint that `watch` sends, and then wait for `pause`. It ends when
+/// `check` returns `false`, and the `watch` with it. After the end of the `watch`, `check` still gets the
+/// last hint.
+///
+/// It has nothing in common with the watch of the policy rules ([`restore_deleted_rules`]), so neither
+/// can hold up or stop the other.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+async fn check_changes(
+    watch: impl AsyncFnOnce(tokio::sync::mpsc::Sender<()>),
+    pause: Duration,
+    mut check: impl AsyncFnMut() -> bool,
+) {
+    // Programs change a file in several steps. One call after this time covers them all.
+    const SETTLE: Duration = Duration::from_millis(250);
+
+    let (tx, mut changed) = tokio::sync::mpsc::channel(1);
+    let watch = async {
+        watch(tx).await;
+        std::future::pending::<()>().await;
+    };
+    let checks = async {
+        while changed.recv().await.is_some() {
+            tokio::time::sleep(SETTLE).await;
+            while changed.try_recv().is_ok() {}
+            if !check().await {
+                return;
+            }
+            tokio::time::sleep(pause).await;
+        }
+    };
+    tokio::select! {
+        () = watch => {}
+        () = checks => {}
+    }
+}
+
 /// [`pace_restores`] beside the `watch` that sends the hints. It ends when `restore` returns `false`,
 /// and the `watch` with it. After the end of the `watch`, `restore` still gets the last hint.
 #[cfg(any(test, all(target_os = "linux", feature = "tun")))]
@@ -1218,6 +1362,14 @@ mod system {
         forward(open()?, tx, (), interesting)
     }
 
+    /// Wait for a nonblocking `fd` with Tokio.
+    fn readable(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: the OwnedFd is moved into AsyncFd and its descriptor stays open and unchanged until
+        // deregistration and drop.
+        unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+            .map_err(io::Error::other)
+    }
+
     /// Send `hint` for each message on `fd` that is `wanted`.
     fn forward<T: Copy>(
         fd: OwnedFd,
@@ -1225,10 +1377,7 @@ mod system {
         hint: T,
         wanted: fn(&[u8]) -> bool,
     ) -> io::Result<impl Future<Output = io::Result<()>>> {
-        // SAFETY: the nonblocking OwnedFd is moved into AsyncFd and its descriptor
-        // stays open and unchanged until deregistration and drop.
-        let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
-            .map_err(io::Error::other)?;
+        let socket = readable(fd)?;
         Ok(async move {
             let mut buf = [0u8; 2048];
             let mut dropped = false;
@@ -1301,6 +1450,59 @@ mod system {
             super::RuleHint::Deleted,
             is_deleted_rule,
         )
+    }
+
+    /// Send a hint each time that a file in `dir` with a `wanted` name can have changed.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) async fn changed_file(
+        dir: &str,
+        wanted: impl Fn(&[u8]) -> bool,
+        tx: &mpsc::Sender<()>,
+    ) -> io::Result<()> {
+        use mpsc::error::TrySendError;
+        use rustix::{
+            fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+            io::Errno,
+        };
+
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+        let events = WatchFlags::ATTRIB
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::MODIFY
+            | WatchFlags::MOVE
+            | WatchFlags::ONLYDIR;
+        inotify::add_watch(&fd, dir, events)?;
+        let fd = readable(fd)?;
+        // For a change from before the watch.
+        tx.try_send(()).ok();
+        loop {
+            let mut ready = fd.readable().await?;
+            let mut buf = [std::mem::MaybeUninit::uninit(); 1024];
+            let mut reader = inotify::Reader::new(fd.get_ref(), &mut buf);
+            loop {
+                let event = match reader.next() {
+                    Ok(event) => event,
+                    Err(Errno::AGAIN) => break,
+                    Err(Errno::INTR) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if event.events().contains(ReadFlags::IGNORED) {
+                    return Err(io::Error::other(format!("{dir} is gone")));
+                }
+                // Lost events can be about this file too.
+                let hint = event.events().contains(ReadFlags::QUEUE_OVERFLOW)
+                    || event
+                        .file_name()
+                        .is_some_and(|name| wanted(name.to_bytes()));
+                // A hint that still waits covers this change.
+                if hint && matches!(tx.try_send(()), Err(TrySendError::Closed(()))) {
+                    return Ok(());
+                }
+            }
+            ready.clear_ready();
+        }
     }
 
     /// Whether a netlink datagram says that a policy rule with a priority of ours is gone: one of the

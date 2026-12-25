@@ -686,6 +686,8 @@ mod imp {
     const IP_BIN: &str = "ip";
     /// `resolvectl(1)` binary (systemd-resolved).
     const RESOLVECTL_BIN: &str = "resolvectl";
+    /// `busctl(1)` comes with systemd, as `resolvectl` does.
+    const BUSCTL_BIN: &str = "busctl";
 
     /// Go v1.106.0 router_linux.go:1512-1523,1581-1635 assumes a single
     /// owner. Two runtimes would each delete the other's rules and replace
@@ -828,6 +830,8 @@ mod imp {
         inspected: Vec<Family>,
         /// Interface a `resolvectl` DNS config was applied to, if any.
         dns_if: Option<String>,
+        /// The systemd-resolved that has this config ([`resolved_owner`]).
+        resolved: Option<String>,
     }
 
     impl LinuxHostNet {
@@ -855,6 +859,7 @@ mod imp {
                 policy_lease: None,
                 inspected: Vec::new(),
                 dns_if: None,
+                resolved: None,
             }
         }
 
@@ -1996,7 +2001,30 @@ mod imp {
                 }
                 return Err(error);
             }
+            // Go net/dns/resolved.go:358-383. MagicDNS has no multicast, signatures or TLS, and a host
+            // that asks for them on every link would refuse its answers. Older versions do not know
+            // all of these, and DNS mostly works without them.
+            let options = ["llmnr", "mdns", "dnssec", "dnsovertls"];
+            let options = options.map(|verb| vec![verb.to_owned(), iface.clone(), "no".to_owned()]);
+            // The cache can still say that a name of the tailnet does not exist.
+            let flush = vec!["flush-caches".to_owned()];
+            for argv in options.into_iter().chain([flush]) {
+                if let Err(error) = run(&argv) {
+                    tracing::debug!(%error, "a best-effort DNS setting failed");
+                }
+            }
             Ok(())
+        }
+
+        /// Whether another systemd-resolved runs than the one that got our settings, by its `owner`.
+        /// Before version 252 it forgets that DNS over TLS is off for the link when it starts again. Go
+        /// v1.106.8 also sets everything again then (`net/dns/resolved.go:125-270`).
+        pub(super) fn dns_lost(&self, owner: impl FnOnce() -> Option<String>) -> bool {
+            self.dns_if.is_some() && self.resolved != owner()
+        }
+
+        pub(super) fn set_resolved(&mut self, owner: Option<String>) {
+            self.resolved = owner;
         }
 
         fn clear_dns(
@@ -2075,6 +2103,18 @@ mod imp {
                 String::from_utf8_lossy(&output.stderr).trim()
             )))
         }
+    }
+
+    /// The name of the running systemd-resolved on the system bus. Each start gets a new one. `None`
+    /// if it does not run or cannot be asked.
+    fn resolved_owner() -> Option<String> {
+        let mut command = Command::new(BUSCTL_BIN);
+        command.args(["--system", "call"]);
+        command.args(["org.freedesktop.DBus", "/org/freedesktop/DBus"]);
+        command.args(["org.freedesktop.DBus", "GetNameOwner"]);
+        command.args(["s", "org.freedesktop.resolve1"]);
+        let output = process::output(&mut command, "", process::UNDO_LIMIT).ok()?;
+        (output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     /// Whether a failed resolvectl call means the verb itself is unknown, as
@@ -2664,7 +2704,15 @@ mod imp {
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-            self.apply_dns_with(dns, resolvectl())
+            // Before the change: a restart during it can lose a part of it.
+            let owner = resolved_owner();
+            self.apply_dns_with(dns, resolvectl())?;
+            self.set_resolved(owner);
+            Ok(())
+        }
+
+        fn dns_overwritten(&mut self) -> bool {
+            self.dns_lost(resolved_owner)
         }
 
         fn reachable_dns(&self, dns: &HostDns) -> HostDns {
@@ -2708,6 +2756,54 @@ mod tests {
     use crate::HostDns;
     use imp::LinuxHostNet;
 
+    /// The calls after which DNS works even if they fail.
+    fn best_effort(argv: &[String]) -> bool {
+        ["llmnr", "mdns", "dnssec", "dnsovertls", "flush-caches"].contains(&argv[0].as_str())
+    }
+
+    /// Go v1.106.8 net/dns/resolved.go:358-383, which only logs when one of them fails.
+    #[test]
+    fn the_link_needs_no_signatures_and_no_tls() {
+        for known in [true, false] {
+            let mut host = LinuxHostNet::new();
+            let mut calls = Vec::new();
+            host.apply_dns_with(&scoped_dns(), |args| {
+                calls.push(args.join(" "));
+                match known || !best_effort(args) {
+                    true => Ok(()),
+                    false => Err(HostNetError::Dns("Unknown operation".into())),
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                calls[2..],
+                [
+                    "dns tun0 100.100.100.100",
+                    "llmnr tun0 no",
+                    "mdns tun0 no",
+                    "dnssec tun0 no",
+                    "dnsovertls tun0 no",
+                    "flush-caches"
+                ]
+            );
+        }
+    }
+
+    /// Another systemd-resolved has not all of the settings that the last one got.
+    #[test]
+    fn a_restarted_resolved_has_lost_the_settings() {
+        let owner = |name: &str| Some(format!("s \":1.{name}\""));
+        let mut host = LinuxHostNet::new();
+        assert!(!host.dns_lost(|| owner("7")), "there are none");
+        host.apply_dns_with(&scoped_dns(), |_| Ok(())).unwrap();
+        assert!(!host.dns_lost(|| None), "nobody can tell");
+        assert!(host.dns_lost(|| owner("7")));
+        host.set_resolved(owner("7"));
+        assert!(!host.dns_lost(|| owner("7")));
+        assert!(host.dns_lost(|| owner("8")));
+        assert!(host.dns_lost(|| None), "it is about to start");
+    }
+
     fn scoped_dns() -> HostDns {
         HostDns {
             if_name: "tun0".into(),
@@ -2734,7 +2830,9 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let mut calls = Vec::new();
         host.apply_dns_with(&dns, |args| {
-            calls.push(args.join(" "));
+            if !best_effort(args) {
+                calls.push(args.join(" "));
+            }
             Ok(())
         })
         .unwrap();
@@ -2762,7 +2860,9 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let mut calls = Vec::new();
         host.apply_dns_with(&dns, |args| {
-            calls.push(args.join(" "));
+            if !best_effort(args) {
+                calls.push(args.join(" "));
+            }
             if args[0] == "domain" && args.len() > 60 {
                 return Err(HostNetError::Dns(
                     "resolvectl domain tun0 exited with 1: Argument list too long".into(),
@@ -2801,7 +2901,9 @@ mod tests {
                 .unwrap();
             let mut last = String::new();
             host.apply_dns_with(&dns, |args| {
-                last = args.join(" ");
+                if !best_effort(args) {
+                    last = args.join(" ");
+                }
                 Ok(())
             })
             .unwrap();
@@ -2844,7 +2946,9 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let mut calls = Vec::new();
         host.apply_dns_with(&scoped_dns(), |args| {
-            calls.push(args.join(" "));
+            if !best_effort(args) {
+                calls.push(args.join(" "));
+            }
             Ok(())
         })
         .unwrap();
@@ -2909,7 +3013,9 @@ mod tests {
         let mut calls = Vec::new();
         for dns in [&primary, &scoped_dns(), &HostDns::default()] {
             host.apply_dns_with(dns, |args| {
-                calls.push(args.join(" "));
+                if !best_effort(args) {
+                    calls.push(args.join(" "));
+                }
                 Ok(())
             })
             .unwrap();
@@ -2938,7 +3044,9 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let mut calls = Vec::new();
         host.apply_dns_with(&primary, |args| {
-            calls.push(args.join(" "));
+            if !best_effort(args) {
+                calls.push(args.join(" "));
+            }
             if args[0] == "default-route" {
                 return Err(HostNetError::Dns(
                     "resolvectl default-route tun0 true exited with 1: Unknown operation default-route".into(),
@@ -3023,7 +3131,9 @@ mod tests {
         let mut host = LinuxHostNet::new();
         let mut calls = Vec::new();
         host.apply_dns_with(&scoped_dns(), |args| {
-            calls.push(args[0].clone());
+            if !best_effort(args) {
+                calls.push(args[0].clone());
+            }
             if args[0] == "default-route" {
                 return Err(HostNetError::Dns(
                     "resolvectl default-route tun0 false exited with 1: Unknown operation default-route".into(),

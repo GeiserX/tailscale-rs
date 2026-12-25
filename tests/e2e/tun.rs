@@ -120,6 +120,9 @@ async fn join_and_check(net: &Net, peer: &Device) -> Device {
     }
     prints(&format!("resolvectl dns {NAME}"), DNS_V4).await;
     prints(&format!("resolvectl dns {NAME}"), DNS_V6).await;
+    for option in ["llmnr", "mdns", "dnssec", "dnsovertls"] {
+        prints(&format!("resolvectl {option} {NAME}"), ": no").await;
+    }
     assert!(host_state().contains("ts-input"));
 
     // The system resolver sends the queries through the interface, and the engine answers them.

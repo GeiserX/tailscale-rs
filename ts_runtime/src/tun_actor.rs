@@ -2453,6 +2453,19 @@ impl TunActor {
         self.reconcile_host_dns_with(desired, unreachable);
     }
 
+    /// Apply the last desired host DNS config again, although it did not change.
+    fn reapply_host_dns(&mut self) {
+        // The same live gates `reconcile_host_dns` applies (Go v1.106.0
+        // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
+        let withdraw = self.withdrawn
+            || self.routes_withdrawn
+            || is_self_expired(self.self_node.as_deref(), now_unix_secs())
+            || !self.env.accept_dns();
+        if let Some(guard) = self.host_guard.as_mut() {
+            self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
+        }
+    }
+
     /// Reconcile the host resolver toward an explicit `desired` [`ts_host_net::HostDns`].
     ///
     /// Passing `HostDns::default()` withdraws host DNS and records the empty config as the last
@@ -3057,7 +3070,19 @@ impl TunActor {
         self.env.tun_iface.send_replace(tun_identity);
 
         #[cfg(target_os = "linux")]
-        self.joinset.spawn(restore_rules);
+        {
+            let actor = ctx.actor_ref().downgrade();
+            let check_dns = crate::netmon::watch_resolved(async move || {
+                let Some(actor) = actor.upgrade() else {
+                    return false;
+                };
+                actor.ask(CheckDns).await.is_ok()
+            });
+            spawn_watches(
+                &mut self.joinset,
+                [Box::pin(restore_rules), Box::pin(check_dns)],
+            );
+        }
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -3131,15 +3156,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
             // The routes of a live snapshot went in after a failed recovery: DNS may follow.
             self.reconcile_host_dns();
         } else {
-            // The same live gates `reconcile_host_dns` applies (Go v1.106.0
-            // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
-            let withdraw = self.withdrawn
-                || self.routes_withdrawn
-                || is_self_expired(self.self_node.as_deref(), now_unix_secs())
-                || !self.env.accept_dns();
-            if let Some(guard) = self.host_guard.as_mut() {
-                self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
-            }
+            self.reapply_host_dns();
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
@@ -3160,6 +3177,36 @@ impl Message<RulesDeleted> for TunActor {
         };
         guard.host.restore_exit_routes();
         self.apply_routes_and_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// Run each watch of the host on its own. One that ends or panics leaves the others alone.
+#[cfg(any(target_os = "linux", test))]
+fn spawn_watches<const N: usize>(
+    joinset: &mut JoinSet<()>,
+    watches: [core::pin::Pin<Box<dyn Future<Output = ()> + Send>>; N],
+) {
+    for watch in watches {
+        joinset.spawn(watch);
+    }
+}
+
+/// The resolver of the host can have lost the DNS settings. If so, set them again.
+#[cfg(any(target_os = "linux", test))]
+struct CheckDns;
+
+#[cfg(any(target_os = "linux", test))]
+impl Message<CheckDns> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: CheckDns, ctx: &mut Context<Self, Self::Reply>) {
+        let guard = self.host_guard.as_mut();
+        if !guard.is_some_and(|guard| off_worker(|| guard.host.dns_overwritten())) {
+            return;
+        }
+        tracing::info!("the DNS settings of the host can be gone; setting them again");
+        self.reapply_host_dns();
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
 }
@@ -8589,6 +8636,10 @@ pub(crate) mod tests {
             restores: usize,
             /// Changes of the host after [`HostNet::teardown`].
             after_teardown: usize,
+            /// What [`HostNet::dns_overwritten`] answers until the next apply.
+            dns_overwritten: bool,
+            /// Stands for a program that runs until somebody sends: [`HostNet::apply_dns`] waits.
+            dns_waits: Option<std::sync::mpsc::Receiver<()>>,
         }
 
         struct FakeHostNet {
@@ -8634,6 +8685,11 @@ pub(crate) mod tests {
             fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
                 let mut log = self.log.lock().unwrap();
                 log.dns_calls.push(dns.clone());
+                log.dns_overwritten = false;
+                if let Some(end) = log.dns_waits.take() {
+                    end.recv_timeout(Duration::from_secs(5))
+                        .map_err(|e| HostNetError::Dns(e.to_string()))?;
+                }
                 let v6 = !log.v6_unaddressed;
                 log.dns_registered = dns.nameservers.clone();
                 log.dns_registered.retain(|ip| ip.is_ipv4() || v6);
@@ -8641,6 +8697,10 @@ pub(crate) mod tests {
                     Some(Err(msg)) => Err(HostNetError::Dns(msg)),
                     _ => Ok(()),
                 }
+            }
+
+            fn dns_overwritten(&mut self) -> bool {
+                self.log.lock().unwrap().dns_overwritten
             }
 
             fn firewall_mode(&self) -> &'static str {
@@ -9121,6 +9181,84 @@ pub(crate) mod tests {
             assert_eq!(dns_calls[0], dns_calls[1]);
             assert_eq!(dns_calls[1].nameservers, magic_dns());
             assert_eq!(dns_calls[1].search_domains, vec!["tailnet.ts.net"]);
+        }
+
+        // Go v1.106.8 net/dns/resolved.go:125-270.
+        #[tokio::test]
+        async fn a_resolver_that_lost_the_settings_gets_them_again() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor.ask(super::super::CheckDns).await.unwrap();
+            let dns = Some(dns_cfg(&["tailnet.ts.net"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            let attach = AttachHostForTest {
+                host,
+                if_name: "tun0".into(),
+                self_node: fixture_node(),
+            };
+            actor.ask(attach).await.unwrap();
+            let calls = || log.lock().unwrap().dns_calls.clone();
+
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert_eq!(calls().len(), 1, "they are still there");
+            log.lock().unwrap().dns_overwritten = true;
+            for _ in 0..2 {
+                actor.ask(super::super::CheckDns).await.unwrap();
+                assert_eq!(calls().len(), 2);
+            }
+            assert_eq!(calls()[0], calls()[1]);
+
+            // Not those that the user no longer wants.
+            prefs.accept_dns.send_replace(false);
+            log.lock().unwrap().dns_overwritten = true;
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert!(calls()[2].nameservers.is_empty());
+        }
+
+        /// Neither a watch that ends nor one that fails takes another one with it.
+        #[tokio::test(start_paused = true)]
+        async fn the_watches_of_the_host_do_not_stop_each_other() {
+            for broken in 0..2 {
+                for panics in [false, true] {
+                    let mut joinset = tokio::task::JoinSet::new();
+                    let checks = Arc::new(std::sync::Mutex::new([0, 0]));
+                    let counted = checks.clone();
+                    let check = move |which: usize| {
+                        counted.lock().unwrap()[which] += 1;
+                        assert!(!panics || which != broken, "a check that fails");
+                        which != broken
+                    };
+                    let watches = crate::netmon::tests::watches(check);
+                    super::super::spawn_watches(&mut joinset, watches);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let checks = *checks.lock().unwrap();
+                    assert_eq!(checks[broken], 1);
+                    assert!(checks[1 - broken] >= 5, "{checks:?}");
+                }
+            }
+        }
+
+        /// The programs that set DNS can take seconds. The only worker thread has other tasks too.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn other_tasks_run_while_the_host_changes() {
+            let (actor, _env, _prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let dns = Some(dns_cfg(&["tailnet.ts.net"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            let (end, wait) = std::sync::mpsc::channel();
+            log.lock().unwrap().dns_waits = Some(wait);
+            let attach = AttachHostForTest {
+                host,
+                if_name: "tun0".into(),
+                self_node: fixture_node(),
+            };
+            actor.tell(attach).await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                end.send(()).unwrap();
+            });
+            actor.ask(super::super::CheckDns).await.unwrap();
+            assert!(dns_health_rx.borrow().is_none());
         }
 
         // Apply failure records a health warning and is retried on the next identical event;

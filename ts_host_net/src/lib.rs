@@ -371,6 +371,12 @@ pub trait HostNet: Send + Sync {
         dns.clone()
     }
 
+    /// Whether the settings that [`Self::apply_dns`] made can be gone, because another program replaced
+    /// them or the resolver of the host started again. The next `apply_dns` puts them back.
+    fn dns_overwritten(&mut self) -> bool {
+        false
+    }
+
     /// Which firewall the routes use and why, as `nft-inuse` or `ipt-default` (Go
     /// `NetInfo.FirewallMode`). Empty before an apply chose one, and on a host where this crate
     /// manages no firewall.
