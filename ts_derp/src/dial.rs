@@ -109,13 +109,15 @@ pub(crate) async fn dial_region_tls_with_local<'c>(
             ts_tls_util::connect_insecure(server_name(&server.hostname)?, conn).await?
         }
         TlsValidationConfig::SelfSigned { sha256 } => {
-            // Self-hosted / self-signed DERP (e.g. embedded in a self-hosted control plane): accept
-            // exactly the cert whose DER matches the configured SHA-256 pin. The
-            // SNI still uses the configured hostname (typically an IP literal),
-            // but trust is the pin, not the public PKI. Fail-closed: a mismatched
-            // cert is a hard handshake error, never a downgrade.
-            ts_tls_util::connect_pinned(server_name(&server.hostname)?.to_owned(), *sha256, conn)
-                .await?
+            // Self-hosted / self-signed DERP: accept the cert whose DER matches the SHA-256 pin.
+            // When `HostName` is empty, pass the dialed IP literal so hostname verification is
+            // skipped, matching Go `net/tlsdial/tlsdial.go:340`.
+            let sni = if server.hostname.is_empty() {
+                ServerName::IpAddress(remote_addr.ip().into())
+            } else {
+                server_name(&server.hostname)?.to_owned()
+            };
+            ts_tls_util::connect_pinned(sni, *sha256, conn).await?
         }
         TlsValidationConfig::InvalidPin => {
             tracing::error!(%server.hostname, "refusing DERP server with malformed sha256-raw pin");
@@ -613,5 +615,37 @@ mod tests {
         .await
         .expect("malformed pin must fail promptly rather than starting a TLS handshake");
         assert!(matches!(dial_res, Err(Error::InvalidParam)));
+    }
+
+    #[tokio::test]
+    async fn pinned_tls_dial_with_empty_hostname_starts_handshake() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = ServerConnInfo {
+            hostname: String::new(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::SelfSigned { sha256: [0; 32] },
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        };
+        let hello = async {
+            let mut conn = listener.accept().await.unwrap().0;
+            conn.read_u8().await.expect("client starts a TLS handshake")
+        };
+        let dial = async {
+            let ended = dial_region_tls([&srv]).await.map(|_| ());
+            panic!("dial ended before handshake: {ended:?}")
+        };
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! { biased; first = hello => first, never = dial => never }
+        })
+        .await
+        .expect("handshake starts in time");
+        assert_eq!(first, 22, "TLS handshake record");
     }
 }
