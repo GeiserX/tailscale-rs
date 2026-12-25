@@ -12,7 +12,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{
     AdvertisementTarget, DiscoAdvertisementState,
-    async_tokio::{LearnedDiscoKey, UnderlaySender},
+    async_tokio::{DiscoKeyHook, UnderlaySender},
     drop_oldest::{self, Stamp},
     packet_queue,
 };
@@ -937,15 +937,8 @@ impl kameo::Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        //
-        // The dataplane does not wait for the bus, and a peer can advertise as often as it likes.
-        // Only the last key of each peer counts, so only that one waits.
-        let (disco_key_tx, disco_key_rx) = latest::channel();
-        dataplane
-            .install_disco_key_hook(Some(Arc::new(move |learned: LearnedDiscoKey| {
-                disco_key_tx.send(learned.0, learned);
-            })))
-            .await;
+        let (hook, disco_key_rx) = disco_advert_channel();
+        dataplane.install_disco_key_hook(Some(hook)).await;
 
         let disco_key_task =
             tokio::task::spawn(forward_disco_key_adverts(disco_key_rx, env.clone()));
@@ -1459,22 +1452,57 @@ fn apply_tunnel_peer(
     );
 }
 
-/// Publish each TSMP disco-key advertisement the data plane learns as a
-/// [`PeerDiscoKeyAdvertisement`] for the peer tracker, under
-/// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so none lands between a map's two
-/// bus messages. Ends when the data plane drops its hook.
-async fn forward_disco_key_adverts(
-    mut adverts: latest::Receiver<PeerId, LearnedDiscoKey>,
-    env: Env,
-) {
-    while let Some((peer, advert)) = adverts.recv().await {
-        let key = ts_keys::DiscoPublicKey::from(advert.key);
+/// The tracker ignores an unchanged TSMP key, even when the control key is active.
+/// The last two distinct keys suffice to distinguish a rotation back from a duplicate.
+#[derive(Clone, Copy)]
+pub(crate) struct PendingAdvert {
+    pub(crate) peer: PeerId,
+    previous: Option<ts_keys::DiscoPublicKey>,
+    latest: ts_keys::DiscoPublicKey,
+}
 
-        tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
+impl PendingAdvert {
+    pub(crate) fn new(peer: PeerId, latest: ts_keys::DiscoPublicKey) -> Self {
+        Self {
+            peer,
+            previous: None,
+            latest,
+        }
+    }
 
+    fn merge(&mut self, new: Self) {
+        if new.latest != self.latest {
+            self.previous = Some(self.latest);
+            self.latest = new.latest;
+        }
+    }
+}
+
+/// The packet pump hands off each advertisement without waiting for the bus.
+pub(crate) fn disco_advert_channel() -> (DiscoKeyHook, latest::Receiver<PeerId, PendingAdvert>) {
+    let (tx, rx) = latest::channel();
+    let hook: DiscoKeyHook = Arc::new(move |(peer, advert)| {
+        tx.send_with(
+            peer,
+            PendingAdvert::new(peer, advert.key.into()),
+            PendingAdvert::merge,
+        );
+    });
+    (hook, rx)
+}
+
+/// Publish pending TSMP advertisements in order under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so neither a map nor an
+/// observation splits a rotation. Ends when the data plane drops its hook.
+async fn forward_disco_key_adverts(mut adverts: latest::Receiver<PeerId, PendingAdvert>, env: Env) {
+    while let Some(advert) = adverts.recv().await {
+        let peer = advert.peer;
         let _order = env.tracker_input_order().await;
-        if let Err(e) = env.publish(PeerDiscoKeyAdvertisement { peer, key }).await {
-            tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
+        for key in advert.previous.into_iter().chain([advert.latest]) {
+            tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
+            if let Err(e) = env.publish(PeerDiscoKeyAdvertisement { peer, key }).await {
+                tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
+            }
         }
     }
 }
@@ -1487,7 +1515,7 @@ pub(crate) mod test_support {
 
     /// Run the real forwarder until its channel closes.
     pub(crate) async fn forward_adverts(
-        adverts: latest::Receiver<PeerId, LearnedDiscoKey>,
+        adverts: latest::Receiver<PeerId, PendingAdvert>,
         env: Env,
     ) {
         forward_disco_key_adverts(adverts, env).await;
