@@ -530,8 +530,7 @@ impl DataPlane {
     /// Install this before [`run`](Self::run) starts: an advertisement arrives immediately after a
     /// WireGuard session is established, so a sink installed later can miss the first one.
     ///
-    /// The sink has no limit, and a peer decides how often it advertises. Read it without waiting for
-    /// anything else, or use [`install_disco_key_hook`](Self::install_disco_key_hook).
+    /// Drain this unbounded sink promptly or use [`install_disco_key_hook`](Self::install_disco_key_hook).
     pub async fn install_disco_key_sink(&self, sink: Option<DataplaneToDiscoKeySink>) {
         let hook = sink.map(|sink| -> DiscoKeyHook {
             Arc::new(move |learned| {
@@ -549,8 +548,8 @@ impl DataPlane {
     /// disco-key advertisement. It replaces a sink from
     /// [`install_disco_key_sink`](Self::install_disco_key_sink), and the reverse.
     ///
-    /// The data plane calls it between packets, so it must not block. It can keep only the last key
-    /// of each peer: a newer advertisement replaces the one before.
+    /// The data plane calls it between packets, so it must not block. When coalescing advertisements,
+    /// keep the last two distinct keys per peer to distinguish a rotation from a duplicate.
     pub async fn install_disco_key_hook(&self, hook: Option<DiscoKeyHook>) {
         self.core_state.lock().await.disco_key_sink = hook;
     }

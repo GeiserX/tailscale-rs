@@ -1870,7 +1870,7 @@ async fn a_tsmp_advert_waiting_behind_a_map_comes_after_both_of_its_messages() {
     let (_tap, seen) = order_tap(&rig).await;
     let held = plug_bus(&env).await;
 
-    let (feed, observed, taken) = relayed(|(peer, _): &(PeerId, _)| *peer);
+    let (feed, observed, taken) = relayed(|advert: &crate::dataplane::PendingAdvert| advert.peer);
     let step = Step::Map {
         open: SessionOpen::Fresh,
         frame: whole(&[P::new(2, 2)]),
@@ -1895,13 +1895,9 @@ async fn a_tsmp_advert_waiting_behind_a_map_comes_after_both_of_its_messages() {
             observed,
             env.clone(),
         ));
-        feed.send((
+        feed.send(crate::dataplane::PendingAdvert::new(
             PeerId(77),
-            ts_packet::tsmp::DiscoKeyAdvertisement {
-                src: "192.0.2.77".parse().unwrap(),
-                dst: "192.0.2.1".parse().unwrap(),
-                key: [0x31; 32],
-            },
+            [0x31; 32].into(),
         ))
         .expect("the forwarder is listening");
         // The forwarder has the advertisement: it is blocked behind the map (on the lock, or on
@@ -1925,6 +1921,43 @@ async fn a_tsmp_advert_waiting_behind_a_map_comes_after_both_of_its_messages() {
         .filter(|t| *t != "peer-state")
         .collect::<Vec<_>>();
     assert_eq!(order, ["update", "install", "advert"]);
+}
+
+/// A repeated TSMP key leaves control active. A rotation back to that same key reactivates it.
+#[tokio::test]
+async fn coalesced_adverts_match_ordered_delivery() {
+    async fn prepared(name: &str) -> Rig {
+        let mut rig = Rig::new(name).await;
+        rig.fresh(whole(&[P::new(2, 2).disco(0x10)])).await;
+        rig.step(Step::Tsmp { peer: 2, key: 0x11 }).await;
+        let o = rig.step(Step::Observed { peer: 2, key: 0x10 }).await;
+        assert!(row(&o, 2).contains(",d=10,i=11,"));
+        rig
+    }
+
+    for keys in [[0x11, 0x11], [0x12, 0x11]] {
+        let mut ordered = prepared("ordered-adverts").await;
+        let mut queued = prepared("queued-adverts").await;
+        let peer = queued.0.peer_id(2).await;
+        let (tx, rx) = crate::dataplane::disco_advert_channel();
+        for key in keys {
+            ordered.0.step::<Branch>(&Step::Tsmp { peer: 2, key }).await;
+            let advert = ts_packet::tsmp::DiscoKeyAdvertisement {
+                src: "192.0.2.2".parse().unwrap(),
+                dst: "192.0.2.1".parse().unwrap(),
+                key: [key; 32],
+            };
+            tx((peer, advert));
+        }
+        drop(tx);
+        crate::dataplane::test_support::forward_adverts(rx, queued.0.env.clone()).await;
+        let expected = ordered.0.observe().await;
+        let got = queued.0.observe().await;
+        assert_eq!(row(&got, 2), row(&expected, 2), "keys {keys:x?}");
+        if keys[0] == keys[1] {
+            assert!(up(&got).is_empty(), "duplicates must not republish");
+        }
+    }
 }
 
 /// The outcome the order protects (the base's): A holds TSMP key T (0x11) over control's key X

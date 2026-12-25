@@ -50,9 +50,20 @@ pub(crate) struct Sender<K, V>(Arc<Shared<K, V>>);
 impl<K: Copy + Eq + Hash, V> Sender<K, V> {
     /// Replace the value of `key`. It keeps its place if the one before was not read yet.
     pub(crate) fn send(&self, key: K, value: V) {
+        self.send_with(key, value, |pending, new| *pending = new);
+    }
+
+    /// Combine a new value with the one still waiting for this key, if any.
+    pub(crate) fn send_with(&self, key: K, value: V, merge: impl FnOnce(&mut V, V)) {
+        use std::collections::hash_map::Entry;
+
         let mut state = self.0.lock();
-        if state.values.insert(key, value).is_none() {
-            state.order.push_back(key);
+        match state.values.entry(key) {
+            Entry::Occupied(mut entry) => merge(entry.get_mut(), value),
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                state.order.push_back(key);
+            }
         }
         drop(state);
         self.0.changed.notify_one();
