@@ -677,6 +677,9 @@ impl crate::Device {
     /// so a peer's `tailscale ssh` can check them (Go `ipn/ipnlocal/local.go:7087-7100`). Dropping
     /// the future stops the server and withdraws them. A server on another port is not advertised:
     /// peers take the advertised keys as those of the node's port 22.
+    ///
+    /// An `inactivity_timeout` of 10 minutes in `config` counts as not set, because it is the default of
+    /// [`russh`]. See "Environment" in the [module docs](crate::ssh#environment).
     pub async fn serve_ssh<H>(
         self: Arc<Self>,
         config: russh::server::Config,
@@ -782,6 +785,9 @@ impl crate::Device {
     /// (`<shell> -c <cmd>`) is **not** supported because [`ChannelEvent`] does not surface an SSH
     /// `exec` request in this fork's channel abstraction.
     ///
+    /// An `inactivity_timeout` of 10 minutes in `config` counts as not set, because it is the default of
+    /// [`russh`]. See "Environment" in the [module docs](crate::ssh#environment).
+    ///
     /// [`Device::authorize_ssh`]: crate::Device::authorize_ssh
     pub async fn listen_ssh(
         self: Arc<Self>,
@@ -796,6 +802,9 @@ impl crate::Device {
     ///
     /// Wrapper around [`serve_ssh`][crate::Device::serve_ssh] to specifically use
     /// [`ChannelServer`] around a [`RatatuiTerm`] using `App`.
+    ///
+    /// An `inactivity_timeout` of 10 minutes in `config` counts as not set, because it is the default of
+    /// [`russh`]. See "Environment" in the [module docs](crate::ssh#environment).
     pub async fn serve_ssh_tui<App>(
         self: Arc<Self>,
         config: russh::server::Config,
