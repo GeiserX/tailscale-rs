@@ -768,6 +768,17 @@ impl Peer {
         self.handshake.record_timestamp(handshake.timestamp);
         // Past the guard `now` is later than `last`, so the time only moves forward.
         self.last_initiation_consumption = Some(now);
+
+        let session_id = endpoint.ids.allocate_session(self.id);
+        let Some((keypair, packet)) =
+            handshake.respond(session_id, &self.config.psk, &self.cookie_sender, now)
+        else {
+            // A key exchange with one of the peer's keys gives zero. Reading the initiation refuses
+            // those keys already, so this is a second line of defence.
+            endpoint.ids.remove_session(session_id);
+            tracing::debug!(peer_id = ?self.id, "dropping a handshake initiation with an invalid key");
+            return;
+        };
         self.stats.received_handshake(len);
         self.note_session_derived(endpoint);
 
@@ -778,9 +789,6 @@ impl Peer {
         // (redundant) handshake racing the one this initiation is establishing.
         self.cancel_new_handshake();
 
-        let session_id = endpoint.ids.allocate_session(self.id);
-        let (keypair, packet) =
-            handshake.respond(session_id, &self.config.psk, &self.cookie_sender, now);
         // The keypair waits in `next` for the initiator's first packet. An initiation of ours in
         // flight stays (simultaneous initiation, D2); if it is still the one in flight when that
         // packet confirms the keypair, it is dropped then.
@@ -986,7 +994,7 @@ impl Peer {
         self.retry_owed = false;
         // TODO most of this logic might be better in the `handshake` module.
         let session_id = endpoint.ids.allocate_session(self.id);
-        let (handshake, mut packet) = initiate_handshake(
+        let Some((handshake, mut packet)) = initiate_handshake(
             // `.clone()`: `initiate_handshake` takes the private key by value (it stores it in the
             // returned `SentHandshake`), and the key is no longer `Copy`. The endpoint keeps its
             // own long-lived copy in `endpoint.identity`; this clones it for the new session.
@@ -995,7 +1003,15 @@ impl Peer {
             session_id,
             endpoint.timestamps.now(),
             self.config.hybrid,
-        );
+        ) else {
+            // A key exchange with the peer's static key gives zero, so no session with this key can
+            // be secret. wireguard-go sends nothing either (`CreateMessageInitiation`). The staged
+            // packets could never go out, so they are dropped, and no timer retries.
+            endpoint.ids.remove_session(session_id);
+            self.staged = Queue::default();
+            tracing::warn!(peer_id = ?self.id, "the peer's node key is invalid; sending no handshake");
+            return;
+        };
         // Tailscale marks retried hybrid initiations so they can take a more reliable path
         // (wireguard-go `SendHandshakeInitiation`). Classic ones stay standard WireGuard.
         if is_retry && self.config.hybrid {
@@ -1961,6 +1977,28 @@ mod tests {
             seen.len() > 1,
             "the delay must actually be jittered, not a constant"
         );
+    }
+
+    /// A peer whose static key is of small order gets no handshake, now or later, and leaves
+    /// nothing behind: no session id, no staged packet and no armed timer.
+    #[test]
+    fn a_peer_with_a_low_order_key_gets_no_handshake() {
+        let mut ep = Endpoint::new(NodeKeyPair::new());
+        let peer = PeerId(1);
+        let config = PeerConfig {
+            key: [0; 32].into(),
+            psk: [0; 32].into(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        };
+        ep.upsert_peer(peer, config);
+        for _ in 0..2 {
+            let sent = ep.send([(peer, vec![PacketMut::from(&b"data"[..])])]);
+            assert_eq!(sent, SendResult::default());
+        }
+        assert_eq!(ep.session_id_count(), 0);
+        assert!(ep.peers[&peer].staged.0.is_empty());
+        assert!(ep.next_event().is_none());
     }
 
     #[test]
@@ -3643,7 +3681,8 @@ mod tests {
             session_id,
             timestamp,
             false,
-        );
+        )
+        .unwrap();
         // The initiation's mac1 must verify against the *recipient's* key (responder); the returned
         // mac1 is what an initiator keeps to authenticate a cookie reply.
         let mac1 = MACSender::new(&to.public).write_macs(pkt.as_mut());
@@ -4795,7 +4834,8 @@ mod tests {
             session_id,
             timestamp,
             false,
-        );
+        )
+        .unwrap();
         MACSender::new(&to.public).write_macs(pkt.as_mut());
         pkt
     }
