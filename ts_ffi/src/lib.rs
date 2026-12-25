@@ -373,7 +373,7 @@ pub extern "C" fn ts_ipv6_addr(dev: &device, dst: &mut in6_addr_t) -> ffi::c_int
             }
         };
 
-        dst.0 = addr.segments();
+        *dst = addr.into();
 
         0
     })
