@@ -438,9 +438,9 @@ impl HostGuard {
         let mut base = Vec::new();
         if !config.is_withdrawal()
             && !config.match_domains.iter().any(|d| d == primary)
-            && !self.host.splits_dns().map_err(unreadable)?
+            && !self.host.splits_dns(&config.if_name).map_err(unreadable)?
         {
-            let host = self.host.base_dns().map_err(unreadable)?;
+            let host = self.host.base_dns(&config.if_name).map_err(unreadable)?;
             if host.nameservers.is_empty() {
                 return Err(
                     "Your device has no system DNS servers for Tailscale to forward queries to, so \
@@ -8870,11 +8870,13 @@ pub(crate) mod tests {
                 self.log.lock().unwrap().dns_warning.clone()
             }
 
-            fn splits_dns(&mut self) -> Result<bool, HostNetError> {
+            fn splits_dns(&mut self, if_name: &str) -> Result<bool, HostNetError> {
+                assert!(!if_name.is_empty());
                 Ok(self.log.lock().unwrap().base_dns.is_none())
             }
 
-            fn base_dns(&mut self) -> Result<ts_host_net::BaseDns, HostNetError> {
+            fn base_dns(&mut self, if_name: &str) -> Result<ts_host_net::BaseDns, HostNetError> {
+                assert!(!if_name.is_empty());
                 let base = self.log.lock().unwrap().base_dns.clone().unwrap();
                 base.map_err(HostNetError::Dns)
             }

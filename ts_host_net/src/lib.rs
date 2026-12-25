@@ -385,12 +385,13 @@ pub trait HostNet: Send + Sync {
     /// Whether the host can send only the names in `match_domains` to `nameservers` (Go
     /// `OSConfigurator.SupportsSplitDNS`). Without that, [`Self::apply_dns`] takes only a config with
     /// [`PRIMARY_RESOLVER_DOMAIN`]. The nameservers then get the queries for all names, so they must
-    /// pass those of other names on to the servers of [`Self::base_dns`].
+    /// pass those of other names on to the servers of [`Self::base_dns`]. `if_name` is the interface of
+    /// this node, as in [`HostDns::if_name`].
     ///
     /// # Errors
     ///
     /// If it is not clear which program sets the DNS of the host.
-    fn splits_dns(&mut self) -> Result<bool, HostNetError> {
+    fn splits_dns(&mut self, _if_name: &str) -> Result<bool, HostNetError> {
         Ok(true)
     }
 
@@ -400,7 +401,7 @@ pub trait HostNet: Send + Sync {
     /// # Errors
     ///
     /// If they cannot be read, and [`HostNetError::Unsupported`] on a host that splits DNS.
-    fn base_dns(&mut self) -> Result<BaseDns, HostNetError> {
+    fn base_dns(&mut self, _if_name: &str) -> Result<BaseDns, HostNetError> {
         Err(HostNetError::Unsupported)
     }
 

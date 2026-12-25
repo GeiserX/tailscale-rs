@@ -843,6 +843,9 @@ mod imp {
         /// What sets the DNS of this host, once that is known.
         #[cfg(any(target_os = "linux", all(test, unix)))]
         pub(super) dns: Option<crate::linux_dns::Backend>,
+        /// The IPv6 routes are gone from the interface, whatever `installed_routes` says.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        v6_routes_lost: bool,
     }
 
     impl LinuxHostNet {
@@ -875,6 +878,7 @@ mod imp {
                 dns_stays: None,
                 #[cfg(any(target_os = "linux", all(test, unix)))]
                 dns: None,
+                v6_routes_lost: false,
             }
         }
 
@@ -886,6 +890,27 @@ mod imp {
             } else {
                 MAIN_ROUTE_TABLE
             }
+        }
+
+        /// Call `set`, which takes the IPv6 routes off the interface if `drops_v6`, and put them back.
+        #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+        pub(super) fn keep_v6_routes_with(
+            &mut self,
+            drops_v6: bool,
+            ops: &impl IpOps,
+            set: impl FnOnce(&mut Self) -> Result<(), HostNetError>,
+        ) -> Result<(), HostNetError> {
+            self.v6_routes_lost |= drops_v6;
+            // It can drop them and fail then.
+            let result = set(self);
+            if self.v6_routes_lost {
+                let routes = &self.installed_routes;
+                for net in routes.installed().iter().filter(|net| net.addr().is_ipv6()) {
+                    ops.route_add(routes.if_name(), net, self.route_table())?;
+                }
+                self.v6_routes_lost = false;
+            }
+            result
         }
 
         fn any_rule_installed(&self) -> bool {
@@ -2731,10 +2756,14 @@ mod imp {
     #[cfg(target_os = "linux")]
     impl LinuxHostNet {
         /// Go chooses once too, when it starts.
-        fn dns_backend(&mut self, end: Instant) -> Result<&mut Backend, HostNetError> {
+        fn dns_backend(
+            &mut self,
+            if_name: &str,
+            end: Instant,
+        ) -> Result<&mut Backend, HostNetError> {
             Ok(match self.dns.take() {
                 Some(backend) => self.dns.insert(backend),
-                None => self.dns.insert(Backend::detect(end)?),
+                None => self.dns.insert(Backend::detect(if_name, end)?),
             })
         }
 
@@ -2749,11 +2778,14 @@ mod imp {
         /// left then.
         fn ask_dns_backend<T>(
             &mut self,
+            if_name: &str,
             limit: std::time::Duration,
             ask: impl FnOnce(&Backend, Instant) -> Result<T, HostNetError>,
         ) -> Result<T, HostNetError> {
             let end = Instant::now() + limit;
-            let answer = self.dns_backend(end).and_then(|backend| ask(backend, end));
+            let answer = self
+                .dns_backend(if_name, end)
+                .and_then(|backend| ask(backend, end));
             let left = end.saturating_duration_since(Instant::now());
             self.dns_left = answer.is_ok().then_some(left);
             answer
@@ -2782,9 +2814,12 @@ mod imp {
                     // Nobody asks anything before.
                     return self.withdraw_dns(dns_end());
                 }
-                let backend = self.dns_backend(end)?;
+                let backend = self.dns_backend(&dns.if_name, end)?;
                 if !matches!(backend, Backend::Resolved { .. }) {
-                    return backend.set(&dns, end);
+                    let drops_v6 = backend.drops_v6_routes();
+                    return self.keep_v6_routes_with(drops_v6, &SystemIp, |this| {
+                        this.dns_backend(&dns.if_name, end)?.set(&dns, end)
+                    });
                 }
             }
             // Before the change: a restart during it can lose a part of it.
@@ -2809,14 +2844,14 @@ mod imp {
         }
 
         #[cfg(target_os = "linux")]
-        fn splits_dns(&mut self) -> Result<bool, HostNetError> {
-            self.ask_dns_backend(process::DNS_LIMIT, Backend::splits)
+        fn splits_dns(&mut self, if_name: &str) -> Result<bool, HostNetError> {
+            self.ask_dns_backend(if_name, process::DNS_LIMIT, Backend::splits)
         }
 
         #[cfg(target_os = "linux")]
-        fn base_dns(&mut self) -> Result<crate::BaseDns, HostNetError> {
+        fn base_dns(&mut self, if_name: &str) -> Result<crate::BaseDns, HostNetError> {
             let left = self.dns_left.unwrap_or(process::DNS_LIMIT);
-            let base = self.ask_dns_backend(left, Backend::base)?;
+            let base = self.ask_dns_backend(if_name, left, Backend::base)?;
             if base.nameservers.is_empty() {
                 // The caller changes nothing then, so the next change is another one.
                 self.dns_left = None;
@@ -3147,9 +3182,9 @@ mod tests {
             match_domains: vec![".".to_owned()],
         };
         for _ in 0..2 {
-            assert!(!host.splits_dns().unwrap());
+            assert!(!host.splits_dns("ts0").unwrap());
             std::thread::sleep(IDLE);
-            assert_eq!(host.base_dns().unwrap().nameservers.len(), 1);
+            assert_eq!(host.base_dns("ts0").unwrap().nameservers.len(), 1);
             let (_, spent) = *calls.lock().unwrap();
             std::thread::sleep(IDLE);
             host.apply_dns(&dns).unwrap();
@@ -3160,8 +3195,8 @@ mod tests {
             assert!(limits[2] > ALL - spent - IDLE / 2, "{limits:?} {spent:?}");
         }
         // Without a server there is no change, and taking the settings back is always a new one.
-        host.splits_dns().unwrap();
-        host.base_dns().unwrap();
+        host.splits_dns("ts0").unwrap();
+        host.base_dns("ts0").unwrap();
         host.apply_dns(&HostDns::default()).unwrap();
         let (limits, _) = std::mem::take(&mut *calls.lock().unwrap());
         assert!(limits[2] > ALL - Duration::from_millis(50), "{limits:?}");
@@ -4230,6 +4265,36 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn ipv6_routes_come_back_after_a_dns_program_dropped_them() {
+        let mut fake = FakeIp {
+            policy_v6: true,
+            v6_usable: true,
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let desired = HostRoutes {
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..routes(vec!["0.0.0.0/0".parse().unwrap()])
+        };
+        fake.apply(&mut host, &desired, true).unwrap();
+        fake.take();
+        host.keep_v6_routes_with(false, &fake, |_| Ok(())).unwrap();
+        assert!(fake.take().is_empty());
+
+        // Neither its own failure nor that of a route ends the attempts.
+        let refuses = |_: &mut LinuxHostNet| Err(HostNetError::Dns("refused".into()));
+        fake.fail_route = Some("8000::/1");
+        host.keep_v6_routes_with(true, &fake, refuses).unwrap_err();
+        fake.fail_route = None;
+        fake.take();
+        host.keep_v6_routes_with(false, &fake, |_| Ok(())).unwrap();
+        let back = ["::/1", "8000::/1"].map(|net| format!("route-add tun0 {net} table 52"));
+        assert_eq!(fake.take(), back);
+        host.keep_v6_routes_with(false, &fake, |_| Ok(())).unwrap();
+        assert!(fake.take().is_empty());
     }
 
     #[test]

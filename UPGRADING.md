@@ -17,6 +17,8 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   Where Debian's `resolvconf` or openresolv manages that file, the node gives its settings to that program
   instead. Before, it left DNS alone and gave a health warning. If you do not want that, set
   `Config::accept_dns` to `false`, or call `Device::set_accept_dns(false)` on a running node.
+- In TUN mode with NetworkManager 1.26.0 to 1.26.5 and systemd-resolved, setting DNS now needs `nmcli`,
+  which comes with NetworkManager.
 
 ## 0.72.0
 

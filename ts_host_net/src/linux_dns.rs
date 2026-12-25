@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{BaseDns, HostDns, HostNetError, process, valid_dns_name};
+use crate::{BaseDns, HostDns, HostNetError, process, valid_dns_name, valid_if_name};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Go's name, so that Go's tailscaled restores it too.
@@ -516,6 +516,184 @@ impl Openresolv {
     }
 }
 
+/// NetworkManager 1.26.0 to 1.26.5 (Go v1.106.8 `net/dns/nm.go`), which passes the settings on to
+/// systemd-resolved. `nmcli device modify` makes the calls that Go makes itself: it takes the settings in
+/// use from the interface and applies them again with ours.
+pub(crate) struct NetworkManager {
+    run: Run,
+    /// The interface of this node. It can have settings of an earlier process.
+    if_name: String,
+    /// Whether it can have settings of this process.
+    is_set: bool,
+    /// Whether it took our settings for that interface.
+    has_interface: bool,
+}
+
+impl NetworkManager {
+    fn new(if_name: &str, run: Run) -> Self {
+        Self {
+            run,
+            if_name: if_name.to_owned(),
+            is_set: false,
+            has_interface: false,
+        }
+    }
+
+    fn set(&mut self, dns: &HostDns, end: Instant) -> Result<(), HostNetError> {
+        if !valid_if_name(&dns.if_name) {
+            let why = format!("invalid interface name: {:?}", dns.if_name);
+            return Err(HostNetError::Dns(why));
+        }
+        let (primary, match_domains) = crate::primary_and_domains(&dns.match_domains);
+        let mut search = Vec::new();
+        for (mark, domains) in [("", &dns.search_domains), ("~", &match_domains)] {
+            for domain in domains {
+                // One can be in both lists.
+                if !search.iter().any(|(_, known)| *known == domain) {
+                    search.push((mark, domain));
+                }
+            }
+        }
+        let search = search
+            .iter()
+            .map(|(mark, domain)| format!("{mark}{domain}."));
+        let search: Vec<_> = search.chain(primary.then(|| "~.".to_owned())).collect();
+        (self.if_name, self.is_set) = (dns.if_name.clone(), true);
+        self.modify(
+            &dns.if_name,
+            &dns.nameservers,
+            &search.join(","),
+            primary,
+            // It can take a moment to notice the address of a new interface.
+            end.min(Instant::now() + CALL_LIMIT),
+            end,
+        )?;
+        self.has_interface = true;
+        Ok(())
+    }
+
+    fn clear(&mut self, end: Instant) -> Result<(), HostNetError> {
+        if !self.is_set {
+            return Ok(());
+        }
+        self.modify(&self.if_name, &[], "", false, Instant::now(), end)?;
+        self.is_set = false;
+        self.has_interface = false;
+        Ok(())
+    }
+
+    fn modify(
+        &self,
+        if_name: &str,
+        nameservers: &[IpAddr],
+        search: &str,
+        primary: bool,
+        retry_until: Instant,
+        end: Instant,
+    ) -> Result<(), HostNetError> {
+        let servers = |v6: bool| {
+            let ips = nameservers.iter().filter(|ip| ip.is_ipv6() == v6);
+            ips.map(IpAddr::to_string).collect::<Vec<_>>().join(",")
+        };
+        let priority = |servers: &str| match (servers, primary) {
+            // After those of all others.
+            ("", _) => "200",
+            // Before them, without hiding them.
+            (_, false) => "1",
+            // Only these.
+            (_, true) => "-2147483648",
+        };
+        let (v4, v6) = (servers(false), servers(true));
+        let mut args = vec!["device", "modify", if_name];
+        args.extend(["ipv4.dns", &v4, "ipv4.dns-search", search]);
+        args.extend(["ipv4.dns-priority", priority(&v4)]);
+        // DNS servers need the method `auto` or `manual`. We set the routes ourselves.
+        args.extend(["ipv6.method", "auto"]);
+        // It takes the addresses off the interface that it does not know.
+        let addrs = own_v6_addrs(&if_addrs::get_if_addrs()?, if_name);
+        if !addrs.is_empty() {
+            args.extend(["ipv6.addresses", &addrs]);
+        }
+        args.extend(["ipv6.ignore-auto-routes", "yes"]);
+        args.extend(["ipv6.ignore-auto-dns", "yes"]);
+        args.extend(["ipv6.never-default", "yes"]);
+        args.extend(["ipv6.dns", &v6, "ipv6.dns-search", search]);
+        args.extend(["ipv6.dns-priority", priority(&v6)]);
+        let mut command = Command::new("nmcli");
+        command.args(args);
+        loop {
+            let limit = left(end).min(CALL_LIMIT);
+            let result = (self.run)(&mut command, "", limit).map_err(HostNetError::from);
+            let result = result.and_then(|out| succeeds(out, &command));
+            if result.is_ok() || left(retry_until).is_zero() {
+                return result.map(drop);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Only with these two does it send some names to one server and the rest to another.
+    fn splits(&self, end: Instant) -> Result<bool, HostNetError> {
+        let mode = known(network_manager_dns_mode(&self.run, end))?;
+        Ok(mode.is_some_and(|mode| mode == "dnsmasq" || mode == "systemd-resolved"))
+    }
+
+    /// The settings of all other interfaces, in the order of their priority.
+    fn base(&self, end: Instant) -> Result<ResolvConf, HostNetError> {
+        let what = "Configuration";
+        let ask = [
+            "--json=short",
+            "get-property",
+            NM,
+            NM_DNS,
+            NM_DNS_INTERFACE,
+            what,
+        ];
+        let answer = busctl(&self.run, &ask, end)?;
+        let unexpected = || HostNetError::Dns(format!("unexpected {what}: {answer:?}"));
+        // `{"type":"aa{sv}","data":[{"interface":{"type":"s","data":"eth0"}, …}, …]}`
+        let answer: serde_json::Value = serde_json::from_str(&answer).map_err(|_| unexpected())?;
+        let mut all: Vec<_> = answer["data"]
+            .as_array()
+            .ok_or_else(unexpected)?
+            .iter()
+            .collect();
+        all.retain(|one| one["interface"]["data"].as_str() != Some(&self.if_name));
+        let priority =
+            |one: &serde_json::Value| one["priority"]["data"].as_i64().unwrap_or_default();
+        all.sort_by_key(|one| priority(one));
+        // One with a negative priority hides those after it.
+        let end = all.iter().position(|one| priority(one) < 0);
+        all.truncate(end.map_or(all.len(), |last| last + 1));
+        let mut conf = ResolvConf::default();
+        let list = |name: &str| {
+            let values = all.iter().filter_map(|one| one[name]["data"].as_array());
+            let values = values.flatten().filter_map(|value| value.as_str());
+            values.map(str::to_owned).collect::<Vec<_>>()
+        };
+        for ip in list("nameservers").iter().filter_map(|ip| ip.parse().ok()) {
+            if !conf.nameservers.contains(&ip) {
+                conf.nameservers.push(ip);
+            }
+        }
+        for domain in list("domains") {
+            let domain = domain.strip_suffix('.').unwrap_or(&domain).to_owned();
+            if valid_dns_name(&domain) && !conf.search_domains.contains(&domain) {
+                conf.search_domains.push(domain);
+            }
+        }
+        Ok(conf)
+    }
+}
+
+/// The IPv6 addresses of the tailnet on `if_name`, as a list for `nmcli`.
+fn own_v6_addrs(all: &[if_addrs::Interface], if_name: &str) -> String {
+    let addrs = all.iter().filter(|a| a.name == if_name && a.ip().is_ipv6());
+    let addrs = addrs.filter(|a| crate::is_tailscale_ip(a.ip()));
+    let addrs: Vec<_> = addrs.map(|a| format!("{}/128", a.ip())).collect();
+    addrs.join(",")
+}
+
 /// An error with what `command` said if it failed.
 fn succeeds(out: Output, command: &Command) -> Result<Output, HostNetError> {
     if out.status.success() {
@@ -538,18 +716,21 @@ pub(crate) enum Backend {
     Direct(Direct),
     Debian(Debian),
     Openresolv(Openresolv),
+    NetworkManager(NetworkManager),
 }
 
 impl Backend {
-    pub(crate) fn detect(end: Instant) -> Result<Self, HostNetError> {
-        Self::detect_on(Host {
+    /// `if_name` is the interface of this node.
+    pub(crate) fn detect(if_name: &str, end: Instant) -> Result<Self, HostNetError> {
+        let host = Host {
             run: Box::new(process::output),
             root: "/".into(),
             end,
-        })
+        };
+        Self::detect_on(if_name, host)
     }
 
-    fn detect_on(mut host: Host) -> Result<Self, HostNetError> {
+    fn detect_on(if_name: &str, mut host: Host) -> Result<Self, HostNetError> {
         // A process that ended in the middle can have left a part of a file. The choice is about the file
         // of the host.
         let root = host.root.clone();
@@ -565,24 +746,39 @@ impl Backend {
             Mode::Direct => Ok(Self::Direct(direct)),
             Mode::DebianResolvconf => Ok(Self::Debian(Debian::new(host.root))),
             Mode::Openresolv => Ok(Self::Openresolv(Openresolv::default())),
-            _ => Err(HostNetError::Dns(format!(
-                "systemd-resolved does not answer the DNS queries of this host ({mode:?})"
-            ))),
+            Mode::NetworkManager => {
+                let run = Box::new(process::output);
+                Ok(Self::NetworkManager(NetworkManager::new(if_name, run)))
+            }
         }
     }
 
     /// Whether the host can send only the names in some domains to a server.
-    pub(crate) fn splits(&self, _: Instant) -> Result<bool, HostNetError> {
-        Ok(matches!(self, Self::Resolved { .. }))
+    pub(crate) fn splits(&self, end: Instant) -> Result<bool, HostNetError> {
+        match self {
+            Self::Resolved { .. } => Ok(true),
+            Self::NetworkManager(nm) => nm.splits(end),
+            _ => Ok(false),
+        }
     }
 
-    /// Make the nameservers of `dns` those of the host, for all names.
+    /// Whether the next [`Self::set`] takes all IPv6 routes off the interface. NetworkManager does that
+    /// once, when it begins to look after an interface, and Go does not put them back.
+    pub(crate) fn drops_v6_routes(&self) -> bool {
+        matches!(self, Self::NetworkManager(nm) if !nm.has_interface)
+    }
+
+    /// Make the nameservers of `dns` those of the host, for all names unless it [splits](Self::splits).
     pub(crate) fn set(&mut self, dns: &HostDns, end: Instant) -> Result<(), HostNetError> {
-        if !crate::primary_and_domains(&dns.match_domains).0 {
+        let (primary, match_domains) = crate::primary_and_domains(&dns.match_domains);
+        // NetworkManager can take them in any case.
+        let one_list = !matches!(self, Self::Resolved { .. } | Self::NetworkManager(_));
+        if !primary && one_list {
             let why = "this host cannot use a DNS server for some names only";
             return Err(HostNetError::Dns(why.to_owned()));
         }
-        if let Some(domain) = dns.search_domains.iter().find(|d| !valid_dns_name(d)) {
+        let mut domains = dns.search_domains.iter().chain(&match_domains);
+        if let Some(domain) = domains.find(|d| !valid_dns_name(d)) {
             let why = format!("invalid domain: {domain:?}");
             return Err(HostNetError::Dns(why));
         }
@@ -593,6 +789,7 @@ impl Backend {
             Self::Openresolv(openresolv) => {
                 openresolv.set(&text(&dns.nameservers, &dns.search_domains), end)
             }
+            Self::NetworkManager(nm) => nm.set(dns, end),
         }
     }
 
@@ -603,6 +800,7 @@ impl Backend {
             Self::Direct(direct) => direct.clear(end),
             Self::Debian(debian) => debian.clear(end),
             Self::Openresolv(openresolv) => openresolv.clear(end),
+            Self::NetworkManager(nm) => nm.clear(end),
         }
     }
 
@@ -613,13 +811,15 @@ impl Backend {
             Self::Direct(direct) => direct.close(end),
             Self::Debian(debian) => debian.close(end),
             Self::Openresolv(openresolv) => openresolv.clear(end),
+            // It forgets them when this process closes the interface, even if that stays.
+            Self::NetworkManager(_) => Ok(()),
         }
     }
 
     /// What stays on the host if [`Self::close`] fails, for the message of a stop.
     pub(crate) fn left_behind(&self) -> Option<&'static str> {
         match self {
-            Self::Resolved { .. } => None,
+            Self::Resolved { .. } | Self::NetworkManager(_) => None,
             Self::Direct(direct) => direct
                 .is_ours()
                 .then_some("DNS settings in /etc/resolv.conf"),
@@ -639,6 +839,7 @@ impl Backend {
     pub(crate) fn base(&self, end: Instant) -> Result<BaseDns, HostNetError> {
         let conf = match self {
             Self::Resolved { .. } => return Err(HostNetError::Unsupported),
+            Self::NetworkManager(nm) => nm.base(end)?,
             Self::Direct(direct) => direct.base()?,
             Self::Debian(debian) => debian.base(end)?,
             Self::Openresolv(openresolv) => openresolv.base(end)?,
@@ -674,7 +875,7 @@ impl Backend {
 /// Undo what an earlier process did, which can have crashed.
 pub(crate) fn clean_up() -> Result<(), HostNetError> {
     let end = Instant::now() + process::DNS_LIMIT;
-    let result = Backend::detect(end).and_then(|mut backend| backend.close(end));
+    let result = Backend::detect("", end).and_then(|mut backend| backend.close(end));
     // Another program can set the DNS of the host by now.
     result.and(Debian::new("/".into()).remove_script(end))
 }
@@ -1319,11 +1520,14 @@ mod tests {
         let conf = "# Generated by NetworkManager\nnameserver 127.0.0.53\n";
         etc.disk.write(RESOLV_CONF, conf.as_bytes()).unwrap();
         let detect = |run, end| {
-            Backend::detect_on(Host {
-                run,
-                root: etc.disk.root.clone(),
-                end,
-            })
+            Backend::detect_on(
+                "ts0",
+                Host {
+                    run,
+                    root: etc.disk.root.clone(),
+                    end,
+                },
+            )
         };
         // One call that needs more than its own second, with a lot of time left for all.
         let (run, limits) = slow(CALL_LIMIT * 2);
@@ -1368,7 +1572,7 @@ mod tests {
         };
         etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
         Direct::new(etc).set(&ours(), end()).unwrap();
-        let mut backend = Backend::detect_on(host(hangs())).unwrap();
+        let mut backend = Backend::detect_on("ts0", host(hangs())).unwrap();
         backend.close(end()).unwrap();
         assert_eq!(etc.has(RESOLV_CONF).unwrap(), ORIGINAL);
         assert_eq!(etc.names(), ["resolv.conf"]);
@@ -1378,11 +1582,11 @@ mod tests {
             .write(BACKUP, b"# Generated by resolvconf\n")
             .unwrap();
         etc.disk.write(RESOLV_CONF, b"# Gen").unwrap();
-        assert!(Backend::detect_on(host(hangs())).is_err());
+        assert!(Backend::detect_on("ts0", host(hangs())).is_err());
         assert_eq!(etc.names(), ["resolv.conf"]);
-        let mut backend = Backend::detect_on(host(fake(|_| (0, String::new(), "")).0));
+        let mut backend = Backend::detect_on("ts0", host(fake(|_| (0, String::new(), "")).0));
         assert!(matches!(backend, Ok(Backend::Openresolv(_))));
-        backend = Backend::detect_on(host(fake(|_| (exit(99), String::new(), "")).0));
+        backend = Backend::detect_on("ts0", host(fake(|_| (exit(99), String::new(), "")).0));
         assert!(matches!(backend, Ok(Backend::Debian(_))));
     }
 
@@ -2316,6 +2520,7 @@ mod tests {
         let etc = Sandbox::new(false, false);
         let mut debian = Debian::new(etc.disk.root.clone());
         debian.run = run();
+        let nm = NetworkManager::new("ts0", run());
         let dns = HostDns {
             if_name: "ts0".to_owned(),
             nameservers: MAGIC_DNS.to_vec(),
@@ -2325,6 +2530,7 @@ mod tests {
         for mut backend in [
             Backend::Openresolv(Openresolv { run: run() }),
             Backend::Debian(debian),
+            Backend::NetworkManager(nm),
         ] {
             let all = Duration::from_millis(100);
             let start = Instant::now();
@@ -2528,5 +2734,192 @@ mod tests {
         let set = "-m 0 -x -a tailscale".to_owned() + &sent;
         let clear = "-f -d tailscale";
         assert_eq!(take(&calls), [&*set, clear, clear]);
+    }
+
+    #[test]
+    fn network_manager_gets_our_settings_and_loses_them() {
+        // The first call fails, as before NetworkManager notices the address of the interface.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (run, calls) = fake(move |_| {
+            let first = first.swap(false, std::sync::atomic::Ordering::Relaxed);
+            (if first { exit(4) } else { 0 }, String::new(), "not active")
+        });
+        let mut backend = Backend::NetworkManager(NetworkManager::new("tailscale0", run));
+        // The last call. Each step makes one, and the first step two.
+        let all_calls = calls.clone();
+        let calls = |count: usize| {
+            let calls = take(&calls);
+            assert_eq!(calls.len(), count);
+            calls.last().unwrap().clone()
+        };
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let v6 = "ipv6.method auto ipv6.ignore-auto-routes yes ipv6.ignore-auto-dns yes \
+                  ipv6.never-default yes";
+        let primary = HostDns {
+            if_name: "tailscale0".to_owned(),
+            nameservers: MAGIC_DNS.to_vec(),
+            search_domains: names(&["example.ts.net"]),
+            match_domains: names(&["."]),
+        };
+        assert!(backend.drops_v6_routes());
+        backend.set(&primary, end()).unwrap();
+        assert!(!backend.drops_v6_routes());
+        assert_eq!(
+            calls(2),
+            format!(
+                "device modify tailscale0 ipv4.dns 100.100.100.100 ipv4.dns-search example.ts.net.,~. \
+                 ipv4.dns-priority -2147483648 {v6} ipv6.dns fd7a:115c:a1e0::53 ipv6.dns-search \
+                 example.ts.net.,~. ipv6.dns-priority -2147483648"
+            )
+        );
+        let split = HostDns {
+            nameservers: MAGIC_DNS[..1].to_vec(),
+            match_domains: names(&["example.ts.net", "corp.test"]),
+            ..primary.clone()
+        };
+        backend.set(&split, end()).unwrap();
+        assert_eq!(
+            calls(1),
+            format!(
+                "device modify tailscale0 ipv4.dns 100.100.100.100 ipv4.dns-search \
+                 example.ts.net.,~corp.test. ipv4.dns-priority 1 {v6} ipv6.dns  ipv6.dns-search \
+                 example.ts.net.,~corp.test. ipv6.dns-priority 200"
+            )
+        );
+        let bad = HostDns {
+            match_domains: names(&["a.test,~."]),
+            ..split
+        };
+        backend.set(&bad, end()).unwrap_err();
+        for if_name in ["", "-x", "a b", "a/b"] {
+            let bad = HostDns {
+                if_name: if_name.to_owned(),
+                ..primary.clone()
+            };
+            backend.set(&bad, end()).unwrap_err();
+        }
+        backend.clear(end()).unwrap();
+        backend.clear(end()).unwrap();
+        assert_eq!(
+            calls(1),
+            format!(
+                "device modify tailscale0 ipv4.dns  ipv4.dns-search  ipv4.dns-priority 200 {v6} \
+                 ipv6.dns  ipv6.dns-search  ipv6.dns-priority 200"
+            )
+        );
+        // It forgets them by itself.
+        backend.set(&primary, end()).unwrap();
+        calls(1);
+        backend.close(end()).unwrap();
+        assert_eq!(take(&all_calls), [""; 0]);
+    }
+
+    /// Go v1.106.8 `net/dns/nm.go`, `SupportsSplitDNS` and `GetBaseConfig`.
+    #[test]
+    fn network_manager_splits_dns_only_with_a_program_that_can() {
+        // Asked before any settings: those on `ts0` are of an earlier process.
+        let nm = |run| Backend::NetworkManager(NetworkManager::new("ts0", run));
+        for (mode, expected) in [
+            ("dnsmasq", true),
+            ("systemd-resolved", true),
+            ("default", false),
+            ("unbound", false),
+        ] {
+            let (run, calls) = fake(move |_| (0, format!("s \"{mode}\"\n"), ""));
+            assert_eq!(nm(run).splits(end()).unwrap(), expected, "{mode}");
+            assert_eq!(
+                take(&calls),
+                [format!(
+                    "--system get-property {NM} {NM_DNS} {NM_DNS_INTERFACE} Mode"
+                )]
+            );
+        }
+        let (run, _) = fake(|_| (exit(1), String::new(), "no such property"));
+        assert!(!nm(run).splits(end()).unwrap());
+        assert!(nm(slow(CALL_LIMIT * 2).0).splits(end()).is_err());
+
+        let one = |name: &str, priority: i32, servers: &str, domains: &str| {
+            let name = match name {
+                "" => String::new(),
+                _ => format!(r#""interface":{{"type":"s","data":"{name}"}},"#),
+            };
+            format!(
+                r#"{{{name}"nameservers":{{"type":"as","data":[{servers}]}},"domains":{{"type":"as",
+                "data":[{domains}]}},"priority":{{"type":"i","data":{priority}}}}}"#
+            )
+        };
+        let all = [
+            one(
+                "wlan0",
+                600,
+                r#""192.0.2.3","192.0.2.1""#,
+                r#""lan","wifi.test.""#,
+            ),
+            one("ts0", -5, r#""100.100.100.100""#, r#""ts.net""#),
+            one(
+                "eth0",
+                100,
+                r#""192.0.2.1","bad","2001:db8::1""#,
+                r#""lan","a b""#,
+            ),
+        ];
+        let vpn = one("vpn0", -1, r#""192.0.2.9""#, r#""vpn.test""#);
+        let hidden = one("", 0, r#""192.0.2.8""#, "");
+        let base = |entries: &[String]| {
+            let data = entries.join(",");
+            let (run, _) =
+                fake(move |_| (0, format!(r#"{{"type":"aa{{sv}}","data":[{data}]}}"#), ""));
+            nm(run).base(end()).unwrap()
+        };
+        let ips = |ips: &[&str]| {
+            ips.iter()
+                .map(|ip| ip.parse().unwrap())
+                .collect::<Vec<IpAddr>>()
+        };
+        let got = base(&all);
+        assert_eq!(
+            got.nameservers,
+            ips(&["192.0.2.1", "2001:db8::1", "192.0.2.3"])
+        );
+        assert_eq!(got.search_domains, ["lan", "wifi.test"]);
+        let got = base(&[&all[..], &[hidden, vpn]].concat());
+        assert_eq!(got.nameservers, ips(&["192.0.2.9"]));
+        assert_eq!(got.search_domains, ["vpn.test"]);
+        assert_eq!(base(&[]), BaseDns::default());
+        for bad in ["", "{}", r#"{"type":"s","data":"x"}"#] {
+            let (run, _) = fake(move |_| (0, bad.to_owned(), ""));
+            nm(run).base(end()).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn network_manager_keeps_the_own_ipv6_address() {
+        let addr = |name: &str, ip: IpAddr| if_addrs::Interface {
+            name: name.to_owned(),
+            addr: match ip {
+                IpAddr::V4(ip) => if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                    ip,
+                    netmask: Ipv4Addr::BROADCAST,
+                    prefixlen: 32,
+                    broadcast: None,
+                }),
+                IpAddr::V6(ip) => if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip,
+                    netmask: Ipv6Addr::from([0xff; 16]),
+                    prefixlen: 128,
+                    broadcast: None,
+                }),
+            },
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+        };
+        let all = [
+            addr("tailscale0", "100.64.0.1".parse().unwrap()),
+            addr("tailscale0", "fd7a:115c:a1e0::1".parse().unwrap()),
+            addr("tailscale0", "fe80::1".parse().unwrap()),
+            addr("eth0", "fd7a:115c:a1e0::2".parse().unwrap()),
+        ];
+        assert_eq!(own_v6_addrs(&all, "tailscale0"), "fd7a:115c:a1e0::1/128");
     }
 }
