@@ -16,3 +16,8 @@
 * **ssh:** An SSH server no longer closes a connection that was quiet for 10 minutes, as in Go. That limit
   was the default `inactivity_timeout` of `russh`, so this value now counts as not set, and any other
   value still counts. For a limit of 10 minutes, set `TS_SSH_IDLE_TIMEOUT=10m`.
+* **ssh:** A policy change that takes away a client's access now also ends the shells of channels that
+  the client closed before, for as long as its connection is open, as in Go. Such a shell counts as one
+  of the 16 sessions of the connection until it has ended.
+* **ssh:** A session recorder that speaks HTTP/1.1 and hangs up, or ends its answer, is now noticed at
+  once, as in Go. Before, the server noticed it only at the next output of the session.

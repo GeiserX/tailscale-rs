@@ -918,7 +918,8 @@ impl ChannelHandler for ShellHandler {
         // Pump PTY output → SSH channel data, then report the child's exit status. Runs on the
         // shared tokio runtime so it lives independently of `handle_event` calls.
         let pump_child_pid = child_pid.clone();
-        let (running, pump_running) = watch::channel(Running::Yes);
+        let running = ctx.running.clone();
+        let pump_running = running.subscribe();
         rt.spawn(async move {
             let mut recording = recording;
             // Fires with the message to show the client when the recorder upload failed and the
@@ -1148,6 +1149,7 @@ mod tests {
             src_login: String::new(),
             conn_id: "ssh-conn-20231114T221320-0011223344".to_string(),
             account: Some(fake_user()),
+            running: watch::Sender::new(Running::Yes),
         }
     }
 
@@ -1977,7 +1979,12 @@ mod tests {
             let mut holder = sh_in_pty(["-c", "while :; do echo line; done"])
                 .spawn(pts)
                 .expect("spawn the process that holds the pty");
-            let child = sh("exec sleep 2").spawn().expect("spawn the shell");
+            // It runs until the test lets go of its input.
+            let child = sh("read -r _; exit 0")
+                .stdin(std::process::Stdio::piped())
+                .spawn();
+            let mut child = child.expect("spawn the shell");
+            let input = child.stdin.take();
             let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
             let (mut recording, mut recorder) = recorder_that_stalls().await;
             let (open, closed) = watch::channel(Running::Yes);
@@ -2010,7 +2017,9 @@ mod tests {
                 .unwrap();
             // The output is blocked once it stops moving.
             let still = Duration::from_millis(300);
-            while tokio::time::timeout(still, blocked.changed()).await.is_ok() {}
+            while let Ok(moved) = tokio::time::timeout(still, blocked.changed()).await {
+                moved.expect("the session goes on");
+            }
 
             if revoked {
                 Running::end(&open, Running::Revoked);
@@ -2022,6 +2031,9 @@ mod tests {
                 .expect("the terminal is closed, which hangs up its session")
                 .expect("wait");
             // This shell has no terminal, so only a session that must end stops it.
+            if !revoked {
+                drop(input);
+            }
             let status = tokio::time::timeout(Duration::from_secs(10), session)
                 .await
                 .expect("the session ends with its shell")
@@ -2031,7 +2043,9 @@ mod tests {
             // The recorder never reads, and still loses its connection. Only timers are left here.
             tokio::time::pause();
             tokio::time::timeout(Duration::from_secs(60), async {
-                while recorder.write_all(b"x").await.is_ok() {}
+                while recorder.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             })
             .await
             .expect("the recording is released");

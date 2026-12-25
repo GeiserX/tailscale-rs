@@ -931,52 +931,247 @@ fn this_user() -> String {
     String::from_utf8(id.stdout).unwrap().trim().to_owned()
 }
 
+/// A login shell on a server of its own, which says "ready" and then runs `script`.
+struct Shell {
+    /// The login of the shell's client.
+    ssh: russh::client::Handle<Client>,
+    channel: Channel<russh::client::Msg>,
+    /// A directory of the test, `$DIR` in the script.
+    dir: std::path::PathBuf,
+    pid: String,
+    _serve: JoinSet<Result<(), tailscale::Error>>,
+}
+
+impl Shell {
+    /// Start one under the policy `action`.
+    async fn start(fixture: &Fixture, action: Value, script: &str) -> Self {
+        fixture.set_policy(vec![rule(&this_user(), action)]).await;
+        let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+        let mut serve = JoinSet::new();
+        serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
+
+        let dir = std::env::temp_dir().join(format!("ts-ssh-shell-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("script");
+        let script = format!("DIR='{}'\necho \"ready:$$.\"\n{script}\n", dir.display());
+        std::fs::write(&file, script).unwrap();
+        let mut ssh = fixture.connect_to(2222).await;
+        let login = within("the login", ssh.authenticate_none("visitor")).await;
+        assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+        let mut channel = within("a session", ssh.channel_open_session())
+            .await
+            .unwrap();
+        let line = format!("exec /bin/sh {}\n", file.display());
+        channel.data(line.as_bytes()).await.unwrap();
+        let pid = within("the shell", async {
+            let mut seen = String::new();
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Data { data }) => seen += &String::from_utf8_lossy(&data),
+                    Some(_) => {}
+                    None => panic!("the session ended: {seen:?}"),
+                }
+                let pid = seen
+                    .split_once("ready:")
+                    .and_then(|(_, pid)| pid.split_once('.'));
+                if let Some((pid, _)) = pid {
+                    break pid.to_owned();
+                }
+            }
+        })
+        .await;
+        Self {
+            ssh,
+            channel,
+            dir,
+            pid,
+            _serve: serve,
+        }
+    }
+
+    /// Wait until the hangup of a client that left has reached [`STAYS`].
+    async fn hung_up(&self) {
+        let hung_up = self.dir.join("hung-up");
+        within("the hangup", async {
+            while !hung_up.exists() {
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Whether the shell runs.
+    fn runs(&self) -> bool {
+        let kill = std::process::Command::new("/bin/kill")
+            .args(["-0", &self.pid])
+            .stderr(std::process::Stdio::null())
+            .status();
+        kill.unwrap().success()
+    }
+
+    /// Wait until the shell has ended.
+    async fn ended(&self) {
+        within("the end of the shell", async {
+            while self.runs() {
+                tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // A test that failed can leave it.
+        drop(
+            std::process::Command::new("/bin/kill")
+                .args(["-9", &self.pid])
+                .stderr(std::process::Stdio::null())
+                .status(),
+        );
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+/// A shell that notes a hangup, and ends only when it is killed.
+const STAYS: &str = "trap 'touch \"$DIR/hung-up\"' HUP; while :; do sleep 0.1; done";
+
 /// A login shell whose client hangs up gets a hangup too, and not a kill, so it can clean up (Go
 /// `hangupProcess`, `ssh/tailssh/process_unix.go:126-159`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_is_hung_up_when_its_client_leaves() {
     let fixture = Fixture::start(json!({ "accept": true })).await;
-    let accept = json!({ "accept": true });
-    fixture.set_policy(vec![rule(&this_user(), accept)]).await;
-    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
-    let mut serve = JoinSet::new();
-    serve.spawn(fixture.server.clone().listen_ssh(server_config(), addr));
-
-    let dir = std::env::temp_dir().join(format!("ts-ssh-hup-{}", rand::random::<u64>()));
-    std::fs::create_dir(&dir).unwrap();
-    let cleaned_up = dir.join("cleaned-up");
-    let mut ssh = fixture.connect_to(2222).await;
-    let login = within("the login", ssh.authenticate_none("visitor")).await;
-    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
-    let mut channel = within("a session", ssh.channel_open_session())
+    let script = "trap 'touch \"$DIR/cleaned-up\"; exit' HUP; while :; do sleep 0.1; done";
+    let shell = Shell::start(&fixture, json!({ "accept": true }), script).await;
+    let cleaned_up = shell.dir.join("cleaned-up");
+    assert!(!cleaned_up.exists());
+    shell
+        .ssh
+        .disconnect(russh::Disconnect::ByApplication, "", "")
         .await
         .unwrap();
-    // The terminal echoes the line, so what it prints is not in the line.
-    let line = format!(
-        "exec /bin/sh -c 'trap \"touch {}; exit\" HUP; echo rea\"\"dy; while :; do sleep 0.1; done'\n",
-        cleaned_up.display()
-    );
-    channel.data(line.as_bytes()).await.unwrap();
-    within("the shell", async {
-        let mut seen = String::new();
-        while !seen.contains("ready") {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => seen += &String::from_utf8_lossy(&data),
-                Some(_) => {}
-                None => panic!("the session ended: {seen:?}"),
-            }
-        }
-    })
-    .await;
-    assert!(!cleaned_up.exists());
-    drop((channel, ssh));
     within("the shell to clean up", async {
         while !cleaned_up.exists() {
             tokio::time::sleep(core::time::Duration::from_millis(10)).await;
         }
     })
     .await;
-    std::fs::remove_dir_all(dir).unwrap();
+    shell.ended().await;
+}
+
+/// A policy change that takes a client's access away also ends the shell of a channel that the client
+/// closed before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_change_ends_the_shell_of_a_closed_channel() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let shell = Shell::start(&fixture, json!({ "accept": true }), STAYS).await;
+    shell.channel.close().await.unwrap();
+    shell.hung_up().await;
+    assert!(shell.runs(), "its client only left");
+    fixture.set_policy(vec![]).await;
+    closed(&shell.ssh).await;
+    shell.ended().await;
+}
+
+/// Channels that a client opens and closes one after the other do not add up to the limit of a
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_channels_do_not_count() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let ssh = fixture.login("visitor").await;
+    for _ in 0..40 {
+        // The end of a session takes the server a moment.
+        let mut channel = within("a place for the session", async {
+            loop {
+                if let Ok(channel) = ssh.channel_open_session().await {
+                    break channel;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(ask(&mut channel).await, "guest");
+        channel.close().await.unwrap();
+    }
+}
+
+/// A recorder on `node`: it takes one recording, sends the text of it, and hangs up when it is told to.
+fn recorder(
+    node: Device,
+) -> (
+    JoinSet<()>,
+    tokio::sync::watch::Receiver<String>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (cast, seen) = tokio::sync::watch::channel(String::new());
+    let (hang_up, told) = tokio::sync::oneshot::channel::<()>();
+    let mut serve = JoinSet::new();
+    serve.spawn(async move {
+        let addr = (node.ipv4_addr().await.unwrap(), 80).into();
+        let listener = node.tcp_listen(addr).await.unwrap();
+        // It speaks only the older of the two protocols, so it closes the probe for the newer one.
+        let mut conn = loop {
+            let mut conn = listener.accept().await.unwrap();
+            let mut start = [0; 4];
+            if conn.read_exact(&mut start).await.is_ok() && &start == b"POST" {
+                break conn;
+            }
+        };
+        conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+        let reading = async {
+            let mut buf = [0; 1024];
+            while let Ok(n @ 1..) = conn.read(&mut buf).await {
+                cast.send_modify(|all| *all += &String::from_utf8_lossy(&buf[..n]));
+            }
+            // The session has ended its recording.
+            cast.send_modify(|all| *all += "<end>");
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            () = reading => {}
+            _ = told => {}
+        }
+        drop(conn);
+        // The node stays, so its peers hear of the end.
+        std::future::pending::<()>().await
+    });
+    (serve, seen, hang_up)
+}
+
+/// The recording of a shell goes on after its client has left, so a recorder that fails then still ends
+/// a shell whose policy asks for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_recording_ends_the_shell_of_a_client_that_left() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let node = fixture.net.join("recorder").await;
+    sees_peer(&fixture.server, |p| p.display_name.starts_with("recorder")).await;
+    let addr = format!("{}:80", node.ipv4_addr().await.unwrap());
+    let (_recorder, mut cast, hang_up) = recorder(node);
+    let action = json!({
+        "accept": true,
+        "recorders": [addr],
+        "onRecordingFailure": {
+            "RejectSessionWithMessage": "no recording",
+            "TerminateSessionWithMessage": "recording lost",
+        },
+    });
+    let shell = Shell::start(&fixture, action, STAYS).await;
+    let recorded = cast.wait_for(|cast| cast.contains("ready:"));
+    within("the recording", recorded).await.unwrap();
+    shell
+        .ssh
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+    shell.hung_up().await;
+    assert!(shell.runs(), "its client only left");
+    assert!(!cast.borrow().contains("<end>"), "it is still recorded");
+    hang_up.send(()).unwrap();
+    shell.ended().await;
 }
 
 /// The settings that Go reads from the environment reach the server. They count for a whole process,

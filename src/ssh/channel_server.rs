@@ -4,6 +4,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -13,7 +14,7 @@ use russh::{
     server::{Auth, ChannelOpenHandle, Handle, Msg, Session, VerifiedPublicKey},
 };
 use tokio::{
-    sync::{mpsc, mpsc::UnboundedSender},
+    sync::{mpsc, mpsc::UnboundedSender, watch},
     task::JoinSet,
     time::Instant,
 };
@@ -58,6 +59,9 @@ pub struct ChannelContext {
     /// The local account that the login was judged for, if the handler needs one (Go
     /// `conn.localUser`). A session runs as this one, and nobody looks its name up again to decide it.
     pub(super) account: Option<ResolvedUser>,
+    /// Whether the session of this channel still runs. A session that lets something run on when its
+    /// client leaves subscribes to it, and is then known to the server until that has ended too.
+    pub(super) running: watch::Sender<Running>,
 }
 
 /// Handler for a channel session.
@@ -115,6 +119,9 @@ pub trait ChannelHandler: Sized {
     ///
     /// The default handles a [`ChannelEvent::Close`]. A handler that lets something run on when its
     /// client leaves has to stop it here.
+    ///
+    /// Nothing follows a [`ChannelEvent::Close`] either, so a handler that had one is not told of a
+    /// revocation after it. [`ShellHandler`][crate::ssh::ShellHandler] does end its shell then.
     fn terminate(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         self.handle_event(&ChannelEvent::Close)
     }
@@ -182,6 +189,11 @@ pub trait ChannelHandler: Sized {
 /// [`NEEDS_LOCAL_USER`](ChannelHandler::NEEDS_LOCAL_USER), as [`ShellHandler`](crate::ssh::ShellHandler)
 /// does, it ends under every rule if the account is gone or has another name, user ID or group ID.
 ///
+/// This also ends a login shell that runs on after its channel was closed, as in Go. Once the whole
+/// connection has ended, the policy is no longer asked, also as in Go (`HandleConn`,
+/// `ssh/tailssh/tailssh.go:225-232`): a shell that ignores the hangup then runs until it exits, or
+/// until its session duration or a failed recording ends it.
+///
 /// [`auth_none`]: russh::server::Handler::auth_none
 pub struct ChannelServer<H> {
     channel_state: HashMap<ChannelId, ChannelState>,
@@ -215,9 +227,9 @@ pub struct ChannelServer<H> {
     /// How a "check" rule's `holdAndDelegate` URL reaches control. `None` refuses check rules.
     delegate: Option<Arc<dyn SshActionFetcher>>,
     local: Option<SocketAddr>,
-    held: Option<tokio::sync::watch::Sender<bool>>,
+    held: Option<watch::Sender<bool>>,
     /// The login deadline. Dropped when the client has authenticated, which ends it.
-    login: Option<tokio::sync::watch::Sender<Instant>>,
+    login: Option<watch::Sender<Instant>>,
     pending: Option<Pending>,
     /// The welcome that the first session shows.
     welcome: String,
@@ -230,15 +242,16 @@ const FORCE_PASSWORD_SUFFIX: &str = "+password";
 
 struct PhantomSend<H>(PhantomData<fn() -> H>);
 
-/// Maximum number of concurrent channels a single SSH connection may open. Each channel spawns a
+/// Maximum number of concurrent sessions a single SSH connection may have. Each channel spawns a
 /// session handler (e.g. a login shell), so this caps the per-connection resource/process fan-out
-/// an authorized-but-hostile peer can induce. SSH clients realistically open one (or a few)
+/// an authorized-but-hostile peer can induce. A shell that outlives its channel counts until it has
+/// ended. SSH clients realistically open one (or a few)
 /// sessions per connection, so this is generous for legitimate use.
 const MAX_CHANNELS_PER_CONN: usize = 16;
 
-/// Whether a connection at `open_channels` currently-open channels has reached the per-connection
-/// channel cap and must refuse the next channel open. Pure boundary predicate extracted from
-/// [`ChannelServer::channel_open_session`] so the fork-bomb guard's edge can be unit-tested without
+/// Whether a connection with `open_channels` sessions that have not ended has reached the
+/// per-connection cap and must refuse the next channel open. Pure boundary predicate extracted from
+/// [`Sessions::open`] so the fork-bomb guard's edge can be unit-tested without
 /// a live russh [`Session`].
 fn at_channel_cap(open_channels: usize) -> bool {
     open_channels >= MAX_CHANNELS_PER_CONN
@@ -623,7 +636,7 @@ async fn resolve_hold(
     mut held: SshAccept,
     vars: &DelegateUrlVars,
     fetcher: &dyn SshActionFetcher,
-    login: Option<&tokio::sync::watch::Sender<Instant>>,
+    login: Option<&watch::Sender<Instant>>,
     client_gone: impl Future<Output = ()>,
 ) -> Result<SshAccept, Refusal> {
     tokio::pin!(client_gone);
@@ -981,7 +994,7 @@ async fn rule_ends(rule_end: Option<i64>) {
 /// when the new one is there.
 async fn grant_revoked(
     grant: &Grant,
-    mut policy: tokio::sync::watch::Receiver<Option<SshPolicy>>,
+    mut policy: watch::Receiver<Option<SshPolicy>>,
 ) -> Option<String> {
     let ask = async || {
         let known = Some(grant.may_run_as_itself);
@@ -1052,7 +1065,7 @@ pub(super) enum Running {
 
 impl Running {
     /// End a session. A stronger reason than `why` stays.
-    pub(super) fn end(state: &tokio::sync::watch::Sender<Self>, why: Self) {
+    pub(super) fn end(state: &watch::Sender<Self>, why: Self) {
         state.send_if_modified(|now| {
             let stronger = why > *now;
             if stronger {
@@ -1063,30 +1076,67 @@ impl Running {
     }
 }
 
-/// The shutdown signal of each open channel.
-type OpenChannels = HashMap<ChannelId, tokio::sync::watch::Sender<Running>>;
+/// The sessions of a connection that have not ended. A session is one of them from the open of its
+/// channel until the channel is closed and all that it left running has ended, so that a revocation
+/// reaches it and [`MAX_CHANNELS_PER_CONN`] counts it.
+#[derive(Clone)]
+struct Sessions(Arc<std::sync::Mutex<Option<OpenSessions>>>);
+
+type OpenSessions = Vec<(ChannelId, watch::Sender<Running>)>;
+
+impl Sessions {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(Vec::new()))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<OpenSessions>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Add a session, unless there are too many or access is revoked.
+    fn open(&self, channel: ChannelId) -> Result<watch::Sender<Running>, ChannelOpenFailure> {
+        let mut sessions = self.lock();
+        let Some(sessions) = &mut *sessions else {
+            return Err(ChannelOpenFailure::AdministrativelyProhibited);
+        };
+        if at_channel_cap(sessions.len()) {
+            return Err(ChannelOpenFailure::ResourceShortage);
+        }
+        let running = watch::Sender::new(Running::Yes);
+        sessions.push((channel, running.clone()));
+        Ok(running)
+    }
+
+    /// Wait until nobody watches `running` any more, which is the end of the session, and remove it.
+    async fn forget_ended(&self, running: &watch::Sender<Running>) {
+        running.closed().await;
+        if let Some(sessions) = &mut *self.lock() {
+            sessions.retain(|(_, session)| !session.same_channel(running));
+        }
+    }
+
+    /// Take all sessions, and let no other one open. `None` if that was done before.
+    fn revoke(&self) -> Option<OpenSessions> {
+        self.lock().take()
+    }
+}
 
 /// Ends a connection and its sessions (Go `revokeConn`, `ssh/tailssh/tailssh.go:1088-1105`).
 #[derive(Clone)]
 struct Revoker {
     session: Handle,
-    /// `None` once access is revoked: no channel opens after that.
-    channels: Arc<std::sync::Mutex<Option<OpenChannels>>>,
+    sessions: Sessions,
     close: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Revoker {
-    fn channels(&self) -> std::sync::MutexGuard<'_, Option<OpenChannels>> {
-        self.channels.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// End every session, tell its user, and close the connection. A client that does not read
     /// delays only the close, by at most [`REVOKED_GRACE`](crate::ssh::REVOKED_GRACE).
     ///
     /// The deadline runs on a task of its own. russh drops the handler and this future with the
     /// session, and the last bytes can still wait for the client after that.
     async fn revoke(self) {
-        let Some(channels) = self.channels().take() else {
+        let Some(sessions) = self.sessions.revoke() else {
             return;
         };
         if let Some(close) = self.close.clone() {
@@ -1095,26 +1145,31 @@ impl Revoker {
                 close.notify_one();
             });
         }
-        let mut sessions = JoinSet::new();
-        for (id, shutdown) in channels {
-            let session = self.session.clone();
-            sessions.spawn(async move {
-                let notice = session.extended_data(id, STDERR, ACCESS_REVOKED.to_vec());
-                tokio::pin!(notice);
-                // A session that ends closes its channel, so the notice goes first if it can. It
-                // must not hold the end up.
-                let sent = tokio::select! {
-                    biased;
-                    _ = &mut notice => true,
-                    () = std::future::ready(()) => false,
-                };
-                Running::end(&shutdown, Running::Revoked);
-                if !sent {
-                    drop(notice.await);
+        // No await in this loop gives way to another task, so the end of the connection cannot come
+        // between two sessions and keep the rest from its end.
+        let mut notices = JoinSet::new();
+        for (id, running) in sessions {
+            // Nobody reads a notice on a closed channel.
+            let open = *running.borrow() == Running::Yes;
+            if open {
+                let session = self.session.clone();
+                let mut notice = Box::pin(async move {
+                    drop(
+                        session
+                            .extended_data(id, STDERR, ACCESS_REVOKED.to_vec())
+                            .await,
+                    );
+                });
+                // A session that ends closes its channel, so the notice goes first if it can. It must
+                // not hold the end up.
+                let sent = std::future::poll_fn(|cx| Poll::Ready(notice.as_mut().poll(cx))).await;
+                if sent.is_pending() {
+                    notices.spawn(notice);
                 }
-            });
+            }
+            Running::end(&running, Running::Revoked);
         }
-        while sessions.join_next().await.is_some() {}
+        while notices.join_next().await.is_some() {}
         let reason = russh::Disconnect::ByApplication;
         let text = "Access revoked.".to_owned();
         drop(self.session.disconnect(reason, text, String::new()).await);
@@ -1179,7 +1234,9 @@ struct ChannelState {
     /// Out-of-band shutdown signal separate from `tx` so dropping the channel cancels pending
     /// initialization or any blocked in-flight event immediately without waiting for queued events
     /// to drain.
-    shutdown: tokio::sync::watch::Sender<Running>,
+    shutdown: watch::Sender<Running>,
+    /// Keeps the session known for as long as its channel is open, also when it has ended by itself.
+    _open: watch::Receiver<Running>,
     joinset: JoinSet<()>,
 }
 
@@ -1235,7 +1292,7 @@ where
 }
 
 /// Wait for the end of the session, and return why it ends.
-async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<Running>) -> Running {
+async fn wait_shutdown(rx: &mut watch::Receiver<Running>) -> Running {
     match rx.wait_for(|now| *now != Running::Yes).await {
         Ok(why) => *why,
         Err(_) => Running::Closed,
@@ -1257,7 +1314,7 @@ async fn end_handler<H: EventHandler>(handler: &mut H, channel_id: ChannelId, wh
 async fn run_channel_worker<H, InitFut, CloseFut>(
     channel_id: ChannelId,
     mut rx: mpsc::UnboundedReceiver<Request>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<Running>,
+    mut shutdown_rx: watch::Receiver<Running>,
     init: InitFut,
     close_channel: impl FnOnce() -> CloseFut,
 ) where
@@ -1310,8 +1367,9 @@ async fn run_channel_worker<H, InitFut, CloseFut>(
             // End the session before closing the channel. Go cancels the session context when its
             // stdin copy fails, which kills the process (ssh/tailssh/tailssh.go:1556-1561); a
             // closed channel alone would leave a shell running until its terminal or the session
-            // deadline ended it.
-            end_handler(&mut handler, channel_id, Running::Closed).await;
+            // deadline ended it. The access can be revoked by now, and that is the stronger reason.
+            let why = *shutdown_rx.borrow();
+            end_handler(&mut handler, channel_id, why).await;
             close_channel().await;
             break;
         }
@@ -1333,7 +1391,7 @@ impl ChannelState {
         CloseFut: Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(Running::Yes);
+        let (shutdown, shutdown_rx) = watch::channel(Running::Yes);
         let mut joinset = JoinSet::new();
         joinset.spawn(run_channel_worker(
             channel_id,
@@ -1345,6 +1403,7 @@ impl ChannelState {
         Self {
             channel: channel_id,
             tx,
+            _open: shutdown.subscribe(),
             shutdown,
             joinset,
         }
@@ -1391,12 +1450,12 @@ impl<H> TailnetServer for ChannelServer<H> {
         }
     }
 
-    fn set_transport(&mut self, local: SocketAddr, held: tokio::sync::watch::Sender<bool>) {
+    fn set_transport(&mut self, local: SocketAddr, held: watch::Sender<bool>) {
         self.local = Some(local);
         self.held = Some(held);
     }
 
-    fn set_login_deadline(&mut self, deadline: tokio::sync::watch::Sender<Instant>) {
+    fn set_login_deadline(&mut self, deadline: watch::Sender<Instant>) {
         self.login = Some(deadline);
     }
 
@@ -1450,7 +1509,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
     async fn poll_check(
         &self,
         ctx: &ChannelContext,
-        held: &tokio::sync::watch::Sender<bool>,
+        held: &watch::Sender<bool>,
     ) -> Result<SshAccept, Refusal> {
         let missing = |what: &str| Refusal::no_next_action(format_args!("missing {what}"));
         let fetcher = self.delegate.as_deref();
@@ -1555,6 +1614,8 @@ impl<H: ChannelHandler> ChannelServer<H> {
             src_login: judged.src_login,
             conn_id: self.conn_id.clone(),
             account,
+            // Each session gets its own.
+            running: watch::Sender::new(Running::Yes),
         };
         if !ctx.accept.hold_and_delegate.is_empty() && !ctx.accept.message.is_empty() {
             let check = Then::Check {
@@ -1739,7 +1800,7 @@ where
         let policy = self.dev.watch_ssh_policy().await?;
         let revoker = Revoker {
             session: session.handle(),
-            channels: Arc::new(std::sync::Mutex::new(Some(HashMap::new()))),
+            sessions: Sessions::new(),
             close: self.close.clone(),
         };
         self.revoker = Some(revoker.clone());
@@ -1772,7 +1833,7 @@ where
         // Fail closed: a channel open must be preceded by a successful `auth_none` that stashed
         // the accepted identity. If it is somehow absent, refuse to open the channel rather than
         // run a handler with no authorized user.
-        let (Some(ctx), Some(initial_action), Some(final_action), Some(revoker)) = (
+        let (Some(mut ctx), Some(initial_action), Some(final_action), Some(revoker)) = (
             self.accepted.clone(),
             self.initial_action.as_ref(),
             self.final_action.as_ref(),
@@ -1806,39 +1867,32 @@ where
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
-            // On a task: russh sends the notices only after this returns.
-            self.tasks.spawn(revoker.revoke());
+            // On a task: russh sends the notices only after this returns. It is not one of `tasks`, which
+            // can end with the connection before they have started.
+            tokio::spawn(revoker.revoke());
             return Ok(());
         }
 
         // Bound the number of concurrent channels (each opens a session/handler — e.g. a login
         // shell). Without this an authorized-but-hostile peer could open unbounded channels on one
         // connection and fork-bomb the host with session handlers. Past the cap, refuse new channels.
-        if at_channel_cap(self.channel_state.len()) {
-            tracing::warn!(
-                channel = ?channel.id(),
-                cap = MAX_CHANNELS_PER_CONN,
-                "ssh: per-connection channel cap reached; refusing new channel"
-            );
-            reply.reject(ChannelOpenFailure::ResourceShortage).await;
-            return Ok(());
-        }
-
-        let (tx, rx) = mpsc::unbounded_channel::<Request>();
-        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(Running::Yes);
-        let revoked = match &mut *revoker.channels() {
-            Some(open) => {
-                open.insert(channel.id(), shutdown.clone());
-                false
+        let shutdown = match revoker.sessions.open(channel.id()) {
+            Ok(running) => running,
+            Err(reason) => {
+                tracing::warn!(
+                    channel = ?channel.id(),
+                    ?reason,
+                    cap = MAX_CHANNELS_PER_CONN,
+                    "ssh: access is revoked or the connection has too many sessions; refusing new channel"
+                );
+                reply.reject(reason).await;
+                return Ok(());
             }
-            None => true,
         };
-        if revoked {
-            reply
-                .reject(ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        }
+        ctx.running = shutdown.clone();
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
+        let shutdown_rx = shutdown.subscribe();
+        let open = shutdown.subscribe();
         let mut joinset = JoinSet::new();
 
         // `accept()` is what confirms the channel. No `channel_success` here: until the accept is
@@ -1853,6 +1907,7 @@ where
         let close_handle = session_handle.clone();
         let dev = self.dev.clone();
         let welcome = std::mem::take(&mut self.welcome);
+        let (sessions, running) = (revoker.sessions, shutdown.clone());
 
         joinset.spawn(async move {
             let rt = tokio::runtime::Handle::current();
@@ -1877,6 +1932,8 @@ where
                 },
             )
             .await;
+            // A shell can outlive its channel.
+            sessions.forget_ended(&running).await;
         });
 
         self.channel_state.insert(
@@ -1885,6 +1942,7 @@ where
                 channel: channel.id(),
                 tx,
                 shutdown,
+                _open: open,
                 joinset,
             },
         );
@@ -1899,11 +1957,6 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?channel, "session closed");
 
-        if let Some(revoker) = &self.revoker
-            && let Some(open) = &mut *revoker.channels()
-        {
-            open.remove(&channel);
-        }
         // Dropping the state delivers the close to the handler.
         self.channel_state.remove(&channel).ok_or(NoChannel)?;
 
@@ -1994,7 +2047,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        collections::{HashMap, VecDeque},
+        collections::VecDeque,
         future::Future,
         net::IpAddr,
         pin::Pin,
@@ -2086,7 +2139,7 @@ pub(crate) mod tests {
             self.stalled.store(true, Ordering::SeqCst);
             let revoker = Revoker {
                 session: session.handle(),
-                channels: Arc::new(Mutex::new(Some(HashMap::new()))),
+                sessions: super::Sessions::new(),
                 close: self.close.clone(),
             };
             self.tasks.spawn(revoker.revoke());
@@ -2952,6 +3005,7 @@ pub(crate) mod tests {
             src_login: String::new(),
             conn_id: String::new(),
             account: None,
+            running: super::watch::Sender::new(super::Running::Yes),
         };
         let check = super::Then::Check {
             context: Box::new(ctx),
@@ -3173,6 +3227,166 @@ pub(crate) mod tests {
             assert_eq!(told.expect("in time"), Some(want));
             assert_eq!(rx.recv().await, None, "told once");
         }
+    }
+
+    /// A handler that fails an event at the moment its access is revoked is told of the revocation, not
+    /// of a client that left.
+    #[tokio::test]
+    async fn a_failed_event_does_not_hide_a_revocation() {
+        use russh::keys::ssh_encoding::Decode as _;
+        use tokio::sync::{mpsc, watch};
+
+        struct Failing {
+            running: watch::Receiver<Option<watch::Sender<super::Running>>>,
+            told: mpsc::UnboundedSender<&'static str>,
+        }
+
+        impl super::EventHandler for Failing {
+            type Error = std::io::Error;
+
+            async fn handle_event(
+                &mut self,
+                event: &super::ChannelEvent,
+            ) -> Result<(), Self::Error> {
+                if matches!(event, super::ChannelEvent::Close) {
+                    let _ = self.told.send("closed");
+                    return Ok(());
+                }
+                let running = self.running.borrow().clone().unwrap();
+                super::Running::end(&running, super::Running::Revoked);
+                Err(std::io::Error::other("pty write failed"))
+            }
+
+            async fn terminate(&mut self) -> Result<(), Self::Error> {
+                let _ = self.told.send("terminated");
+                Ok(())
+            }
+        }
+
+        let (told, mut rx) = mpsc::unbounded_channel();
+        let (give, running) = watch::channel(None);
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
+        let init = async move { Ok(Failing { running, told }) };
+        let state = super::ChannelState::spawn_worker(channel, init, async || {});
+        give.send(Some(state.shutdown.clone())).unwrap();
+        state.send(super::ChannelEvent::Data(b"x".to_vec()));
+        let told = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(told.expect("in time"), Some("terminated"));
+        assert_eq!(rx.recv().await, None, "told once");
+    }
+
+    /// A session whose channel is closed counts, and hears of a revocation, for as long as its shell
+    /// runs. Then it is forgotten, so many sessions one after the other do not add up.
+    #[tokio::test]
+    async fn a_closed_channel_is_known_until_its_shell_has_ended() {
+        use super::{Running, Sessions};
+        use russh::keys::ssh_encoding::Decode as _;
+
+        let sessions = Sessions::new();
+        // The same number each time: it can come again, and only the session itself counts.
+        let channel = russh::ChannelId::decode(&mut &[0u8, 0, 0, 7][..]).unwrap();
+        let known = |sessions: &Sessions| sessions.lock().as_ref().unwrap().len();
+
+        let left = sessions.open(channel).unwrap();
+        let mut shell = left.subscribe();
+        Running::end(&left, Running::Closed);
+        for _ in 0..3 * MAX_CHANNELS_PER_CONN {
+            let running = sessions.open(channel).unwrap();
+            let shell = running.subscribe();
+            let forgotten = sessions.forget_ended(&running);
+            tokio::pin!(forgotten);
+            let soon = Duration::from_millis(1);
+            let early = tokio::time::timeout(soon, &mut forgotten).await;
+            early.expect_err("its shell runs");
+            assert_eq!(known(&sessions), 2);
+            drop(shell);
+            forgotten.await;
+            assert_eq!(known(&sessions), 1);
+        }
+
+        let more: Vec<_> = (1..MAX_CHANNELS_PER_CONN)
+            .map(|_| sessions.open(channel).unwrap())
+            .collect();
+        let full = sessions.open(channel).map(drop);
+        assert_eq!(full, Err(russh::ChannelOpenFailure::ResourceShortage));
+        drop(more);
+
+        for (_, running) in sessions.revoke().expect("the first time") {
+            Running::end(&running, Running::Revoked);
+            // A close that comes later does not take it back.
+            Running::end(&running, Running::Closed);
+        }
+        assert_eq!(*shell.borrow_and_update(), Running::Revoked);
+        assert!(sessions.revoke().is_none());
+        let late = sessions.open(channel).map(drop);
+        assert_eq!(
+            late,
+            Err(russh::ChannelOpenFailure::AdministrativelyProhibited)
+        );
+    }
+
+    /// A revocation reaches every session at once, so the end of the connection cannot come between
+    /// them.
+    #[tokio::test]
+    async fn a_revocation_reaches_all_sessions_before_it_waits() {
+        use super::{Running, Sessions};
+        use russh::keys::ssh_encoding::Decode as _;
+        use tokio::sync::oneshot;
+
+        struct RevokeOnce(Option<oneshot::Sender<Vec<Running>>>);
+
+        impl russh::server::Handler for RevokeOnce {
+            type Error = russh::Error;
+
+            async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn auth_succeeded(
+                &mut self,
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                let sessions = Sessions::new();
+                let all: Vec<_> = (0..MAX_CHANNELS_PER_CONN as u8)
+                    .map(|id| {
+                        let id = russh::ChannelId::decode(&mut &[0u8, 0, 0, id][..]).unwrap();
+                        sessions.open(id).unwrap()
+                    })
+                    .collect();
+                Running::end(&all[1], Running::Closed);
+                let revoker = Revoker {
+                    session: session.handle(),
+                    sessions,
+                    close: None,
+                };
+                let mut revoked = Box::pin(revoker.revoke());
+                std::future::poll_fn(|cx| Poll::Ready(revoked.as_mut().poll(cx).is_ready())).await;
+                drop(revoked);
+                let states = all.iter().map(|running| *running.borrow()).collect();
+                self.0.take().unwrap().send(states).unwrap();
+                Ok(())
+            }
+        }
+
+        let ed25519 = russh::keys::Algorithm::Ed25519;
+        let config = Arc::new(russh::server::Config {
+            keys: vec![russh::keys::PrivateKey::random(&mut rand::rng(), ed25519).unwrap()],
+            ..Default::default()
+        });
+        let (tx, rx) = oneshot::channel();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let session = russh::server::run_stream(config, far, RevokeOnce(Some(tx))).await;
+            drop(session.unwrap().await);
+        });
+        let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
+            .await
+            .expect("the key exchange works");
+        client.authenticate_none("guest").await.unwrap();
+        let states = tokio::time::timeout(Duration::from_secs(5), rx).await;
+        let states = states.expect("in time").unwrap();
+        assert_eq!(states, [Running::Revoked; MAX_CHANNELS_PER_CONN]);
+        serving.abort();
     }
 
     /// A handler that fails an event gets a Close before the channel is closed, so the session it
