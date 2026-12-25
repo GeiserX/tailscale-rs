@@ -318,7 +318,9 @@ impl Worker {
             return;
         };
         self.protocols.current.insert(peer, (key, protocol));
-        if self.names.get(&peer).is_some_and(|name| name.key == key) {
+        // The key may have gone to another peer before the tunnel heard of it.
+        let has_key = |name: &Name| name.key == key;
+        if self.names.get(&peer).is_some_and(has_key) || self.names.values().any(has_key) {
             self.protocols.last.insert(key, protocol);
         }
     }
@@ -599,6 +601,11 @@ mod tests {
         assert_ne!(taker, id);
         set(&db, &[taker], &[id]);
         assert_eq!(of(taker, &key).await, (None, CLASSIC));
+        // A session of the old peer that is reported after that still counts for the key.
+        note(Established, true);
+        assert_eq!(of(taker, &key).await, (None, HYBRID));
+        note(NONE, false);
+        assert_eq!(of(taker, &key).await, (None, HYBRID));
         // It is forgotten with the last peer that has the key, and does not come back with it.
         set(&db, &[], &[taker]);
         assert_eq!(states.protocols().await, Protocols::default());
