@@ -328,11 +328,15 @@ fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), ()> {
 
 /// Parse an ASN.1 `UTCTime` (0x17) or `GeneralizedTime` (0x18) into seconds since the Unix epoch.
 fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<u64, ()> {
+    // Only digits and the final `Z`, so that the fixed slices below cannot split a character.
+    if !matches!(bytes, [digits @ .., b'Z'] if digits.iter().all(u8::is_ascii_digit)) {
+        return Err(());
+    }
     let s = std::str::from_utf8(bytes).map_err(|_| ())?;
     let (year, rest): (i64, &str) = match tag {
         // RFC 5280 §4.1.2.5.1: YYMMDDHHMMSSZ (50..=99 -> 1950..=1999, 00..=49 -> 2000..=2049)
         0x17 => {
-            if s.len() != 13 || !s.ends_with('Z') {
+            if s.len() != 13 {
                 return Err(());
             }
             let yy: i64 = s[0..2].parse().map_err(|_| ())?;
@@ -341,7 +345,7 @@ fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> Result<u64, ()> {
         }
         // RFC 5280 §4.1.2.5.2: YYYYMMDDHHMMSSZ
         0x18 => {
-            if s.len() != 15 || !s.ends_with('Z') {
+            if s.len() != 15 {
                 return Err(());
             }
             let year: i64 = s[0..4].parse().map_err(|_| ())?;
@@ -579,6 +583,28 @@ mod tests {
         assert!(only_meta.is_err(), "MetaCert alone must be rejected");
     }
 
+    /// A server can send any bytes as an extra certificate. Reading them never panics.
+    #[test]
+    fn parse_cert_fields_survives_changed_and_cut_certificates() {
+        let (cert, _key, _pin) = self_signed();
+        let der = cert.der().to_vec();
+        assert!(parse_cert_fields(&der).is_ok());
+        for at in 0..der.len() {
+            let _cut = parse_cert_fields(&der[..at]);
+            let mut changed = der.clone();
+            for byte in 0..=u8::MAX {
+                changed[at] = byte;
+                let _one = parse_cert_fields(&changed);
+            }
+            // A character of two bytes, across every place where the times are cut.
+            changed[at] = 0xC3;
+            if let Some(next) = changed.get_mut(at + 1) {
+                *next = 0xA9;
+            }
+            let _two = parse_cert_fields(&changed);
+        }
+    }
+
     #[test]
     fn parse_asn1_time_handles_utc_and_generalized() {
         assert_eq!(parse_asn1_time_unix(0x17, b"700101000000Z"), Ok(0));
@@ -594,5 +620,9 @@ mod tests {
         assert_eq!(parse_asn1_time_unix(0x17, b"691231235959Z"), Ok(0));
         assert_eq!(parse_asn1_time_unix(0x18, b"19600101000000Z"), Ok(0));
         assert!(parse_asn1_time_unix(0x17, b"bad").is_err());
+        // The server sends these bytes: text that is not ASCII digits is an error, never a panic.
+        assert!(parse_asn1_time_unix(0x17, "7é0101000000Z".as_bytes()).is_err());
+        assert!(parse_asn1_time_unix(0x18, "205é101000000Z".as_bytes()).is_err());
+        assert!(parse_asn1_time_unix(0x17, b"+10101000000Z").is_err());
     }
 }
