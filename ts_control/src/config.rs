@@ -1017,6 +1017,15 @@ impl Config {
         host_info.remote_config = self.advertises_remote_config();
     }
 
+    /// The ID of the exit node at the start, empty for none. One chosen by address or name has an ID
+    /// only once the network map is there.
+    pub(crate) fn exit_node_id(&self) -> &str {
+        match &self.exit_node {
+            Some(crate::ExitNodeSelector::StableId(id)) => &id.0,
+            _ => "",
+        }
+    }
+
     /// What goes out as `RegisterRequest.Tailnet`: [`tailnet`](Self::tailnet), and nothing for an
     /// empty one (Go's field is `omitempty`).
     pub(crate) fn register_tailnet(&self) -> Option<&str> {

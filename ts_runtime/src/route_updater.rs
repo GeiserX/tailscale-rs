@@ -459,6 +459,15 @@ impl RouteUpdater {
             }
         }
 
+        if let (Some(selector), Some(id)) = (&exit_node_selector, &exit_node_id) {
+            let resolved = Some((selector.clone(), id.clone()));
+            self.env.resolved_exit_node.send_if_modified(|last| {
+                let changed = *last != resolved;
+                *last = resolved;
+                changed
+            });
+        }
+
         // The active exit node for `Runtime::status`.
         //
         // Go v1.106.0 `ipn/ipnlocal/local.go:1592-1599` (`Status.ExitNodeStatus`) matches the
@@ -1078,6 +1087,7 @@ mod tests {
             pub multiderp: ActorRef<Multiderp>,
             pub updater: ActorRef<RouteUpdater>,
             pub env: Env,
+            pub exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
             pub tid: UnderlayTransportId,
             pub routes: watch::Receiver<Option<Routes>>,
             _tap: ActorRef<RouteTap>,
@@ -1160,7 +1170,7 @@ mod tests {
         impl Harness {
             pub async fn start() -> Self {
                 let (shutdown, shutdown_rx) = watch::channel(false);
-                let env = Env::new(
+                let (env, prefs) = Env::new_with_runtime_txs(
                     ts_keys::NodeState::generate(),
                     shutdown_rx,
                     crate::env::ForwarderConfig {
@@ -1216,6 +1226,7 @@ mod tests {
                     multiderp,
                     updater,
                     env,
+                    exit_node: prefs.exit_node,
                     tid,
                     routes,
                     _tap: tap,
@@ -1281,6 +1292,49 @@ mod tests {
         let routes = h.settle(None, |r| !r.contains_key(&ids[0])).await;
         assert_eq!(routes.get(&ids[0]), None, "readiness lost, demoted");
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
+    }
+
+    /// What a name was resolved to stays known while the peer is not in the network map, and only a
+    /// peer that matches the next selection replaces it.
+    #[tokio::test]
+    async fn the_resolved_exit_node_outlives_its_peer() {
+        use ts_control::{ExitNodeSelector, StableNodeId};
+
+        let mut h = Harness::start().await;
+        let resolved = h.env.resolved_exit_node.subscribe();
+        let by_name = |name: &str| ExitNodeSelector::Name(name.to_owned());
+        let of = |name: &str, id: &str| Some((by_name(name), StableNodeId(id.to_owned())));
+        let sock = h.sock().await;
+        let (one, two) = (disco(), disco());
+        // The socket forgets a peer that left the network map, so this comes before each map.
+        let reachable = || sock.confirm_direct_path_for_test(two, direct_addr(40002));
+        reachable();
+        let (both, ids) = snapshot(&[one, two]);
+
+        h.exit_node.send_replace(Some(by_name("peer1")));
+        h.settle(Some(both.clone()), |r| r.contains_key(&ids[1]))
+            .await;
+        assert_eq!(*resolved.borrow(), of("peer1", "n1"));
+
+        let (none, _) = snapshot(&[]);
+        h.settle(Some(none), |r| r.is_empty()).await;
+        assert_eq!(*resolved.borrow(), of("peer1", "n1"), "the peer is gone");
+
+        h.exit_node.send_replace(Some(by_name("nobody")));
+        reachable();
+        h.settle(Some(both.clone()), |r| r.contains_key(&ids[1]))
+            .await;
+        assert_eq!(*resolved.borrow(), of("peer1", "n1"), "no match");
+        h.exit_node.send_replace(Some(by_name("peer2")));
+        let mut resolved = resolved;
+        h.updater.tell(RecomputeRoutes).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            resolved.wait_for(|r| *r == of("peer2", "n2")),
+        )
+        .await
+        .expect("the new selection is resolved")
+        .unwrap();
     }
 
     /// An error-driven rebind carries the socket generation it saw. If an explicit rebind replaced

@@ -305,6 +305,9 @@ pub struct RuntimePrefCells {
     pub accept_dns: watch::Sender<bool>,
 }
 
+/// An exit node selector and the peer it was resolved to.
+pub(crate) type ResolvedExitNode = (ts_control::ExitNodeSelector, ts_control::StableNodeId);
+
 /// Identity of the active OS TUN interface: both its name and its OS interface index captured when
 /// the device is created, so a renamed TUN whose old name is reused by another interface cannot be
 /// bound by mistake.
@@ -560,6 +563,10 @@ pub struct Env {
     /// Which firewall the TUN's routes use and why ([`ts_host_net::HostNet::firewall_mode`]), empty
     /// while there is none.
     pub(crate) firewall_mode: Arc<watch::Sender<&'static str>>,
+    /// The peer that an address or a name last selected as the exit node, with that selector. The
+    /// route updater writes it, and keeps it while the peer is not in the network map, as Go keeps
+    /// the ID in its preferences.
+    pub(crate) resolved_exit_node: Arc<watch::Sender<Option<ResolvedExitNode>>>,
 
     /// The address that the underlay UDP socket is bound to, `None` while there is no socket.
     pub(crate) underlay_addr: Arc<watch::Sender<Option<core::net::SocketAddr>>>,
@@ -838,6 +845,7 @@ impl Env {
             tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
             firewall_mode: Arc::default(),
+            resolved_exit_node: Arc::default(),
             underlay_addr: Arc::default(),
         };
 

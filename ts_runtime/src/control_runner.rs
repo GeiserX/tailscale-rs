@@ -465,6 +465,11 @@ impl kameo::Actor for ControlRunner {
                 params.env.firewall_mode.subscribe(),
                 client.handle().clone(),
             ),
+            report_exit_node(
+                params.env.exit_node_rx.clone(),
+                params.env.resolved_exit_node.subscribe(),
+                client.handle().clone(),
+            ),
             spawn_sideband_reader(
                 sideband,
                 epoch_rx,
@@ -4156,6 +4161,45 @@ fn report_firewall_mode(
             }
         }
     })
+}
+
+/// Tell control which exit node this node uses, now and when it changes (Go
+/// `applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go:7215-7226`).
+fn report_exit_node(
+    mut selected: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
+    mut resolved: watch::Receiver<Option<crate::env::ResolvedExitNode>>,
+    client: ts_control::ControlHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let id = selected_exit_node_id(
+                selected.borrow_and_update().as_ref(),
+                resolved.borrow_and_update().as_ref(),
+            );
+            client.set_exit_node_id(id);
+            let changed = tokio::select! {
+                changed = selected.changed() => changed,
+                changed = resolved.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// The ID of the exit node that `selected` names. For an address or a name, that is the peer it was
+/// last resolved to; before that there is no ID, and Go sends none either.
+fn selected_exit_node_id(
+    selected: Option<&ts_control::ExitNodeSelector>,
+    resolved: Option<&crate::env::ResolvedExitNode>,
+) -> Option<ts_control::StableNodeId> {
+    match selected? {
+        ts_control::ExitNodeSelector::StableId(id) => Some(id.clone()),
+        selector => resolved
+            .filter(|(of, _)| of == selector)
+            .map(|(_, id)| id.clone()),
+    }
 }
 
 /// Subscribe the runner to the bus messages it acts on. Both start-up paths call this, once the

@@ -4428,6 +4428,30 @@ async fn set_peer_relay_pushes_hostinfo_updates_and_dedups() {
     assert_eq!(off["Hostinfo"]["PeerRelay"].as_bool(), None);
 }
 
+/// Control learns of each change of the exit node (Go `Hostinfo.ExitNodeID`), and only of changes.
+/// The one in the configuration is in the first request already.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_exit_node_reaches_control() {
+    let id = |id: &str| crate::StableNodeId(id.to_owned());
+    let mut setup = Setup::default();
+    setup.config.exit_node = Some(crate::ExitNodeSelector::StableId(id("exit-1")));
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    let (first, _) = client.next_update().await;
+    assert_eq!(first["Hostinfo"]["ExitNodeID"], "exit-1");
+
+    client.handle.set_exit_node_id(Some(id("exit-1")));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+
+    client.handle.set_exit_node_id(Some(id("exit-2")));
+    let (changed, _) = client.next_update().await;
+    assert_eq!(changed["Hostinfo"]["ExitNodeID"], "exit-2");
+
+    client.handle.set_exit_node_id(None);
+    let (cleared, _) = client.next_update().await;
+    assert!(cleared["Hostinfo"].get("ExitNodeID").is_none());
+}
+
 /// Configuring `Config::relay_server_port = Some(_)` advertises `Hostinfo.PeerRelay: true` on
 /// both registration (`register_hostinfo`) and the initial map request (`with_hostinfo`).
 #[tokio::test(start_paused = true)]
