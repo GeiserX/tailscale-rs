@@ -323,3 +323,45 @@ pub(super) fn refusals(net: &mut Net) -> Vec<(u16, RejectReason)> {
         .map(|reject| (reject.dst.port(), reject.reason))
         .collect()
 }
+
+fn sctp(src: SocketAddr, dst: SocketAddr) -> PacketMut {
+    let mut hdr = [0u8; 12];
+    hdr[..2].copy_from_slice(&src.port().to_be_bytes());
+    hdr[2..4].copy_from_slice(&dst.port().to_be_bytes());
+    ip_packet(src.ip(), dst.ip(), 132, &hdr)
+}
+
+/// A UDP or SCTP flow opened through one jailed exit node must not admit a matching datagram from a
+/// different jailed peer after the exit route moves.
+#[test]
+fn a_jailed_flow_does_not_admit_a_reply_from_another_jailed_peer() {
+    for family in 0..2 {
+        let mut net = Net::new();
+        net.node.jailed_peers = [JAILED, ORDINARY].into();
+        net.route(&[JAILED, ORDINARY], Some(JAILED));
+
+        let local = SocketAddr::new(node_ips()[family], 5100);
+        let remote = SocketAddr::new(internet_ips()[family], 443);
+
+        net.node_sends(JAILED, udp(local, remote));
+        net.node_sends(JAILED, sctp(local, remote));
+        assert!(
+            net.peer_sends(JAILED, udp(remote, local)),
+            "the peer the UDP flow was opened through gets its reply"
+        );
+        assert!(
+            net.peer_sends(JAILED, sctp(remote, local)),
+            "the peer the SCTP flow was opened through gets its reply"
+        );
+
+        net.route(&[JAILED, ORDINARY], Some(ORDINARY));
+        assert!(
+            !net.peer_sends(ORDINARY, udp(remote, local)),
+            "another jailed peer must not ride a UDP flow opened through the first jailed peer"
+        );
+        assert!(
+            !net.peer_sends(ORDINARY, sctp(remote, local)),
+            "another jailed peer must not ride an SCTP flow opened through the first jailed peer"
+        );
+    }
+}

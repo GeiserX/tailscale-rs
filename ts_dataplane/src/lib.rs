@@ -587,7 +587,7 @@ enum Fragment {
 /// it.
 fn inbound_filter_verdict(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &mut flowtrack::FlowLookup<'_>,
     proto: IpProto,
     src: std::net::SocketAddr,
     dst: std::net::SocketAddr,
@@ -1012,9 +1012,10 @@ fn filter_inbound_from_peer(
     reject_cfg: RejectConfig,
     harvest: &mut InboundHarvest,
 ) {
+    let mut table = flowtrack::FlowLookup::Shared(flows);
     filter_inbound_from_peer_with_router(
         filter,
-        flows,
+        &mut table,
         None,
         &[],
         false,
@@ -1032,7 +1033,7 @@ fn filter_inbound_from_peer(
 #[allow(clippy::too_many_arguments)]
 fn filter_inbound_from_peer_with_router(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &mut flowtrack::FlowLookup<'_>,
     or_in: Option<&or::inbound::Router>,
     peerapi_addrs: &[std::net::IpAddr],
     peerapi_only: bool,
@@ -1942,9 +1943,13 @@ pub struct DataPlane {
     /// configuration — nothing outside this crate has anything to set it to.
     flows: flowtrack::FlowCache,
 
-    /// The same for the flows to [`jailed_peers`](Self::jailed_peers). Go's jailed filter keeps its
-    /// own state too.
-    jailed_flows: flowtrack::FlowCache,
+    /// Peer-keyed reverse-flow tracking for [`jailed_peers`](Self::jailed_peers).
+    ///
+    /// Differs from Go: Go's jailed filter shares one tuple-keyed flow LRU across all jailed
+    /// peers, so a reply matching a flow opened through one jailed peer can be admitted from
+    /// another. Keying each entry by `(PeerId, Tuple)` keeps replies scoped to the peer the flow
+    /// was opened through while preserving Go's single `LRU_MAX` eviction policy.
+    jailed_flows: flowtrack::JailedFlowCache,
 
     /// Netmap snapshot for the TSMP disco-key advertisement this node sends on session
     /// establishment (Go capability version 144). `None` (the default) advertises nothing at all,
@@ -2025,7 +2030,7 @@ impl DataPlane {
             wg_next_at: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
-            jailed_flows: flowtrack::FlowCache::default(),
+            jailed_flows: flowtrack::JailedFlowCache::default(),
             disco_advertisement: None,
             peerapi_port: None,
             peerapi_addrs: Vec::new(),
@@ -2080,18 +2085,20 @@ impl DataPlane {
         for p in &packets {
             if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
                 // Go `outboundPacketIsJailed` (`net/tstun/wrap.go:674-681`): the filter that will
-                // judge the reply has to know the flow.
-                let jailed = !self.jailed_peers.is_empty()
-                    && self
-                        .or_out
+                // judge the reply has to know the flow. Unlike Go, jailed flows are keyed by peer
+                // so a reply allowed for one jailed peer never admits a datagram from another.
+                let jailed_peer = if !self.jailed_peers.is_empty() {
+                    self.or_out
                         .lookup_peer(dst.ip())
-                        .is_some_and(|peer| self.jailed_peers.contains(&peer));
-                let flows = if jailed {
-                    &mut self.jailed_flows
+                        .filter(|peer| self.jailed_peers.contains(peer))
                 } else {
-                    &mut self.flows
+                    None
                 };
-                flows.record_outbound(proto, src, dst);
+                if let Some(peer) = jailed_peer {
+                    self.jailed_flows.record_outbound_for(peer, proto, src, dst);
+                } else {
+                    self.flows.record_outbound(proto, src, dst);
+                }
             }
         }
 
@@ -2295,23 +2302,30 @@ impl DataPlane {
                 let jailed = self.jailed_peers.contains(&peer_id);
                 let outside_lock = self.peerapi_only_peers.contains(&peer_id);
                 let peerapi_only = !jailed && outside_lock;
-                let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) = if jailed {
-                    (&JAILED_FILTER, &mut self.jailed_flows)
-                } else if peerapi_only {
-                    // With shields up, a refused SYN has to say so.
-                    let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
-                        if self.packet_filter.shields_up() {
-                            &JAILED_FILTER
-                        } else {
-                            &ts_packetfilter::DropAllFilter
-                        };
-                    (filter, &mut self.flows)
-                } else {
-                    (self.packet_filter.as_ref(), &mut self.flows)
-                };
+                let (filter, mut flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) =
+                    if jailed {
+                        (
+                            &JAILED_FILTER,
+                            flowtrack::FlowLookup::Jailed(&mut self.jailed_flows, peer_id),
+                        )
+                    } else if peerapi_only {
+                        // With shields up, a refused SYN has to say so.
+                        let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
+                            if self.packet_filter.shields_up() {
+                                &JAILED_FILTER
+                            } else {
+                                &ts_packetfilter::DropAllFilter
+                            };
+                        (filter, flowtrack::FlowLookup::Shared(&mut self.flows))
+                    } else {
+                        (
+                            self.packet_filter.as_ref(),
+                            flowtrack::FlowLookup::Shared(&mut self.flows),
+                        )
+                    };
                 filter_inbound_from_peer_with_router(
                     filter,
-                    flows,
+                    &mut flows,
                     Some(&self.or_in),
                     &self.peerapi_addrs,
                     peerapi_only,
@@ -2624,9 +2638,10 @@ mod tests {
         dst_port: u16,
         frag: Option<Fragment>,
     ) -> bool {
+        let mut flows = flowtrack::FlowCache::default();
         inbound_filter_verdict(
             filter,
-            &mut flowtrack::FlowCache::default(),
+            &mut flowtrack::FlowLookup::Shared(&mut flows),
             proto,
             std::net::SocketAddr::new(src, 0),
             std::net::SocketAddr::new(dst, dst_port),
@@ -5704,9 +5719,10 @@ mod tests {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         let src = ip("100.64.0.9");
         let verdict = |proto, dst, l4| {
+            let mut flows = flowtrack::FlowCache::default();
             inbound_filter_verdict(
                 &AllowAll,
-                &mut flowtrack::FlowCache::default(),
+                &mut flowtrack::FlowLookup::Shared(&mut flows),
                 proto,
                 std::net::SocketAddr::new(src, 443),
                 std::net::SocketAddr::new(dst, 41234),

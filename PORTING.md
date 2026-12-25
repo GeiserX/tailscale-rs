@@ -1318,10 +1318,10 @@ revision does not re-derive them.
   follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
   change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
   has sent one on that flow while the peer was jailed. That flow state is kept when the mark goes
-  away, so a flow from an earlier jailed time can still count when the peer is jailed again. It is not
-  tied to a peer either: when this node changes from one jailed exit node to another, a datagram from
-  the new one gets in if it matches the addresses and ports of a flow that went out through the old
-  one. A refused SYN gets the shields-up reason.
+  away, so a flow from an earlier jailed time can still count when the peer is jailed again. Unlike
+  Go, each jailed flow is keyed by peer as well as tuple, so when this node changes from one jailed
+  exit node to another, a datagram from the new one does not ride a flow that went out through the
+  old one. A refused SYN gets the shields-up reason.
   One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
   a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
   `ts_dataplane/src/tests/jailed.rs` and
