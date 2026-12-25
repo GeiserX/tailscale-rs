@@ -1524,54 +1524,29 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     deadline: Instant,
 ) -> Result<VerifyOutcome, UpnpError> {
     let self_ip = t.gateway().self_ip;
+    let v2 = service.kind == ServiceKind::WanIp2;
     let mut deleted = false;
+    // On V2 one port that cannot be checked does not keep the others open. An error is returned at
+    // the end, so the caller still keeps the target.
+    let mut failed = None;
 
     if !skip_ports.contains(&requested_port) {
-        let spec_body = soap_get_specific_port_mapping_entry(service.kind.urn(), requested_port);
-        match soap_call(
-            t,
-            service,
-            "GetSpecificPortMappingEntry",
-            &spec_body,
-            deadline,
-            None,
-        )
-        .await
+        match verify_and_delete_specific(t, service, requested_port, internal_port, deadline).await
         {
-            Ok(xml) => {
-                let entry = parse_port_mapping_entry(&xml)?;
-                if !entry.is_complete() {
-                    return Err(UpnpError::BadHttp(
-                        "incomplete GetSpecificPortMappingEntry response".to_owned(),
-                    ));
-                }
-                if entry.is_ours(self_ip, internal_port) {
-                    delete_mapping(t, service, requested_port, deadline).await?;
-                    deleted = true;
-                }
-                // On V2 the rule here can be from an earlier create, and the router can have put
-                // the lost one at another port: read the whole table before the target goes.
-                if service.kind != ServiceKind::WanIp2 {
-                    return Ok(if deleted {
-                        VerifyOutcome::Deleted
-                    } else {
-                        VerifyOutcome::Absent
-                    });
-                }
-            }
-            Err(UpnpError::SoapFault {
-                code: UPNP_ERR_NO_SUCH_ENTRY,
-                ..
-            }) => {
-                if service.kind != ServiceKind::WanIp2 {
-                    return Ok(VerifyOutcome::Absent);
-                }
-            }
+            Ok(ours) => deleted = ours,
+            Err(e) if v2 => failed = Some(e),
             Err(e) => return Err(e),
         }
-    } else if service.kind != ServiceKind::WanIp2 {
-        // V1 only ever asked for `requested_port`, which is already held as a confirmed target.
-        return Ok(VerifyOutcome::Absent);
+    }
+    // V1 only ever asked for `requested_port`. On V2 the rule here can be from an earlier create, and
+    // the router can have put the lost one at another port: read the whole table before the target
+    // goes.
+    if !v2 {
+        return Ok(if deleted {
+            VerifyOutcome::Deleted
+        } else {
+            VerifyOutcome::Absent
+        });
     }
 
     // WANIPConnection:2 (AddAnyPortMapping): scan GetGenericPortMappingEntry to locate every
@@ -1630,9 +1605,6 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     // The row is from the scan. The router can have given its port to another device since then. If
     // the port is not ours any more, the table has changed, so it must be read again.
     let mut changed = false;
-    // One port that cannot be checked does not keep the others open. The first error is returned at
-    // the end, so the caller still keeps the target.
-    let mut failed = None;
     for ext_port in to_delete {
         match verify_and_delete_specific(t, service, ext_port, internal_port, deadline).await {
             Ok(ours) => changed |= !ours,
