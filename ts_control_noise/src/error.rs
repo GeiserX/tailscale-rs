@@ -11,6 +11,10 @@ pub enum Error {
     #[error("handshake failed to complete")]
     HandshakeFailed,
 
+    /// Control server rejected the handshake with an error message.
+    #[error("server error: {0:?}")]
+    ServerError(String),
+
     /// Underlying I/O failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
