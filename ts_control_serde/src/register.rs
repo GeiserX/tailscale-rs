@@ -153,18 +153,22 @@ pub struct RegisterRequest<'a> {
 
 /// A response from the control plane to a Tailscale node, with the result of a previously-sent
 /// [`RegisterRequest`].
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct RegisterResponse<'a> {
     /// The Tailscale user that this node was registered with. A single user may be associated with
     /// multiple logins, such as GitHub OAuth and Google.
     ///
     /// See [`RegisterResponse::login`] for the specific login this node was registered with.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub user: User<'a>,
     /// The specific login of the [`RegisterResponse::user`] this Tailscale node was registered
     /// with; this login is associated with a specific identity provider.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "crate::util::null_to_default")]
     pub login: Login<'a>,
     /// If `true`, this Tailscale node's node key has expired and needs to be regenerated.
     pub node_key_expired: bool,
@@ -176,13 +180,13 @@ pub struct RegisterResponse<'a> {
     /// interactively log in to Tailscale via an identity provider; if successful, the node will be
     /// registered and the control plane will send another [`RegisterResponse`] where
     /// `machine_authorized` is `true`.
-    #[serde(rename = "AuthURL", borrow)]
+    #[serde(rename = "AuthURL")]
     pub auth_url: Cow<'a, str>,
     /// If set, this is the current node key signature that needs to be re-signed for the node's new
     /// node key.
-    pub node_key_signature: Option<&'a str>,
+    #[serde(deserialize_with = "crate::hwattest::go_bytes::deserialize")]
+    pub node_key_signature: crate::MarshaledSignature,
     /// If populated, indicates that authorization failed; all other fields must be ignored.
-    #[serde(borrow)]
     pub error: Cow<'a, str>,
 }
 

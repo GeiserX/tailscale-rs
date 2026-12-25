@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
 
 /// A map of application-specific capability names to an optional list of associated values.
 /// An empty list of values may still represent a meaningful capability grant, though the
@@ -84,7 +84,7 @@ macro_rules! ts_peercap {
 /// Capability names should be URLs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Name<'a>(#[cfg_attr(feature = "serde", serde(borrow))] pub &'a str);
+pub struct Name<'a>(#[cfg_attr(feature = "serde", serde(borrow))] pub Cow<'a, str>);
 
 impl<'a> Name<'a> {
     ts_peercap!(
@@ -146,7 +146,7 @@ impl<'a> Name<'a> {
 
     /// Convenience function to construct a new `Name` from `&str`.
     pub const fn new(s: &'a str) -> Self {
-        Self(s)
+        Self(Cow::Borrowed(s))
     }
 
     /// Parse this `Name` as a URL.
@@ -177,12 +177,12 @@ impl<'a> Name<'a> {
     ///
     /// ```
     /// # use ts_peercapability::Name;
-    /// assert_eq!(Name("tailscale.com/cap/relay").split(), Some(("tailscale.com", "cap/relay")));
-    /// assert_eq!(Name("https://tailscale.com/cap/tsidp").split(), Some(("tailscale.com", "cap/tsidp")));
-    /// assert_eq!(Name("improper_cap_name").split(), None);
+    /// assert_eq!(Name::new("tailscale.com/cap/relay").split(), Some(("tailscale.com", "cap/relay")));
+    /// assert_eq!(Name::new("https://tailscale.com/cap/tsidp").split(), Some(("tailscale.com", "cap/tsidp")));
+    /// assert_eq!(Name::new("improper_cap_name").split(), None);
     /// ```
     pub fn split(&self) -> Option<(&str, &str)> {
-        let s = self.0.strip_prefix("https://").unwrap_or(self.0);
+        let s = self.0.strip_prefix("https://").unwrap_or(&self.0);
         let (domain, cap_name) = s.split_once('/')?;
 
         Some((domain, cap_name))
@@ -191,13 +191,13 @@ impl<'a> Name<'a> {
 
 impl AsRef<str> for Name<'_> {
     fn as_ref(&self) -> &str {
-        self.0
+        &self.0
     }
 }
 
 impl<'a> From<&'a str> for Name<'a> {
     fn from(value: &'a str) -> Self {
-        Self(value)
+        Self::new(value)
     }
 }
 
@@ -217,6 +217,6 @@ mod test {
             ("tailscale.com", "cap/ingress")
         );
         assert_eq!(Name::RELAY.split().unwrap(), ("tailscale.com", "cap/relay"));
-        assert_eq!(Name("abc").split(), None);
+        assert_eq!(Name::new("abc").split(), None);
     }
 }

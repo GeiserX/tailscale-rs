@@ -184,9 +184,16 @@ fn parse_prefix(s: &str) -> IResult<&str, IpRange> {
 /// with host bits set (`10.0.0.1/8`) is refused, never masked: masking would widen the entry to
 /// the whole network.
 fn prefix_from_str(s: &str) -> Option<IpNet> {
-    let Some((addr, len)) = s.split_once('/') else {
+    if !s.contains('/') {
         return IpAddr::from_str(s).ok().map(IpNet::from);
-    };
+    }
+    parse_go_prefix(s).filter(|net| *net == net.trunc())
+}
+
+/// Go `netip.ParsePrefix`: an address, `/`, and a length in decimal without a sign or a leading
+/// zero. Bits past the length are kept.
+pub fn parse_go_prefix(s: &str) -> Option<IpNet> {
+    let (addr, len) = s.split_once('/')?;
     let addr = IpAddr::from_str(addr).ok()?;
     if len.is_empty()
         || !len.bytes().all(|b| b.is_ascii_digit())
@@ -194,8 +201,23 @@ fn prefix_from_str(s: &str) -> Option<IpNet> {
     {
         return None;
     }
-    let net = IpNet::new(addr, len.parse().ok()?).ok()?;
-    (net == net.trunc()).then_some(net)
+    IpNet::new(addr, len.parse().ok()?).ok()
+}
+
+/// Deserialize a list of prefixes as Go decodes a `[]netip.Prefix`: `null` is the empty list, and
+/// text that is no prefix is an error. A `null` or empty element is Go's zero prefix, which
+/// contains no address, so it is left out.
+pub fn deserialize_prefixes<'de, D>(deserializer: D) -> Result<alloc::vec::Vec<IpNet>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let prefixes = crate::deserialize_list(deserializer, |entry: crate::CowStr<'de>| {
+        if entry.is_empty() {
+            return Ok(None);
+        }
+        parse_go_prefix(&entry).map(Some).ok_or("invalid IP prefix")
+    })?;
+    Ok(prefixes.unwrap_or_default())
 }
 
 impl serde::Serialize for IpRange {
@@ -218,8 +240,8 @@ impl<'de> serde::Deserialize<'de> for IpRange {
 
         use serde::de::Error;
 
-        <&'de str>::deserialize(deserializer)
-            .and_then(|s| IpRange::try_from(s).map_err(|e| Error::custom(e.to_string())))
+        let s = crate::CowStr::deserialize(deserializer)?;
+        IpRange::try_from(&*s).map_err(|e| Error::custom(e.to_string()))
     }
 }
 

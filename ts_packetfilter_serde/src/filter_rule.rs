@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use serde::de::Error;
 
-use crate::{CapGrant, DstPort, IpProto, SrcIp};
+use crate::{CapGrant, DstPort, IpProto, SrcIp, dst_port::WireDstPort};
 
 /// A filter rule delivered in `MapResponse::packet_filters`.
 ///
@@ -24,67 +24,93 @@ pub enum FilterRule<'a> {
     /// Has no impact on layer 3 or 4 networking operation.
     #[serde(borrow)]
     Application(AppRule<'a>),
+
+    /// A rule with the deprecated `SrcBits` or `DstPorts[].Bits`, which change what the addresses
+    /// beside them mean. Go gives up on the whole packet filter then, every named ruleset included,
+    /// and lets nothing in (`MatchesFromFilterRules`, `wgengine/filter/tailcfg.go`). A consumer must
+    /// do the same: without the bits the other rules may say more than control meant.
+    Refused,
+}
+
+/// Go `tailcfg.FilterRule` as it is on the wire, with the members of both kinds of rule.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct WireRule<'a> {
+    #[serde(
+        rename = "SrcIPs",
+        borrow,
+        default,
+        deserialize_with = "crate::srcip::deserialize_skipping_invalid"
+    )]
+    src_ips: Vec<SrcIp<'a>>,
+    #[serde(default)]
+    src_bits: Option<Vec<Option<i64>>>,
+
+    // network fields:
+    #[serde(rename = "IPProto", default)]
+    ip_proto: Option<Vec<Option<IpProto>>>,
+    #[serde(borrow, default)]
+    dst_ports: Option<Vec<Option<WireDstPort<'a>>>>,
+
+    // app field:
+    #[serde(borrow, default)]
+    cap_grant: Option<Vec<Option<CapGrant<'a>>>>,
+}
+
+impl<'a> WireRule<'a> {
+    /// Append what this rule says to `rules`: one rule, or two when it has both kinds of member.
+    pub(crate) fn push_onto(self, rules: &mut Vec<FilterRule<'a>>) {
+        let bits = self.src_bits.is_some_and(|bits| !bits.is_empty())
+            || self
+                .dst_ports
+                .iter()
+                .flatten()
+                .flatten()
+                .any(WireDstPort::has_bits);
+        if bits {
+            rules.push(FilterRule::Refused);
+            return;
+        }
+        let dst_ports = self.dst_ports.unwrap_or_default();
+        if self.cap_grant.is_none() || !dst_ports.is_empty() {
+            let mut ip_proto: Vec<IpProto> = self
+                .ip_proto
+                .into_iter()
+                .flatten()
+                .map(|proto| proto.unwrap_or(IpProto::new(0)))
+                .collect();
+            if ip_proto.is_empty() {
+                ip_proto = IpProto::null_defaults();
+            }
+            rules.push(FilterRule::Network(NetworkRule {
+                src_ips: self.src_ips.clone(),
+                ip_proto,
+                dst_ports: crate::dst_port::skip_invalid(dst_ports),
+            }));
+        }
+        if let Some(cap_grant) = self.cap_grant {
+            rules.push(FilterRule::Application(AppRule {
+                src_ips: self.src_ips,
+                cap_grant: cap_grant.into_iter().flatten().collect(),
+            }));
+        }
+    }
 }
 
 // Provide a custom deserialize to avoid the hard-to-predict guessing behavior from
 // #[serde(untagged)]
 impl<'a, 'de: 'a> serde::Deserialize<'de> for FilterRule<'a> {
+    /// One wire rule. A rule with both `DstPorts` and `CapGrant` is an error here, because it is
+    /// two of these: decode a list with [`deserialize_unnamed`](crate::deserialize_unnamed).
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct DeserFilterRule<'a> {
-            // shared field:
-            #[serde(
-                rename = "SrcIPs",
-                borrow,
-                default,
-                deserialize_with = "crate::srcip::deserialize_skipping_invalid"
-            )]
-            src_ips: Vec<SrcIp<'a>>,
-
-            // network fields:
-            #[serde(rename = "IPProto", default)]
-            ip_proto: Option<Vec<IpProto>>,
-            #[serde(
-                default,
-                deserialize_with = "crate::dst_port::deserialize_skipping_invalid"
-            )]
-            dst_ports: Option<Vec<DstPort>>,
-
-            // app field:
-            #[serde(borrow, default)]
-            cap_grant: Option<Vec<CapGrant<'a>>>,
-        }
-
-        let DeserFilterRule {
-            src_ips,
-            ip_proto,
-            dst_ports,
-            cap_grant,
-        } = DeserFilterRule::deserialize(deserializer)?;
-
-        match (cap_grant, dst_ports, ip_proto) {
-            (Some(cap_grant), None, None) => {
-                Ok(FilterRule::Application(AppRule { src_ips, cap_grant }))
-            }
-
-            (None, dst_ports, ip_proto) if dst_ports.is_some() || ip_proto.is_some() => {
-                let mut ip_proto = ip_proto.unwrap_or_else(IpProto::null_defaults);
-                if ip_proto.is_empty() {
-                    ip_proto = IpProto::null_defaults();
-                }
-
-                Ok(FilterRule::Network(NetworkRule {
-                    src_ips,
-                    ip_proto,
-                    dst_ports: dst_ports.unwrap_or_default(),
-                }))
-            }
-
-            _otherwise => Err(D::Error::custom("ambiguous filter rule")),
+        let mut rules = Vec::with_capacity(1);
+        WireRule::deserialize(deserializer)?.push_onto(&mut rules);
+        match rules.pop() {
+            Some(rule) if rules.is_empty() => Ok(rule),
+            _ => Err(D::Error::custom("ambiguous filter rule")),
         }
     }
 }
@@ -209,6 +235,12 @@ impl<'a> FilterRule<'a> {
     #[inline]
     pub const fn is_app(&self) -> bool {
         matches!(self, FilterRule::Application(_))
+    }
+
+    /// Report whether this rule makes the whole packet filter empty ([`FilterRule::Refused`]).
+    #[inline]
+    pub const fn is_refused(&self) -> bool {
+        matches!(self, FilterRule::Refused)
     }
 }
 

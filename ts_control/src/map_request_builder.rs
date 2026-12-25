@@ -122,7 +122,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// Set the [`NetInfo::firewall_mode`] field (Go `NetInfo.FirewallMode`): which Linux firewall the
     /// node uses and why.
     pub fn firewall_mode(mut self, value: &'a str) -> Self {
-        self.net_info_mut().firewall_mode = value;
+        self.net_info_mut().firewall_mode = value.into();
         self
     }
 
@@ -154,7 +154,12 @@ impl<'a> MapRequestBuilder<'a> {
     /// Set the [`NetInfo::derp_latency`] field (inside [`MapRequest::host_info`] ->
     /// [`HostInfo::net_info`]).
     pub fn derp_latencies(mut self, value: impl IntoIterator<Item = (&'a str, f64)>) -> Self {
-        self.net_info_mut().derp_latency = Some(value.into_iter().collect());
+        self.net_info_mut().derp_latency = Some(
+            value
+                .into_iter()
+                .map(|(region, latency)| (region.into(), latency))
+                .collect(),
+        );
 
         self
     }
@@ -194,8 +199,8 @@ impl<'a> MapRequestBuilder<'a> {
     /// that this node reports to control, so the tailnet admin can identify the client build.
     pub fn client_info(mut self, app: &'a str, ipn_version: &'a str) -> Self {
         let host_info = self.host_info_mut();
-        host_info.app = app;
-        host_info.ipn_version = ipn_version;
+        host_info.app = app.into();
+        host_info.ipn_version = ipn_version.into();
         self
     }
 
@@ -206,19 +211,19 @@ impl<'a> MapRequestBuilder<'a> {
     /// rather than the `client_info` arg, so the two stay consistent.
     pub fn host_environment(mut self, host: &'a crate::hostinfo::HostInfoData) -> Self {
         let host_info = self.host_info_mut();
-        host_info.ipn_version = &host.ipn_version;
-        host_info.os = &host.os;
-        host_info.os_version = &host.os_version;
-        host_info.go_arch = &host.go_arch;
-        host_info.go_version = &host.go_version;
-        host_info.machine = &host.machine;
-        host_info.distro = &host.distro;
-        host_info.distro_version = &host.distro_version;
-        host_info.distro_code_name = &host.distro_code_name;
+        host_info.ipn_version = host.ipn_version.as_str().into();
+        host_info.os = host.os.as_str().into();
+        host_info.os_version = host.os_version.as_str().into();
+        host_info.go_arch = host.go_arch.as_str().into();
+        host_info.go_version = host.go_version.as_str().into();
+        host_info.machine = host.machine.as_str().into();
+        host_info.distro = host.distro.as_str().into();
+        host_info.distro_version = host.distro_version.as_str().into();
+        host_info.distro_code_name = host.distro_code_name.as_str().into();
         host_info.container = host.container;
         host_info.env = host.env;
-        host_info.cloud = &host.cloud;
-        host_info.package = crate::hostinfo::PACKAGE_TSNET;
+        host_info.cloud = host.cloud.as_str().into();
+        host_info.package = crate::hostinfo::PACKAGE_TSNET.into();
         host_info.userspace = Some(true);
         self
     }
@@ -228,7 +233,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// iterator yields nothing, the field is left as `None` and omitted from the wire request
     /// (claim no tags).
     pub fn request_tags(mut self, tags: impl IntoIterator<Item = &'a str>) -> Self {
-        let tags: alloc::vec::Vec<&'a str> = tags.into_iter().collect();
+        let tags: alloc::vec::Vec<_> = tags.into_iter().map(Into::into).collect();
         self.host_info_mut().request_tags = (!tags.is_empty()).then_some(tags);
         self
     }
@@ -316,7 +321,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// An empty string (the default / no-services-advertised case) leaves the wire field omitted, so
     /// non-advertising nodes are byte-for-byte unchanged.
     pub fn services_hash(mut self, hash: &'a str) -> Self {
-        self.host_info_mut().services_hash = hash;
+        self.host_info_mut().services_hash = hash.into();
         self
     }
 
@@ -325,7 +330,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// `ssh/tailssh/hostkeys.go:43-53`. Each entry is an OpenSSH authorized-key line (trimmed).
     /// An empty iterator leaves the field `None` so it is omitted from the wire request.
     pub fn ssh_host_keys(mut self, keys: impl IntoIterator<Item = &'a str>) -> Self {
-        let keys: alloc::vec::Vec<&'a str> = keys.into_iter().collect();
+        let keys: alloc::vec::Vec<_> = keys.into_iter().map(Into::into).collect();
         self.host_info_mut().ssh_host_keys = (!keys.is_empty()).then_some(keys);
         self
     }
@@ -449,7 +454,7 @@ mod tests {
 
         assert_eq!(
             req.host_info.unwrap().request_tags,
-            Some(alloc::vec!["tag:exit", "tag:server"])
+            Some(alloc::vec!["tag:exit".into(), "tag:server".into()])
         );
     }
 
@@ -686,7 +691,7 @@ mod tests {
             .ssh_host_keys([key])
             .build();
         let hi = with.host_info.unwrap();
-        assert_eq!(hi.ssh_host_keys, Some(alloc::vec![key]));
+        assert_eq!(hi.ssh_host_keys, Some(alloc::vec![key.into()]));
         let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(v["sshHostKeys"], serde_json::json!([key]));
 

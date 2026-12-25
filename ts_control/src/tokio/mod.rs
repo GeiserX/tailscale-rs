@@ -55,6 +55,8 @@ mod fake_control;
 mod fold;
 mod id_token;
 mod logout;
+#[cfg(test)]
+mod map_decode_tests;
 mod map_stream;
 mod map_watchdog;
 mod netmap_aggregate;

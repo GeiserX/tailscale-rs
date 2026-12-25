@@ -5,6 +5,36 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Unreleased
 
+### Types of the control protocol
+
+These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapability`,
+`ts_peercapability` and `ts_control`. A program that uses only `Device` does not need them.
+
+- Text is `Cow<str>`. It was `&str`, which cannot hold text that control sent with a JSON escape. This
+  includes the keys of maps, for example in `DisplayMessage` maps, `DnsConfig::routes` and
+  `ts_packetfilter_serde::Map`. Write `"name".into()` where you build a value, and `&*text` or
+  `as_deref()` where you need a `&str`.
+- `NodeCap`, `StableNodeId`, `ServiceName` and `ServiceActionType` hold such text and are no longer
+  `Copy`. Read them by reference, or clone them.
+- `ServiceProto` and `DnsResolverAddr` have the new variant `Other`, with the text of a value that this
+  version does not know. Add an arm for it. `ServiceProto` is now `ServiceProto<'a>`.
+- `LinkType::Other` holds a `Cow<str>`. It was a `&str`.
+- `FilterRule` has the new variant `Refused`, for a rule that makes the whole packet filter invalid. If you
+  apply rules yourself, allow nothing while any chunk has such a rule.
+- `PacketFilterRules::named` in `ts_control` is private. Use `PacketFilterRules::chunks()`, which gives the
+  name and the chunk. It gives nothing while the filter is refused.
+- `RegisterResponse::node_key_signature` holds the bytes of the signature. It was their base64 text.
+  Remove your own base64 decoding.
+- `ts_control_serde::util` no longer has these functions:
+  - `deserialize_base64_string`: decode the text in your own code.
+  - `deserialize_string_option`: use `text`, take empty text as `None`, and parse the rest.
+  - `null_values_dropped`: use `ts_packetfilter_serde::deserialize_map`. It takes a function that returns
+    `None` for an entry to leave out.
+
+### Packet filters
+
+- A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in

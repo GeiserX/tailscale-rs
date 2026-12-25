@@ -7,7 +7,8 @@ use core::{
     str::FromStr,
 };
 
-use serde::{Deserializer, Serializer};
+use serde::{Deserialize, Deserializer, Serializer};
+use ts_packetfilter_serde::deserialize_map;
 
 /// The default port to use to perform STUN with a DERP server.
 pub const DEFAULT_STUN_PORT: u16 = 3478;
@@ -46,20 +47,20 @@ impl From<RegionId> for u32 {
 }
 
 /// Describes a DERP packet relay server running within a [`Region`].
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct DerpServer<'a> {
     /// A unique server name (across all regions). It is NOT a host name. Typically of the form
     /// `<region ID><suffix>`, e.g. "1b", "2a", "3b".
-    #[serde(borrow)]
     pub name: Cow<'a, str>,
-    /// The [`RegionId`] of the [`Region`] that this [`DerpServer`] is running in.
+    /// The [`RegionId`] of the [`Region`] that this [`DerpServer`] is running in. If control sent none
+    /// that this client can hold, it is the ID of the region that lists the server.
     #[serde(rename = "RegionID")]
     pub region_id: RegionId,
     /// The hostname of this [`DerpServer`]. This field is required to be present, but may not be
     /// unique; multiple servers may have the same [`DerpServer::hostname`] but otherwise vary in
     /// configuration.
-    #[serde(rename = "HostName", borrow)]
+    #[serde(rename = "HostName")]
     pub hostname: Cow<'a, str>,
 
     /// If populated, specifies this [`DerpServer`]'s expected TLS certificate common name. When
@@ -74,42 +75,41 @@ pub struct DerpServer<'a> {
     /// IPv6 address literal.
     ///
     /// If `None`, the Tailscale node should use [`DerpServer::hostname`] instead.
-    #[serde(borrow, default)]
-    pub cert_name: Option<&'a str>,
+    pub cert_name: Option<Cow<'a, str>>,
 
     /// How a Tailscale node should resolve this server's IPv4 address.
-    #[serde(rename = "IPv4", default)]
+    #[serde(rename = "IPv4")]
     pub ipv4: IpUsage<Ipv4Addr>,
 
     /// How a Tailscale node should resolve this server's IPv6 address.
-    #[serde(rename = "IPv6", default)]
+    #[serde(rename = "IPv6")]
     pub ipv6: IpUsage<Ipv6Addr>,
 
     /// The port on the [`DerpServer`] listening for STUN binding requests. If not provided,
     /// defaults to `StunPort::Port(3478)`. If `StunPort::Disabled`, STUN is disabled on the
     /// server.
-    #[serde(default, rename = "STUNPort")]
+    #[serde(rename = "STUNPort")]
     pub stun_port: StunPort,
     /// Indicates this server is only a STUN server, and not a DERP server capable of relaying
     /// packets.
-    #[serde(default, rename = "STUNOnly")]
+    #[serde(rename = "STUNOnly")]
     pub stun_only: bool,
     /// Optionally provides an alternate TLS port number for the DERP HTTPS server. If zero, port
-    /// 443 is used.
-    #[serde(default, rename = "DERPPort")]
+    /// 443 is used. A server with a number that is no port cannot be reached, so [`Region::nodes`]
+    /// leaves it out. With [`DerpServer::stun_only`] the server stays, because no one connects to this
+    /// port, and the number becomes zero.
+    #[serde(rename = "DERPPort")]
     pub derp_port: u16,
 
     /// Used by unit tests to disable TLS verification. Do NOT set this on production servers or
     /// custom/private DERP servers. It should not be set by users.
-    #[serde(default)]
     pub insecure_for_tests: bool,
     /// Used in tests to override the STUN server's IP address. If empty, it's assumed to be the
     /// same IP address as the DERP server.
-    #[serde(default, rename = "STUNTestIP")]
+    #[serde(rename = "STUNTestIP")]
     pub stun_test_ip: Option<IpAddr>,
     /// Indicates whether this DERP node is accessible over HTTP on TCP port 80. This is used for
     /// captive portal checks.
-    #[serde(default)]
     pub can_port_80: bool,
 }
 
@@ -121,6 +121,11 @@ pub enum StunPort {
     Disabled,
     /// Port on the DERP server listening for STUN binding requests.
     Port(u16),
+}
+
+/// A Go `string` read as an IP address where it is used: text that is no address is no address.
+fn any_text_as_ip<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<IpAddr>, D::Error> {
+    Ok(crate::util::text(deserializer)?.parse().ok())
 }
 
 impl Default for StunPort {
@@ -149,14 +154,14 @@ impl<'de> serde::Deserialize<'de> for StunPort {
     where
         D: Deserializer<'de>,
     {
-        let p = <Option<i32>>::deserialize(deserializer)?;
-
-        match p {
-            None | Some(0) => Ok(Default::default()),
-            Some(-1) => Ok(StunPort::Disabled),
-            Some(x) if x > 0 && x <= u16::MAX as i32 => Ok(StunPort::Port(x as u16)),
-            _ => Err(serde::de::Error::custom("invalid stun port")),
-        }
+        // Go does not STUN with a server whose port is negative or past 65535
+        // (`net/netcheck/netcheck.go`, `nodeAddrPort`).
+        Ok(
+            match Option::<i64>::deserialize(deserializer)?.unwrap_or_default() {
+                0 => Self::default(),
+                port => u16::try_from(port).map_or(Self::Disabled, Self::Port),
+            },
+        )
     }
 }
 
@@ -193,14 +198,10 @@ where
     where
         D: Deserializer<'de>,
     {
-        let s = <Option<&'de str>>::deserialize(deserializer)?;
-
-        let s = match s {
-            None | Some("") => {
-                return Ok(IpUsage::UseDns);
-            }
-            Some(s) => s,
-        };
+        let s = crate::util::text(deserializer)?;
+        if s.is_empty() {
+            return Ok(IpUsage::UseDns);
+        }
 
         match s.parse::<T>() {
             Ok(ip) => Ok(IpUsage::FixedAddr(ip)),
@@ -240,7 +241,10 @@ pub struct HomeParams {
     ///
     /// `None` when `RegionScore` is `null` or absent: Go's `nil`, which keeps the previous scores
     /// (`map.go:433-441`), unlike an empty map.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "by_region"
+    )]
     pub region_score: Option<BTreeMap<RegionId, f64>>,
 }
 
@@ -252,10 +256,7 @@ pub struct HomeParams {
 ///
 /// Tailscale nodes will further connect to other regions as necessary to communicate with peer
 /// nodes advertising other regions as their homes.
-#[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-)]
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Region<'a> {
     /// A unique integer ID for a geographic region. Corresponds to the legacy
@@ -263,25 +264,25 @@ pub struct Region<'a> {
     /// positive, non-zero, and guaranteed to fit in a Javascript number.
     ///
     /// IDs in the range 900-999 are reserved for end users to run their own DERP nodes.
+    ///
+    /// If control sent none that this client can hold, it is the key in [`DerpMap::regions`].
     #[serde(rename = "RegionID")]
     pub id: RegionId,
 
     /// A short name for the region. It's usually a popular city or airport code in the region:
     /// "nyc", "sf", "sin", "fra", etc.
-    #[serde(rename = "RegionCode", borrow)]
-    pub code: &'a str,
+    #[serde(rename = "RegionCode")]
+    pub code: Cow<'a, str>,
     /// A long English name for the region: "New York City", "San Francisco", "Singapore",
     /// "Frankfurt", etc.
-    #[serde(rename = "RegionName", borrow)]
+    #[serde(rename = "RegionName")]
     pub name: Cow<'a, str>,
 
     /// The geographical latitude coordinate of the DERP region's city center, in degrees. Note
     /// that this is the rough center of the city, not the datacenter.
-    #[serde(default)]
     pub latitude: f64,
     /// The geographical longitude coordinate of the DERP region's city center, in degrees. Note
     /// that this is the center of the city, not the datacenter.
-    #[serde(default)]
     pub longitude: f64,
 
     /// Deprecated. Use [`Region::no_measure_no_home`] instead.
@@ -299,7 +300,6 @@ pub struct Region<'a> {
     /// parts of the Go codebase thought it meant one thing and others thought it meant another.
     /// Therefore, it was deprecated/retired in favor of [`Region::no_measure_no_home`].
     #[deprecated = "use no_measure_no_home instead"]
-    #[serde(default)]
     pub avoid: bool,
     /// Indicates this [`Region`] should not be measured for its latency distance (STUN, HTTPS,
     /// etc) or availability (e.g. captive portal checks), and should never be selected as the
@@ -309,7 +309,6 @@ pub struct Region<'a> {
     ///
     /// This is what the deprecated [`Region::avoid`] flag was originally meant for, but had
     /// implementation bugs and documentation omissions.
-    #[serde(default)]
     pub no_measure_no_home: bool,
 
     /// The DERP servers running in this region, sorted in priority order for this Tailscale node.
@@ -325,11 +324,129 @@ pub struct Region<'a> {
     pub nodes: Vec<DerpServer<'a>>,
 }
 
+/// [`DerpServer`] as Go decodes it: every field may be absent or `null`, and a number has Go's width.
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    i64 => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+)]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct WireServer<'a> {
+    name: Cow<'a, str>,
+    #[serde(rename = "RegionID")]
+    region_id: i64,
+    #[serde(rename = "HostName")]
+    hostname: Cow<'a, str>,
+    cert_name: Option<Cow<'a, str>>,
+    #[serde(rename = "IPv4")]
+    ipv4: IpUsage<Ipv4Addr>,
+    #[serde(rename = "IPv6")]
+    ipv6: IpUsage<Ipv6Addr>,
+    #[serde(rename = "STUNPort")]
+    stun_port: StunPort,
+    #[serde(rename = "STUNOnly")]
+    stun_only: bool,
+    #[serde(rename = "DERPPort")]
+    derp_port: i64,
+    insecure_for_tests: bool,
+    #[serde(rename = "STUNTestIP", deserialize_with = "any_text_as_ip")]
+    stun_test_ip: Option<IpAddr>,
+    can_port_80: bool,
+}
+
+impl<'a> WireServer<'a> {
+    /// The server, listed by region `listed_in`.
+    fn into_server(self, listed_in: Option<RegionId>) -> Result<DerpServer<'a>, &'static str> {
+        Ok(DerpServer {
+            name: self.name,
+            region_id: crate::util::region_id(self.region_id)
+                .or(listed_in)
+                .ok_or("DERP server without a region ID")?,
+            hostname: self.hostname,
+            cert_name: self.cert_name,
+            ipv4: self.ipv4,
+            ipv6: self.ipv6,
+            stun_port: self.stun_port,
+            stun_only: self.stun_only,
+            derp_port: match self.derp_port.try_into() {
+                Ok(port) => port,
+                Err(_) if self.stun_only => 0,
+                Err(_) => return Err("DERP server without a valid port"),
+            },
+            insecure_for_tests: self.insecure_for_tests,
+            stun_test_ip: self.stun_test_ip,
+            can_port_80: self.can_port_80,
+        })
+    }
+}
+
+impl<'a, 'de: 'a> Deserialize<'de> for DerpServer<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let server = WireServer::deserialize(deserializer)?;
+        server.into_server(None).map_err(serde::de::Error::custom)
+    }
+}
+
+/// [`Region`] as Go decodes it, like [`WireServer`].
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    i64 => #[serde(deserialize_with = "crate::util::null_to_default")],
+    f64 => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct WireRegion<'a> {
+    #[serde(rename = "RegionID")]
+    id: i64,
+    #[serde(rename = "RegionCode")]
+    code: Cow<'a, str>,
+    #[serde(rename = "RegionName")]
+    name: Cow<'a, str>,
+    latitude: f64,
+    longitude: f64,
+    avoid: bool,
+    no_measure_no_home: bool,
+    #[serde(borrow, deserialize_with = "crate::util::without_nulls")]
+    nodes: Vec<WireServer<'a>>,
+}
+
+impl<'a> WireRegion<'a> {
+    /// The region, held under `key` in its map.
+    fn into_region(self, key: Option<RegionId>) -> Result<Region<'a>, &'static str> {
+        let id = crate::util::region_id(self.id)
+            .or(key)
+            .ok_or("DERP region without an ID")?;
+        let server = |node: WireServer<'a>| {
+            node.into_server(Some(id))
+                .inspect_err(|error| tracing::warn!(error, region = %id, "ignoring a DERP server"))
+                .ok()
+        };
+        #[allow(deprecated)]
+        Ok(Region {
+            id,
+            code: self.code,
+            name: self.name,
+            latitude: self.latitude,
+            longitude: self.longitude,
+            avoid: self.avoid,
+            no_measure_no_home: self.no_measure_no_home,
+            nodes: self.nodes.into_iter().filter_map(server).collect(),
+        })
+    }
+}
+
+impl<'a, 'de: 'a> Deserialize<'de> for Region<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let region = WireRegion::deserialize(deserializer)?;
+        region.into_region(None).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Describes the set of DERP packet relay servers that are available, sent from the control server
 /// to a Tailscale node.
-#[serde_with::apply(
-    BTreeMap => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-)]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DerpMap<'a> {
@@ -346,9 +463,9 @@ pub struct DerpMap<'a> {
     /// least Headscale was observed to send").
     ///
     /// `None` when `Regions` is `null` or absent: Go's `nil`, which keeps the previous regions
-    /// (`map.go:427-431`).
-    #[serde_with(skip_apply)]
-    #[serde(default, borrow, deserialize_with = "crate::util::null_values_dropped")]
+    /// (`map.go:427-431`). A region whose key this client cannot hold (see
+    /// [`region_id`][crate::util::region_id]) is left out.
+    #[serde(borrow, deserialize_with = "regions")]
     pub regions: Option<BTreeMap<RegionId, Region<'a>>>,
     /// If `true`, indicates this Tailscale node should not use Tailscale's DERP servers, and only
     /// use those specified in [`DerpMap::regions`].
@@ -362,8 +479,31 @@ pub struct DerpMap<'a> {
     /// NOT the `PascalCase` default `OmitDefaultRegions`. Without the rename the fork would never read
     /// a control-sent `omitDefaultRegions:true` and would keep using Tailscale's default DERP servers
     /// against the operator's intent.
-    #[serde(rename = "omitDefaultRegions")]
+    #[serde(
+        rename = "omitDefaultRegions",
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub omit_default_regions: bool,
+}
+
+/// Deserialize [`DerpMap::regions`].
+fn regions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<RegionId, Region<'de>>>, D::Error> {
+    deserialize_map(deserializer, |key: i64, region: Option<WireRegion<'de>>| {
+        let key = crate::util::region_id(key)?;
+        Some((key, region?.into_region(Some(key)).ok()?))
+    })
+}
+
+/// Deserialize a Go `map[int]float64` keyed by region. A `null` value is 0, and the entry of a region
+/// this client cannot hold is left out.
+fn by_region<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<RegionId, f64>>, D::Error> {
+    deserialize_map(deserializer, |id: i64, score: Option<f64>| {
+        Some((crate::util::region_id(id)?, score.unwrap_or_default()))
+    })
 }
 
 #[cfg(test)]

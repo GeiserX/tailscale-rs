@@ -1414,12 +1414,12 @@ async fn a_refused_frame_drops_the_session_cursor() {
     // (name, the refused frame, whether the client installs it)
     for (name, refused, installed) in [
         ("undecodable", "{not json", false),
-        // The client's decoder ignores the lowercase `node` member. The cache reads it as the self
-        // node, as Go's `encoding/json` would, and cannot decode its key; Go reads that key as
-        // U+FFFD and applies the frame.
+        // The client's decoder takes an array as the members of a `MapResponse` in their order: this
+        // one has a `Seq` of 2 and a `PeersRemoved` of [2]. The cache takes an object only. Go
+        // refuses the frame.
         (
             "undecodable by the cache",
-            r#"{"Seq": 2, "PeersRemoved": [2], "node": {"\ud800": null}}"#,
+            "[null, 2, null, null, null, null, null, null, null, [2]]",
             true,
         ),
     ] {

@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{net::IpAddr, time::Duration};
 
 use serde::Deserialize;
@@ -7,26 +7,25 @@ use serde::Deserialize;
 /// server. Used to maintain connection if the node's network state changes after the initial
 /// connection, or if the control server pushes other changes to the node (such as DNS config
 /// updates) that break connectivity.
-#[serde_with::apply(
-    Vec => #[serde(default, deserialize_with = "crate::util::null_to_default")],
-)]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ControlDialPlan<'a> {
     /// The list of candidate IP addresses this Tailscale node should use to reach the control
     /// server. An empty list means the node should use any DNS resolver available to discover the
     /// control server's IP address.
-    #[serde(borrow)]
+    ///
+    /// A `null` candidate is Go's zero value and stays in the list: one without an address or a host
+    /// also means DNS.
+    #[serde(borrow, deserialize_with = "crate::util::null_elements_to_default")]
     pub candidates: Vec<ControlIpCandidate<'a>>,
 }
 
 /// Represents a single candidate IP address to attempt a connection to the control server.
-#[serde_with::serde_as]
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(rename = "ControlIPCandidate", rename_all = "PascalCase", default)]
 pub struct ControlIpCandidate<'a> {
     /// If populated, the IP address of the control server to attempt a connection to.
-    #[serde(rename = "IP")]
+    #[serde(rename = "IP", deserialize_with = "crate::util::addr")]
     pub ip: Option<IpAddr>,
 
     /// If populated, indicates this Tailscale node should connect to the control plane using an
@@ -37,15 +36,19 @@ pub struct ControlIpCandidate<'a> {
     ///
     /// ACE requires the hostname even if an IP address is provided because the hostname is a
     /// required part of an HTTPS CONNECT request to the control plane.
-    #[serde(rename = "ACEHost", borrow)]
-    pub ace_host: Option<&'a str>,
+    #[serde(
+        rename = "ACEHost",
+        borrow,
+        deserialize_with = "crate::util::text_option"
+    )]
+    pub ace_host: Option<Cow<'a, str>>,
 
     /// Number of seconds this Tailscale node should wait between starting the overall control
     /// plane connection process, and attempting to connect to this candidate control server.
     ///
     /// This value allows the control plane to spread individual connection attempts from the
     /// same node out over time.
-    #[serde_as(as = "serde_with::DurationSeconds<f64>")]
+    #[serde(deserialize_with = "crate::util::seconds")]
     pub dial_start_delay_sec: Duration,
 
     /// Number of seconds this Tailscale node should wait for a response from this candidate
@@ -53,13 +56,14 @@ pub struct ControlIpCandidate<'a> {
     ///
     /// The node should start this timer when it starts attempting to connect to this particular
     /// candidate control server.
-    #[serde_as(as = "serde_with::DurationSeconds<f64>")]
+    #[serde(deserialize_with = "crate::util::seconds")]
     pub dial_timeout_sec: Duration,
 
     /// The relative priority of this candidate control server compared to other candidates.
     /// Candidates with a numerically higher priority are preferred over candidates with a lower
     /// priority; in other words, a candidate with a priority of `256` is preferred over a
     /// candidate with a priority of `1`.
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub priority: i64,
 }
 

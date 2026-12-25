@@ -58,7 +58,8 @@ pub enum ResolverTransport {
     /// DNS over HTTP over WireGuard (`http://...`, e.g. peerAPI DoH / app connectors).
     Http(String),
     /// DNS over TLS (`tls://...`). Retained from the wire for Go parity; Go's forwarder
-    /// (`net/dns/resolver/forwarder.go:752-755`) does not yet dial `tls://` resolvers.
+    /// (`net/dns/resolver/forwarder.go:752-755`) does not yet dial `tls://` resolvers. An address of
+    /// no kind this client knows is held here too, as Go fails to dial it in the same place.
     Dot {
         /// The `tls://` DoT endpoint URI.
         url: String,
@@ -70,17 +71,21 @@ pub enum ResolverTransport {
 impl Resolver {
     /// Build a resolver from the borrowed serde view.
     pub(crate) fn from_serde(r: &ts_control_serde::DnsResolver<'_>) -> Option<Self> {
-        let transport = match r.addr {
-            ts_control_serde::DnsResolverAddr::Plaintext(addr) => ResolverTransport::Udp(addr),
+        let transport = match &r.addr {
+            ts_control_serde::DnsResolverAddr::Plaintext(addr) => ResolverTransport::Udp(*addr),
             ts_control_serde::DnsResolverAddr::Https(url) => ResolverTransport::Doh {
-                url: url.into(),
+                url: url.to_string(),
                 bootstrap_resolution: r.bootstrap_resolution.clone(),
             },
             ts_control_serde::DnsResolverAddr::HttpWireguard(url) => {
-                ResolverTransport::Http(url.into())
+                ResolverTransport::Http(url.to_string())
             }
-            ts_control_serde::DnsResolverAddr::Tls(url) => ResolverTransport::Dot {
-                url: url.into(),
+            // An address this client cannot read is kept as one it does not dial. Without it, a
+            // config with only such resolvers would look like a config without any, and queries
+            // would go elsewhere; Go's forwarder fails them.
+            ts_control_serde::DnsResolverAddr::Tls(url)
+            | ts_control_serde::DnsResolverAddr::Other(url) => ResolverTransport::Dot {
+                url: url.to_string(),
                 bootstrap_resolution: r.bootstrap_resolution.clone(),
             },
         };
@@ -298,7 +303,7 @@ mod tests {
     fn from_serde_strips_trailing_dot_and_lowercases() {
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
-            search_domains: alloc::vec!["User.TS.net."],
+            search_domains: alloc::vec!["User.TS.net.".into()],
             ..Default::default()
         };
 
@@ -322,11 +327,31 @@ mod tests {
         assert!(config.extra_records.is_empty());
     }
 
+    /// A resolver whose address this client cannot read stays in the list, so a config with only such
+    /// resolvers does not look like one that leaves the choice to the system.
+    #[test]
+    fn from_serde_keeps_a_resolver_it_cannot_dial() {
+        let serde_config: ts_control_serde::DnsConfig<'_> =
+            serde_json::from_str(r#"{"Resolvers": [{"Addr": "sdns://AQ"}, null]}"#).unwrap();
+        let resolvers = DnsConfig::from_serde(&serde_config).resolvers;
+        let urls: Vec<_> = resolvers
+            .iter()
+            .map(|resolver| match &resolver.transport {
+                ResolverTransport::Dot { url, .. } => url.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(urls, ["sdns://AQ"]);
+    }
+
     #[test]
     fn from_serde_carries_cert_domains_verbatim() {
         // Go returns `slices.Clone(nm.DNS.CertDomains)` — verbatim, no canonicalization.
         let serde_config = ts_control_serde::DnsConfig {
-            cert_domains: alloc::vec!["host.tail0123.ts.net", "other.tail0123.ts.net"],
+            cert_domains: alloc::vec![
+                "host.tail0123.ts.net".into(),
+                "other.tail0123.ts.net".into()
+            ],
             ..Default::default()
         };
 
@@ -355,21 +380,21 @@ mod tests {
             magic_dns: true,
             extra_records: alloc::vec![
                 ts_control_serde::DnsRecord::A {
-                    name: "Foo.Example.com.",
+                    name: "Foo.Example.com.".into(),
                     value: Ipv4Addr::new(10, 0, 0, 1),
-                    raw_type: "",
-                    raw_value: "10.0.0.1",
+                    raw_type: "".into(),
+                    raw_value: "10.0.0.1".into(),
                 },
                 ts_control_serde::DnsRecord::AAAA {
-                    name: "bar.example.com",
+                    name: "bar.example.com".into(),
                     value: "fd00::5".parse::<Ipv6Addr>().unwrap(),
-                    raw_type: "",
-                    raw_value: "fd00::5",
+                    raw_type: "".into(),
+                    raw_value: "fd00::5".into(),
                 },
                 ts_control_serde::DnsRecord::Other {
-                    name: "txt.example.com",
-                    ty: "TXT",
-                    value: "ignored",
+                    name: "txt.example.com".into(),
+                    ty: "TXT".into(),
+                    value: "ignored".into(),
                 },
             ],
             ..Default::default()
@@ -417,9 +442,9 @@ mod tests {
         let mut routes = BTreeMap::new();
         // Both "" and "." canonicalize to "" and must be dropped so they never become a
         // match-all wildcard in `ends_with` route matching.
-        routes.insert("", None);
-        routes.insert(".", None);
-        routes.insert("corp.ts.net", None);
+        routes.insert("".into(), None);
+        routes.insert(".".into(), None);
+        routes.insert("corp.ts.net".into(), None);
 
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
@@ -439,7 +464,7 @@ mod tests {
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
             // "" and "." both canonicalize to "" and must be dropped; "corp.ts.net" survives.
-            search_domains: alloc::vec!["", ".", "corp.ts.net"],
+            search_domains: alloc::vec!["".into(), ".".into(), "corp.ts.net".into()],
             ..Default::default()
         };
 
@@ -456,7 +481,7 @@ mod tests {
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
             // A leading period marks a suffix match: ".a.b" must match "x.a.b" but NOT "a.b".
-            exit_node_filtered_set: alloc::vec![".a.b"],
+            exit_node_filtered_set: alloc::vec![".a.b".into()],
             ..Default::default()
         };
 
@@ -475,7 +500,7 @@ mod tests {
     fn exit_node_filters_no_leading_period_is_exact_match() {
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
-            exit_node_filtered_set: alloc::vec!["a.b"],
+            exit_node_filtered_set: alloc::vec!["a.b".into()],
             ..Default::default()
         };
 
@@ -492,7 +517,7 @@ mod tests {
         let serde_config = ts_control_serde::DnsConfig {
             magic_dns: true,
             // Wire entries may be mixed-case with a trailing dot; both are canonicalized.
-            exit_node_filtered_set: alloc::vec!["Example.COM.", ".Internal.Corp."],
+            exit_node_filtered_set: alloc::vec!["Example.COM.".into(), ".Internal.Corp.".into()],
             ..Default::default()
         };
 
@@ -547,19 +572,21 @@ mod tests {
 
         let bootstrap = alloc::vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))];
         let doh = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Https("https://dns.corp.example/dns-query"),
+            addr: ts_control_serde::DnsResolverAddr::Https(
+                "https://dns.corp.example/dns-query".into(),
+            ),
             bootstrap_resolution: bootstrap.clone(),
             use_with_exit_node: true,
         };
         let http = ts_control_serde::DnsResolver {
             addr: ts_control_serde::DnsResolverAddr::HttpWireguard(
-                "http://100.64.0.2:1234/dns-query",
+                "http://100.64.0.2:1234/dns-query".into(),
             ),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };
         let dot = ts_control_serde::DnsResolver {
-            addr: ts_control_serde::DnsResolverAddr::Tls("tls://dns.quad9.net:853"),
+            addr: ts_control_serde::DnsResolverAddr::Tls("tls://dns.quad9.net:853".into()),
             bootstrap_resolution: Vec::new(),
             use_with_exit_node: false,
         };

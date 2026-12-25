@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
 
 /// A map of node capabilities to their optional values. It is valid for a capability to have
 /// `None` as a value; such capabilities can be tested for by using the
@@ -21,7 +21,7 @@ pub type Map<'a> = BTreeMap<NodeCap<'a>, Values<'a>>;
 /// Unlike `PeerCapability` (`ts_peercap`), [`NodeCap`] is not in context of a peer
 /// and is granted to the node itself. These are also referred to as "Node Attributes" in
 /// the ACL policy file.
-pub type NodeCap<'a> = &'a str;
+pub type NodeCap<'a> = Cow<'a, str>;
 
 // TODO(npry): NodeCapability -> enum covering special caps w/ catchall, associated consts
 //              for well-known URL caps
@@ -66,4 +66,45 @@ where
         .unwrap_or_else(Vec::new);
 
     Ok(val)
+}
+
+/// Deserialize a [`Map`] field: a JSON `null` is `None`, as Go's `nil` map.
+///
+/// A key borrows from the input unless it holds an escape. (`Map`'s own `Deserialize` allocates
+/// every key.)
+#[cfg(feature = "serde")]
+pub fn deserialize_map<'de, D>(deserializer: D) -> Result<Option<Map<'de>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Key<'a>(#[serde(borrow)] NodeCap<'a>);
+
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<Map<'de>>;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("a map or null")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut members: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = Map::new();
+            while let Some((key, values)) = members.next_entry::<Key<'de>, _>()? {
+                map.insert(key.0, values);
+            }
+            Ok(Some(map))
+        }
+    }
+
+    // Not `deserialize_map`, which refuses `null`. JSON says what a value is.
+    deserializer.deserialize_any(Visitor)
 }

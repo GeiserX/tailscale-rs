@@ -186,18 +186,32 @@ where
 /// Update `storage` on the basis of a `MapResponse` update.
 ///
 /// `packet_filter` is the old-style `packet_filter` field, and `update_map` is the
-/// `packet_filters` field.
+/// `packet_filters` field. An update with a rule that Go refuses
+/// ([`FilterRule::Refused`][pf_serde::FilterRule::Refused]) leaves `storage` empty.
+///
+/// This looks at one update alone. In Go a refused chunk empties the filter until control replaces or
+/// removes it, so the caller must keep the refused chunks between updates, and apply no other rules
+/// while one is left. `FoldedMap` of `ts_control` does this.
+///
+/// An update with a refused `packet_filter` and `"*": null` in `update_map` also leaves `storage` empty.
+/// Go removes that `packet_filter` before it reads the rules (`control/controlclient/map.go:449-469`).
 pub fn convert_and_apply_update<'r>(
     mut storage: impl pf::FilterStorage,
     packet_filter: Option<&pf_serde::Ruleset<'r>>,
     update_map: &pf_serde::Map<'r>,
 ) {
+    let mut rules = packet_filter
+        .into_iter()
+        .chain(update_map.values().flatten());
+    if rules.any(|rules| rules.iter().any(pf_serde::FilterRule::is_refused)) {
+        return apply_update_dyn(&mut storage, None, true, &mut core::iter::empty());
+    }
     let should_clear = should_clear_storage(update_map);
 
     let packet_filter = packet_filter.map(|f| rules_to_pf(f).collect());
     let mut map_iter = update_map
         .iter()
-        .map(|(s, r)| (*s, r.as_ref().map(|r| rules_to_pf(r).collect())));
+        .map(|(s, r)| (&**s, r.as_ref().map(|r| rules_to_pf(r).collect())));
 
     apply_update_dyn(&mut storage, packet_filter, should_clear, &mut map_iter)
 }
@@ -301,7 +315,7 @@ mod test {
             src_ips: vec![SrcIp::from(src_net)],
             cap_grant: vec![SerdeCapGrant {
                 dsts: vec![dst_net],
-                peer_caps: [(Name("tailscale.com/cap/web"), vec!["\"read\""])]
+                peer_caps: [(Name::new("tailscale.com/cap/web"), vec!["\"read\""])]
                     .into_iter()
                     .collect(),
             }],
@@ -352,7 +366,7 @@ mod test {
             src_ips: vec![SrcIp::from_cap("tailscale.com/cap/is-admin")],
             cap_grant: vec![SerdeCapGrant {
                 dsts: vec![dst_net],
-                peer_caps: [(Name("tailscale.com/cap/admin-ui"), vec!["true"])]
+                peer_caps: [(Name::new("tailscale.com/cap/admin-ui"), vec!["true"])]
                     .into_iter()
                     .collect(),
             }],
@@ -399,6 +413,32 @@ mod test {
         assert_eq!(compiled.src.caps, ["tailscale.com/cap/x", "plain"]);
     }
 
+    /// An update with a rule that Go refuses empties the storage, also of what its other rules allow.
+    #[test]
+    fn a_refused_rule_empties_the_storage() {
+        fn rules(json: &str) -> pf_serde::Ruleset<'_> {
+            serde_json::from_str(json).unwrap()
+        }
+        let good =
+            r#"[{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 1, "Last": 9}}]}]"#;
+        let refused = r#"[{"SrcIPs": ["10.0.0.0"], "SrcBits": [8], "DstPorts": []}]"#;
+
+        let mut filters = BTreeMap::new();
+        let first = pf_serde::Map::from_iter([("good".into(), Some(rules(good)))]);
+        convert_and_apply_update(&mut filters, None, &first);
+        assert_eq!(filters.len(), 1);
+        let both = pf_serde::Map::from_iter([
+            ("bad".into(), Some(rules(refused))),
+            ("new".into(), Some(rules(good))),
+        ]);
+        convert_and_apply_update(&mut filters, None, &both);
+        assert_eq!(filters.len(), 0);
+
+        convert_and_apply_update(&mut filters, None, &first);
+        convert_and_apply_update(&mut filters, Some(&rules(refused)), &first);
+        assert_eq!(filters.len(), 0);
+    }
+
     #[test]
     fn basic() {
         let mut filters = BTreeMap::new();
@@ -406,14 +446,14 @@ mod test {
         convert_and_apply_update(
             &mut filters,
             None,
-            &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY, None)]),
+            &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY.into(), None)]),
         );
         assert_eq!(filters.len(), 0);
 
         convert_and_apply_update(
             &mut filters,
             None,
-            &pf_serde::Map::from_iter([(pf::DEFAULT_RULESET_NAME, Some(vec![]))]),
+            &pf_serde::Map::from_iter([(pf::DEFAULT_RULESET_NAME.into(), Some(vec![]))]),
         );
         assert_eq!(filters.len(), 0);
 
@@ -421,7 +461,7 @@ mod test {
             &mut filters,
             None,
             &pf_serde::Map::from_iter([(
-                pf::DEFAULT_RULESET_NAME,
+                pf::DEFAULT_RULESET_NAME.into(),
                 Some(vec![
                     NetworkRule {
                         src_ips: vec![SrcIp::from(SRC)],
@@ -450,7 +490,7 @@ mod test {
         convert_and_apply_update(
             &mut filters,
             None,
-            &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY, None)]),
+            &pf_serde::Map::from_iter([(pf::CLEAR_MAP_KEY.into(), None)]),
         );
         assert_eq!(filters.len(), 0);
     }

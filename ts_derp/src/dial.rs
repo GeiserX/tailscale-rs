@@ -353,6 +353,22 @@ mod tests {
         }
     }
 
+    /// A STUN-only server is not dialed, whatever its port.
+    #[tokio::test]
+    async fn a_stun_only_server_is_not_dialed() {
+        let mut stun = server("stun.example.com");
+        stun.stun_only = true;
+        let servers = [stun, server("derp.example.com")];
+        let mut dialed = Vec::new();
+        let conn = dial_region_with(&servers, |server| {
+            dialed.push(server.hostname.as_str());
+            core::future::ready(Ok(Some(())))
+        })
+        .await;
+        assert_eq!(conn.unwrap().1.hostname, "derp.example.com");
+        assert_eq!(dialed, ["derp.example.com"]);
+    }
+
     /// A name with only IPv4 addresses is not dialed by the IPv6 task, which starts first when
     /// IPv6 is preferred.
     #[tokio::test]

@@ -17,10 +17,7 @@
 //!   each decoding to a raw CBOR-serialized AUM. The [`marshaled_aums`] serde module does exactly
 //!   that (no intermediate type): `Vec<Vec<u8>>` ⇄ JSON array of base64 strings.
 
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{string::String, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -46,11 +43,13 @@ pub struct TkaSyncOfferRequest {
 /// Response to `GET /machine/tka/sync/offer` (Go `tailcfg.TKASyncOfferResponse`): control's own
 /// offer (its head + ancestors) plus the AUMs it computed the node is missing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", default)]
 pub struct TkaSyncOfferResponse {
     /// Control's current chain head (base32 no-pad).
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub head: String,
     /// Control's ancestor sample (base32 no-pad each).
+    #[serde(deserialize_with = "crate::util::null_elements_to_default")]
     pub ancestors: Vec<String>,
     /// The AUMs the node is missing — each raw CBOR bytes, base64 on the wire (Go
     /// `[]tkatype.MarshaledAUM`). Empty/absent when the node is already up to date.
@@ -79,9 +78,10 @@ pub struct TkaSyncSendRequest {
 /// Response to `GET /machine/tka/sync/send` (Go `tailcfg.TKASyncSendResponse`): control's resulting
 /// head after applying the node's AUMs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", default)]
 pub struct TkaSyncSendResponse {
     /// Control's chain head after the send (base32 no-pad).
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub head: String,
 }
 
@@ -103,27 +103,13 @@ mod marshaled_aums {
         seq.end()
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        // A `null` (Go nil slice) deserializes to the empty vec; otherwise a list of base64 strings.
-        let strs: Option<Vec<String>> = Option::deserialize(deserializer)?;
-        let Some(strs) = strs else {
-            return Ok(Vec::new());
-        };
-        strs.into_iter()
-            .map(|s| {
-                STANDARD
-                    .decode(s.as_bytes())
-                    .map_err(|e| serde::de::Error::custom(e.to_string()))
-            })
-            .collect()
-    }
+    pub(super) use crate::util::byte_strings as deserialize;
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]

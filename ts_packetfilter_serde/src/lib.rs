@@ -12,20 +12,24 @@ mod dst_port;
 mod filter_rule;
 mod ip_proto;
 mod ip_range;
+mod list;
+mod ruleset;
 mod srcip;
 
 pub use cap_grant::CapGrant;
 pub use dst_port::DstPort;
 pub use filter_rule::{AppRule, FilterRule, NetworkRule};
 pub use ip_proto::IpProto;
-pub use ip_range::IpRange;
+pub use ip_range::{IpRange, deserialize_prefixes, parse_go_prefix};
+pub use list::{deserialize_list, deserialize_map};
+pub use ruleset::{deserialize_named, deserialize_unnamed};
 pub use srcip::SrcIp;
 
 /// A set of packet filtering rules that is named by a specific key.
 pub type Ruleset<'a> = alloc::vec::Vec<FilterRule<'a>>;
 
 /// A map of named rulesets, typically transmitted in a `MapResponse`.
-pub type Map<'a> = alloc::collections::BTreeMap<&'a str, Option<Ruleset<'a>>>;
+pub type Map<'a> = alloc::collections::BTreeMap<alloc::borrow::Cow<'a, str>, Option<Ruleset<'a>>>;
 
 /// Deserialize a field as `T`, treating a wire `null` as `T::default()`.
 ///
@@ -45,11 +49,12 @@ where
 
 /// A JSON string that borrows when unescaped and allocates when unescaping is required.
 ///
-/// Using `Option<&'de str>` directly rejects escaped strings such as `"bad\nentry"` or
-/// `"a\u0041"` before invalid-entry filtering can run. `CowStr` preserves zero-copy borrowing
-/// for unescaped entries (including a borrowed `SrcIp::NodeCap`) while allowing escaped strings to
-/// be decoded and parsed or skipped, and still rejects non-string JSON tokens.
-pub(crate) struct CowStr<'de>(pub alloc::borrow::Cow<'de, str>);
+/// A field, list element or map key of type `&'de str` fails to decode on any escape, and Go's
+/// encoder writes `&`, `<` and `>` as escapes. Other tokens than a string are refused, except
+/// `null`, which is the empty string, as Go leaves a string at its zero value. Decode
+/// `Option<CowStr>` to tell the two apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CowStr<'de>(pub alloc::borrow::Cow<'de, str>);
 
 impl core::ops::Deref for CowStr<'_> {
     type Target = str;
@@ -74,7 +79,11 @@ where
             type Value = CowStr<'de>;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("a string")
+                f.write_str("a string or null")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(CowStr::default())
             }
 
             fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
@@ -92,6 +101,7 @@ where
             }
         }
 
-        deserializer.deserialize_str(Visitor)
+        // Not `deserialize_str`, which refuses `null`. JSON says what a value is.
+        deserializer.deserialize_any(Visitor)
     }
 }

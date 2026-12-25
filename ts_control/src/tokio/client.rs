@@ -1016,7 +1016,7 @@ pub(super) fn is_valid_session_handle(handle: &str) -> bool {
 /// nothing and starts the map afresh, as Go always does (review 89 R1-H4). Adopting it would let
 /// the next poll resume that handle onto the map folded under the first one.
 fn advance_session(session: &mut MapSession, update: &MapResponse<'_>, opening: bool) {
-    if let Some(handle) = Some(update.map_session_handle).filter(|h| !h.is_empty()) {
+    if let Some(handle) = Some(&*update.map_session_handle).filter(|h| !h.is_empty()) {
         let valid = is_valid_session_handle(handle);
         if valid && !opening && handle != session.handle {
             tracing::warn!(
@@ -2888,7 +2888,7 @@ mod tests {
     /// A response with an explicit keep-alive flag, for the backoff-reset gate tests.
     fn update_ka(handle: Option<&str>, seq: i64, keep_alive: bool) -> MapResponse<'_> {
         MapResponse {
-            map_session_handle: handle.unwrap_or_default(),
+            map_session_handle: handle.unwrap_or_default().into(),
             seq,
             keep_alive: Some(keep_alive),
             ..MapResponse::default()
@@ -3582,7 +3582,7 @@ mod tests {
         assert_eq!(hi.app, client_name);
         assert_eq!(hi.ipn_version, host.ipn_version);
         assert_eq!(hi.os, host.os);
-        assert_eq!(hi.request_tags.as_deref(), Some(&["tag:web"][..]));
+        assert_eq!(hi.request_tags.as_deref(), Some(&["tag:web".into()][..]));
         assert!(
             hi.services
                 .as_ref()

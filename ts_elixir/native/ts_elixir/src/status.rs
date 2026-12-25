@@ -443,7 +443,7 @@ pub(crate) mod tests {
     /// A peer with a different value in each field that a binding could mix up.
     pub(crate) fn engine_node() -> tailscale::StatusNode {
         let wire = ts_control_serde::Node {
-            stable_id: ts_control_serde::StableNodeId("n1"),
+            stable_id: ts_control_serde::StableNodeId("n1".into()),
             name: "peer.tail1.ts.net.".into(),
             addresses: vec![
                 "100.64.0.2/32".parse().unwrap(),

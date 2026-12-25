@@ -125,12 +125,11 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        use alloc::string::ToString;
-
-        use serde::de::Error;
-
-        <&'de str>::deserialize(deserializer)
-            .and_then(|s| SrcIp::try_from(s).map_err(|e| Error::custom(e.to_string())))
+        match crate::CowStr::deserialize(deserializer)?.0 {
+            Cow::Borrowed(s) => SrcIp::try_from(s).ok(),
+            Cow::Owned(s) => SrcIp::parse_owned(&s),
+        }
+        .ok_or_else(|| serde::de::Error::custom("invalid packet filter source"))
     }
 }
 

@@ -10,8 +10,9 @@ use crate::{
 /// the version of Tailscale running on the host, the operating system, running services, and
 /// various diagnostic/logging and configuration values.
 #[serde_with::apply(
-    bool => #[serde(skip_serializing_if = "crate::util::is_default")],
-    &str => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
+    bool => #[serde(deserialize_with = "crate::util::null_to_default", skip_serializing_if = "crate::util::is_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")] #[serde(skip_serializing_if = "str::is_empty")],
+    Option<Vec<Cow<'a, str>>> => #[serde(borrow, deserialize_with = "crate::util::texts_option")],
     Option => #[serde(skip_serializing_if = "Option::is_none")],
      _ => #[serde(default)],
 )]
@@ -27,19 +28,19 @@ pub struct HostInfo<'a> {
     /// field and drops — so the explicit `rename` is required for the value to land at all (and an
     /// `IpnVersion` key is itself a not-Go tell). Same reason `os`/`os_version` are renamed below.
     #[serde(rename = "IPNVersion")]
-    pub ipn_version: &'a str,
+    pub ipn_version: Cow<'a, str>,
     /// Logtail ID of the Tailscale frontend (CLI) instance. Wire key `FrontendLogID` (Go's `ID`
     /// acronym), not the `PascalCase` default `FrontendLogId`.
     #[serde(rename = "FrontendLogID")]
-    pub frontend_log_id: &'a str,
+    pub frontend_log_id: Cow<'a, str>,
     /// Logtail ID of the Tailscale frontend (daemon) instance. Wire key `BackendLogID`, not
     /// `BackendLogId`.
     #[serde(rename = "BackendLogID")]
-    pub backend_log_id: &'a str,
+    pub backend_log_id: Cow<'a, str>,
     /// A string indicating the operating system running on the Tailscale host. Wire key `OS` (Go
     /// `tailcfg.Hostinfo.OS`, empty-name tag → verbatim `OS`), not the `PascalCase` default `Os`.
     #[serde(rename = "OS")]
-    pub os: &'a str,
+    pub os: Cow<'a, str>,
     /// The version of the operating system, if available. The format is highly OS, version, and
     /// Tailscale version-specific.
     ///
@@ -54,7 +55,7 @@ pub struct HostInfo<'a> {
     /// Wire key `OSVersion` (Go `tailcfg.Hostinfo.OSVersion`, empty-name tag → verbatim `OSVersion`),
     /// not the `PascalCase` default `OsVersion`.
     #[serde(rename = "OSVersion")]
-    pub os_version: &'a str,
+    pub os_version: Cow<'a, str>,
 
     /// Indicates whether or not this Tailscale node is running inside a container. Detection is
     /// best-effort only, and may not be accurate.
@@ -67,30 +68,33 @@ pub struct HostInfo<'a> {
     /// `null` would itself be a tell).
     pub container: Option<bool>,
     /// Represents the type of runtime environment that this Tailscale node is running in.
-    #[serde(skip_serializing_if = "crate::util::is_default")]
+    #[serde(
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "crate::util::is_default"
+    )]
     pub env: EnvType,
     /// The name of the Linux distribution this Tailscale node is installed on (e.g. "debian",
     /// "ubuntu", "nixos", etc).
-    pub distro: &'a str,
+    pub distro: Cow<'a, str>,
     /// The version string of the Linux distribution this Tailscale node is installed on. For
     /// example, this field may be "20.04" or "24.04.3" on on Ubuntu installs.
-    pub distro_version: &'a str,
+    pub distro_version: Cow<'a, str>,
     /// The code name of the Linux distribution this Tailscale node is installed on. For example,
     /// this field may be "jammy" or "bullseye" on Debian Linux installs.
-    pub distro_code_name: &'a str,
+    pub distro_code_name: Cow<'a, str>,
 
     /// Disambiguates Tailscale nodes that run using `tsnet` (e.g. "k8s-operator", "golinks", etc).
-    pub app: &'a str,
+    pub app: Cow<'a, str>,
     /// Indicates whether or not a desktop environment was detected. Used only for Linux devices.
     pub desktop: Option<bool>,
     /// How this Tailscale node was packaged/delivered to the device (e.g. "choco", "appstore",
     /// etc). Empty string if the packaging mechanism is unknown.
-    pub package: &'a str,
+    pub package: Cow<'a, str>,
     /// Model of mobile phone for mobile devices (e.g. "Pixel 3a", "iPhone12,3").
-    pub device_model: &'a str,
+    pub device_model: Cow<'a, str>,
     /// Device token for sending push notifications to devices. Currently used for Apple Push
     /// Notifications (APNs) on iOS/macOS; will be used for Android in the future.
-    pub push_device_token: &'a str,
+    pub push_device_token: Cow<'a, str>,
     /// Hostname of this Tailscale node's host.
     ///
     /// A user-set machine name (e.g. macOS ComputerName) is free-form text that can contain a JSON
@@ -99,7 +103,7 @@ pub struct HostInfo<'a> {
     /// which would fail the whole `HostInfo`/peer decode; `Cow` borrows on the fast path and owns
     /// only when unescaping. `#[serde(borrow)]` is explicit here because the struct-level `apply`
     /// rule for `&str` does not match `Option<Cow<'a, str>>`.
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "crate::util::text_option")]
     pub hostname: Option<Cow<'a, str>>,
 
     /// Indicates whether or not this Tailscale node's host is blocking incoming connections.
@@ -116,7 +120,6 @@ pub struct HostInfo<'a> {
     /// `Config::remote_config` and a LocalAPI that declares remote-management support. Omitted
     /// when `false`; a `null` decodes as `false`, as Go's `encoding/json` leaves a bool unchanged
     /// on `null`, rather than failing the enclosing map response.
-    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub remote_config: bool,
     /// Indicates this Tailscale node would like to be wired up server-side (DNS, etc) to be
     /// able to use Tailscale Funnel, even if it's not currently enabled.
@@ -134,26 +137,30 @@ pub struct HostInfo<'a> {
 
     /// The machine type (architecture) of this Tailscale node's host. Equivalent to the output of
     /// `uname --machine` on Linux.
-    pub machine: &'a str,
+    pub machine: Cow<'a, str>,
     /// The `GOARCH` value of this Tailscale node's binary.
-    pub go_arch: &'a str,
+    pub go_arch: Cow<'a, str>,
     /// The `GOARM`/`GOAMD64`/etc value of this Tailscale node's binary.
-    pub go_arch_var: &'a str,
+    pub go_arch_var: Cow<'a, str>,
     /// The Go version this Tailscale node's binary was built with.
-    pub go_version: &'a str,
+    pub go_version: Cow<'a, str>,
 
     /// The set of IP ranges this Tailscale node can route. Wire key `RoutableIPs` (Go's `IPs`
     /// acronym), not the `PascalCase` default `RoutableIps`.
-    #[serde(rename = "RoutableIPs")]
+    #[serde(
+        rename = "RoutableIPs",
+        deserialize_with = "crate::util::prefixes_option"
+    )]
     pub routable_ips: Option<Vec<ipnet::IpNet>>,
     /// The set of ACL tags this Tailscale node wants to claim.
-    pub request_tags: Option<Vec<&'a str>>,
+    pub request_tags: Option<Vec<Cow<'a, str>>>,
     /// MAC address(es) to send Wake-on-LAN packets to wake this node. Each address is formatted as
     /// a lowercase hexadecimal string, with each byte of the address separated by colons. Wire key
     /// `WoLMACs` — Go's exact casing (`WoL` + `MACs`), not the `PascalCase` default `WolMacs`.
     #[serde(rename = "WoLMACs")]
-    pub wol_macs: Option<Vec<&'a str>>,
+    pub wol_macs: Option<Vec<Cow<'a, str>>>,
     /// Services running on the Tailscale node's host to advertise to the Tailnet.
+    #[serde(borrow, deserialize_with = "crate::util::without_nulls_option")]
     pub services: Option<Vec<Service<'a>>>,
 
     /// Information about the host's network state and configuration, if available. Includes
@@ -165,12 +172,12 @@ pub struct HostInfo<'a> {
     /// **lowerCamel**, the one HostInfo field with an EXPLICIT Go tag (`json:"sshHostKeys,omitempty"`)
     /// rather than an empty-name tag, so it is NOT PascalCase `SshHostKeys`.
     #[serde(rename = "sshHostKeys")]
-    pub ssh_host_keys: Option<Vec<&'a str>>,
+    pub ssh_host_keys: Option<Vec<Cow<'a, str>>>,
 
     /// If populated, the name of the cloud provider this Tailscale node is running in, such as
     /// "Amazon EC2", "DigitalOcean", etc. An empty string means the node isn't running in a cloud,
     /// or isn't able to determine if it's running in a cloud.
-    pub cloud: &'a str,
+    pub cloud: Cow<'a, str>,
 
     /// Indicates whether the Tailscale node is running in userspace (netstack) mode.
     pub userspace: Option<bool>,
@@ -184,7 +191,7 @@ pub struct HostInfo<'a> {
     /// Opaque hash of the most recent list of Tailnet services. A change in the hash value
     /// indicates the control server should fetch the new list of services from the Tailscale node
     /// via c2n (control-to-node).
-    pub services_hash: &'a str,
+    pub services_hash: Cow<'a, str>,
     /// Whether this node is willing to relay traffic for other peers as a **peer relay**
     /// (`Hostinfo.PeerRelay` in Go, `ipn/ipnlocal/local.go:7102-7103`; set when a relay server
     /// port is configured).
@@ -193,7 +200,7 @@ pub struct HostInfo<'a> {
     /// The Tailscale node's selected exit node. Empty when unselected. Wire key `ExitNodeID` (Go's
     /// `ID` acronym), not the `PascalCase` default `ExitNodeId`.
     #[serde(rename = "ExitNodeID")]
-    pub exit_node_id: &'a str,
+    pub exit_node_id: Cow<'a, str>,
     /// Geographical location data about a Tailscale host. Location is optional and only set if
     /// explicitly declared by a node.
     pub location: Option<Location<'a>>,
@@ -311,12 +318,12 @@ mod tests {
         // tell). The per-field `#[serde(rename)]` overrides fix that. Distro* are regular words, so the
         // PascalCase default is already correct for them.
         let hi = HostInfo {
-            ipn_version: "1.100.0",
-            os: "linux",
-            os_version: "6.8.0",
-            distro: "ubuntu",
-            distro_version: "24.04",
-            distro_code_name: "noble",
+            ipn_version: "1.100.0".into(),
+            os: "linux".into(),
+            os_version: "6.8.0".into(),
+            distro: "ubuntu".into(),
+            distro_version: "24.04".into(),
+            distro_code_name: "noble".into(),
             ..Default::default()
         };
         let v = serde_json::to_value(&hi).unwrap();
@@ -530,21 +537,21 @@ mod tests {
             description: Cow::Borrowed("sshd"),
         }];
         let every_field = HostInfo {
-            ipn_version: "1.106.0",
-            frontend_log_id: "f",
-            backend_log_id: "b",
-            os: "linux",
-            os_version: "6.8.0",
+            ipn_version: "1.106.0".into(),
+            frontend_log_id: "f".into(),
+            backend_log_id: "b".into(),
+            os: "linux".into(),
+            os_version: "6.8.0".into(),
             container: Some(true),
             env: EnvType::KNative,
-            distro: "debian",
-            distro_version: "13",
-            distro_code_name: "trixie",
-            app: "tsnet",
+            distro: "debian".into(),
+            distro_version: "13".into(),
+            distro_code_name: "trixie".into(),
+            app: "tsnet".into(),
             desktop: Some(true),
-            package: "tsnet",
-            device_model: "m",
-            push_device_token: "t",
+            package: "tsnet".into(),
+            device_model: "m".into(),
+            push_device_token: "t".into(),
             hostname: Some(Cow::Borrowed("h")),
             shields_up: true,
             sharee_node: true,
@@ -553,23 +560,23 @@ mod tests {
             wire_ingress: true,
             ingress_enabled: true,
             allows_update: true,
-            machine: "arm64",
-            go_arch: "arm64",
-            go_arch_var: "v8",
-            go_version: "go1.27",
+            machine: "arm64".into(),
+            go_arch: "arm64".into(),
+            go_arch_var: "v8".into(),
+            go_version: "go1.27".into(),
             routable_ips: Some(alloc::vec!["192.0.2.0/24".parse().unwrap()]),
-            request_tags: Some(alloc::vec!["tag:a"]),
-            wol_macs: Some(alloc::vec!["00:00:5e:00:53:01"]),
+            request_tags: Some(alloc::vec!["tag:a".into()]),
+            wol_macs: Some(alloc::vec!["00:00:5e:00:53:01".into()]),
             services: Some(services.to_vec()),
             net_info: Some(NetInfo::default()),
-            ssh_host_keys: Some(alloc::vec!["ssh-ed25519 AAAA"]),
-            cloud: "c",
+            ssh_host_keys: Some(alloc::vec!["ssh-ed25519 AAAA".into()]),
+            cloud: "c".into(),
             userspace: Some(true),
             userspace_router: Some(true),
             app_connector: Some(true),
-            services_hash: "s",
+            services_hash: "s".into(),
             peer_relay: true,
-            exit_node_id: "n",
+            exit_node_id: "n".into(),
             location: Some(Location {
                 country: "Country".into(),
                 country_code: "CC".into(),

@@ -39,18 +39,32 @@ pub struct FilterChunk {
     /// parsed filter, `map.go:89-90,447-480`, for its netmap cache and LocalAPI): a JSON array,
     /// compact and with each rule's members in key order (review 88 M3).
     pub raw_rules: Arc<str>,
+    /// Whether the chunk has a rule that makes Go refuse the whole filter, every chunk included
+    /// ([`PacketFilterRules::is_refused`]).
+    refused: bool,
 }
 
 /// Go's packet filter input: the named chunks, with the legacy `PacketFilter` as the chunk named
 /// `"base"`, exactly as `mapSession` keeps them. Go concatenates them in name order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PacketFilterRules {
-    /// The chunks, by name.
-    pub named: BTreeMap<String, FilterChunk>,
+    /// The chunks, by name. Private, so that nothing outside reads the rules of a refused filter:
+    /// [`chunks`](Self::chunks) gives none then.
+    named: BTreeMap<String, FilterChunk>,
 }
 
 impl PacketFilterRules {
-    /// Every chunk's rules as control sent them, concatenated in name order: Go's
+    /// The chunks to enforce, in name order. None while the filter [is refused](Self::is_refused),
+    /// whatever the other chunks allow.
+    pub fn chunks(&self) -> impl Iterator<Item = (&str, &FilterChunk)> {
+        let enforced = (!self.is_refused()).then_some(&self.named);
+        enforced
+            .into_iter()
+            .flatten()
+            .map(|(name, chunk)| (name.as_str(), chunk))
+    }
+
+    /// Every chunk's rules as control sent them, a refused one's too, concatenated in name order: Go's
     /// `NetworkMap.PacketFilterRules`, as one JSON array.
     pub fn raw_rules(&self) -> String {
         let rules: Vec<serde_json::Value> = self
@@ -64,11 +78,18 @@ impl PacketFilterRules {
         serde_json::to_string(&rules).unwrap_or_default()
     }
 
-    /// Every chunk's capability grants, in name order (Go's concatenation order).
+    /// Whether some chunk has a rule that Go refuses (`wgengine/filter/tailcfg.go:38-40,76-78`).
+    /// Go parses all chunks together and is left with no filter then, so nothing is allowed until
+    /// that chunk is replaced.
+    pub fn is_refused(&self) -> bool {
+        self.named.values().any(|chunk| chunk.refused)
+    }
+
+    /// Every chunk's capability grants, in name order (Go's concatenation order). None while the
+    /// filter [is refused](Self::is_refused).
     pub fn cap_grants(&self) -> Vec<CapGrant> {
-        self.named
-            .values()
-            .flat_map(|chunk| chunk.cap_grants.iter().cloned())
+        self.chunks()
+            .flat_map(|(_, chunk)| chunk.cap_grants.iter().cloned())
             .collect()
     }
 }
@@ -131,7 +152,7 @@ pub struct GoDerpNode {
     pub stun_port: ts_control_serde::DerpStunPort,
     /// Go `STUNOnly`.
     pub stun_only: bool,
-    /// Go `DERPPort`, `0` for the default.
+    /// Go `DERPPort`, `0` for the default, and for a number that is no port on a STUN-only server.
     pub derp_port: u16,
     /// Go `InsecureForTests`.
     pub insecure_for_tests: bool,
@@ -145,7 +166,7 @@ impl From<&ts_control_serde::DerpRegion<'_>> for GoDerpRegion {
     fn from(region: &ts_control_serde::DerpRegion<'_>) -> Self {
         Self {
             region_id: ts_derp::RegionId(region.id.into()),
-            region_code: region.code.into(),
+            region_code: region.code.to_string(),
             region_name: region.name.to_string(),
             latitude: region.latitude,
             longitude: region.longitude,
@@ -159,7 +180,7 @@ impl From<&ts_control_serde::DerpRegion<'_>> for GoDerpRegion {
                     name: node.name.to_string(),
                     region_id: ts_derp::RegionId(node.region_id.into()),
                     host_name: node.hostname.to_string(),
-                    cert_name: node.cert_name.unwrap_or_default().into(),
+                    cert_name: node.cert_name.as_deref().unwrap_or_default().into(),
                     ipv4: node.ipv4,
                     ipv6: node.ipv6,
                     stun_port: node.stun_port,
@@ -409,8 +430,8 @@ impl FoldedMap {
     pub fn state_update(&self) -> super::StateUpdate {
         let mut packetfilter: BTreeMap<String, Option<pf::Ruleset>> =
             BTreeMap::from([(pf::CLEAR_MAP_KEY.into(), None)]);
-        for (name, chunk) in &self.packet_filter.named {
-            packetfilter.insert(name.clone(), Some((*chunk.rules).clone()));
+        for (name, chunk) in self.packet_filter.chunks() {
+            packetfilter.insert(name.into(), Some((*chunk.rules).clone()));
         }
         super::StateUpdate {
             session_handle: None,
@@ -459,22 +480,26 @@ enum WireExitDnsResolverAddr {
     Https(String),
     HttpWireguard(String),
     Tls(String),
+    Other(String),
 }
 
 impl WireExitDnsResolver {
     fn from_serde(r: &ts_control_serde::DnsResolver<'_>) -> Self {
-        let addr = match r.addr {
+        let addr = match &r.addr {
             ts_control_serde::DnsResolverAddr::Plaintext(addr) => {
-                WireExitDnsResolverAddr::Plaintext(addr)
+                WireExitDnsResolverAddr::Plaintext(*addr)
             }
             ts_control_serde::DnsResolverAddr::Https(url) => {
-                WireExitDnsResolverAddr::Https(url.to_owned())
+                WireExitDnsResolverAddr::Https(url.to_string())
             }
             ts_control_serde::DnsResolverAddr::HttpWireguard(url) => {
-                WireExitDnsResolverAddr::HttpWireguard(url.to_owned())
+                WireExitDnsResolverAddr::HttpWireguard(url.to_string())
             }
             ts_control_serde::DnsResolverAddr::Tls(url) => {
-                WireExitDnsResolverAddr::Tls(url.to_owned())
+                WireExitDnsResolverAddr::Tls(url.to_string())
+            }
+            ts_control_serde::DnsResolverAddr::Other(text) => {
+                WireExitDnsResolverAddr::Other(text.to_string())
             }
         };
         Self {
@@ -565,12 +590,13 @@ impl MapSessionFold {
         }
         if let Some(id) = resp
             .domain_data_plane_audit_log_id
+            .as_deref()
             .filter(|id| !id.is_empty())
         {
             m.domain_audit_log_id = Some(id.into());
         }
         if let Some(health) = &resp.health {
-            m.health = Some(health.iter().map(|h| String::from(*h)).collect());
+            m.health = Some(health.iter().map(|h| h.to_string()).collect());
         }
         if !resp.display_messages.is_empty() {
             let messages = Arc::make_mut(&mut m.display_messages);
@@ -580,10 +606,10 @@ impl MapSessionFold {
             for (id, msg) in resp.display_messages.iter().filter(|(id, _)| **id != "*") {
                 match msg {
                     Some(msg) => {
-                        messages.insert(String::from(*id), display_message(msg));
+                        messages.insert(id.to_string(), display_message(msg));
                     }
                     None => {
-                        messages.remove(*id);
+                        messages.remove(&**id);
                     }
                 }
             }
@@ -871,7 +897,7 @@ struct RawFilters<'a> {
     #[serde(borrow, default, rename = "PacketFilter")]
     packet_filter: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default, rename = "PacketFilters")]
-    packet_filters: Option<BTreeMap<&'a str, Option<&'a serde_json::value::RawValue>>>,
+    packet_filters: Option<BTreeMap<String, Option<&'a serde_json::value::RawValue>>>,
 }
 
 fn fold_packet_filters(filter: &mut Arc<PacketFilterRules>, resp: &MapResponse<'_>, frame: &[u8]) {
@@ -893,6 +919,7 @@ fn fold_packet_filters(filter: &mut Arc<PacketFilterRules>, resp: &MapResponse<'
             rules: Arc::new(pf_state::rules_to_pf(rules).collect()),
             cap_grants: pf_state::retain_cap_grants(rules).into(),
             raw_rules: raw_rules.into(),
+            refused: rules.iter().any(|rule| rule.is_refused()),
         }
     }
     if let Some(base) = &resp.packet_filter {
@@ -910,16 +937,16 @@ fn fold_packet_filters(filter: &mut Arc<PacketFilterRules>, resp: &MapResponse<'
     }
     for (name, rules) in &resp.packet_filters {
         match rules {
-            _ if *name == pf::CLEAR_MAP_KEY => {}
+            _ if name == pf::CLEAR_MAP_KEY => {}
             Some(rules) => {
                 let sent = raw
                     .packet_filters
                     .as_ref()
-                    .and_then(|named| named.get(name).copied().flatten());
-                named.insert(String::from(*name), chunk(rules, sent));
+                    .and_then(|named| named.get(&**name).copied().flatten());
+                named.insert(name.to_string(), chunk(rules, sent));
             }
             None => {
-                named.remove(*name);
+                named.remove(&**name);
             }
         }
     }
@@ -1528,6 +1555,86 @@ pub(super) mod tests {
             cleared.display_messages_with_health().is_empty(),
             "empty clears"
         );
+    }
+
+    /// A rule Go refuses (`SrcBits`, or a destination's `Bits`) leaves Go with no filter at all, so
+    /// no rule and no grant of any chunk counts while a chunk has one. The rules stay as sent, and
+    /// count again once that chunk is replaced.
+    #[test]
+    fn a_refused_rule_empties_the_whole_filter() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let good = r#"{"PacketFilters": {"good": [{
+            "SrcIPs": ["*"],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+            "CapGrant": [{"Dsts": ["0.0.0.0/0"], "CapMap": {"example.com/cap": null}}]
+        }]}}"#;
+        let refused = r#"{"PacketFilters": {"bad": [{
+            "SrcIPs": ["10.0.0.0"], "SrcBits": [8],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 22, "Last": 22}}]
+        }]}}"#;
+        let removed = r#"{"PacketFilters": {"bad": null}}"#;
+
+        let map = folded(&[good], at);
+        assert!(!map.packet_filter.is_refused());
+        // A rule with both kinds of members counts as both.
+        assert_eq!(map.packet_filter.named["good"].rules.len(), 1);
+        assert_eq!(map.packet_filter.cap_grants().len(), 1);
+
+        let map = folded(&[good, refused], at);
+        assert!(map.packet_filter.is_refused());
+        assert!(map.packet_filter.cap_grants().is_empty());
+        assert!(map.packet_filter.raw_rules().contains("SrcBits"));
+
+        let map = folded(&[good, refused, removed], at);
+        assert!(!map.packet_filter.is_refused());
+        assert_eq!(map.packet_filter.cap_grants().len(), 1);
+    }
+
+    /// The whole map as an update carries no rule while one is refused, not even those of the other
+    /// chunks, and carries them again once the refused chunk is replaced or removed.
+    #[test]
+    fn a_refused_filter_reaches_no_state_update() {
+        const GOOD: &str = r#"{"SrcIPs": ["*"],
+            "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}],
+            "CapGrant": [{"Dsts": ["0.0.0.0/0"], "CapMap": {"example.com/cap": null}}]}"#;
+        let first = |refused: &str| {
+            format!(r#"{{"PacketFilters": {{"good": [{GOOD}], "bad": [{refused}]}}}}"#)
+        };
+        // The installed chunks with the number of their rules, and the number of grants.
+        let installed = |frames: &[&str]| {
+            let update = folded(frames, DateTime::<Utc>::UNIX_EPOCH).state_update();
+            let (base, named) = update.packetfilter.expect("a filter");
+            assert!(base.is_none());
+            let named: Vec<_> = named
+                .into_iter()
+                .map(|(name, rules)| (name, rules.map(|rules| rules.len())))
+                .collect();
+            (named, update.cap_grants.expect("a filter").len())
+        };
+        let clear = || (String::from("*"), None);
+
+        for refused in [
+            r#"{"SrcIPs": ["10.0.0.0"], "SrcBits": [8],
+                "DstPorts": [{"IP": "*", "Ports": {"First": 22, "Last": 22}}]}"#,
+            r#"{"SrcIPs": ["*"],
+                "DstPorts": [{"IP": "10.0.0.0", "Bits": 8, "Ports": {"First": 22, "Last": 22}}]}"#,
+        ] {
+            let first = first(refused);
+            assert_eq!(installed(&[&first]), (alloc::vec![clear()], 0));
+            let replaced = format!(r#"{{"PacketFilters": {{"bad": [{GOOD}]}}}}"#);
+            assert_eq!(
+                installed(&[&first, &replaced]),
+                (
+                    alloc::vec![clear(), ("bad".into(), Some(1)), ("good".into(), Some(1))],
+                    2
+                )
+            );
+            let removed = r#"{"PacketFilters": {"bad": null}}"#;
+            assert_eq!(
+                installed(&[&first, removed]),
+                (alloc::vec![clear(), ("good".into(), Some(1))], 1)
+            );
+        }
     }
 
     /// `can_patch_peer` matches Go `peerChangeDiff` (`control/controlclient/map.go:758-972`):
