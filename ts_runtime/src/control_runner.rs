@@ -458,7 +458,7 @@ impl kameo::Actor for ControlRunner {
         let epoch_rx = backend.subscribe_epoch();
         let pop_browser_url = watch::Sender::new(None);
         let client_clock = sideband.control_time.clone();
-        let tasks = vec![
+        let mut tasks = vec![
             spawn_status_pump(statuses, slf.downgrade()),
             watch_unlock(params.tka_authority.subscribe(), slf.downgrade()),
             report_firewall_mode(
@@ -479,6 +479,9 @@ impl kameo::Actor for ControlRunner {
                 params.client_version.clone(),
             ),
         ];
+        if let Some(router_health) = params.health.router_health() {
+            tasks.push(report_router_health(router_health, client.handle().clone()));
+        }
 
         // Clone the TKA authority publisher before `params` moves into `Self` below. The matching
         // `Receiver` lives on the peer tracker; this sender is the sole writer (enforce on sync,
@@ -4157,6 +4160,22 @@ fn report_firewall_mode(
         loop {
             client.set_firewall_mode(*mode.borrow_and_update());
             if mode.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Keep the control client informed whether the host refused the node's network settings (Go
+/// `health.RouterHealth`).
+fn report_router_health(
+    mut health: crate::failure::FailureRx,
+    client: ts_control::ControlHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            client.set_router_unhealthy(health.borrow_and_update().is_some());
+            if health.changed().await.is_err() {
                 return;
             }
         }

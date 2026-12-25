@@ -123,6 +123,8 @@ pub(super) struct CarriedNodeState {
     /// The ID of the exit node from the last `set_exit_node_id`, empty for none (Go
     /// `Hostinfo.ExitNodeID`). `None` until the first one, which sends the one in the config.
     exit_node_id: Option<String>,
+    /// Whether the host refused the node's last network settings, set by `set_router_unhealthy`.
+    router_unhealthy: bool,
 }
 
 impl CarriedNodeState {
@@ -741,7 +743,14 @@ impl AsyncControlClient {
         serde_json::to_value(self.handle.carried.borrow().net_info()).expect("NetInfo serializes")
     }
 
-    /// The exit node ID the client sends, for tests.
+    /// Whether the client tells control of an unhealthy router, for other crates' tests. Not API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn router_unhealthy_for_test(&self) -> bool {
+        self.handle.carried.borrow().router_unhealthy
+    }
+
+    /// The exit node ID the client sends, for other crates' tests. Not API.
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn exit_node_id_for_test(&self) -> Option<String> {
@@ -1072,6 +1081,15 @@ impl ControlHandle {
             let changed = carried.exit_node_id.as_ref() != Some(&id);
             carried.exit_node_id = Some(id);
             changed
+        });
+    }
+
+    /// Set whether the host refused the node's network settings (Go `health.RouterHealth`). The
+    /// next map request tells control. As in Go, this alone does not send one.
+    pub fn set_router_unhealthy(&self, unhealthy: bool) {
+        self.carried.send_if_modified(|carried| {
+            carried.router_unhealthy = unhealthy;
+            false
         });
     }
 
@@ -2952,6 +2970,8 @@ struct MapRequests<'a> {
     services_hash: String,
     /// The host keys of the SSH servers now running (Go `hi.SSH_HostKeys`).
     ssh_host_keys: Vec<String>,
+    /// Whether an upgrade of the distribution turned off the package source of Tailscale.
+    apt_source_disabled: bool,
 }
 
 impl<'a> MapRequests<'a> {
@@ -2963,6 +2983,7 @@ impl<'a> MapRequests<'a> {
             host: crate::hostinfo::HostInfoData::detect(),
             services_hash: crate::services_hash(&config.advertised_vip_services()),
             ssh_host_keys: config.ssh_servers.host_keys(),
+            apt_source_disabled: crate::hostinfo::apt_source_is_disabled(),
         }
     }
 
@@ -2978,7 +2999,8 @@ impl<'a> MapRequests<'a> {
             .stream(true);
         let builder = self
             .with_hostinfo(builder)
-            .map_session(&session.handle, session.seq);
+            .map_session(&session.handle, session.seq)
+            .debug_flags(self.debug_flags(carried));
         carried.apply_hostinfo(builder, self.config).build()
     }
 
@@ -2988,10 +3010,28 @@ impl<'a> MapRequests<'a> {
         let builder = MapRequestBuilder::new(self.node_keys)
             .keep_alive(false)
             .omit_peers(true)
-            .stream(false);
+            .stream(false)
+            .debug_flags(self.debug_flags(carried));
         carried
             .apply_hostinfo(self.with_hostinfo(builder), self.config)
             .build()
+    }
+
+    /// What is wrong with the node, in Go's words and order (`MapRequest.DebugFlags`,
+    /// `control/controlclient/direct.go:1136-1147`).
+    ///
+    /// `netstack` is no warning: the node forwards for its subnet routes in user space. For that
+    /// reason `warn-ip-forwarding-off` never applies, in Go neither. `warn-network-category-unhealthy`
+    /// belongs to a setting of Windows that this library does not change.
+    fn debug_flags(&self, carried: &CarriedNodeState) -> Vec<&'static str> {
+        let mut flags = vec!["netstack"];
+        if carried.router_unhealthy {
+            flags.push("warn-router-unhealthy");
+        }
+        if self.apt_source_disabled {
+            flags.push("warn-etc-apt-source-disabled");
+        }
+        flags
     }
 
     /// Every map request carries the complete Hostinfo; see [`with_hostinfo`].
@@ -3993,6 +4033,39 @@ mod tests {
         ] {
             let json = serde_json::to_value(&request).unwrap();
             assert_eq!(json["Hostinfo"], registered, "map request");
+        }
+    }
+
+    /// Go's flags, in Go's order, on both kinds of map request.
+    #[test]
+    fn map_requests_say_what_is_wrong_with_the_node() {
+        let keys = ts_keys::NodeState::generate();
+        let config = crate::Config::default();
+        let mut requests = MapRequests::new(&keys, &config);
+        let mut carried = CarriedNodeState::default();
+        for (router_unhealthy, apt_source_disabled, want) in [
+            (false, false, &["netstack"][..]),
+            (true, false, &["netstack", "warn-router-unhealthy"]),
+            (
+                true,
+                true,
+                &[
+                    "netstack",
+                    "warn-router-unhealthy",
+                    "warn-etc-apt-source-disabled",
+                ],
+            ),
+        ] {
+            carried.router_unhealthy = router_unhealthy;
+            requests.apt_source_disabled = apt_source_disabled;
+            let session = MapSession::default();
+            for request in [
+                requests.streaming(&session, &carried),
+                requests.update(&carried),
+            ] {
+                let json = serde_json::to_value(&request).unwrap();
+                assert_eq!(json["DebugFlags"], serde_json::json!(want));
+            }
         }
     }
 

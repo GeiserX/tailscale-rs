@@ -281,6 +281,12 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Set the [`MapRequest::debug_flags`] field.
+    pub fn debug_flags(mut self, flags: impl IntoIterator<Item = &'a str>) -> Self {
+        self.req.debug_flags = flags.into_iter().collect();
+        self
+    }
+
     /// Say which exit node this node uses (`HostInfo.ExitNodeID`); an empty ID is none.
     pub fn exit_node_id(mut self, id: &'a str) -> Self {
         self.host_info_mut().exit_node_id = id.into();

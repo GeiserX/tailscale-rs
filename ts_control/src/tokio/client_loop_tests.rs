@@ -4452,6 +4452,28 @@ async fn a_change_of_the_exit_node_reaches_control() {
     assert!(cleared["Hostinfo"].get("ExitNodeID").is_none());
 }
 
+/// A problem with the network settings of the host goes to control with the next request, and causes
+/// none by itself, as in Go.
+#[tokio::test(start_paused = true)]
+async fn an_unhealthy_router_goes_with_the_next_request() {
+    let mut client = start_with(Setup::default(), |_| FakeControl::with_keep_alives());
+    let unhealthy = |update: &serde_json::Value| {
+        let flags = update["DebugFlags"].as_array().expect("flags").clone();
+        flags.contains(&"warn-router-unhealthy".into())
+    };
+    assert!(!unhealthy(&client.next_update().await.0));
+
+    client.handle.set_router_unhealthy(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(drain(&mut client), Vec::<String>::new());
+    client.handle.set_hostname("renamed".to_owned());
+    assert!(unhealthy(&client.next_update().await.0));
+
+    client.handle.set_router_unhealthy(false);
+    client.handle.set_hostname("again".to_owned());
+    assert!(!unhealthy(&client.next_update().await.0));
+}
+
 /// Configuring `Config::relay_server_port = Some(_)` advertises `Hostinfo.PeerRelay: true` on
 /// both registration (`register_hostinfo`) and the initial map request (`with_hostinfo`).
 #[tokio::test(start_paused = true)]
