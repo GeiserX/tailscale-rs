@@ -1813,7 +1813,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_that_must_end_while_it_drains_ends_its_group() {
         // The pipe is open for as long as a process of the group runs.
-        let (mut held, holder) = std::io::pipe().unwrap();
+        let (held, holder) = std::io::pipe().unwrap();
         let child = sh("(trap '' HUP; exec sleep 1000) & exit 3")
             .stdout(holder)
             .spawn()
@@ -1841,15 +1841,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             Running::end(&running, Running::Revoked);
         };
-        let (status, ()) = tokio::join!(session, end);
+        let both = async { tokio::join!(session, end).0 };
+        let status = tokio::time::timeout(Duration::from_secs(10), both).await;
+        let status = status.expect("it does not wait for the output");
         assert_eq!(status.expect("wait").code(), Some(3), "its own status");
-        let read = move || std::io::Read::read_to_end(&mut held, &mut Vec::new());
-        let read = tokio::task::spawn_blocking(read);
-        tokio::time::timeout(Duration::from_secs(10), read)
-            .await
-            .expect("the group is killed")
-            .unwrap()
-            .unwrap();
+        let mut held = tokio::net::unix::pipe::Receiver::from_owned_fd(held.into()).unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(10), held.read(&mut [0]));
+        assert_eq!(read.await.expect("the group is killed").unwrap(), 0);
     }
 
     /// An idle session waits for its shell without a timer, and hears of the exit at once. The clock of

@@ -702,14 +702,31 @@ mod tests {
         let now = (Uid::effective(), Gid::effective());
         // Nobody is this user, so both differ from what the process has.
         let other = (Uid::from_raw(54321), Gid::from_raw(54321));
-        assert!(can_go_back(now, other), "both can be set again");
-        assert!(can_go_back((now.0, other.1), other), "the user alone");
-        assert!(can_go_back((other.0, now.1), other), "the group alone");
-        assert!(!can_go_back(now, now), "nothing was given up");
-        assert!(!can_go_back(now, (Uid::from_raw(0), other.1)), "root");
+        let root = (Uid::from_raw(0), Gid::from_raw(0));
+        let mut cases = vec![
+            (now, other, true, "both can be set again"),
+            ((now.0, other.1), other, true, "the user alone"),
+            ((other.0, now.1), other, true, "the group alone"),
+            (now, now, false, "nothing was given up"),
+            (now, (root.0, other.1), false, "root"),
+        ];
         if !now.0.is_root() {
-            let root = (Uid::from_raw(0), Gid::from_raw(0));
-            assert!(!can_go_back(root, now));
+            cases.push((root, now, false, "it never was root"));
+        }
+        for (from, to, found, what) in cases {
+            use std::os::unix::process::CommandExt as _;
+
+            // In a child, as for a session. glibc sets an ID in every thread of the process, and that
+            // can block for ever while the other tests start theirs.
+            let check = move || {
+                let right = can_go_back(from, to) == found;
+                right.then_some(()).ok_or(nix::errno::Errno::EPERM.into())
+            };
+            let mut command = std::process::Command::new("true");
+            // SAFETY: `can_go_back` is async-signal-safe, and nothing here allocates.
+            unsafe { command.pre_exec(check) };
+            let status = command.status();
+            assert!(status.is_ok_and(|status| status.success()), "{what}");
         }
     }
 
@@ -843,11 +860,28 @@ mod tests {
             changed: Condvar,
         }
 
+        impl Stuck {
+            fn answer(&self) {
+                *self.answers.lock().unwrap() = true;
+                self.changed.notify_all();
+            }
+        }
+
+        /// The runtime waits for its threads, so a test that fails has to let them go.
+        struct Answer(Arc<Stuck>);
+
+        impl Drop for Answer {
+            fn drop(&mut self) {
+                self.0.answer();
+            }
+        }
+
         let accounts: &Accounts = Box::leak(Box::new(Accounts {
             limit: Duration::from_millis(100),
             ..Accounts::that(|_| Ok(None))
         }));
         let stuck = Arc::new(Stuck::default());
+        let _answer = Answer(stuck.clone());
         let ask = || {
             let stuck = stuck.clone();
             accounts.ask(move || {
@@ -878,8 +912,7 @@ mod tests {
         let alice = user("alice", 1000);
         assert_eq!(accounts.changed_since("alice", &alice).await, None);
 
-        *stuck.answers.lock().unwrap() = true;
-        stuck.changed.notify_all();
+        stuck.answer();
         let free = async { while ask().await.is_err() {} };
         let free = tokio::time::timeout(Duration::from_secs(5), free);
         free.await.expect("the places are free again");
