@@ -1,7 +1,27 @@
 //! Socket metadata paired with SocketSet by the add/remove wrappers.
 use core::net::{IpAddr, SocketAddr};
 
-use smoltcp::socket::{AnySocket, icmp, raw, tcp, udp};
+use smoltcp::{
+    iface::SocketHandle,
+    socket::{AnySocket, icmp, raw, tcp, udp},
+};
+
+/// Identifies one socket of a [`Netstack`](crate::Netstack), for as long as the stack lives.
+///
+/// smoltcp's [`SocketHandle`] is only the index of a slot, and the next socket gets the slot of one that
+/// is gone. The stack can free a socket while its owner still holds the handle, so this also carries
+/// the generation of the socket. The id of a freed socket never matches a later one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SocketId {
+    pub(crate) slot: SocketHandle,
+    pub(crate) generation: u64,
+}
+
+impl core::fmt::Display for SocketId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.slot, self.generation)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SocketKind {
@@ -54,8 +74,8 @@ pub(crate) struct SocketEntry {
     /// The connection of the socket as reported to the endpoint observer.
     pub tcp_flow: Option<crate::Endpoint>,
     /// [`AbortTcp`](crate::stack_control::Command::AbortTcp) ended the connection. The socket stays
-    /// until its stream closes it: the stream knows it by its slot only, so with the slot free, the
-    /// stream could go on with the next connection there.
+    /// until its stream closes it, so that a read fails. With the socket gone, a read reports the end
+    /// of the data, as if the peer had sent all of it.
     pub aborted: bool,
 }
 

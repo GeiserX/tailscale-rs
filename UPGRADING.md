@@ -15,6 +15,17 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
   you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
 
+### Network stack handles
+
+- `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
+  `Request::handle`, in the responses `Connected`, `Accepted`, `Bound` and `Opened`, and in the `handle`
+  argument of `request`, `request_blocking`, `request_nonblocking` and the methods of `HasChannel`. Take
+  it from the response that opened the socket and send it back with each command. Change the type where
+  you store it. You cannot make one from a `SocketHandle`.
+- A command for a socket that the stack has freed now always gets `Error::missing_socket()`, or `Ok` for
+  the `Close` of a UDP or raw socket. Before, it could reach a later socket.
+- If you use `TcpStream`, `UdpSocket`, `RawSocket` or `TcpListener`, you have nothing to change.
+
 ## 0.70.0
 
 ### Setting an exit node

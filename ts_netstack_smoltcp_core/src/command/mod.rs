@@ -5,6 +5,8 @@ use core::fmt::Debug;
 use flume::Sender;
 use smoltcp::iface::SocketHandle;
 
+use crate::SocketId;
+
 mod channel;
 mod error;
 pub mod raw;
@@ -23,8 +25,12 @@ pub use request::{ChannelClosedError, request, request_blocking, request_nonbloc
 /// the relevant socket (if there is one) and a channel through which the netstack should
 /// respond to the request.
 pub struct Request {
-    /// Socket handle this message is associated with, if any.
-    pub handle: Option<SocketHandle>,
+    /// The socket this message is associated with, if any.
+    ///
+    /// If the stack has freed that socket, the command does nothing, and the response is
+    /// [`Error::missing_socket`]. For [`udp::Command::Close`] and [`raw::Command::Close`] it is
+    /// [`Response::Ok`].
+    pub handle: Option<SocketId>,
     /// The command to run.
     pub command: Command,
     /// Oneshot response channel.

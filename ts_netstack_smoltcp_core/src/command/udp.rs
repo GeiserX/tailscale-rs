@@ -7,9 +7,8 @@ use core::{
 };
 
 use bytes::Bytes;
-use smoltcp::iface::SocketHandle;
 
-use crate::command;
+use crate::{SocketId, command};
 
 /// Commands driving UDP sockets.
 pub enum Command {
@@ -100,7 +99,7 @@ pub enum Response {
     /// Socket was bound successfully.
     Bound {
         /// The bound socket's handle.
-        handle: SocketHandle,
+        handle: SocketId,
         /// The local endpoint to which the socket was bound.
         local: SocketAddr,
     },

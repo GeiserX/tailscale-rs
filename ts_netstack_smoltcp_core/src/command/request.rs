@@ -6,10 +6,8 @@ use core::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
-use smoltcp::iface::SocketHandle;
-
 use crate::{
-    Error,
+    Error, SocketId,
     command::{Command, Request, Response},
 };
 
@@ -63,13 +61,13 @@ where
 /// Blocks on command submission and on receipt of a [`Response`].
 pub fn request_blocking(
     command_tx: impl UpgradableChannel,
-    handle: Option<SocketHandle>,
+    handle: Option<SocketId>,
     command: impl Into<Command>,
 ) -> Result<Response, ChannelClosedError> {
     // wrapper to minimize monomorphization impact
     fn _request_blocking(
         command_tx: &flume::Sender<Request>,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: Command,
     ) -> Result<Response, ChannelClosedError> {
         let (resp_tx, resp_rx) = flume::bounded(1);
@@ -150,13 +148,13 @@ impl Drop for PendingSocket<'_> {
 /// Blocks on command submission and the receipt of a [`Response`].
 pub fn request(
     command_tx: impl UpgradableChannel,
-    handle: Option<SocketHandle>,
+    handle: Option<SocketId>,
     command: impl Into<Command>,
 ) -> impl Future<Output = Result<Response, Error>> + Send {
     // wrapper to minimize monomorphization impact
     async fn _request(
         command_tx: &flume::Sender<Request>,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         mut command: Command,
     ) -> Result<Response, Error> {
         let (resp_tx, resp_rx) = flume::bounded(1);
@@ -234,13 +232,13 @@ pub fn request(
 /// and it would be frequently be surprising if they blocked the calling thread.
 pub fn request_nonblocking(
     command_tx: impl UpgradableChannel,
-    handle: Option<SocketHandle>,
+    handle: Option<SocketId>,
     command: impl Into<Command>,
 ) -> Result<(), ChannelClosedError> {
     // wrapper to minimize monomorphization impact
     fn _request_nonblocking(
         command_tx: &flume::Sender<Request>,
-        handle: Option<SocketHandle>,
+        handle: Option<SocketId>,
         command: Command,
     ) -> Result<(), ChannelClosedError> {
         let (resp_tx, _resp_rx) = flume::bounded(1);
