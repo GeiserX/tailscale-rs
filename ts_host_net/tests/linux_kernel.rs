@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ts_host_net::{HostDns, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
+use ts_host_net::{HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
 use ts_test_util::{firewall_rules, in_new_netns, sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
@@ -264,4 +264,51 @@ fn root_firewall_rules_go_in_and_out() {
 
     host.teardown();
     assert_eq!(state(), without_address(&before));
+}
+
+/// A crashed node leaves the rule that drops spoofed tailnet addresses. If the firewall of the next one
+/// fails halfway, the routes stay in use, so a rule like it must be there at any time.
+#[test]
+#[ignore = "needs root"]
+fn root_a_failed_first_firewall_keeps_the_spoofing_guard() {
+    if !in_new_netns("root_a_failed_first_firewall_keeps_the_spoofing_guard") {
+        return;
+    }
+    links();
+    for command in [
+        "iptables -N ts-input",
+        "iptables -A ts-input ! -i ts0 -s 100.64.0.0/10 -j DROP",
+        "iptables -I INPUT -m comment --comment ts-host-net -j ts-input",
+        // No rule can jump to a chain with a hook, so the `nat` table refuses the new rules.
+        "nft add table ip nat",
+        "nft add chain ip nat ts-postrouting { type nat hook postrouting priority 100 ; }",
+    ] {
+        sh(command);
+    }
+    let guarded = || {
+        // From another interface than the TUN.
+        let rules = sh("iptables -S");
+        rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+    };
+    assert!(guarded(), "{}", sh("iptables -S"));
+
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter = LinuxNetfilter {
+        mode: NetfilterMode::On,
+        snat_subnet_routes: true,
+        ..Default::default()
+    };
+    let error = host.apply_routes(&routes).unwrap_err();
+    assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+    assert_eq!(device("100.64.0.9", "0"), "ts0");
+    assert!(guarded(), "{}", sh("iptables -S"));
+
+    // The next try completes it.
+    sh("nft delete chain ip nat ts-postrouting");
+    host.apply_routes(&routes).unwrap();
+    assert!(guarded(), "{}", sh("iptables -S"));
+    assert!(sh("iptables -t nat -S").contains("MASQUERADE"));
+    host.teardown();
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
