@@ -20,6 +20,15 @@ const HANDSHAKE_HEADER_KEY: &str = "X-Tailscale-Handshake";
 const MAX_CHALLENGE_LENGTH: usize = 10 << 20;
 const UPGRADE_HEADER_VALUE: &str = "tailscale-control-protocol";
 
+/// End-to-end time limit for establishing a control connection when no dial plan is in use
+/// (Go v1.106.8 `control/ts2021/client.go:232-261`: 5 s base + 5 s handshake allowance).
+/// Covers DNS, TCP, TLS, the HTTP/1.1 upgrade, the Noise handshake, the optional early payload,
+/// and HTTP/2 setup, never the live connection afterward.
+pub(crate) const CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+
+/// Upper bound on fetching the control server's Noise public key from `/key`.
+pub(crate) const KEY_FETCH_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+
 lazy_static::lazy_static! {
     /// The version of the control protocol this node will use to communicate with the control
     /// plane; corresponds to the node's capability version.
@@ -198,26 +207,50 @@ async fn connect_with_key(
     machine_keys: &MachineKeyPair,
     control_key: &MachinePublicKey,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    let conn = control_tls::staged(control_url, async |tls| {
-        let h1_client = connect_ts2021_h1(control_url, tls).await?;
-        let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
-            &CONTROL_PROTOCOL_VERSION,
-            &machine_keys.private,
-            control_key,
-            CapabilityVersion::CURRENT,
-        );
-        upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await
+    connect_with_key_via(control_url, machine_keys, control_key, |tls| {
+        connect_ts2021_h1(control_url, tls)
     })
-    .await?;
+    .await
+}
 
-    // The early payload (challenge packet) is optional. The server may send
-    // the magic prefix [FF FF FF 'T' 'S'] followed by a JSON challenge, or it
-    // may go straight to HTTP/2 (whose first frame starts with different bytes).
-    // Read the first 9 bytes (same size as an HTTP/2 frame header) and check.
-    let conn = read_challenge_packet(conn).await?;
+async fn connect_with_key_via<F>(
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+    control_key: &MachinePublicKey,
+    dial_h1: impl Fn(ControlTls) -> F,
+) -> Result<Http2<BytesBody>, ConnectionError>
+where
+    F: core::future::Future<Output = Result<ts_http_util::Http1<EmptyBody>, ConnectionError>>,
+{
+    let handshake = async {
+        let conn = control_tls::staged(control_url, async |tls| {
+            let h1_client = dial_h1(tls).await?;
+            let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
+                &CONTROL_PROTOCOL_VERSION,
+                &machine_keys.private,
+                control_key,
+                CapabilityVersion::CURRENT,
+            );
+            upgrade_ts2021(control_url, &init_msg, handshake, h1_client).await
+        })
+        .await?;
 
-    let h2_conn = ts_http_util::http2::connect(conn).await?;
-    Ok(h2_conn)
+        // The early payload (challenge packet) is optional. The server may send
+        // the magic prefix [FF FF FF 'T' 'S'] followed by a JSON challenge, or it
+        // may go straight to HTTP/2 (whose first frame starts with different bytes).
+        // Read the first 9 bytes (same size as an HTTP/2 frame header) and check.
+        let conn = read_challenge_packet(conn).await?;
+
+        let h2_conn = ts_http_util::http2::connect(conn).await?;
+        Ok(h2_conn)
+    };
+    // Boxed: with one more layer, the type of the future gets too deep for callers to compile.
+    tokio::time::timeout(CONNECT_TIMEOUT, Box::pin(handshake))
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(timeout = ?CONNECT_TIMEOUT, "control connection handshake timed out");
+            Err(ConnectionError::NetworkError)
+        })
 }
 
 /// [`connect_h1`] for the ts2021 upgrade, with the key exchange `tls` names for an `https` URL.
@@ -287,6 +320,14 @@ pub async fn fetch_control_key(
     control_url: &Url,
     allow_http_key_fetch: bool,
 ) -> Result<MachinePublicKey, ConnectionError> {
+    fetch_control_key_via(control_url, allow_http_key_fetch, connect_h1).await
+}
+
+async fn fetch_control_key_via(
+    control_url: &Url,
+    allow_http_key_fetch: bool,
+    dial_h1: impl AsyncFnOnce(&Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError>,
+) -> Result<MachinePublicKey, ConnectionError> {
     let mut key_url = key_fetch_url(control_url, allow_http_key_fetch)?;
 
     if key_url.scheme() == "http" {
@@ -297,26 +338,33 @@ pub async fn fetch_control_key(
         .query_pairs_mut()
         .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
 
-    let client = connect_h1(&key_url).await?;
-    let response = client.get(&key_url, None).await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        tracing::error!(
-            status_code = status.as_str(),
-            "failed to retrieve control server machine public key"
-        );
+    let fetch = async {
+        let client = dial_h1(&key_url).await?;
+        let response = client.get(&key_url, None).await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            tracing::error!(
+                status_code = status.as_str(),
+                "failed to retrieve control server machine public key"
+            );
 
-        return Err(ConnectionError::Internal(InternalErrorKind::Http));
-    }
+            return Err(ConnectionError::Internal(InternalErrorKind::Http));
+        }
 
-    let control_keys: ControlPublicKeys = serde_json::from_slice(
-        &response
-            .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-            .await?,
-    )?;
-    let control_public_key = control_keys.public_key;
-
-    Ok(control_public_key)
+        let control_keys: ControlPublicKeys = serde_json::from_slice(
+            &response
+                .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
+                .await?,
+        )?;
+        Ok(control_keys.public_key)
+    };
+    // Boxed for the same reason as the handshake in `connect_with_key_via`.
+    tokio::time::timeout(KEY_FETCH_TIMEOUT, Box::pin(fetch))
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(timeout = ?KEY_FETCH_TIMEOUT, "control key fetch timed out");
+            Err(ConnectionError::NetworkError)
+        })
 }
 
 #[tracing::instrument(skip_all, fields(control_url = %crate::origin(control_url), %init_msg), err)]
@@ -782,5 +830,216 @@ mod tests {
             values[0]
         );
         assert_eq!(values[0], r"a\nb");
+    }
+
+    /// Wraps an in-memory stream and counts bytes read by the client, so paused-time stall tests
+    /// can assert that the client actually reached the target protocol stage before timing out.
+    struct CountingIo<T> {
+        inner: T,
+        bytes_read: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
+        fn poll_read(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = core::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let core::task::Poll::Ready(Ok(())) = &poll {
+                let delta = buf.filled().len() - before;
+                self.bytes_read
+                    .fetch_add(delta, core::sync::atomic::Ordering::SeqCst);
+            }
+            poll
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
+        fn poll_write(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+            buf: &[u8],
+        ) -> core::task::Poll<std::io::Result<usize>> {
+            core::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    async fn read_http_head(stream: &mut tokio::io::DuplexStream) -> String {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        head
+    }
+
+    /// Drive `connect_with_key_via` over an in-memory `duplex` stream, send `101` (unless
+    /// `stall_before_upgrade`) plus `after_upgrade`, then stall forever. Asserts the server saw
+    /// `POST /ts2021`, the client consumed all sent bytes (reaching the intended stage), and the
+    /// handshake timed out at 10 s.
+    async fn assert_stalled_connect_times_out(
+        after_upgrade: &'static [u8],
+        stall_before_upgrade: bool,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let (client_io, mut server_io) = duplex(4096);
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let request_seen = Arc::new(AtomicBool::new(false));
+        let request_seen_bg = Arc::clone(&request_seen);
+
+        let reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {UPGRADE_HEADER_VALUE}\r\nConnection: upgrade\r\n\r\n"
+        );
+        let expected_read = if stall_before_upgrade {
+            0
+        } else {
+            reply.len() + after_upgrade.len()
+        };
+
+        let server = tokio::spawn(async move {
+            let head = read_http_head(&mut server_io).await;
+            assert!(
+                head.starts_with("POST /ts2021 "),
+                "expected POST /ts2021, got {head:?}"
+            );
+            request_seen_bg.store(true, Ordering::SeqCst);
+            if !stall_before_upgrade {
+                server_io.write_all(reply.as_bytes()).await.unwrap();
+                if !after_upgrade.is_empty() {
+                    server_io.write_all(after_upgrade).await.unwrap();
+                }
+                server_io.flush().await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let client_cell = std::sync::Mutex::new(Some(CountingIo {
+            inner: client_io,
+            bytes_read: Arc::clone(&bytes_read),
+        }));
+        let url = Url::parse("http://control.example/").unwrap();
+        let keys = MachineKeyPair::new();
+        let control_key = ts_keys::MachinePrivateKey::random().public_key();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            connect_with_key_via(&url, &keys, &control_key, |_| {
+                let io = client_cell.lock().unwrap().take().expect("one dial");
+                async move { Ok(ts_http_util::http1::connect(io).await?) }
+            }),
+        )
+        .await
+        .expect("stalled control handshake must time out");
+        server.abort();
+
+        assert!(
+            request_seen.load(Ordering::SeqCst),
+            "server must have received the upgrade request"
+        );
+        assert_eq!(
+            bytes_read.load(Ordering::SeqCst),
+            expected_read,
+            "client must have read up to the stalled stage before timing out"
+        );
+        assert_eq!(result.err(), Some(ConnectionError::NetworkError));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_after_tcp_times_out() {
+        assert_stalled_connect_times_out(&[], true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_after_http_upgrade_times_out() {
+        assert_stalled_connect_times_out(&[], false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn noise_header_without_body_times_out() {
+        const HEADER_ONLY: [u8; 3] = [ts_control_noise::MessageType::Response as u8, 0, 48];
+        assert_stalled_connect_times_out(&HEADER_ONLY, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn noise_error_text_that_never_ends_times_out() {
+        const PARTIAL_ERROR: [u8; 7] = [
+            ts_control_noise::MessageType::Error as u8,
+            0,
+            100,
+            b'p',
+            b'a',
+            b'r',
+            b't',
+        ];
+        assert_stalled_connect_times_out(&PARTIAL_ERROR, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fetch_control_key_times_out_on_stalled_server() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (client_io, mut server_io) = duplex(4096);
+        let request_seen = Arc::new(AtomicBool::new(false));
+        let request_seen_bg = Arc::clone(&request_seen);
+        let server = tokio::spawn(async move {
+            let head = read_http_head(&mut server_io).await;
+            assert!(
+                head.starts_with("GET /key?"),
+                "expected GET /key, got {head:?}"
+            );
+            request_seen_bg.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        });
+
+        let url = Url::parse("http://control.example/").unwrap();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            fetch_control_key_via(&url, true, async |_| {
+                Ok(ts_http_util::http1::connect(client_io).await?)
+            }),
+        )
+        .await
+        .expect("stalled /key fetch must time out");
+        server.abort();
+
+        assert!(
+            request_seen.load(Ordering::SeqCst),
+            "server must have received the /key request"
+        );
+        assert_eq!(result.err(), Some(ConnectionError::NetworkError));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(30));
     }
 }
