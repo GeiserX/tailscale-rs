@@ -1925,9 +1925,10 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 .await
         }
         PutBodyFraming::Chunked => {
-            let reader = IdleTimeoutReader::new(
-                ChunkedBodyReader::new(body_seed, &mut stream),
-                IDLE_TIMEOUT,
+            // The time limit is below the decoder: chunk framing also shows that the peer sends.
+            let reader = ChunkedBodyReader::new(
+                body_seed,
+                IdleTimeoutReader::new(&mut stream, IDLE_TIMEOUT),
             );
             store
                 .put_file_for_client_with_length(&client_id, &name, reader, offset, None)
@@ -5863,6 +5864,50 @@ pub(crate) mod tests {
         let moved2 = callers.moved(v5);
         assert!(moved2.contains(&ip));
         assert!(call2.handle.is_aborted());
+    }
+
+    /// Bytes of a chunk extension carry no file data, but the peer is not idle while it sends them.
+    #[tokio::test(start_paused = true)]
+    async fn slow_chunk_framing_is_not_idle() {
+        let (root, store) = tmp_store();
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let (_v_tx, view_rx) = watch::channel(Arc::new(view));
+        let (_f_tx, filter_rx) = watch::channel(None);
+        let (_g_tx, grants_rx) = watch::channel(Arc::new(Vec::new()));
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let handler = tokio::spawn(async move {
+            handle_taildrop_put_stream(
+                server,
+                Vec::new(),
+                0,
+                "",
+                "slow.txt".to_owned(),
+                Ok(0),
+                Ok(PutBodyFraming::Chunked),
+                src("100.64.0.9"),
+                &view_rx,
+                &filter_rx,
+                &grants_rx,
+                Some(store),
+            )
+            .await
+        });
+
+        for part in ["5", ";e", "xt", "=1", "\r\nhello\r\n0\r\n\r\n"] {
+            client.write_all(part.as_bytes()).await.unwrap();
+            tokio::time::sleep(IDLE_TIMEOUT / 2).await;
+        }
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        handler.await.unwrap().unwrap();
+        assert!(
+            resp.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert_eq!(std::fs::read(root.join("slow.txt")).unwrap(), b"hello");
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
