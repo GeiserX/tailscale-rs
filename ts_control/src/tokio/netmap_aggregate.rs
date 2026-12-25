@@ -552,11 +552,12 @@ impl NetmapAggregate {
                 }
                 if is_null(message) {
                     self.display_messages.remove(id);
-                } else {
+                } else if super::fold::keeps_message_id(id) {
                     self.display_messages
                         .insert(id.clone(), (*message).to_owned());
                 }
             }
+            super::fold::drop_excess_messages(&mut self.display_messages);
         }
         if let Some(tka) = raw.tka_info {
             self.tka_info = Some(tka.to_owned());
@@ -1831,6 +1832,31 @@ pub(super) mod tests {
             ["m3"]
         );
         assert!(ids(r#"{"DisplayMessages": {"*": null}}"#).is_empty());
+    }
+
+    /// The cached netmap keeps the display messages that the folded map keeps, also when control
+    /// removes some after it sent more than the limit.
+    #[test]
+    fn display_messages_have_the_limits_of_the_fold() {
+        let title = serde_json::json!({ "Title": "t" });
+        let mut many: serde_json::Map<_, _> = (0..super::super::fold::MAX_MESSAGES + 10)
+            .map(|i| (format!("m{i:04}"), title.clone()))
+            .collect();
+        many.insert("a".repeat(5000), title);
+        let frames = [
+            test_map(),
+            serde_json::json!({ "DisplayMessages": many }).to_string(),
+            r#"{"DisplayMessages": {"m0000": null}}"#.to_string(),
+        ];
+        let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+        for sent in 1..=frames.len() {
+            let live = super::super::fold::tests::folded(&frames[..sent], t0());
+            let cached = aggregate(&frames[..sent]).non_peer_fold().expect("decodes");
+            assert_eq!(
+                cached.display_messages, live.display_messages,
+                "{sent} frames"
+            );
+        }
     }
 
     /// Go's DERP-map fold: a `null` `Regions` keeps the old regions and `omitDefaultRegions`, a

@@ -612,7 +612,7 @@ impl MapSessionFold {
             }
             for (id, msg) in resp.display_messages.iter().filter(|(id, _)| **id != "*") {
                 match msg {
-                    Some(msg) if id.len() <= MAX_MESSAGE_TEXT => {
+                    Some(msg) if keeps_message_id(id) => {
                         messages.insert(id.to_string(), display_message(msg));
                     }
                     Some(_) => tracing::warn!(len = id.len(), "control sent too long a message ID"),
@@ -621,12 +621,7 @@ impl MapSessionFold {
                     }
                 }
             }
-            if messages.len() > MAX_MESSAGES {
-                tracing::warn!(count = messages.len(), "control sent too many messages");
-                while messages.len() > MAX_MESSAGES {
-                    messages.pop_last();
-                }
-            }
+            drop_excess_messages(messages);
         }
         if let Some(tka) = &resp.tka_info {
             m.tka = Some(TkaStatus::from_serde(tka));
@@ -969,10 +964,26 @@ fn fold_packet_filters(filter: &mut Arc<PacketFilterRules>, resp: &MapResponse<'
 /// How many health problems, and how many display messages, the map keeps: the first in the list,
 /// and the first by ID. Go has no limit (`control/controlclient/map.go:501-512`); this one is far
 /// above what a person can read.
-const MAX_MESSAGES: usize = 256;
+pub(super) const MAX_MESSAGES: usize = 256;
 
 /// How many bytes of a health problem, or of one text of a display message, the map keeps.
 const MAX_MESSAGE_TEXT: usize = 4096;
+
+/// Whether the map keeps a display message with this ID.
+pub(super) fn keeps_message_id(id: &str) -> bool {
+    id.len() <= MAX_MESSAGE_TEXT
+}
+
+/// Remove the display messages past the first [`MAX_MESSAGES`]. The netmap cache does the same after
+/// each frame, so that it holds the messages of the folded map.
+pub(super) fn drop_excess_messages<M>(messages: &mut BTreeMap<String, M>) {
+    if messages.len() > MAX_MESSAGES {
+        tracing::warn!(count = messages.len(), "control sent too many messages");
+        while messages.len() > MAX_MESSAGES {
+            messages.pop_last();
+        }
+    }
+}
 
 /// The start of `text`, at most [`MAX_MESSAGE_TEXT`] bytes of it.
 fn capped(text: &str) -> String {
