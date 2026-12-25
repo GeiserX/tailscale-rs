@@ -1,7 +1,7 @@
 * **control:** A node decodes a network map as Go does, field by field. Before, one escaped character
   (`\u0026` for `&`), one unknown name, one `null` or one number out of range in any field made the node
   refuse the whole map, and every later map had the same value. A value that Go cannot decode still ends
-  the poll.
+  the poll. An endpoint with an IPv6 zone, which Go keeps, is left out.
 * **filter:** A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
 * **control:** Text in the types of `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapability` and
   `ts_peercapability` is `Cow<str>` and no longer `&str`, because `&str` cannot hold a decoded escape.
@@ -16,4 +16,4 @@
   * `ts_control_serde::util` no longer has `deserialize_base64_string`, `deserialize_string_option` and
     `null_values_dropped`.
 
-  See [UPGRADING.md](UPGRADING.md).
+  See `UPGRADING.md`.
