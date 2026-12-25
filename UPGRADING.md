@@ -138,6 +138,19 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - `ts_control_serde::util::deserialize_string_list` now needs `T: DeserializeOwned`. It was
   `T: Deserialize<'de>`. Use a type for `T` that owns its text, for example `String` in place of `&str`.
 
+### What a node tells control about itself
+
+- `Config` has the new fields `tailnet` and `program`, in `tailscale` and in `ts_control`. Add
+  `..Default::default()` where you build one with all its fields.
+- A program that sets `auto_update_apply` must also set `ProgramInfo::can_update` in `Config::program`, or
+  control no longer hears that the node allows updates. Set it only if your program can update itself.
+- A daemon that is not an embedding program sets `ProgramInfo::package` to an empty string, or to the kind
+  of its package. It says in `ProgramInfo::state_encrypted` whether it keeps the state encrypted.
+- `HostInfoData` has the new fields `desktop`, `device_model` and `go_arch_var`. Its `machine` is empty on
+  Windows, and `distro` can name a system such as `synology` or, on Windows, `Server`.
+- `tsnet::Server` has the new field `tailnet`, and `tsnet::Error` the new variants `WrongTailnet` and
+  `UnknownTailnet`. If your own `StateStore` encrypts what it writes, implement `is_encrypted`.
+
 ### Packet filters
 
 - A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
