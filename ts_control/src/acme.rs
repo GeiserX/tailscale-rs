@@ -89,6 +89,14 @@ const MAX_REQUEST_TRIES: u32 = 6;
 /// (`tempfork/acme/http.go:68-90`).
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 
+/// Longest wait that a rate limit may ask for and still be waited out inside one order. After a
+/// longer one the caller gets [`CertError::RateLimited`] and can decide.
+const MAX_RATE_LIMIT_WAIT: Duration = MAX_RETRY_BACKOFF;
+
+/// Longest `Retry-After` of a rate limit that is taken as given (7 days, the longest period over
+/// which Let's Encrypt counts). It bounds how long one wrong value can stop a domain.
+const MAX_RATE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Per-request timeout for a single ACME HTTP round-trip (connect + send + read response).
 ///
 /// Mirrors `set_dns`'s `SET_DNS_TIMEOUT`: each individual call to Let's Encrypt is bounded so a
@@ -310,19 +318,32 @@ impl Parts {
             .is_some_and(|(_, last)| last.eq_ignore_ascii_case(kind))
     }
 
+    /// Whether the CA refused the request because of a rate limit: status 429, or the problem type
+    /// alone, which is what Go `RateLimit` looks at (`tempfork/acme/types.go:191-206`).
+    fn is_rate_limit(&self) -> bool {
+        self.status == StatusCode::TOO_MANY_REQUESTS || self.is_problem("rateLimited")
+    }
+
+    /// The wait that the `Retry-After` header asks for, if there is a usable one.
+    fn retry_after(&self) -> Option<Duration> {
+        self.header("retry-after").as_deref().and_then(retry_after)
+    }
+
     /// How long to wait before the request that got this answer is sent again, or `None` if another
-    /// try cannot help or `tries` were enough.
+    /// try cannot help, `tries` were enough, or a rate limit lasts longer than
+    /// [`MAX_RATE_LIMIT_WAIT`].
     ///
     /// Go `Client.post` and `isRetriable` (`tempfork/acme/http.go:172-204`, `:321-323`): a used or
     /// unknown nonce, a server error and a rate limit are worth another try.
     fn retry_delay(&self, tries: u32) -> Option<Duration> {
-        let retriable = self.is_problem("badNonce")
-            || self.status.is_server_error()
-            || self.status == StatusCode::TOO_MANY_REQUESTS;
-        if !retriable || tries >= MAX_REQUEST_TRIES {
+        let retriable =
+            self.is_problem("badNonce") || self.status.is_server_error() || self.is_rate_limit();
+        let named = self.retry_after();
+        let too_long = self.is_rate_limit() && named > Some(MAX_RATE_LIMIT_WAIT);
+        if !retriable || too_long || tries >= MAX_REQUEST_TRIES {
             return None;
         }
-        let wait = match self.header("retry-after").as_deref().and_then(retry_after) {
+        let wait = match named {
             Some(wait) => wait.min(MAX_RETRY_AFTER),
             None => Duration::from_secs(1 << (tries - 1).min(30)).min(MAX_RETRY_BACKOFF),
         };
@@ -804,15 +825,20 @@ fn retry_after(value: &str) -> Option<Duration> {
         .ok()
 }
 
-/// Wrap a non-2xx response's status + truncated body preview in [`CertError::Acme`].
+/// Wrap a non-2xx response's status + truncated body preview in [`CertError::Acme`], or in
+/// [`CertError::RateLimited`] if the CA refused the request because of a rate limit.
 fn status_err(what: &str, parts: &Parts) -> CertError {
     let mut preview = parts.body.to_vec();
     preview.truncate(512);
     let preview = String::from_utf8_lossy(&preview);
-    CertError::Acme(format!(
-        "{what} returned status {}: {preview}",
-        parts.status
-    ))
+    let detail = format!("{what} returned status {}: {preview}", parts.status);
+    if parts.is_rate_limit() {
+        return CertError::RateLimited {
+            retry_after: parts.retry_after().map(|wait| wait.min(MAX_RATE_LIMIT)),
+            detail,
+        };
+    }
+    CertError::Acme(detail)
 }
 
 #[cfg(all(test, feature = "acme"))]
@@ -1805,6 +1831,11 @@ mod tests {
         assert_eq!(secs(&named, 1), Some(30));
         let huge = parts(StatusCode::BAD_GATEWAY, Some("18446744073709551615"), "");
         assert_eq!(secs(&huge, 1), Some(MAX_RETRY_AFTER.as_secs()));
+        // A rate limit is waited out only if it is short.
+        let limit = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(secs(&parts(limit, Some("10"), ""), 1), Some(10));
+        assert_eq!(secs(&parts(limit, Some("11"), ""), 1), None);
+        assert_eq!(secs(&parts(limit, None, ""), 1), Some(1));
 
         let nonce = r#"{"type":"urn:acme:error:badnonce"}"#;
         assert_eq!(
@@ -1824,5 +1855,93 @@ mod tests {
         assert_eq!(retry_after("soon"), None);
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         assert!(retry_after("Fri, 01 Jan 2286 00:00:00 GMT") > Some(year));
+    }
+
+    /// A rate limit that lasts longer than an order can wait ends the order at once, with the time
+    /// that the CA named. The cache keeps it: the other callers ask the CA nothing.
+    #[tokio::test]
+    async fn a_long_rate_limit_reaches_every_caller_and_the_ca_only_once() {
+        struct Issuer(FakeCa);
+        impl crate::CertIssuer for Issuer {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<
+                Box<
+                    dyn core::future::Future<Output = Result<crate::CertBundle, CertError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let domain = domain.to_owned();
+                Box::pin(async move { Ok(self.0.issue(&domain).await?.into()) })
+            }
+        }
+
+        let (status, _, body) = problem("429 Too Many Requests", "rateLimited");
+        let limit = (status, "Retry-After: 60\r\n".to_owned(), body);
+        let issuer = Issuer(
+            FakeCa::start(CaState {
+                scripted: vec![("/new-order", limit)],
+                ..CaState::default()
+            })
+            .await,
+        );
+        let cache = crate::CertCache::new();
+        let calls = (0..10).map(|_| cache.get_or_issue("node.tailnet.ts.net", None, &issuer));
+        for result in futures_util::future::join_all(calls).await {
+            match result {
+                Err(CertError::RateLimited {
+                    retry_after: Some(wait),
+                    detail,
+                }) => {
+                    assert!((50..=60).contains(&wait.as_secs()), "{wait:?}");
+                    assert!(detail.contains("newOrder"), "{detail}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(issuer.0.requests("/new-order"), 1);
+    }
+
+    /// What counts as a rate limit, and what the error says about it.
+    #[test]
+    fn status_err_reports_rate_limits() {
+        let err = |status, retry_after: Option<&'static str>, body: &'static str| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = retry_after {
+                headers.insert(
+                    ts_http_util::HeaderName::from_static("retry-after"),
+                    ts_http_util::HeaderValue::from_static(v),
+                );
+            }
+            let body = bytes::Bytes::from_static(body.as_bytes());
+            match status_err(
+                "newOrder",
+                &Parts {
+                    status,
+                    headers,
+                    body,
+                },
+            ) {
+                CertError::RateLimited { retry_after, .. } => Some(retry_after),
+                _ => None,
+            }
+        };
+        let limited = r#"{"type":"urn:ietf:params:acme:error:rateLimited"}"#;
+        let secs = |s| Some(Some(Duration::from_secs(s)));
+        assert_eq!(err(StatusCode::TOO_MANY_REQUESTS, Some("90"), ""), secs(90));
+        assert_eq!(
+            err(StatusCode::TOO_MANY_REQUESTS, None, limited),
+            Some(None)
+        );
+        // Let's Encrypt also answers 503 with this type when it is busy.
+        let busy = StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(err(busy, Some("120"), limited), secs(120));
+        assert_eq!(err(busy, Some("120"), ""), None);
+        assert_eq!(
+            err(StatusCode::TOO_MANY_REQUESTS, Some("99999999999999"), ""),
+            secs(MAX_RATE_LIMIT.as_secs())
+        );
     }
 }

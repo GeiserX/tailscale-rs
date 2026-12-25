@@ -35,6 +35,15 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 
 - A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
 
+### Certificates
+
+- `CertError` has the new variant `RateLimited`. Add an arm for it where you match all variants.
+  `Device::cert_pair`, `Device::get_certificate` and `Device::listen_tls` return it when the CA limits
+  how much it issues. Before, this was `CertError::Acme` with the answer of the CA as text.
+- `retry_after` says how long to wait. A new call before that time asks the CA nothing and returns the
+  same error, with the time that is left. If you answer HTTP requests, send status 429 with
+  `Retry-After`, as Go's LocalAPI does.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
