@@ -1031,3 +1031,22 @@ async fn the_kept_dial_routes_follow_every_input() {
         }
     }
 }
+
+/// No query uses a DNS-over-HTTPS connection of the network that the host has left.
+#[tokio::test]
+async fn a_link_change_ends_the_kept_doh_connections() {
+    let rig = Rig::new(None, vec![]);
+    let (_filter_tx, filter_rx) = watch::channel(None);
+    let (_grants_tx, grants_rx) = watch::channel(Default::default());
+    let (mut stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+    let channel = netstack::HasChannel::command_channel(&stack);
+    let stack = tokio::spawn(async move { stack.run_tokio().await });
+    let args = (rig.env.clone(), channel, filter_rx, grants_rx, None);
+    let actor = <MagicDnsActor as kameo::actor::Spawn>::spawn(args);
+    let view = actor.ask(GetView).await.unwrap();
+    let told = view.doh_connections.until_network_changed();
+    let change = async { rig.env.publish(crate::MajorLinkChange).await.unwrap() };
+    let both = async { tokio::join!(told, change) };
+    timeout(Duration::from_secs(5), both).await.unwrap();
+    stack.abort();
+}

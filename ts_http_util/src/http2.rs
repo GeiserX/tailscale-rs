@@ -3,6 +3,7 @@
 use std::{
     fmt::{Debug, Formatter},
     sync::Arc,
+    time::Duration,
 };
 
 use http::{Request, Response};
@@ -59,6 +60,48 @@ where
     }
 }
 
+impl<B> Http2<B> {
+    /// Whether the connection takes no more requests: it is closed, or the server sent a GOAWAY.
+    /// `false` promises nothing, because either can be on its way.
+    pub async fn is_closed(&self) -> bool {
+        self.inner.client.lock().await.is_closed()
+    }
+}
+
+/// How a connection finds out that the server is gone, and how much the server can send.
+///
+/// Start from the [default](Self::default), which is what [`connect`] uses.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Settings {
+    /// Send a PING when nothing has arrived for this long.
+    pub keep_alive_interval: Duration,
+    /// Close the connection when the answer to a PING takes longer than this.
+    pub keep_alive_timeout: Duration,
+    /// Send PINGs also while no request is under way.
+    pub keep_alive_while_idle: bool,
+    /// How many bytes of one response can wait here unread. `None` is the default of `hyper`.
+    pub stream_window: Option<u32>,
+    /// The same for all responses together.
+    pub connection_window: Option<u32>,
+    /// The longest header block of a response, counted as in RFC 9113 section 6.5.2. A longer one
+    /// fails the request.
+    pub max_header_list_size: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            keep_alive_interval: Duration::from_secs(60),
+            keep_alive_timeout: Duration::from_secs(20),
+            keep_alive_while_idle: true,
+            stream_window: None,
+            connection_window: None,
+            max_header_list_size: 16 * 1024,
+        }
+    }
+}
+
 /// Establish a connection to an HTTP/2 server over an existing connection.
 pub async fn connect<B>(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -84,11 +127,27 @@ where
     // each issues one RPC and drops the connection within milliseconds — far inside the 60s
     // interval — so no idle PING is ever emitted on them. PING is a connection-level frame an
     // RFC-9113 §6.7 server MUST answer and never carries a stream id, so it cannot RST a request.
+    connect_with(io, Settings::default()).await
+}
+
+/// Like [`connect`], with `settings`.
+pub async fn connect_with<B>(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    settings: Settings,
+) -> Result<Http2<B>, Error>
+where
+    B: Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: core::error::Error + Send + Sync + 'static,
+{
     let (client, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
-        .keep_alive_interval(core::time::Duration::from_secs(60))
-        .keep_alive_timeout(core::time::Duration::from_secs(20))
-        .keep_alive_while_idle(true)
+        .keep_alive_interval(settings.keep_alive_interval)
+        .keep_alive_timeout(settings.keep_alive_timeout)
+        .keep_alive_while_idle(settings.keep_alive_while_idle)
+        .initial_stream_window_size(settings.stream_window)
+        .initial_connection_window_size(settings.connection_window)
+        .max_header_list_size(settings.max_header_list_size)
         .handshake(WithHyperIo::new(io))
         .await
         .inspect_err(|e| {

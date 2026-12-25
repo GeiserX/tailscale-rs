@@ -28,8 +28,13 @@
 //!     the first IP of each family, plus [`WELL_KNOWN_HOST_BACKUP_DELAY`] (200 ms -> 700 ms) for
 //!     subsequent IPs of the same provider and family.
 //!   - Non-upgraded UDP resolvers and explicit DoH/HTTP resolvers start immediately (`0 ms`).
+//!   - The answer of such a fallback did not travel encrypted, so it is logged as a warning.
 //!   - Multiple dial addresses for one DoH upstream race with Go's happy-eyeballs
 //!     [`USER_DIAL_FALLBACK_DELAY`] (300 ms, `tsdial.go:679`).
+//! - **HTTP version**: the TLS handshake offers HTTP/2 and HTTP/1.1, and the server chooses. Quad9 and
+//!   CIRA only answer over HTTP/2. Its connections are kept for the next query ([`connections`]).
+
+mod connections;
 
 use std::{
     collections::HashMap,
@@ -53,6 +58,8 @@ use ts_tls_util::ServerName;
 use ts_transport::PeerId;
 use url::{Host, Url};
 
+pub(crate) use self::connections::Connections;
+use self::connections::Failed;
 use crate::{
     magic_dns::{
         ClientTransport, DnsView, RecursivePlan, cap_doh_response, forward_query, is_soft_error,
@@ -93,6 +100,9 @@ pub(crate) const DOH_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum DNS wire message size (RFC 1035 / RFC 8484). Caps response buffering to bound memory.
 const MAX_DOH_RESPONSE: usize = 65_535;
+/// The number of TLS 1.3 in a handshake (RFC 8446 section 4.2.1).
+const TLS13: u16 = 0x0304;
+
 /// Maximum HTTP response header block size accepted from a DoH upstream.
 const MAX_DOH_HEADER_BYTES: usize = 16 * 1024;
 
@@ -1072,6 +1082,15 @@ pub(crate) async fn forward_scheduled(
                         Err(EncryptedAttemptError::Servfail(resp))
                     }
                 } else {
+                    if let Some((doh, _)) = doh_endpoint_from_ip(addr.ip())
+                        && plan.view().doh_connections.report_plain_dns(&doh)
+                    {
+                        tracing::warn!(
+                            server = %addr,
+                            "DNS over HTTPS of this provider gave no answer in time; its plain DNS \
+                             answered, without encryption"
+                        );
+                    }
                     Ok((resp, *addr))
                 }
             }
@@ -1213,16 +1232,11 @@ fn interleave_happy_eyeballs(addrs: &[DialTarget]) -> Vec<DialTarget> {
     out
 }
 
-enum ConnectedStream {
-    Overlay(Box<dyn OverlayStream>),
-    Host(tokio::net::TcpStream),
-}
-
 async fn dial_one_tcp(
     channel: Option<&OverlayDialer>,
     attempt: Attempt<'_>,
     plan: &LivePlan,
-) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
+) -> Result<(Box<dyn OverlayStream>, DialTarget), EncryptedAttemptError> {
     plan.run(attempt, connect_one_tcp(channel, attempt.to))
         .await
         .unwrap_or(Err(EncryptedAttemptError::Other))
@@ -1231,7 +1245,7 @@ async fn dial_one_tcp(
 async fn connect_one_tcp(
     channel: Option<&OverlayDialer>,
     target: DialTarget,
-) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
+) -> Result<(Box<dyn OverlayStream>, DialTarget), EncryptedAttemptError> {
     match target.transport {
         DialTransport::Overlay => {
             let channel = channel.ok_or(EncryptedAttemptError::Other)?;
@@ -1239,13 +1253,13 @@ async fn connect_one_tcp(
                 .tcp_connect(target.addr)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
-            Ok((ConnectedStream::Overlay(tcp), target.addr))
+            Ok((tcp, target))
         }
         DialTransport::Host => {
             let tcp = ts_netns::connect_tcp(target.addr)
                 .await
                 .map_err(|_| EncryptedAttemptError::Other)?;
-            Ok((ConnectedStream::Host(tcp), target.addr))
+            Ok((Box::new(tcp), target))
         }
     }
 }
@@ -1257,7 +1271,7 @@ async fn race_dial_tcp(
     channel: Option<&OverlayDialer>,
     up: &EncryptedUpstream,
     plan: &LivePlan,
-) -> Result<(ConnectedStream, SocketAddr), EncryptedAttemptError> {
+) -> Result<(Box<dyn OverlayStream>, DialTarget), EncryptedAttemptError> {
     let ordered = interleave_happy_eyeballs(&up.dial_addrs);
     let dial = |to| dial_one_tcp(channel, up.attempt(to), plan);
     if ordered.is_empty() {
@@ -1325,21 +1339,15 @@ async fn ask_encrypted_upstream_with(
     plan: &LivePlan,
 ) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
     let round_trip = async {
-        let (stream, addr) = race_dial_tcp(channel, up, plan).await?;
-        let transport = match &stream {
-            ConnectedStream::Overlay(_) => DialTransport::Overlay,
-            ConnectedStream::Host(_) => DialTransport::Host,
-        };
-        let exchange = async {
-            match stream {
-                ConnectedStream::Overlay(tcp) => doh_over_stream(tcp, up, query).await,
-                ConnectedStream::Host(tcp) => doh_over_stream(tcp, up, query).await,
+        match up.scheme {
+            EncryptedScheme::Https => ask_over_tls(channel, up, query, plan).await,
+            EncryptedScheme::Http => {
+                let (mut stream, target) = race_dial_tcp(channel, up, plan).await?;
+                let exchange = exchange_http_doh(&mut stream, up, query);
+                let body = run_attempt(plan, up, target, exchange).await?;
+                Ok((body, target.addr))
             }
-        };
-        let target = DialTarget { addr, transport };
-        let body = (plan.run(up.attempt(target), exchange).await)
-            .unwrap_or(Err(EncryptedAttemptError::Other))?;
-        Ok::<_, EncryptedAttemptError>((body, addr))
+        }
     };
 
     match timeout(DOH_QUERY_TIMEOUT, round_trip).await {
@@ -1367,38 +1375,138 @@ async fn ask_encrypted_upstream_with(
     }
 }
 
-async fn doh_over_stream<Io>(
-    mut stream: Io,
+/// [`LivePlan::run`] for one connection of `up`. A plan that ended is a failure.
+async fn run_attempt<T>(
+    plan: &LivePlan,
+    up: &EncryptedUpstream,
+    to: DialTarget,
+    work: impl Future<Output = Result<T, EncryptedAttemptError>>,
+) -> Result<T, EncryptedAttemptError> {
+    (plan.run(up.attempt(to), work).await).unwrap_or(Err(EncryptedAttemptError::Other))
+}
+
+/// Ask an `https://` server, over its kept HTTP/2 connection if there is one.
+///
+/// A kept connection can be dead, or end with a GOAWAY just now, and the host can move to another
+/// network. The query then goes out once more, on another connection. A DNS query changes nothing on
+/// the server, so this is safe although it is a POST. A new connection that fails is not tried again.
+async fn ask_over_tls(
+    channel: Option<&OverlayDialer>,
+    up: &EncryptedUpstream,
+    query: &[u8],
+    plan: &LivePlan,
+) -> Result<(Vec<u8>, SocketAddr), EncryptedAttemptError> {
+    let connections = &plan.view().doh_connections;
+    for _ in 0..2 {
+        let server = connections.server(plan.view(), up);
+        let answer = tokio::select! {
+            biased;
+            () = server.left() => Err(Failed::Lost),
+            answer = ask_server(channel, up, query, plan, &server) => answer,
+        };
+        match answer {
+            Ok(answer) => return Ok(answer),
+            Err(Failed::Answered(error)) => return Err(error),
+            Err(Failed::Lost) => {
+                tracing::debug!(url = %up.url, "the doh connection is gone");
+            }
+        }
+    }
+    Err(EncryptedAttemptError::Other)
+}
+
+/// One try of [`ask_over_tls`]. Whichever comes first: a connection that another query opened, or one
+/// of its own.
+async fn ask_server(
+    channel: Option<&OverlayDialer>,
+    up: &EncryptedUpstream,
+    query: &[u8],
+    plan: &LivePlan,
+    server: &Arc<connections::Server>,
+) -> Result<(Vec<u8>, SocketAddr), Failed> {
+    let open = async {
+        let _turn = server.turn().await;
+        // The query before may have left one with the turn.
+        if let Some(kept) = server.kept().await {
+            return Ok(Ok((kept, false)));
+        }
+        let (stream, to) = race_dial_tcp(channel, up, plan).await?;
+        let start = async {
+            let tls = connect_doh_tls(stream, up).await?;
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Ok(Err(tls));
+            }
+            let client = connections::open(tls).await;
+            client.map(Ok).map_err(|_| EncryptedAttemptError::Other)
+        };
+        match run_attempt(plan, up, to, start).await? {
+            Ok(client) => Ok(Ok(server.keep(client, to).await)),
+            Err(tls) => {
+                server.set_http1();
+                Ok(Err((tls, to)))
+            }
+        }
+    };
+    let opened = tokio::select! {
+        biased;
+        kept = server.wait_kept() => Ok((kept, false)),
+        opened = open => opened.map_err(Failed::Answered)?,
+    };
+    let (connection, is_new) = match opened {
+        Ok(connection) => connection,
+        Err((mut tls, to)) => {
+            let exchange = exchange_http_doh(&mut tls, up, query);
+            let body = run_attempt(plan, up, to, exchange).await;
+            return Ok((body.map_err(Failed::Answered)?, to.addr));
+        }
+    };
+    let exchange = async { Ok(connection.exchange(up, query).await) };
+    match run_attempt(plan, up, connection.to, exchange).await {
+        Ok(Ok(body)) => Ok((body, connection.to.addr)),
+        Ok(Err(Failed::Lost)) => {
+            server.discard(&connection);
+            Err(match is_new {
+                true => Failed::Answered(EncryptedAttemptError::Other),
+                false => Failed::Lost,
+            })
+        }
+        Ok(Err(answered)) => Err(answered),
+        Err(error) => Err(Failed::Answered(error)),
+    }
+}
+
+/// The TLS handshake with the server of `up`, which chooses the HTTP version.
+async fn connect_doh_tls(
+    stream: Box<dyn OverlayStream>,
+    up: &EncryptedUpstream,
+) -> Result<ts_tls_util::TlsStream<Box<dyn OverlayStream>>, EncryptedAttemptError> {
+    let name = ServerName::try_from(up.tls_host.as_str());
+    let name = name.map_err(|_| EncryptedAttemptError::Other)?;
+    let versions = [b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls = ts_tls_util::connect_alpn(name, stream, versions).await;
+    let tls = tls.map_err(|_| EncryptedAttemptError::Other)?;
+    // Go offers nothing older (`forwarder.go:616-620`). A server that has TLS 1.3 chooses it, so an
+    // older version here means that it has not.
+    if tls.get_ref().1.protocol_version().map(u16::from) != Some(TLS13) {
+        tracing::debug!(url = %up.url, "a doh server without TLS 1.3 is not asked");
+        return Err(EncryptedAttemptError::Other);
+    }
+    Ok(tls)
+}
+
+async fn exchange_http_doh<Io>(
+    io: &mut Io,
     up: &EncryptedUpstream,
     query: &[u8],
 ) -> Result<Vec<u8>, EncryptedAttemptError>
 where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
-    match up.scheme {
-        EncryptedScheme::Https => {
-            let server_name = ServerName::try_from(up.tls_host.as_str())
-                .map_err(|_| EncryptedAttemptError::Other)?;
-            let mut tls = ts_tls_util::connect(server_name, stream)
-                .await
-                .map_err(|_| EncryptedAttemptError::Other)?;
-            exchange_http_doh(&mut tls, &up.host_header, &up.path_and_query, query).await
-        }
-        EncryptedScheme::Http => {
-            exchange_http_doh(&mut stream, &up.host_header, &up.path_and_query, query).await
-        }
-    }
-}
-
-async fn exchange_http_doh<Io>(
-    io: &mut Io,
-    host_header: &str,
-    path_and_query: &str,
-    query: &[u8],
-) -> Result<Vec<u8>, EncryptedAttemptError>
-where
-    Io: AsyncRead + AsyncWrite + Unpin,
-{
+    let EncryptedUpstream {
+        host_header,
+        path_and_query,
+        ..
+    } = up;
     let request = format!(
         "POST {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -1517,9 +1625,20 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-/// Validate an HTTP/1.1 DoH response head (Go `forwarder.go:658-671`).
+/// Validate the status and `Content-Type` of a DoH response (Go `forwarder.go:658-671`).
 /// - Status 200 required; 5xx maps to [`EncryptedAttemptError::ServerFailure`].
 /// - `Content-Type` must equal `application/dns-message`.
+fn check_doh_status(code: u16, content_type: Option<&str>) -> Result<(), EncryptedAttemptError> {
+    if (500..600).contains(&code) {
+        return Err(EncryptedAttemptError::ServerFailure);
+    }
+    if code != 200 || content_type.map(str::trim) != Some(DOH_MEDIA_TYPE) {
+        return Err(EncryptedAttemptError::Other);
+    }
+    Ok(())
+}
+
+/// Validate an HTTP/1.1 DoH response head ([`check_doh_status`]) and find where its body ends.
 fn parse_doh_response_head(head: &[u8]) -> Result<BodyFraming, EncryptedAttemptError> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
@@ -1529,23 +1648,12 @@ fn parse_doh_response_head(head: &[u8]) -> Result<BodyFraming, EncryptedAttemptE
     }
 
     let code = resp.code.ok_or(EncryptedAttemptError::Other)?;
-    if code != 200 {
-        return if (500..600).contains(&code) {
-            Err(EncryptedAttemptError::ServerFailure)
-        } else {
-            Err(EncryptedAttemptError::Other)
-        };
-    }
-
     let content_type = resp
         .headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-        .and_then(|h| std::str::from_utf8(h.value).ok())
-        .map(str::trim);
-    if content_type != Some(DOH_MEDIA_TYPE) {
-        return Err(EncryptedAttemptError::Other);
-    }
+        .and_then(|h| std::str::from_utf8(h.value).ok());
+    check_doh_status(code, content_type)?;
 
     let is_chunked = resp.headers.iter().any(|h| {
         h.name.eq_ignore_ascii_case("transfer-encoding")
@@ -1622,6 +1730,8 @@ fn decode_chunked(data: &[u8]) -> ChunkDecode {
 
 #[cfg(test)]
 mod tests {
+    mod over_tls;
+
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1652,7 +1762,13 @@ mod tests {
         tailnet_route(view, ip).is_some()
     }
 
-    fn peer(id: u8, stable: &str, ip4: &str, routes: &[&str], expired: bool) -> ts_control::Node {
+    pub(super) fn peer(
+        id: u8,
+        stable: &str,
+        ip4: &str,
+        routes: &[&str],
+        expired: bool,
+    ) -> ts_control::Node {
         let v4: ipnet::Ipv4Net = format!("{ip4}/32").parse().unwrap();
         let v6: ipnet::Ipv6Net = format!("fd7a::{id}/128").parse().unwrap();
         let routes = routes.iter().map(|route| route.parse().unwrap());
@@ -2581,6 +2697,8 @@ mod tests {
     async fn http_doh_exchange_handles_content_length_and_chunked_bodies() {
         let query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let body = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let google = doh_resolver("https://dns.google/dns-query", Vec::new());
+        let up = resolve_encrypted_upstream(None, &google).unwrap();
 
         let (mut client, mut server) = tokio::io::duplex(4096);
         let body_clone = body.clone();
@@ -2597,9 +2715,7 @@ mod tests {
             server.write_all(hdr.as_bytes()).await.unwrap();
             server.write_all(&body_clone).await.unwrap();
         });
-        let got = exchange_http_doh(&mut client, "dns.google", "/dns-query", &query)
-            .await
-            .unwrap();
+        let got = exchange_http_doh(&mut client, &up, &query).await.unwrap();
         srv.await.unwrap();
         assert_eq!(got, body);
 
@@ -2615,9 +2731,7 @@ mod tests {
             server.write_all(&body_clone).await.unwrap();
             server.write_all(b"\r\n0\r\n\r\n").await.unwrap();
         });
-        let got = exchange_http_doh(&mut client, "dns.google", "/dns-query", &query)
-            .await
-            .unwrap();
+        let got = exchange_http_doh(&mut client, &up, &query).await.unwrap();
         srv.await.unwrap();
         assert_eq!(got, body);
     }

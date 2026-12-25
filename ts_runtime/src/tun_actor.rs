@@ -3004,6 +3004,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
     type Reply = ();
 
     async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
+        self.dns_view.borrow().doh_connections.network_changed();
         // A new network can bring new LAN subnets. While an exit node is configured, re-scan and
         // re-apply routes on every major link change — both when LAN access is on (to move the
         // local exception to the new LAN, Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`) and when
@@ -8308,6 +8309,19 @@ pub(crate) mod tests {
             assert_eq!(log.lock().unwrap().route_calls.len(), 2);
             assert_eq!(registered(&log), magic_dns());
             assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+        }
+
+        /// And it ends the DNS-over-HTTPS connections of the network that the host has left.
+        #[tokio::test]
+        async fn a_link_change_ends_the_kept_doh_connections() {
+            let (actor, _log, _keep) = start_with_dns(false).await;
+            let view = actor.ask(crate::tun_actor::DnsViewForTest).await.unwrap();
+            let told = view.doh_connections.until_network_changed();
+            let change = async { actor.ask(MajorLinkChange).await.unwrap() };
+            let both = async { tokio::join!(told, change) };
+            tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .unwrap();
         }
 
         /// What the fixture node, which has an IPv6 address, registers with the OS.

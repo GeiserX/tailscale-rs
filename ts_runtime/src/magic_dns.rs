@@ -259,6 +259,8 @@ pub(crate) struct DnsView {
     /// The tailnet routes of this view ([`dial_routes`](crate::dns_forward_encrypted::dial_routes)),
     /// kept so that a query does not walk all peers.
     pub(crate) dial_routes: Option<Arc<[crate::dns_forward_encrypted::DialRoute]>>,
+    /// The open connections to DNS-over-HTTPS servers. All views of one actor share them.
+    pub(crate) doh_connections: crate::dns_forward_encrypted::Connections,
 }
 
 impl DnsView {
@@ -2795,6 +2797,7 @@ impl kameo::Actor for MagicDnsActor {
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<MapInstalled>(&slf).await?;
+        env.subscribe::<crate::MajorLinkChange>(&slf).await?;
 
         let (view_tx, view_rx) = watch::channel(Arc::new(DnsView::new(&env, false)));
 
@@ -3028,6 +3031,14 @@ impl Message<MapInstalled> for MagicDnsActor {
 
     async fn handle(&mut self, map: MapInstalled, _ctx: &mut Context<Self, Self::Reply>) {
         self.update_view(Some(&map.0), None);
+    }
+}
+
+impl Message<crate::MajorLinkChange> for MagicDnsActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _: crate::MajorLinkChange, _ctx: &mut Context<Self, Self::Reply>) {
+        self.view_tx.borrow().doh_connections.network_changed();
     }
 }
 
