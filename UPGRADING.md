@@ -3,6 +3,19 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+### Network stack handles
+
+- `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
+  `Request::handle`, in the responses `Connected`, `Accepted`, `Bound` and `Opened`, and in the `handle`
+  argument of `request`, `request_blocking`, `request_nonblocking` and the methods of `HasChannel`. Take
+  it from the response that opened the socket and send it back with each command. Change the type where
+  you store it. You cannot make one from a `SocketHandle`.
+- A command for a socket that the stack has freed now always gets `Error::missing_socket()`, or `Ok` for
+  the `Close` of a UDP or raw socket. Before, it could reach a later socket.
+- If you use `TcpStream`, `UdpSocket`, `RawSocket` or `TcpListener`, you have nothing to change.
+
 ## 0.70.0
 
 ### Setting an exit node

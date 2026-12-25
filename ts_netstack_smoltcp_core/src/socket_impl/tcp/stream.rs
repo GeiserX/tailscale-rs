@@ -87,7 +87,7 @@ impl Netstack {
         // A dial that waits for the first address has no socket yet.
         if !self.addressed {
             self.blocked_commands
-                .retain(|(req, _)| req.handle.is_some() || !req.resp.is_disconnected());
+                .retain(|req| req.handle.is_some() || !req.resp.is_disconnected());
         }
     }
 
@@ -350,9 +350,9 @@ impl Netstack {
     ///
     /// A reaped handle is freed via [`Netstack::remove_socket`], so its generation is cleared in
     /// `socket_registry`; any blocked command still referencing it is dropped on replay by the
-    /// generation guard (iter65, ABA fix). A consumer's *next* first-touch command against the
-    /// reaped handle returns `missing_socket` rather than panicking — the four direct handlers in
-    /// [`Netstack::process_tcp_stream`] route through `get_socket_mut!` for exactly this.
+    /// generation guard (iter65, ABA fix). The consumer still holds its [`SocketId`](crate::SocketId),
+    /// and another connection can get the slot. So [`Netstack::execute_cmd`] compares the generation
+    /// too, and every later command of that consumer gets `missing_socket`.
     ///
     /// The predicate is deliberately conservative — only reap a socket that is ALL of:
     /// - a TCP socket (kind checked in the heterogeneous registry),
@@ -419,7 +419,7 @@ impl Netstack {
                 self.connecting_tcp_sockets.remove(&handle);
                 tracing::trace!("connection succeeded");
                 TcpStreamResponse::Connected {
-                    handle,
+                    handle: self.socket_id(handle),
                     local: SocketAddr::new(local.addr.into(), local.port),
                 }
                 .into()
@@ -635,9 +635,9 @@ mod connect_tests {
                 .blocked_commands
                 .front()
                 .expect("connect blocks until the peer answers")
-                .0
                 .handle
-                .expect("connect opened a socket");
+                .expect("connect opened a socket")
+                .slot;
             let (net, phy) = Pipe::unbounded();
             let mut dev = PipeDev {
                 pipe: net,
@@ -687,7 +687,7 @@ mod connect_tests {
 
         match c.reply.try_recv() {
             Ok(Response::TcpStream(TcpStreamResponse::Connected { handle, local })) => {
-                assert_eq!(handle, c.handle);
+                assert_eq!(handle.slot, c.handle);
                 assert_eq!(local, SocketAddr::from((LOCAL, c.port)));
             }
             other => panic!("connect must complete, got {other:?}"),
@@ -1008,7 +1008,7 @@ mod reap_tests {
         ) {
             Response::TcpListen(crate::command::tcp::listen::Response::Accepted {
                 handle, ..
-            }) => handle,
+            }) => handle.slot,
             other => panic!("expected Accepted after handshake, got {other:?}"),
         };
 
@@ -1198,7 +1198,7 @@ mod reap_tests {
             },
             None,
         ) {
-            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle,
+            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle.slot,
             other => panic!("expected Bound, got {other:?}"),
         };
         // The `Bound` response already proves this slot holds a UDP socket; the reap's downcast to
@@ -1236,7 +1236,7 @@ mod reap_tests {
             },
             None,
         ) {
-            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle,
+            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle.slot,
             other => panic!("expected Bound, got {other:?}"),
         };
         assert_eq!(udp_handle, accepted, "the freed TCP slot must be reused");
@@ -1319,6 +1319,126 @@ mod reap_tests {
             missing(&recv),
             "stale UDP Recv on a recycled-into-TCP slot must be missing_socket, got {recv:?}"
         );
+    }
+
+    /// A stream can outlive its socket: the sweep frees the slot of a connection that the peer reset.
+    /// The next connection gets that slot, and nothing the old stream does may reach it.
+    #[test]
+    fn a_stream_whose_socket_was_reaped_cannot_reach_the_next_connection() {
+        use crate::tcp::listen;
+
+        const PORT: u16 = 8006;
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        // The slot of the live socket with these ports.
+        let slot = |stack: &Netstack, local: u16, remote: u16| {
+            stack.socket_set.iter().find_map(|(h, s)| {
+                let s = tcp::Socket::downcast(s)?;
+                (s.local_endpoint()?.port == local && s.remote_endpoint()?.port == remote)
+                    .then_some(h)
+            })
+        };
+        macro_rules! run {
+            ($stack:expr, $handle:expr, $command:expr) => {{
+                let (resp, reply) = flume::bounded(1);
+                $stack.process_one_cmd(crate::Request {
+                    handle: $handle,
+                    command: $command.into(),
+                    resp,
+                });
+                reply
+            }};
+        }
+
+        let mut stack = Netstack::new(
+            Config {
+                loopback: true,
+                ..Default::default()
+            },
+            Instant::ZERO,
+        );
+        let mut dev = loopback_dev();
+        let listen = listen::Command::Listen {
+            local_endpoint: addr(PORT),
+        };
+        let Ok(Response::TcpListen(listen::Response::Listening { handle: listener })) =
+            run!(stack, None, listen).try_recv()
+        else {
+            panic!("no listener");
+        };
+        // The dialed and the accepted end of a new connection.
+        macro_rules! open {
+            ($from:expr) => {{
+                let connect = TcpStreamCommand::Connect {
+                    local_endpoint: addr($from),
+                    remote_endpoint: addr(PORT),
+                };
+                let dialed = run!(stack, None, connect);
+                pump(&mut stack, &mut dev);
+                let accept = listen::Command::Accept { handle: listener };
+                let accepted = run!(stack, None, accept);
+                match (dialed.try_recv(), accepted.try_recv()) {
+                    (
+                        Ok(Response::TcpStream(TcpStreamResponse::Connected {
+                            handle: dialed,
+                            ..
+                        })),
+                        Ok(Response::TcpListen(listen::Response::Accepted {
+                            handle: accepted,
+                            ..
+                        })),
+                    ) => (dialed, accepted),
+                    other => panic!("no connection: {other:?}"),
+                }
+            }};
+        }
+
+        let (_, old) = open!(50000);
+        let old_slot = slot(&stack, PORT, 50000).unwrap();
+        let old_peer = slot(&stack, 50000, PORT).unwrap();
+        stack.socket_set.get_mut::<tcp::Socket>(old_peer).abort();
+        pump(&mut stack, &mut dev);
+        stack.poll_device_io(Instant::from_millis(200), &mut dev);
+        assert!(!present(&stack, old_slot), "the sweep takes the socket");
+
+        let (new, new_peer) = open!(50001);
+        assert_eq!(slot(&stack, 50001, PORT), Some(old_slot), "same slot");
+        let buf = Bytes::from_static(b"for new");
+        run!(stack, Some(new_peer), TcpStreamCommand::Send { buf });
+        pump(&mut stack, &mut dev);
+
+        let recv = || TcpStreamCommand::Recv { max_len: None };
+        let buf = Bytes::from_static(b"from old");
+        let replies = [
+            recv(),
+            TcpStreamCommand::RecvCoalesced { max_len: 64 },
+            TcpStreamCommand::Send { buf },
+            TcpStreamCommand::ShutdownWrite,
+            TcpStreamCommand::Close,
+        ]
+        .map(|command| run!(stack, Some(old), command).try_recv());
+        assert!(
+            replies
+                .iter()
+                .all(|r| matches!(r, Ok(Response::Error(e)) if *e == Error::missing_socket())),
+            "{replies:?}"
+        );
+
+        // The new connection still has its data, sent nothing of the old one, and stays open.
+        pump(&mut stack, &mut dev);
+        stack.poll_device_io(Instant::from_millis(400), &mut dev);
+        let buf = Bytes::from_static(b"from new");
+        run!(stack, Some(new), TcpStreamCommand::Send { buf });
+        pump(&mut stack, &mut dev);
+        for (end, expected) in [(new, "for new"), (new_peer, "from new")] {
+            let got = run!(stack, Some(end), recv()).try_recv();
+            assert!(
+                matches!(&got, Ok(Response::TcpStream(TcpStreamResponse::Recv { buf }))
+                    if buf == expected),
+                "{got:?}"
+            );
+        }
+        let state = stack.socket_set.get::<tcp::Socket>(old_slot).state();
+        assert_eq!(state, tcp::State::Established);
     }
 
     /// Test 8 (no-regression sibling) — a plain `Connect` socket left in `SynSent` (never reaches

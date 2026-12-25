@@ -4,7 +4,7 @@ use core::{
 };
 
 use bytes::Bytes;
-use netcore::{DisplayExt, HasChannel, Response, smoltcp::iface::SocketHandle, tcp};
+use netcore::{DisplayExt, HasChannel, Response, SocketId, tcp};
 
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Send + Sync>>;
@@ -12,7 +12,7 @@ type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Se
 /// A TCP stream.
 pub struct TcpStream {
     sender: netcore::Channel,
-    handle: SocketHandle,
+    handle: SocketId,
 
     local: SocketAddr,
     remote: SocketAddr,
@@ -36,7 +36,7 @@ pub struct TcpStream {
 impl TcpStream {
     pub(crate) const fn new(
         sender: netcore::Channel,
-        handle: SocketHandle,
+        handle: SocketId,
         remote: SocketAddr,
         local: SocketAddr,
     ) -> Self {
@@ -478,13 +478,13 @@ impl futures_io::AsyncWrite for TcpStream {
 mod reaped_socket_mapping_tests {
     use core::net::SocketAddr;
 
-    use netcore::{HasChannel, Netstack, smoltcp::iface::SocketHandle, udp};
+    use netcore::{HasChannel, Netstack, SocketId, udp};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::TcpStream;
 
     /// Spawn a real netstack on a background thread that continuously processes commands, and return
-    /// a `TcpStream` wired to a freed `SocketHandle`. The handle comes from a UDP bind that is then
+    /// a `TcpStream` wired to a freed `SocketId`. The handle comes from a UDP bind that is then
     /// closed, so its slot is empty: every TCP command the stream issues for it hits
     /// `get_socket_mut!`'s existence check (which fails) and is answered `missing_socket` — exactly
     /// the post-reap (tsr-9ue) state seen from the consumer's side. The driver thread answers the
@@ -506,7 +506,7 @@ mod reaped_socket_mapping_tests {
         });
 
         // A real handle value from a UDP bind (answered by the driver thread)...
-        let handle: SocketHandle = match chan
+        let handle: SocketId = match chan
             .request_blocking(
                 None,
                 udp::Command::Bind {

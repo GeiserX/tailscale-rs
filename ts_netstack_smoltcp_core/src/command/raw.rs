@@ -6,9 +6,9 @@ use core::{
 };
 
 use bytes::Bytes;
-use smoltcp::{iface::SocketHandle, wire};
+use smoltcp::wire;
 
-use crate::command;
+use crate::{SocketId, command};
 
 /// Commands to control raw IP sockets.
 pub enum Command {
@@ -71,7 +71,7 @@ pub enum Response {
     /// Socket was opened successfully.
     Opened {
         /// The handle of the opened socket.
-        handle: SocketHandle,
+        handle: SocketId,
     },
 
     /// An IP packet was received.

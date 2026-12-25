@@ -6,9 +6,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use smoltcp::iface::SocketHandle;
-
 use crate::{
+    SocketId,
     command::{self, request::ReplyState},
     socket_impl::tcp::ListenerHandle,
 };
@@ -90,7 +89,7 @@ pub enum Response {
         /// address the netstack does not own. A forwarder uses this to know where to dial.
         local: SocketAddr,
         /// Handle of the new TCP connection.
-        handle: SocketHandle,
+        handle: SocketId,
     },
     /// The set of local ports that currently have an explicit listener.
     ///

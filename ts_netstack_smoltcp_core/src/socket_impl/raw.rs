@@ -30,7 +30,10 @@ impl Netstack {
                 );
                 let handle = self.add_socket(sock);
 
-                RawSocketResponse::Opened { handle }.into()
+                RawSocketResponse::Opened {
+                    handle: self.socket_id(handle),
+                }
+                .into()
             }
             RawSocketCommand::Send { buf } => {
                 let sock = get_socket_mut!(self, raw::Socket, handle);
@@ -142,7 +145,7 @@ mod tests {
             },
             None,
         ) {
-            Response::Raw(RawSocketResponse::Opened { handle }) => handle,
+            Response::Raw(RawSocketResponse::Opened { handle }) => handle.slot,
             other => panic!("expected Opened, got {other:?}"),
         };
 
@@ -193,7 +196,7 @@ mod tests {
             },
             None,
         ) {
-            Response::Raw(RawSocketResponse::Opened { handle }) => handle,
+            Response::Raw(RawSocketResponse::Opened { handle }) => handle.slot,
             other => panic!("expected Opened, got {other:?}"),
         };
 
@@ -208,7 +211,7 @@ mod tests {
             },
             None,
         ) {
-            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle,
+            Response::Udp(crate::command::udp::Response::Bound { handle, .. }) => handle.slot,
             other => panic!("expected Bound, got {other:?}"),
         };
         assert_eq!(udp_handle, raw_handle, "the freed raw slot must be reused");

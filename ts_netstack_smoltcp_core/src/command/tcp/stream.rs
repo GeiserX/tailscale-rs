@@ -6,9 +6,8 @@ use core::{
 };
 
 use bytes::Bytes;
-use smoltcp::iface::SocketHandle;
 
-use crate::command;
+use crate::{SocketId, command};
 
 #[doc(hidden)]
 pub use crate::command::request::ReplyState as ConnectState;
@@ -136,7 +135,7 @@ pub enum Response {
     /// Connection opened successfully.
     Connected {
         /// Handle for the newly created socket.
-        handle: SocketHandle,
+        handle: SocketId,
         /// Actual source IP and port selected for the connection.
         local: SocketAddr,
     },

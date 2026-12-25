@@ -131,7 +131,7 @@ mod tests {
 
     fn run(
         stack: &mut Netstack,
-        handle: Option<smoltcp::iface::SocketHandle>,
+        handle: Option<crate::SocketId>,
         command: impl Into<Command>,
     ) -> flume::Receiver<Response> {
         let (resp, reply) = flume::bounded(1);
