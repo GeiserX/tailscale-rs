@@ -85,6 +85,21 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
   update it to treat the 16 bytes as network-order octets.
 
+### SSH server
+
+- `SshPolicy::evaluate`, `evaluate_at_unix` and `evaluate_with_end_at_unix` of `ts_control` take an
+  `SshRequestedUser` in place of the username. Put the username in `name`. Set `may_run_as_itself` to
+  `true` only if the name is a local account that exists and is not the superuser's. If you are not sure,
+  set it to `false`. `Device::authorize_ssh` and the SSH servers look this up themselves.
+- In `SshAccept`, `message` replaces `recording_refusal_message`. It is always the message of the action
+  itself. Read the refusal text of a recording from `reject_session_with_message` in
+  `on_recording_failure`.
+- An `inactivity_timeout` of 10 minutes in the `russh` server config counts as not set, because it is the
+  default of `russh`. For a limit of 10 minutes, set the environment variable `TS_SSH_IDLE_TIMEOUT=10m`.
+- If you have your own `TailnetServer`, keep the sender that `set_login_deadline` gets until the client
+  has logged in, then drop it. If you do not keep it, all open connections of a peer count against the
+  limit for connections that have not logged in.
+
 ## 0.70.0
 
 ### Setting an exit node
