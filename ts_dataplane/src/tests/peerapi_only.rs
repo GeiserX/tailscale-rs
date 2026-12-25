@@ -243,3 +243,39 @@ fn a_syn_in_fragments_does_not_open_the_peerapi() {
     assert!(net.peer_sends(UNLOCKED, fragment(UNLOCKED, 0, false, &syn)));
     assert!(!net.peer_sends(UNLOCKED, fragment(UNLOCKED, 1, false, &[0; 60])));
 }
+
+/// One peer outside tailnet lock sending from more than 4096 addresses is capped at 64 distinct
+/// addresses without making an ordinary peer count as restricted.
+#[test]
+fn one_peer_over_address_limit_does_not_restrict_other_peers() {
+    let (mut net, peerapi) = net_with_peerapi();
+    net.route(&[UNLOCKED, ORDINARY], Some(UNLOCKED));
+
+    let mut admitted = 0usize;
+    for i in 0..4100u32 {
+        let src_ip = IpAddr::V4(std::net::Ipv4Addr::from_bits(0x0a00_0001 + i));
+        let pkt = tcp(SocketAddr::new(src_ip, 4000), peerapi, TCP_SYN);
+        if net.peer_sends(UNLOCKED, pkt) {
+            admitted += 1;
+        }
+    }
+
+    assert_eq!(admitted, 64, "noisy peer must be capped at 64 addresses");
+    assert!(
+        !net.node
+            .peerapi_only_sources
+            .contains(peer_ips(ORDINARY)[0]),
+        "ordinary peer must stay unrestricted when one peer exceeds 4096 addresses"
+    );
+    let ordinary_syn = tcp(
+        SocketAddr::new(peer_ips(ORDINARY)[0], 4001),
+        peerapi,
+        TCP_SYN,
+    );
+    assert!(net.peer_sends(ORDINARY, ordinary_syn));
+    assert!(
+        !net.node
+            .peerapi_only_sources
+            .contains(peer_ips(ORDINARY)[0])
+    );
+}

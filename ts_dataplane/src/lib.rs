@@ -1532,8 +1532,10 @@ fn filter_inbound_from_peer_with_router(
                 && !filter.shields_up()
                 && peerapi_addrs.contains(&dst.ip());
             // Any packet, not only a SYN: this peer can have got the address of an open connection.
+            // If this peer exceeded its address cap (or the interval is full), drop the packet here
+            // so no unrecorded address reaches the PeerAPI and other peers stay unaffected.
             if verdict && let Some(sources) = peerapi_only_sources {
-                sources.add(src.ip());
+                verdict = sources.try_add(peer_id, src.ip());
             }
         }
 
