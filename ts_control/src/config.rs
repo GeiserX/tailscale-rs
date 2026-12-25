@@ -331,8 +331,8 @@ pub struct Config {
     /// peers that terminate on this node — the packet filter drops inbound packets aimed at this
     /// node's own addresses. Replies to connections this node itself initiated, and forwarded
     /// subnet/exit transit, are unaffected (the deny is scoped to self-destined packets; see
-    /// `ts_packetfilter::ShieldsUpFilter`). Transport-only client preference — `ts_control` never
-    /// reads it; the runtime's packet-filter updater consumes it. Defaults to `false`.
+    /// `ts_packetfilter::ShieldsUpFilter`), which the runtime's packet-filter updater does. Control
+    /// learns of it as `Hostinfo.ShieldsUp`. Defaults to `false`.
     #[serde(default)]
     pub block_incoming: bool,
 
@@ -969,6 +969,17 @@ impl Config {
                 .local_api
                 .as_ref()
                 .is_some_and(|local_api| local_api.supports_remote_config())
+    }
+
+    /// Set the part of the Hostinfo that this configuration decides for as long as the client runs
+    /// (Go `applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go`). Registrations, logouts and map
+    /// requests all use it, so they say the same.
+    pub(crate) fn describe_in<'a>(&'a self, host_info: &mut ts_control_serde::HostInfo<'a>) {
+        host_info.shields_up = self.block_incoming;
+        // Go always sets it, so `false` goes out too.
+        host_info.app_connector = Some(self.advertise_app_connector);
+        host_info.allows_update = self.auto_update_apply == Some(true);
+        host_info.remote_config = self.advertises_remote_config();
     }
 
     /// What goes out as `RegisterRequest.Tailnet`: [`tailnet`](Self::tailnet), and nothing for an
@@ -1877,73 +1888,35 @@ mod tests {
         assert!(!cfg.exit_node_allow_lan_access);
     }
 
-    /// End-to-end: `Config` drives `HostInfo.AppConnector` (always explicit `false`) and
-    /// `HostInfo.AllowsUpdate` through the SAME expressions the streaming map request (`client.rs`)
-    /// and registration (`register.rs`) use.
+    /// What the preferences put into the Hostinfo, key by key. As in Go, `AppConnector` always goes
+    /// out, and the others only when they are true.
     #[test]
-    fn advertise_prefs_drive_host_info_wire_fields() {
-        use crate::map_request_builder::MapRequestBuilder;
-
-        let node_state = ts_keys::NodeState::generate();
-
-        // Auto-update advertising config (app connector stays off, validated Ok).
-        let cfg = Config {
-            advertise_app_connector: false,
-            auto_update_apply: Some(true),
-            ..Default::default()
+    fn preferences_go_into_the_hostinfo() {
+        let sent = |config: &Config| {
+            let mut host_info = ts_control_serde::HostInfo::default();
+            config.describe_in(&mut host_info);
+            serde_json::to_value(&host_info).unwrap()
         };
-        assert_eq!(cfg.validate(), Ok(()));
-        let req = MapRequestBuilder::new(&node_state)
-            .app_connector(false)
-            .allows_update(cfg.auto_update_apply == Some(true))
-            .build();
-        let hi = req.host_info.unwrap();
-        assert_eq!(hi.app_connector, Some(false));
-        assert!(hi.allows_update);
-        let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(
-            v.get("AppConnector").and_then(serde_json::Value::as_bool),
-            Some(false)
+            sent(&Config::default()),
+            serde_json::json!({"AppConnector": false})
         );
         assert_eq!(
-            v.get("AllowsUpdate").and_then(serde_json::Value::as_bool),
-            Some(true)
+            sent(&Config {
+                auto_update_apply: Some(false),
+                ..Default::default()
+            }),
+            serde_json::json!({"AppConnector": false})
         );
-
-        // Default config (advertise off): `AppConnector` is sent as `false` (Go's `.Set(false)`
-        // marshals to `false`, not omitted), while `AllowsUpdate` (a plain `omitzero` bool) IS
-        // omitted when false. This asymmetry matches Go's wire bytes exactly: a default node sends
-        // `AppConnector:false` but no `AllowsUpdate` key.
-        let cfg = Config::default();
-        assert_eq!(cfg.validate(), Ok(()));
-        let req = MapRequestBuilder::new(&node_state)
-            .app_connector(false)
-            .allows_update(cfg.auto_update_apply == Some(true))
-            .build();
-        let hi = req.host_info.unwrap();
-        assert_eq!(hi.app_connector, Some(false));
-        assert!(!hi.allows_update);
-        let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(
-            v.get("AppConnector").and_then(serde_json::Value::as_bool),
-            Some(false),
-            "default node sends AppConnector:false (Go .Set(false)), not an omitted key"
+            sent(&Config {
+                block_incoming: true,
+                advertise_app_connector: true,
+                auto_update_apply: Some(true),
+                ..Default::default()
+            }),
+            serde_json::json!({"ShieldsUp": true, "AppConnector": true, "AllowsUpdate": true})
         );
-        assert!(
-            v.get("AllowsUpdate").is_none(),
-            "AllowsUpdate is an omitzero bool, omitted when false"
-        );
-
-        // `auto_update_apply == Some(false)` advertises NO update (AllowsUpdate stays unset),
-        // matching the `== Some(true)` gate.
-        let cfg = Config {
-            auto_update_apply: Some(false),
-            ..Default::default()
-        };
-        let req = MapRequestBuilder::new(&node_state)
-            .allows_update(cfg.auto_update_apply == Some(true))
-            .build();
-        assert!(!req.host_info.unwrap().allows_update);
     }
 
     #[test]

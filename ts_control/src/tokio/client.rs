@@ -2093,6 +2093,7 @@ impl ClientLoop {
                 // Expire the key control accepted, not one a login only proposed.
                 let shared = self.shared.clone();
                 let keys = self.keys.clone();
+                let carried = self.carried.borrow().clone();
                 self.m.logout = Some(Box::pin(async move {
                     let rpc = async {
                         let conn = shared.connector.connect().await.map_err(|e| {
@@ -2100,8 +2101,14 @@ impl ClientLoop {
                             crate::tokio::LogoutError::NetworkError
                         })?;
                         let control_url = &shared.config.server_url;
-                        crate::tokio::logout::logout_with(&shared.config, control_url, &keys, &conn)
-                            .await
+                        crate::tokio::logout::logout_with(
+                            &shared.config,
+                            &carried,
+                            control_url,
+                            &keys,
+                            &conn,
+                        )
+                        .await
                     };
                     tokio::time::timeout(crate::tokio::logout::LOGOUT_TIMEOUT, rpc)
                         .await
@@ -2991,13 +2998,7 @@ fn with_hostinfo<'a>(
         .wire_ingress(config.wire_ingress && !ingress_enabled)
         .ingress_enabled(ingress_enabled)
         .peer_relay(config.relay_server_port.is_some())
-        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from whether the
-        // node is running an app connector (explicit `true` or `false`, never omitted).
-        // Auto-update-apply advertise follows Go `Prefs.AutoUpdate.Apply` -> `Hostinfo.AllowsUpdate`.
-        .app_connector(config.advertise_app_connector)
-        .allows_update(config.auto_update_apply == Some(true))
-        // Go `hi.RemoteConfig`: the pref and a registered `/remoteapi/localapi/*` handler.
-        .remote_config(config.advertises_remote_config())
+        .configuration(config)
 }
 
 #[cfg(test)]
@@ -3900,6 +3901,60 @@ mod tests {
         assert_eq!(sent["Package"], crate::PACKAGE_TSNET, "{json}");
     }
 
+    /// A registration, a logout and both kinds of map request send the same Hostinfo, with what
+    /// changed at runtime in it (Go builds each from `hostInfoLocked`). Control replaces the whole
+    /// Hostinfo of a node, so a request that leaves something out erases it.
+    #[tokio::test]
+    async fn every_request_sends_the_same_hostinfo() {
+        let config = crate::Config {
+            client_name: Some("test".to_owned()),
+            tags: vec!["tag:web".to_owned()],
+            peerapi_port: Some(4242),
+            advertise_services: vec!["svc:web".to_owned()],
+            wire_ingress: true,
+            block_incoming: true,
+            advertise_app_connector: true,
+            auto_update_apply: Some(true),
+            remote_config: true,
+            local_api: Some(Arc::new(NoLocalApiCalls)),
+            ..Default::default()
+        };
+        let mut carried = CarriedNodeState::default();
+        carried.set_routes(vec!["192.168.50.0/24".parse().unwrap()]);
+        carried.set_hostname("renamed".to_owned());
+        carried.set_peer_relay(true);
+        carried.set_home_region(region(7), BTreeMap::from([("7-v4".to_owned(), 0.012)]));
+        carried.firewall_mode = "nft-inuse";
+
+        let keys = ts_keys::NodeState::generate();
+        let control_url: Url = "http://control.example/".parse().unwrap();
+        let (conn, mut received) = crate::tokio::fake_control::connect().await;
+        register_login(&config, &carried, &control_url, None, None, &keys, &conn)
+            .await
+            .expect("the fake control accepts the registration");
+        crate::tokio::logout::logout_with(&config, &carried, &control_url, &keys, &conn)
+            .await
+            .expect("the fake control accepts the logout");
+        let mut sent = || {
+            let (_, mut json, _) = received.try_recv().expect("a request");
+            json["Hostinfo"].take()
+        };
+        let registered = sent();
+        assert_eq!(registered["ShieldsUp"], true, "{registered}");
+        assert_eq!(registered["Hostname"], "renamed", "{registered}");
+        assert_eq!(sent(), registered, "logout");
+
+        let requests = MapRequests::new(&keys, &config);
+        let session = MapSession::default();
+        for request in [
+            requests.streaming(&session, &carried),
+            requests.update(&carried),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["Hostinfo"], registered, "map request");
+        }
+    }
+
     /// Every registration names the tailnet the node should join, a logout too, as Go's `doLogin`
     /// does. An empty name is left out.
     #[tokio::test]
@@ -3919,9 +3974,15 @@ mod tests {
             register_once(&config, None, None, &keys, &conn)
                 .await
                 .expect("the fake control accepts the registration");
-            crate::tokio::logout::logout_with(&config, &control_url, &keys, &conn)
-                .await
-                .expect("the fake control accepts the logout");
+            crate::tokio::logout::logout_with(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                &keys,
+                &conn,
+            )
+            .await
+            .expect("the fake control accepts the logout");
             for request in ["registration", "logout"] {
                 let (_, json, _) = received.try_recv().expect("a register request");
                 assert_eq!(json["Tailnet"].as_str(), want, "{request}: {json}");
