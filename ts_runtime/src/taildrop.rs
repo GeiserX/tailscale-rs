@@ -868,9 +868,27 @@ impl TaildropStore {
         &self,
         client_id: &str,
         name: &str,
-        mut reader: R,
+        reader: R,
         offset: u64,
         expected_len: u64,
+    ) -> Result<u64, TaildropError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        self.put_file_for_client_with_length(client_id, name, reader, offset, Some(expected_len))
+            .await
+    }
+
+    /// Like [`put_file_for_client`](Self::put_file_for_client), accepting an optional declared
+    /// total length (`None` when the sender streams a chunked body of unknown length, mirroring Go
+    /// `manager.PutFile` with `length < 0`, `feature/taildrop/send.go:73,142`).
+    pub async fn put_file_for_client_with_length<R>(
+        &self,
+        client_id: &str,
+        name: &str,
+        mut reader: R,
+        offset: u64,
+        expected_len: Option<u64>,
     ) -> Result<u64, TaildropError>
     where
         R: AsyncRead + Unpin,
@@ -925,10 +943,10 @@ impl TaildropStore {
             f
         };
 
+        // Heap-allocate the 64 KiB copy buffer only for the duration of the copy loop so it is
+        // not embedded in the async task future for idle or non-upload PeerAPI connections.
         let mut copied: u64 = 0;
         {
-            // Heap-allocate the 64 KiB copy buffer only while copying a body so idle or non-upload
-            // peerAPI futures do not embed it in their async state machine.
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = reader.read(&mut buf).await?;
@@ -936,29 +954,37 @@ impl TaildropStore {
                     break;
                 }
                 // Each `write_all` only pushes the chunk into the page cache (microseconds); the
-                // genuinely blocking cost is the terminal `flush`/`sync_all`/`rename` below, which we
-                // hand to a blocking thread so a flood of concurrent transfers can't starve the tokio
-                // worker pool on fsync (see `peerapi::MAX_INFLIGHT`).
+                // genuinely blocking cost is the terminal `flush`/`sync_all`/`rename` below, which
+                // we hand to a blocking thread so a flood of concurrent transfers can't starve the
+                // tokio worker pool on fsync (see `peerapi::MAX_INFLIGHT`).
                 file.write_all(&buf[..n])?;
                 copied += n as u64;
             }
         }
 
-        // Length check (Go `send.go`: error when `copyLength != length`). A body that ended before the
-        // declared length — an interrupted/short stream — must NOT be finalized as a complete file;
-        // leave the `.partial` on disk (with the bytes received so far) so a Range-capable peer can
-        // resume it. `checked_add` rather than a bare `+`: `offset` is an attacker-supplied header and
-        // the bound above already rejects an `offset` past the (real, on-disk) partial length, so this
-        // cannot overflow in practice — but treat an overflow as a length mismatch rather than a panic.
-        let total = match offset.checked_add(copied) {
-            Some(t) if t == expected_len => t,
-            _ => {
+        // Length check (Go `send.go:142`: error when `length >= 0 && copyLength != length`). When
+        // `expected_len` is `Some`, a body that ended before the declared length — an
+        // interrupted/short stream — must NOT be finalized as a complete file; leave the `.partial`
+        // on disk so a Range-capable peer can resume it. When `expected_len` is `None` (chunked
+        // transfer of unknown length), the framing reader itself errors with `UnexpectedEof` if the
+        // stream is cut off before the terminating zero-length chunk, so reaching EOF here means
+        // the stream completed cleanly.
+        let total = match (offset.checked_add(copied), expected_len) {
+            (Some(t), Some(want)) if t == want => t,
+            (Some(t), None) => t,
+            (_, Some(want)) => {
                 return Err(TaildropError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!(
-                        "taildrop body ended early: got {copied} of {expected_len} expected bytes \
+                        "taildrop body ended early: got {copied} of {want} expected bytes \
                          at offset {offset}; leaving partial for resume"
                     ),
+                )));
+            }
+            (None, None) => {
+                return Err(TaildropError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "taildrop file length overflow",
                 )));
             }
         };
@@ -1735,7 +1761,10 @@ mod tests {
         let missing_target = base.join("missing");
         symlink(&missing_target, &dangling_root).unwrap();
         assert!(TaildropStore::new(&dangling_root).is_err());
-        assert!(!missing_target.exists(), "dangling root target must never be created");
+        assert!(
+            !missing_target.exists(),
+            "dangling root target must never be created"
+        );
 
         // A symlinked receive root pointing to an existing directory is allowed.
         let root = base.join("taildrop-link");

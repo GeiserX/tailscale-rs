@@ -848,8 +848,7 @@ async fn route_conn(
             // Extract everything we need from the borrowed `req` into owned values *before* moving
             // `seed` into the handler (the parsed `req` borrows `seed`).
             let offset = parse_range_offset(&req);
-            let content_length =
-                header_value(&req, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            let framing = parse_put_body_framing(&req);
             let src = stream.remote_addr();
             // `req` (which borrows `seed`) is not used past here, so NLL ends the borrow and `seed`
             // can be moved into the handler below.
@@ -862,7 +861,7 @@ async fn route_conn(
                 extra_headers,
                 encoded_name,
                 offset,
-                content_length,
+                framing,
                 src,
                 judged,
                 filter_rx,
@@ -1623,11 +1622,57 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     }
 }
 
+/// Framing of an incoming `PUT /v0/put/<name>` request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutBodyFraming {
+    /// Explicit `Content-Length: <n>`.
+    ContentLength(u64),
+    /// `Transfer-Encoding: chunked` (unknown total length, Go `feature/taildrop/send.go:73,142`).
+    Chunked,
+}
+
+/// Parse `Transfer-Encoding` / `Content-Length` for a Taildrop PUT. Rejects ambiguous requests
+/// carrying both headers, duplicate `Content-Length`, or unsupported transfer codings.
+fn parse_put_body_framing(req: &httparse::Request<'_, '_>) -> Result<PutBodyFraming, ()> {
+    let mut te_values = Vec::new();
+    let mut cl_values = Vec::new();
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            te_values.push(std::str::from_utf8(h.value).map_err(|_| ())?);
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            cl_values.push(std::str::from_utf8(h.value).map_err(|_| ())?);
+        }
+    }
+    if !te_values.is_empty() {
+        if !cl_values.is_empty() {
+            return Err(());
+        }
+        let tokens: Vec<&str> = te_values
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("chunked") {
+            return Ok(PutBodyFraming::Chunked);
+        }
+        return Err(());
+    }
+    if cl_values.len() != 1 {
+        return Err(());
+    }
+    cl_values[0]
+        .trim()
+        .parse::<u64>()
+        .map(PutBodyFraming::ContentLength)
+        .map_err(|_| ())
+}
+
 /// Handle one `PUT /v0/put/<name>` Taildrop transfer.
 ///
 /// On success writes `200 OK` with body `"{}\n"` (Go's `taildropResp`). The access gate
 /// ([`gate_taildrop`]) is enforced first (fail-closed `403`). The file name is percent-decoded then
-/// handed to [`TaildropStore::put_file_for_client`], whose
+/// handed to [`TaildropStore::put_file_for_client_with_length`], whose
 /// [`validate_base_name`][crate::taildrop::validate_base_name] is the security boundary. Error
 /// mapping mirrors Go: `InvalidFileName` → `400`, `FileExists` → `409 Conflict`, `Io` → `500`.
 #[allow(clippy::too_many_arguments)]
@@ -1638,7 +1683,7 @@ async fn handle_taildrop_put(
     extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
-    content_length: Option<u64>,
+    framing: Result<PutBodyFraming, ()>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -1652,7 +1697,7 @@ async fn handle_taildrop_put(
         extra_headers,
         encoded_name,
         offset,
-        content_length,
+        framing,
         src,
         view_rx,
         filter_rx,
@@ -1672,7 +1717,7 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
-    content_length: Option<u64>,
+    framing: Result<PutBodyFraming, ()>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -1695,28 +1740,36 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let Ok(offset) = offset else {
         return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
-
-    // Content-Length bounds the body. A missing length is a 400 (we don't support chunked uploads).
-    let Some(content_length) = content_length else {
-        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
-    };
-    let Some(expected_len) = offset.checked_add(content_length) else {
+    let Ok(framing) = framing else {
         return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
-    // Stream the body to the store: feed the already-read seed body bytes first, then the rest of
-    // the stream, capped at exactly `content_length`, with an idle deadline that resets whenever
-    // body bytes arrive.
     let body_seed = seed[header_end..].to_vec();
-    let reader = IdleTimeoutReader::new(
-        BodyReader::new(body_seed, &mut stream, content_length),
-        IDLE_TIMEOUT,
-    );
+    let put_res = match framing {
+        PutBodyFraming::ContentLength(content_length) => {
+            let Some(expected_len) = offset.checked_add(content_length) else {
+                return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
+            };
+            let reader = IdleTimeoutReader::new(
+                BodyReader::new(body_seed, &mut stream, content_length),
+                IDLE_TIMEOUT,
+            );
+            store
+                .put_file_for_client_with_length(&client_id, &name, reader, offset, Some(expected_len))
+                .await
+        }
+        PutBodyFraming::Chunked => {
+            let reader = IdleTimeoutReader::new(
+                ChunkedBodyReader::new(body_seed, &mut stream),
+                IDLE_TIMEOUT,
+            );
+            store
+                .put_file_for_client_with_length(&client_id, &name, reader, offset, None)
+                .await
+        }
+    };
 
-    let reply = match store
-        .put_file_for_client(&client_id, &name, reader, offset, expected_len)
-        .await
-    {
+    let reply = match put_res {
         Ok(_total) => timeout(IDLE_TIMEOUT, async {
             stream
                 .write_all(&taildrop_ok_response_with_headers(extra_headers))
@@ -1834,6 +1887,218 @@ impl<R: AsyncRead + Unpin> AsyncRead for IdleTimeoutReader<R> {
     }
 }
 
+/// Maximum length of a single chunk-size line (`<hex>[;ext]\r\n`) accepted by [`ChunkedBodyReader`].
+const MAX_CHUNK_LINE: usize = 4 * 1024;
+
+/// Streaming RFC 9112 §7.1 HTTP/1.1 `Transfer-Encoding: chunked` body decoder over an already-read
+/// seed buffer followed by an [`AsyncRead`] stream.
+///
+/// Errors with [`std::io::ErrorKind::UnexpectedEof`] if the stream ends before the terminating
+/// `0\r\n...\r\n` chunk, so a cut-off chunked Taildrop upload is never finalized as complete.
+struct ChunkedBodyReader<S> {
+    buf: Vec<u8>,
+    pos: usize,
+    stream: S,
+    state: ChunkState,
+}
+
+enum ChunkState {
+    ReadSizeLine,
+    ReadData { remaining: u64 },
+    ReadDataCrlf,
+    ReadTrailers { consumed: usize },
+    Done,
+}
+
+impl<S> ChunkedBodyReader<S> {
+    fn new(seed: Vec<u8>, stream: S) -> Self {
+        Self {
+            buf: seed,
+            pos: 0,
+            stream,
+            state: ChunkState::ReadSizeLine,
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> ChunkedBodyReader<S> {
+    /// Pull at least one more byte from `self.stream` into `self.buf`. Returns `Ok(true)` if
+    /// bytes were appended, or `Ok(false)` on underlying EOF.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut tmp = [0u8; 4096];
+        let mut read_buf = ReadBuf::new(&mut tmp);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
+        let n = read_buf.filled().len();
+        if n == 0 {
+            return Poll::Ready(Ok(false));
+        }
+        self.buf.extend_from_slice(read_buf.filled());
+        Poll::Ready(Ok(true))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ChunkedBodyReader<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            match self.state {
+                ChunkState::Done => return Poll::Ready(Ok(())),
+                ChunkState::ReadSizeLine => {
+                    if let Some(crlf) = self.buffered().windows(2).position(|w| w == b"\r\n") {
+                        let line = std::str::from_utf8(&self.buffered()[..crlf]).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "non-UTF-8 chunk size line",
+                            )
+                        })?;
+                        let size_hex = line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty()
+                            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "malformed chunk size",
+                            )));
+                        }
+                        let size = u64::from_str_radix(size_hex, 16).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "chunk size overflow",
+                            )
+                        })?;
+                        self.consume(crlf + 2);
+                        self.state = if size == 0 {
+                            ChunkState::ReadTrailers { consumed: 0 }
+                        } else {
+                            ChunkState::ReadData { remaining: size }
+                        };
+                        continue;
+                    }
+                    if self.buffered().len() > MAX_CHUNK_LINE {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "chunk size line too long",
+                        )));
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before chunk size line",
+                        )));
+                    }
+                }
+                ChunkState::ReadData { remaining } => {
+                    if out.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let want = remaining.min(out.remaining() as u64) as usize;
+                    if !self.buffered().is_empty() {
+                        let take = want.min(self.buffered().len());
+                        out.put_slice(&self.buffered()[..take]);
+                        self.consume(take);
+                        let left = remaining - take as u64;
+                        self.state = if left == 0 {
+                            ChunkState::ReadDataCrlf
+                        } else {
+                            ChunkState::ReadData { remaining: left }
+                        };
+                        return Poll::Ready(Ok(()));
+                    }
+                    let n = {
+                        let dst = out.initialize_unfilled_to(want);
+                        let mut sub = ReadBuf::new(dst);
+                        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut sub))?;
+                        sub.filled().len()
+                    };
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof in the middle of chunk data",
+                        )));
+                    }
+                    out.advance(n);
+                    let left = remaining - n as u64;
+                    self.state = if left == 0 {
+                        ChunkState::ReadDataCrlf
+                    } else {
+                        ChunkState::ReadData { remaining: left }
+                    };
+                    return Poll::Ready(Ok(()));
+                }
+                ChunkState::ReadDataCrlf => {
+                    if self.buffered().len() >= 2 {
+                        if &self.buffered()[..2] != b"\r\n" {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "missing CRLF after chunk data",
+                            )));
+                        }
+                        self.consume(2);
+                        self.state = ChunkState::ReadSizeLine;
+                        continue;
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before chunk CRLF",
+                        )));
+                    }
+                }
+                ChunkState::ReadTrailers { consumed } => {
+                    if let Some(crlf) = self.buffered().windows(2).position(|w| w == b"\r\n") {
+                        let line_len = crlf + 2;
+                        let total = consumed.saturating_add(line_len);
+                        if total > MAX_HEADERS {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "chunked trailers too large",
+                            )));
+                        }
+                        self.consume(line_len);
+                        if crlf == 0 {
+                            self.state = ChunkState::Done;
+                            return Poll::Ready(Ok(()));
+                        }
+                        self.state = ChunkState::ReadTrailers { consumed: total };
+                        continue;
+                    }
+                    if consumed.saturating_add(self.buffered().len()) > MAX_HEADERS {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "chunked trailers too large",
+                        )));
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before terminating chunk trailer CRLF",
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An [`AsyncRead`] over a request body that yields exactly `remaining` bytes: first the bytes
 /// already buffered while reading headers (`seed`), then bytes pulled from the underlying stream,
 /// stopping at the declared `Content-Length`. This gives [`TaildropStore::put_file`] a reader that
@@ -1889,26 +2154,16 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
         // over `buf`'s unfilled region; read into it in a scope so its mutable borrow of `buf` ends
         // before we advance `buf` by however many bytes landed.
         let want = self.remaining.min(buf.remaining() as u64) as usize;
-        let poll = {
-            let mut limited = buf.take(want);
+        let n = {
+            let dst = buf.initialize_unfilled_to(want);
+            let mut sub = ReadBuf::new(dst);
             let stream = std::pin::Pin::new(&mut self.stream);
-            match tokio::io::AsyncRead::poll_read(stream, cx, &mut limited) {
-                std::task::Poll::Ready(Ok(())) => {
-                    std::task::Poll::Ready(Ok(limited.filled().len()))
-                }
-                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
+            ready!(tokio::io::AsyncRead::poll_read(stream, cx, &mut sub))?;
+            sub.filled().len()
         };
-        match poll {
-            std::task::Poll::Ready(Ok(n)) => {
-                buf.advance(n);
-                self.remaining -= n as u64;
-                std::task::Poll::Ready(Ok(()))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
+        buf.advance(n);
+        self.remaining -= n as u64;
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -2776,7 +3031,7 @@ pub(crate) mod tests {
                         "",
                         encoded_name,
                         offset,
-                        content_length,
+                        content_length.map(PutBodyFraming::ContentLength).ok_or(()),
                         src,
                         &view_rx,
                         &filter_rx,
@@ -3204,7 +3459,7 @@ pub(crate) mod tests {
                     "",
                     "ok.bin".to_string(),
                     Ok(u64::MAX),
-                    Some(1),
+                    Ok(PutBodyFraming::ContentLength(1)),
                     src("100.64.0.9"),
                     &view_rx,
                     &filter_rx,
@@ -4938,6 +5193,34 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn body_reader_works_with_read_to_end() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            client.write_all(b"world!EXTRA").await.ok();
+            client.shutdown().await.ok();
+        });
+        let mut reader = BodyReader::new(b"hello ".to_vec(), server, 12);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world!");
+    }
+
+    #[tokio::test]
+    async fn chunked_body_reader_works_with_read_to_end() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            client.write_all(b"world\r\n0\r\n\r\n").await.ok();
+            client.shutdown().await.ok();
+        });
+        // Seed contains the first chunk and the header of the second chunk; the second chunk's
+        // payload comes from the underlying stream into `read_to_end`'s uninitialised `ReadBuf`.
+        let mut reader = ChunkedBodyReader::new(b"6\r\nhello \r\n5\r\n".to_vec(), server);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn idle_timeout_reader_starts_timer_on_wait_not_during_slow_write() {
         let (mut tx, rx) = tokio::io::duplex(64);
@@ -5177,5 +5460,98 @@ pub(crate) mod tests {
                 "X-Content-Type-Options mismatch for {req:?}: {resp:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn chunked_taildrop_upload_succeeds_and_truncated_chunked_upload_is_not_finalized() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let all = async {
+            // Complete chunked upload (including a chunk extension and trailing header).
+            let mut conn = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40200), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let req = "PUT /v0/put/a.txt HTTP/1.1\r\nHost: peer\r\nTransfer-Encoding: chunked\r\n\r\n\
+                       5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            conn.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200 OK\r\n") && resp_str.ends_with("\r\n\r\n{}\n"),
+                "chunked PUT must return 200 OK, got: {resp_str:?}"
+            );
+            assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello world");
+
+            // Cut-off chunked upload (no terminating 0-length chunk) must NOT be finalized.
+            let mut cut = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40201), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let cut_req = "PUT /v0/put/cut.txt HTTP/1.1\r\nHost: peer\r\nTransfer-Encoding: chunked\r\n\r\n\
+                           5\r\nhello\r\n";
+            cut.write_all(cut_req.as_bytes()).await.unwrap();
+            cut.shutdown().await.unwrap();
+            let mut cut_resp = Vec::new();
+            drop(cut.read_to_end(&mut cut_resp).await);
+            assert!(
+                !root.join("cut.txt").exists(),
+                "cut-off chunked body must not be stored as complete"
+            );
+
+            // Ambiguous Transfer-Encoding + Content-Length must be refused with 400.
+            let mut both = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40202), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let both_req = "PUT /v0/put/both.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            both.write_all(both_req.as_bytes()).await.unwrap();
+            let mut both_resp = Vec::new();
+            both.read_to_end(&mut both_resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&both_resp).starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "both TE and CL must be 400"
+            );
+        };
+        timeout(Duration::from_secs(15), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
