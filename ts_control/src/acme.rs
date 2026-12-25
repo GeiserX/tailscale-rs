@@ -226,23 +226,40 @@ fn build_jws(
 /// The DNS-01 challenge material for one authorization: the full TXT record name and its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Dns01Challenge {
-    /// The full record name to publish: `_acme-challenge.<name>`.
+    /// The full record name to publish: `_acme-challenge.<name>`, without the `*.` of a wildcard.
     record_name: String,
     /// The base64url-unpadded TXT value (always 43 chars): `b64u(SHA256(key_authorization))`.
     txt_value: String,
 }
 
+/// The names to order for `name`: `name`, and for a wildcard also the name below it, which the
+/// wildcard does not cover. Go `issueACMECert` and `certRequest` (`feature/acme/cert.go:517-526`,
+/// `feature/acme/certstore.go:312-320`).
+fn order_names(name: &str) -> Vec<String> {
+    core::iter::once(name)
+        .chain(name.strip_prefix("*."))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Compute the DNS-01 record name + TXT value for `name` from the challenge `token` and the
 /// account key's thumbprint ([RFC 8555] §8.1/§8.4).
 ///
-/// Pure (no I/O), so it is unit-testable without a network. The key authorization is
+/// Pure (no I/O), so it is unit-testable without a network.
+///
+/// The CA validates a wildcard at the name below it, so the record of `*.host` is
+/// `_acme-challenge.host` ([RFC 8555] §8.4; Go `fulfillACMEDNS01Challenge`,
+/// `feature/acme/cert.go:671-673`). The key authorization is
 /// `"{token}.{thumbprint}"` and the published TXT value is `b64u_nopad(SHA256(key_authorization))`.
 fn prepare_dns01(name: &str, token: &str, account_key: &AcmeAccountKey) -> Dns01Challenge {
     let thumbprint = account_key.jwk_thumbprint();
     let key_authorization = format!("{token}.{thumbprint}");
     let txt_value = b64u(&sha256(key_authorization.as_bytes()));
     Dns01Challenge {
-        record_name: format!("_acme-challenge.{name}"),
+        record_name: format!(
+            "_acme-challenge.{}",
+            name.strip_prefix("*.").unwrap_or(name)
+        ),
         txt_value,
     }
 }
@@ -482,8 +499,8 @@ pub struct IssuedCert {
     pub key_pem: String,
 }
 
-fn build_csr(name: &str) -> Result<(Vec<u8>, String), CertError> {
-    let mut cert_params = rcgen::CertificateParams::new(vec![name.to_string()])
+fn build_csr(names: Vec<String>) -> Result<(Vec<u8>, String), CertError> {
+    let mut cert_params = rcgen::CertificateParams::new(names)
         .map_err(|e| CertError::Acme(format!("building CSR params: {e}")))?;
     // Clear rcgen's default CommonName ("rcgen self signed cert"): Let's Encrypt treats a
     // non-empty CN as a requested identifier and rejects the finalize request when it does not
@@ -499,6 +516,8 @@ fn build_csr(name: &str) -> Result<(Vec<u8>, String), CertError> {
 }
 
 /// Issue a real certificate for `name` via the full RFC 8555 DNS-01 flow against `directory_url`.
+///
+/// The certificate for a wildcard `*.host` also covers `host`.
 ///
 /// `account_key` is the persisted ACME account key (see [`AcmeAccountKey::generate`]); `publisher`
 /// is the control-plane seam ([`PublishTxt`]) that publishes the `_acme-challenge.<name>` TXT.
@@ -556,8 +575,12 @@ pub async fn issue_certificate(
     };
 
     // 4. newOrder.
-    let order_payload =
-        serde_json::json!({"identifiers": [{"type": "dns", "value": name}]}).to_string();
+    let names = order_names(name);
+    let identifiers: Vec<Value> = names
+        .iter()
+        .map(|name| serde_json::json!({"type": "dns", "value": name}))
+        .collect();
+    let order_payload = serde_json::json!({"identifiers": identifiers}).to_string();
     let new_order_url = session.directory.new_order.clone();
     let order_resp = signed_post(
         &mut session,
@@ -580,19 +603,17 @@ pub async fn issue_certificate(
         .ok_or_else(|| CertError::Acme("order missing authorizations".into()))?
         .iter()
         .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+        .map(|url| Url::parse(url).map_err(|e| CertError::Acme(format!("authorization URL: {e}"))))
+        .collect::<Result<Vec<_>, _>>()?;
     let finalize_url = order
         .get("finalize")
         .and_then(Value::as_str)
         .ok_or_else(|| CertError::Acme("order missing finalize URL".into()))?
         .to_string();
 
-    // 5–7. For each authorization: find dns-01, publish TXT, signal ready, poll to valid.
+    // 5–7. For each authorization: find dns-01, publish TXT, signal ready.
     for authz_url in &authorizations {
-        let authz_url = Url::parse(authz_url)
-            .map_err(|e| CertError::Acme(format!("authorization URL: {e}")))?;
-        let authz_resp = signed_post(&mut session, account_key, &authz_url, &[]).await?;
+        let authz_resp = signed_post(&mut session, account_key, authz_url, &[]).await?;
         if !authz_resp.status.is_success() {
             return Err(status_err("authorization", &authz_resp));
         }
@@ -628,13 +649,15 @@ pub async fn issue_certificate(
         if !ready_resp.status.is_success() {
             return Err(status_err("challenge-ready", &ready_resp));
         }
-
-        // Poll the authorization to valid.
-        poll_status(&mut session, account_key, &authz_url, "authorization").await?;
+    }
+    // Wait only after every record is published: both records of a wildcard have the same name, so
+    // the CA can then see both in one lookup (Go waits in a second loop too).
+    for authz_url in &authorizations {
+        poll_status(&mut session, account_key, authz_url, "authorization").await?;
     }
 
-    // 8. Finalize: fresh cert key + CSR for `name`.
-    let (csr_der, cert_key_pem) = build_csr(name)?;
+    // 8. Finalize: fresh cert key + CSR for the names of the order.
+    let (csr_der, cert_key_pem) = build_csr(names)?;
     let csr_b64 = b64u(&csr_der);
 
     // Known simplification: we finalize as soon as the last authorization is `valid` without first
@@ -1605,11 +1628,36 @@ mod tests {
 
     #[test]
     fn csr_omits_rcgen_default_common_name() {
-        let (csr_der, _key_pem) = build_csr("node.tailnet.ts.net").expect("build_csr");
+        let (csr_der, _key_pem) = build_csr(vec!["node.tailnet.ts.net".into()]).expect("build_csr");
         let needle = b"rcgen self signed cert";
         assert!(
             !csr_der.windows(needle.len()).any(|w| w == needle),
             "CSR DER must not contain rcgen's default CommonName"
+        );
+    }
+
+    /// A wildcard is ordered and certified with its base name. Both challenges are at the base name,
+    /// each with its own value, and no record has a `*` in its name.
+    #[tokio::test]
+    async fn a_wildcard_is_issued_with_its_base_name() {
+        let ca = FakeCa::start().await;
+        let account_key = fresh_key();
+        let name = "*.node.tailnet.ts.net";
+        issue_certificate(name, &ca.directory, &account_key, &ca.records)
+            .await
+            .expect("the fake CA issues");
+
+        let record = "_acme-challenge.node.tailnet.ts.net";
+        let want = ["token-0", "token-1"].map(|token| {
+            let dns01 = prepare_dns01(name, token, &account_key);
+            assert_eq!(dns01.record_name, record);
+            (record.to_owned(), dns01.txt_value)
+        });
+        assert_eq!(*ca.records.lock().unwrap(), want);
+        // The fake CA refuses a CSR with other names than the order.
+        assert_eq!(
+            order_names(name),
+            ["*.node.tailnet.ts.net", "node.tailnet.ts.net"]
         );
     }
 }
