@@ -329,17 +329,98 @@ fn next_filename(name: &str) -> String {
     format!("{stem} (1){ext}")
 }
 
-/// Probe up to ten destinations as in Go v1.106.0 feature/taildrop/fileops_fs.go:103-151.
-/// Count even dangling symlinks as occupied, and never rename onto an unchecked fallback.
-fn next_available_name(dir: &Path, base: &str) -> io::Result<String> {
-    let mut candidate = base.to_owned();
-    for _ in 0..10 {
-        match std::fs::symlink_metadata(dir.join(&candidate)) {
-            Ok(_) => candidate = next_filename(&candidate),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+/// Stream-hash a regular file at `path` with SHA-256, refusing symlinks atomically via
+/// [`open_nofollow`] (Go `fsFileOps.sha256File`, `feature/taildrop/fileops_fs.go:167-182`).
+fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut f = open_nofollow(std::fs::OpenOptions::new().read(true), path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "taildrop path is not a regular file",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+    Ok(hasher.finalize().into())
+}
+
+/// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in `root`,
+/// deduplicating against any existing candidate with the same size and SHA-256 digest by removing
+/// `partial` instead of creating a numbered copy (Go `fsFileOps.Rename`,
+/// `feature/taildrop/fileops_fs.go:109-165`).
+///
+/// Count even dangling symlinks as occupied, and never follow a symlink when comparing or renaming.
+fn finalize_rename_or_dedup(
+    root: &Path,
+    partial: &Path,
+    base: &str,
+    want_size: u64,
+) -> io::Result<()> {
+    // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
+    // Serialize the existence check and rename across stores, after fsync, like Go
+    // feature/taildrop/fileops_fs.go:22,126-143. Release the lock before hashing so slow
+    // SHA-256 reads never stall unrelated renames.
+    static RENAME_MU: Mutex<()> = Mutex::new(());
+
+    let mut dst_name = base.to_owned();
+    let mut partial_hash: Option<[u8; 32]> = None;
+
+    for _ in 0..10 {
+        let dst_path = root.join(&dst_name);
+        let got_size = {
+            let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
+            match std::fs::symlink_metadata(&dst_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::rename(partial, &dst_path)?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        None
+                    } else {
+                        Some(meta.len())
+                    }
+                }
+            }
+        };
+
+        if got_size == Some(want_size) {
+            let sum_partial = match partial_hash {
+                Some(h) => h,
+                None => {
+                    let h = sha256_file(partial)?;
+                    partial_hash = Some(h);
+                    h
+                }
+            };
+            match sha256_file(&dst_path) {
+                Ok(sum_dst) if sum_dst == sum_partial => {
+                    std::fs::remove_file(partial)?;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Destination was drained between stat and hash; retry the loop.
+                    continue;
+                }
+                Err(_) => {
+                    // Refused (e.g. swapped to a symlink) or unreadable; treat as occupied.
+                }
+            }
+        }
+
+        dst_name = next_filename(&dst_name);
+    }
+
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "too many retries trying to rename taildrop file",
@@ -878,10 +959,11 @@ impl TaildropStore {
             }
         };
 
-        // Finalize off the async runtime: `sync_all` (fsync) and `rename` are the dominant blocking
-        // operations, so run them on a blocking thread. The `File` and both paths are owned by the
-        // closure (`Send + 'static`), and `next_available_name` (which `stat`s candidates) goes with
-        // them. An I/O error before publication leaves the partial available for a later resume.
+        // Finalize off the async runtime: `sync_all` (fsync), SHA-256 deduplication, and `rename`
+        // are the dominant blocking operations, so run them on a blocking thread. The `File` and
+        // both paths are owned by the closure (`Send + 'static`), and `finalize_rename_or_dedup`
+        // (which `stat`s and hashes candidates) goes with them. An I/O error before publication
+        // leaves the partial available for a later resume.
         let root = self.root.clone();
         let base = base.to_string();
         let arrivals = self.arrivals.clone();
@@ -890,21 +972,7 @@ impl TaildropStore {
             file.sync_all()?;
             drop(file);
 
-            // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
-            // Serialize the probe and rename across stores, after fsync, like Go v1.106.0
-            // feature/taildrop/fileops_fs.go:22,103-123.
-            static RENAME_MU: Mutex<()> = Mutex::new(());
-            let rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
-            let final_name = next_available_name(&root, &base)?;
-            let final_path = root.join(&final_name);
-            if let Err(e) = refuse_symlink(&final_path) {
-                return Err(match e {
-                    TaildropError::Io(io_err) => io_err,
-                    other => io::Error::other(other.to_string()),
-                });
-            }
-            std::fs::rename(&partial, &final_path)?;
-            drop(rename_guard);
+            finalize_rename_or_dedup(&root, &partial, &base, total)?;
             // The blocking task can outlive a cancelled put. Keep the name claimed until rename
             // so a concurrent resume cannot truncate the partial during finalization.
             drop(claim);
@@ -2496,6 +2564,75 @@ mod tests {
         ));
         drop(guards);
         drop(store.open_partial_hasher("peerOverflow", "x.bin").unwrap());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn put_file_deduplicates_identical_file_and_keeps_same_size_different_bytes() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Receiving the same bytes under the same name twice leaves one waiting file and no partial.
+        store
+            .put_file("report.txt", &b"same content"[..], 0, 12)
+            .await
+            .unwrap();
+        store
+            .put_file("report.txt", &b"same content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
+
+        // Different bytes of equal size create a numbered copy.
+        store
+            .put_file("report.txt", &b"diff content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+
+        // Re-sending the second copy deduplicates against `report (1).txt`.
+        store
+            .put_file("report.txt", &b"diff content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
+
+        // A resumed partial whose completed contents match `report.txt` also deduplicates and
+        // removes the partial file.
+        std::fs::write(root.join("report.txt.partial"), b"same ").unwrap();
+        store
+            .put_file("report.txt", &b"content"[..], 5, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
 
         std::fs::remove_dir_all(&root).ok();
     }
