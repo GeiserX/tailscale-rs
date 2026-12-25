@@ -33,7 +33,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
@@ -97,6 +97,12 @@ pub fn retry_backoff_delay(consecutive_failures: u32) -> Duration {
 pub trait CertClock: Send + Sync + core::fmt::Debug {
     /// Current UTC wall-clock time.
     fn now(&self) -> DateTime<Utc>;
+
+    /// A clock that nobody can set. It limits waits that would last too long after the wall clock
+    /// was set back.
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// Production [`CertClock`] backed by [`std::time::SystemTime::now`].
@@ -403,21 +409,36 @@ pub enum CachedCertStatus {
     },
 }
 
-/// Deadline for the next retry after a renewal failure.
+/// A wait that began at a known moment. It is over when either clock says so. The monotonic clock ends
+/// it on time if the wall clock is set back. The wall clock ends it if the host slept, as the
+/// monotonic clock can stop then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryDeadline {
-    /// Retry is eligible at or after this UTC instant.
-    At(DateTime<Utc>),
-    /// Computing `now + backoff` overflowed `DateTime<Utc>::MAX_UTC`; never immediately due.
-    Overflow,
+struct Hold {
+    /// `None` if the time is past the range of [`DateTime`].
+    until: Option<DateTime<Utc>>,
+    /// `None` if the time is past the range of [`Instant`].
+    until_monotonic: Option<Instant>,
 }
 
-impl RetryDeadline {
-    fn is_ready(self, now: DateTime<Utc>) -> bool {
-        match self {
-            Self::At(t) => now >= t,
-            Self::Overflow => false,
+impl Hold {
+    fn new(clock: &dyn CertClock, wait: Duration) -> Self {
+        Self {
+            until: TimeDelta::from_std(wait)
+                .ok()
+                .and_then(|wait| clock.now().checked_add_signed(wait)),
+            until_monotonic: clock.monotonic().checked_add(wait),
         }
+    }
+
+    /// How long it still lasts, zero when it is over.
+    fn left(&self, clock: &dyn CertClock) -> Duration {
+        let wall = self.until.map_or(Duration::MAX, |until| {
+            (until - clock.now()).to_std().unwrap_or_default()
+        });
+        let monotonic = self.until_monotonic.map_or(Duration::MAX, |until| {
+            until.saturating_duration_since(clock.monotonic())
+        });
+        wall.min(monotonic)
     }
 }
 
@@ -426,7 +447,7 @@ impl RetryDeadline {
 #[derive(Debug, Clone, Copy)]
 struct RetryState {
     consecutive_failures: u32,
-    next_retry_at: RetryDeadline,
+    backoff: Hold,
 }
 
 struct DomainEntry {
@@ -465,6 +486,13 @@ impl CacheState {
                 .iter()
                 .filter(|d| !self.watched.contains_key(*d)),
         )
+    }
+
+    /// How long no renewal of `domain` may start, zero if one may start now.
+    fn held(&self, domain: &str, clock: &dyn CertClock) -> Duration {
+        self.retries
+            .get(domain)
+            .map_or(Duration::ZERO, |r| r.backoff.left(clock))
     }
 }
 
@@ -741,41 +769,19 @@ impl CertCache {
             if state.renewing.contains(domain) || !owns(domain) {
                 continue;
             }
-            let retry_deadline = state.retries.get(domain).map(|r| r.next_retry_at);
-            let domain_delay = match retry_deadline {
-                Some(RetryDeadline::Overflow) => CERT_REFRESH_INTERVAL,
-                other => {
-                    let due_at = match state.entries.get(domain) {
-                        None => Some(now),
-                        Some(entry) => {
-                            if entry.validity.is_expired_at(now) || now > entry.renew_at {
-                                Some(now)
-                            } else {
-                                // Wake just after `renew_at` (Go checks `now.After(renewAt)`).
-                                entry.renew_at.checked_add_signed(TimeDelta::seconds(1))
-                            }
-                        }
-                    };
-                    match due_at {
-                        None => CERT_REFRESH_INTERVAL,
-                        Some(due_at) => {
-                            let target = match other {
-                                Some(RetryDeadline::At(retry_at)) => retry_at.max(due_at),
-                                _ => due_at,
-                            };
-                            let delta = target.signed_duration_since(now);
-                            if delta <= TimeDelta::zero() {
-                                Duration::ZERO
-                            } else {
-                                delta
-                                    .to_std()
-                                    .unwrap_or(CERT_REFRESH_INTERVAL)
-                                    .min(CERT_REFRESH_INTERVAL)
-                            }
-                        }
-                    }
+            let due_in = match state.entries.get(domain) {
+                Some(entry) if !entry.validity.is_expired_at(now) && now <= entry.renew_at => {
+                    // Wake just after `renew_at` (Go checks `now.After(renewAt)`).
+                    (entry.renew_at - now)
+                        .to_std()
+                        .unwrap_or_default()
+                        .saturating_add(Duration::from_secs(1))
                 }
+                _ => Duration::ZERO,
             };
+            let domain_delay = due_in
+                .max(state.held(domain, &*self.clock))
+                .min(CERT_REFRESH_INTERVAL);
             earliest = Some(match earliest {
                 Some(prev) => prev.min(domain_delay),
                 None => domain_delay,
@@ -929,10 +935,7 @@ impl CertCache {
             let now = self.clock.now();
             let valid = entry.validity.is_valid_at(now);
             let needs_renewal = entry.validity.is_expired_at(now) || now > entry.renew_at;
-            let retry_ready = state
-                .retries
-                .get(domain)
-                .is_none_or(|r| r.next_retry_at.is_ready(now));
+            let retry_ready = state.held(domain, &*self.clock).is_zero();
             let not_renewing = !state.renewing.contains(domain);
             (
                 valid.then(|| Arc::clone(&entry.bundle.certified)),
@@ -983,10 +986,7 @@ impl CertCache {
             if state.renewing.contains(domain) || !owns(domain) {
                 continue;
             }
-            let retry_ready = state
-                .retries
-                .get(domain)
-                .is_none_or(|r| r.next_retry_at.is_ready(now));
+            let retry_ready = state.held(domain, &*self.clock).is_zero();
             if !retry_ready {
                 continue;
             }
@@ -1043,10 +1043,7 @@ impl CertCache {
             if !has_demand {
                 return Ok(());
             }
-            let retry_ready = state
-                .retries
-                .get(domain)
-                .is_none_or(|r| r.next_retry_at.is_ready(now));
+            let retry_ready = state.held(domain, &*self.clock).is_zero();
             if !retry_ready {
                 return Ok(());
             }
@@ -1182,22 +1179,17 @@ impl CertCache {
         state: &mut CacheState,
         domain: &str,
     ) -> (u32, Duration) {
-        let now = self.clock.now();
         let failures = state
             .retries
             .get(domain)
             .map_or(0, |r| r.consecutive_failures)
             .saturating_add(1);
         let backoff = retry_backoff_delay(failures);
-        let delta = TimeDelta::from_std(backoff).unwrap_or_else(|_| TimeDelta::hours(1));
-        let next_retry_at = now
-            .checked_add_signed(delta)
-            .map_or(RetryDeadline::Overflow, RetryDeadline::At);
         state.retries.insert(
             domain.to_string(),
             RetryState {
                 consecutive_failures: failures,
-                next_retry_at,
+                backoff: Hold::new(&*self.clock, backoff),
             },
         );
         (failures, backoff)
@@ -1366,23 +1358,33 @@ mod tests {
     use super::*;
     use crate::{cert::certified_key_from_pem, serve::tls_acceptor_with_resolver};
 
+    /// The wall clock and the monotonic clock.
     #[derive(Debug)]
-    struct FakeClock(RwLock<DateTime<Utc>>);
+    struct FakeClock(RwLock<(DateTime<Utc>, Instant)>);
 
     impl FakeClock {
         fn new(t: DateTime<Utc>) -> Self {
-            Self(RwLock::new(t))
+            Self(RwLock::new((t, Instant::now())))
         }
 
         fn advance(&self, delta: TimeDelta) {
-            let mut guard = self.0.write().unwrap();
-            *guard += delta;
+            self.set_wall(delta);
+            self.0.write().unwrap().1 += delta.to_std().expect("time goes forward");
+        }
+
+        /// Move only the wall clock, as someone who sets it does.
+        fn set_wall(&self, delta: TimeDelta) {
+            self.0.write().unwrap().0 += delta;
         }
     }
 
     impl CertClock for FakeClock {
         fn now(&self) -> DateTime<Utc> {
-            *self.0.read().unwrap()
+            self.0.read().unwrap().0
+        }
+
+        fn monotonic(&self) -> Instant {
+            self.0.read().unwrap().1
         }
     }
 
@@ -2065,7 +2067,7 @@ mod tests {
         ));
 
         // Clock moves back before `not_before`: must report NotYetValid, not Valid or Expired.
-        clock.advance(TimeDelta::hours(-1));
+        clock.set_wall(TimeDelta::hours(-1));
         assert_eq!(cache.status(domain), CachedCertStatus::NotYetValid);
     }
 
@@ -2272,9 +2274,9 @@ mod tests {
         // earlier than renew_at (e.g. clock moved back during the attempt), simulate a retry_at
         // before renew_at by moving clock back 1h, failing, then advancing 2 minutes.
         // Here we directly test the exact scenario: clock jumps back 1h before record_renewal_failure.
-        clock.advance(TimeDelta::hours(-1));
-        cache.record_renewal_failure(domain); // next_retry_at = (renew_at - 1h + 1s) + 120s < renew_at
-        clock.advance(TimeDelta::minutes(5)); // now > next_retry_at, but now < renew_at!
+        clock.set_wall(TimeDelta::hours(-1));
+        cache.record_renewal_failure(domain); // retry at (renew_at - 1h + 1s) + 120s < renew_at
+        clock.advance(TimeDelta::minutes(5)); // now > retry time, but now < renew_at!
 
         // Sweep must not renew yet, AND next_wakeup_delay must be positive (waiting for renew_at),
         // not Duration::ZERO (which would busy-spin).
@@ -2451,8 +2453,32 @@ mod tests {
         assert_eq!(sweep.len(), 1);
         assert!(sweep[0].1.is_err());
         assert_eq!(cache.consecutive_failures(domain), 1);
-        assert_eq!(cache.next_wakeup_delay(), Some(CERT_REFRESH_INTERVAL));
+        assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
         assert!(cache.renew_due_domains(&issuer).await.is_empty());
+    }
+
+    /// The backoff ends on time after the wall clock was set back, and also after the monotonic clock
+    /// stood still while the host slept.
+    #[tokio::test]
+    async fn a_set_clock_does_not_make_the_retry_backoff_longer() {
+        let domain = "node.tail.ts.net";
+        for (set, pass) in [(TimeDelta::days(-30), 60), (TimeDelta::seconds(60), 0)] {
+            let clock = Arc::new(FakeClock::new(
+                Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap(),
+            ));
+            let issuer = FakeIssuer::new(clock.clone(), TimeDelta::days(90));
+            issuer.set_fail(true);
+            let cache = Arc::new(CertCache::with_clock(clock.clone()));
+            let _r = cache.resolver_for(domain).unwrap();
+            assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
+            assert!(cache.renew_due_domains(&issuer).await.is_empty());
+
+            clock.set_wall(set);
+            assert_eq!(cache.next_wakeup_delay(), Some(Duration::from_secs(pass)));
+            clock.advance(TimeDelta::seconds(pass as i64));
+            issuer.set_fail(false);
+            assert!(cache.renew_due_domains(&issuer).await[0].1.is_ok());
+        }
     }
 
     #[tokio::test]
