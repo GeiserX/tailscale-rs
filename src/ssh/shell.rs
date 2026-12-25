@@ -47,7 +47,7 @@ use crate::{
     Device,
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler,
-        account::{self, PrivDrop, ResolvedUser},
+        account::{Accounts, ResolvedUser},
         knobs,
         recording::{CastHeader, RecordingRejected, SessionRecording, TailnetDialer},
     },
@@ -781,12 +781,7 @@ async fn start_shell(
 
     // Before the fork, because this reads the group database, which can also block. The groups are those
     // that the database gives now to the name and the primary group of the login's account.
-    let drop_privileges = {
-        let user = user.clone();
-        tokio::task::spawn_blocking(move || PrivDrop::to(&user))
-            .await
-            .map_err(std::io::Error::other)??
-    };
+    let drop_privileges = Accounts::for_login().priv_drop(user).await?;
 
     // The child enters this directory while it is still root. `PrivDrop` goes on to the home.
     let cmd = pty_process::Command::new(&user.shell)
@@ -1477,7 +1472,8 @@ mod tests {
         ResolvedUser {
             home: home.into(),
             shell: "/bin/sh".into(),
-            ..account::resolve(&nix::unistd::Uid::current().to_string())
+            ..Accounts::for_login()
+                .resolve(&nix::unistd::Uid::current().to_string())
                 .await
                 .unwrap()
         }

@@ -1,8 +1,9 @@
 //! Local accounts: who a session runs as, and how its process becomes that user.
 
-use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf};
+use std::{ffi::CString, io, os::unix::ffi::OsStrExt as _, path::PathBuf, time::Duration};
 
 use nix::unistd::{Gid, Uid, User};
+use tokio::sync::Semaphore;
 
 /// Default shell used when a resolved user has no shell set in the passwd database.
 const DEFAULT_SHELL: &str = "/bin/sh";
@@ -79,28 +80,121 @@ fn lookup_blocking(name: &str) -> io::Result<Option<ResolvedUser>> {
     Ok(user?.map(ResolvedUser::from))
 }
 
-/// [`lookup_blocking`] off the async threads: a directory service can take long to answer.
-pub(super) async fn lookup(name: &str) -> io::Result<Option<ResolvedUser>> {
-    let name = name.to_owned();
-    tokio::task::spawn_blocking(move || lookup_blocking(&name))
-        .await
-        .map_err(io::Error::other)?
+/// How long the account database may take to answer (Go `util/osuser/user.go:163,203`).
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// The most questions of one kind that wait for the account database. Nobody can stop a thread that asks
+/// it, so a question counts until its answer comes, also when nobody waits for that any more. This
+/// limits the threads that a database without answers can hold.
+const MAX_QUESTIONS: usize = 16;
+
+/// The questions of logins, and of the shells that start.
+static LOGINS: Semaphore = Semaphore::const_new(MAX_QUESTIONS);
+
+/// The questions about clients that are in. They have their own places, so that logins cannot take them.
+static CLIENTS: Semaphore = Semaphore::const_new(MAX_QUESTIONS);
+
+/// The account database, for one kind of question. Every question is asked off the async threads,
+/// because a directory service can take long to answer. After [`ANSWER_LIMIT`] the database counts as
+/// one that did not answer.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Accounts {
+    places: &'static Semaphore,
+    limit: Duration,
+    look_up: fn(&str) -> io::Result<Option<ResolvedUser>>,
 }
 
-/// Resolve `local_user` against the local passwd database.
-///
-/// **Fail-closed:** a missing entry and a lookup error both yield `Err`, so callers never proceed
-/// to spawn a shell for an unresolved user.
-pub(super) async fn resolve(local_user: &str) -> io::Result<ResolvedUser> {
-    match lookup(local_user).await {
-        Ok(Some(user)) => Ok(user),
-        Ok(None) => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("ssh: local user {local_user:?} not found in passwd database"),
-        )),
-        Err(e) => Err(io::Error::other(format!(
-            "ssh: resolving local user {local_user:?} failed: {e}"
-        ))),
+impl Accounts {
+    /// For a login, and for a shell that starts.
+    pub(super) fn for_login() -> Self {
+        Self {
+            places: &LOGINS,
+            limit: ANSWER_LIMIT,
+            look_up: lookup_blocking,
+        }
+    }
+
+    /// For a client that is in.
+    pub(super) fn for_client() -> Self {
+        Self {
+            places: &CLIENTS,
+            ..Self::for_login()
+        }
+    }
+
+    /// One that answers with `look_up`.
+    #[cfg(test)]
+    pub(super) fn that(look_up: fn(&str) -> io::Result<Option<ResolvedUser>>) -> Self {
+        Self {
+            places: Box::leak(Box::new(Semaphore::new(MAX_QUESTIONS))),
+            limit: ANSWER_LIMIT,
+            look_up,
+        }
+    }
+
+    async fn ask<T: Send + 'static>(
+        &self,
+        question: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let answer = async {
+            let place = self.places.acquire().await.map_err(io::Error::other)?;
+            let asking = move || {
+                let _place = place;
+                question()
+            };
+            let answer = tokio::task::spawn_blocking(asking).await;
+            answer.map_err(io::Error::other)?
+        };
+        let late = |_| Err(io::Error::from(io::ErrorKind::TimedOut));
+        tokio::time::timeout(self.limit, answer)
+            .await
+            .unwrap_or_else(late)
+    }
+
+    async fn lookup(&self, name: &str) -> io::Result<Option<ResolvedUser>> {
+        let (name, look_up) = (name.to_owned(), self.look_up);
+        self.ask(move || look_up(&name)).await
+    }
+
+    /// Resolve `local_user` against the local passwd database.
+    ///
+    /// **Fail-closed:** a missing entry and a lookup error both yield `Err`, so callers never proceed
+    /// to spawn a shell for an unresolved user.
+    pub(super) async fn resolve(&self, local_user: &str) -> io::Result<ResolvedUser> {
+        match self.lookup(local_user).await {
+            Ok(Some(user)) => Ok(user),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("ssh: local user {local_user:?} not found in passwd database"),
+            )),
+            Err(e) => Err(io::Error::other(format!(
+                "ssh: resolving local user {local_user:?} failed: {e}"
+            ))),
+        }
+    }
+
+    /// Look up whether a policy's `"="` may map a client that asks for `name` to that account.
+    pub(super) async fn may_run_as_itself(&self, name: &str, known: Option<bool>) -> bool {
+        // gokrazy has no user database, and all its programs run as root. Go exempts it.
+        if cfg!(target_os = "linux") && std::path::Path::new("/gokrazy").is_dir() {
+            return true;
+        }
+        may_map_to(&self.lookup(name).await, known)
+    }
+
+    /// Look up whether `name` is still the account `at_login`. If not, this returns why.
+    pub(super) async fn changed_since(
+        &self,
+        name: &str,
+        at_login: &ResolvedUser,
+    ) -> Option<String> {
+        identity_change(name, &self.lookup(name).await, at_login)
+    }
+
+    /// The [`PrivDrop`] that makes a process become `user`. It reads the group database.
+    pub(super) async fn priv_drop(&self, user: &ResolvedUser) -> io::Result<PrivDrop> {
+        let user = user.clone();
+        self.ask(move || PrivDrop::to(&user)).await
     }
 }
 
@@ -120,15 +214,6 @@ fn may_map_to(found: &io::Result<Option<ResolvedUser>>, known: Option<bool>) -> 
             known.unwrap_or(false)
         }
     }
-}
-
-/// Look up whether a policy's `"="` may map a client that asks for `name` to that account.
-pub(super) async fn may_run_as_itself(name: &str, known: Option<bool>) -> bool {
-    // gokrazy has no user database, and all its programs run as root. Go exempts it.
-    if cfg!(target_os = "linux") && std::path::Path::new("/gokrazy").is_dir() {
-        return true;
-    }
-    may_map_to(&lookup(name).await, known)
 }
 
 /// Why `name` is no longer the account that it was at the login, or `None` if it is (Go
@@ -152,11 +237,6 @@ fn identity_change(
             None
         }
     }
-}
-
-/// Look up whether `name` is still the account `at_login`. If not, this returns why.
-pub(super) async fn changed_since(name: &str, at_login: &ResolvedUser) -> Option<String> {
-    identity_change(name, &lookup(name).await, at_login)
 }
 
 /// The groups of a session: the primary group first, then the others, each once.
@@ -321,7 +401,7 @@ pub(super) struct PrivDrop(Vec<PrivDropStep>);
 
 impl PrivDrop {
     /// The steps that make a process of this daemon run as `user`.
-    pub(super) fn to(user: &ResolvedUser) -> io::Result<Self> {
+    fn to(user: &ResolvedUser) -> io::Result<Self> {
         let name = CString::new(user.name.as_str())?;
         let groups = primary_first(user.gid, group_list(&name, user.gid)?);
         // Only root may set groups. A daemon that is not root can still run a session as itself, if
@@ -458,25 +538,49 @@ mod tests {
     #[tokio::test]
     async fn the_account_database_tells_root_from_others() {
         for name in ["root", "0", "00"] {
-            assert!(lookup(name).await.unwrap().unwrap().is_root(), "{name}");
-            assert!(!may_run_as_itself(name, None).await, "{name}");
+            assert!(
+                Accounts::for_login()
+                    .lookup(name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_root(),
+                "{name}"
+            );
+            assert!(
+                !Accounts::for_login().may_run_as_itself(name, None).await,
+                "{name}"
+            );
         }
         let me = User::from_uid(Uid::current()).unwrap().unwrap();
         for name in [me.name.clone(), me.uid.to_string()] {
-            let found = lookup(&name).await.unwrap().unwrap();
+            let found = Accounts::for_login().lookup(&name).await.unwrap().unwrap();
             assert_eq!((&found.name, found.uid), (&me.name, me.uid));
-            assert_eq!(may_run_as_itself(&name, None).await, !found.is_root());
+            assert_eq!(
+                Accounts::for_login().may_run_as_itself(&name, None).await,
+                !found.is_root()
+            );
         }
         let long = "a".repeat(MAX_NAME_LEN + 1);
         for name in ["", "-u", "+0", "a\0b", "a\nb", "no-such-user-xyz", &long] {
-            assert_eq!(lookup(name).await.unwrap(), None, "{name:?}");
-            assert!(!may_run_as_itself(name, None).await, "{name:?}");
+            assert_eq!(
+                Accounts::for_login().lookup(name).await.unwrap(),
+                None,
+                "{name:?}"
+            );
+            assert!(
+                !Accounts::for_login().may_run_as_itself(name, None).await,
+                "{name:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn resolving_an_unknown_user_fails_closed() {
-        let error = resolve("definitely-not-a-real-user-xyz").await.unwrap_err();
+        let error = Accounts::for_login()
+            .resolve("definitely-not-a-real-user-xyz")
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
@@ -724,5 +828,60 @@ mod tests {
             back.split_whitespace().collect::<Vec<_>>(),
             [user.uid.to_string(), user.gid.to_string()]
         );
+    }
+
+    /// A database that does not answer counts as one after the limit, and holds only a few threads
+    /// until it answers.
+    #[tokio::test]
+    async fn a_question_without_an_answer_has_a_limit() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        #[derive(Default)]
+        struct Stuck {
+            asked: Mutex<usize>,
+            answers: Mutex<bool>,
+            changed: Condvar,
+        }
+
+        let accounts: &Accounts = Box::leak(Box::new(Accounts {
+            limit: Duration::from_millis(100),
+            ..Accounts::that(|_| Ok(None))
+        }));
+        let stuck = Arc::new(Stuck::default());
+        let ask = || {
+            let stuck = stuck.clone();
+            accounts.ask(move || {
+                *stuck.asked.lock().unwrap() += 1;
+                let mut answers = stuck.answers.lock().unwrap();
+                while !*answers {
+                    answers = stuck.changed.wait(answers).unwrap();
+                }
+                Ok(())
+            })
+        };
+        for _ in 0..2 {
+            let mut asking = tokio::task::JoinSet::new();
+            for question in (0..MAX_QUESTIONS).map(|_| ask()).collect::<Vec<_>>() {
+                let limited = tokio::time::timeout(Duration::from_secs(5), question);
+                asking.spawn(limited);
+            }
+            for answer in asking.join_all().await {
+                let error = answer.expect("it has a limit").expect_err("no answer");
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+        assert_eq!(*stuck.asked.lock().unwrap(), MAX_QUESTIONS, "threads");
+        // For a login that is a refusal, and a client that is in stays.
+        accounts.resolve("alice").await.expect_err("no answer");
+        assert!(!accounts.may_run_as_itself("alice", None).await);
+        assert!(accounts.may_run_as_itself("alice", Some(true)).await);
+        let alice = user("alice", 1000);
+        assert_eq!(accounts.changed_since("alice", &alice).await, None);
+
+        *stuck.answers.lock().unwrap() = true;
+        stuck.changed.notify_all();
+        let free = async { while ask().await.is_err() {} };
+        let free = tokio::time::timeout(Duration::from_secs(5), free);
+        free.await.expect("the places are free again");
     }
 }

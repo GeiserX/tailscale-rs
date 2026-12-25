@@ -22,7 +22,10 @@ use ts_control::{SshAction, SshConnIdentity, SshPolicy, SshRequestedUser};
 
 use crate::{
     Device,
-    ssh::{SshAccept, SshDecision, SshDenyReason, TailnetServer, account, account::ResolvedUser},
+    ssh::{
+        SshAccept, SshDecision, SshDenyReason, TailnetServer,
+        account::{Accounts, ResolvedUser},
+    },
 };
 
 type Request = (ChannelId, ChannelEvent);
@@ -937,19 +940,34 @@ struct Grant {
     may_run_as_itself: bool,
     /// The account of the sessions, if they need one: see [`ChannelHandler::NEEDS_LOCAL_USER`].
     account: Option<ResolvedUser>,
+    accounts: Accounts,
     initial: SshAccept,
     final_accept: SshAccept,
     rule_end: Option<i64>,
 }
 
 /// Why the account of `accept` is no longer the one that it was at login, or `None` if it is.
-async fn account_change(accept: &SshAccept, at_login: Option<&ResolvedUser>) -> Option<String> {
-    account::changed_since(&accept.local_user, at_login?).await
+async fn account_change(
+    accounts: Accounts,
+    accept: &SshAccept,
+    at_login: Option<&ResolvedUser>,
+) -> Option<String> {
+    accounts.changed_since(&accept.local_user, at_login?).await
 }
 
 /// Whether the rule that ends at `rule_end` has expired.
 fn rule_expired(rule_end: Option<i64>, now: i64) -> bool {
     rule_end.is_some_and(|end| end <= now)
+}
+
+/// Returns at the second `rule_end`, or never if there is none.
+async fn rule_ends(rule_end: Option<i64>) {
+    let Some(end) = rule_end.and_then(|end| u64::try_from(end).ok()) else {
+        return std::future::pending().await;
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = Duration::from_secs(end).saturating_sub(now.unwrap_or_default());
+    tokio::time::sleep(left).await;
 }
 
 /// Judge `grant` now, on every change of `policy` and when the matching rule expires (Go
@@ -958,15 +976,30 @@ fn rule_expired(rule_end: Option<i64>, now: i64) -> bool {
 ///
 /// The first judgement covers a change since the login was decided (Go `AuthLogCallback`,
 /// `ssh/tailssh/tailssh.go:573-579`).
+///
+/// The policy never waits for the account database: it is judged with the last known answer, and again
+/// when the new one is there.
 async fn grant_revoked(
     grant: &Grant,
     mut policy: tokio::sync::watch::Receiver<Option<SshPolicy>>,
 ) -> Option<String> {
-    loop {
+    let ask = async || {
         let known = Some(grant.may_run_as_itself);
+        tokio::join!(
+            grant.accounts.may_run_as_itself(&grant.ssh_user, known),
+            account_change(grant.accounts, &grant.final_accept, grant.account.as_ref()),
+        )
+    };
+    let mut may_run_as_itself = grant.may_run_as_itself;
+    let mut answer = std::pin::pin!(ask());
+    let mut asking = true;
+    // A question under way goes on when something changes, so that many changes cannot keep it from its
+    // answer. Another one follows it.
+    let mut ask_again = false;
+    loop {
         let requested = SshRequestedUser {
             name: &grant.ssh_user,
-            may_run_as_itself: account::may_run_as_itself(&grant.ssh_user, known).await,
+            may_run_as_itself,
         };
         let now = crate::ssh::now_unix_secs();
         let (fresh, rule_end) = match &*policy.borrow_and_update() {
@@ -978,22 +1011,24 @@ async fn grant_revoked(
         if change.is_some() {
             return change;
         }
-        let change = account_change(&grant.final_accept, grant.account.as_ref()).await;
-        if change.is_some() {
-            return change;
+        if ask_again && !asking {
+            answer.set(ask());
+            (asking, ask_again) = (true, false);
         }
-        let rule_ends = async {
-            match rule_end {
-                Some(end) => {
-                    let left = u64::try_from(end.saturating_sub(now)).unwrap_or_default();
-                    tokio::time::sleep(Duration::from_secs(left.max(1))).await;
-                }
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
-            changed = policy.changed() => changed.ok()?,
-            () = rule_ends => {}
+            biased;
+            changed = policy.changed() => {
+                changed.ok()?;
+                ask_again = true;
+            }
+            () = rule_ends(rule_end) => ask_again = true,
+            (may, change) = &mut answer, if asking => {
+                if change.is_some() {
+                    return change;
+                }
+                may_run_as_itself = may;
+                asking = false;
+            }
         }
     }
 }
@@ -1457,7 +1492,10 @@ impl<H: ChannelHandler> ChannelServer<H> {
             .map_err(|e| format!("policy lookup failed: {e}"))?;
         let expired = rule_expired(self.rule_end, crate::ssh::now_unix_secs());
         let change = match material_policy_change(initial, final_action, &fresh.decision, expired) {
-            None => account_change(final_action, ctx.account.as_ref()).await,
+            None => {
+                let accounts = Accounts::for_client();
+                account_change(accounts, final_action, ctx.account.as_ref()).await
+            }
             change => change,
         };
         change.map_or(Ok(()), Err)
@@ -1497,7 +1535,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         };
         let mut account = None;
         if H::NEEDS_LOCAL_USER {
-            match account::resolve(&accept.local_user).await {
+            match Accounts::for_login().resolve(&accept.local_user).await {
                 Ok(user) => account = Some(user),
                 Err(error) => {
                     // The same text for every cause, so it does not tell which users exist.
@@ -1692,6 +1730,7 @@ where
             ssh_user: ctx.ssh_user.clone(),
             may_run_as_itself: self.may_run_as_itself,
             account: ctx.account.clone(),
+            accounts: Accounts::for_client(),
             initial: initial.clone(),
             final_accept: final_accept.clone(),
             rule_end: self.rule_end,
@@ -1973,7 +2012,7 @@ pub(crate) mod tests {
         MAX_CHANNELS_PER_CONN, Revoker, SshActionFetcher, SshActionResponse, at_channel_cap,
         delegate_target, expand_delegate_url, unsupported_action_refusal,
     };
-    use crate::ssh::SshAccept;
+    use crate::ssh::{SshAccept, account::Accounts};
 
     /// A transport that stops taking bytes when it is told to.
     struct Stalling {
@@ -3622,6 +3661,7 @@ pub(crate) mod tests {
                 ssh_user: "alice".to_owned(),
                 may_run_as_itself: true,
                 account: None,
+                accounts: Accounts::for_client(),
                 initial: accept.clone(),
                 final_accept: accept,
                 rule_end,
@@ -3703,6 +3743,7 @@ pub(crate) mod tests {
                 ssh_user: user.clone(),
                 may_run_as_itself: true,
                 account: None,
+                accounts: Accounts::for_client(),
                 initial: accept.clone(),
                 final_accept: accept,
                 rule_end: None,
@@ -3722,7 +3763,7 @@ pub(crate) mod tests {
         use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
 
         let uid = Uid::current().to_string();
-        let me = crate::ssh::account::resolve(&uid).await.unwrap();
+        let me = Accounts::for_login().resolve(&uid).await.unwrap();
         let policy = SshPolicy {
             rules: vec![SshRule {
                 rule_expires: None,
@@ -3755,6 +3796,7 @@ pub(crate) mod tests {
                 ssh_user: "visitor".to_owned(),
                 may_run_as_itself: false,
                 account: Some(at_login.clone()),
+                accounts: Accounts::for_client(),
                 initial: accept.clone(),
                 final_accept: accept,
                 rule_end: None,
@@ -3764,5 +3806,104 @@ pub(crate) mod tests {
             let judged = tokio::time::timeout(Duration::from_secs(2), judged).await;
             assert_eq!(judged.is_ok(), ends, "{at_login:?}: {judged:?}");
         }
+    }
+
+    /// A login by a rule that maps every user to `"="`, and its policy. `ends` is the end of the rule.
+    fn identity_grant(
+        accounts: Accounts,
+        ends: Option<i64>,
+    ) -> (super::Grant, Option<ts_control::SshPolicy>) {
+        use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
+
+        let policy = SshPolicy {
+            rules: vec![SshRule {
+                rule_expires: ends.and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
+                principals: vec![SshPrincipal {
+                    any: true,
+                    ..Default::default()
+                }],
+                ssh_users: [("*".to_owned(), "=".to_owned())].into(),
+                action: Some(SshAction {
+                    accept: true,
+                    ..Default::default()
+                }),
+                accept_env: vec![],
+            }],
+        };
+        let accept = SshAccept {
+            local_user: "alice".to_owned(),
+            ..accept(&[], "", "")
+        };
+        let grant = super::Grant {
+            id: ts_control::SshConnIdentity {
+                stable_id: "n1".to_owned(),
+                src_ip: "100.64.0.1".parse().unwrap(),
+                user_login: None,
+            },
+            ssh_user: "alice".to_owned(),
+            may_run_as_itself: true,
+            account: None,
+            accounts,
+            initial: accept.clone(),
+            final_accept: accept,
+            rule_end: ends,
+        };
+        (grant, Some(policy))
+    }
+
+    /// An account database that is slow to answer holds up no end that the policy asks for: neither a
+    /// change of the policy nor the end of a rule.
+    #[tokio::test]
+    async fn a_slow_account_lookup_does_not_hold_up_the_policy() {
+        let slow = || {
+            Accounts::that(|_| {
+                std::thread::sleep(Duration::from_secs(4));
+                Err(std::io::Error::other("no answer"))
+            })
+        };
+        let early = Duration::from_secs(3);
+
+        let (grant, policy) = identity_grant(slow(), None);
+        let (edit, watched) = tokio::sync::watch::channel(policy);
+        let judged = super::grant_revoked(&grant, watched);
+        tokio::pin!(judged);
+        let first = tokio::time::timeout(Duration::from_millis(200), &mut judged).await;
+        assert!(first.is_err(), "the policy still allows it: {first:?}");
+        let start = std::time::Instant::now();
+        edit.send(None).unwrap();
+        assert!(judged.await.is_some());
+        assert!(start.elapsed() < Duration::from_secs(1), "at once");
+
+        let soon = crate::ssh::now_unix_secs() + 2;
+        let (grant, policy) = identity_grant(slow(), Some(soon));
+        let (_policy, watched) = tokio::sync::watch::channel(policy);
+        let judged = tokio::time::timeout(early, super::grant_revoked(&grant, watched)).await;
+        judged.expect("the rule ends on time").expect("a reason");
+        assert!(crate::ssh::now_unix_secs() >= soon, "not before its end");
+    }
+
+    /// The account still counts while the policy changes again and again.
+    #[tokio::test]
+    async fn policy_changes_do_not_hold_up_an_account_lookup() {
+        let gone = Accounts::that(|_| {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(None)
+        });
+        let (grant, policy) = identity_grant(gone, None);
+        let (edit, watched) = tokio::sync::watch::channel(policy.clone());
+        let changes = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                edit.send(policy.clone()).unwrap();
+            }
+        };
+        let judged = async {
+            tokio::select! {
+                judged = super::grant_revoked(&grant, watched) => judged,
+                () = changes => unreachable!(),
+            }
+        };
+        let judged = tokio::time::timeout(Duration::from_secs(3), judged).await;
+        judged.expect("its answer comes").expect("a reason");
     }
 }

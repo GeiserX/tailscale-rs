@@ -302,9 +302,13 @@ impl crate::Device {
             user_login: Some(owner.login_name.clone()),
         };
 
+        let accounts = match known {
+            Some(_) => account::Accounts::for_client(),
+            None => account::Accounts::for_login(),
+        };
         let requested = SshRequestedUser {
             name: requested_user,
-            may_run_as_itself: account::may_run_as_itself(requested_user, known).await,
+            may_run_as_itself: accounts.may_run_as_itself(requested_user, known).await,
         };
         let (decision, rule_end) =
             policy.evaluate_with_end_at_unix(&id, requested, now_unix_secs());
