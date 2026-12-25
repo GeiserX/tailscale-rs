@@ -232,8 +232,13 @@ enum PrivDropStep {
     SetGid(Gid),
     /// Set the real/effective/saved user id. After it, nothing else can change.
     SetUid(Uid),
-    /// Fail unless the process now runs as this user and group.
-    Verify(Uid, Gid),
+    /// Fail unless the process now runs as `to` and cannot go back to `from`.
+    Verify {
+        /// The effective user and group of the daemon.
+        from: (Uid, Gid),
+        /// The user and group of the session.
+        to: (Uid, Gid),
+    },
     /// Go to this directory, with the rights of the user. If that fails, stay where the process is.
     EnterHome(CString),
 }
@@ -246,8 +251,10 @@ impl PrivDropStep {
             Self::SetGroups(groups) => set_groups(groups),
             Self::SetGid(gid) => Ok(nix::unistd::setgid(*gid)?),
             Self::SetUid(uid) => Ok(nix::unistd::setuid(*uid)?),
-            Self::Verify(uid, gid) => {
-                if nix::unistd::geteuid() == *uid && nix::unistd::getegid() == *gid {
+            Self::Verify { from, to } => {
+                let real = (nix::unistd::getuid(), nix::unistd::getgid());
+                let effective = (nix::unistd::geteuid(), nix::unistd::getegid());
+                if real == *to && effective == *to && !can_go_back(*from, *to) {
                     Ok(())
                 } else {
                     Err(nix::errno::Errno::EPERM.into())
@@ -259,6 +266,21 @@ impl PrivDropStep {
             }
         }
     }
+}
+
+/// Whether this process, which now runs as `to`, can take back an ID that it had in `from` (Go
+/// `assertPrivilegesWereDroppedByAttemptingToUnDrop`, `ssh/tailssh/incubator.go:872-884`).
+/// Async-signal-safe.
+///
+/// It finds what the real and the effective IDs do not show: a saved ID, or a capability to change
+/// them. If it returns true, the process can have that ID again, and must end.
+fn can_go_back(from: (Uid, Gid), to: (Uid, Gid)) -> bool {
+    // Root can become anybody, so a session of root has nothing to lose.
+    if to.0.is_root() {
+        return false;
+    }
+    (from.1 != to.1 && nix::unistd::setegid(from.1).is_ok())
+        || (from.0 != to.0 && nix::unistd::seteuid(from.0).is_ok())
 }
 
 /// How a session's process becomes its user (Go `doDropPrivileges`,
@@ -279,18 +301,19 @@ impl PrivDrop {
         let keep = !nix::unistd::geteuid().is_root() && has_groups(&groups);
         let home = CString::new(user.home.as_os_str().as_bytes())?;
         let groups = (!keep).then_some(groups);
-        Ok(Self::plan(user.uid, user.gid, groups, home))
+        let from = (Uid::effective(), Gid::effective());
+        Ok(Self::plan(from, (user.uid, user.gid), groups, home))
     }
 
     /// The order is what makes it safe: the groups and the gid need the privilege that `setuid`
     /// gives up, so the uid goes after them. The home comes last, so that root's rights open no
     /// directory for the user (Go `ssh/tailssh/incubator.go:894-899`).
-    fn plan(uid: Uid, gid: Gid, groups: Option<Vec<Gid>>, home: CString) -> Self {
+    fn plan(from: (Uid, Gid), to: (Uid, Gid), groups: Option<Vec<Gid>>, home: CString) -> Self {
         let mut steps = Vec::with_capacity(5);
         steps.extend(groups.map(PrivDropStep::SetGroups));
-        steps.push(PrivDropStep::SetGid(gid));
-        steps.push(PrivDropStep::SetUid(uid));
-        steps.push(PrivDropStep::Verify(uid, gid));
+        steps.push(PrivDropStep::SetGid(to.1));
+        steps.push(PrivDropStep::SetUid(to.0));
+        steps.push(PrivDropStep::Verify { from, to });
         steps.push(PrivDropStep::EnterHome(home));
         Self(steps)
     }
@@ -424,14 +447,16 @@ mod tests {
     fn the_steps_are_groups_then_gid_then_uid_then_the_check_then_home() {
         let me = ResolvedUser::from(User::from_uid(Uid::current()).unwrap().unwrap());
         let groups = gids(&[me.gid.as_raw(), 12]);
-        let PrivDrop(steps) = PrivDrop::plan(me.uid, me.gid, Some(groups.clone()), c"/home".into());
+        let from = (Uid::from_raw(0), Gid::from_raw(0));
+        let to = (me.uid, me.gid);
+        let PrivDrop(steps) = PrivDrop::plan(from, to, Some(groups.clone()), c"/home".into());
         assert_eq!(
             steps,
             [
                 PrivDropStep::SetGroups(groups),
                 PrivDropStep::SetGid(me.gid),
                 PrivDropStep::SetUid(me.uid),
-                PrivDropStep::Verify(me.uid, me.gid),
+                PrivDropStep::Verify { from, to },
                 PrivDropStep::EnterHome(c"/home".into()),
             ]
         );
@@ -482,16 +507,17 @@ mod tests {
     #[test]
     fn a_step_that_fails_stops_the_program() {
         let (uid, gid) = (Uid::effective(), Gid::effective());
-        assert!(run_as(&PrivDrop(vec![PrivDropStep::Verify(uid, gid)]), "id", &[]).is_ok());
+        let verify = |uid, gid| PrivDropStep::Verify {
+            from: (Uid::effective(), Gid::effective()),
+            to: (uid, gid),
+        };
+        assert!(run_as(&PrivDrop(vec![verify(uid, gid)]), "id", &[]).is_ok());
 
         let (other_uid, other_gid) = (
             Uid::from_raw(uid.as_raw() + 1),
             Gid::from_raw(gid.as_raw() + 1),
         );
-        let mut failing = vec![
-            PrivDropStep::Verify(other_uid, gid),
-            PrivDropStep::Verify(uid, other_gid),
-        ];
+        let mut failing = vec![verify(other_uid, gid), verify(uid, other_gid)];
         if !uid.is_root() {
             failing.extend([
                 PrivDropStep::SetGroups(gids(&[54321])),
@@ -501,13 +527,30 @@ mod tests {
         }
         for step in failing {
             // The steps after it would succeed.
-            let plan = PrivDrop(vec![step.clone(), PrivDropStep::Verify(uid, gid)]);
+            let plan = PrivDrop(vec![step.clone(), verify(uid, gid)]);
             let error = run_as(&plan, "id", &[]).expect_err("it must not run");
             assert_eq!(
                 error.raw_os_error(),
                 Some(nix::libc::EPERM),
                 "{step:?}: {error}"
             );
+        }
+    }
+
+    /// An ID that the process still has can be taken back, and one that it never had cannot.
+    #[test]
+    fn an_id_that_can_come_back_is_found() {
+        let now = (Uid::effective(), Gid::effective());
+        // Nobody is this user, so both differ from what the process has.
+        let other = (Uid::from_raw(54321), Gid::from_raw(54321));
+        assert!(can_go_back(now, other), "both can be set again");
+        assert!(can_go_back((now.0, other.1), other), "the user alone");
+        assert!(can_go_back((other.0, now.1), other), "the group alone");
+        assert!(!can_go_back(now, now), "nothing was given up");
+        assert!(!can_go_back(now, (Uid::from_raw(0), other.1)), "root");
+        if !now.0.is_root() {
+            let root = (Uid::from_raw(0), Gid::from_raw(0));
+            assert!(!can_go_back(root, now));
         }
     }
 
@@ -581,6 +624,32 @@ mod tests {
             "a home that only root enters"
         );
         assert_eq!(own.unwrap().trim_end(), home.to_str().unwrap());
+        // A real or a saved ID of root that is left over keeps the program from running.
+        #[cfg(target_os = "linux")]
+        for left in ["real", "saved"] {
+            let (root, to) = (Uid::from_raw(0), user.uid);
+            let (before, after): (Vec<_>, Vec<_>) = drop
+                .0
+                .iter()
+                .cloned()
+                .filter(|step| *step != PrivDropStep::SetUid(to))
+                .partition(|step| {
+                    matches!(step, PrivDropStep::SetGroups(_) | PrivDropStep::SetGid(_))
+                });
+            let (before, after) = (PrivDrop(before), PrivDrop(after));
+            let real = if left == "real" { root } else { to };
+            let mut command = std::process::Command::new("id");
+            // SAFETY: `PrivDrop::apply` and `setresuid` are async-signal-safe.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+                    before.apply()?;
+                    nix::unistd::setresuid(real, to, root)?;
+                    after.apply()
+                });
+            }
+            let error = command.output().expect_err("it must not run");
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EPERM), "{left}");
+        }
         // Neither can come back.
         let back = run_as(&drop, "sh", &["-c", "id -ru; id -rg"]).unwrap();
         assert_eq!(
