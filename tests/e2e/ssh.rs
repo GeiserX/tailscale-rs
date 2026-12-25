@@ -1127,8 +1127,6 @@ fn recorder(
             while let Ok(n @ 1..) = conn.read(&mut buf).await {
                 cast.send_modify(|all| *all += &String::from_utf8_lossy(&buf[..n]));
             }
-            // The session has ended its recording.
-            cast.send_modify(|all| *all += "<end>");
             std::future::pending::<()>().await
         };
         tokio::select! {
@@ -1169,7 +1167,10 @@ async fn a_failed_recording_ends_the_shell_of_a_client_that_left() {
         .unwrap();
     shell.hung_up().await;
     assert!(shell.runs(), "its client only left");
-    assert!(!cast.borrow().contains("<end>"), "it is still recorded");
+    // Longer than the server reads the last output. The end of a recording is an empty chunk.
+    tokio::time::sleep(core::time::Duration::from_secs(1)).await;
+    let ended = cast.borrow().ends_with("\r\n0\r\n\r\n");
+    assert!(!ended, "it is still recorded");
     hang_up.send(()).unwrap();
     shell.ended().await;
 }
