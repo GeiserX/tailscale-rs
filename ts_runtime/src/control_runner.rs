@@ -652,18 +652,26 @@ impl ControlRunner {
                 |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
             )
             .await;
+        self.update_tka_health();
         let Some(authority) = enforced else {
             return;
         };
-        // Observability (Go `tkaFilterNetmapLocked`'s self check → `LockedOut` health warning):
-        // verify SELF's own node-key signature against the freshly-synced Authority and warn if self
-        // is NOT authorized. Self never enters the peer db, so enforcement cannot lock us out of our
-        // own netmap; the health tracker has no such warning, so the signal is a `tracing::warn!`.
-        // `self_node` is `None` only if a sync lands before the first self node; the advisory is
-        // then skipped this cycle.
         if let Some(self_node) = self.self_node.borrow().as_ref() {
             log_self_lockout(self_node, &authority);
         }
+    }
+
+    /// Synchronize the Tailnet Lock health warnings (`tailnet-lock` and
+    /// `no-tailnet-lock-state-dir`) with the current authority, self node, and store backing.
+    fn update_tka_health(&self) {
+        let authority = self.tka_authority.borrow().clone();
+        let self_node = self.self_node.borrow().clone();
+        update_tka_health_state(
+            &self.params.health,
+            authority.as_deref(),
+            self_node.as_ref(),
+            self.authority.lease().is_some(),
+        );
     }
 
     /// Run a control request a caller asked for outside the mailbox. It ends unanswered, which the
@@ -885,16 +893,35 @@ fn self_lock_verdict(
     }
 }
 
-/// Emit the self-locked-out observability signal (Go `tkaFilterNetmapLocked`'s self check → a
-/// `LockedOut` health warning): classify SELF against the freshly-synced `authority` and log.
+/// Update Tailnet Lock health warnings (Go `tkaFilterNetmapLocked` → `SetTKAHealth(LockedOut)` and
+/// `noTailnetLockStateDirWarnable`, `ipn/ipnlocal/tailnet-lock.go:130-135,245-250,562`).
 ///
-/// This is **observability, not enforcement** — self never enters the peer db, so the lock can never
-/// filter our own node out of the netmap. But a self the lock does not authorize means this node's
-/// key-signature is absent or invalid for the active lock, so it cannot prove itself to locked peers
-/// (they will drop it); surfacing that lets an operator notice and re-sign. A never-signed node
-/// (empty signature) logs at `info`, distinct from a present-but-invalid signature (`warn`), so the
-/// common unsigned case does not spam a warning. This fork has no health subsystem, so the operator
-/// signal is a `tracing` event (its observability channel).
+/// Both an unsigned self node (empty signature) and an invalid signature are reported as locked
+/// out, matching Go's `NodeKeyAuthorized` check. When no authority is active, both warnings clear.
+fn update_tka_health_state(
+    health: &crate::health::HealthTracker,
+    authority: Option<&ts_tka::Authority>,
+    self_node: Option<&Node>,
+    has_state_dir: bool,
+) {
+    let Some(authority) = authority else {
+        health.set_tka_health(None);
+        health.set_no_tailnet_lock_state_dir(false);
+        return;
+    };
+    health.set_no_tailnet_lock_state_dir(!has_state_dir);
+    let locked_out = self_node.is_some_and(|node| {
+        !matches!(
+            self_lock_verdict(&node.node_key, &node.key_signature, authority),
+            SelfLockVerdict::Authorized
+        )
+    });
+    health.set_tka_health(locked_out.then_some(crate::health::LOCKED_OUT_TEXT));
+}
+
+/// Log the self-locked-out observability signal alongside the health warning set by
+/// [`update_tka_health_state`]. A never-signed node (empty signature) logs at `info`, distinct from
+/// a present-but-invalid signature (`warn`).
 fn log_self_lockout(self_node: &Node, authority: &ts_tka::Authority) {
     match self_lock_verdict(&self_node.node_key, &self_node.key_signature, authority) {
         SelfLockVerdict::Unsigned => tracing::info!(
@@ -1191,6 +1218,7 @@ mod msg_impl {
                 .await
                 .map_err(std::io::Error::other)?;
             publish_authority_change(self.client.netmap_cache(), &self.tka_authority, change).await;
+            self.update_tka_health();
             Ok(())
         }
 
@@ -3148,6 +3176,7 @@ impl ControlRunner {
         self.legacy.reset();
         // Go `setNetMapLocked(nil)` (`ipn/ipnlocal/local.go:8864,7815`).
         self.params.health.set_control_health(BTreeMap::new());
+        self.params.health.set_tka_health(None);
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
@@ -3423,6 +3452,7 @@ impl ControlRunner {
         // the bus is not installing it.
         self.maybe_sync_tka(lock, msg, install, self_key, ctx.actor_ref().clone())
             .await;
+        self.update_tka_health();
         self.maybe_auto_login();
     }
 }
@@ -5313,6 +5343,50 @@ mod self_lockout_tests {
             matches!(verdict, SelfLockVerdict::LockedOut(_)),
             "a signature the lock cannot authorize must classify as LockedOut, got {verdict:?}"
         );
+    }
+
+    #[test]
+    fn health_state_clears_warnings_when_authority_removed_and_respects_state_dir() {
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let frame: ts_control_serde::MapResponse =
+            serde_json::from_str(&go.full_map).expect("Go's frame decodes");
+        let signed_self = ts_control::Node::from(&frame.node.expect("the self node"));
+        let mut unsigned_self = signed_self.clone();
+        unsigned_self.key_signature.clear();
+        let authority = go.authority();
+        let health = crate::health::HealthTracker::new();
+
+        // With a state dir on disk, unsigned self raises only tailnet-lock, not no-statedir.
+        super::update_tka_health_state(&health, Some(&authority), Some(&unsigned_self), true);
+        let state = health.current_state();
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::TAILNET_LOCK)
+        );
+        assert!(
+            !state
+                .warnings
+                .contains_key(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR)
+        );
+
+        // Without a state dir, both warnings are present.
+        super::update_tka_health_state(&health, Some(&authority), Some(&unsigned_self), false);
+        let state = health.current_state();
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::TAILNET_LOCK)
+        );
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR)
+        );
+
+        // Removing the authority (lock disabled) clears both warnings.
+        super::update_tka_health_state(&health, None, Some(&unsigned_self), false);
+        assert!(health.current_state().warnings.is_empty());
     }
 }
 
@@ -8843,6 +8917,103 @@ pub(crate) mod status_handoff_tests {
                 .warnings
                 .contains_key(crate::health::codes::NOT_IN_MAP_POLL),
             "not-in-map-poll must become visible at 8m"
+        );
+    }
+
+    /// With Tailnet Lock active and an unsigned own key, health reports the lock-out warning (and
+    /// the in-memory warning when no state dir is configured); once a map arrives with a valid
+    /// signature for self, the lock-out warning clears.
+    #[tokio::test]
+    async fn tailnet_lock_health_reports_lockout_and_in_memory_state() {
+        tokio::time::pause();
+        let stack = Stack::start().await;
+        let health = crate::health::HealthTracker::new();
+
+        let go = crate::peer_tracker::tka_wire_tests::go_signed_netmap();
+        let frame: ts_control_serde::MapResponse =
+            serde_json::from_str(&go.full_map).expect("Go's frame decodes");
+        let signed_self = Arc::new(ts_control::Node::from(&frame.node.expect("the self node")));
+        let mut unsigned_self = (*signed_self).clone();
+        unsigned_self.key_signature.clear();
+        let unsigned_self = Arc::new(unsigned_self);
+
+        let authority = Arc::new(go.authority());
+        let tka_authority = watch::Sender::new(Some(authority));
+
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let config = ts_control::Config::default();
+        let registered = AsyncControlClient::unstarted_for_test(
+            &config,
+            &stack.env.keys,
+            Epoch::initial(),
+            LoginGen::next(),
+        );
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority,
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: health.clone(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+
+        entered_rx.await.unwrap();
+        hold_tx.send(true).expect("runner waiting on hold");
+        state_rx.changed().await.unwrap();
+
+        // Map with an unsigned self node while Tailnet Lock is active: both lock-out and
+        // in-memory state warnings must appear.
+        runner.ask(map_status(None, &unsigned_self)).await.unwrap();
+        let state = health.current_state();
+        let lock_warn = state
+            .warnings
+            .get(crate::health::codes::TAILNET_LOCK)
+            .expect("unsigned own key under active Tailnet Lock must raise tailnet-lock warning");
+        assert_eq!(lock_warn.text, crate::health::LOCKED_OUT_TEXT);
+        let mem_warn = state
+            .warnings
+            .get(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR)
+            .expect("in-memory Tailnet Lock store must raise no-tailnet-lock-state-dir warning");
+        assert_eq!(
+            mem_warn.text,
+            crate::health::IN_MEMORY_TAILNET_LOCK_STATE_TEXT
+        );
+
+        // Next map carries a valid signature for self: lock-out clears, in-memory warning stays.
+        runner.ask(map_status(None, &signed_self)).await.unwrap();
+        let state = health.current_state();
+        assert!(
+            !state
+                .warnings
+                .contains_key(crate::health::codes::TAILNET_LOCK),
+            "signed own key must clear tailnet-lock warning"
+        );
+        assert!(
+            state
+                .warnings
+                .contains_key(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR),
+            "in-memory warning must stay while lock is active without a state dir"
         );
     }
 

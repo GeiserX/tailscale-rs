@@ -62,6 +62,11 @@ pub mod codes {
     pub const ROUTER: &str = "router";
     /// Legacy DNS subsystem error (`health/health.go:170`).
     pub const DNS: &str = "dns";
+    /// Legacy Tailnet Lock subsystem error (`health/health.go:177`, `SysTKA`).
+    pub const TAILNET_LOCK: &str = "tailnet-lock";
+    /// Tailnet Lock state is kept only in memory because no state directory was configured
+    /// (`ipn/ipnlocal/tailnet-lock.go:131`).
+    pub const NO_TAILNET_LOCK_STATE_DIR: &str = "no-tailnet-lock-state-dir";
     /// The host DNS configuration could not be applied (`net/dns/manager.go:326`).
     pub const DNS_SET_OS_CONFIG_FAILED: &str = "dns-set-os-config-failed";
     /// Fork-specific warning while the control client pauses its map poll for a slow consumer.
@@ -112,6 +117,14 @@ const WATCH_RESAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Text of the fork-specific warning while the control client holds its map poll for a slow status
 /// consumer.
 pub const CONTROL_STATUS_BEHIND_TEXT: &str = "Processing of coordination-server updates is behind; the map poll is paused until it catches up";
+
+/// Text of [`TAILNET_LOCK`] when this node's own key is not authorized by Tailnet Lock
+/// (Go `health/healthmsg/healthmsg.go:13`).
+pub const LOCKED_OUT_TEXT: &str = "this node is locked out; it will not have connectivity until it is signed. For more info, see https://tailscale.com/s/locked-out";
+
+/// Text of [`NO_TAILNET_LOCK_STATE_DIR`] when Tailnet Lock state cannot be saved to disk
+/// (Go `health/healthmsg/healthmsg.go:14`).
+pub const IN_MEMORY_TAILNET_LOCK_STATE_TEXT: &str = "Tailnet Lock state is only being stored in-memory. Set --statedir to store state on disk, which is more secure. See https://tailscale.com/kb/1226/tailnet-lock#tailnet-lock-state";
 
 /// How serious a health warning is (Go `health/health.go:337-350`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -482,6 +495,30 @@ pub static DNS: Warnable = Warnable {
     title: "",
     severity: Severity::Medium,
     text: |args| args.get(ARG_LEGACY_ERROR).cloned().unwrap_or_default(),
+    depends_on: &[],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
+/// Legacy Tailnet Lock subsystem error (Go `health/health.go:177,182-194,590`, `SetTKAHealth`).
+/// Its text is the bare error, e.g. [`LOCKED_OUT_TEXT`].
+pub static TAILNET_LOCK: Warnable = Warnable {
+    code: codes::TAILNET_LOCK,
+    title: "",
+    severity: Severity::Medium,
+    text: |args| args.get(ARG_LEGACY_ERROR).cloned().unwrap_or_default(),
+    depends_on: &[],
+    impacts_connectivity: false,
+    time_to_visible: Duration::ZERO,
+};
+
+/// Tailnet Lock state is stored only in memory because no state directory was configured
+/// (Go `ipn/ipnlocal/tailnet-lock.go:130-135,562`).
+pub static NO_TAILNET_LOCK_STATE_DIR: Warnable = Warnable {
+    code: codes::NO_TAILNET_LOCK_STATE_DIR,
+    title: "No statedir for Tailnet Lock",
+    severity: Severity::Medium,
+    text: |_| IN_MEMORY_TAILNET_LOCK_STATE_TEXT.to_string(),
     depends_on: &[],
     impacts_connectivity: false,
     time_to_visible: Duration::ZERO,
@@ -1313,6 +1350,29 @@ impl HealthTracker {
             self.set_unhealthy(&CONTROL_STATUS_BEHIND, Args::new());
         } else {
             self.set_healthy(&CONTROL_STATUS_BEHIND);
+        }
+    }
+
+    /// Set or clear the Tailnet Lock health error (Go `Tracker.SetTKAHealth`,
+    /// `health/health.go:590`).
+    pub fn set_tka_health(&self, error: Option<&str>) {
+        match error {
+            Some(msg) => {
+                let mut args = Args::new();
+                args.insert(ARG_LEGACY_ERROR.to_string(), msg.to_string());
+                self.set_unhealthy(&TAILNET_LOCK, args);
+            }
+            None => self.set_healthy(&TAILNET_LOCK),
+        }
+    }
+
+    /// Set or clear [`NO_TAILNET_LOCK_STATE_DIR`] (Go `noTailnetLockStateDirWarnable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:130-135,562`).
+    pub fn set_no_tailnet_lock_state_dir(&self, in_memory: bool) {
+        if in_memory {
+            self.set_unhealthy(&NO_TAILNET_LOCK_STATE_DIR, Args::new());
+        } else {
+            self.set_healthy(&NO_TAILNET_LOCK_STATE_DIR);
         }
     }
 
