@@ -42,6 +42,8 @@ fn region_info(region: &ts_control_serde::DerpRegion) -> ts_derp::RegionInfo {
         name: region.name.to_string(),
         code: region.code.to_string(),
         no_measure_no_home: region.no_measure_no_home,
+        #[allow(deprecated)]
+        avoid: region.avoid,
     }
 }
 

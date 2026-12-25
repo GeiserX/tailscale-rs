@@ -59,6 +59,12 @@ pub struct RegionInfo {
     /// it. It is permitted, however, to communicate with servers in the region to contact
     /// peers that do have this region as their home.
     pub no_measure_no_home: bool,
+
+    /// Old flag of control for a region that is not to be used, replaced by
+    /// [`no_measure_no_home`](Self::no_measure_no_home). A netcheck without UDP measures no latency
+    /// to such a region over HTTPS, and the captive portal check does not use its servers. STUN
+    /// probes ignore the flag.
+    pub avoid: bool,
 }
 
 /// Info about a specific derp server.

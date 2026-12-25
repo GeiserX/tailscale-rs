@@ -40,7 +40,7 @@ pub(crate) fn derp_captive_endpoints(
 ) -> Vec<CaptiveEndpoint> {
     let mut out = Vec::new();
     for (&id, region) in map {
-        if region.info.no_measure_no_home {
+        if region.info.no_measure_no_home || region.info.avoid {
             continue;
         }
         let preferred = preferred_derp == Some(id);
@@ -207,6 +207,33 @@ mod tests {
             drop(sock.shutdown().await);
         });
         (addr, handle)
+    }
+
+    /// Go `net/captivedetection/endpoints.go:91-94`.
+    #[test]
+    fn regions_to_avoid_give_no_endpoints() {
+        let region = |id: u8, flag: &str| {
+            serde_json::json!({
+                "RegionID": id, "RegionCode": "r", "RegionName": "R", flag: true,
+                "Nodes": [{
+                    "Name": "n", "RegionID": id, "HostName": "derp.test", "CanPort80": true,
+                    "IPv4": format!("192.0.2.{id}"),
+                }],
+            })
+        };
+        let json = serde_json::json!({ "Regions": {
+            "1": region(1, "Avoid"),
+            "2": region(2, "NoMeasureNoHome"),
+            "3": region(3, "NoFlag"),
+        }})
+        .to_string();
+        let map: ts_control_serde::DerpMap<'_> = serde_json::from_str(&json).unwrap();
+        let map: DerpMap = ts_control::convert_derp_map(&map).collect();
+        let hosts: Vec<_> = derp_captive_endpoints(&map, None)
+            .into_iter()
+            .map(|e| e.host)
+            .collect();
+        assert_eq!(hosts, ["192.0.2.3"]);
     }
 
     #[tokio::test]

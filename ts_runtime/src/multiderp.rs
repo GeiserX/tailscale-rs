@@ -3103,6 +3103,7 @@ mod tests {
                 name: "r".to_string(),
                 code: "r".to_string(),
                 no_measure_no_home: false,
+                avoid: false,
             },
             servers,
         }

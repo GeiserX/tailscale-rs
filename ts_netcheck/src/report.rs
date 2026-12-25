@@ -1158,6 +1158,7 @@ mod tests {
                     name: format!("Region {id}"),
                     code: format!("r{id}"),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers,
             },
@@ -1718,6 +1719,51 @@ mod tests {
             next_on(&closed(2), &[(1, 4)], 2, ago(2), ago(1), Some(2)),
             Some(1)
         );
+    }
+
+    /// Without UDP, regions are measured over HTTPS. One that control marks with the old `Avoid` flag
+    /// is not (Go `net/netcheck/netcheck.go:1007`).
+    #[tokio::test]
+    async fn https_fallback_leaves_out_a_region_to_avoid() {
+        let mut ports = Vec::new();
+        let mut hits = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            ports.push(listener.local_addr().unwrap().port());
+            let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            hits.push(hit.clone());
+            tokio::spawn(async move {
+                // Each connection closes at once, so the probe fails without a wait.
+                while listener.accept().await.is_ok() {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        let region = |id: usize| {
+            serde_json::json!({
+                "RegionID": id, "RegionCode": "r", "RegionName": "R", "Avoid": id == 1,
+                "Nodes": [{
+                    "Name": "n", "RegionID": id, "HostName": "derp.test", "IPv4": "127.0.0.1",
+                    "IPv6": "none", "STUNPort": -1, "DERPPort": ports[id - 1],
+                }],
+            })
+        };
+        let json = serde_json::json!({ "Regions": { "1": region(1), "2": region(2) } }).to_string();
+        let map: ts_control_serde::DerpMap<'_> = serde_json::from_str(&json).unwrap();
+        let map: DerpMap = ts_control::convert_derp_map(&map).collect();
+
+        let config = ReportConfig {
+            captive_portal_check: false,
+            ..Default::default()
+        };
+        run_report(&map, &config).await.unwrap();
+        let hits: Vec<bool> = hits
+            .iter()
+            .map(|hit| hit.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        assert_eq!(hits, [false, true], "only region 2 is measured");
     }
 
     /// The start of an earlier report does not count for measurements the caller folds in itself.

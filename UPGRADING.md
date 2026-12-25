@@ -201,6 +201,11 @@ These changes matter only if you use the packet engine without `Device`.
 - `StatusNode` has the new fields `protocol` and `last_protocol`, both `Option<SessionProtocol>`. Add them
   where you build the struct, and add `..` where you match all its fields.
 
+### DERP regions to avoid
+
+- `ts_derp::RegionInfo` has the new field `avoid`, the old `Avoid` flag of the DERP map. Set it to
+  `false` where you build the struct.
+
 ## 0.70.0
 
 ### Setting an exit node

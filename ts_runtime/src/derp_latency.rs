@@ -669,6 +669,7 @@ mod tests {
                     name: "Local".to_owned(),
                     code: "loc".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![ts_derp::ServerConnInfo {
                     hostname: "local.test".to_owned(),
@@ -751,6 +752,7 @@ mod tests {
                     name: "LocalV6".to_owned(),
                     code: "lv6".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![ts_derp::ServerConnInfo {
                     hostname: "localv6.test".to_owned(),
@@ -809,6 +811,7 @@ mod tests {
                     name: "Local".to_owned(),
                     code: "l".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![ts_derp::ServerConnInfo {
                     hostname: "local.test".to_owned(),
@@ -914,6 +917,7 @@ mod tests {
                     name: "LocalV6".to_owned(),
                     code: "lv6".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![ts_derp::ServerConnInfo {
                     hostname: "localv6.test".to_owned(),
