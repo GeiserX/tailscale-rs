@@ -107,7 +107,8 @@ fn rust_initiation(c: &Case) -> (SentHandshake, PacketMut) {
         c.timestamp,
         x25519_dalek::StaticSecret::from(c.init_ephemeral),
         c.kem_seed.as_ref().map(DecapKey::from_seed),
-    );
+    )
+    .unwrap();
     if c.retry {
         set_retry(pkt.as_mut());
     }
@@ -237,13 +238,15 @@ fn responder_matches_go() {
         assert_eq!(rx.retry, c.retry, "{}", c.name);
 
         let kem = c.hybrid.then(|| go_kem(c, &rx));
-        let (keys, resp) = rx.respond_with(
-            &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
-            kem,
-            c.resp_index,
-            &Psk::from(c.psk),
-            &MACSender::new(&c.init_static.public),
-        );
+        let (keys, resp) = rx
+            .respond_with(
+                &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
+                kem,
+                c.resp_index,
+                &Psk::from(c.psk),
+                &MACSender::new(&c.init_static.public),
+            )
+            .unwrap();
         assert_eq!(resp.as_ref(), &c.response[..], "{}: response bytes", c.name);
         assert_eq!(
             resp.as_ref().len(),
@@ -320,16 +323,18 @@ fn foreign_kem_ciphertext_is_rejected() {
     let c = hybrid_case();
     let init = PacketMut::from(&c.initiation[..]);
     let rx = received(&c, &init).unwrap();
-    let (_, resp) = rx.respond_with(
-        &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
-        Some((
-            Box::new([0x5a; kem::CT_LEN]),
-            zeroize::Zeroizing::new([7; 32]),
-        )),
-        c.resp_index,
-        &Psk::from(c.psk),
-        &MACSender::new(&c.init_static.public),
-    );
+    let (_, resp) = rx
+        .respond_with(
+            &x25519_dalek::StaticSecret::from(c.resp_ephemeral),
+            Some((
+                Box::new([0x5a; kem::CT_LEN]),
+                zeroize::Zeroizing::new([7; 32]),
+            )),
+            c.resp_index,
+            &Psk::from(c.psk),
+            &MACSender::new(&c.init_static.public),
+        )
+        .unwrap();
     assert_eq!(resp.as_ref().len(), 1196);
     let (sent, _) = rust_initiation(&c);
     assert!(
@@ -432,7 +437,9 @@ fn authentic_response_of_the_other_kind_is_rejected() {
         let macs = MACSender::new(&c.init_static.public);
         let e_r = x25519_dalek::StaticSecret::from(c.resp_ephemeral);
         // Answer without the KEM step: a classic response over this initiation's transcript.
-        let (_, classic) = rx.respond_with(&e_r, None, c.resp_index, &psk, &macs);
+        let (_, classic) = rx
+            .respond_with(&e_r, None, c.resp_index, &psk, &macs)
+            .unwrap();
         let resp = if c.hybrid {
             classic
         } else {

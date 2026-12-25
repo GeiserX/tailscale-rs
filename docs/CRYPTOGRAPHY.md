@@ -119,6 +119,9 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
 - **TAI64N timestamp** replay defense (12-byte: 8-byte BE seconds-since-1970-TAI + 4-byte BE
   nanoseconds; store greatest-per-peer, big-endian so `memcmp` orders correctly), hardened against
   NTP rollback (the class of CVE-2021-46873).
+- **Zero shared secrets:** each X25519 result in the handshake (`es`, `ss`, `ee`, `se`, in both roles)
+  is compared with zero in constant time. If it is zero, the handshake stops, as in wireguard-go. A
+  public key of small order gives zero for every private key.
 - **mac1** (proves knowledge of the responder's public key, gates cheap DoS) and **mac2/cookie**
   (load-based return-routability; `mac2 = 0^16` until a cookie is held). Both directions are
   implemented: an initiator opens a `CookieReply` and carries the derived `mac2` on its retransmit
