@@ -417,8 +417,8 @@ pub struct StatusNode {
     pub protocol: Option<SessionProtocol>,
     /// The protocol of the last WireGuard session established with the peer (Go
     /// `ipnstate.PeerStatus.LastProtocol`). Unlike [`protocol`](Self::protocol) it stays after the
-    /// session ends. `None` if there was no session since this node started or since the peer changed
-    /// its node key.
+    /// session ends. It belongs to the node key: `None` if no session is known for the key the peer has
+    /// now.
     pub last_protocol: Option<SessionProtocol>,
     /// The node's numeric id (Go `ipnstate.PeerStatus.NodeID`).
     pub node_id: NodeId,
