@@ -20,8 +20,10 @@
 //! The listener binds `0.0.0.0:port` on the netstack, never a host socket. The netstack takes that
 //! for every address of the node, so its tailnet IPv6 address answers too, although only IPv4 is
 //! advertised. The packet filter and the gates below apply to both families. This holds
-//! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server drops the
-//! flow (fail-closed, [`MAX_INFLIGHT`]); a slow request is timed out ([`REQUEST_TIMEOUT`]).
+//! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server or
+//! node drops the flow (fail-closed, [`MAX_INFLIGHT`] / [`MAX_INFLIGHT_PER_NODE`]); header reads
+//! time out after [`HEADER_TIMEOUT`], Taildrop uploads time out when idle for [`IDLE_TIMEOUT`],
+//! and other requests time out after [`REQUEST_TIMEOUT`].
 //!
 //! ## Taildrop access gate (fail-closed)
 //!
@@ -43,6 +45,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -59,7 +62,7 @@ use netstack::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinSet,
     time::timeout,
 };
@@ -90,15 +93,111 @@ pub(crate) const FILE_SHARING_SEND_PEER_CAP: &str = "https://tailscale.com/cap/f
 /// `ipn/ipnlocal/peerapi.go:634-636`).
 pub(crate) const INGRESS_PEER_CAP: &str = crate::status::PEER_CAPABILITY_INGRESS;
 
-/// Max concurrent in-flight peerAPI requests served at once. Bounds per-flow spawn fan-out so a
-/// flood can't grow tasks without limit; saturated => drop the flow (fail-closed). Mirrors the
-/// `fallback_tcp` / forwarder cap (and the old DoH-only server's cap).
-const MAX_INFLIGHT: usize = 512;
+/// Max concurrent in-flight peerAPI requests served at once across all nodes.
+///
+/// Memory per in-flight connection:
+/// - Netstack TCP socket buffers: `tcp_buffer_size` in each direction (default 256 KiB RX +
+///   256 KiB TX = 512 KiB per socket in `ts_netstack_smoltcp_core/src/config.rs:94`).
+/// - Header read buffer: up to [`MAX_HEADERS`] (16 KiB) + 1 KiB read scratch.
+/// - Async task frame: ~4–5 KiB (Taildrop's 64 KiB copy buffer is heap-allocated only while a
+///   body is being copied, not embedded in the future).
+/// - Active handler state: DoH up to 8 KiB (`peerapi_doh::MAX_REQUEST`); Taildrop PUT up to
+///   64 KiB copy buffer + 16 KiB chunk-framing/trailer scratch (~80 KiB).
+///
+/// With the default 256 KiB socket buffers, 1024 concurrent connections hold ~532 MiB in socket
+/// and header buffers (~616 MiB worst case if every connection is an active Taildrop upload),
+/// while 4 nodes can each hold their full [`MAX_INFLIGHT_PER_NODE`] quota. Small devices should
+/// lower `ts_netstack_smoltcp_core::Config::tcp_buffer_size` to reduce per-socket memory.
+/// Saturated => drop the flow (fail-closed).
+const MAX_INFLIGHT: usize = 1024;
 
-/// How long one peerAPI connection may take to be fully serviced before we give up (fail-closed: a
-/// slow-loris peer can't pin a server task indefinitely). A Taildrop body can be large, so this is
-/// generous relative to the small DoH request.
+/// Max concurrent in-flight peerAPI requests allowed from a single node (keyed by
+/// [`ts_control::StableNodeId`], across all of its addresses).
+///
+/// Matches Go's DNS manager concurrency cap (`net/dns/manager.go:60,663`, `maxActiveQueries = 256`)
+/// so an exit node does not refuse honest DNS clients, while preventing one node from exhausting
+/// [`MAX_INFLIGHT`]. Connections from unknown source addresses are closed immediately on accept
+/// (matching Go `ipn/ipnlocal/peerapi.go:220-226`) and consume no slot.
+const MAX_INFLIGHT_PER_NODE: usize = 256;
+
+/// How long a newly accepted peerAPI connection may take to deliver its HTTP request headers
+/// (up to `\r\n\r\n`) before it is closed and its request slot released.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long an in-progress Taildrop upload may remain idle (waiting for body bytes to arrive) or
+/// stalled writing its reply before it is closed and its request slot released. Active uploads
+/// that keep making progress (or pause for less than 5 minutes, e.g. a slow piped producer) are
+/// not cut off by a total duration cap.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a non-upload peerAPI request may take before we give up, and the retention window for
+/// `peerapi_only_sources`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Global and per-node concurrency limiter for in-flight peerAPI connections.
+///
+/// Keyed by [`ts_control::StableNodeId`]: all addresses belonging to one node share a single
+/// bucket. Each accepted connection from a known node acquires an [`InflightPermit`] that
+/// releases both the global and per-node counts on drop, so slots are returned on every exit path
+/// (normal completion, timeout, address-move abort, or panic).
+#[derive(Clone)]
+struct InflightSlots {
+    inner: Arc<Mutex<InflightState>>,
+    max_total: usize,
+    max_per_node: usize,
+}
+
+#[derive(Default)]
+struct InflightState {
+    total: usize,
+    per_node: HashMap<ts_control::StableNodeId, usize>,
+}
+
+struct InflightPermit {
+    inner: Arc<Mutex<InflightState>>,
+    node: ts_control::StableNodeId,
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.per_node.get_mut(&self.node) {
+            if *count <= 1 {
+                state.per_node.remove(&self.node);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl InflightSlots {
+    fn new(max_total: usize, max_per_node: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(InflightState::default())),
+            max_total,
+            max_per_node,
+        }
+    }
+
+    fn try_acquire(&self, node: ts_control::StableNodeId) -> Option<InflightPermit> {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.total >= self.max_total {
+            return None;
+        }
+        let node_count = state.per_node.get(&node).copied().unwrap_or(0);
+        if node_count >= self.max_per_node {
+            return None;
+        }
+        state.total += 1;
+        *state.per_node.entry(node.clone()).or_insert(0) += 1;
+        Some(InflightPermit {
+            inner: self.inner.clone(),
+            node,
+        })
+    }
+}
 
 /// Largest header block we will read before the `\r\n\r\n` terminator. The body is read separately
 /// (DoH bounds its own; Taildrop streams the body straight to disk by `Content-Length`). Anything
@@ -229,9 +328,9 @@ async fn serve(
 ) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
-    // An address stays for two of these, so for longer than a request can take. After a time in which
-    // the program stood still, only one tick is late.
+    let inflight = InflightSlots::new(MAX_INFLIGHT, MAX_INFLIGHT_PER_NODE);
+    // An address stays for two of these, so for longer than a non-upload request can take. After a
+    // time in which the program stood still, only one tick is late.
     let mut forget = tokio::time::interval(REQUEST_TIMEOUT);
     forget.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let sources = peerapi_only_sources.clone();
@@ -261,12 +360,26 @@ async fn serve(
             }
         };
 
-        let Ok(permit) = inflight.clone().try_acquire_owned() else {
+        let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
+        let Some((call, registration)) = callers.enter(stream.remote_addr().ip(), &view_rx) else {
+            // Dropping `stream` closes the flow, and it is about to be aborted.
+            continue;
+        };
+        let Some(owner) = call.owner.clone() else {
+            // Close unknown sources immediately without allocating a slot or reading headers,
+            // matching Go `peerAPIListener.ServeConn` (`ipn/ipnlocal/peerapi.go:220-226`).
+            tracing::debug!(
+                peer = %stream.remote_addr(),
+                "peerapi: closing connection from unknown source"
+            );
+            continue;
+        };
+        let Some(permit) = inflight.try_acquire(owner) else {
             tracing::warn!(
                 peer = %stream.remote_addr(),
-                "peerapi drop: at max in-flight requests ({MAX_INFLIGHT})"
+                "peerapi drop: at max in-flight requests ({MAX_INFLIGHT} total, {MAX_INFLIGHT_PER_NODE} per node)"
             );
-            // Dropping `stream` closes the flow; fail-closed.
+            // Dropping `call` and `stream` releases the registration and closes the flow; fail-closed.
             continue;
         };
 
@@ -279,11 +392,6 @@ async fn serve(
         let funnel_ingress = funnel_ingress.clone();
         let app_connector = app_connector.clone();
         let peerapi_only_sources = peerapi_only_sources.clone();
-        let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
-        let Some((call, registration)) = callers.enter(stream.remote_addr().ip(), &view_rx) else {
-            // Dropping `stream` closes the flow, and it is about to be aborted.
-            continue;
-        };
         tokio::spawn(async move {
             let _permit = permit;
             let request = route_conn(
@@ -302,9 +410,7 @@ async fn serve(
                 &call,
             );
             let request = Abortable::new(request, registration);
-            if let Err(e) = timeout(REQUEST_TIMEOUT, request).await {
-                tracing::debug!(error = %e, "peerapi: connection timed out");
-            }
+            drop(request.await);
         });
     }
 }
@@ -404,6 +510,8 @@ struct Call {
     id: u64,
     /// Whether the address belonged to a peer, or to this node, when the connection came in.
     known: bool,
+    /// The node that owned `ip` when the connection came in, or `None` for an unknown address.
+    owner: Option<ts_control::StableNodeId>,
     handle: AbortHandle,
 }
 
@@ -439,11 +547,16 @@ impl Callers {
         known.next_request += 1;
         let (handle, registration) = AbortHandle::new_pair();
         known.requests.insert(id, (ip, handle.clone()));
+        let is_known = known.has(ip, &newest.borrow());
+        let owner = is_known
+            .then(|| known.owners.get(&ip).map(|o| o.id.clone()))
+            .flatten();
         let call = Call {
             callers: self.clone(),
             ip,
             id,
-            known: known.has(ip, &newest.borrow()),
+            known: is_known,
+            owner,
             handle,
         };
         Some((call, registration))
@@ -657,9 +770,14 @@ async fn route_conn(
     peerapi_only_sources: &ts_dataplane::PeerApiOnlySources,
     call: &Call,
 ) -> std::io::Result<()> {
-    let (seed, header_end) = match read_headers(&mut stream).await? {
-        Some(v) => v,
-        None => return Ok(()), // peer closed before sending anything
+    let (seed, header_end) = match timeout(HEADER_TIMEOUT, read_headers(&mut stream)).await {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => return Ok(()), // peer closed before sending anything
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            tracing::debug!(peer = %stream.remote_addr(), "peerapi: header read timed out");
+            return Ok(());
+        }
     };
 
     // Parse just the request line + headers to learn the method and path.
@@ -689,10 +807,12 @@ async fn route_conn(
         return write_status(&mut stream, "403 Forbidden").await;
     }
 
-    let method = req.method.unwrap_or("");
+    let method = req.method.unwrap_or("").to_owned();
     let full_path = req.path.unwrap_or("");
 
-    let route = classify_route(method, full_path);
+    let route = classify_route(&method, full_path);
+    let ingress_target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
+    let ingress_src = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
 
     // A peer outside tailnet lock gets the greeting and, with the capability, Funnel ingress. Go
     // refuses it Taildrop by its address (`feature/taildrop/peerapi.go:28-31`), and DNS unless it is
@@ -718,20 +838,7 @@ async fn route_conn(
     let view = view.unwrap_or_default();
     let judged = &watch::channel(view).1;
 
-    match route {
-        Route::TaildropGet { encoded_name } => {
-            let src = stream.remote_addr();
-            handle_taildrop_get(
-                inside_lock(stream),
-                encoded_name,
-                src,
-                judged,
-                filter_rx,
-                cap_grants_rx,
-                taildrop,
-            )
-            .await
-        }
+    let non_upload = match route {
         Route::TaildropPut { encoded_name } => {
             // Extract everything we need from the borrowed `req` into owned values *before* moving
             // `seed` into the handler (the parsed `req` borrows `seed`).
@@ -741,7 +848,9 @@ async fn route_conn(
             let src = stream.remote_addr();
             // `req` (which borrows `seed`) is not used past here, so NLL ends the borrow and `seed`
             // can be moved into the handler below.
-            handle_taildrop_put(
+            // Taildrop uploads are bounded by `IDLE_TIMEOUT` per body read rather than a fixed
+            // total duration, so large active transfers on slow links finish cleanly.
+            return handle_taildrop_put(
                 inside_lock(stream),
                 seed,
                 header_end,
@@ -754,71 +863,95 @@ async fn route_conn(
                 cap_grants_rx,
                 taildrop,
             )
-            .await
+            .await;
         }
-        // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
-        // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
-        // a peer without access learns nothing about which routes exist here.
-        Route::TaildropMethodNotAllowed => {
-            let src = stream.remote_addr();
-            let allowed =
-                taildrop_allowed(judged, filter_rx, cap_grants_rx, src, taildrop.is_some());
-            let status = if allowed {
-                "405 Method Not Allowed"
-            } else {
-                "403 Forbidden"
-            };
-            write_status(&mut inside_lock(stream), status).await
+        other => other,
+    };
+
+    let res = timeout(REQUEST_TIMEOUT, async {
+        match non_upload {
+            Route::TaildropGet { encoded_name } => {
+                let src = stream.remote_addr();
+                handle_taildrop_get(
+                    inside_lock(stream),
+                    encoded_name,
+                    src,
+                    judged,
+                    filter_rx,
+                    cap_grants_rx,
+                    taildrop,
+                )
+                .await
+            }
+            Route::TaildropPut { .. } => unreachable!("handled above"),
+            // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
+            // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
+            // a peer without access learns nothing about which routes exist here.
+            Route::TaildropMethodNotAllowed => {
+                let src = stream.remote_addr();
+                let allowed =
+                    taildrop_allowed(judged, filter_rx, cap_grants_rx, src, taildrop.is_some());
+                let status = if allowed {
+                    "405 Method Not Allowed"
+                } else {
+                    "403 Forbidden"
+                };
+                write_status(&mut inside_lock(stream), status).await
+            }
+            Route::Ingress => {
+                let src = stream.remote_addr();
+                handle_ingress(
+                    stream,
+                    ingress_target,
+                    ingress_src,
+                    src,
+                    judged,
+                    filter_rx,
+                    cap_grants_rx,
+                    funnel_ingress,
+                )
+                .await
+            }
+            Route::IngressMethodNotAllowed => {
+                let src = stream.remote_addr();
+                let allowed = ingress_allowed(judged, filter_rx, cap_grants_rx, src);
+                let status = if allowed {
+                    "405 Method Not Allowed"
+                } else {
+                    "403 Forbidden"
+                };
+                write_status(&mut stream, status).await
+            }
+            Route::Root => {
+                let response = root_response(&method, stream.remote_addr().ip());
+                stream.write_all(response.as_bytes()).await?;
+                stream.flush().await
+            }
+            // Everything else is handed to the DoH handler (which itself returns 404 for a path that
+            // is not `/dns-query`).
+            Route::DohOrOther => {
+                crate::peerapi_doh::handle_conn(
+                    inside_lock(stream),
+                    seed,
+                    header_end,
+                    dialer,
+                    || call.view(view_rx),
+                    view_rx,
+                    filter_rx,
+                    forward_exit_egress,
+                    host_resolver,
+                    app_connector,
+                )
+                .await
+            }
         }
-        Route::Ingress => {
-            // Extract the ingress headers into owned values before `req` (which borrows `seed`) is
-            // dropped; `handle_ingress` then owns the stream.
-            let target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
-            let src_header = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
-            let src = stream.remote_addr();
-            handle_ingress(
-                stream,
-                target,
-                src_header,
-                src,
-                judged,
-                filter_rx,
-                cap_grants_rx,
-                funnel_ingress,
-            )
-            .await
-        }
-        Route::IngressMethodNotAllowed => {
-            let src = stream.remote_addr();
-            let allowed = ingress_allowed(judged, filter_rx, cap_grants_rx, src);
-            let status = if allowed {
-                "405 Method Not Allowed"
-            } else {
-                "403 Forbidden"
-            };
-            write_status(&mut stream, status).await
-        }
-        Route::Root => {
-            let response = root_response(method, stream.remote_addr().ip());
-            stream.write_all(response.as_bytes()).await?;
-            stream.flush().await
-        }
-        // Everything else is handed to the DoH handler (which itself returns 404 for a path that
-        // is not `/dns-query`).
-        Route::DohOrOther => {
-            crate::peerapi_doh::handle_conn(
-                inside_lock(stream),
-                seed,
-                header_end,
-                dialer,
-                || call.view(view_rx),
-                view_rx,
-                filter_rx,
-                forward_exit_egress,
-                host_resolver,
-                app_connector,
-            )
-            .await
+    })
+    .await;
+    match res {
+        Ok(io_res) => io_res,
+        Err(_) => {
+            tracing::debug!(peer = %peer, "peerapi: request timed out");
+            Ok(())
         }
     }
 }
@@ -1519,26 +1652,43 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     };
 
     // Stream the body to the store: feed the already-read seed body bytes first, then the rest of
-    // the stream, capped at exactly `content_length`.
+    // the stream, capped at exactly `content_length`, with an idle deadline that resets whenever
+    // body bytes arrive.
     let body_seed = seed[header_end..].to_vec();
-    let reader = BodyReader::new(body_seed, &mut stream, content_length);
+    let reader = IdleTimeoutReader::new(BodyReader::new(body_seed, &mut stream, content_length), IDLE_TIMEOUT);
 
-    match store
+    let reply = match store
         .put_file_for_client(&client_id, &name, reader, offset, expected_len)
         .await
     {
-        Ok(_total) => {
+        Ok(_total) => timeout(IDLE_TIMEOUT, async {
             stream.write_all(&taildrop_ok_response()).await?;
             stream.flush().await
-        }
+        })
+        .await,
         Err(TaildropError::InvalidFileName) => {
-            write_http_status(&mut stream, "400 Bad Request").await
+            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "400 Bad Request")).await
         }
-        Err(TaildropError::FileExists) => write_http_status(&mut stream, "409 Conflict").await,
-        Err(TaildropError::Busy) => write_http_status(&mut stream, "503 Service Unavailable").await,
+        Err(TaildropError::FileExists) => {
+            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "409 Conflict")).await
+        }
+        Err(TaildropError::Busy) => {
+            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "503 Service Unavailable")).await
+        }
+        Err(TaildropError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::debug!(error = %e, %src, "taildrop put: upload timed out while idle");
+            return Ok(());
+        }
         Err(TaildropError::Io(e)) => {
             tracing::warn!(error = %e, %src, "taildrop put: I/O error");
-            write_http_status(&mut stream, "500 Internal Server Error").await
+            timeout(IDLE_TIMEOUT, write_http_status(&mut stream, "500 Internal Server Error")).await
+        }
+    };
+    match reply {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::debug!(%src, "taildrop put: response write timed out");
+            Ok(())
         }
     }
 }
@@ -1554,6 +1704,55 @@ fn taildrop_ok_response() -> Vec<u8> {
     let mut out = head.into_bytes();
     out.extend_from_slice(BODY);
     out
+}
+
+/// Wraps an [`AsyncRead`] and resets a per-read idle deadline whenever progress is made.
+///
+/// An active upload that keeps sending bytes can run without a fixed total duration cap, while a
+/// stalled peer times out with [`std::io::ErrorKind::TimedOut`] instead of holding a request slot
+/// indefinitely.
+struct IdleTimeoutReader<R> {
+    inner: R,
+    idle_timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<R> IdleTimeoutReader<R> {
+    fn new(inner: R, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            sleep: None,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for IdleTimeoutReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                self.sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let idle_timeout = self.idle_timeout;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle_timeout)));
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peerapi upload idle timeout",
+                    ))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
 }
 
 /// An [`AsyncRead`] over a request body that yields exactly `remaining` bytes: first the bytes
@@ -3705,13 +3904,16 @@ pub(crate) mod tests {
                 let mut answer = Vec::new();
                 let _reset = asked.read_to_end(&mut answer).await;
                 if case == "nobody" {
-                    // It could get an answer that nothing here would drop in time.
+                    // An unknown source is closed immediately on accept (Go peerapi.go:220-226).
                     let mut unknown = connect(40003).await;
                     let request = "GET /other HTTP/1.1\r\nHost: peer\r\n\r\n";
-                    unknown.write_all(request.as_bytes()).await.unwrap();
-                    let mut status = [0; 12];
-                    unknown.read_exact(&mut status).await.unwrap();
-                    assert_eq!(&status[9..], b"403", "no peer has the address");
+                    drop(unknown.write_all(request.as_bytes()).await);
+                    let mut buf = [0; 1];
+                    let end = unknown.read(&mut buf).await;
+                    assert!(
+                        matches!(end, Ok(0) | Err(_)),
+                        "unknown source must be closed immediately, got {end:?}"
+                    );
                 }
                 answer
             };
@@ -4216,4 +4418,581 @@ pub(crate) mod tests {
         assert_eq!(out.len() as u64, declared);
         assert_eq!(out, b"abcXXX");
     }
+
+    #[tokio::test]
+    async fn one_peer_cannot_exhaust_all_peerapi_request_slots() {
+        use netstack::HasChannel;
+
+        let make_peer = |id: i64, ips: &[&str]| {
+            let mut p = node_at(&format!("n{id}"), ips[0]);
+            p.id = id;
+            p.node_key = [id as u8; 32].into();
+            p.tailnet_address.ipv6 = format!("fd7a::{id}/128").parse().unwrap();
+            p.user_id = 10;
+            p.addresses = ips
+                .iter()
+                .map(|ip| format!("{ip}/32").parse().unwrap())
+                .collect();
+            p
+        };
+
+        let node: IpAddr = src("100.64.0.1").ip();
+        let peer_a1: IpAddr = "100.64.0.9".parse().unwrap();
+        let peer_a2: IpAddr = "100.64.1.9".parse().unwrap();
+        let peer_b: IpAddr = "100.64.0.10".parse().unwrap();
+        let peer_c: IpAddr = "100.64.0.11".parse().unwrap();
+        let peer_d: IpAddr = "100.64.0.12".parse().unwrap();
+        let peer_e: IpAddr = "100.64.0.13".parse().unwrap();
+
+        let mut me = node_at("self", "100.64.0.1");
+        me.id = 1;
+        me.node_key = [1u8; 32].into();
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+
+        let view = Arc::new(view_with_nodes(
+            me,
+            &[
+                make_peer(2, &["100.64.0.9", "100.64.1.9"]),
+                make_peer(3, &["100.64.0.10"]),
+                make_peer(4, &["100.64.0.11"]),
+                make_peer(5, &["100.64.0.12"]),
+                make_peer(6, &["100.64.0.13"]),
+            ],
+        ));
+        let (root, store) = tmp_store();
+
+        // Use smaller socket buffers in the test so 1024+ simultaneous sockets stay light, and
+        // split the 6 client IPs across two client stacks (smoltcp caps IPs per interface).
+        let cfg = netstack::netcore::Config {
+            tcp_buffer_size: 4096,
+            ..Default::default()
+        };
+        let (mut server, srv_pipe) = netstack::piped(cfg.clone());
+        let (mut client1, cli1_pipe) = netstack::piped(cfg.clone());
+        let (mut client2, cli2_pipe) = netstack::piped(cfg);
+        let (srv, cli1, cli2) = (
+            server.command_channel(),
+            client1.command_channel(),
+            client2.command_channel(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client1.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client2.run_tokio().await;
+        });
+        let (srv_tx, mut srv_rx) = (srv_pipe.tx, srv_pipe.rx);
+        let (cli1_tx, mut cli1_rx) = (cli1_pipe.tx, cli1_pipe.rx);
+        let (cli2_tx, mut cli2_rx) = (cli2_pipe.tx, cli2_pipe.rx);
+        let srv_tx_from_1 = srv_tx.clone();
+        tasks.spawn(async move {
+            while let Some(pkt) = cli1_rx.recv_async().await {
+                srv_tx_from_1.send_async(&pkt).await;
+            }
+        });
+        tasks.spawn(async move {
+            while let Some(pkt) = cli2_rx.recv_async().await {
+                srv_tx.send_async(&pkt).await;
+            }
+        });
+        tasks.spawn(async move {
+            while let Some(pkt) = srv_rx.recv_async().await {
+                cli1_tx.send_async(&pkt).await;
+                cli2_tx.send_async(&pkt).await;
+            }
+        });
+
+        srv.set_ips([node]).await.unwrap();
+        cli1.set_ips([peer_a1, peer_a2, peer_b]).await.unwrap();
+        cli2.set_ips([peer_c, peer_d, peer_e]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let all = async {
+            let to = SocketAddr::new(node, 8080);
+
+            // Node A opens MAX_INFLIGHT_PER_NODE + 10 connections split across its two addresses.
+            let extra = 10usize;
+            let total_a = MAX_INFLIGHT_PER_NODE + extra;
+            let mut conns_a = Vec::with_capacity(total_a);
+            for i in 0..total_a {
+                let ip = if i % 2 == 0 { peer_a1 } else { peer_a2 };
+                let from = SocketAddr::new(ip, 20000 + i as u16);
+                let mut conn = cli1.tcp_connect(from, to).await.unwrap();
+                drop(conn.write_all(b"G").await);
+                conns_a.push(conn);
+            }
+            // Fence: a GET / from node E proves the accept loop has processed all prior connects.
+            let mut fence = cli2
+                .tcp_connect(SocketAddr::new(peer_e, 39999), to)
+                .await
+                .unwrap();
+            fence
+                .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .await
+                .unwrap();
+            let mut fence_resp = Vec::new();
+            fence.read_to_end(&mut fence_resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&fence_resp).starts_with("HTTP/1.1 200 OK\r\n"),
+                "node E must succeed while node A is at its per-node cap"
+            );
+
+            // Exactly MAX_INFLIGHT_PER_NODE connections of node A must remain open across both
+            // addresses; the excess must have been closed.
+            let mut open_a = Vec::new();
+            for mut conn in conns_a {
+                let mut b = [0u8; 1];
+                match timeout(Duration::from_millis(5), conn.read(&mut b)).await {
+                    Err(_) => open_a.push(conn),
+                    Ok(Ok(0) | Err(_)) => {}
+                    Ok(Ok(n)) => panic!("unexpected {n} bytes on incomplete header conn"),
+                }
+            }
+            assert_eq!(
+                open_a.len(),
+                MAX_INFLIGHT_PER_NODE,
+                "node A must hold exactly {MAX_INFLIGHT_PER_NODE} slots across its two addresses"
+            );
+
+            // Fill the remaining global slots (3 more nodes * 256 = 768 -> 1024 total).
+            let mut other_nodes = Vec::with_capacity(MAX_INFLIGHT - MAX_INFLIGHT_PER_NODE);
+            for (cli, peer_ip) in [(&cli1, peer_b), (&cli2, peer_c), (&cli2, peer_d)] {
+                for i in 0..MAX_INFLIGHT_PER_NODE {
+                    let from = SocketAddr::new(peer_ip, 25000 + i as u16);
+                    let mut conn = cli.tcp_connect(from, to).await.unwrap();
+                    drop(conn.write_all(b"G").await);
+                    other_nodes.push(conn);
+                }
+            }
+            // Wait until the server is full by checking node E is refused.
+            let mut blocked = cli2
+                .tcp_connect(SocketAddr::new(peer_e, 40000), to)
+                .await
+                .unwrap();
+            drop(
+                blocked
+                    .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                    .await,
+            );
+            let mut blocked_resp = Vec::new();
+            drop(blocked.read_to_end(&mut blocked_resp).await);
+            assert!(
+                blocked_resp.is_empty(),
+                "node E must be rejected when all {MAX_INFLIGHT} slots are full"
+            );
+
+            // Hang up node A's connections so its slots are released, then verify node E gets in.
+            for mut conn in open_a {
+                drop(conn.shutdown().await);
+            }
+            let mut succeeded = false;
+            for attempt in 0..40u16 {
+                if let Ok(mut conn_e) = cli2
+                    .tcp_connect(SocketAddr::new(peer_e, 41000 + attempt), to)
+                    .await
+                {
+                    let req = "PUT /v0/put/from-e.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 5\r\n\r\nhello";
+                    if conn_e.write_all(req.as_bytes()).await.is_ok() {
+                        let mut resp = Vec::new();
+                        drop(conn_e.read_to_end(&mut resp).await);
+                        if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n") {
+                            succeeded = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                succeeded,
+                "node E must succeed once node A hangs up and releases its slots"
+            );
+            assert_eq!(std::fs::read(root.join("from-e.txt")).unwrap(), b"hello");
+            drop(other_nodes);
+        };
+        timeout(Duration::from_secs(30), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_active_taildrop_upload_survives_past_five_minutes() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        // Pause 120 seconds mid-upload (simulating a slow piped producer) plus 36 chunks every
+        // 10 seconds = 480 seconds total (> 5 minutes). Must survive and finish with 200 OK.
+        let chunks = 36usize;
+        let head = format!(
+            "PUT /v0/put/slow.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {chunks}\r\n\r\n"
+        );
+        conn.write_all(head.as_bytes()).await.unwrap();
+        for i in 0..chunks {
+            let gap = if i == 5 { 120 } else { 10 };
+            tokio::time::sleep(Duration::from_secs(gap)).await;
+            conn.write_all(&[b'a' + (i % 26) as u8]).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "active 6-minute upload must finish with 200 OK, got: {resp_str:?}"
+        );
+        assert_eq!(std::fs::read(root.join("slow.bin")).unwrap().len(), chunks);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn inflight_slots_enforces_per_node_and_global_limits_and_releases_on_drop() {
+        let slots = InflightSlots::new(3, 2);
+        let node_a = ts_control::StableNodeId("nA".into());
+        let node_b = ts_control::StableNodeId("nB".into());
+
+        let p1 = slots.try_acquire(node_a.clone()).unwrap();
+        let p2 = slots.try_acquire(node_a.clone()).unwrap();
+        assert!(
+            slots.try_acquire(node_a.clone()).is_none(),
+            "per-node cap must block third slot for node A"
+        );
+
+        // Node B can still acquire the remaining global slot.
+        let p3 = slots.try_acquire(node_b.clone()).unwrap();
+        assert!(
+            slots.try_acquire(node_b).is_none(),
+            "global cap must block fourth total slot"
+        );
+
+        // Dropping a permit releases both per-node and global counts.
+        drop(p1);
+        let p4 = slots.try_acquire(node_a).unwrap();
+        drop((p2, p3, p4));
+        let state = slots.inner.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.per_node.is_empty());
+    }
+
+    #[test]
+    fn callers_enter_resolves_multiple_addresses_of_one_node_to_same_owner_bucket() {
+        let mut peer_a = node_at("nA", "100.64.0.9");
+        peer_a.id = 2;
+        peer_a.tailnet_address.ipv6 = "fd7a::9/128".parse().unwrap();
+        peer_a.addresses = vec![
+            "100.64.0.9/32".parse().unwrap(),
+            "fd7a::9/128".parse().unwrap(),
+            "100.64.1.9/32".parse().unwrap(),
+        ];
+        let view = Arc::new(view_with_nodes(node_at("self", "100.64.0.1"), &[peer_a]));
+        let callers = Callers::new(view.clone());
+        let (_tx, rx) = watch::channel(view);
+
+        let ip_v4: IpAddr = "100.64.0.9".parse().unwrap();
+        let ip_v6: IpAddr = "fd7a::9".parse().unwrap();
+        let ip_extra: IpAddr = "100.64.1.9".parse().unwrap();
+        let ip_unknown1: IpAddr = "100.64.99.1".parse().unwrap();
+        let ip_unknown2: IpAddr = "100.64.99.2".parse().unwrap();
+
+        let slots = InflightSlots::new(10, 2);
+        let (c1, _r1) = callers.enter(ip_v4, &rx).unwrap();
+        let (c2, _r2) = callers.enter(ip_v6, &rx).unwrap();
+        let (c3, _r3) = callers.enter(ip_extra, &rx).unwrap();
+        assert_eq!(c1.owner, c2.owner);
+        assert_eq!(c1.owner, c3.owner);
+        let owner = c1.owner.clone().expect("known node must resolve to owner");
+
+        let _p1 = slots.try_acquire(owner.clone()).unwrap();
+        let _p2 = slots.try_acquire(c2.owner.clone().unwrap()).unwrap();
+        assert!(
+            slots.try_acquire(c3.owner.clone().unwrap()).is_none(),
+            "third address of the same node must share the node's slot bucket"
+        );
+
+        let (u1, _ur1) = callers.enter(ip_unknown1, &rx).unwrap();
+        let (u2, _ur2) = callers.enter(ip_unknown2, &rx).unwrap();
+        assert_eq!(u1.owner, None);
+        assert_eq!(u2.owner, None);
+    }
+
+    #[tokio::test]
+    async fn newly_joined_node_gets_in_as_soon_as_it_is_in_the_view() {
+        use netstack::HasChannel;
+
+        let (node, newcomer_ip) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.id = 1;
+        me.node_key = [1u8; 32].into();
+        let view_without = Arc::new(view_with_nodes(me.clone(), &[]));
+        let mut peer = node_at("newcomer", "100.64.0.9");
+        peer.id = 2;
+        peer.node_key = [2u8; 32].into();
+        let view_with_peer = Arc::new(view_with_nodes(me, &[peer]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([newcomer_ip]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view_without);
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            view_rx,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let to = SocketAddr::new(node, 8080);
+        // Before joining, connections from the unknown address are closed at once.
+        let mut before = cli
+            .tcp_connect(SocketAddr::new(newcomer_ip, 40000), to)
+            .await
+            .unwrap();
+        drop(
+            before
+                .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .await,
+        );
+        let mut b = [0u8; 1];
+        assert!(matches!(before.read(&mut b).await, Ok(0) | Err(_)));
+
+        // Publish the view containing the new peer; once abort_moved finishes, it gets 200 OK.
+        view_tx.send(view_with_peer).unwrap();
+        let mut got_ok = false;
+        for attempt in 0..40u16 {
+            if let Ok(mut conn) = cli
+                .tcp_connect(SocketAddr::new(newcomer_ip, 40100 + attempt), to)
+                .await
+                && conn
+                    .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                    .await
+                    .is_ok()
+            {
+                let mut resp = Vec::new();
+                drop(conn.read_to_end(&mut resp).await);
+                if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n") {
+                    got_ok = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            got_ok,
+            "newly joined node must be served as soon as it is in the view"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_reader_starts_timer_on_wait_not_during_slow_write() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = IdleTimeoutReader::new(rx, IDLE_TIMEOUT);
+
+        tx.write_all(b"first").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"first");
+
+        // Simulate a slow disk write longer than IDLE_TIMEOUT while not reading from the socket.
+        tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(10)).await;
+
+        // Next read has to wait 1s before data arrives; it must NOT time out immediately.
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.write_all(b"second").await.unwrap();
+        });
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"second");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_taildrop_upload_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        let req =
+            "PUT /v0/put/stalled.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: 100\r\n\r\nabc";
+        conn.write_all(req.as_bytes()).await.unwrap();
+        // Advance past IDLE_TIMEOUT without sending the remaining bytes.
+        tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(5)).await;
+        let mut buf = [0u8; 16];
+        let end = timeout(Duration::from_secs(1), conn.read(&mut buf))
+            .await
+            .expect("idle upload must close within 1s after IDLE_TIMEOUT");
+        assert!(
+            matches!(end, Ok(0) | Err(_)),
+            "idle upload must be closed after IDLE_TIMEOUT, got {end:?}"
+        );
+        assert!(
+            !root.join("stalled.bin").exists(),
+            "incomplete upload must not be finalized"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_header_read_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        // Send incomplete headers (no \r\n\r\n) and stall.
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(HEADER_TIMEOUT + Duration::from_secs(5)).await;
+        let mut buf = [0u8; 16];
+        let end = timeout(Duration::from_secs(1), conn.read(&mut buf))
+            .await
+            .expect("stalled header read must close within 1s after HEADER_TIMEOUT");
+        assert!(
+            matches!(end, Ok(0) | Err(_)),
+            "stalled header read must be closed after HEADER_TIMEOUT, got {end:?}"
+        );
+    }
+
 }
