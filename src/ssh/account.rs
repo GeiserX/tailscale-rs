@@ -131,6 +131,34 @@ pub(super) async fn may_run_as_itself(name: &str, known: Option<bool>) -> bool {
     may_map_to(&lookup(name).await, known)
 }
 
+/// Why `name` is no longer the account that it was at the login, or `None` if it is (Go
+/// `materialPolicyChangeWithUserLookup`, `ssh/tailssh/tailssh.go:1199-1212`).
+fn identity_change(
+    name: &str,
+    found: &io::Result<Option<ResolvedUser>>,
+    at_login: &ResolvedUser,
+) -> Option<String> {
+    let identity = |user: &ResolvedUser| (user.name.clone(), user.uid, user.gid);
+    match found {
+        Ok(Some(now)) if identity(now) == identity(at_login) => None,
+        Ok(Some(now)) => Some(format!(
+            "local user {name:?} changed from {} (uid {}, gid {}) to {} (uid {}, gid {})",
+            at_login.name, at_login.uid, at_login.gid, now.name, now.uid, now.gid
+        )),
+        Ok(None) => Some(format!("local user {name:?} no longer exists")),
+        // An outage does not end running sessions.
+        Err(error) => {
+            tracing::warn!(%error, "ssh: the account database did not answer");
+            None
+        }
+    }
+}
+
+/// Look up whether `name` is still the account `at_login`. If not, this returns why.
+pub(super) async fn changed_since(name: &str, at_login: &ResolvedUser) -> Option<String> {
+    identity_change(name, &lookup(name).await, at_login)
+}
+
 /// The groups of a session: the primary group first, then the others, each once.
 ///
 /// The first place matters. On macOS and on older FreeBSD, `setgroups` makes the first entry the
@@ -395,6 +423,33 @@ mod tests {
             (outage(), Some(true), true),
         ] {
             assert_eq!(may_map_to(&found, known), want, "{found:?}, {known:?}");
+        }
+    }
+
+    /// A session goes on only while its account has the same name, user ID and primary group ID. An
+    /// outage changes nothing, and neither does a new home or shell.
+    #[test]
+    fn an_account_that_changed_is_found() {
+        let alice = user("alice", 1000);
+        let same = ResolvedUser {
+            home: "/new-home".into(),
+            shell: "/new-shell".into(),
+            ..alice.clone()
+        };
+        let other_gid = ResolvedUser {
+            gid: Gid::from_raw(1001),
+            ..alice.clone()
+        };
+        for (found, changed) in [
+            (Ok(Some(same)), false),
+            (Err(io::Error::other("no answer")), false),
+            (Ok(None), true),
+            (Ok(Some(user("alice", 1001))), true),
+            (Ok(Some(user("bob", 1000))), true),
+            (Ok(Some(other_gid)), true),
+        ] {
+            let change = identity_change("alice", &found, &alice);
+            assert_eq!(change.is_some(), changed, "{found:?}: {change:?}");
         }
     }
 
