@@ -233,6 +233,10 @@ pub(crate) struct DnsView {
     /// DNS resolvers listed by control for the active WireGuard-only exit node
     /// (Go v1.106.0 `ipn/ipnlocal/local.go:8376-8396`, `wireguardExitNodeDNSResolvers`).
     pub(crate) exit_node_dns_resolvers: Vec<DnsResolver>,
+    /// The resolvers that the host itself uses, for the names that nothing else covers. Only set where
+    /// the host asks MagicDNS for all names because it cannot split DNS (Go v1.106.8
+    /// `net/dns/manager.go`, `compileConfig`, where they become the route `.`).
+    pub(crate) base_resolvers: Vec<DnsResolver>,
     /// Whether this node accepts peer-advertised subnet routes (`--accept-routes`, from
     /// [`Env::accept_routes`]). Refreshed on every view rebuild so `is_tailnet_routed` matches
     /// the installed overlay routes.
@@ -643,6 +647,7 @@ impl DnsView {
             self.exit_node_is_selected(),
             &self.exit_node_dns_resolvers,
         )
+        .or((!self.base_resolvers.is_empty()).then_some(self.base_resolvers.as_slice()))
         .map_or(Upstreams::None, Upstreams::Recursive)
     }
 

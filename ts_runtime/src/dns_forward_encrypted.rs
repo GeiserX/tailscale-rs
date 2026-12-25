@@ -803,11 +803,18 @@ fn select_dial_transport_with(
 }
 
 /// How plain DNS reaches the resolver `ip`: over the overlay, except a resolver on an attached subnet
-/// past a selected exit node ([`select_dial_transport`]). Go uses the host's network for every
-/// resolver without a tailnet route; here such a query stays in the overlay, which drops it.
+/// past a selected exit node, and the host's own resolvers without one ([`select_dial_transport`]).
+/// Go uses the host's network for every resolver without a tailnet route; here such a query stays in
+/// the overlay, which drops it.
 fn udp_transport(view: &DnsView, ip: IpAddr) -> DialTransport {
+    let is_base = || {
+        let mut base = view.base_resolvers.iter();
+        base.any(|r| r.udp_addr().is_some_and(|addr| addr.ip() == ip))
+    };
     match select_dial_transport(Some(view), ip) {
-        Some(DialTransport::Host) if view.exit_node_is_selected() => DialTransport::Host,
+        Some(DialTransport::Host) if view.exit_node_is_selected() || is_base() => {
+            DialTransport::Host
+        }
         _ => DialTransport::Overlay,
     }
 }
@@ -2169,6 +2176,61 @@ mod tests {
         };
         assert!(encrypted(&view_no_routes), "no exit node: host DoH");
         assert!(!encrypted(&view_unmatched_exit));
+    }
+
+    /// The resolvers of the host are asked over the network of the host, except behind an exit node.
+    /// Other resolvers are not, and a name of the tailnet never gets there.
+    #[test]
+    fn resolvers_of_the_host_are_asked_from_the_host() {
+        let view = DnsView {
+            base_resolvers: vec![
+                udp_resolver("192.0.2.53:53"),
+                udp_resolver("[2001:db8::53]:53"),
+            ],
+            tun: true,
+            accept_dns: true,
+            cfg: ts_control::DnsConfig {
+                magic_dns: true,
+                routes: [("corp.test".to_owned(), vec![udp_resolver("192.0.2.54:53")])].into(),
+                ..Default::default()
+            },
+            ..DnsView::default()
+        };
+        let asked = |view: &DnsView, name: &[&str]| {
+            let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name {
+                query.push(label.len() as u8);
+                query.extend(label.as_bytes());
+            }
+            query.extend([0, 0, 1, 0, 1]);
+            let (_, scheduled) = crate::magic_dns::plan_question(view, &query);
+            let udp = scheduled.into_iter().map(|s| match s.target {
+                UpstreamTarget::Udp(addr) => (addr.to_string(), udp_transport(view, addr.ip())),
+                UpstreamTarget::Encrypted(up) => panic!("{}", up.url),
+            });
+            udp.collect::<Vec<_>>()
+        };
+        let host = DialTransport::Host;
+        let overlay = DialTransport::Overlay;
+        assert_eq!(
+            asked(&view, &["example", "com"]),
+            [
+                ("192.0.2.53:53".to_owned(), host),
+                ("[2001:db8::53]:53".to_owned(), host)
+            ]
+        );
+        assert_eq!(
+            asked(&view, &["a", "corp", "test"]),
+            [("192.0.2.54:53".to_owned(), overlay)]
+        );
+        let behind = DnsView {
+            exit_selector: some_exit_node(),
+            ..view
+        };
+        assert_eq!(
+            asked(&behind, &["example", "com"]),
+            [("192.0.2.53:53".to_owned(), overlay)]
+        );
     }
 
     /// A public one, behind the exit node, needs the setting in both modes.

@@ -159,7 +159,7 @@ pub fn log_messages() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<Strin
 /// Returns `true` in the process inside the namespace, where the test does its work. Returns
 /// `false` in the first process once the inner one has passed. The namespace starts with nothing
 /// but a loopback interface that is down, and it goes away with the inner process, also when the
-/// test fails. Mounts made in there stay in there too.
+/// test fails. Mounts made in there stay in there too, and `/etc` is a copy.
 ///
 /// It is a process and not a thread, because `/proc/net` shows the namespace of the main thread.
 ///
@@ -172,8 +172,11 @@ pub fn in_new_netns(name: &str) -> bool {
     if std::env::var_os(INSIDE).is_some() {
         return true;
     }
+    // A TUN device can set the DNS of the machine in `/etc`.
+    const OWN_ETC: &str = "mount -t tmpfs tmpfs /mnt && cp -a /etc /mnt/ && \
+        mount --bind /mnt/etc /etc && umount /mnt && exec \"$@\"";
     let out = std::process::Command::new("unshare")
-        .args(["--net", "--mount"])
+        .args(["--net", "--mount", "sh", "-c", OWN_ETC, "sh"])
         .arg(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "--nocapture", name])
         .env(INSIDE, "1")

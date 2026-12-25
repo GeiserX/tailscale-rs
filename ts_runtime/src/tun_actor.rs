@@ -230,6 +230,8 @@ pub struct TunActor {
 /// (`userspace.go:1183-1215`).
 struct HostGuard {
     host: Box<dyn ts_host_net::HostNet>,
+    /// MagicDNS, which gets the resolvers of a host that cannot split DNS.
+    dns_view: watch::Sender<Arc<DnsView>>,
     /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error, without the
     /// nameservers that the host could not reach then. Cleared to `None` on any apply error so the
     /// next update retries even if desired returns to a prior value.
@@ -286,9 +288,10 @@ enum PendingDnsRetry {
 }
 
 impl HostGuard {
-    fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
+    fn new(host: Box<dyn ts_host_net::HostNet>, dns_view: watch::Sender<Arc<DnsView>>) -> Self {
         Self {
             host,
+            dns_view,
             last_applied_dns: None,
             last_desired_dns: None,
             dns_gaps: DnsGaps::default(),
@@ -332,11 +335,22 @@ impl HostGuard {
         self.last_desired_dns = Some(desired.clone());
         if self.last_applied_dns.as_ref() == Some(&self.host.reachable_dns(&desired)) {
             if changed {
-                publish_failure(dns_health_tx, self.dns_gaps.warning());
+                self.publish_dns_warning(dns_health_tx);
             }
             return None;
         }
         self.apply_dns_now(desired, dns_health_tx)
+    }
+
+    /// Report what does not work although the config is in place.
+    fn publish_dns_warning(&self, dns_health_tx: &FailureTx) {
+        let all = [self.dns_gaps.warning(), self.host.dns_warning()];
+        let all: Vec<_> = all.into_iter().flatten().collect();
+        let warning = (!all.is_empty()).then(|| all.join("; "));
+        let shown = dns_health_tx.borrow().as_ref().map(|f| f.error.clone());
+        if warning != shown {
+            publish_failure(dns_health_tx, warning);
+        }
     }
 
     /// Unconditionally re-apply the last desired host DNS config after a major link change
@@ -377,26 +391,30 @@ impl HostGuard {
             tracing::warn!(?skipped, "skipping invalid host DNS domains");
         }
         let withdraws = config.is_withdrawal();
-        match off_worker(|| self.host.apply_dns(&config)) {
+        let applied = off_worker(|| {
+            self.widen(&mut config)?;
+            (self.host.apply_dns(&config)).map_err(|e| {
+                format!("Tailscale failed to set the DNS configuration of your device: {e}")
+            })
+        });
+        match applied {
             Ok(()) => {
                 self.last_applied_dns = Some(self.host.reachable_dns(&desired));
                 self.dns_gaps.invalid_domains = skipped;
-                publish_failure(dns_health_tx, self.dns_gaps.warning());
+                self.publish_dns_warning(dns_health_tx);
                 None
             }
             Err(e) => {
                 // Backend rolled back on error; drop last_applied_dns so the next event retries
                 // even if desired reverts to a previously applied config.
                 self.last_applied_dns = None;
-                tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
+                tracing::warn!(
+                    error = e,
+                    "host dns programming failed (continuing; routes are up)"
+                );
                 // Mirrors Go v1.106.0 net/dns/manager.go:325-333 (osConfigurationSetWarnable) and
                 // wgengine/userspace.go:947-948 (e.health.SetDNSHealth(dnsErr)).
-                publish_failure(
-                    dns_health_tx,
-                    Some(format!(
-                        "Tailscale failed to set the DNS configuration of your device: {e}"
-                    )),
-                );
+                publish_failure(dns_health_tx, Some(e));
                 Some(if withdraws {
                     PendingDnsRetry::Withdraw
                 } else {
@@ -404,6 +422,55 @@ impl HostGuard {
                 })
             }
         }
+    }
+
+    /// On a host that cannot send only some names to MagicDNS, make `config` one for all names, and
+    /// let MagicDNS pass the names that are not in the tailnet on to the resolvers of the host. On
+    /// any other host, and with resolvers of the tailnet for all names, only forget those of the host
+    /// (Go v1.106.8 `net/dns/manager.go`, `compileConfig`).
+    ///
+    /// The error is a health warning. The DNS settings of the host then stay as they are: without a
+    /// resolver to ask, MagicDNS would break all other names.
+    fn widen(&mut self, config: &mut ts_host_net::HostDns) -> Result<(), String> {
+        let primary = ts_host_net::PRIMARY_RESOLVER_DOMAIN;
+        let unreadable =
+            |e| format!("Tailscale failed to fetch the DNS configuration of your device: {e}");
+        let mut base = Vec::new();
+        if !config.is_withdrawal()
+            && !config.match_domains.iter().any(|d| d == primary)
+            && !self.host.splits_dns().map_err(unreadable)?
+        {
+            let host = self.host.base_dns().map_err(unreadable)?;
+            if host.nameservers.is_empty() {
+                return Err(
+                    "Your device has no system DNS servers for Tailscale to forward queries to, so \
+                     Tailscale has left DNS alone. MagicDNS stays inactive until the system has DNS \
+                     servers of its own."
+                        .to_owned(),
+                );
+            }
+            base = host.nameservers;
+            for domain in host.search_domains {
+                if !config.search_domains.contains(&domain) {
+                    config.search_domains.push(domain);
+                }
+            }
+            config.match_domains = vec![primary.to_owned()];
+        }
+        let resolver = |ip| ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(SocketAddr::new(ip, MAGIC_DNS_PORT)),
+            use_with_exit_node: false,
+        };
+        let base: Vec<_> = base.into_iter().map(resolver).collect();
+        // Before the host asks MagicDNS for all names.
+        self.dns_view.send_if_modified(|view| {
+            let changed = view.base_resolvers != base;
+            if changed {
+                Arc::make_mut(view).base_resolvers = base;
+            }
+            changed
+        });
+        Ok(())
     }
 }
 
@@ -2540,7 +2607,7 @@ impl TunActor {
     ) -> Result<(), ts_host_net::HostNetError> {
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
-        self.host_guard = Some(HostGuard::new(host));
+        self.host_guard = Some(HostGuard::new(host, self.dns_view.clone()));
         // From before the routes go in, so that no change of the port is missed.
         #[cfg(any(target_os = "linux", test))]
         self.follow_underlay(slf.clone());
@@ -3465,7 +3532,7 @@ impl Message<AttachHostForTest> for TunActor {
         self.self_node = Some(Arc::new(msg.self_node));
         self.arm_self_expiry(ctx.actor_ref().downgrade());
         self.if_name = Some(msg.if_name);
-        self.host_guard = Some(HostGuard::new(msg.host));
+        self.host_guard = Some(HostGuard::new(msg.host, self.dns_view.clone()));
         self.reconcile_host_dns();
     }
 }
@@ -8580,6 +8647,64 @@ pub(crate) mod tests {
             }
         }
 
+        /// A host that cannot split DNS asks MagicDNS for all names, and MagicDNS asks the resolvers of
+        /// that host. While there are none, the DNS settings of the host stay as they are.
+        #[tokio::test(start_paused = true)]
+        async fn a_host_that_cannot_split_dns_keeps_its_resolvers_behind_magic_dns() {
+            let (actor, _env, _prefs, health, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            log.lock().unwrap().base_dns = Some(Err("no such file".into()));
+            let dns = Some(dns_cfg(&["tailnet.ts.net"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let warning = || health.borrow().as_ref().map(|f| f.error.clone());
+            let base = async || {
+                let view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+                let base = view.base_resolvers.iter();
+                base.map(|r| r.udp_addr().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert!(warning().unwrap().contains("no such file"));
+
+            log.lock().unwrap().base_dns = Some(Ok(Default::default()));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(warning().unwrap().contains("no system DNS servers"));
+            assert!(log.lock().unwrap().dns_calls.is_empty());
+            assert!(base().await.is_empty());
+
+            log.lock().unwrap().base_dns = Some(Ok(ts_host_net::BaseDns {
+                nameservers: vec!["192.0.2.53".parse().unwrap()],
+                search_domains: vec!["lan".into(), "tailnet.ts.net".into()],
+            }));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(warning(), None);
+            assert_eq!(base().await, ["192.0.2.53:53"]);
+            let applied = log.lock().unwrap().dns_calls.last().unwrap().clone();
+            assert_eq!(applied.search_domains, ["tailnet.ts.net", "lan"]);
+            assert_eq!(
+                applied.match_domains,
+                [ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+            );
+
+            // A resolver of the tailnet for all names takes the place of those of the host.
+            let mut dns = dns_cfg(&["tailnet.ts.net"]);
+            dns.resolvers = vec![ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Udp("8.8.8.8:53".parse().unwrap()),
+                use_with_exit_node: false,
+            }];
+            actor.ask(state_update(None, Some(dns))).await.unwrap();
+            assert!(base().await.is_empty());
+            let applied = log.lock().unwrap().dns_calls.last().unwrap().clone();
+            assert_eq!(applied.search_domains, ["tailnet.ts.net"]);
+        }
+
         /// The retry after a refused address brings the IPv6 nameserver along.
         #[tokio::test(start_paused = true)]
         async fn a_retried_ipv6_address_brings_its_nameserver() {
@@ -8638,8 +8763,11 @@ pub(crate) mod tests {
             after_teardown: usize,
             /// What [`HostNet::dns_overwritten`] answers until the next apply.
             dns_overwritten: bool,
+            dns_warning: Option<String>,
             /// Stands for a program that runs until somebody sends: [`HostNet::apply_dns`] waits.
             dns_waits: Option<std::sync::mpsc::Receiver<()>>,
+            /// The own DNS settings of a host that cannot split DNS, or why they cannot be read.
+            base_dns: Option<Result<ts_host_net::BaseDns, String>>,
         }
 
         struct FakeHostNet {
@@ -8701,6 +8829,19 @@ pub(crate) mod tests {
 
             fn dns_overwritten(&mut self) -> bool {
                 self.log.lock().unwrap().dns_overwritten
+            }
+
+            fn dns_warning(&self) -> Option<String> {
+                self.log.lock().unwrap().dns_warning.clone()
+            }
+
+            fn splits_dns(&mut self) -> Result<bool, HostNetError> {
+                Ok(self.log.lock().unwrap().base_dns.is_none())
+            }
+
+            fn base_dns(&mut self) -> Result<ts_host_net::BaseDns, HostNetError> {
+                let base = self.log.lock().unwrap().base_dns.clone().unwrap();
+                base.map_err(HostNetError::Dns)
             }
 
             fn firewall_mode(&self) -> &'static str {
@@ -9025,6 +9166,35 @@ pub(crate) mod tests {
             assert!(dns_calls[1].match_domains.is_empty());
             assert_eq!(dns_calls[2], dns_calls[0]);
             assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // What the host reports is a health warning beside the settings, until the host takes it back.
+        #[tokio::test]
+        async fn a_warning_of_the_host_reaches_health_and_goes_away() {
+            let (actor, _env, _prefs, health, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let shown = || health.borrow().as_ref().map(|f| f.error.clone());
+            let warn = |text: Option<&str>| {
+                log.lock().unwrap().dns_warning = text.map(str::to_owned);
+            };
+            warn(Some("wrong wiring"));
+            let dns = Some(dns_cfg(&["../evil", "corp.example"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let both = shown().unwrap();
+            assert!(both.contains("../evil") && both.ends_with("; wrong wiring"));
+
+            warn(None);
+            let dns = Some(dns_cfg(&["corp.example"]));
+            actor.ask(state_update(None, dns)).await.unwrap();
+            assert_eq!(shown(), None);
         }
 
         // An invalid domain from control is skipped and reported through DNS health. The others are

@@ -3,13 +3,19 @@
 What to change in your code when you move to a new version. The newest version comes first. All
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
-## 0.72.1
+## 0.73.0
 
 ### Data that the node sends to the control server
 
 - `WorkingICMPv4` is new. It says whether a DERP server answered an ICMP ping in the last netcheck, as in Go.
   `false` can also mean that the node sent no ping, because UDP works or because the program may not open a
   raw socket.
+
+### DNS on Linux
+
+- In TUN mode on a host without systemd-resolved, a node now replaces `/etc/resolv.conf` while it runs.
+  Before, it left DNS alone and gave a health warning. If you do not want that, set `Config::accept_dns`
+  to `false`, or call `Device::set_accept_dns(false)` on a running node.
 
 ## 0.72.0
 

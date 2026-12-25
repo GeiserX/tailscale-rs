@@ -185,6 +185,15 @@ impl HostDns {
     }
 }
 
+/// The DNS settings that the host has without the ones of this crate, see [`HostNet::base_dns`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct BaseDns {
+    /// The servers, in the order in which the host asks them. Never the ones of MagicDNS.
+    pub nameservers: Vec<IpAddr>,
+    /// The search domains.
+    pub search_domains: Vec<String>,
+}
+
 /// The reverse-lookup zones of the tailnet address ranges, `100.64.0.0/10` (one
 /// `N.100.in-addr.arpa` zone for each `N` in 64..=127) and `fd7a:115c:a1e0::/48`, which Go routes
 /// to MagicDNS whenever MagicDNS is on (v1.106.0 `ipn/ipnlocal/local.go:6892-6914`).
@@ -373,10 +382,37 @@ pub trait HostNet: Send + Sync {
         dns.clone()
     }
 
+    /// Whether the host can send only the names in `match_domains` to `nameservers` (Go
+    /// `OSConfigurator.SupportsSplitDNS`). Without that, [`Self::apply_dns`] takes only a config with
+    /// [`PRIMARY_RESOLVER_DOMAIN`]. The nameservers then get the queries for all names, so they must
+    /// pass those of other names on to the servers of [`Self::base_dns`].
+    ///
+    /// # Errors
+    ///
+    /// If it is not clear which program sets the DNS of the host.
+    fn splits_dns(&mut self) -> Result<bool, HostNetError> {
+        Ok(true)
+    }
+
+    /// The DNS settings that the host has without the ones of this crate (Go
+    /// `OSConfigurator.GetBaseConfig`), for a host that cannot [split DNS](Self::splits_dns).
+    ///
+    /// # Errors
+    ///
+    /// If they cannot be read, and [`HostNetError::Unsupported`] on a host that splits DNS.
+    fn base_dns(&mut self) -> Result<BaseDns, HostNetError> {
+        Err(HostNetError::Unsupported)
+    }
+
     /// Whether the settings that [`Self::apply_dns`] made can be gone, because another program replaced
     /// them or the resolver of the host started again. The next `apply_dns` puts them back.
     fn dns_overwritten(&mut self) -> bool {
         false
+    }
+
+    /// Why DNS can fail although [`Self::apply_dns`] worked, in words for the user.
+    fn dns_warning(&self) -> Option<String> {
+        None
     }
 
     /// Which firewall the routes use and why, as `nft-inuse` or `ipt-default` (Go
@@ -879,19 +915,22 @@ pub(crate) fn valid_route_if_name(s: &str, windows: bool) -> bool {
 /// after a crash. Call it before the new process uses DNS, as Go's tailscaled does (v1.106.0
 /// `cmd/tailscaled/tailscaled.go:561-564`, `net/dns/manager.go:834-855`).
 ///
-/// macOS and Windows have such settings, and elsewhere this does nothing. The files in
-/// `/etc/resolver` and the primary resolver on macOS, and the Name Resolution Policy Table rules on
-/// Windows, stay when the process and its interface are gone. On macOS the settings of a node that
+/// The files in `/etc/resolver` and the primary resolver on macOS, the Name Resolution Policy Table
+/// rules on Windows, and `/etc/resolv.conf` on a Linux host without systemd-resolved stay when the
+/// process and its interface are gone. On Linux this puts back the `resolv.conf` from before, also one
+/// that Go's tailscaled replaced. On macOS the settings of a node that
 /// still runs stay: it holds a file lock that the system releases when its process ends. On Windows
 /// this removes the rules of every node of this crate, so run only one per machine.
 ///
-/// On macOS it can wait a few seconds for another process that changes the DNS settings, so do not
-/// call it on an async worker thread.
+/// On macOS and Linux it can wait a few seconds for other processes, so do not call it on an async
+/// worker thread.
 pub fn clean_up_dns() -> Result<(), HostNetError> {
     #[cfg(target_os = "macos")]
     macos::MacOsHostNet::new().clean_up_dns()?;
     #[cfg(windows)]
     windows::clean_up_dns()?;
+    #[cfg(target_os = "linux")]
+    linux_dns::clean_up()?;
     Ok(())
 }
 
