@@ -24,6 +24,10 @@
 //!   while retries back off exponentially from [`INITIAL_RETRY_BACKOFF`] (60 s) up to
 //!   [`MAX_RETRY_BACKOFF`] (1 hour) so a failing CA or control plane cannot trigger a rate-limit
 //!   storm.
+//! - **Rate limits**: when the CA refuses an order with [`CertError::RateLimited`], the domain is left
+//!   alone until the time that the CA named is over ([`INITIAL_RETRY_BACKOFF`] if it named none).
+//!   Callers get the same error with the time that is left, and the background loop waits too. Go has
+//!   no such memory: there, each caller asks the CA again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,7 +75,8 @@ pub const MAX_CONCURRENT_RENEWALS: usize = 4;
 /// A synchronous issuance can hold the lock through a long ACME order, and a renewal slot parked
 /// on that lock must not stall other domains. Issuance itself has no overall deadline, as in Go
 /// (`feature/acme/cert.go:142-151`): each ACME request has its own timeout, polling stops after a
-/// fixed number of tries, and each `Retry-After` wait is capped.
+/// fixed number of tries, a request is sent a fixed number of times, and each `Retry-After` wait is
+/// capped.
 pub const RENEWAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Compute the exponential retry backoff for `consecutive_failures` (1-indexed).
@@ -450,6 +455,12 @@ struct RetryState {
     backoff: Hold,
 }
 
+/// A rate limit of the CA for one domain.
+struct RateLimit {
+    hold: Hold,
+    detail: String,
+}
+
 struct DomainEntry {
     bundle: CertBundle,
     validity: CertValidity,
@@ -464,6 +475,8 @@ struct CacheState {
     entries: BTreeMap<String, DomainEntry>,
     /// Exponential retry backoff state per domain, independent of `entries`.
     retries: BTreeMap<String, RetryState>,
+    /// Rate limits of the CA per domain. No order starts for the domain while one is active.
+    rate_limits: BTreeMap<String, RateLimit>,
     /// Domains currently running an async renewal (Go `e.renewingCertDomains`,
     /// `feature/acme/cert.go:213-232`).
     renewing: BTreeSet<String>,
@@ -490,9 +503,9 @@ impl CacheState {
 
     /// How long no renewal of `domain` may start, zero if one may start now.
     fn held(&self, domain: &str, clock: &dyn CertClock) -> Duration {
-        self.retries
-            .get(domain)
-            .map_or(Duration::ZERO, |r| r.backoff.left(clock))
+        let backoff = self.retries.get(domain).map(|r| r.backoff.left(clock));
+        let limit = self.rate_limits.get(domain).map(|l| l.hold.left(clock));
+        backoff.max(limit).unwrap_or_default()
     }
 }
 
@@ -624,6 +637,8 @@ impl CertCache {
     /// - When `min_validity` is non-zero and remaining validity is less than `min_validity`, or
     ///   when no valid unexpired certificate is cached, renews synchronously under the per-domain
     ///   lock (`feature/acme/cert.go:154-168`, `:347-363`).
+    /// - After the CA refused `domain` because of a rate limit, returns [`CertError::RateLimited`]
+    ///   with the time that is left, and does not call `issuer` until it is over.
     pub async fn get_or_issue(
         &self,
         domain: &str,
@@ -664,9 +679,46 @@ impl CertCache {
             return Ok(bundle);
         }
 
-        let bundle = issuer.issue(domain).await?;
+        self.check_rate_limit(domain)?;
+        let bundle = self.issue(domain, issuer).await?;
         self.store_bundle(domain, bundle.clone(), true)?;
         Ok(bundle)
+    }
+
+    /// Call `issuer` for `domain`, and remember a rate limit that it reports. The caller holds the
+    /// lock of the domain, so whoever waits for it sees the limit.
+    async fn issue(&self, domain: &str, issuer: &dyn CertIssuer) -> Result<CertBundle, CertError> {
+        let result = issuer.issue(domain).await;
+        if let Err(CertError::RateLimited {
+            retry_after,
+            detail,
+        }) = &result
+        {
+            let wait = retry_after.unwrap_or(INITIAL_RETRY_BACKOFF);
+            let limit = RateLimit {
+                hold: Hold::new(&*self.clock, wait),
+                detail: detail.clone(),
+            };
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.rate_limits.insert(domain.to_string(), limit);
+        }
+        result
+    }
+
+    /// The rate limit of the CA for `domain` as an error, if it is still active.
+    fn check_rate_limit(&self, domain: &str) -> Result<(), CertError> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(limit) = state.rate_limits.get(domain) else {
+            return Ok(());
+        };
+        let left = limit.hold.left(&*self.clock);
+        if left.is_zero() {
+            return Ok(());
+        }
+        Err(CertError::RateLimited {
+            retry_after: Some(left),
+            detail: limit.detail.clone(),
+        })
     }
 
     /// Ask the background loop to renew `domain` if the cached entry is still at `expected_gen`.
@@ -1055,7 +1107,7 @@ impl CertCache {
             }
         }
 
-        let result = match issuer.issue(domain).await {
+        let result = match self.issue(domain, issuer).await {
             Ok(bundle) => self.store_bundle(domain, bundle, true),
             Err(err) => Err(err),
         };
@@ -1160,6 +1212,7 @@ impl CertCache {
                 },
             );
             state.retries.remove(domain);
+            state.rate_limits.remove(domain);
             state.requested.remove(domain);
             state.watched.contains_key(domain)
         };
@@ -2994,5 +3047,120 @@ mod tests {
                 .try_spawn_renewal_loop(issuer as Arc<dyn CertIssuer>)
                 .is_err()
         );
+    }
+
+    /// An issuer whose CA refuses the first order with a rate limit.
+    struct LimitedOnce {
+        inner: FakeIssuer,
+        retry_after: Option<Duration>,
+    }
+
+    impl CertIssuer for LimitedOnce {
+        fn issue(
+            &self,
+            domain: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>> {
+            let issue = self.inner.issue(domain);
+            Box::pin(async move {
+                let bundle = issue.await;
+                if self.inner.calls() == 1 {
+                    return Err(CertError::RateLimited {
+                        retry_after: self.retry_after,
+                        detail: "too many".into(),
+                    });
+                }
+                bundle
+            })
+        }
+    }
+
+    /// A clock that is set back does not make a rate limit longer than the CA asked for, neither for
+    /// callers nor for the background loop. A clock that is set forward ends it.
+    #[tokio::test]
+    async fn a_set_clock_does_not_make_a_rate_limit_longer() {
+        let domain = "node.tailnet.ts.net";
+        let wait = Duration::from_secs(7200);
+        for (set, left) in [
+            (TimeDelta::days(-30), wait),
+            (TimeDelta::hours(2), Duration::ZERO),
+        ] {
+            for background in [false, true] {
+                let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+                let clock = Arc::new(FakeClock::new(start));
+                let cache = Arc::new(CertCache::with_clock(clock.clone()));
+                let issuer = LimitedOnce {
+                    inner: FakeIssuer::new(clock.clone(), TimeDelta::days(90)),
+                    retry_after: Some(wait),
+                };
+                let _watched = cache.resolver_for(domain).unwrap();
+                assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
+
+                clock.set_wall(set);
+                assert_eq!(
+                    cache.next_wakeup_delay(),
+                    Some(left.min(CERT_REFRESH_INTERVAL))
+                );
+                if !left.is_zero() {
+                    match cache.get_or_issue(domain, None, &issuer).await {
+                        Err(CertError::RateLimited { retry_after, .. }) => {
+                            assert_eq!(retry_after, Some(left));
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                    clock.advance(TimeDelta::from_std(left).unwrap());
+                }
+                assert_eq!(issuer.inner.calls(), 1);
+                if background {
+                    assert!(cache.renew_due_domains(&issuer).await[0].1.is_ok());
+                } else {
+                    cache.get_or_issue(domain, None, &issuer).await.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Neither a caller nor the background loop orders again before a rate limit is over, also if
+    /// the limit is longer than the backoff of the loop.
+    #[tokio::test]
+    async fn a_rate_limit_holds_back_callers_and_the_renewal_loop() {
+        let domain = "node.tailnet.ts.net";
+        for (retry_after, wait) in [(Some(7200), 7200), (None, INITIAL_RETRY_BACKOFF.as_secs())] {
+            for background_first in [false, true] {
+                let what = format!("{retry_after:?} {background_first}");
+                let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+                let clock = Arc::new(FakeClock::new(start));
+                let cache = Arc::new(CertCache::with_clock(clock.clone()));
+                let issuer = LimitedOnce {
+                    inner: FakeIssuer::new(clock.clone(), TimeDelta::days(90)),
+                    retry_after: retry_after.map(Duration::from_secs),
+                };
+                let _watched = cache.resolver_for(domain).unwrap();
+                if background_first {
+                    assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
+                } else {
+                    cache.get_or_issue(domain, None, &issuer).await.unwrap_err();
+                }
+                assert_eq!(issuer.inner.calls(), 1);
+
+                clock.advance(TimeDelta::seconds(wait as i64 - 1));
+                match cache.get_or_issue(domain, None, &issuer).await {
+                    Err(CertError::RateLimited { retry_after, .. }) => {
+                        assert_eq!(retry_after, Some(Duration::from_secs(1)), "{what}");
+                    }
+                    other => panic!("{what}: {other:?}"),
+                }
+                assert!(cache.renew_due_domains(&issuer).await.is_empty(), "{what}");
+                assert_eq!(cache.next_wakeup_delay(), Some(Duration::from_secs(1)));
+                assert_eq!(issuer.inner.calls(), 1, "{what}: the CA was left alone");
+
+                clock.advance(TimeDelta::seconds(1));
+                if background_first {
+                    assert!(cache.renew_due_domains(&issuer).await[0].1.is_ok());
+                } else {
+                    cache.get_or_issue(domain, None, &issuer).await.unwrap();
+                }
+                assert_eq!(issuer.inner.calls(), 2, "{what}");
+            }
+        }
     }
 }

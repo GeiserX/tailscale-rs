@@ -199,6 +199,17 @@ pub enum CertError {
     },
     /// An ACME-protocol-level failure (order/challenge/finalize).
     Acme(String),
+    /// The ACME CA limits how many requests or certificates it takes. Go `certRateLimitedError`
+    /// (`feature/acme/errors.go:14-37`), which its LocalAPI answers with status 429.
+    ///
+    /// [`CertCache`](crate::CertCache) keeps this for the domain: until the time is over, it answers
+    /// with this error and asks the CA nothing.
+    RateLimited {
+        /// How long to wait before the next try. `None` if the CA did not say.
+        retry_after: Option<std::time::Duration>,
+        /// The refused step and the answer of the CA.
+        detail: String,
+    },
     /// I/O failure (network, file, etc.).
     Io(std::io::Error),
     /// A rustls / crypto-material failure (bad key, mismatched cert, provider).
@@ -225,6 +236,16 @@ impl core::fmt::Display for CertError {
                 )
             }
             CertError::Acme(e) => write!(f, "ACME error: {e}"),
+            CertError::RateLimited {
+                retry_after,
+                detail,
+            } => {
+                write!(f, "rate limit of the ACME CA")?;
+                if let Some(wait) = retry_after {
+                    write!(f, " (try again in {} s)", wait.as_secs())?;
+                }
+                write!(f, ": {detail}")
+            }
             CertError::Io(e) => write!(f, "I/O error: {e}"),
             CertError::Rustls(e) => write!(f, "rustls error: {e}"),
             CertError::NotTailnetName(name) => {
@@ -253,6 +274,7 @@ impl std::error::Error for CertError {
             CertError::Rustls(e) => Some(e),
             CertError::Unimplemented { .. }
             | CertError::Acme(_)
+            | CertError::RateLimited { .. }
             | CertError::NotTailnetName(_)
             | CertError::NotCertDomain(_)
             | CertError::NoNetmap => None,
