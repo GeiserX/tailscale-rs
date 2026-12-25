@@ -121,6 +121,11 @@ pub struct ProgramInfo {
     /// Control asks with the c2n request `/update`. This library does not pass it on to the program
     /// yet, so a program that sets this must learn of updates in another way.
     pub can_update: bool,
+
+    /// Whether the program keeps the state of the node encrypted on this host, with its keys (Go
+    /// `Hostinfo.StateEncrypted`). `None`, the default, does not say: this library is given the keys
+    /// and does not know how they are stored.
+    pub state_encrypted: Option<bool>,
 }
 
 impl Default for ProgramInfo {
@@ -128,6 +133,7 @@ impl Default for ProgramInfo {
         Self {
             package: crate::PACKAGE_TSNET.to_owned(),
             can_update: false,
+            state_encrypted: None,
         }
     }
 }
@@ -1015,10 +1021,12 @@ impl Config {
         // Go asks for a linked updater too (`feature.CanAutoUpdate`).
         host_info.allows_update = self.program.can_update && self.auto_update_apply == Some(true);
         host_info.remote_config = self.advertises_remote_config();
+        host_info.state_encrypted = self.program.state_encrypted;
     }
 
     /// The ID of the exit node at the start, empty for none. One chosen by address or name has an ID
     /// only once the network map is there.
+    #[cfg(feature = "async_tokio")]
     pub(crate) fn exit_node_id(&self) -> &str {
         match &self.exit_node {
             Some(crate::ExitNodeSelector::StableId(id)) => &id.0,
@@ -1028,6 +1036,7 @@ impl Config {
 
     /// What goes out as `RegisterRequest.Tailnet`: [`tailnet`](Self::tailnet), and nothing for an
     /// empty one (Go's field is `omitempty`).
+    #[cfg(feature = "async_tokio")]
     pub(crate) fn register_tailnet(&self) -> Option<&str> {
         self.tailnet
             .as_deref()
@@ -1961,6 +1970,7 @@ mod tests {
             program: ProgramInfo {
                 package: String::new(),
                 can_update: true,
+                state_encrypted: Some(true),
             },
             transport_mode: TransportMode::Tun(TunConfig {
                 name: None,
@@ -1979,6 +1989,7 @@ mod tests {
                 "ShieldsUp": true,
                 "AppConnector": true,
                 "AllowsUpdate": true,
+                "StateEncrypted": true,
             })
         );
         for off in [None, Some(false)] {

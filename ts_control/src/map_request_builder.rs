@@ -217,19 +217,7 @@ impl<'a> MapRequestBuilder<'a> {
     /// `IPNVersion`. `IPNVersion` is also taken from `host` (its `version.Long()`-shaped value)
     /// rather than the `client_info` arg, so the two stay consistent.
     pub fn host_environment(mut self, host: &'a crate::hostinfo::HostInfoData) -> Self {
-        let host_info = self.host_info_mut();
-        host_info.ipn_version = host.ipn_version.as_str().into();
-        host_info.os = host.os.as_str().into();
-        host_info.os_version = host.os_version.as_str().into();
-        host_info.go_arch = host.go_arch.as_str().into();
-        host_info.go_version = host.go_version.as_str().into();
-        host_info.machine = host.machine.as_str().into();
-        host_info.distro = host.distro.as_str().into();
-        host_info.distro_version = host.distro_version.as_str().into();
-        host_info.distro_code_name = host.distro_code_name.as_str().into();
-        host_info.container = host.container;
-        host_info.env = host.env;
-        host_info.cloud = host.cloud.as_str().into();
+        host.describe_in(self.host_info_mut());
         self
     }
 

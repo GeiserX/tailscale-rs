@@ -996,6 +996,7 @@ mod tests {
             program: ts_control::ProgramInfo {
                 package: "container".to_owned(),
                 can_update: true,
+                state_encrypted: Some(true),
             },
             auto_update_apply: Some(true),
             auto_update_check: true,

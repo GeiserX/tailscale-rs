@@ -2005,6 +2005,7 @@ dependencies = [
  "tracing-test",
  "ts_test_util",
  "url",
+ "windows-registry",
  "windows-sys 0.61.2",
  "zerocopy",
  "zrip",

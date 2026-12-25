@@ -149,6 +149,12 @@ pub trait StateStore: Send + Sync {
     /// Durably write `value` for `id`.
     fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()>;
 
+    /// Whether the store encrypts what it writes (Go `ipn.EncryptedStateStore`). The server tells
+    /// control (`Hostinfo.StateEncrypted`).
+    fn is_encrypted(&self) -> bool {
+        false
+    }
+
     /// The fixed absolute identity path for a file-backed store. By default the server
     /// identifies a store by its shared `Arc` allocation.
     fn identity_path(&self) -> std::io::Result<Option<&std::path::Path>> {
@@ -1305,6 +1311,12 @@ impl Server {
         config.tailnet = self
             .required_tailnet()
             .map(|id| format!("required:{}", id.0));
+        // A state directory has plain files.
+        let is_encrypted = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.is_encrypted());
+        config.program.state_encrypted = Some(is_encrypted);
         config.wireguard_listen_port = self.port;
         config.run_web_client = self.run_web_client;
         config.auth_key = self.resolve_auth_key(&get_env);
@@ -4334,6 +4346,38 @@ mod key_commit_tests {
     impl RecordingStore {
         fn attempts(&self) -> Vec<ts_keys::NodePublicKey> {
             self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    struct EncryptedStore(MemStore);
+
+    impl StateStore for EncryptedStore {
+        fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.read_state(id)
+        }
+
+        fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+            self.0.write_state(id, value)
+        }
+
+        fn is_encrypted(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn the_store_says_whether_the_state_is_encrypted() {
+        let stores: [(Option<Arc<dyn StateStore>>, bool); 3] = [
+            (None, false),
+            (Some(Arc::new(MemStore::default())), false),
+            (Some(Arc::new(EncryptedStore(MemStore::default()))), true),
+        ];
+        for (store, encrypted) in stores {
+            let mut server = Server::new();
+            server.ephemeral = true;
+            server.store = store;
+            let config = server.build_config().await.unwrap();
+            assert_eq!(config.program.state_encrypted, Some(encrypted));
         }
     }
 
