@@ -40,9 +40,10 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - `CertError` has the new variant `RateLimited`. Add an arm for it where you match all variants.
   `Device::cert_pair`, `Device::get_certificate` and `Device::listen_tls` return it when the CA limits
   how much it issues. Before, this was `CertError::Acme` with the answer of the CA as text.
-- `retry_after` says how long to wait. A new call before that time asks the CA nothing and returns the
-  same error, with the time that is left. If you answer HTTP requests, send status 429 with
-  `Retry-After`, as Go's LocalAPI does.
+- `retry_after` says how long to wait. Before that time, a call that needs a new certificate asks the
+  CA nothing and returns the same error, with the time that is left. A cached certificate that is
+  still good enough for the call is returned as before. If you answer HTTP requests, send status 429
+  with `Retry-After`, as Go's LocalAPI does.
 
 ### Network stack handles
 

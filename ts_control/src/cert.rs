@@ -202,8 +202,8 @@ pub enum CertError {
     /// The ACME CA limits how many requests or certificates it takes. Go `certRateLimitedError`
     /// (`feature/acme/errors.go:14-37`), which its LocalAPI answers with status 429.
     ///
-    /// [`CertCache`](crate::CertCache) keeps this for the domain: until the time is over, it answers
-    /// with this error and asks the CA nothing.
+    /// [`CertCache`](crate::CertCache) keeps this for the domain: until the time is over, it asks the
+    /// CA nothing and answers a call that needs a new certificate with this error.
     RateLimited {
         /// How long to wait before the next try. `None` if the CA did not say.
         retry_after: Option<std::time::Duration>,

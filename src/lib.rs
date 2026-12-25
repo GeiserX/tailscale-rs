@@ -2577,8 +2577,8 @@ impl Device {
     /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
     /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
     /// [`ts_control::CertError::Acme`].
-    /// While the CA limits how much it issues, returns [`ts_control::CertError::RateLimited`] with the
-    /// time to wait.
+    /// While the CA limits how much it issues, a call that needs a new certificate returns
+    /// [`ts_control::CertError::RateLimited`] with the time to wait.
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,
