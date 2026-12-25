@@ -352,18 +352,13 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in `root`,
+/// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in its directory,
 /// deduplicating against any existing candidate with the same size and SHA-256 digest by removing
 /// `partial` instead of creating a numbered copy (Go `fsFileOps.Rename`,
 /// `feature/taildrop/fileops_fs.go:109-165`).
 ///
 /// Count even dangling symlinks as occupied, and never follow a symlink when comparing or renaming.
-fn finalize_rename_or_dedup(
-    root: &Path,
-    partial: &Path,
-    base: &str,
-    want_size: u64,
-) -> io::Result<()> {
+fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::Result<()> {
     // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
     // Serialize the existence check and rename across stores, after fsync, like Go
     // feature/taildrop/fileops_fs.go:22,126-143. Release the lock before hashing so slow
@@ -374,7 +369,7 @@ fn finalize_rename_or_dedup(
     let mut partial_hash: Option<[u8; 32]> = None;
 
     for _ in 0..10 {
-        let dst_path = root.join(&dst_name);
+        let dst_path = partial.with_file_name(&dst_name);
         let got_size = {
             let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
             match std::fs::symlink_metadata(&dst_path) {
@@ -540,8 +535,6 @@ fn partial_name_for(client_id: &str, base: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct TaildropStore {
     root: PathBuf,
-    /// `root` with links resolved, so every store on one directory uses the same [`IN_FLIGHT`] keys.
-    canonical_root: PathBuf,
     /// Active partial-file hash streams per `client_id`, enforcing
     /// [`MAX_CONCURRENT_HASHES_PER_PEER`] and [`MAX_CONCURRENT_HASHES_TOTAL`].
     active_hashes: Arc<Mutex<HashMap<String, usize>>>,
@@ -595,7 +588,6 @@ impl TaildropStore {
         let root = root.into();
         create_dir_all_private(&root)?;
         Ok(Self {
-            canonical_root: root.canonicalize()?,
             root,
             active_hashes: Arc::new(Mutex::new(HashMap::new())),
             arrivals: Arc::new(tokio::sync::Notify::new()),
@@ -629,6 +621,8 @@ impl TaildropStore {
     }
 
     /// Claim the partial file of `(client_id, base)`, returning an RAII guard that frees it on drop.
+    /// The guard has the path of the file with the links in `root` resolved now, so every store on
+    /// one directory uses the same [`IN_FLIGHT`] keys, also after the directory was replaced.
     /// Returns [`TaildropError::FileExists`] if another transfer already holds it (Go
     /// `feature/taildrop/send.go:106-123`).
     fn claim_in_flight_for(
@@ -636,7 +630,10 @@ impl TaildropStore {
         client_id: &str,
         base: &str,
     ) -> Result<InFlightGuard, TaildropError> {
-        let key = self.canonical_root.join(partial_name_for(client_id, base));
+        let key = self
+            .root
+            .canonicalize()?
+            .join(partial_name_for(client_id, base));
         if !in_flight().insert(key.clone()) {
             return Err(TaildropError::FileExists);
         }
@@ -747,8 +744,13 @@ impl TaildropStore {
     /// deterministically testable. A partial whose mtime is unreadable or in the future is treated as
     /// fresh (kept) — fail-safe toward never deleting a file that might still be live.
     pub fn reap_abandoned_partials(&self, now: SystemTime, delete_delay: Duration) -> usize {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(e) => e,
+        // With links resolved, so that the paths are those of the claims.
+        let listing = self
+            .root
+            .canonicalize()
+            .and_then(|root| Ok((std::fs::read_dir(&root)?, root)));
+        let (entries, root) = match listing {
+            Ok(found) => found,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
             Err(e) => {
                 tracing::warn!(error = %e, "taildrop reaper: cannot read store dir");
@@ -777,7 +779,7 @@ impl TaildropStore {
             // "no active put", `feature/taildrop/delete.go:88-96`).
             let _in_flight_guard = if is_partial.is_some() {
                 let guard = in_flight();
-                if guard.contains(&self.canonical_root.join(&name)) {
+                if guard.contains(&root.join(&name)) {
                     continue;
                 }
                 Some(guard)
@@ -801,7 +803,7 @@ impl TaildropStore {
             if let Some(target_name) = is_deleted_marker
                 && validate_base_name(target_name).is_some()
             {
-                let target_path = self.root.join(target_name);
+                let target_path = root.join(target_name);
                 if refuse_symlink(&target_path).is_err() {
                     continue;
                 }
@@ -895,16 +897,18 @@ impl TaildropStore {
     {
         validate_client_id(client_id)?;
         let base = validate_base_name(name).ok_or(TaildropError::InvalidFileName)?;
-        let partial = self.partial_path_for(client_id, base);
-
-        // Claim `(client_id, base)` for the whole transfer FIRST, so two concurrent PUTs for the
-        // same peer and base name cannot interleave their `set_len`/`seek`/`write_all` and corrupt
-        // the shared partial (Go `incomingFiles.LoadOrInit`, `feature/taildrop/send.go:106-123`).
-        let claim = self.claim_in_flight_for(client_id, base)?;
 
         // Recreate the receive directory if it was deleted after store construction (matching Go
         // `feature/taildrop/fileops_fs.go:46-58`), without creating a dangling symlink's target.
         self.ensure_root()?;
+
+        // Claim `(client_id, base)` for the whole transfer before the open, so two concurrent
+        // PUTs for the same peer and base name cannot interleave their `set_len`/`seek`/`write_all`
+        // and corrupt the shared partial (Go `incomingFiles.LoadOrInit`,
+        // `feature/taildrop/send.go:106-123`).
+        let claim = self.claim_in_flight_for(client_id, base)?;
+        // The whole transfer stays in the directory of the claim, also if `root` is replaced.
+        let partial = claim.0.clone();
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
         // equivalent): the partial must be a regular file we create/own, never a pre-existing
@@ -994,7 +998,6 @@ impl TaildropStore {
         // both paths are owned by the closure (`Send + 'static`), and `finalize_rename_or_dedup`
         // (which `stat`s and hashes candidates) goes with them. An I/O error before publication
         // leaves the partial available for a later resume.
-        let root = self.root.clone();
         let base = base.to_string();
         let arrivals = self.arrivals.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -1002,7 +1005,7 @@ impl TaildropStore {
             file.sync_all()?;
             drop(file);
 
-            finalize_rename_or_dedup(&root, &partial, &base, total)?;
+            finalize_rename_or_dedup(&partial, &base, total)?;
             // The blocking task can outlive a cancelled put. Keep the name claimed until rename
             // so a concurrent resume cannot truncate the partial during finalization.
             drop(claim);
@@ -1777,6 +1780,49 @@ mod tests {
         let inner_link = share.join("escape.txt");
         symlink(&secret, &inner_link).unwrap();
         assert!(store.open_file("escape.txt").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The receive folder was a link when the store was made, and is a real directory now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_partial_file_has_one_writer_after_the_root_is_replaced() {
+        let base = tmp_root();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = base.join("receive");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::remove_file(&root).unwrap();
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let first = store.put_file("a.txt", body, 0, 6);
+        let during = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            let partial = root.join("a.txt.partial");
+            while std::fs::read(&partial).unwrap_or_default() != b"abc" {
+                tokio::task::yield_now().await;
+            }
+
+            let second = TaildropStore::new(&root).unwrap();
+            assert!(matches!(
+                second.put_file("a.txt", &b"x"[..], 0, 1).await,
+                Err(TaildropError::FileExists)
+            ));
+            let later = SystemTime::now() + Duration::from_secs(48 * 3600);
+            assert_eq!(second.reap_abandoned_partials(later, DELETE_DELAY), 0);
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (first, ()) = tokio::join!(first, during);
+        first.unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"abcdef");
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
 
         std::fs::remove_dir_all(&base).ok();
     }
