@@ -1100,6 +1100,23 @@ struct EndpointState {
     scheduler: Scheduler<Event>,
     /// Hears each change of a peer's session state, if set.
     session_state_hook: Option<session_state::Hook>,
+    /// Test seam: how long the key exchanges of each message take, in place of the clock.
+    #[cfg(test)]
+    handshake_time: Duration,
+}
+
+impl EndpointState {
+    /// How long the key exchanges that began at `started` took.
+    fn since(&self, started: Instant) -> Duration {
+        #[cfg(test)]
+        let elapsed = {
+            let _ = started;
+            self.handshake_time
+        };
+        #[cfg(not(test))]
+        let elapsed = started.elapsed();
+        elapsed
+    }
 }
 
 impl Endpoint {
@@ -1115,6 +1132,8 @@ impl Endpoint {
                 timestamps: Default::default(),
                 scheduler: Default::default(),
                 session_state_hook: None,
+                #[cfg(test)]
+                handshake_time: Duration::ZERO,
             },
             peers: HashMap::new(),
         }
@@ -1437,21 +1456,19 @@ impl Endpoint {
             return;
         };
 
-        // Every arriving initiation counts toward the load signal, authenticated or not — the
-        // sans-io stand-in for wireguard-go's handshake *queue depth*, which likewise counts
-        // packets it has not yet looked at (`device.IsUnderLoad`).
-        let under_load = self.state.load.record_initiation(now);
-        let identity = &mut self.state.identity;
-
         // mac1 is the cheap authenticator and is checked first, in Go's order
         // (`device/receive.go`: `CheckMAC1`, then `IsUnderLoad`, then `CheckMAC2`, then the
         // expensive handshake). `ReceivedHandshake::new` re-checks it below and keeps that
         // guarantee for its own callers; a second keyed Blake2s over 148 bytes is noise next to
         // the X25519 it guards.
-        if !identity.my_cookie.verify_macs(init.as_bytes()) {
+        if !self.state.identity.my_cookie.verify_macs(init.as_bytes()) {
             tracing::trace!("dropping handshake initiation with an invalid mac1");
             return;
         }
+
+        // Only an initiation with a valid mac1 counts as load: any other costs no key exchange.
+        let under_load = self.state.load.record(now);
+        let identity = &mut self.state.identity;
 
         // Under load an initiation must prove return routability: it has to carry a `mac2`
         // derived from a cookie we issued to this same underlay peer. Anything else is answered
@@ -1466,6 +1483,16 @@ impl Endpoint {
             }
         }
 
+        let started = Instant::now();
+        self.answer_initiation(init, now, out);
+        let elapsed = self.state.since(started);
+        self.state.load.record_time(now, elapsed);
+    }
+
+    /// Do the key exchanges of an initiation that passed the checks before them, and queue the
+    /// response.
+    fn answer_initiation(&mut self, init: Initiation<'_>, now: Instant, out: &mut RecvResult) {
+        let identity = &self.state.identity;
         let Some(handshake) = ReceivedHandshake::new(init, &identity.key, &identity.my_cookie)
         else {
             tracing::debug!("dropping a handshake initiation that does not decrypt");
@@ -1484,7 +1511,7 @@ impl Endpoint {
             return;
         };
 
-        peer.respond_to_handshake(&mut self.state, handshake, packet.len(), now, out)
+        peer.respond_to_handshake(&mut self.state, handshake, init.as_bytes().len(), now, out)
     }
 
     /// Queue a cookie reply to `from` in answer to `init` (wireguard-go
@@ -1901,21 +1928,24 @@ fn new_handshake_delay() -> Duration {
 /// window stays within a few tens of ms of Go's `[5.000s, 5.334s)`.
 const HANDSHAKE_RETRANSMIT_COALESCE: Duration = Duration::from_millis(50);
 
-/// How many handshake initiations must arrive inside [`UNDER_LOAD_WINDOW`] before the endpoint
-/// treats itself as under load and starts demanding cookies.
-///
-/// wireguard-go trips at `UnderLoadQueueSize` = `QueueHandshakeSize / 8` = 128 initiations *queued
-/// at once* (`device.IsUnderLoad`, `device/device.go`). This engine is sans-io: it has no handshake
-/// queue to measure, because the embedder hands packets straight to [`Endpoint::recv_from`]. The
-/// same 128 is therefore applied as an arrival *rate* over one second, which is the closest
-/// faithful analogue — and far above anything legitimate traffic produces, since a peer re-initiates
-/// at most once per `REKEY_TIMEOUT` (5s), so 128/s implies hundreds of peers rekeying continuously.
+/// How many handshake messages have to wait at the same time before the endpoint is under load and
+/// asks for cookies: wireguard-go's `UnderLoadQueueSize`, `QueueHandshakeSize / 8`
+/// (`device.IsUnderLoad`, `device/device.go`). [`HandshakeLoad`] says what waits here.
 const UNDER_LOAD_INITIATIONS: u32 = 128;
 
-/// The window over which [`UNDER_LOAD_INITIATIONS`] is counted, and how long the under-load state
-/// sticks once tripped — wireguard-go `UnderLoadAfterTime` (`device/constants.go`), which keeps a
-/// device "under load" for one second after the last time its queue was full, so a bursty flood
-/// does not flip the mitigation on and off between packets.
+/// The least time that [`HandshakeLoad`] plans for one handshake message. The key exchanges of an
+/// initiation and its response take a fast CPU about a tenth of it.
+const HANDSHAKE_MESSAGE_TIME: Duration = Duration::from_millis(1);
+
+/// The most time of one handshake that [`HandshakeLoad`] counts twice: a quarter of a full queue. So a
+/// pause of the whole process in the middle of one handshake fills half of the queue at most, and is
+/// not load by itself.
+const MAX_DOUBLED_TIME: Duration =
+    HANDSHAKE_MESSAGE_TIME.saturating_mul(UNDER_LOAD_INITIATIONS / 4);
+
+/// How long the endpoint stays under load after the last time too many messages waited
+/// (wireguard-go `UnderLoadAfterTime`, `device/constants.go`), so a flood in bursts does not turn the
+/// cookies on and off between packets.
 const UNDER_LOAD_WINDOW: Duration = Duration::from_secs(1);
 
 /// The minimum time between two accepted handshake initiations from one peer, wireguard-go
@@ -1924,32 +1954,68 @@ const UNDER_LOAD_WINDOW: Duration = Duration::from_secs(1);
 /// same peer, so a flood of fresh initiations costs at most one session per 20 ms per peer.
 const HANDSHAKE_INITIATION_RATE: Duration = Duration::from_millis(20);
 
-/// The arrival counter behind [`Endpoint::recv_from`]'s under-load decision.
+/// The queue behind [`Endpoint::recv_from`]'s under-load decision.
 ///
-/// Deliberately not a rolling histogram: Go's signal is a single queue-depth comparison, and the
-/// only thing either version has to get right is "many initiations arriving at once, recently".
+/// wireguard-go compares the length of its handshake queue with a limit. This engine has no such
+/// queue: the embedder hands it packets, and it processes them at once. So this works out how much
+/// work would wait if each message took twice the time that it really took, and at least
+/// [`HANDSHAKE_MESSAGE_TIME`]. The endpoint is under load when [`UNDER_LOAD_INITIATIONS`] of the
+/// shortest messages would wait.
+///
+/// A burst of that many is load, as in Go, and so is a long flood that is faster than one message in
+/// [`HANDSHAKE_MESSAGE_TIME`]. On a slow CPU, where a handshake takes longer than that, the messages
+/// cannot come in faster than it processes them. There a long flood is load because of the factor of
+/// two: as soon as handshakes take more than half of the time.
+///
+/// Of one handshake only [`MAX_DOUBLED_TIME`] counts twice. The rest of its time passes without a
+/// change to what waits. So also the slowest handshakes are load when they follow each other with a
+/// shorter break than that, and a single one is not.
+///
+/// Only messages that would cost a key exchange count. Go's queue also holds messages with a wrong
+/// `mac1`, but its workers empty it of those almost at once.
 #[derive(Default)]
 struct HandshakeLoad {
-    /// Start of the current counting window and how many initiations have arrived in it.
-    window: Option<(Instant, u32)>,
+    /// The time up to which the rest of long handshakes passed. The messages of one batch all have the
+    /// same time of arrival, so for the later ones this is ahead of it.
+    clock: Option<Instant>,
+    /// When the last of the waiting messages would be done.
+    busy_until: Option<Instant>,
     /// While set and in the future, the endpoint is under load (Go's `underLoadUntil`).
     under_load_until: Option<Instant>,
 }
 
 impl HandshakeLoad {
-    /// Record one arriving handshake initiation and report whether the endpoint is under load.
-    fn record_initiation(&mut self, now: Instant) -> bool {
-        match &mut self.window {
-            Some((start, count)) if now.saturating_duration_since(*start) < UNDER_LOAD_WINDOW => {
-                *count += 1;
-                if *count >= UNDER_LOAD_INITIATIONS {
-                    self.under_load_until = Some(now + UNDER_LOAD_WINDOW);
-                }
-            }
-            // First initiation, or the previous window has closed: start counting again.
-            window => *window = Some((now, 1)),
-        }
+    /// Record one handshake message whose `mac1` is valid and report whether the endpoint is under
+    /// load.
+    fn record(&mut self, now: Instant) -> bool {
+        self.plan(self.clock_at(now), HANDSHAKE_MESSAGE_TIME);
         self.under_load(now)
+    }
+
+    /// The message recorded last at `now` took `elapsed` to process: plan the rest of its time.
+    fn record_time(&mut self, now: Instant, elapsed: Duration) {
+        let doubled = elapsed.min(MAX_DOUBLED_TIME);
+        let rest = elapsed - doubled;
+        let now = self.clock_at(now) + rest;
+        self.clock = Some(now);
+        self.busy_until = self.busy_until.map(|busy| busy + rest);
+        self.plan(now, (doubled * 2).saturating_sub(HANDSHAKE_MESSAGE_TIME));
+    }
+
+    /// The time for a message that arrived at `now`.
+    fn clock_at(&self, now: Instant) -> Instant {
+        self.clock.map_or(now, |clock| clock.max(now))
+    }
+
+    fn plan(&mut self, now: Instant, time: Duration) {
+        let full = now + HANDSHAKE_MESSAGE_TIME * UNDER_LOAD_INITIATIONS;
+        let start = self.busy_until.map_or(now, |busy| busy.max(now));
+        let busy_until = start + time;
+        if busy_until >= full {
+            self.under_load_until = Some(now + UNDER_LOAD_WINDOW);
+        }
+        // No more than a full queue waits, so the load ends soon after the flood.
+        self.busy_until = Some(busy_until.min(full));
     }
 
     /// Whether the endpoint is (still) under load, without recording an arrival.
@@ -3437,15 +3503,24 @@ mod tests {
         map.get(&peer).expect(what).clone()
     }
 
-    /// A wire-shaped but unauthenticated handshake initiation. It parses as
-    /// `MessageType::HandshakeInitiation` — so it reaches the responder's load counter — and its
-    /// mac1 is zero, so it is dropped before any X25519 work. This is what a flood looks like.
+    /// A handshake initiation with a zero `mac1`, which costs no key exchange.
     fn junk_initiation(sender_id: u32) -> PacketMut {
         let init = crate::messages::HandshakeInitiation {
             sender_id: SessionId::from(sender_id),
             ..Default::default()
         };
         PacketMut::from(init.as_bytes())
+    }
+
+    /// As many handshake initiations as put an endpoint with the key `to` under load. Their `mac1`
+    /// is valid, which takes only the public key, and nothing else in them is.
+    pub(super) fn flood(to: &NodePublicKey) -> Vec<PacketMut> {
+        let macs = MACSender::new(to);
+        let mut flood: Vec<_> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+        for init in &mut flood {
+            macs.write_macs(init.as_mut());
+        }
+        flood
     }
 
     /// Stand up two endpoints that know each other, with A holding B as `a_peer` and B holding A
@@ -3509,15 +3584,11 @@ mod tests {
 
         let init = first_initiation(&mut a_ep, a_peer);
 
-        // Flood B. Every one of these fails mac1, so they cost B a keyed Blake2s each and are
-        // dropped — but they still count as arrivals, exactly as they would sit in wireguard-go's
-        // handshake queue.
-        let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
-        let dropped = b_ep.recv_from(Some(b_peer), flood);
-        assert!(
-            dropped.to_peers.is_empty() && dropped.to_local.is_empty(),
-            "unauthenticated initiations must be dropped without a reply"
-        );
+        // Flood B. None of these decrypts, so B drops them, until the last one puts it under load
+        // and gets a cookie.
+        let flooded = b_ep.recv_from(Some(b_peer), flood(&b_static.public));
+        assert!(flooded.to_local.is_empty());
+        assert_eq!(flooded.to_peers[&b_peer].len(), 1);
 
         // A's real initiation now gets challenged rather than answered.
         let challenged = b_ep.recv_from(Some(b_peer), init);
@@ -3599,8 +3670,8 @@ mod tests {
         let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
 
         let init = first_initiation(&mut a_ep, a_peer);
-        let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
-        b_ep.recv(flood);
+        b_ep.recv(flood(&b_static.public));
+        assert!(b_ep.state.load.under_load(Instant::now()));
 
         let responded = b_ep.recv(init);
         let response = only_to_peer(&responded.to_peers, b_peer, "B's handshake response");
@@ -3613,39 +3684,126 @@ mod tests {
         );
     }
 
-    /// The under-load signal itself: it trips at the threshold, expires a window later, and a
-    /// steady trickle of initiations never trips it however many arrive in total.
+    /// The under-load signal itself: a burst trips it at the threshold, it lapses a window later,
+    /// and it ends soon after a flood of any length. Handshakes that the endpoint has the time for
+    /// never trip it, however many arrive in total.
     #[test]
     fn under_load_trips_at_the_threshold_and_expires_after_the_window() {
         let now = Instant::now();
 
         let mut load = HandshakeLoad::default();
         for i in 1..UNDER_LOAD_INITIATIONS {
-            assert!(
-                !load.record_initiation(now),
-                "{i} initiations in a window is not yet load"
-            );
+            assert!(!load.record(now), "{i} at once is not yet load");
         }
-        assert!(
-            load.record_initiation(now),
-            "the {UNDER_LOAD_INITIATIONS}th initiation in the window trips under-load"
-        );
-        assert!(
-            load.under_load(now + UNDER_LOAD_WINDOW - Duration::from_millis(1)),
-            "under-load must stick for the whole window (Go's UnderLoadAfterTime)"
-        );
-        assert!(
-            !load.under_load(now + UNDER_LOAD_WINDOW),
-            "under-load must lapse once the window passes"
-        );
+        assert!(load.record(now));
+        assert!(load.under_load(now + UNDER_LOAD_WINDOW - Duration::from_millis(1)));
+        assert!(!load.under_load(now + UNDER_LOAD_WINDOW));
 
-        let mut trickle = HandshakeLoad::default();
-        for i in 1..=UNDER_LOAD_INITIATIONS * 4 {
-            assert!(
-                !trickle.record_initiation(now + UNDER_LOAD_WINDOW * i),
-                "one initiation per window is never load, whatever the total"
-            );
+        for _ in 0..100_000 {
+            load.record(now);
         }
+        assert!(!load.under_load(now + UNDER_LOAD_WINDOW), "after a flood");
+        for i in 1..=UNDER_LOAD_INITIATIONS {
+            let tripped = load.record(now + UNDER_LOAD_WINDOW * 2);
+            assert_eq!(tripped, i == UNDER_LOAD_INITIATIONS, "{i} after a pause");
+        }
+
+        let mut steady = HandshakeLoad::default();
+        for i in 1..=UNDER_LOAD_INITIATIONS * 10 {
+            assert!(!steady.record(now + HANDSHAKE_MESSAGE_TIME * i), "{i}");
+        }
+        let mut fast = HandshakeLoad::default();
+        let trips = |i| fast.record(now + HANDSHAKE_MESSAGE_TIME / 2 * i);
+        assert!((1..=UNDER_LOAD_INITIATIONS * 2).any(trips), "twice as fast");
+    }
+
+    /// The load of `n` handshakes that take `each` and come `every`: when it first shows, and the
+    /// time after the last one.
+    fn load_of(n: u32, each: Duration, every: Duration) -> (Option<u32>, HandshakeLoad, Instant) {
+        let mut load = HandshakeLoad::default();
+        let mut now = Instant::now();
+        let mut first = None;
+        for i in 1..=n {
+            load.record(now);
+            load.record_time(now, each);
+            if load.under_load(now) {
+                first.get_or_insert(i);
+            }
+            now += every;
+        }
+        (first, load, now)
+    }
+
+    /// On a slow CPU the messages of a flood come in no faster than the endpoint processes them.
+    /// That is load too, but a few slow handshakes, or one very long pause, are not.
+    #[test]
+    fn a_slow_cpu_gets_under_load_and_out_of_it() {
+        let ms = Duration::from_millis;
+        for each in [1, 3, 20, 60, 65, 100, 500].map(ms) {
+            let (first, load, end) = load_of(1000, each, each);
+            assert!(first.is_some_and(|i| i <= 130), "{each:?}: {first:?}");
+            assert!(load.under_load(end), "{each:?}");
+            assert!(!load.under_load(end + UNDER_LOAD_WINDOW), "{each:?}");
+            // Nothing of the flood is left for the next handshakes.
+            let mut load = load;
+            let later = end + UNDER_LOAD_WINDOW;
+            assert!(!load.record(later), "{each:?}");
+            load.record_time(later, each);
+            assert!(!load.under_load(later), "{each:?}");
+
+            // Less than half of the time, for as long as it takes.
+            let (first, ..) = load_of(1000, each, each * 2 + ms(1));
+            assert_eq!(first, None, "{each:?}");
+        }
+        assert_eq!(load_of(10, ms(3), ms(0)).0, None, "a few at once");
+        assert_eq!(load_of(1, ms(60_000), ms(0)).0, None, "one pause");
+        // The rest of the batch comes with the same time of arrival as the message with the pause.
+        let (_, mut load, now) = load_of(1, ms(60_000), ms(0));
+        for i in 1..=10 {
+            assert!(!load.record(now), "{i} after the pause");
+            load.record_time(now, ms(3));
+            assert!(!load.under_load(now), "{i} after the pause");
+        }
+        // The endpoint is idle for a while after each of them.
+        for each in [65, 100, 500].map(ms) {
+            assert_eq!(load_of(1000, each, each + ms(40)).0, None, "{each:?}");
+        }
+        // A fast CPU: the time that a handshake takes changes nothing.
+        let fast = Duration::from_micros(300);
+        assert_eq!(load_of(200, fast, ms(0)).0, Some(UNDER_LOAD_INITIATIONS));
+        assert_eq!(load_of(5000, fast, ms(1)).0, None);
+    }
+
+    /// The endpoint takes the time of each handshake into account: also one that it cannot decrypt.
+    #[test]
+    fn the_time_of_each_handshake_counts_as_load() {
+        let b_static = NodeKeyPair::new();
+        let (_, mut b_ep) = peered_endpoints(&NodeKeyPair::new(), &b_static, PeerId(1), PeerId(2));
+        b_ep.state.handshake_time = Duration::from_millis(3);
+        let flood = flood(&b_static.public);
+        let mut now = Instant::now();
+        let tripped = flood.into_iter().position(|packet| {
+            b_ep.recv_from_at(None, [packet], now);
+            now += Duration::from_millis(3);
+            b_ep.state.load.under_load(now)
+        });
+        assert!(tripped.is_some_and(|i| i < 60), "{tripped:?}");
+    }
+
+    /// Initiations with a wrong `mac1` cost no key exchange. However many arrive, they do not put the
+    /// endpoint under load, and a peer's first initiation is still answered at once.
+    #[test]
+    fn a_wrong_mac1_is_no_load() {
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        let junk = (0..UNDER_LOAD_INITIATIONS * 20).map(junk_initiation);
+        assert!(b_ep.recv_from(Some(b_peer), junk).to_peers.is_empty());
+        assert!(!b_ep.state.load.under_load(Instant::now()));
+
+        let answer = b_ep.recv_from(Some(b_peer), first_initiation(&mut a_ep, a_peer));
+        let answer = only_to_peer(&answer.to_peers, b_peer, "B's handshake response");
+        assert_eq!(a_ep.recv(answer).sessions_established, [a_peer]);
     }
 
     /// Regression test for issue #20: WireGuard *simultaneous initiation*.
@@ -4468,7 +4626,7 @@ mod tests {
     fn hybrid_initiation_under_load_gets_a_cookie() {
         let (mut a_ep, mut b_ep, a_peer, b_peer) = hybrid_endpoints(true, true);
         let init = first_initiation(&mut a_ep, a_peer);
-        let flood: Vec<PacketMut> = (0..UNDER_LOAD_INITIATIONS).map(junk_initiation).collect();
+        let flood = flood(&b_ep.my_key().public);
         b_ep.recv_from(Some(b_peer), flood);
         let reply = to(&mut b_ep.recv_from(Some(b_peer), init).to_peers, b_peer);
         assert!(matches!(
@@ -4859,7 +5017,7 @@ mod tests {
         };
 
         // The handshake that set up the session counted once toward the load signal.
-        let load_before = b.state.load.window;
+        let load_before = b.state.load.busy_until;
         let trace = CaptureTrace::default();
         // A second, inert dispatcher stays registered for the whole capture. With more than one
         // live dispatcher, tracing computes a callsite's interest from all of them, so a test on
@@ -4936,7 +5094,7 @@ mod tests {
             trace.take();
         });
         assert_eq!(
-            b.state.load.window, load_before,
+            b.state.load.busy_until, load_before,
             "no datagram may count toward the handshake load signal"
         );
 
