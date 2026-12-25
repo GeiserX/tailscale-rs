@@ -1072,6 +1072,10 @@ async fn shared_recv_loop(
     while let Some(reply) = replies.recv().await {
         if let Some((tx_id, mapped)) = stun::parse_binding_response(&reply.packet) {
             let mut guard = state.lock().await;
+            // The send may have waited for the socket. That is no latency of the region.
+            if let Some((_, sent_at)) = guard.in_flight.get_mut(&tx_id) {
+                *sent_at = reply.sent;
+            }
             guard.record_stun_reply(tx_id, mapped, reply.generation, reply.received);
         }
     }
@@ -1377,6 +1381,8 @@ mod tests {
         sent: std::sync::atomic::AtomicUsize,
         /// A socket that is closed, so that a send never ends.
         closed: bool,
+        /// How long a send waits for the socket.
+        wait: Duration,
     }
 
     impl ProbeSocket for ScriptedSocket {
@@ -1393,12 +1399,15 @@ mod tests {
                 if self.closed {
                     return core::future::pending().await;
                 }
+                tokio::time::sleep(self.wait).await;
+                let sent = Instant::now();
                 let mut script = self.script.lock().unwrap();
                 if let Some((generation, mapped)) = script.pop_front() {
                     self.generation.store(generation, SeqCst);
                     let reply = ProbeReply {
                         packet: stun::encode_binding_response(tx_id, mapped.parse().unwrap()),
                         generation,
+                        sent,
                         received: Instant::now(),
                     };
                     replies.send(reply).unwrap();
@@ -1470,6 +1479,19 @@ mod tests {
 
         let (report, _) = report_from(scripted(&[(1, A), (1, B)]), 2).await;
         assert_eq!(report.mapping_varies_by_dest_ip, Some(true), "a hard NAT");
+    }
+
+    /// The time that a probe waits for the socket, as during a rebind, is no latency.
+    #[tokio::test]
+    async fn a_wait_for_the_shared_socket_is_no_latency() {
+        let wait = Duration::from_millis(200);
+        let waiting = ScriptedSocket {
+            wait,
+            ..scripted(&[(1, A)])
+        };
+        let (report, _) = report_from(waiting, 1).await;
+        let latency = report.region_latency[&1];
+        assert!(latency < wait / 4, "{latency:?}");
     }
 
     /// Two mappings of two sockets say nothing about the NAT.

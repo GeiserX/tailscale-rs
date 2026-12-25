@@ -13722,6 +13722,27 @@ mod tests {
         }
     }
 
+    /// A netcheck probe made while no socket is bound waits for the next one. Its time starts then.
+    #[tokio::test]
+    async fn a_netcheck_probe_that_waits_for_a_rebind_starts_its_time_after_it() {
+        let stun_server = UdpSocket::bind(localhost()).await.unwrap();
+        let server = stun_server.local_addr().unwrap();
+        let sock = plain_sock().await;
+        let (tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let bound = sock.sock.send_replace(None);
+        // The probe is polled first, so it waits before the socket is back.
+        let probe = sock.send_netcheck_probe([1; 12], b"probe", server, move |r| drop(tx.send(r)));
+        let (sent, back) = tokio::join!(probe, async {
+            let back = Instant::now();
+            sock.sock.send_replace(bound);
+            back
+        });
+        sent.unwrap();
+        let reply = stun_success_v4([1; 12], "198.51.100.7:1".parse().unwrap());
+        assert!(sock.netcheck.deliver(&reply, Instant::now()));
+        assert!(replies.try_recv().unwrap().sent >= back);
+    }
+
     /// A probe that read the socket before a rebind and is recorded after it does not stay behind.
     #[tokio::test]
     async fn a_netcheck_probe_that_a_rebind_overtakes_is_dropped() {

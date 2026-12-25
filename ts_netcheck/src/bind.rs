@@ -169,6 +169,9 @@ pub struct ProbeReply {
     pub packet: Vec<u8>,
     /// The [`ProbeSocket::generation`] that sent the probe.
     pub generation: u64,
+    /// When the probe left. The latency counts from here, so a wait for the socket, for example
+    /// during a rebind, must come before it.
+    pub sent: Instant,
     /// When the message arrived.
     pub received: Instant,
 }
