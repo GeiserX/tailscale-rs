@@ -149,6 +149,16 @@ impl Message<SentNetInfo> for ControlRunner {
     }
 }
 
+/// Reads the exit node ID the control client sends.
+struct SentExitNode;
+
+impl Message<SentExitNode> for ControlRunner {
+    type Reply = Option<String>;
+    async fn handle(&mut self, _: SentExitNode, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.client.exit_node_id_for_test()
+    }
+}
+
 /// Replaces the runner's enforced Tailnet Lock authority for tests.
 struct SetTkaAuthority(Option<Arc<ts_tka::Authority>>);
 
@@ -166,6 +176,7 @@ struct Rig {
     tracker: ActorRef<PeerTracker>,
     _gate: ActorRef<Gate>,
     env: crate::Env,
+    exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
     health: crate::health::HealthTracker,
     state: watch::Receiver<DeviceState>,
     states: Arc<std::sync::Mutex<Vec<Arc<PeerState>>>>,
@@ -239,7 +250,9 @@ impl Rig {
     }
 
     async fn with(setup: Setup) -> Self {
-        let (env, shutdown) = test_env_with_shutdown();
+        let (mut env, shutdown) = test_env_with_shutdown();
+        let exit_node = watch::Sender::new(None);
+        env.exit_node_rx = exit_node.subscribe();
         let dataplane = DataplaneActor::spawn(env.clone());
         let (home, home_rx) = watch::channel(None);
         let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
@@ -356,6 +369,7 @@ impl Rig {
             tracker,
             _gate: gate,
             env,
+            exit_node,
             health,
             state,
             states,
@@ -1613,6 +1627,47 @@ async fn control_hears_about_icmp_after_every_report() {
         let info = rig.runner.ask(SentNetInfo).await.unwrap().0;
         assert_eq!(info["WorkingICMPv4"].as_bool(), want, "{icmpv4:?}");
     }
+}
+
+/// Control learns which exit node is selected. One selected by name or address has an ID only once it
+/// is resolved, and the ID of the one before it is never sent for it.
+#[tokio::test]
+async fn control_gets_the_id_of_the_selected_exit_node() {
+    use ts_control::{ExitNodeSelector, StableNodeId};
+
+    let rig = Rig::start().await;
+    let id = |id: &str| StableNodeId(id.to_owned());
+    let name = |name: &str| ExitNodeSelector::Name(name.to_owned());
+    let told = async |want: &str| {
+        let sent = async || rig.runner.ask(SentExitNode).await.unwrap();
+        let told = async {
+            while sent().await.as_deref() != Some(want) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        told.unwrap_or_else(|_| panic!("{want:?} never reached control"));
+    };
+
+    told("").await;
+    let selected = ExitNodeSelector::StableId(id("exit-1"));
+    rig.exit_node.send_replace(Some(selected));
+    told("exit-1").await;
+
+    rig.exit_node.send_replace(Some(name("a")));
+    told("").await;
+    let resolved = &rig.env.resolved_exit_node;
+    resolved.send_replace(Some((name("a"), id("exit-2"))));
+    told("exit-2").await;
+
+    rig.exit_node.send_replace(Some(name("b")));
+    told("").await;
+    rig.exit_node.send_replace(None);
+    resolved.send_replace(Some((name("b"), id("exit-3"))));
+    rig.exit_node.send_replace(Some(name("b")));
+    told("exit-3").await;
+    rig.exit_node.send_replace(None);
+    told("").await;
 }
 
 /// Go `setNetMapLocked` gives health the messages of every netmap, and none when a logout drops the

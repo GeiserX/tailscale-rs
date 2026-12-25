@@ -281,6 +281,12 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Say which exit node this node uses (`HostInfo.ExitNodeID`); an empty ID is none.
+    pub fn exit_node_id(mut self, id: &'a str) -> Self {
+        self.host_info_mut().exit_node_id = id.into();
+        self
+    }
+
     /// Set the part of [`MapRequest::host_info`] that the configuration decides.
     pub fn configuration(mut self, config: &'a crate::Config) -> Self {
         config.describe_in(self.host_info_mut());

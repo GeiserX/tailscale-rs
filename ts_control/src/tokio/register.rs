@@ -281,6 +281,7 @@ pub(super) fn register_hostinfo<'a>(
         wire_ingress: config.wire_ingress && !ingress_enabled,
         ingress_enabled,
         peer_relay: carried.current_peer_relay(config),
+        exit_node_id: carried.current_exit_node_id(config).into(),
         // Advertise-side VIP services hash (empty when no services are advertised).
         services_hash: services_hash.into(),
         // The host keys of the SSH servers now running (Go `ipn/ipnlocal/local.go:7087-7100`).

@@ -120,6 +120,9 @@ pub(super) struct CarriedNodeState {
     /// Whether this node advertises `Hostinfo.PeerRelay` (`None` until a live update overrides
     /// `config.relay_server_port.is_some()`).
     peer_relay: Option<bool>,
+    /// The ID of the exit node from the last `set_exit_node_id`, empty for none (Go
+    /// `Hostinfo.ExitNodeID`). `None` until the first one, which sends the one in the config.
+    exit_node_id: Option<String>,
 }
 
 impl CarriedNodeState {
@@ -183,6 +186,14 @@ impl CarriedNodeState {
         changed
     }
 
+    /// The ID of the exit node this node uses, empty for none.
+    pub(super) fn current_exit_node_id<'a>(&'a self, config: &'a crate::Config) -> &'a str {
+        match &self.exit_node_id {
+            Some(id) => id,
+            None => config.exit_node_id(),
+        }
+    }
+
     /// Whether this node advertises `Hostinfo.PeerRelay`: the last live update when set, else
     /// `config.relay_server_port.is_some()` (Go `ipn/ipnlocal/local.go:7102-7103`).
     pub(super) fn current_peer_relay(&self, config: &crate::Config) -> bool {
@@ -207,7 +218,8 @@ impl CarriedNodeState {
         builder = builder
             .wire_ingress(config.wire_ingress && !ingress_enabled)
             .ingress_enabled(ingress_enabled)
-            .peer_relay(self.current_peer_relay(config));
+            .peer_relay(self.current_peer_relay(config))
+            .exit_node_id(self.current_exit_node_id(config));
         self.apply(builder)
     }
 
@@ -729,6 +741,13 @@ impl AsyncControlClient {
         serde_json::to_value(self.handle.carried.borrow().net_info()).expect("NetInfo serializes")
     }
 
+    /// The exit node ID the client sends, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn exit_node_id_for_test(&self) -> Option<String> {
+        self.handle.carried.borrow().exit_node_id.clone()
+    }
+
     /// Construct the URL that should be used to fetch the netmap.
     pub fn map_url(&self) -> Url {
         self.base_url
@@ -1043,6 +1062,17 @@ impl ControlHandle {
     pub fn set_peer_relay(&self, enabled: bool) {
         self.carried
             .send_if_modified(|carried| carried.set_peer_relay(enabled));
+    }
+
+    /// Set which exit node this node uses (`Hostinfo.ExitNodeID`, Go
+    /// `ipn/ipnlocal/local.go:7215-7226`), `None` for none.
+    pub fn set_exit_node_id(&self, id: Option<crate::StableNodeId>) {
+        let id = id.map_or_else(String::new, |id| id.0);
+        self.carried.send_if_modified(|carried| {
+            let changed = carried.exit_node_id.as_ref() != Some(&id);
+            carried.exit_node_id = Some(id);
+            changed
+        });
     }
 
     /// Return whether this node currently advertises `Hostinfo.PeerRelay`.
@@ -1770,6 +1800,7 @@ impl ClientLoop {
         let (carried_tx, carried) = watch::channel(CarriedNodeState {
             ingress_enabled_pushed: initial_ingress,
             peer_relay: Some(initial_peer_relay),
+            exit_node_id: Some(p.config.exit_node_id().to_owned()),
             ..CarriedNodeState::default()
         });
         let (connected, connected_rx) = watch::channel(MapPollState::default());
@@ -3931,6 +3962,7 @@ mod tests {
         carried.set_routes(vec!["192.168.50.0/24".parse().unwrap()]);
         carried.set_hostname("renamed".to_owned());
         carried.set_peer_relay(true);
+        carried.exit_node_id = Some("exit-1".to_owned());
         carried.set_home_region(region(7), BTreeMap::from([("7-v4".to_owned(), 0.012)]));
         carried.firewall_mode = "nft-inuse";
 
@@ -3950,6 +3982,7 @@ mod tests {
         let registered = sent();
         assert_eq!(registered["ShieldsUp"], true, "{registered}");
         assert_eq!(registered["Hostname"], "renamed", "{registered}");
+        assert_eq!(registered["ExitNodeID"], "exit-1", "{registered}");
         assert_eq!(sent(), registered, "logout");
 
         let requests = MapRequests::new(&keys, &config);
