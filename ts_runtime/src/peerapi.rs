@@ -4901,7 +4901,9 @@ pub(crate) mod tests {
         assert_eq!(out, b"abcXXX");
     }
 
-    #[tokio::test]
+    /// The clock is paused, so the time limits of the server and of the test do not depend on how
+    /// fast the machine opens the connections.
+    #[tokio::test(start_paused = true)]
     async fn one_peer_cannot_exhaust_all_peerapi_request_slots() {
         use netstack::HasChannel;
 
