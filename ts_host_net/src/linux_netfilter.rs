@@ -342,6 +342,24 @@ fn ipt_hooks(table: &str, listing: &str) -> Vec<(&'static str, usize, Vec<usize>
     layout(table).1.iter().map(read).collect()
 }
 
+/// The rules of a built-in chain that only have a comment and a jump to one of our chains, and whether
+/// the comment is ours. nft shows the same rules, but not the text: [`old_hooks`].
+fn ipt_jumps(table: &str, base: &str, listing: &str) -> Vec<bool> {
+    let chains = layout(table).0;
+    let rules = listing.lines().filter_map(|l| l.strip_prefix("-A "));
+    let jump = |rule: &str| match &rule_words(rule)
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()[..]
+    {
+        [b, "-m", "comment", "--comment", text, "-j", to] if *b == base && chains.contains(to) => {
+            Some(*text == TAG)
+        }
+        _ => None,
+    };
+    rules.filter_map(jump).collect()
+}
+
 fn nft_scope(family: Family, table: &str) -> String {
     let family = if family == Family::V4 { "ip" } else { "ip6" };
     format!("{family} {table}")
@@ -431,8 +449,9 @@ fn nft_handles(family: Family, table: &str, chain: &str, objects: &[Value]) -> V
 /// differ, the table changed in between, and the answer is `None`.
 ///
 /// iptables cannot read every rule of nft. It then fails, for which `listing` is empty, or it leaves
-/// rules out. For a chain where the numbers differ, [`old_hooks`] looks at the rules in nft instead,
-/// but only if this process sets hooks of its own (`divert`), or if the listing shows all of them.
+/// rules out. For a chain where the numbers differ, only the rules that [`old_hooks`] finds in nft
+/// count. If the listing has as many of them, it says which are ours. If not, they all go, but only if
+/// this process sets hooks of its own (`divert`).
 fn nft_live_over_ipt(
     family: Family,
     table: &str,
@@ -452,8 +471,11 @@ fn nft_live_over_ipt(
             ours.into_iter().map(|at| handles[at]).collect()
         } else {
             let hooks = old_hooks(family, table, base, after);
-            // If the listing shows as many hooks of ours, these are the ones.
-            if divert || hooks.len() == ours.len() {
+            let jumps = ipt_jumps(table, base, listing);
+            if hooks.len() == jumps.len() {
+                let ours = hooks.into_iter().zip(jumps).filter(|(_, ours)| *ours);
+                ours.map(|(handle, _)| handle).collect()
+            } else if divert {
                 hooks
             } else {
                 vec![]
@@ -667,14 +689,20 @@ fn other_stores(used: Option<Backend>, iptables_is_nft: bool) -> Vec<Backend> {
         .collect()
 }
 
-/// The tables of a family where rules of nft have to go before iptables can write. nft always leaves a
-/// rule in `filter` that iptables cannot read, so if iptables reads that table, no earlier run with
-/// nft is there to clean up, and its drops stay until the new ones replace them.
-fn tables_to_sweep(readable: impl Fn(&str) -> bool) -> Vec<&'static str> {
+/// The tables of a family where rules of nft have to go before iptables can write: those that iptables
+/// cannot read, and those where nft shows a rule with our comment, which iptables does not see as ours.
+/// Other tables keep their rules, and with them their drops, until the new ones replace them.
+/// If iptables cannot read `filter`, all of them go: nodivert mode sets no comments, but always leaves a
+/// rule there that iptables cannot read.
+fn tables_to_sweep(
+    readable: impl Fn(&str) -> bool,
+    ours: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
     if !readable("filter") {
         return TABLES.to_vec();
     }
-    TABLES.into_iter().filter(|t| !readable(t)).collect()
+    let sweep = |table: &&str| ours(table) || !readable(table);
+    TABLES.into_iter().filter(sweep).collect()
 }
 
 #[derive(Default, Clone)]
@@ -960,10 +988,16 @@ mod system {
         if used != Backend::Ipt {
             return;
         }
+        // Without nft, the sweep could not remove anything either.
+        let objects = nft_objects().unwrap_or_default();
         for family in Family::ALL {
             if iptables_is_nft(family) {
                 let readable = |table: &str| Backend::Ipt.live(family, table).is_ok();
-                sweep(Backend::Nft, family, &tables_to_sweep(readable), true);
+                let ours = |table: &str| {
+                    let mut marks = nft_marks(family, table, &objects).into_iter();
+                    marks.any(|m| m.tagged)
+                };
+                sweep(Backend::Nft, family, &tables_to_sweep(readable, ours), true);
             }
         }
     }
@@ -1617,16 +1651,27 @@ mod tests {
             );
             // In nodivert mode that jump can be the one the administrator made for our chains.
             assert_eq!(read(false), [""; 0]);
-            // Unless the listing shows that there are as many hooks of ours.
+            // Unless the listing has the same jumps, and so says which one is ours.
             let ours = "-A INPUT -m comment --comment ts-host-net -j ts-input\n";
-            let read = |listing: &str| {
-                nft_live_over_ipt(Family::V4, "filter", &view, listing, &view, false)
+            let mine = "-A INPUT -m comment --comment \"my jump\" -j ts-input\n";
+            let other = "-A INPUT -i eth0 -m comment --comment ts-host-net -j ts-input\n";
+            let read = |listing: &str, divert| {
+                nft_live_over_ipt(Family::V4, "filter", &view, listing, &view, divert)
                     .unwrap()
                     .unwrap()
                     .unhook
-                    .len()
             };
-            assert_eq!([read(ours), read(&ours.repeat(2))], [0, 2]);
+            for divert in [false, true] {
+                assert_eq!(
+                    read(&format!("{ours}{mine}"), divert),
+                    ["delete rule ip filter INPUT handle 4"]
+                );
+                assert_eq!(
+                    read(&format!("{mine}{other}{ours}"), divert),
+                    ["delete rule ip filter INPUT handle 20"]
+                );
+            }
+            assert_eq!(read(&format!("{mine}{other}"), false), [""; 0]);
         }
 
         // A hook of nft from a move that stopped half-way does not hide the old one.
@@ -1642,13 +1687,17 @@ mod tests {
 
     // An administrator can have a rule of nft in mangle. The drops in filter must not go for that.
     #[test]
-    fn a_readable_filter_table_is_not_swept() {
-        let sweep = |unreadable: &[&str]| tables_to_sweep(|t| !unreadable.contains(&t));
-        assert_eq!(sweep(&[]), [""; 0]);
-        assert_eq!(sweep(&["mangle"]), ["mangle"]);
-        assert_eq!(sweep(&["nat", "mangle"]), ["nat", "mangle"]);
-        // An earlier run with nft. iptables can fail to say that the other tables have its rules.
-        assert_eq!(sweep(&["filter"]), TABLES);
+    fn a_table_without_rules_of_nft_is_not_swept() {
+        let sweep = |unreadable: &[&str], ours: &[&str]| {
+            tables_to_sweep(|t| !unreadable.contains(&t), |t| ours.contains(&t))
+        };
+        assert_eq!(sweep(&[], &[]), [""; 0]);
+        assert_eq!(sweep(&["mangle"], &[]), ["mangle"]);
+        // An earlier run in nodivert mode.
+        assert_eq!(sweep(&["filter"], &[]), TABLES);
+        // A teardown that stopped after filter, and a chain that the administrator emptied.
+        assert_eq!(sweep(&[], &["nat", "mangle"]), ["nat", "mangle"]);
+        assert_eq!(sweep(&["mangle"], &["filter", "nat"]), TABLES);
     }
 
     #[test]
