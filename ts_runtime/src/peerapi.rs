@@ -2358,7 +2358,7 @@ pub(crate) mod tests {
         });
         let to_netstack = crate::tun_endpoints::ToNetstack {
             endpoints: Default::default(),
-            queue: tokio::sync::mpsc::unbounded_channel().0,
+            queue: crate::dataplane::overlay_queue().0,
         };
         spawn_tun(config, server, to_netstack)
     }
@@ -2387,7 +2387,7 @@ pub(crate) mod tests {
                 mtu: None,
             },
             up,
-            tokio::sync::mpsc::unbounded_channel().1,
+            crate::dataplane::overlay_queue().1,
             watch::channel(None).0,
             watch::channel(None).0,
             to_netstack,

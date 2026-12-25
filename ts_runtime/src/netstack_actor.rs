@@ -244,7 +244,7 @@ fn piped_with_addresses(
 /// closes.
 ///
 /// It never waits on the netstack. Waiting would only move the backlog upstream into the
-/// dataplane's unbounded per-transport queue, which is the growth this exists to stop.
+/// dataplane's queue for this transport, which holds more and drops the newest too.
 ///
 /// Drops are logged at `debug!` only, once when a run of drops starts and once when it ends: the
 /// rate is peer-driven, so it must not be able to drive an operator's default-level log.
@@ -785,7 +785,7 @@ mod tests {
         assert!(!env.enable_ipv6);
         let endpoints = TunEndpoints::default();
         endpoints.add_addresses(super::node_dial_sources(&self_node(vec![]), true));
-        let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
+        let (queue, from_tun) = crate::dataplane::overlay_queue();
         let (up, mut to_peers) = OverlayToDataplane::for_test(env.datapath_activity.clone());
         let config = netstack::netcore::Config::default();
         let args = (env.clone(), config, up, from_tun, Some(endpoints.clone()));
@@ -889,11 +889,11 @@ mod tests {
         // Never run, so nothing takes packets off its ingress queue.
         let (_stack, pipe) = super::piped_ingress_bounded(netstack::netcore::Config::default());
 
-        let (to_pump, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let (to_pump, from_dataplane) = crate::dataplane::overlay_queue();
         let extra = 100;
         for _ in 0..super::INGRESS_QUEUE_PACKETS + extra {
             to_pump
-                .send(vec![ts_packet::PacketMut::from(vec![0u8; 40])])
+                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; 40])])
                 .unwrap();
         }
         drop(to_pump);
@@ -920,12 +920,12 @@ mod tests {
 
         let packet_len = 64 * 1024;
         let fits = super::INGRESS_QUEUE_PACKETS * 1280 / packet_len;
-        let sent = fits + 50;
+        let sent = fits + 40;
 
-        let (to_pump, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let (to_pump, from_dataplane) = crate::dataplane::overlay_queue();
         for _ in 0..sent {
             to_pump
-                .send(vec![ts_packet::PacketMut::from(vec![0u8; packet_len])])
+                .try_send(vec![ts_packet::PacketMut::from(vec![0u8; packet_len])])
                 .unwrap();
         }
         drop(to_pump);
@@ -981,12 +981,13 @@ mod tests {
             .unwrap();
 
         // Client -> server: through the dataplane-shaped channel into `pump_ingress`.
-        let (to_pump, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let (to_pump, from_dataplane) = crate::dataplane::overlay_queue();
         let mut client_rx = client_pipe.rx;
         let client_to_server = tokio::spawn(async move {
             while let Some(pkt) = client_rx.recv_async().await {
                 if to_pump
                     .send(vec![ts_packet::PacketMut::from(pkt.to_vec())])
+                    .await
                     .is_err()
                 {
                     break;
@@ -1293,12 +1294,13 @@ mod tests {
             .unwrap();
 
         // Client -> server: through the dataplane-shaped channel into the production pump.
-        let (to_pump, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let (to_pump, from_dataplane) = crate::dataplane::overlay_queue();
         let mut client_rx = client_pipe.rx;
         joinset.spawn(async move {
             while let Some(pkt) = client_rx.recv_async().await {
                 if to_pump
                     .send(vec![ts_packet::PacketMut::from(pkt.to_vec())])
+                    .await
                     .is_err()
                 {
                     break;

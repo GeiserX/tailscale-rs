@@ -7,14 +7,14 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
 };
 
 use netstack::netcore::{
     Endpoint, EndpointChange,
     smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet},
 };
-use tokio::sync::mpsc;
+use ts_dataplane::packet_queue;
 use ts_packet::PacketMut;
 
 /// The open endpoints of the netstack and the addresses they are reachable at.
@@ -187,10 +187,16 @@ impl Start {
     }
 }
 
+/// Packets dropped because the netstack beside a TUN device did not take the ones before them.
+fn metric_netstack_queue_full_dropped() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| ts_metrics::Metric::new_counter("tun_netstack_queue_full_dropped_packets"))
+}
+
 /// Takes the netstack's packets out of the packets for the TUN device.
 pub struct ToNetstack {
     pub(crate) endpoints: TunEndpoints,
-    pub(crate) queue: mpsc::UnboundedSender<Vec<PacketMut>>,
+    pub(crate) queue: packet_queue::Sender<Vec<PacketMut>>,
 }
 
 impl ToNetstack {
@@ -201,6 +207,9 @@ impl ToNetstack {
     ///
     /// `packets` must be what the dataplane delivers to this node: decrypted, with a source that
     /// belongs to the peer, and admitted by the packet filter.
+    ///
+    /// A packet for the netstack is dropped while the netstack's queue is full. The device's packets
+    /// do not wait for that.
     pub(crate) fn divert(&self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
         let own: Vec<_> = {
             let table = self
@@ -229,8 +238,15 @@ impl ToNetstack {
             own
         };
         // Without a netstack the runtime is on its way down. Its packets are not the kernel's.
-        if !own.is_empty() && self.queue.send(own).is_err() {
-            tracing::debug!("the netstack is gone; dropping its packets");
+        if !own.is_empty() {
+            match self.queue.try_send(own) {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    metric_netstack_queue_full_dropped().add(dropped as i64);
+                    tracing::trace!(dropped, "the netstack's queue is full; dropped packets");
+                }
+                Err(_) => tracing::debug!("the netstack is gone; dropping its packets"),
+            }
         }
         packets
     }
@@ -283,7 +299,7 @@ mod tests {
 
     struct Tun {
         to_netstack: ToNetstack,
-        netstack: mpsc::UnboundedReceiver<Vec<PacketMut>>,
+        netstack: packet_queue::Receiver<Vec<PacketMut>>,
     }
 
     impl Tun {
@@ -293,7 +309,7 @@ mod tests {
             for &endpoint in open {
                 endpoints.change(endpoint, EndpointChange::Opened);
             }
-            let (queue, netstack) = mpsc::unbounded_channel();
+            let (queue, netstack) = crate::dataplane::overlay_queue();
             let to_netstack = ToNetstack { endpoints, queue };
             Self {
                 to_netstack,
@@ -319,6 +335,25 @@ mod tests {
 
     fn listener(addr: Option<IpAddr>, port: u16) -> Endpoint {
         Endpoint::TcpListener { addr, port }
+    }
+
+    /// A netstack that takes nothing holds a limited number of packets, and the device still gets all
+    /// of its own.
+    #[test]
+    fn a_stalled_netstack_does_not_hold_up_the_device() {
+        use ts_dataplane::{async_tokio::OVERLAY_OUTPUT_BYTES, packet_queue::MIN_PACKET_COST};
+
+        let mut tun = Tun::new(&[listener(None, 80)]);
+        let limit = OVERLAY_OUTPUT_BYTES / MIN_PACKET_COST;
+        let (own, other) = (tcp((OWN, 80)), tcp((OWN, 81)));
+        for _ in 0..limit + 100 {
+            let batch = [&own, &other].map(|p| PacketMut::from(&p[..]));
+            let device = tun.to_netstack.divert(batch.into());
+            assert_eq!(device, [PacketMut::from(&other[..])]);
+        }
+        let held = std::iter::from_fn(|| tun.netstack.try_recv().ok());
+        assert_eq!(held.count(), limit);
+        assert!(tun.takes(&own));
     }
 
     #[test]

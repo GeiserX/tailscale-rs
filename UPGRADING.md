@@ -190,6 +190,23 @@ These changes matter only if you use the packet engine without `Device`.
 - `ts_magicsock::ReceivedData` has the new field `relay_vni`. Set it to `None` where you build the struct
   for data that did not come through a peer relay.
 
+### Packets that wait in the data plane
+
+These changes matter only if you use the packet engine without `Device`.
+
+- `ts_dataplane::async_tokio::DataplaneFromOverlay` is a `ts_dataplane::packet_queue::Receiver` instead of
+  tokio's `UnboundedReceiver`. `recv`, `poll_recv`, `try_recv`, `close`, `is_closed`, `len` and
+  `is_empty` work as before. The other methods of tokio's type, for example `recv_many` and
+  `blocking_recv`, are not there. Write the type as `DataplaneFromOverlay` where you name it.
+- That queue now has a limit, `OVERLAY_OUTPUT_BYTES`. Read it all the time: the data plane does not wait
+  for you, and it drops packets that do not fit. The metric
+  `dataplane_overlay_queue_full_dropped_packets` counts them.
+- `UnderlaySender::send` and `send_with_path` still return at once, but they drop packets that the data
+  plane has no room for. The metric `dataplane_underlay_queue_full_dropped_packets` counts them. If your
+  transport reads a network connection, use the new `send_when_room` and read on when it returns.
+- If you use `install_disco_key_sink`, read the sink without waiting for anything else, or use the new
+  `install_disco_key_hook` and keep only the last key of each peer.
+
 ### Protocol of a WireGuard session
 
 - `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a

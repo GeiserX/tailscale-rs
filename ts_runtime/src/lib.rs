@@ -797,7 +797,7 @@ impl Runtime {
                         endpoints: endpoints.clone(),
                     })
                     .await?;
-                let (queue, from_tun) = tokio::sync::mpsc::unbounded_channel();
+                let (queue, from_tun) = dataplane::overlay_queue();
                 let sockets = NetstackActor::spawn((
                     env.clone(),
                     netstack_config,
