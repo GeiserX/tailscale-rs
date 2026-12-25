@@ -108,6 +108,13 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   confirmed the logout, but removing the local cached network map failed; a second logout retries
   the removal. Add an arm for it where you match all variants.
 
+### DERP client
+
+- `ts_derp::RecvEvent` has the new variant `Ping([u8; 8])`. Outside callers that drive
+  `ts_derp::Client::recv_event` directly must handle `RecvEvent::Ping(payload)` and answer it with
+  `ts_derp::Client::send_pong(payload)` off the read path so a stalled write cannot block reads.
+  Callers using `ts_derp::Client::recv_one` continue to have pings answered automatically.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
