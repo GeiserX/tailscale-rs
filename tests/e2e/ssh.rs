@@ -302,6 +302,90 @@ async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
     assert!(open.iter().all(|ssh| !ssh.is_closed()));
 }
 
+/// A peer has one share, whichever of its addresses it uses: of the logins, and of the held checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_addresses_of_a_peer_share_its_limits() {
+    use tokio::io::AsyncReadExt as _;
+
+    /// How many checks of one peer may be held.
+    const CHECKS: usize = 4;
+
+    let fixture = Fixture::start(json!({ "holdAndDelegate": DELEGATE })).await;
+    let dual_stack = |name| {
+        fixture.net.join_with(Config {
+            enable_ipv6: true,
+            ..fixture.net.config(name)
+        })
+    };
+    let (peer, server) = tokio::join!(dual_stack("peer"), dual_stack("dual-stack"));
+    sees_peer(&peer, |p| p.display_name.starts_with("dual-stack")).await;
+    sees_peer(&server, |p| p.display_name.starts_with("peer")).await;
+    let server = Arc::new(server);
+    // This listens on the addresses of both families.
+    let any = (std::net::Ipv4Addr::UNSPECIFIED, 22).into();
+    let mut serve = JoinSet::new();
+    let device = server.clone();
+    serve.spawn(async move {
+        let served = device.serve_ssh::<ChannelServer<WhoAmI>>(server_config(), any);
+        served.await.unwrap();
+    });
+    let addrs: [std::net::SocketAddr; 2] = [
+        (server.ipv4_addr().await.unwrap(), 22).into(),
+        (server.ipv6_addr().await.unwrap(), 22).into(),
+    ];
+    let connect = async |addr| {
+        within("the connection", async {
+            loop {
+                // The server binds its port on its own task.
+                if let Ok(conn) = peer.tcp_connect(addr).await {
+                    break conn;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+
+    // As many held checks as each address could have if it had a share of its own.
+    let mut logins = JoinSet::new();
+    for addr in addrs.into_iter().cycle().take(2 * CHECKS) {
+        let conn = connect(addr).await;
+        logins.spawn(async move {
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client);
+            ssh.await.unwrap().authenticate_none("visitor").await
+        });
+    }
+    for _ in 0..CHECKS {
+        let ended = within("the checks over the limit to end", logins.join_next()).await;
+        let ended = ended.unwrap().unwrap();
+        assert!(!matches!(ended, Ok(AuthResult::Success)), "{ended:?}");
+    }
+    let next = tokio::time::timeout(core::time::Duration::from_secs(1), logins.join_next());
+    assert!(next.await.is_err(), "the others are still held");
+    logins.shutdown().await;
+
+    // The logins, on one address after the other. A few can be refused while the server is still
+    // busy with the end of the checks.
+    let silent = within("the silent connections", async {
+        let mut silent = Vec::new();
+        let mut refused = 0;
+        for addr in addrs.into_iter().cycle() {
+            let mut conn = connect(addr).await;
+            let mut version = [0; 4];
+            match conn.read_exact(&mut version).await {
+                Ok(_) => silent.push(conn),
+                Err(_) => refused += 1,
+            }
+            if silent.len() > LOGINS || refused == 2 * LOGINS {
+                break;
+            }
+        }
+        silent
+    })
+    .await;
+    assert_eq!(silent.len(), LOGINS, "both addresses together");
+}
+
 /// Ask an open session who it runs as.
 async fn ask(channel: &mut Channel<russh::client::Msg>) -> String {
     within("the answer", async {

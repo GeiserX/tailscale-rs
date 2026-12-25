@@ -69,7 +69,7 @@ const MAX_SSH_CONNECTIONS: usize = 64;
 /// [`MAX_SSH_CONNECTIONS`] prevents check-mode peers from starving other SSH connections.
 const MAX_HELD_CHECKS: usize = 16;
 
-/// Upper bound on concurrent `holdAndDelegate` checks from a single peer IP.
+/// Upper bound on concurrent `holdAndDelegate` checks from a single peer, over all of its addresses.
 const MAX_HELD_CHECKS_PER_PEER: usize = 4;
 
 /// How long a connection may take to authenticate (Go `loginGraceTime`'s default,
