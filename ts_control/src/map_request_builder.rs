@@ -212,7 +212,7 @@ impl<'a> MapRequestBuilder<'a> {
     }
 
     /// Overlay the detected host-environment facts (`HostInfo.OS`/`OSVersion`/`GoArch`/`Machine`,
-    /// plus `Package`/`Userspace`) onto the map request, so every map poll advertises the same dense,
+    /// ...) onto the map request, so every map poll advertises the same dense,
     /// genuine-looking Hostinfo a Tailscale/tsnet node sends — not an empty `OS` with a crate-version
     /// `IPNVersion`. `IPNVersion` is also taken from `host` (its `version.Long()`-shaped value)
     /// rather than the `client_info` arg, so the two stay consistent.
@@ -230,8 +230,6 @@ impl<'a> MapRequestBuilder<'a> {
         host_info.container = host.container;
         host_info.env = host.env;
         host_info.cloud = host.cloud.as_str().into();
-        host_info.package = crate::hostinfo::PACKAGE_TSNET.into();
-        host_info.userspace = Some(true);
         self
     }
 
@@ -510,8 +508,7 @@ mod tests {
         assert_eq!(req.map_session_seq, 0);
     }
 
-    /// `host_environment` populates the loud identity fields (OS, IPNVersion, GoVersion, Machine,
-    /// Package, Userspace). Every map request — including the side-command (SetDerpHomeRegion /
+    /// `host_environment` populates the loud identity fields (OS, IPNVersion, GoVersion, Machine). Every map request — including the side-command (SetDerpHomeRegion /
     /// SetEndpoints / SetRoutableIPs / SetHostname) requests, not just the streaming re-register —
     /// must carry these, mirroring Go attaching the full `hostInfoLocked()` to every `sendMapRequest`.
     /// A request built WITHOUT `host_environment` carries an empty Hostinfo (blank OS/IPNVersion),
@@ -528,8 +525,6 @@ mod tests {
         let hi = with.host_info.expect("host_info present");
         assert!(!hi.os.is_empty(), "OS must be populated");
         assert!(!hi.ipn_version.is_empty(), "IPNVersion must be populated");
-        assert_eq!(hi.package, crate::hostinfo::PACKAGE_TSNET);
-        assert_eq!(hi.userspace, Some(true));
 
         // Without it (the pre-fix side-arm behavior): the loud fields are empty — the tell this
         // fixes. (Asserted so the contrast is explicit and a future drop of host_environment from an

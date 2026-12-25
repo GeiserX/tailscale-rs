@@ -3716,6 +3716,10 @@ mod tests {
             wire_ingress: true,
             advertise_app_connector: false,
             auto_update_apply: Some(true),
+            program: crate::ProgramInfo {
+                can_update: true,
+                ..Default::default()
+            },
             remote_config: true,
             local_api: Some(Arc::new(NoLocalApiCalls)),
             ..Default::default()
@@ -3915,6 +3919,10 @@ mod tests {
             block_incoming: true,
             advertise_app_connector: true,
             auto_update_apply: Some(true),
+            program: crate::ProgramInfo {
+                can_update: true,
+                ..Default::default()
+            },
             remote_config: true,
             local_api: Some(Arc::new(NoLocalApiCalls)),
             ..Default::default()
@@ -4414,6 +4422,10 @@ mod nodeattr_inert_tests {
         for before in [None, Some(false), Some(true)] {
             let config = crate::Config {
                 auto_update_apply: before,
+                program: crate::ProgramInfo {
+                    can_update: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let node_keys = ts_keys::NodeState::generate();

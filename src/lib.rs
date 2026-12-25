@@ -213,7 +213,7 @@ pub use ts_control::{
     DerpHomeParams, DerpIpUsage, DerpRegionId, DerpStunPort, FoldedDerpMap, GoDerpNode,
     GoDerpRegion,
 };
-pub use ts_control::{LinuxNetfilter, NetfilterMode, TransportMode, TunConfig};
+pub use ts_control::{LinuxNetfilter, NetfilterMode, ProgramInfo, TransportMode, TunConfig};
 #[doc(inline)]
 pub use ts_control::{PingResult, PingType};
 /// The answer and the error of [`Device::web_client_init`] and [`Device::web_client_wait`].

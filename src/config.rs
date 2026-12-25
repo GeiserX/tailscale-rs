@@ -432,17 +432,17 @@ pub struct Config {
     /// `tsnet::Server::tailnet` does. Defaults to `None`, which sends nothing.
     pub tailnet: Option<String>,
 
+    /// What the program says about itself to control: how it is packaged and whether it can update
+    /// itself. The default is a program that embeds this library, as with Go's `tsnet`. A daemon
+    /// changes it.
+    pub program: ts_control::ProgramInfo,
+
     /// Whether this node opts in to admin-console-triggered auto-updates
     /// (`tailscale set --auto-update`, Go `Prefs.AutoUpdate.Apply`). Defaults to `None`.
     ///
-    /// When `Some(true)`, registration and every map request set `HostInfo.AllowsUpdate = true`,
-    /// mirroring Go's `applyPrefsToHostinfoLocked`
-    /// (`hi.AllowsUpdate = … || prefs.AutoUpdate().Apply.EqualBool(true)`), so the admin console knows
-    /// the node accepts remote update triggers. This advertises the bool only: **this fork runs no
-    /// updater** (it is an embeddable engine, not a packaged daemon), so it never *applies* an update —
-    /// the self-update machinery is a daemon / OS-package concern. `Some(false)` and `None` both leave
-    /// `AllowsUpdate` unset (advertise that the node does not accept remote updates); the tri-state
-    /// mirrors Go's `opt.Bool` (unset vs explicitly-off vs on).
+    /// The node tells control about it only if the program can update itself
+    /// ([`ProgramInfo::can_update`](crate::ProgramInfo::can_update)): this library has no updater. The
+    /// preference keeps Go's three states; only `Some(true)` allows updates.
     pub auto_update_apply: Option<bool>,
 
     /// Whether a background updater should *check* for available updates (Go `Prefs.AutoUpdate.Check`).
@@ -865,6 +865,7 @@ impl From<&Config> for ts_control::Config {
             ssh_servers: Default::default(),
             advertise_app_connector: value.advertise_app_connector,
             tailnet: value.tailnet.clone(),
+            program: value.program.clone(),
             auto_update_apply: value.auto_update_apply,
             auto_update_check: value.auto_update_check,
             operator_user: value.operator_user.clone(),
@@ -923,6 +924,7 @@ impl Default for Config {
             advertise_services: vec![],
             advertise_app_connector: false,
             tailnet: None,
+            program: ts_control::ProgramInfo::default(),
             auto_update_apply: None,
             auto_update_check: false,
             operator_user: None,
@@ -991,6 +993,10 @@ mod tests {
             advertise_services: vec!["svc:samba".to_owned()],
             advertise_app_connector: true,
             tailnet: Some("required:tn1".to_owned()),
+            program: ts_control::ProgramInfo {
+                package: "container".to_owned(),
+                can_update: true,
+            },
             auto_update_apply: Some(true),
             auto_update_check: true,
             operator_user: Some("alice".to_owned()),
@@ -1066,6 +1072,7 @@ mod tests {
         // up/set pref fields cross the boundary: two advertise-side, six store-only carried prefs.
         assert!(control.advertise_app_connector);
         assert_eq!(control.tailnet.as_deref(), Some("required:tn1"));
+        assert_eq!(control.program, cfg.program);
         assert_eq!(control.auto_update_apply, Some(true));
         assert!(control.auto_update_check);
         assert_eq!(control.operator_user.as_deref(), Some("alice"));
