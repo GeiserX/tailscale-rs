@@ -915,7 +915,11 @@ async fn report_upload(
     }
 }
 
-/// Stream the cast to a V1 recorder as HTTP/1.1 chunked body, then read its final status.
+/// Stream the cast to a V1 recorder as HTTP/1.1 chunked body, and read its final status.
+///
+/// The recorder can answer or hang up before the end of the cast. That ends the upload at once, as in
+/// Go's HTTP client. The next write could come much later, or never: a shell whose client has left has
+/// no more output.
 async fn pump_v1<R, W>(
     body: &mut mpsc::Receiver<Bytes>,
     read: &mut BufReader<R>,
@@ -925,6 +929,29 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let upload = async {
+        write_chunks(body, write).await?;
+        // Only the answer is left to wait for.
+        std::future::pending().await
+    };
+    let head = tokio::select! {
+        biased;
+        head = read_head(read) => head,
+        failed = upload => return failed,
+    };
+    let head = head.map_err(|e| format!("recording: reading final response: {e}"))?;
+    match parse_status(&head) {
+        Some(200) => Ok(()),
+        Some(status) => Err(format!("recording: unexpected status: {status}")),
+        None => Err("recording: unparseable response from recorder".to_string()),
+    }
+}
+
+/// Write the cast as chunks, and the end of the body after it.
+async fn write_chunks<W: AsyncWrite + Unpin>(
+    body: &mut mpsc::Receiver<Bytes>,
+    write: &mut W,
+) -> Result<(), String> {
     while let Some(chunk) = body.recv().await {
         if chunk.is_empty() {
             // A zero-length chunk is the chunked-encoding terminator; never send one for data.
@@ -956,16 +983,7 @@ where
     write
         .flush()
         .await
-        .map_err(|e| format!("recording: upload close: {e}"))?;
-
-    let head = read_head(read)
-        .await
-        .map_err(|e| format!("recording: reading final response: {e}"))?;
-    match parse_status(&head) {
-        Some(200) => Ok(()),
-        Some(status) => Err(format!("recording: unexpected status: {status}")),
-        None => Err("recording: unparseable response from recorder".to_string()),
-    }
+        .map_err(|e| format!("recording: upload close: {e}"))
 }
 
 /// The `POST /record` request head Go's `net/http` would write for `connectV1`.
@@ -986,10 +1004,17 @@ fn v1_request_head(addr: SocketAddr) -> String {
 /// Bounded by [`MAX_RESPONSE_HEAD`]: the recorder is a network peer, so a head that never ends
 /// must fail rather than grow the buffer.
 async fn read_head<R: AsyncRead + Unpin>(read: &mut BufReader<R>) -> io::Result<String> {
+    let mut read = read.take(MAX_RESPONSE_HEAD as u64);
     let mut head = String::new();
     loop {
         let mut line = String::new();
         let n = read.read_line(&mut line).await?;
+        if read.limit() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recorder response head exceeds the maximum size",
+            ));
+        }
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -999,12 +1024,6 @@ async fn read_head<R: AsyncRead + Unpin>(read: &mut BufReader<R>) -> io::Result<
         head.push_str(&line);
         if line == "\r\n" || line == "\n" {
             return Ok(head);
-        }
-        if head.len() > MAX_RESPONSE_HEAD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "recorder response head exceeds the maximum size",
-            ));
         }
     }
 }
@@ -1435,6 +1454,46 @@ pub(crate) mod tests {
             serde_json::from_str(lines.next().expect("second frame")).expect("frame JSON");
         assert_eq!(second[2], "ubuntu\r\n");
         assert!(lines.next().is_none(), "nothing beyond what was recorded");
+    }
+
+    /// A recorder that hangs up, or ends its answer, ends an idle session at once: it has no output that
+    /// could fail.
+    #[tokio::test(start_paused = true)]
+    async fn v1_recorder_that_goes_away_ends_an_idle_session() {
+        let endless = "x".repeat(MAX_RESPONSE_HEAD);
+        let answers = [
+            "",
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 500 Oops\r\n\r\n",
+            &endless,
+        ];
+        for answer in answers {
+            let (client_io, mut recorder) = tokio::io::duplex(64 * 1024);
+            let dialer = ScriptedDialer::new([dead_connection(), client_io]);
+            let on_failure = SshRecorderFailureAction {
+                terminate_session_with_message: "recording lost".to_string(),
+                ..Default::default()
+            };
+            recorder
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .unwrap();
+            let header = CastHeader::new(0, "xterm");
+            let recorders = [recorder_addr()];
+            let started = SessionRecording::start(&recorders, Some(&on_failure), &header, &dialer);
+            let mut rec = started.await.expect("accepted").expect("live");
+            let mut verdict = rec.take_terminate().unwrap();
+            let hour = Duration::from_secs(3600);
+            let idle = tokio::time::timeout(hour, &mut verdict).await;
+            idle.expect_err("the recorder is there");
+
+            recorder.write_all(answer.as_bytes()).await.unwrap();
+            if answer.is_empty() {
+                drop(recorder);
+            }
+            let told = tokio::time::timeout(Duration::from_secs(1), verdict).await;
+            assert_eq!(told.expect("at once").unwrap(), "recording lost");
+        }
     }
 
     /// A recorder that answers the `Expect:` with a final status instead of `100 Continue` has
