@@ -377,15 +377,51 @@ fn refuse_symlink(path: &Path) -> Result<(), TaildropError> {
 }
 
 /// Open a store file with the given [`OpenOptions`](std::fs::OpenOptions), refusing a
-/// final-component symlink **atomically** in the kernel via `O_NOFOLLOW` and refusing to block on
-/// a planted FIFO via `O_NONBLOCK` on Unix.
+/// final-component symlink **atomically** in the kernel while still allowing a symlink at the
+/// receive root itself (matching Go `feature/taildrop/fileops_fs.go` after `os.Root` confinement
+/// and symlinked-root support).
+///
+/// - On Unix: sets `O_NOFOLLOW | O_NONBLOCK` so a final-component symlink fails with `ELOOP` and
+///   a planted FIFO never blocks.
+/// - On Windows: sets `FILE_FLAG_OPEN_REPARSE_POINT` so `CreateFileW` opens a final-component
+///   reparse point directly without following its target, then inspects the opened handle's
+///   attributes and rejects any reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`) or non-regular file.
+///   Callers never pass `.truncate(true)`, so a planted reparse point cannot be truncated before
+///   the handle check runs.
 fn open_nofollow(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts.open(path)
     }
-    opts.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taildrop path is a reparse point; refusing to follow it",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taildrop path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        opts.open(path)
+    }
 }
 
 /// Open a partial file with `O_NOFOLLOW | O_NONBLOCK` and verify on the opened descriptor that it
@@ -1528,6 +1564,90 @@ mod tests {
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_nofollow_refuses_a_symlinked_target_atomically() {
+        use std::os::windows::fs::symlink_file;
+
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp_root();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, b"TOP SECRET").unwrap();
+
+        let link = root.join("link.bin");
+        if let Err(e) = symlink_file(&secret, &link) {
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+            // Never pass silently in CI; only skip on unprivileged local developer machines.
+            if std::env::var_os("CI").is_none()
+                && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314))
+            {
+                std::fs::remove_dir_all(&root).ok();
+                std::fs::remove_dir_all(&outside).ok();
+                return;
+            }
+            panic!("failed to create file symlink: {e}");
+        }
+
+        let read_err =
+            open_nofollow(std::fs::OpenOptions::new().read(true), &link).expect_err("read open");
+        assert_eq!(read_err.kind(), io::ErrorKind::InvalidInput);
+
+        let write_err =
+            open_nofollow(std::fs::OpenOptions::new().write(true), &link).expect_err("write open");
+        assert_eq!(write_err.kind(), io::ErrorKind::InvalidInput);
+
+        assert_eq!(std::fs::read(&secret).unwrap(), b"TOP SECRET");
+
+        let regular = root.join("regular.bin");
+        std::fs::write(&regular, b"hello").unwrap();
+        let mut f = open_nofollow(std::fs::OpenOptions::new().read(true), &regular)
+            .expect("open_nofollow on a regular file must succeed");
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut f, &mut got).unwrap();
+        assert_eq!(got, "hello");
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_receive_root_is_allowed_but_dangling_root_and_inner_links_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = tmp_root();
+        std::fs::create_dir_all(&base).unwrap();
+        let share = base.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+
+        // A dangling symlink at the receive root must fail without creating its target.
+        let dangling_root = base.join("dangling");
+        let missing_target = base.join("missing");
+        symlink(&missing_target, &dangling_root).unwrap();
+        assert!(TaildropStore::new(&dangling_root).is_err());
+        assert!(!missing_target.exists(), "dangling root target must never be created");
+
+        // A symlinked receive root pointing to an existing directory is allowed.
+        let root = base.join("taildrop-link");
+        symlink(&share, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+        store.put_file("ok.txt", &b"hello"[..], 0, 5).await.unwrap();
+        assert_eq!(std::fs::read(share.join("ok.txt")).unwrap(), b"hello");
+
+        // Symlinks inside the symlinked root are still refused.
+        let inner_link = share.join("escape.txt");
+        symlink(&secret, &inner_link).unwrap();
+        assert!(store.open_file("escape.txt").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
