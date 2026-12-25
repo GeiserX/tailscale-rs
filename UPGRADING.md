@@ -35,6 +35,13 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 
 - A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
 
+### Taildrop
+
+- Taildrop permission is checked when the upload starts, as in Go. There is no limit for the total time
+  of an upload any more. So an upload already in progress completes even if the peer's permission is
+  withdrawn meanwhile. It still ends if the address moves to another peer, or if no data arrives for 5
+  minutes.
+
 ### Certificates
 
 - `CertError` has the new variant `RateLimited`. Add an arm for it where you match all variants.
