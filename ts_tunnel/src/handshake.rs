@@ -332,25 +332,27 @@ impl ReceivedHandshake {
 
     /// Finalize the handshake, producing a handshake response of the initiation's kind and the
     /// keypair it derives, which receives on `session_id` (wireguard-go `CreateMessageResponse`
-    /// and the responder half of `BeginSymmetricSession`). `None` if a key exchange gives zero.
+    /// and the responder half of `BeginSymmetricSession`). Also returns the response's `mac1`, which
+    /// authenticates a cookie reply to it. `None` if a key exchange gives zero.
     pub(crate) fn respond(
         self,
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
         now: Instant,
-    ) -> Option<(Box<Keypair>, PacketMut)> {
+    ) -> Option<(Box<Keypair>, PacketMut, Mac)> {
         let peer_id = self.send_id;
         let kem = self.peer_kem.as_ref().map(EncapKey::encapsulate);
         let my_ephemeral = x25519_dalek::StaticSecret::random();
-        let (session_keys, pkt) = self.respond_with(&my_ephemeral, kem, session_id, psk, macs)?;
+        let (session_keys, pkt, mac1) =
+            self.respond_with(&my_ephemeral, kem, session_id, psk, macs)?;
 
         let keypair = Keypair::new(
             TransmitSession::new(session_keys.responder_to_initiator, peer_id, now),
             ReceiveSession::new(session_keys.initiator_to_responder, session_id, now),
             false,
         );
-        Some((keypair, pkt))
+        Some((keypair, pkt, mac1))
     }
 
     /// [`Self::respond`] with the responder's ephemeral key and, for a hybrid initiation, the
@@ -362,7 +364,7 @@ impl ReceivedHandshake {
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
-    ) -> Option<(SessionKeys, PacketMut)> {
+    ) -> Option<(SessionKeys, PacketMut, Mac)> {
         let my_ephemeral_pub = x25519_dalek::PublicKey::from(my_ephemeral).to_bytes();
         let mut kem_ct_sealed = [0; KEM_CT_SEALED_LEN];
         let mut auth_tag = [0; 16];
@@ -413,8 +415,8 @@ impl ReceivedHandshake {
                 .as_bytes(),
             )
         };
-        macs.write_macs(pkt.as_mut());
-        Some((session_keys, pkt))
+        let mac1 = macs.write_macs(pkt.as_mut());
+        Some((session_keys, pkt, mac1))
     }
 
     pub fn peer_static(&self) -> NodePublicKey {
@@ -626,9 +628,10 @@ impl Handshake {
         self.initiated.take().map(|(id, sent, _)| (id, sent))
     }
 
-    /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
-    pub(crate) fn mac1(&self) -> Option<&Mac> {
-        self.initiated.as_ref().map(|(.., mac1)| mac1)
+    /// The session id and mac1 of the in-flight initiation: what a response or a cookie reply to
+    /// it has to match.
+    pub(crate) fn initiated_mac1(&self) -> Option<(SessionId, &Mac)> {
+        self.initiated.as_ref().map(|(id, _, mac1)| (*id, mac1))
     }
 
     /// Whether an initiation carrying `timestamp` is a replay.
@@ -1171,7 +1174,7 @@ pub(crate) mod tests {
             MACSender::new(&me.public).write_macs(pkt.as_mut());
             assert!(!finish(&pkt), "{}", hex::encode(point));
         }
-        let (_, response) =
+        let (_, response, _) =
             ReceivedHandshake::new(as_init(&initiation), &peer, &MACReceiver::new(&peer.public))
                 .unwrap()
                 .respond(
@@ -1267,7 +1270,7 @@ pub(crate) mod tests {
         assert_eq!(a_state.chaining_key, b_handshake.handshake.chaining_key);
         assert_eq!(a_state.hash, b_handshake.handshake.hash);
         let b_session = SessionId::random(); // B wants to receive at this ID
-        let (mut b_session, response_pkt) = b_handshake
+        let (mut b_session, response_pkt, _) = b_handshake
             .respond(b_session, &psk, &b_mac_send, Instant::now())
             .unwrap();
 
