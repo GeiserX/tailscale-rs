@@ -1,0 +1,1018 @@
+{
+ "messages": {
+  "MapResponse": {
+   "doc": {
+    "MapSessionHandle": "text",
+    "Seq": 3,
+    "KeepAlive": true,
+    "PingRequest": {
+     "URL": "https://control.example/ping",
+     "URLIsNoise": true,
+     "Log": true,
+     "Types": "c2n",
+     "IP": "100.64.0.1",
+     "Payload": "R0VUIC9lY2hvIEhUVFAvMS4xDQoNCg=="
+    },
+    "PopBrowserURL": "text",
+    "Node": {
+     "ID": 1,
+     "StableID": "self",
+     "Name": "self.example.ts.net.",
+     "User": 0,
+     "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+     "Addresses": null
+    },
+    "DERPMap": {
+     "HomeParams": {
+      "RegionScore": {
+       "3": 1.5
+      }
+     },
+     "Regions": {
+      "3": {
+       "RegionID": 3,
+       "RegionCode": "text",
+       "RegionName": "text",
+       "Latitude": 1.5,
+       "Longitude": 1.5,
+       "Avoid": true,
+       "NoMeasureNoHome": true,
+       "Nodes": [
+        {
+         "Name": "text",
+         "RegionID": 3,
+         "HostName": "text",
+         "CertName": "text",
+         "IPv4": "text",
+         "IPv6": "text",
+         "STUNPort": 3,
+         "STUNOnly": true,
+         "DERPPort": 3,
+         "InsecureForTests": true,
+         "STUNTestIP": "text",
+         "CanPort80": true
+        }
+       ]
+      }
+     },
+     "omitDefaultRegions": true
+    },
+    "Peers": [
+     {
+      "ID": 2,
+      "StableID": "peer",
+      "Name": "peer.example.ts.net.",
+      "User": 3,
+      "Sharer": 3,
+      "Key": "nodekey:0707070707070707070707070707070707070707070707070707070707070707",
+      "KeyExpiry": "2020-01-02T03:04:05Z",
+      "KeySignature": "Aw==",
+      "Machine": "mkey:0707070707070707070707070707070707070707070707070707070707070707",
+      "DiscoKey": "discokey:0707070707070707070707070707070707070707070707070707070707070707",
+      "Addresses": [
+       "100.64.0.1/32"
+      ],
+      "AllowedIPs": [
+       "100.64.0.1/32"
+      ],
+      "Endpoints": [
+       "192.0.2.1:41641"
+      ],
+      "DERP": "127.3.3.40:3",
+      "HomeDERP": 3,
+      "Hostinfo": {
+       "IPNVersion": "text",
+       "FrontendLogID": "text",
+       "BackendLogID": "text",
+       "OS": "text",
+       "OSVersion": "text",
+       "Container": true,
+       "Env": "text",
+       "Distro": "text",
+       "DistroVersion": "text",
+       "DistroCodeName": "text",
+       "App": "text",
+       "Desktop": true,
+       "Package": "text",
+       "DeviceModel": "text",
+       "PushDeviceToken": "text",
+       "Hostname": "text",
+       "ShieldsUp": true,
+       "ShareeNode": true,
+       "NoLogsNoSupport": true,
+       "RemoteConfig": true,
+       "WireIngress": true,
+       "IngressEnabled": true,
+       "AllowsUpdate": true,
+       "Machine": "text",
+       "GoArch": "text",
+       "GoArchVar": "text",
+       "GoVersion": "text",
+       "RoutableIPs": [
+        "100.64.0.1/32"
+       ],
+       "RequestTags": [
+        "text"
+       ],
+       "WoLMACs": [
+        "text"
+       ],
+       "Services": [
+        {
+         "Proto": "text",
+         "Port": 3,
+         "Description": "text"
+        }
+       ],
+       "NetInfo": {
+        "MappingVariesByDestIP": true,
+        "WorkingIPv6": true,
+        "OSHasIPv6": true,
+        "WorkingUDP": true,
+        "WorkingICMPv4": true,
+        "HavePortMap": true,
+        "UPnP": true,
+        "PMP": true,
+        "PCP": true,
+        "PreferredDERP": 3,
+        "LinkType": "text",
+        "DERPLatency": {
+         "text": 1.5
+        },
+        "FirewallMode": "text"
+       },
+       "sshHostKeys": [
+        "text"
+       ],
+       "Cloud": "text",
+       "Userspace": true,
+       "UserspaceRouter": true,
+       "AppConnector": true,
+       "ServicesHash": "text",
+       "PeerRelay": true,
+       "ExitNodeID": "text",
+       "Location": {
+        "Country": "text",
+        "CountryCode": "text",
+        "City": "text",
+        "CityCode": "text",
+        "Latitude": 1.5,
+        "Longitude": 1.5,
+        "Priority": 3
+       },
+       "TPM": {
+        "Manufacturer": "text",
+        "Vendor": "text",
+        "Model": 3,
+        "FirmwareVersion": 3,
+        "SpecRevision": 3,
+        "FamilyIndicator": "text"
+       },
+       "StateEncrypted": true
+      },
+      "Created": "2020-01-02T03:04:05Z",
+      "Cap": 3,
+      "Tags": [
+       "text"
+      ],
+      "PrimaryRoutes": [
+       "100.64.0.1/32"
+      ],
+      "LastSeen": "2020-01-02T03:04:05Z",
+      "Online": true,
+      "MachineAuthorized": true,
+      "Capabilities": [
+       "text"
+      ],
+      "CapMap": {
+       "text": [
+        {
+         "a": 1
+        }
+       ]
+      },
+      "UnsignedPeerAPIOnly": true,
+      "ComputedName": "text",
+      "ComputedNameWithHost": "text",
+      "DataPlaneAuditLogID": "text",
+      "Expired": true,
+      "SelfNodeV4MasqAddrForThisPeer": "100.64.0.1",
+      "SelfNodeV6MasqAddrForThisPeer": "100.64.0.1",
+      "IsWireGuardOnly": true,
+      "IsJailed": true,
+      "ExitNodeDNSResolvers": [
+       {
+        "Addr": "text",
+        "BootstrapResolution": [
+         "100.64.0.1"
+        ],
+        "UseWithExitNode": true
+       }
+      ],
+      "StableTailnetID": "text"
+     }
+    ],
+    "PeersRemoved": [
+     3
+    ],
+    "PeersChangedPatch": [
+     {
+      "NodeID": 3,
+      "DERPRegion": 3,
+      "Cap": 3,
+      "CapMap": {
+       "text": [
+        {
+         "a": 1
+        }
+       ]
+      },
+      "Endpoints": [
+       "192.0.2.1:41641"
+      ],
+      "Key": "nodekey:0707070707070707070707070707070707070707070707070707070707070707",
+      "KeySignature": "Aw==",
+      "DiscoKey": "discokey:0707070707070707070707070707070707070707070707070707070707070707",
+      "Online": true,
+      "LastSeen": "2020-01-02T03:04:05Z",
+      "KeyExpiry": "2020-01-02T03:04:05Z"
+     }
+    ],
+    "PeerSeenChange": {
+     "3": true
+    },
+    "OnlineChange": {
+     "3": true
+    },
+    "DNSConfig": {
+     "Resolvers": [
+      {
+       "Addr": "192.0.2.53",
+       "BootstrapResolution": [
+        "100.64.0.1"
+       ],
+       "UseWithExitNode": true
+      }
+     ],
+     "Routes": {
+      "text": [
+       {
+        "Addr": "text",
+        "BootstrapResolution": [
+         "100.64.0.1"
+        ],
+        "UseWithExitNode": true
+       }
+      ]
+     },
+     "FallbackResolvers": [
+      {
+       "Addr": "text",
+       "BootstrapResolution": [
+        "100.64.0.1"
+       ],
+       "UseWithExitNode": true
+      }
+     ],
+     "Domains": [
+      "text"
+     ],
+     "Proxied": true,
+     "Nameservers": [
+      "100.64.0.1"
+     ],
+     "CertDomains": [
+      "text"
+     ],
+     "ExtraRecords": [
+      {
+       "Name": "text",
+       "Type": "A",
+       "Value": "192.0.2.80"
+      }
+     ],
+     "ExitNodeFilteredSet": [
+      "text"
+     ],
+     "TempCorpIssue13969": "text"
+    },
+    "Domain": "text",
+    "CollectServices": true,
+    "PacketFilter": [
+     {
+      "SrcIPs": [
+       "100.64.0.0/10"
+      ],
+      "DstPorts": [
+       {
+        "IP": "*",
+        "Ports": {
+         "First": 1,
+         "Last": 2
+        }
+       }
+      ],
+      "IPProto": [
+       6
+      ]
+     },
+     {
+      "SrcIPs": [
+       "100.64.0.0/10"
+      ],
+      "CapGrant": [
+       {
+        "Dsts": [
+         "100.64.0.1/32"
+        ],
+        "Caps": [
+         "example.com/cap/a"
+        ],
+        "CapMap": {
+         "example.com/cap/b": [
+          {
+           "a": 1
+          }
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "PacketFilters": {
+     "text": [
+      {
+       "SrcIPs": [
+        "100.64.0.0/10"
+       ],
+       "DstPorts": [
+        {
+         "IP": "*",
+         "Ports": {
+          "First": 1,
+          "Last": 2
+         }
+        }
+       ],
+       "IPProto": [
+        6
+       ]
+      }
+     ]
+    },
+    "UserProfiles": [
+     {
+      "ID": 3,
+      "LoginName": "text",
+      "DisplayName": "text",
+      "ProfilePicURL": "text",
+      "Groups": [
+       "text"
+      ]
+     }
+    ],
+    "Health": [
+     "text"
+    ],
+    "DisplayMessages": {
+     "text": {
+      "Title": "text",
+      "Text": "text",
+      "Severity": "text",
+      "ImpactsConnectivity": true,
+      "PrimaryAction": {
+       "URL": "text",
+       "Label": "text"
+      }
+     }
+    },
+    "SSHPolicy": {
+     "rules": [
+      {
+       "ruleExpires": "2020-01-02T03:04:05Z",
+       "principals": [
+        {
+         "node": "text",
+         "nodeIP": "text",
+         "userLogin": "text",
+         "any": true,
+         "pubKeys": [
+          "text"
+         ]
+        }
+       ],
+       "sshUsers": {
+        "text": "text"
+       },
+       "action": {
+        "message": "text",
+        "reject": true,
+        "accept": true,
+        "sessionDuration": 3,
+        "allowAgentForwarding": true,
+        "holdAndDelegate": "text",
+        "allowLocalPortForwarding": true,
+        "allowRemotePortForwarding": true,
+        "recorders": [
+         "192.0.2.1:41641"
+        ],
+        "onRecordingFailure": {
+         "RejectSessionWithMessage": "text",
+         "TerminateSessionWithMessage": "text",
+         "NotifyURL": "text"
+        }
+       },
+       "acceptEnv": [
+        "text"
+       ]
+      }
+     ]
+    },
+    "ControlTime": "2020-01-02T03:04:05Z",
+    "TKAInfo": {
+     "Head": "text",
+     "Disabled": true
+    },
+    "DomainDataPlaneAuditLogID": "text",
+    "Debug": {
+     "SleepSeconds": 1.5,
+     "DisableLogTail": true,
+     "Exit": 3
+    },
+    "ControlDialPlan": {
+     "Candidates": [
+      {
+       "IP": "100.64.0.1",
+       "ACEHost": "text",
+       "DialStartDelaySec": 1.5,
+       "DialTimeoutSec": 1.5,
+       "Priority": 3
+      }
+     ]
+    },
+    "ClientVersion": {
+     "RunningLatest": true,
+     "LatestVersion": "text",
+     "UrgentSecurityUpdate": true,
+     "Notify": true,
+     "NotifyURL": "text",
+     "NotifyText": "text"
+    },
+    "DefaultAutoUpdate": true
+   },
+   "accepts": {
+    "/ClientVersion": "100000000000000001010000000000000000000",
+    "/ClientVersion/LatestVersion": "111110000000000000001111111111111111111",
+    "/ClientVersion/Notify": "100000000000000100000000000000000000000",
+    "/ClientVersion/NotifyText": "111110000000000000001111111111111111111",
+    "/ClientVersion/NotifyURL": "111110000000000000001111111111111111111",
+    "/ClientVersion/RunningLatest": "100000000000000100000000000000000000000",
+    "/ClientVersion/UrgentSecurityUpdate": "100000000000000100000000000000000000000",
+    "/CollectServices": "100000000000000100000000000000000000000",
+    "/ControlDialPlan": "100000000000000001010000000000000000000",
+    "/ControlDialPlan/Candidates": "100000000000000010100000000000000000000",
+    "/ControlDialPlan/Candidates/0": "100000000000000001010000000000000000000",
+    "/ControlDialPlan/Candidates/0/ACEHost": "111110000000000000001111111111111111111",
+    "/ControlDialPlan/Candidates/0/DialStartDelaySec": "100001111111111000000000000000000000000",
+    "/ControlDialPlan/Candidates/0/DialTimeoutSec": "100001111111111000000000000000000000000",
+    "/ControlDialPlan/Candidates/0/IP": "110000000000000000001000110100000000000",
+    "/ControlDialPlan/Candidates/0/Priority": "100001111110000000000000000000000000000",
+    "/ControlTime": "100000000000000000000000000010010000000",
+    "/DERPMap": "100000000000000001010000000000000000000",
+    "/DERPMap/HomeParams": "100000000000000001010000000000000000000",
+    "/DERPMap/HomeParams/RegionScore": "100000000000000001000000000000000000000",
+    "/DERPMap/HomeParams/RegionScore/3": "100001111111111000000000000000000000000",
+    "/DERPMap/Regions": "100000000000000001000000000000000000000",
+    "/DERPMap/Regions/3": "100000000000000001010000000000000000000",
+    "/DERPMap/Regions/3/Avoid": "100000000000000100000000000000000000000",
+    "/DERPMap/Regions/3/Latitude": "100001111111111000000000000000000000000",
+    "/DERPMap/Regions/3/Longitude": "100001111111111000000000000000000000000",
+    "/DERPMap/Regions/3/NoMeasureNoHome": "100000000000000100000000000000000000000",
+    "/DERPMap/Regions/3/Nodes": "100000000000000010100000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0": "100000000000000001010000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/CanPort80": "100000000000000100000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/CertName": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/Nodes/0/DERPPort": "100001111110000000000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/HostName": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/Nodes/0/IPv4": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/Nodes/0/IPv6": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/Nodes/0/InsecureForTests": "100000000000000100000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/Name": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/Nodes/0/RegionID": "100001111110000000000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/STUNOnly": "100000000000000100000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/STUNPort": "100001111110000000000000000000000000000",
+    "/DERPMap/Regions/3/Nodes/0/STUNTestIP": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/RegionCode": "111110000000000000001111111111111111111",
+    "/DERPMap/Regions/3/RegionID": "100001111110000000000000000000000000000",
+    "/DERPMap/Regions/3/RegionName": "111110000000000000001111111111111111111",
+    "/DERPMap/omitDefaultRegions": "100000000000000100000000000000000000000",
+    "/DNSConfig": "100000000000000001010000000000000000000",
+    "/DNSConfig/CertDomains": "100000000000000010100000000000000000000",
+    "/DNSConfig/CertDomains/0": "111110000000000000001111111111111111111",
+    "/DNSConfig/Domains": "100000000000000010100000000000000000000",
+    "/DNSConfig/Domains/0": "111110000000000000001111111111111111111",
+    "/DNSConfig/ExitNodeFilteredSet": "100000000000000010100000000000000000000",
+    "/DNSConfig/ExitNodeFilteredSet/0": "111110000000000000001111111111111111111",
+    "/DNSConfig/ExtraRecords": "100000000000000010100000000000000000000",
+    "/DNSConfig/ExtraRecords/0": "100000000000000001010000000000000000000",
+    "/DNSConfig/ExtraRecords/0/Name": "111110000000000000001111111111111111111",
+    "/DNSConfig/ExtraRecords/0/Type": "111110000000000000001111111111111111111",
+    "/DNSConfig/ExtraRecords/0/Value": "111110000000000000001111111111111111111",
+    "/DNSConfig/FallbackResolvers": "100000000000000010100000000000000000000",
+    "/DNSConfig/FallbackResolvers/0": "100000000000000001010000000000000000000",
+    "/DNSConfig/FallbackResolvers/0/Addr": "111110000000000000001111111111111111111",
+    "/DNSConfig/FallbackResolvers/0/BootstrapResolution": "100000000000000010100000000000000000000",
+    "/DNSConfig/FallbackResolvers/0/BootstrapResolution/0": "110000000000000000001000110100000000000",
+    "/DNSConfig/FallbackResolvers/0/UseWithExitNode": "100000000000000100000000000000000000000",
+    "/DNSConfig/Nameservers": "100000000000000010100000000000000000000",
+    "/DNSConfig/Nameservers/0": "110000000000000000001000110100000000000",
+    "/DNSConfig/Proxied": "100000000000000100000000000000000000000",
+    "/DNSConfig/Resolvers": "100000000000000010100000000000000000000",
+    "/DNSConfig/Resolvers/0": "100000000000000001010000000000000000000",
+    "/DNSConfig/Resolvers/0/Addr": "111110000000000000001111111111111111111",
+    "/DNSConfig/Resolvers/0/BootstrapResolution": "100000000000000010100000000000000000000",
+    "/DNSConfig/Resolvers/0/BootstrapResolution/0": "110000000000000000001000110100000000000",
+    "/DNSConfig/Resolvers/0/UseWithExitNode": "100000000000000100000000000000000000000",
+    "/DNSConfig/Routes": "100000000000000001010000000000000000000",
+    "/DNSConfig/Routes/text": "100000000000000010100000000000000000000",
+    "/DNSConfig/Routes/text/0": "100000000000000001010000000000000000000",
+    "/DNSConfig/Routes/text/0/Addr": "111110000000000000001111111111111111111",
+    "/DNSConfig/Routes/text/0/BootstrapResolution": "100000000000000010100000000000000000000",
+    "/DNSConfig/Routes/text/0/BootstrapResolution/0": "110000000000000000001000110100000000000",
+    "/DNSConfig/Routes/text/0/UseWithExitNode": "100000000000000100000000000000000000000",
+    "/DNSConfig/TempCorpIssue13969": "111110000000000000001111111111111111111",
+    "/Debug": "100000000000000001010000000000000000000",
+    "/Debug/DisableLogTail": "100000000000000100000000000000000000000",
+    "/Debug/Exit": "100001111110000000000000000000000000000",
+    "/Debug/SleepSeconds": "100001111111111000000000000000000000000",
+    "/DefaultAutoUpdate": "100000000000000100000000000000000000000",
+    "/DisplayMessages": "100000000000000001010000000000000000000",
+    "/DisplayMessages/text": "100000000000000001010000000000000000000",
+    "/DisplayMessages/text/ImpactsConnectivity": "100000000000000100000000000000000000000",
+    "/DisplayMessages/text/PrimaryAction": "100000000000000001010000000000000000000",
+    "/DisplayMessages/text/PrimaryAction/Label": "111110000000000000001111111111111111111",
+    "/DisplayMessages/text/PrimaryAction/URL": "111110000000000000001111111111111111111",
+    "/DisplayMessages/text/Severity": "111110000000000000001111111111111111111",
+    "/DisplayMessages/text/Text": "111110000000000000001111111111111111111",
+    "/DisplayMessages/text/Title": "111110000000000000001111111111111111111",
+    "/Domain": "111110000000000000001111111111111111111",
+    "/DomainDataPlaneAuditLogID": "111110000000000000001111111111111111111",
+    "/Health": "100000000000000010100000000000000000000",
+    "/Health/0": "111110000000000000001111111111111111111",
+    "/KeepAlive": "100000000000000100000000000000000000000",
+    "/MapSessionHandle": "111110000000000000001111111111111111111",
+    "/Node": "100000000000000001010000000000000000000",
+    "/Node/Addresses": "100000000000000010100000000000000000000",
+    "/Node/ID": "100001111110000000000000000000000000000",
+    "/Node/Key": "100000000000000000000000000000000000000",
+    "/Node/Name": "111110000000000000001111111111111111111",
+    "/Node/StableID": "111110000000000000001111111111111111111",
+    "/Node/User": "100001111110000000000000000000000000000",
+    "/OnlineChange": "100000000000000001000000000000000000000",
+    "/OnlineChange/3": "100000000000000100000000000000000000000",
+    "/PacketFilter": "100000000000000010100000000000000000000",
+    "/PacketFilter/0": "100000000000000001010000000000000000000",
+    "/PacketFilter/0/DstPorts": "100000000000000010100000000000000000000",
+    "/PacketFilter/0/DstPorts/0": "100000000000000001010000000000000000000",
+    "/PacketFilter/0/DstPorts/0/IP": "111110000000000000001111111111111111111",
+    "/PacketFilter/0/DstPorts/0/Ports": "100000000000000001010000000000000000000",
+    "/PacketFilter/0/DstPorts/0/Ports/First": "100001010000000000000000000000000000000",
+    "/PacketFilter/0/DstPorts/0/Ports/Last": "100001010000000000000000000000000000000",
+    "/PacketFilter/0/IPProto": "100000000000000010100000000000000000000",
+    "/PacketFilter/0/IPProto/0": "100001111110000000000000000000000000000",
+    "/PacketFilter/0/SrcIPs": "100000000000000010100000000000000000000",
+    "/PacketFilter/0/SrcIPs/0": "111110000000000000001111111111111111111",
+    "/PacketFilter/1": "100000000000000001010000000000000000000",
+    "/PacketFilter/1/CapGrant": "100000000000000010100000000000000000000",
+    "/PacketFilter/1/CapGrant/0": "100000000000000001010000000000000000000",
+    "/PacketFilter/1/CapGrant/0/CapMap": "100000000000000001010000000000000000000",
+    "/PacketFilter/1/CapGrant/0/CapMap/example.com~1cap~1b": "100000000000000010100000000000000000000",
+    "/PacketFilter/1/CapGrant/0/CapMap/example.com~1cap~1b/0": "111111111111111111111111111111111111111",
+    "/PacketFilter/1/CapGrant/0/CapMap/example.com~1cap~1b/0/a": "111111111111111111111111111111111111111",
+    "/PacketFilter/1/CapGrant/0/Caps": "100000000000000010100000000000000000000",
+    "/PacketFilter/1/CapGrant/0/Caps/0": "111110000000000000001111111111111111111",
+    "/PacketFilter/1/CapGrant/0/Dsts": "100000000000000010100000000000000000000",
+    "/PacketFilter/1/CapGrant/0/Dsts/0": "110000000000000000000100000000000000000",
+    "/PacketFilter/1/SrcIPs": "100000000000000010100000000000000000000",
+    "/PacketFilter/1/SrcIPs/0": "111110000000000000001111111111111111111",
+    "/PacketFilters": "100000000000000001010000000000000000000",
+    "/PacketFilters/text": "100000000000000010100000000000000000000",
+    "/PacketFilters/text/0": "100000000000000001010000000000000000000",
+    "/PacketFilters/text/0/DstPorts": "100000000000000010100000000000000000000",
+    "/PacketFilters/text/0/DstPorts/0": "100000000000000001010000000000000000000",
+    "/PacketFilters/text/0/DstPorts/0/IP": "111110000000000000001111111111111111111",
+    "/PacketFilters/text/0/DstPorts/0/Ports": "100000000000000001010000000000000000000",
+    "/PacketFilters/text/0/DstPorts/0/Ports/First": "100001010000000000000000000000000000000",
+    "/PacketFilters/text/0/DstPorts/0/Ports/Last": "100001010000000000000000000000000000000",
+    "/PacketFilters/text/0/IPProto": "100000000000000010100000000000000000000",
+    "/PacketFilters/text/0/IPProto/0": "100001111110000000000000000000000000000",
+    "/PacketFilters/text/0/SrcIPs": "100000000000000010100000000000000000000",
+    "/PacketFilters/text/0/SrcIPs/0": "111110000000000000001111111111111111111",
+    "/PeerSeenChange": "100000000000000001000000000000000000000",
+    "/PeerSeenChange/3": "100000000000000100000000000000000000000",
+    "/Peers": "100000000000000010100000000000000000000",
+    "/Peers/0": "100000000000000001010000000000000000000",
+    "/Peers/0/Addresses": "100000000000000010100000000000000000000",
+    "/Peers/0/Addresses/0": "110000000000000000000100000000000000000",
+    "/Peers/0/AllowedIPs": "100000000000000010100000000000000000000",
+    "/Peers/0/AllowedIPs/0": "110000000000000000000100000000000000000",
+    "/Peers/0/Cap": "100001111110000000000000000000000000000",
+    "/Peers/0/CapMap": "100000000000000001010000000000000000000",
+    "/Peers/0/CapMap/text": "100000000000000010100000000000000000000",
+    "/Peers/0/CapMap/text/0": "111111111111111111111111111111111111111",
+    "/Peers/0/CapMap/text/0/a": "111111111111111111111111111111111111111",
+    "/Peers/0/Capabilities": "100000000000000010100000000000000000000",
+    "/Peers/0/Capabilities/0": "111110000000000000001111111111111111111",
+    "/Peers/0/ComputedName": "111110000000000000001111111111111111111",
+    "/Peers/0/ComputedNameWithHost": "111110000000000000001111111111111111111",
+    "/Peers/0/Created": "100000000000000000000000000010010000000",
+    "/Peers/0/DERP": "111110000000000000001111111111111111111",
+    "/Peers/0/DataPlaneAuditLogID": "111110000000000000001111111111111111111",
+    "/Peers/0/DiscoKey": "100000000000000000000000000000000000000",
+    "/Peers/0/Endpoints": "100000000000000010100000000000000000000",
+    "/Peers/0/Endpoints/0": "110000000000000000000001001000000000100",
+    "/Peers/0/ExitNodeDNSResolvers": "100000000000000010100000000000000000000",
+    "/Peers/0/ExitNodeDNSResolvers/0": "100000000000000001010000000000000000000",
+    "/Peers/0/ExitNodeDNSResolvers/0/Addr": "111110000000000000001111111111111111111",
+    "/Peers/0/ExitNodeDNSResolvers/0/BootstrapResolution": "100000000000000010100000000000000000000",
+    "/Peers/0/ExitNodeDNSResolvers/0/BootstrapResolution/0": "110000000000000000001000110100000000000",
+    "/Peers/0/ExitNodeDNSResolvers/0/UseWithExitNode": "100000000000000100000000000000000000000",
+    "/Peers/0/Expired": "100000000000000100000000000000000000000",
+    "/Peers/0/HomeDERP": "100001111110000000000000000000000000000",
+    "/Peers/0/Hostinfo": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/AllowsUpdate": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/App": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/AppConnector": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/BackendLogID": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Cloud": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Container": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/Desktop": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/DeviceModel": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Distro": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/DistroCodeName": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/DistroVersion": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Env": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/ExitNodeID": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/FrontendLogID": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/GoArch": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/GoArchVar": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/GoVersion": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Hostname": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/IPNVersion": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/IngressEnabled": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/Location": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/Location/City": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Location/CityCode": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Location/Country": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Location/CountryCode": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Location/Latitude": "100001111111111000000000000000000000000",
+    "/Peers/0/Hostinfo/Location/Longitude": "100001111111111000000000000000000000000",
+    "/Peers/0/Hostinfo/Location/Priority": "100001111110000000000000000000000000000",
+    "/Peers/0/Hostinfo/Machine": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/NetInfo": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/DERPLatency": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/DERPLatency/text": "100001111111111000000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/FirewallMode": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/NetInfo/HavePortMap": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/LinkType": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/NetInfo/MappingVariesByDestIP": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/OSHasIPv6": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/PCP": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/PMP": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/PreferredDERP": "100001111110000000000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/UPnP": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/WorkingICMPv4": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/WorkingIPv6": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NetInfo/WorkingUDP": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/NoLogsNoSupport": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/OS": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/OSVersion": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Package": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/PeerRelay": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/PushDeviceToken": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/RemoteConfig": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/RequestTags": "100000000000000010100000000000000000000",
+    "/Peers/0/Hostinfo/RequestTags/0": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/RoutableIPs": "100000000000000010100000000000000000000",
+    "/Peers/0/Hostinfo/RoutableIPs/0": "110000000000000000000100000000000000000",
+    "/Peers/0/Hostinfo/Services": "100000000000000010100000000000000000000",
+    "/Peers/0/Hostinfo/Services/0": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/Services/0/Description": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Services/0/Port": "100001010000000000000000000000000000000",
+    "/Peers/0/Hostinfo/Services/0/Proto": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/ServicesHash": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/ShareeNode": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/ShieldsUp": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/StateEncrypted": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/TPM": "100000000000000001010000000000000000000",
+    "/Peers/0/Hostinfo/TPM/FamilyIndicator": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/TPM/FirmwareVersion": "100001011111000000000000000000000000000",
+    "/Peers/0/Hostinfo/TPM/Manufacturer": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/TPM/Model": "100001111110000000000000000000000000000",
+    "/Peers/0/Hostinfo/TPM/SpecRevision": "100001111110000000000000000000000000000",
+    "/Peers/0/Hostinfo/TPM/Vendor": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/Userspace": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/UserspaceRouter": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/WireIngress": "100000000000000100000000000000000000000",
+    "/Peers/0/Hostinfo/WoLMACs": "100000000000000010100000000000000000000",
+    "/Peers/0/Hostinfo/WoLMACs/0": "111110000000000000001111111111111111111",
+    "/Peers/0/Hostinfo/sshHostKeys": "100000000000000010100000000000000000000",
+    "/Peers/0/Hostinfo/sshHostKeys/0": "111110000000000000001111111111111111111",
+    "/Peers/0/ID": "100001111110000000000000000000000000000",
+    "/Peers/0/IsJailed": "100000000000000100000000000000000000000",
+    "/Peers/0/IsWireGuardOnly": "100000000000000100000000000000000000000",
+    "/Peers/0/Key": "100000000000000000000000000000000000000",
+    "/Peers/0/KeyExpiry": "100000000000000000000000000010010000000",
+    "/Peers/0/KeySignature": "110000000000000010100000000000001101000",
+    "/Peers/0/LastSeen": "100000000000000000000000000010010000000",
+    "/Peers/0/Machine": "100000000000000000000000000000000000000",
+    "/Peers/0/MachineAuthorized": "100000000000000100000000000000000000000",
+    "/Peers/0/Name": "111110000000000000001111111111111111111",
+    "/Peers/0/Online": "100000000000000100000000000000000000000",
+    "/Peers/0/PrimaryRoutes": "100000000000000010100000000000000000000",
+    "/Peers/0/PrimaryRoutes/0": "110000000000000000000100000000000000000",
+    "/Peers/0/SelfNodeV4MasqAddrForThisPeer": "110000000000000000001000110100000000000",
+    "/Peers/0/SelfNodeV6MasqAddrForThisPeer": "110000000000000000001000110100000000000",
+    "/Peers/0/Sharer": "100001111110000000000000000000000000000",
+    "/Peers/0/StableID": "111110000000000000001111111111111111111",
+    "/Peers/0/StableTailnetID": "111110000000000000001111111111111111111",
+    "/Peers/0/Tags": "100000000000000010100000000000000000000",
+    "/Peers/0/Tags/0": "111110000000000000001111111111111111111",
+    "/Peers/0/UnsignedPeerAPIOnly": "100000000000000100000000000000000000000",
+    "/Peers/0/User": "100001111110000000000000000000000000000",
+    "/PeersChangedPatch": "100000000000000010100000000000000000000",
+    "/PeersChangedPatch/0": "100000000000000001010000000000000000000",
+    "/PeersChangedPatch/0/Cap": "100001111110000000000000000000000000000",
+    "/PeersChangedPatch/0/CapMap": "100000000000000001010000000000000000000",
+    "/PeersChangedPatch/0/CapMap/text": "100000000000000010100000000000000000000",
+    "/PeersChangedPatch/0/CapMap/text/0": "111111111111111111111111111111111111111",
+    "/PeersChangedPatch/0/CapMap/text/0/a": "111111111111111111111111111111111111111",
+    "/PeersChangedPatch/0/DERPRegion": "100001111110000000000000000000000000000",
+    "/PeersChangedPatch/0/DiscoKey": "100000000000000000000000000000000000000",
+    "/PeersChangedPatch/0/Endpoints": "100000000000000010100000000000000000000",
+    "/PeersChangedPatch/0/Endpoints/0": "110000000000000000000001001000000000100",
+    "/PeersChangedPatch/0/Key": "100000000000000000000000000000000000000",
+    "/PeersChangedPatch/0/KeyExpiry": "100000000000000000000000000010010000000",
+    "/PeersChangedPatch/0/KeySignature": "110000000000000010100000000000001101000",
+    "/PeersChangedPatch/0/LastSeen": "100000000000000000000000000010010000000",
+    "/PeersChangedPatch/0/NodeID": "100001111110000000000000000000000000000",
+    "/PeersChangedPatch/0/Online": "100000000000000100000000000000000000000",
+    "/PeersRemoved": "100000000000000010100000000000000000000",
+    "/PeersRemoved/0": "100001111110000000000000000000000000000",
+    "/PingRequest": "100000000000000001010000000000000000000",
+    "/PingRequest/IP": "110000000000000000001000110100000000000",
+    "/PingRequest/Log": "100000000000000100000000000000000000000",
+    "/PingRequest/Payload": "110000000000000010100000000000001101000",
+    "/PingRequest/Types": "111110000000000000001111111111111111111",
+    "/PingRequest/URL": "111110000000000000001111111111111111111",
+    "/PingRequest/URLIsNoise": "100000000000000100000000000000000000000",
+    "/PopBrowserURL": "111110000000000000001111111111111111111",
+    "/SSHPolicy": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules": "100000000000000010100000000000000000000",
+    "/SSHPolicy/rules/0": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules/0/acceptEnv": "100000000000000010100000000000000000000",
+    "/SSHPolicy/rules/0/acceptEnv/0": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules/0/action/accept": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/action/allowAgentForwarding": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/action/allowLocalPortForwarding": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/action/allowRemotePortForwarding": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/action/holdAndDelegate": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action/message": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action/onRecordingFailure": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules/0/action/onRecordingFailure/NotifyURL": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action/onRecordingFailure/RejectSessionWithMessage": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action/onRecordingFailure/TerminateSessionWithMessage": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/action/recorders": "100000000000000010100000000000000000000",
+    "/SSHPolicy/rules/0/action/recorders/0": "110000000000000000000001001000000000100",
+    "/SSHPolicy/rules/0/action/reject": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/action/sessionDuration": "100001111110000000000000000000000000000",
+    "/SSHPolicy/rules/0/principals": "100000000000000010100000000000000000000",
+    "/SSHPolicy/rules/0/principals/0": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules/0/principals/0/any": "100000000000000100000000000000000000000",
+    "/SSHPolicy/rules/0/principals/0/node": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/principals/0/nodeIP": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/principals/0/pubKeys": "100000000000000010100000000000000000000",
+    "/SSHPolicy/rules/0/principals/0/pubKeys/0": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/principals/0/userLogin": "111110000000000000001111111111111111111",
+    "/SSHPolicy/rules/0/ruleExpires": "100000000000000000000000000010010000000",
+    "/SSHPolicy/rules/0/sshUsers": "100000000000000001010000000000000000000",
+    "/SSHPolicy/rules/0/sshUsers/text": "111110000000000000001111111111111111111",
+    "/Seq": "100001111110000000000000000000000000000",
+    "/TKAInfo": "100000000000000001010000000000000000000",
+    "/TKAInfo/Disabled": "100000000000000100000000000000000000000",
+    "/TKAInfo/Head": "111110000000000000001111111111111111111",
+    "/UserProfiles": "100000000000000010100000000000000000000",
+    "/UserProfiles/0": "100000000000000001010000000000000000000",
+    "/UserProfiles/0/DisplayName": "111110000000000000001111111111111111111",
+    "/UserProfiles/0/Groups": "100000000000000010100000000000000000000",
+    "/UserProfiles/0/Groups/0": "111110000000000000001111111111111111111",
+    "/UserProfiles/0/ID": "100001111110000000000000000000000000000",
+    "/UserProfiles/0/LoginName": "111110000000000000001111111111111111111",
+    "/UserProfiles/0/ProfilePicURL": "111110000000000000001111111111111111111"
+   }
+  },
+  "RegisterResponse": {
+   "doc": {
+    "User": {
+     "ID": 3,
+     "DisplayName": "text",
+     "ProfilePicURL": "text",
+     "Created": "2020-01-02T03:04:05Z"
+    },
+    "Login": {
+     "ID": 3,
+     "Provider": "text",
+     "LoginName": "text",
+     "DisplayName": "text",
+     "ProfilePicURL": "text"
+    },
+    "NodeKeyExpired": true,
+    "MachineAuthorized": true,
+    "AuthURL": "text",
+    "NodeKeySignature": "Aw==",
+    "Error": "text"
+   },
+   "accepts": {
+    "/AuthURL": "111110000000000000001111111111111111111",
+    "/Error": "111110000000000000001111111111111111111",
+    "/Login": "100000000000000001010000000000000000000",
+    "/Login/DisplayName": "111110000000000000001111111111111111111",
+    "/Login/ID": "100001111110000000000000000000000000000",
+    "/Login/LoginName": "111110000000000000001111111111111111111",
+    "/Login/ProfilePicURL": "111110000000000000001111111111111111111",
+    "/Login/Provider": "111110000000000000001111111111111111111",
+    "/MachineAuthorized": "100000000000000100000000000000000000000",
+    "/NodeKeyExpired": "100000000000000100000000000000000000000",
+    "/NodeKeySignature": "110000000000000010100000000000001101000",
+    "/User": "100000000000000001010000000000000000000",
+    "/User/Created": "100000000000000000000000000010010000000",
+    "/User/DisplayName": "111110000000000000001111111111111111111",
+    "/User/ID": "100001111110000000000000000000000000000",
+    "/User/ProfilePicURL": "111110000000000000001111111111111111111"
+   }
+  },
+  "SSHAction": {
+   "doc": {
+    "message": "text",
+    "reject": true,
+    "accept": true,
+    "sessionDuration": 3,
+    "allowAgentForwarding": true,
+    "holdAndDelegate": "text",
+    "allowLocalPortForwarding": true,
+    "allowRemotePortForwarding": true,
+    "recorders": [
+     "192.0.2.1:41641"
+    ],
+    "onRecordingFailure": {
+     "RejectSessionWithMessage": "text",
+     "TerminateSessionWithMessage": "text",
+     "NotifyURL": "text"
+    }
+   },
+   "accepts": {
+    "/accept": "100000000000000100000000000000000000000",
+    "/allowAgentForwarding": "100000000000000100000000000000000000000",
+    "/allowLocalPortForwarding": "100000000000000100000000000000000000000",
+    "/allowRemotePortForwarding": "100000000000000100000000000000000000000",
+    "/holdAndDelegate": "111110000000000000001111111111111111111",
+    "/message": "111110000000000000001111111111111111111",
+    "/onRecordingFailure": "100000000000000001010000000000000000000",
+    "/onRecordingFailure/NotifyURL": "111110000000000000001111111111111111111",
+    "/onRecordingFailure/RejectSessionWithMessage": "111110000000000000001111111111111111111",
+    "/onRecordingFailure/TerminateSessionWithMessage": "111110000000000000001111111111111111111",
+    "/recorders": "100000000000000010100000000000000000000",
+    "/recorders/0": "110000000000000000000001001000000000100",
+    "/reject": "100000000000000100000000000000000000000",
+    "/sessionDuration": "100001111110000000000000000000000000000"
+   }
+  },
+  "TKABootstrapResponse": {
+   "doc": {
+    "GenesisAUM": "Aw==",
+    "DisablementSecret": "Aw=="
+   },
+   "accepts": {
+    "/DisablementSecret": "110000000000000010100000000000001101000",
+    "/GenesisAUM": "110000000000000010100000000000001101000"
+   }
+  },
+  "TKAInitBeginResponse": {
+   "doc": {
+    "NeedSignatures": [
+     {
+      "NodeID": 3,
+      "NodePublic": "nodekey:0707070707070707070707070707070707070707070707070707070707070707",
+      "RotationPubkey": "Aw=="
+     }
+    ]
+   },
+   "accepts": {
+    "/NeedSignatures": "100000000000000010100000000000000000000",
+    "/NeedSignatures/0": "100000000000000001010000000000000000000",
+    "/NeedSignatures/0/NodeID": "100001111110000000000000000000000000000",
+    "/NeedSignatures/0/NodePublic": "100000000000000000000000000000000000000",
+    "/NeedSignatures/0/RotationPubkey": "110000000000000010100000000000001101000"
+   }
+  },
+  "TKASignaturesUsingKeyResponse": {
+   "doc": {
+    "Signatures": [
+     "Aw=="
+    ]
+   },
+   "accepts": {
+    "/Signatures": "100000000000000010100000000000000000000",
+    "/Signatures/0": "110000000000000010100000000000001101000"
+   }
+  },
+  "TKASyncOfferResponse": {
+   "doc": {
+    "Head": "text",
+    "Ancestors": [
+     "text"
+    ],
+    "MissingAUMs": [
+     "Aw=="
+    ]
+   },
+   "accepts": {
+    "/Ancestors": "100000000000000010100000000000000000000",
+    "/Ancestors/0": "111110000000000000001111111111111111111",
+    "/Head": "111110000000000000001111111111111111111",
+    "/MissingAUMs": "100000000000000010100000000000000000000",
+    "/MissingAUMs/0": "110000000000000010100000000000001101000"
+   }
+  },
+  "TKASyncSendResponse": {
+   "doc": {
+    "Head": "text"
+   },
+   "accepts": {
+    "/Head": "111110000000000000001111111111111111111"
+   }
+  },
+  "TokenResponse": {
+   "doc": {
+    "id_token": "text"
+   },
+   "accepts": {
+    "/id_token": "111110000000000000001111111111111111111"
+   }
+  },
+  "WebClientAuthResponse": {
+   "doc": {
+    "ID": "text",
+    "URL": "text",
+    "Complete": true
+   },
+   "accepts": {
+    "/Complete": "100000000000000100000000000000000000000",
+    "/ID": "111110000000000000001111111111111111111",
+    "/URL": "111110000000000000001111111111111111111"
+   }
+  }
+ },
+ "values": [
+  "null",
+  "\"\"",
+  "\"unknown\"",
+  "\"a \\u0026 \\\"b\\\"\\n\"",
+  "\"\\ud800\"",
+  "0",
+  "-1",
+  "256",
+  "70000",
+  "5000000000",
+  "9223372036854775807",
+  "9223372036854775808",
+  "1.5",
+  "-2.5",
+  "1e300",
+  "true",
+  "[]",
+  "{}",
+  "[null]",
+  "{\"k\":null}",
+  "\"1.2.3.4\"",
+  "\"1.2.3.4/24\"",
+  "\"1.2.3.4/024\"",
+  "\"1.2.3.4:80\"",
+  "\"fe80::1\"",
+  "\"fe80::1%eth0\"",
+  "\"[fe80::1%eth0]:1\"",
+  "\"fe80::1%eth0/64\"",
+  "\"2020-01-02T03:04:05Z\"",
+  "\"2020-01-02 03:04:05Z\"",
+  "\"2020-01-02T03:04:60Z\"",
+  "\"0001-01-01T00:00:00Z\"",
+  "\"AAE=\"",
+  "\"AAF=\"",
+  "\"AAE\"",
+  "\"/w==\"",
+  "\"127.3.3.40:0\"",
+  "\"127.3.3.40:70000\"",
+  "\"127.3.3.40:x\""
+ ]
+}

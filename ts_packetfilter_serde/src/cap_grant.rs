@@ -4,6 +4,8 @@ use ipnet::IpNet;
 use serde::Deserializer;
 use ts_peercapability::Name;
 
+use crate::CowStr;
+
 /// Grants application capabilities for a set of destination IP prefixes in a
 /// [`FilterRule`][crate::FilterRule].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
@@ -27,14 +29,14 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct DeserCapGrant<'a> {
-            #[serde(default, deserialize_with = "crate::null_to_default")]
+            #[serde(default, deserialize_with = "crate::ip_range::deserialize_prefixes")]
             dsts: Vec<IpNet>,
 
             #[serde(borrow, default)]
-            caps: Vec<Name<'a>>,
+            caps: Option<Vec<CowStr<'a>>>,
 
             #[serde(borrow, default)]
-            cap_map: BTreeMap<Name<'a>, Option<Vec<&'a serde_json::value::RawValue>>>,
+            cap_map: Option<BTreeMap<CowStr<'a>, Option<Vec<&'a serde_json::value::RawValue>>>>,
         }
 
         let DeserCapGrant {
@@ -43,19 +45,23 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for CapGrant<'a> {
             dsts,
         } = DeserCapGrant::deserialize(deserializer)?;
 
-        let peer_caps = cap_map
+        let mut peer_caps = cap_map
             .into_iter()
+            .flatten()
             .map(|(cap, val)| {
                 (
-                    cap,
+                    Name(cap.0),
                     val.unwrap_or_default()
                         .into_iter()
                         .map(|x| x.get())
                         .collect(),
                 )
             })
-            .chain(caps.into_iter().map(|cap| (cap, Vec::new())))
             .collect::<BTreeMap<_, _>>();
+        // A capability in both lists keeps its values, as Go matches the two separately.
+        for cap in caps.into_iter().flatten() {
+            peer_caps.entry(Name(cap.0)).or_default();
+        }
 
         Ok(Self { dsts, peer_caps })
     }

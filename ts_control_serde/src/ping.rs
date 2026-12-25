@@ -1,10 +1,10 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{fmt, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::util::{deserialize_base64_string, deserialize_string_list, deserialize_string_option};
+use crate::util::deserialize_string_list;
 
 /// Represents the kind of ping to perform.
 ///
@@ -46,8 +46,7 @@ pub enum PingType {
 /// A [`PingRequest`] with populated [`PingRequest::ip`] and [`PingRequest::types`] fields will
 /// send a ping to the IP and send a `POST` request containing a [`PingResponse`] to the URL
 /// containing results.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PingRequest {
     /// The URL to reply to the [`PingRequest`] to.
     ///
@@ -58,22 +57,12 @@ pub struct PingRequest {
     /// [`PingRequest`]. If [`PingRequest::types`] is defined, then [`PingRequest::url`] is the URL
     /// to send a `POST` request to. Otherwise, the node should just make a `HEAD` request to
     /// [`PingRequest::url`].
-    #[serde(rename = "URL")]
     pub url: Url,
     /// If `true`, indicates the client should connect to [`PingRequest::url`] over the Noise
     /// transport instead of TLS.
-    ///
-    /// `#[serde(default)]` is REQUIRED: Go tags this `json:",omitzero"` (`omitempty` before
-    /// upstream `5b0c57f49`), so control omits the key entirely whenever the flag is false — which
-    /// is every ping that is not control-to-node. Without the default, serde fails the field with
-    /// `missing field \`URLIsNoise\``, and because a [`PingRequest`] is nested inside a
-    /// [`MapResponse`][crate::MapResponse] that failure sinks the WHOLE map response, ending the
-    /// map-poll stream.
-    #[serde(rename = "URLIsNoise", default)]
     pub url_is_noise: bool,
     /// If `true`, the client should log this ping in the success case. The client should log
     /// failures regardless of this flag's value.
-    #[serde(default)]
     pub log: bool,
     /// A comma-separated list of [`PingType`]s to initiate, e.g. "disco,TSMP". Can be any
     /// [`PingType`].
@@ -83,23 +72,70 @@ pub struct PingRequest {
     /// response sent in a `POST` to `url`. For c2n, the value of the `url_is_noise` field should
     /// be ignored and only the Noise transport (back to the control plane) should be used, as if
     /// `url_is_noise` were set to `true`.
-    ///
-    /// `#[serde(default)]` is REQUIRED for the same reason as [`PingRequest::url_is_noise`]: Go
-    /// tags this `json:",omitzero"` (`omitempty` before upstream `5b0c57f49`), so control omits the
-    /// key when it has no types to request. That is exactly the liveness ping described above — the
-    /// most common [`PingRequest`] of all — and without the default it failed the entire
-    /// [`MapResponse`][crate::MapResponse] decode with `missing field \`Types\``.
-    #[serde(deserialize_with = "deserialize_string_list", default)]
     pub types: Vec<PingType>,
     /// The ping target IP, if required by the [`PingType`(s)][PingType] given in [`PingRequest::types`].
-    #[serde(rename = "IP", deserialize_with = "deserialize_string_option", default)]
     pub ip: Option<IpAddr>,
     /// The ping payload.
     ///
     /// Only used for c2n requests, in which case it's an HTTP/1.0 or HTTP/1.1-formatted HTTP
-    /// request.
-    #[serde(deserialize_with = "deserialize_base64_string", default)]
+    /// request. `None` too for bytes that are not UTF-8.
     pub payload: Option<String>,
+}
+
+/// Go `tailcfg.PingRequest`. Go tags every field but `URL` `omitzero`, so control leaves out each one
+/// that is false or empty; a field without a default here would fail the whole map response.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct WirePingRequest<'a> {
+    #[serde(rename = "URL", borrow, deserialize_with = "crate::util::text")]
+    url: Cow<'a, str>,
+    #[serde(
+        rename = "URLIsNoise",
+        deserialize_with = "crate::util::null_to_default"
+    )]
+    url_is_noise: bool,
+    #[serde(deserialize_with = "crate::util::null_to_default")]
+    log: bool,
+    #[serde(deserialize_with = "deserialize_string_list")]
+    types: Vec<PingType>,
+    #[serde(rename = "IP", deserialize_with = "crate::util::addr")]
+    ip: Option<IpAddr>,
+    #[serde(deserialize_with = "crate::hwattest::go_bytes::deserialize")]
+    payload: Vec<u8>,
+}
+
+impl TryFrom<WirePingRequest<'_>> for PingRequest {
+    type Error = url::ParseError;
+
+    fn try_from(wire: WirePingRequest<'_>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            url: wire.url.parse()?,
+            url_is_noise: wire.url_is_noise,
+            log: wire.log,
+            types: wire.types,
+            ip: wire.ip,
+            payload: String::from_utf8(wire.payload)
+                .ok()
+                .filter(|payload| !payload.is_empty()),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for PingRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        WirePingRequest::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Deserialize a Go `*tailcfg.PingRequest`: `null` is `None`, and so is a request that has no URL to
+/// answer to. Go decodes the URL as text, so a bad one does not fail the map response around it.
+pub(crate) fn deserialize_answerable<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PingRequest>, D::Error> {
+    let wire = Option::<WirePingRequest<'de>>::deserialize(deserializer)?;
+    Ok(wire.and_then(|wire| wire.try_into().ok()))
 }
 
 impl fmt::Debug for PingRequest {

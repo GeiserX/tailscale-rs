@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,10 +6,10 @@ use crate::derp_map::RegionId;
 
 /// Map of stringified DERP region IDs and address families to their average latency in
 /// milliseconds.
-pub type DerpLatencyMap<'a> = BTreeMap<&'a str, f64>;
+pub type DerpLatencyMap<'a> = BTreeMap<Cow<'a, str>, f64>;
 
 /// Indicates the type of physical link (layer 2) connecting a Tailscale node to the network.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkType<'a> {
     /// A wired connection, such as 802.3 Ethernet or 802.4 Token Bus.
@@ -19,13 +19,25 @@ pub enum LinkType<'a> {
     /// A wireless cellular data connection, such as 3G/4G/5G or the fabled EDGE.
     Mobile,
     /// A network link type that doesn't fall under the other categories.
-    #[serde(untagged, borrow)]
-    Other(&'a str),
+    #[serde(untagged)]
+    Other(Cow<'a, str>),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for LinkType<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = crate::util::text(deserializer)?;
+        Ok(match &*text {
+            "wired" => Self::Wired,
+            "wifi" => Self::Wifi,
+            "mobile" => Self::Mobile,
+            _ => Self::Other(text),
+        })
+    }
 }
 
 /// Information about a Tailscale node's host networking state.
 #[serde_with::apply(
-    &str => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")] #[serde(skip_serializing_if = "str::is_empty")],
     Option => #[serde(skip_serializing_if = "Option::is_none")],
      _ => #[serde(default)],
 )]
@@ -99,7 +111,11 @@ pub struct NetInfo<'a> {
     /// also gets uploaded to the control plane.
     ///
     /// Wire key `DERPLatency` (Go's `DERP` acronym), not the `PascalCase` default `DerpLatency`.
-    #[serde(rename = "DERPLatency")]
+    #[serde(
+        rename = "DERPLatency",
+        borrow,
+        deserialize_with = "crate::util::text_map_option"
+    )]
     pub derp_latency: Option<DerpLatencyMap<'a>>,
     /// Encodes both which firewall mode was selected and why, to help debug iptables-vs-nftables
     /// issues. The string is of the form "{nft,ift}-REASON", like "nft-forced" or "ipt-default".
@@ -107,7 +123,7 @@ pub struct NetInfo<'a> {
     /// As of 2023-08-19, this field is Linux-specific. Empty means either this Tailscale node is
     /// not running on Linux, or indicates a configuration in which the host firewall rules are
     /// not managed by Tailscale.
-    pub firewall_mode: &'a str,
+    pub firewall_mode: Cow<'a, str>,
 }
 
 #[cfg(test)]

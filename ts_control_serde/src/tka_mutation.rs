@@ -55,14 +55,15 @@ pub struct TkaInitBeginRequest {
 
 /// One entry in [`TkaInitBeginResponse::need_signatures`] (Go `tailcfg.TKASignInfo`): a node control
 /// needs a fresh network-lock signature for before the lock can be finalized.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct TkaSignInfo {
     /// The node's stable id (Go `NodeID`, an `int64`) — a plain JSON number here (it is a field, not
     /// a map key).
-    #[serde(rename = "NodeID")]
+    #[serde(rename = "NodeID", deserialize_with = "crate::util::null_to_default")]
     pub node_id: i64,
     /// The node's public key (`nodekey:`+hex).
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub node_public: NodePublicKey,
     /// The node's rotation public key — raw ed25519 public-key bytes (Go `[]byte`), base64 on the
     /// wire. Empty/absent when the node has none.
@@ -76,7 +77,7 @@ pub struct TkaSignInfo {
 #[serde(rename_all = "PascalCase")]
 pub struct TkaInitBeginResponse {
     /// The nodes needing signatures. Empty when none are required.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::util::without_nulls")]
     pub need_signatures: Vec<TkaSignInfo>,
 }
 
@@ -196,22 +197,7 @@ mod marshaled_bytes_vec {
         seq.end()
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw: Option<Vec<String>> = Option::deserialize(deserializer)?;
-        let Some(raw) = raw else {
-            return Ok(Vec::new());
-        };
-        raw.into_iter()
-            .map(|s| {
-                STANDARD
-                    .decode(s.as_bytes())
-                    .map_err(|e| serde::de::Error::custom(e.to_string()))
-            })
-            .collect()
-    }
+    pub(super) use crate::util::byte_strings as deserialize;
 }
 
 /// Serde for Go `map[NodeID]tkatype.MarshaledSignature`: a JSON object whose keys are the decimal
@@ -267,21 +253,7 @@ mod marshaled_bytes {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s: Option<String> = Option::deserialize(deserializer)?;
-        let Some(s) = s else {
-            return Ok(Vec::new());
-        };
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
-        STANDARD
-            .decode(s.as_bytes())
-            .map_err(|e| serde::de::Error::custom(e.to_string()))
-    }
+    pub(super) use crate::hwattest::go_bytes::deserialize;
 }
 
 #[cfg(test)]

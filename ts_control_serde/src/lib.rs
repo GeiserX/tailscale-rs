@@ -13,6 +13,8 @@ mod derp_map;
 mod dial_plan;
 mod dns;
 mod env_type;
+#[cfg(test)]
+mod go_values_tests;
 mod host_info;
 mod hwattest;
 mod id_token;

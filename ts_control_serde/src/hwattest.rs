@@ -235,13 +235,30 @@ pub(crate) mod go_time {
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<DateTime<Utc>>, D::Error> {
-        let Some(text) = Option::<alloc::borrow::Cow<'de, str>>::deserialize(deserializer)? else {
+        deserialize_pointer(deserializer).map(|time| time.filter(|t| !is_go_zero(t)))
+    }
+
+    /// [`deserialize`] for a Go `*time.Time`, which tells no time (`null`, an absent field: `None`)
+    /// from Go's zero time. An SSH rule without an expiry never expires, and one that expires at
+    /// the zero time has expired.
+    pub(crate) fn deserialize_pointer<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DateTime<Utc>>, D::Error> {
+        let Some(text) = Option::<ts_packetfilter_serde::CowStr<'de>>::deserialize(deserializer)?
+        else {
             return Ok(None);
         };
         let time = parse_rfc3339(&text).ok_or_else(|| {
-            D::Error::custom(format_args!("parsing time {text:?} as RFC 3339 failed"))
+            D::Error::custom(format_args!("parsing time {:?} as RFC 3339 failed", &*text))
         })?;
-        Ok(Some(time).filter(|t| !is_go_zero(t)))
+        Ok(Some(time))
+    }
+
+    /// [`deserialize`] for a Go `time.Time` that is always there: `null` is the default.
+    pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DateTime<Utc>, D::Error> {
+        deserialize_pointer(deserializer).map(Option::unwrap_or_default)
     }
 
     /// Whether the field is omitted: `None`, or Go's zero time (Go `omitzero`).

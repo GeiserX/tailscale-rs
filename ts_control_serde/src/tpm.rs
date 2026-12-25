@@ -1,3 +1,5 @@
+use alloc::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// Contains information about a TPM 2.0 device present on a Tailscale node. All fields are read
@@ -11,6 +13,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// See: Part 2, Section 6.13 of the
 /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
+#[serde_with::apply(
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    _ => #[serde(skip_serializing_if = "crate::util::is_default")],
+    i64 => #[serde(deserialize_with = "crate::util::null_to_default")],
+    u64 => #[serde(deserialize_with = "crate::util::null_to_default")],
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TpmInfo<'a> {
@@ -18,21 +26,18 @@ pub struct TpmInfo<'a> {
     /// Microsoft. Read from the TPM device's `TPM_PT_MANUFACTURER` property tag.
     ///
     /// Go's `tailcfg.TPMInfo.Manufacturer` is a `string`, marshaled as a bare JSON string (e.g.
-    /// `"MSFT"`), so this is a borrowed `&str` to match the wire form — not a JSON array of
-    /// characters.
+    /// `"MSFT"`), so this is text to match the wire form — not a JSON array of characters.
     ///
     /// See: Section 4.1 of the
     /// [TPM Vendor ID registry](https://trustedcomputinggroup.org/resource/vendor-id-registry/).
-    #[serde(borrow, skip_serializing_if = "crate::util::is_default")]
-    pub manufacturer: &'a str,
+    pub manufacturer: Cow<'a, str>,
     /// A free-form vendor ID string, up to 16 characters. Read from the four
     /// `TPM_PT_VENDOR_STRING_{1-4}` property tags on the TPM device; each property tag contains
     /// 4 of the 16 possible characters.
     ///
     /// See: Part 2, Section 6.13 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
-    #[serde(borrow, skip_serializing_if = "crate::util::is_default")]
-    pub vendor: &'a str,
+    pub vendor: Cow<'a, str>,
     /// A vendor-defined TPM model number. Read from the TPM device's `TPM_PT_VENDOR_TPM_TYPE`
     /// property tag.
     ///
@@ -41,7 +46,6 @@ pub struct TpmInfo<'a> {
     ///
     /// See: Part 2, Section 6.13 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
-    #[serde(skip_serializing_if = "crate::util::is_default")]
     pub model: i64,
     /// A vendor-defined version number for the TPM firmware. Read from the two
     /// `TPM_PT_FIRMWARE_VERSION_{1,2}` property tags on the TPM device.
@@ -55,7 +59,6 @@ pub struct TpmInfo<'a> {
     ///
     /// For info on this value and general data attestation, see Part 2, Section 10.12.12 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
-    #[serde(skip_serializing_if = "crate::util::is_default")]
     pub firmware_version: u64,
     /// The TPM 2.0 spec revision encoded as a single number. Before revision 184, TCG used the
     /// "01.83" format for revision 183; as of revision 184 and later, the revision is represented
@@ -68,12 +71,10 @@ pub struct TpmInfo<'a> {
     /// All revisions can be found at <https://trustedcomputinggroup.org/resource/tpm-library-specification/>.
     /// For a discussion of how `TPM_SPEC_VERSION` has changed, see: Part 2, Section 6.1 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
-    #[serde(skip_serializing_if = "crate::util::is_default")]
     pub spec_revision: i64,
     /// The TPM family indicator, a free-form string (e.g. `"2.0"`). Mirrors Go's
     /// `tailcfg.TPMInfo.FamilyIndicator` (`string`, `omitzero`).
-    #[serde(borrow, skip_serializing_if = "crate::util::is_default")]
-    pub family_indicator: &'a str,
+    pub family_indicator: Cow<'a, str>,
 }
 
 #[cfg(test)]
@@ -148,12 +149,12 @@ mod tests {
     #[test]
     fn round_trips_and_skips_zero_fields() {
         let tpm = TpmInfo {
-            manufacturer: "MSFT",
-            vendor: "vendor-id",
+            manufacturer: "MSFT".into(),
+            vendor: "vendor-id".into(),
             model: 5,
             firmware_version: 42,
             spec_revision: 184,
-            family_indicator: "",
+            family_indicator: "".into(),
         };
         let json = serde_json::to_value(&tpm).unwrap();
         assert_eq!(

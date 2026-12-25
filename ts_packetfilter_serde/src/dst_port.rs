@@ -18,71 +18,74 @@ pub struct DstPort {
     pub ports: RangeInclusive<u16>,
 }
 
-/// Deserialize a rule's `DstPorts`, skipping each entry whose `IP` does not parse.
+/// Go `tailcfg.NetPortRange` as it is on the wire.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct WireDstPort<'a> {
+    #[serde(rename = "IP", borrow, default)]
+    ip: crate::CowStr<'a>,
+    #[serde(default)]
+    bits: Option<i64>,
+    #[serde(with = "port_range", default = "port_range::zero")]
+    ports: RangeInclusive<u16>,
+}
+
+impl WireDstPort<'_> {
+    /// Whether the entry has the deprecated `Bits`, `0` included.
+    pub(crate) fn has_bits(&self) -> bool {
+        self.bits.is_some()
+    }
+}
+
+/// The entries of a rule's `DstPorts` whose `IP` parses.
 ///
 /// Go `MatchesFromFilterRules` (`wgengine/filter/tailcfg.go:75-97`) skips a `DstPorts` entry whose
 /// `IP` `parseIPSet` refuses, or that names a capability, and keeps the rest of the rule. A
 /// skipped entry only ever narrows the rule. A `null` list element or `null` `IP` is skipped too
 /// (Go `encoding/json` leaves a `null` `NetPortRange` struct element or `IP` string as `""`).
-/// Escaped `IP` strings are unescaped before parsing. A malformed `Ports` still fails the decode,
-/// as it does in Go. `None` when the list is absent or `null`, so [`FilterRule`][crate::FilterRule]
-/// can still tell a network rule from an application rule.
-pub(crate) fn deserialize_skipping_invalid<'de, D>(
-    deserializer: D,
-) -> Result<Option<alloc::vec::Vec<DstPort>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct RawDstPort<'a> {
-        #[serde(rename = "IP", borrow, default)]
-        ip: Option<crate::CowStr<'a>>,
-        #[serde(with = "port_range")]
-        ports: RangeInclusive<u16>,
-    }
-
-    use serde::Deserialize as _;
-
-    let Some(entries) =
-        Option::<alloc::vec::Vec<Option<RawDstPort<'de>>>>::deserialize(deserializer)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(
-        entries
-            .into_iter()
-            .filter_map(|entry| {
-                let Some(RawDstPort { ip, ports }) = entry else {
+pub(crate) fn skip_invalid(
+    entries: alloc::vec::Vec<Option<WireDstPort<'_>>>,
+) -> alloc::vec::Vec<DstPort> {
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let Some(WireDstPort { ip, ports, .. }) = entry else {
+                tracing::warn!(
+                    entry = "null",
+                    "packet filter: skipping a null DstPorts entry"
+                );
+                return None;
+            };
+            match IpRange::try_from(&*ip) {
+                Ok(ip) => Some(DstPort { ip, ports }),
+                Err(_) => {
                     tracing::warn!(
-                        entry = "null",
-                        "packet filter: skipping a null DstPorts entry"
+                        entry = &*ip,
+                        "packet filter: skipping a DstPorts entry whose IP does not parse"
                     );
-                    return None;
-                };
-                match ip.as_deref().and_then(|s| IpRange::try_from(s).ok()) {
-                    Some(ip) => Some(DstPort { ip, ports }),
-                    None => {
-                        tracing::warn!(
-                            entry = ip.as_deref().unwrap_or("null"),
-                            "packet filter: skipping a DstPorts entry whose IP does not parse"
-                        );
-                        None
-                    }
+                    None
                 }
-            })
-            .collect(),
-    ))
+            }
+        })
+        .collect()
 }
 
-/// [`deserialize_skipping_invalid`] for a required list; `null` is empty.
+/// Deserialize the `DstPorts` of a [`NetworkRule`](crate::NetworkRule), with [`skip_invalid`].
+/// `null` is the empty list, and an entry with `Bits`, which this type cannot tell, is an error.
 pub(crate) fn deserialize_list_skipping_invalid<'de, D>(
     deserializer: D,
 ) -> Result<alloc::vec::Vec<DstPort>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_skipping_invalid(deserializer).map(Option::unwrap_or_default)
+    use serde::{Deserialize as _, de::Error as _};
+
+    let entries = Option::<alloc::vec::Vec<Option<WireDstPort<'de>>>>::deserialize(deserializer)?
+        .unwrap_or_default();
+    if entries.iter().flatten().any(WireDstPort::has_bits) {
+        return Err(D::Error::custom("DstPorts entry with Bits"));
+    }
+    Ok(skip_invalid(entries))
 }
 
 mod port_range {
@@ -90,11 +93,18 @@ mod port_range {
 
     use super::*;
 
-    #[derive(serde::Serialize, serde::Deserialize)]
-    #[serde(rename_all = "PascalCase")]
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "PascalCase", default)]
     struct PortRange {
+        #[serde(deserialize_with = "crate::null_to_default")]
         first: u16,
+        #[serde(deserialize_with = "crate::null_to_default")]
         last: u16,
+    }
+
+    /// Go's zero `PortRange`, which an absent or `null` member is.
+    pub fn zero() -> RangeInclusive<u16> {
+        0..=0
     }
 
     #[inline]
@@ -114,6 +124,7 @@ mod port_range {
     where
         D: Deserializer<'de>,
     {
-        PortRange::deserialize(de).map(|r| r.first..=r.last)
+        let r = Option::<PortRange>::deserialize(de)?.unwrap_or_default();
+        Ok(r.first..=r.last)
     }
 }
