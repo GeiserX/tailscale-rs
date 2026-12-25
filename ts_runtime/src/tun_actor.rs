@@ -2994,6 +2994,18 @@ impl TunActor {
         });
         self.env.tun_iface.send_replace(tun_identity);
 
+        #[cfg(target_os = "linux")]
+        {
+            let actor = ctx.actor_ref().downgrade();
+            self.joinset
+                .spawn(crate::netmon::restore_deleted_rules(async move || {
+                    let Some(actor) = actor.upgrade() else {
+                        return false;
+                    };
+                    actor.tell(RulesDeleted).await.is_ok()
+                }));
+        }
+
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
         let dns_view_rx = self.dns_view.subscribe();
@@ -3075,6 +3087,28 @@ impl Message<crate::MajorLinkChange> for TunActor {
             if let Some(guard) = self.host_guard.as_mut() {
                 self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
             }
+        }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// Another program deleted policy rules of this device: put back what is missing (Go v1.106.8
+/// `wgengine/router/osrouter/router_linux.go:334-373`).
+#[cfg(target_os = "linux")]
+struct RulesDeleted;
+
+#[cfg(target_os = "linux")]
+impl Message<RulesDeleted> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: RulesDeleted, ctx: &mut Context<Self, Self::Reply>) {
+        let Some(guard) = self.host_guard.as_mut() else {
+            return;
+        };
+        guard.host.restore_exit_routes();
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+            log_resteer_failure(&e);
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }

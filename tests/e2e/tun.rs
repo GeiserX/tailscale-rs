@@ -282,6 +282,22 @@ async fn root_a_tun_device_routes_ipv6_only_where_the_kernel_has_it() {
         prints(route, "lan0").await;
     }
 
+    // systemd-networkd deletes the rules of others when it restarts. The node puts them back.
+    let rules = || sh("ip -4 rule") + &sh("ip -6 rule");
+    let complete = rules();
+    for family in ["-4", "-6"] {
+        for pref in [5210, 5230, 5250, 5270] {
+            sh(&format!("ip {family} rule del pref {pref}"));
+        }
+    }
+    assert_ne!(rules(), complete);
+    within("the deleted rules to come back", async {
+        while rules() != complete {
+            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
     // Only one node can own the policy routing of a network namespace. The second one stops
     // when it cannot set its routes. It leaves the first one alone and leaves nothing behind.
     let second = Config {

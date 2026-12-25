@@ -369,9 +369,9 @@ pub trait HostNet: Send + Sync {
         false
     }
 
-    /// Another program can have deleted routes of an exit node. Make sure that the next
-    /// [`apply_routes`](Self::apply_routes) does not take them for installed, but puts them back or
-    /// fails. Nothing to do where it always compares with the real route table (Windows).
+    /// Another program can have deleted routes of an exit node or, on Linux, policy rules. Make sure
+    /// that the next [`apply_routes`](Self::apply_routes) does not take them for installed, but puts
+    /// them back or fails. Nothing to do where it always compares with the real route table (Windows).
     fn restore_exit_routes(&mut self) {}
 }
 
