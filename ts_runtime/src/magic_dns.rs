@@ -239,8 +239,8 @@ pub(crate) struct DnsView {
     pub(crate) accept_routes: bool,
     /// Whether queries over the overlay may use IPv6 (from [`Env::enable_ipv6`], default `false`).
     /// Without it no query goes there to an IPv6 upstream, except in TUN mode to one in the tailnet
-    /// or behind a subnet route. Set once from the runtime `Env` when the actor starts; never changes
-    /// for the life of the runtime.
+    /// or behind a subnet route. A server on the local network is not asked over the overlay. Set once
+    /// from the runtime `Env` when the actor starts; never changes for the life of the runtime.
     pub(crate) enable_ipv6: bool,
     /// Whether this host uses IPv6 inside the tailnet (from [`Env::tailnet_ipv6`]). Without it, an
     /// AAAA query for a tailnet name gets no address (NODATA), because the host could not use one.
@@ -261,6 +261,9 @@ pub(crate) struct DnsView {
     pub(crate) dial_routes: Option<Arc<[crate::dns_forward_encrypted::DialRoute]>>,
     /// The open connections to DNS-over-HTTPS servers. All views of one actor share them.
     pub(crate) doh_connections: crate::dns_forward_encrypted::Connections,
+    /// The subnets of this host's interfaces, in place of the real ones.
+    #[cfg(test)]
+    pub(crate) attached_subnets: Option<Vec<ipnet::IpNet>>,
 }
 
 impl DnsView {

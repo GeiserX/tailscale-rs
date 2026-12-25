@@ -149,7 +149,9 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
 - **DNS.** MagicDNS gives an IPv6 address for a node that also has an IPv4 address only when the
   tailnet sets the `magicdns-aaaa` attribute. DNS servers with an IPv6 address in the tailnet
   or behind a subnet router are used without `enable_ipv6`. Only a public IPv6 DNS server behind an exit node needs it. In netstack mode every
-  IPv6 DNS server needs it, except public ones that are asked over HTTPS.
+  IPv6 DNS server needs it, except public ones that are asked over HTTPS. In TUN mode an IPv6 DNS
+  server on the local network is asked directly while an exit node is in use and LAN access is on. In
+  netstack mode that is so only if the exit node does not carry IPv6.
 
 ### Carrying IPv6 for other nodes
 

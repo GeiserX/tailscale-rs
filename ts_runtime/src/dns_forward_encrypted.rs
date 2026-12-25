@@ -760,6 +760,10 @@ fn overlay_carries(view: &DnsView, ip: IpAddr) -> bool {
 /// How this node reaches `ip` now, `None` if it must not or cannot. Not for `http://`, which only the
 /// overlay may carry.
 pub(crate) fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
+    #[cfg(test)]
+    if let Some(subnets) = view.and_then(|view| view.attached_subnets.clone()) {
+        return select_dial_transport_with(view, ip, || subnets.clone());
+    }
     select_dial_transport_with(view, ip, attached_subnets)
 }
 
@@ -1001,7 +1005,11 @@ pub(crate) fn plan_scheduled_upstreams(
                     }
                     *count += 1;
                 }
-                let udp_usable = view.is_none_or(|v| overlay_carries(v, addr.ip()));
+                // An IPv6 server on the local network does not need the overlay.
+                let udp_usable = view.is_none_or(|v| {
+                    overlay_carries(v, addr.ip())
+                        || udp_transport(v, addr.ip()) == DialTransport::Host
+                });
                 if udp_usable {
                     if addr.is_ipv4() {
                         fallback_udp.push(*addr);
@@ -2256,6 +2264,77 @@ mod tests {
                 .iter()
                 .all(|s| matches!(s.target, UpstreamTarget::Encrypted(_)))
         );
+    }
+
+    /// An IPv6 server on the local network needs neither `enable_ipv6` nor the overlay: with an exit
+    /// node and LAN access on, the host asks it. No other server is asked past the exit node, and this
+    /// one no longer once LAN access goes off, not even by a query that was planned before.
+    #[tokio::test]
+    async fn an_ipv6_server_on_the_lan_is_asked_past_an_exit_node() {
+        use netstack::HasChannel as _;
+
+        let server = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let lan = server.local_addr().unwrap();
+        let elsewhere = "[2001:db8::53]:53".parse().unwrap();
+        let exit = peer(4, "exit", "100.64.0.40", &["0.0.0.0/0", "::/0"], false);
+        let mut peers = crate::peer_tracker::PeerDb::default();
+        peers.upsert(&exit);
+        let (allow, lan_access) = watch::channel(true);
+        let mut view = DnsView {
+            accept_dns: true,
+            peers: Some(Arc::new(peers)),
+            exit_node_id: Some(exit.stable_id.clone()),
+            exit_selector: some_exit_node(),
+            live_exit_node_allow_lan_access: Some(lan_access),
+            attached_subnets: Some(vec!["::/64".parse().unwrap()]),
+            ..DnsView::default()
+        };
+        view.cfg.resolvers = vec![
+            udp_resolver(&lan.to_string()),
+            udp_resolver(&SocketAddr::to_string(&elsewhere)),
+        ];
+        let planned = |view: &DnsView| -> Vec<SocketAddr> {
+            let (_, scheduled) = plan_question(view, &a_query());
+            let udp = |s: &ScheduledUpstream| match s.target {
+                UpstreamTarget::Udp(addr) => Some(addr),
+                UpstreamTarget::Encrypted(_) => None,
+            };
+            scheduled.iter().filter_map(udp).collect()
+        };
+        assert!(
+            planned(&view).is_empty(),
+            "without a TUN the exit node has every address"
+        );
+        view.tun = true;
+        assert_eq!(planned(&view), [lan]);
+
+        // Nobody runs this netstack, so only a host socket gets an answer.
+        let (stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = stack.command_channel().into();
+        let query = a_query();
+        let (_, scheduled) = plan_question(&view, &query);
+        let view = Arc::new(view);
+        let plan = LivePlan::new(view.clone(), watch::channel(view.clone()).1, query.clone());
+        let ask = || {
+            let client = ClientTransport::Udp;
+            forward_scheduled(&channel, &scheduled, &[], &query, Vec::new(), client, &plan)
+        };
+        let answer = async {
+            let mut buf = [0; 512];
+            let (len, from) = server.recv_from(&mut buf).await.unwrap();
+            // The same message as a response.
+            buf[2] |= 0x80;
+            server.send_to(&buf[..len], from).await.unwrap();
+        };
+        let ((response, from), ()) = tokio::join!(ask(), answer);
+        assert!(response_matches_query(&query, &response));
+        assert_eq!(from, [lan]);
+
+        allow.send_replace(false);
+        assert!(planned(&view).is_empty());
+        assert!(ask().await.0.is_empty());
+        let nothing = server.try_recv_from(&mut [0; 512]).unwrap_err();
+        assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
