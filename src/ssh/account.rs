@@ -1,6 +1,6 @@
-//! Local accounts: who a session runs as.
+//! Local accounts: who a session runs as, and how its process becomes that user.
 
-use std::{io, path::PathBuf};
+use std::{ffi::CString, io, path::PathBuf};
 
 use nix::unistd::{Gid, Uid, User};
 
@@ -9,6 +9,11 @@ const DEFAULT_SHELL: &str = "/bin/sh";
 
 /// The longest user name to look up (Go `checkGetentInput`, `util/osuser/user.go:145-167`).
 const MAX_NAME_LEN: usize = if cfg!(target_os = "linux") { 256 } else { 32 };
+
+/// The most groups `setgroups` takes on Apple targets. Go cuts the list there too
+/// (`ssh/tailssh/incubator.go:1432-1442`).
+#[cfg(target_vendor = "apple")]
+const APPLE_MAX_GROUPS: usize = 16;
 
 /// The resolved local-user facts needed to spawn and privilege-drop into a login shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +131,173 @@ pub(super) async fn may_run_as_itself(name: &str, known: Option<bool>) -> bool {
     may_map_to(&lookup(name).await, known)
 }
 
+/// The groups of a session: the primary group first, then the others, each once.
+///
+/// The first place matters. On macOS and on older FreeBSD, `setgroups` makes the first entry the
+/// effective group (Go `doDropPrivileges`, `ssh/tailssh/incubator.go:817-835`).
+fn primary_first(gid: Gid, groups: Vec<Gid>) -> Vec<Gid> {
+    let mut out = vec![gid];
+    for group in groups {
+        if !out.contains(&group) {
+            out.push(group);
+        }
+    }
+    out
+}
+
+/// The groups `user` is a member of, from the group database.
+#[cfg(not(target_vendor = "apple"))]
+fn group_list(user: &std::ffi::CStr, gid: Gid) -> io::Result<Vec<Gid>> {
+    Ok(nix::unistd::getgrouplist(user, gid)?)
+}
+
+/// The groups `user` is a member of, from the group database. `nix` leaves this call out on Apple
+/// targets.
+#[cfg(target_vendor = "apple")]
+fn group_list(user: &std::ffi::CStr, gid: Gid) -> io::Result<Vec<Gid>> {
+    use nix::libc::{c_int, getgrouplist, gid_t};
+
+    // Far more than an account has. It ends the search if the call fails for another reason.
+    const MAX: c_int = 1 << 16;
+    let mut capacity: c_int = 64;
+    while capacity <= MAX {
+        let mut groups = vec![0 as c_int; capacity as usize];
+        let mut len = capacity;
+        // SAFETY: `user` is a NUL-terminated string, `groups` has room for `len` entries, and all
+        // three pointers are valid for the call, which keeps none of them.
+        let found = unsafe {
+            getgrouplist(
+                user.as_ptr(),
+                gid.as_raw() as c_int,
+                groups.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if found >= 0 {
+            groups.truncate(usize::try_from(len).unwrap_or(0));
+            return Ok(groups
+                .into_iter()
+                .map(|group| Gid::from_raw(group as gid_t))
+                .collect());
+        }
+        // The only documented failure: there are more groups than room.
+        capacity *= 2;
+    }
+    Err(io::Error::other("ssh: the user's group list has no end"))
+}
+
+/// Replace the supplementary groups of this process. Async-signal-safe.
+#[cfg(not(target_vendor = "apple"))]
+fn set_groups(groups: &[Gid]) -> io::Result<()> {
+    Ok(nix::unistd::setgroups(groups)?)
+}
+
+/// Replace the supplementary groups of this process with the first [`APPLE_MAX_GROUPS`] of `groups`.
+/// Async-signal-safe. `nix` leaves this call out on Apple targets.
+#[cfg(target_vendor = "apple")]
+fn set_groups(groups: &[Gid]) -> io::Result<()> {
+    let mut raw = [0; APPLE_MAX_GROUPS];
+    let mut len = 0;
+    for (slot, group) in raw.iter_mut().zip(groups) {
+        *slot = group.as_raw();
+        len += 1;
+    }
+    // SAFETY: `raw` lives across the call and holds at least `len` group IDs.
+    let result = unsafe { nix::libc::setgroups(len, raw.as_ptr()) };
+    Ok(nix::errno::Errno::result(result).map(drop)?)
+}
+
+/// Whether this process already has exactly `groups` (Go `groupsMatchCurrent`,
+/// `ssh/tailssh/incubator.go:1452-1465`).
+fn has_groups(groups: &[Gid]) -> bool {
+    let limit = usize::MAX;
+    #[cfg(target_vendor = "apple")]
+    let limit = limit.min(APPLE_MAX_GROUPS);
+    let sorted = |mut ids: Vec<u32>| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let wanted = sorted(groups.iter().take(limit).map(|g| g.as_raw()).collect());
+    rustix::process::getgroups()
+        .is_ok_and(|now| sorted(now.iter().map(|g| g.as_raw()).collect()) == wanted)
+}
+
+/// One privilege-drop operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrivDropStep {
+    /// Replace the supplementary groups of the daemon with the user's.
+    SetGroups(Vec<Gid>),
+    /// Set the real/effective/saved group id.
+    SetGid(Gid),
+    /// Set the real/effective/saved user id. After it, nothing else can change.
+    SetUid(Uid),
+    /// Fail unless the process now runs as this user and group.
+    Verify(Uid, Gid),
+}
+
+impl PrivDropStep {
+    /// Runs in the child between fork and exec, so it must stay async-signal-safe: system calls
+    /// only, and no allocation.
+    fn apply(&self) -> io::Result<()> {
+        match self {
+            Self::SetGroups(groups) => set_groups(groups),
+            Self::SetGid(gid) => Ok(nix::unistd::setgid(*gid)?),
+            Self::SetUid(uid) => Ok(nix::unistd::setuid(*uid)?),
+            Self::Verify(uid, gid) => {
+                if nix::unistd::geteuid() == *uid && nix::unistd::getegid() == *gid {
+                    Ok(())
+                } else {
+                    Err(nix::errno::Errno::EPERM.into())
+                }
+            }
+        }
+    }
+}
+
+/// How a session's process becomes its user (Go `doDropPrivileges`,
+/// `ssh/tailssh/incubator.go:797-884`).
+///
+/// It is built before the fork, because the group database cannot be read safely after it, and
+/// applied in the child before the exec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PrivDrop(Vec<PrivDropStep>);
+
+impl PrivDrop {
+    /// The steps that make a process of this daemon run as `user`.
+    pub(super) fn to(user: &ResolvedUser) -> io::Result<Self> {
+        let name = CString::new(user.name.as_str())?;
+        let groups = primary_first(user.gid, group_list(&name, user.gid)?);
+        // Only root may set groups. A daemon that is not root can still run a session as itself, if
+        // there is nothing to change (Go `setGroups`, `ssh/tailssh/incubator.go:1444-1449`).
+        let keep = !nix::unistd::geteuid().is_root() && has_groups(&groups);
+        Ok(Self::plan(user.uid, user.gid, (!keep).then_some(groups)))
+    }
+
+    /// The order is what makes it safe: the groups and the gid need the privilege that `setuid`
+    /// gives up, so the uid goes last.
+    fn plan(uid: Uid, gid: Gid, groups: Option<Vec<Gid>>) -> Self {
+        let mut steps = Vec::with_capacity(4);
+        steps.extend(groups.map(PrivDropStep::SetGroups));
+        steps.push(PrivDropStep::SetGid(gid));
+        steps.push(PrivDropStep::SetUid(uid));
+        steps.push(PrivDropStep::Verify(uid, gid));
+        Self(steps)
+    }
+
+    /// Apply every step, and stop at the first that fails. Async-signal-safe.
+    pub(super) fn apply(&self) -> io::Result<()> {
+        self.0.iter().try_for_each(PrivDropStep::apply)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gids(raw: &[u32]) -> Vec<Gid> {
+        raw.iter().copied().map(Gid::from_raw).collect()
+    }
 
     fn user(name: &str, uid: u32) -> ResolvedUser {
         ResolvedUser {
@@ -138,6 +307,31 @@ mod tests {
             home: "/".into(),
             shell: DEFAULT_SHELL.into(),
         }
+    }
+
+    /// Start `program` with `drop` applied in the child, and return what it prints.
+    fn run_as(drop: &PrivDrop, program: &str, args: &[&str]) -> io::Result<String> {
+        use std::os::unix::process::CommandExt as _;
+
+        let drop = drop.clone();
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        // SAFETY: `PrivDrop::apply` is async-signal-safe.
+        unsafe { command.pre_exec(move || drop.apply()) };
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// The group IDs that `id -G` prints, sorted.
+    fn printed_groups(printed: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = printed
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     #[test]
@@ -203,5 +397,143 @@ mod tests {
         let mut me = User::from_uid(Uid::current()).unwrap().unwrap();
         me.shell = PathBuf::new();
         assert_eq!(ResolvedUser::from(me).shell, PathBuf::from(DEFAULT_SHELL));
+    }
+
+    #[test]
+    fn the_primary_group_comes_first_and_once() {
+        let gid = Gid::from_raw(20);
+        assert_eq!(primary_first(gid, vec![]), gids(&[20]));
+        assert_eq!(
+            primary_first(gid, gids(&[12, 20, 61, 12])),
+            gids(&[20, 12, 61])
+        );
+    }
+
+    /// The daemon's groups go first and the uid last, on every platform, and the result is checked.
+    #[test]
+    fn the_steps_are_groups_then_gid_then_uid_then_the_check() {
+        let me = ResolvedUser::from(User::from_uid(Uid::current()).unwrap().unwrap());
+        let groups = gids(&[me.gid.as_raw(), 12]);
+        let PrivDrop(steps) = PrivDrop::plan(me.uid, me.gid, Some(groups.clone()));
+        assert_eq!(
+            steps,
+            [
+                PrivDropStep::SetGroups(groups),
+                PrivDropStep::SetGid(me.gid),
+                PrivDropStep::SetUid(me.uid),
+                PrivDropStep::Verify(me.uid, me.gid),
+            ]
+        );
+    }
+
+    /// For any other user than the one it runs as, the daemon replaces its groups. The step is left
+    /// out only for a daemon that is not root and has exactly these groups already.
+    #[test]
+    fn the_groups_are_set_unless_nothing_would_change() {
+        let root = ResolvedUser::from(User::from_name("root").unwrap().unwrap());
+        let PrivDrop(steps) = PrivDrop::to(&root).unwrap();
+        let PrivDropStep::SetGroups(groups) = &steps[0] else {
+            panic!("no groups step: {steps:?}");
+        };
+        assert_eq!(groups[0], root.gid);
+
+        let now: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_raw())
+            .collect();
+        assert!(has_groups(&gids(&now)));
+        assert!(!has_groups(&gids(
+            &[now.clone(), vec![54321]].concat()[1..]
+        )));
+    }
+
+    /// Each step that fails keeps the program from running. Without root, every change fails.
+    #[test]
+    fn a_step_that_fails_stops_the_program() {
+        let (uid, gid) = (Uid::effective(), Gid::effective());
+        assert!(run_as(&PrivDrop(vec![PrivDropStep::Verify(uid, gid)]), "id", &[]).is_ok());
+
+        let (other_uid, other_gid) = (
+            Uid::from_raw(uid.as_raw() + 1),
+            Gid::from_raw(gid.as_raw() + 1),
+        );
+        let mut failing = vec![
+            PrivDropStep::Verify(other_uid, gid),
+            PrivDropStep::Verify(uid, other_gid),
+        ];
+        if !uid.is_root() {
+            failing.extend([
+                PrivDropStep::SetGroups(gids(&[54321])),
+                PrivDropStep::SetGid(other_gid),
+                PrivDropStep::SetUid(other_uid),
+            ]);
+        }
+        for step in failing {
+            // The steps after it would succeed.
+            let plan = PrivDrop(vec![step.clone(), PrivDropStep::Verify(uid, gid)]);
+            let error = run_as(&plan, "id", &[]).expect_err("it must not run");
+            assert_eq!(
+                error.raw_os_error(),
+                Some(nix::libc::EPERM),
+                "{step:?}: {error}"
+            );
+        }
+    }
+
+    /// The groups found in the database are those that `id` finds.
+    #[test]
+    fn the_group_list_is_the_users_own() {
+        let me = User::from_uid(Uid::current()).unwrap().unwrap();
+        let name = CString::new(me.name.clone()).unwrap();
+        let mut found: Vec<u32> = group_list(&name, me.gid)
+            .unwrap()
+            .iter()
+            .map(|g| g.as_raw())
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        let id = std::process::Command::new("id")
+            .args(["-G", &me.name])
+            .output()
+            .unwrap();
+        assert_eq!(
+            found,
+            printed_groups(&String::from_utf8(id.stdout).unwrap())
+        );
+    }
+
+    /// A session of another user has that user's groups and none of root's. Run it as root, and name
+    /// the user: `sudo env TS_RS_TEST_SSH_USER=<user> <test binary> --ignored root_drops_its_groups`.
+    #[test]
+    #[ignore = "needs root, and TS_RS_TEST_SSH_USER with the name of another user"]
+    fn root_drops_its_groups() {
+        assert!(Uid::effective().is_root(), "run this test as root");
+        let name = std::env::var("TS_RS_TEST_SSH_USER").expect("TS_RS_TEST_SSH_USER");
+        let user = lookup_blocking(&name).unwrap().expect("the user exists");
+        assert!(!user.is_root(), "name a user that is not root");
+
+        let drop = PrivDrop::to(&user).unwrap();
+        let PrivDropStep::SetGroups(groups) = &drop.0[0] else {
+            panic!("no groups step: {drop:?}");
+        };
+        let mut wanted: Vec<u32> = groups.iter().map(|g| g.as_raw()).collect();
+        #[cfg(target_vendor = "apple")]
+        wanted.truncate(APPLE_MAX_GROUPS);
+        wanted.sort_unstable();
+        assert_eq!(
+            printed_groups(&run_as(&drop, "id", &["-G"]).unwrap()),
+            wanted
+        );
+        for (flag, id) in [("-u", user.uid.as_raw()), ("-g", user.gid.as_raw())] {
+            let printed = run_as(&drop, "id", &[flag]).unwrap();
+            assert_eq!(printed.trim(), id.to_string(), "id {flag}");
+        }
+        // Neither can come back.
+        let back = run_as(&drop, "sh", &["-c", "id -ru; id -rg"]).unwrap();
+        assert_eq!(
+            back.split_whitespace().collect::<Vec<_>>(),
+            [user.uid.to_string(), user.gid.to_string()]
+        );
     }
 }

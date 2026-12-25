@@ -1871,6 +1871,7 @@ dependencies = [
  "ratatui",
  "rcgen",
  "russh",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",
