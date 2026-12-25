@@ -26,8 +26,8 @@
 //!   storm.
 //! - **Rate limits**: when the CA refuses an order with [`CertError::RateLimited`], the domain is left
 //!   alone until the time that the CA named is over ([`INITIAL_RETRY_BACKOFF`] if it named none).
-//!   Callers get the same error with the time that is left, and the background loop waits too. Go has
-//!   no such memory: there, each caller asks the CA again.
+//!   Callers that need a new certificate get the same error with the time that is left, and the
+//!   background loop waits too. Go has no such memory: there, each caller asks the CA again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -637,8 +637,9 @@ impl CertCache {
     /// - When `min_validity` is non-zero and remaining validity is less than `min_validity`, or
     ///   when no valid unexpired certificate is cached, renews synchronously under the per-domain
     ///   lock (`feature/acme/cert.go:154-168`, `:347-363`).
-    /// - After the CA refused `domain` because of a rate limit, returns [`CertError::RateLimited`]
-    ///   with the time that is left, and does not call `issuer` until it is over.
+    /// - After the CA refused `domain` because of a rate limit, does not call `issuer` until it is
+    ///   over. A call that needs a new certificate returns [`CertError::RateLimited`] with the time
+    ///   that is left. A cached certificate that is good enough for the call is still returned.
     pub async fn get_or_issue(
         &self,
         domain: &str,
