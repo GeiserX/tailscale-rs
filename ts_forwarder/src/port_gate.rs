@@ -258,11 +258,13 @@ impl PortGate {
         let total = held.len();
         let mut refused = 0;
         for Held { packet, released } in held {
-            let sent = if inner.batch_ingress {
-                inner.ingress.try_send_deferred(&packet)
-            } else {
-                inner.ingress.try_send(&packet)
-            };
+            // A stack that has stopped takes no packet, although sending to it succeeds.
+            let sent = !inner.ingress.is_closed()
+                && if inner.batch_ingress {
+                    inner.ingress.try_send_deferred(&packet)
+                } else {
+                    inner.ingress.try_send(&packet)
+                };
             if !sent {
                 refused += 1;
             } else if let Some(released) = released {
@@ -545,6 +547,24 @@ mod tests {
         let data = tcp(443, false, true);
         assert_eq!(g.ingress(&data), Admit::Passed);
         assert_eq!(drain(&mut ns), vec![data]);
+    }
+
+    /// Whoever waits for a held packet must hear that it is lost if the stack stops first.
+    #[test]
+    fn a_held_packet_is_not_released_to_a_stopped_stack() {
+        for stopped in [false, true] {
+            let (g, mut reqs, ns) = gate(16);
+            let (released, mut told) = oneshot::channel();
+            assert_eq!(
+                g.ingress_tracked(&tcp(443, true, false), released),
+                Admit::Held
+            );
+            let port = reqs.0.try_recv().unwrap();
+            let ns = (!stopped).then_some(ns);
+            assert_eq!(g.mark_open(port), usize::from(stopped));
+            assert_eq!(told.try_recv().is_ok(), !stopped);
+            drop(ns);
+        }
     }
 
     #[test]
