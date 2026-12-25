@@ -493,6 +493,10 @@ pub struct Env {
     /// peers with traffic, as Go magicsock does.
     pub peer_activity: crate::dataplane::PeerActivity,
 
+    /// The MTU of the overlay interface, which limits the padding of the tunnel's packets. It is fixed
+    /// for the life of the runtime.
+    pub(crate) overlay_mtu: usize,
+
     /// The WireGuard session state of each peer, held by one worker. The dataplane actor reports to
     /// it; the IPN bus has it send the states to the watchers that ask.
     pub(crate) peer_states: crate::peer_state::PeerStates,
@@ -812,6 +816,7 @@ impl Env {
             datapath_activity: crate::dataplane::DatapathActivity::new(),
             // No traffic with any peer yet.
             peer_activity: crate::dataplane::PeerActivity::default(),
+            overlay_mtu: crate::DEFAULT_OVERLAY_MTU.into(),
             peer_states: crate::peer_state::PeerStates::spawn(),
             peerapi_only_sources: Default::default(),
             send_path_changed: Arc::default(),

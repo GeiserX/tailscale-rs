@@ -580,6 +580,8 @@ impl Runtime {
             config.tcp_receive_buffer_size,
             configured_mtu,
         );
+        // Go passes the MTU of its TUN device, real or not, to wireguard-go.
+        env.overlay_mtu = netstack_config.mtu;
 
         let dataplane = DataplaneActor::spawn(env.clone());
         security.watch(&dataplane);
@@ -4541,6 +4543,33 @@ mod tests {
             &ts_control::TransportMode::Netstack,
             false
         ));
+    }
+
+    /// The tunnel pads no packet past the MTU of the overlay interface: the configured one in TUN mode,
+    /// and else the default, as the netstack uses.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn the_tunnel_gets_the_mtu_of_the_overlay_interface() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: Some(1420),
+        });
+        for (transport_mode, want) in [(tun, 1420), (ts_control::TransportMode::Netstack, 1280)] {
+            let config = ts_control::Config {
+                server_url: "http://127.0.0.1:0".parse().unwrap(),
+                disable_port_mapper: true,
+                transport_mode,
+                ..Default::default()
+            };
+            let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+                .await
+                .unwrap();
+            let mtu = runtime.dataplane.ask(dataplane::test_support::TunnelMtu);
+            assert_eq!(mtu.await.unwrap(), want);
+            runtime
+                .graceful_shutdown(Some(Duration::from_secs(5)))
+                .await;
+        }
     }
 
     /// Without that the kernel would get what a peer outside tailnet lock sends to the peerAPI.

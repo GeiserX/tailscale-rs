@@ -392,7 +392,7 @@ impl Peer {
                 staged
             };
             tracing::trace!("enqueueing packets to peer");
-            current.send.encrypt(&mut packets);
+            current.send.encrypt(&mut packets, endpoint.mtu);
             // Outgoing authenticated traffic resets the persistent-keepalive timer: we only need to
             // emit a persistent keepalive once the tunnel has gone silent for a full interval. It
             // also arms the "stopped hearing back" timer (Go `timersDataSent`): if no authenticated
@@ -437,7 +437,7 @@ impl Peer {
             Some(current) => {
                 let mut packets = self.staged.take(&mut endpoint.staged_bytes);
                 let data_sent = packets.iter().any(|packet| !packet.as_ref().is_empty());
-                current.send.encrypt(&mut packets);
+                current.send.encrypt(&mut packets, endpoint.mtu);
                 self.cancel_keepalive();
                 self.queue(out, &mut packets);
                 data_sent
@@ -452,10 +452,10 @@ impl Peer {
     }
 
     /// Encrypt an empty keepalive on `current`, if it may send.
-    fn encrypt_keepalive(&self) -> Option<PacketMut> {
+    fn encrypt_keepalive(&self, endpoint: &EndpointState) -> Option<PacketMut> {
         let current = self.keypairs.sendable(Instant::now())?;
         let mut packet = vec![PacketMut::new(0)];
-        current.send.encrypt(&mut packet);
+        current.send.encrypt(&mut packet, endpoint.mtu);
         packet.pop()
     }
 
@@ -504,7 +504,7 @@ impl Peer {
             return false;
         };
         let mut packet = vec![PacketMut::from(msg)];
-        current.send.encrypt(&mut packet);
+        current.send.encrypt(&mut packet, endpoint.mtu);
         let Some(packet) = packet.pop() else {
             return false;
         };
@@ -922,7 +922,7 @@ impl Peer {
     /// Returns true for an immediate transport send. Otherwise stage one empty packet
     /// behind a handshake, unless data is already waiting for the new key.
     fn keepalive(&mut self, endpoint: &mut EndpointState, out: &mut EventResult) -> bool {
-        if let Some(packet) = self.encrypt_keepalive() {
+        if let Some(packet) = self.encrypt_keepalive(endpoint) {
             self.arm_persistent_keepalive(&mut endpoint.scheduler);
             self.queue_one(out, packet);
             return true;
@@ -1093,6 +1093,8 @@ struct EndpointState {
     ids: IdMap,
     /// The memory all staged packets use ([`MAX_STAGED_BYTES`]).
     staged_bytes: usize,
+    /// See [`Endpoint::set_mtu`].
+    mtu: usize,
     timestamps: TAI64NClock,
     scheduler: Scheduler<Event>,
     /// Hears each change of a peer's session state, if set.
@@ -1108,12 +1110,26 @@ impl Endpoint {
                 load: Default::default(),
                 ids: Default::default(),
                 staged_bytes: 0,
+                mtu: 0,
                 timestamps: Default::default(),
                 scheduler: Default::default(),
                 session_state_hook: None,
             },
             peers: HashMap::new(),
         }
+    }
+
+    /// Set the MTU of the interface that the packets for [`Endpoint::send`] come from.
+    ///
+    /// Each packet is padded to a multiple of 16 bytes to hide its length, but not past this MTU, as
+    /// in wireguard-go. A new endpoint has no limit, which 0 also stands for.
+    pub fn set_mtu(&mut self, mtu: usize) {
+        self.state.mtu = mtu;
+    }
+
+    /// The MTU from [`Endpoint::set_mtu`], or 0.
+    pub fn mtu(&self) -> usize {
+        self.state.mtu
     }
 
     /// Insert a peer if it doesn't exist, otherwise update the peer with the given `id`
@@ -2018,6 +2034,28 @@ mod tests {
             seen.len() > 1,
             "the delay must actually be jittered, not a constant"
         );
+    }
+
+    /// A full packet at an MTU that is not a multiple of 16 gets no padding, whether it waited for the
+    /// handshake or not, so the datagram is no larger than a full one. Smaller packets are padded.
+    #[test]
+    fn padding_never_exceeds_the_interface_mtu() {
+        const MTU: usize = 1420;
+        let (a_static, b_static) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (a_peer, b_peer) = (PeerId(1), PeerId(2));
+        let (mut a_ep, mut b_ep) = peered_endpoints(&a_static, &b_static, a_peer, b_peer);
+        a_ep.set_mtu(MTU);
+        let packets = || vec![PacketMut::new(MTU), PacketMut::new(1)];
+        let lens = |out: &HashMap<PeerId, Vec<PacketMut>>| -> Vec<_> {
+            out[&a_peer].iter().map(|packet| packet.len()).collect()
+        };
+        let want = [MTU, 16].map(|len| len + KEEPALIVE_LEN);
+
+        let mut init = a_ep.send([(a_peer, packets())]);
+        let mut response = b_ep.recv(init.to_peers.remove(&a_peer).unwrap());
+        let staged = a_ep.recv(response.to_peers.remove(&b_peer).unwrap());
+        assert_eq!(lens(&staged.to_peers), want, "after the handshake");
+        assert_eq!(lens(&a_ep.send([(a_peer, packets())]).to_peers), want);
     }
 
     /// wireguard-go holds 128 batches of packets for a peer while its handshake runs. Here 128 packets
@@ -3889,7 +3927,7 @@ mod tests {
 
         let payload = b"c-confirms-after-displacement";
         let mut confirm = vec![PacketMut::from(&payload[..])];
-        c_session.send.encrypt(confirm.iter_mut());
+        c_session.send.encrypt(confirm.iter_mut(), 0);
         let delivered = a_ep.recv(confirm);
         assert_eq!(
             delivered.to_local.get(&a_peer).map(|p| p.as_slice()),

@@ -790,7 +790,7 @@ fn a_forged_packet_does_not_promote_next() {
     let id = response_sender(&response);
     let mut forged = vec![PacketMut::from(&[0u8; 64][..])];
     TransmitSession::new(rand::random::<[u8; 32]>().into(), id, Instant::now())
-        .encrypt(&mut forged);
+        .encrypt(&mut forged, 0);
 
     let refused = a.recv(forged);
     assert!(local(&refused).is_empty() && refused.sessions_established.is_empty());
@@ -1235,7 +1235,10 @@ pub(super) mod seam {
     pub(super) fn seal_on_next(ep: &mut Endpoint, payload: &[u8]) -> PacketMut {
         let keypair = ep.peers.get_mut(&ID).unwrap().keypairs.next_mut();
         let mut packets = [PacketMut::from(payload)];
-        keypair.expect("a next keypair").send.encrypt(&mut packets);
+        keypair
+            .expect("a next keypair")
+            .send
+            .encrypt(&mut packets, 0);
         let [packet] = packets;
         packet
     }

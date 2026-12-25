@@ -1288,12 +1288,12 @@ pub(crate) mod tests {
 
         // They can now communicate
         let mut packets = vec![PacketMut::from("xyzzy".as_bytes())];
-        a_session.send.encrypt(packets.iter_mut());
+        a_session.send.encrypt(packets.iter_mut(), 0);
         let b_received = b_session.recv.decrypt(packets);
         assert_eq!(b_received, pad16(b"xyzzy"));
 
         let mut packets = vec![PacketMut::from("plover".as_bytes())];
-        b_session.send.encrypt(&mut packets);
+        b_session.send.encrypt(&mut packets, 0);
         let a_received = a_session.recv.decrypt(packets);
         assert_eq!(a_received, pad16(b"plover"));
     }
