@@ -453,7 +453,9 @@ static VIA_ADDITIONS: LazyLock<Vec<RangeInclusive<Ipv4Addr>>> = LazyLock::new(||
         );
     }
     if !ranges.is_empty() {
-        ts_metrics::Metric::new_gauge("4via6_allow_local").set(1);
+        // Go calls it `4via6_allow_local`. Prometheus does not accept a name that starts with a digit,
+        // and refuses all other metrics with it.
+        ts_metrics::Metric::new_gauge("netstack_4via6_allow_local").set(1);
     }
     ranges
 });
