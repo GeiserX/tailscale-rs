@@ -586,15 +586,26 @@ mod tests {
             "MetaCert alongside pinned cert must be ignored: {res:?}"
         );
 
-        // Presenting only a MetaCert must be rejected ("expected cert not presented").
-        let only_meta = verifier.verify_server_cert(
+        // Presenting only a MetaCert must be rejected. The pin is that of the MetaCert and the name is
+        // an address, so that neither the pin nor the hostname check can refuse it first.
+        let meta_pin: [u8; 32] = digest(&SHA256, meta_cert.der().as_ref())
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let only_meta = PinnedCertVerifier::new(meta_pin).verify_server_cert(
             meta_cert.der(),
             &[],
-            &ServerName::try_from("derp.test").unwrap(),
+            &ServerName::try_from("127.0.0.1").unwrap(),
             &[],
             now,
         );
-        assert!(only_meta.is_err(), "MetaCert alone must be rejected");
+        assert!(
+            matches!(
+                &only_meta,
+                Err(rustls::Error::General(text)) if text == "expected cert not presented"
+            ),
+            "MetaCert alone must be rejected, got {only_meta:?}"
+        );
     }
 
     /// A server can send any bytes as an extra certificate. Reading them never panics.
