@@ -4,6 +4,10 @@
   still runs in its process group is killed after 5 seconds. A `ChannelHandler` can tell the two apart with
   its new method `terminate`. Once a shell has exited, a process that it left behind keeps the session
   open for at most 30 seconds.
+* **ssh:** A shell that runs on after its client has left still ends when the policy's `sessionDuration`
+  is over, or when its recording fails under a policy that then ends the session. Go no longer checks
+  the duration of such a shell. An end that comes while the last output of an exited shell is still
+  read now also reaches the processes that the shell left in its process group.
 * **ssh:** A login shell starts with the default signal actions and no blocked signal, whatever the daemon
   was started with. Under a daemon that ignored the hangup, for example one started with `nohup`, a
   shell ran on after its client had left.

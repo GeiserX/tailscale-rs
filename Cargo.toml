@@ -419,6 +419,7 @@ ssh = [
     "dep:rustix",
     "dep:hyper",
     "dep:ts_http_util",
+    "tokio/signal",
 ]
 tun = ["ts_runtime/tun"]
 # Enables the internal OS network-link monitor (`Config::network_monitor`): on a link change the

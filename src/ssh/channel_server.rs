@@ -1040,9 +1040,9 @@ const ACCESS_REVOKED: &[u8] = b"\r\n\r\nAccess revoked.\r\n\r\n\r\n";
 /// The SSH data type of standard error (RFC 4254 section 5.2).
 const STDERR: u32 = 1;
 
-/// Whether a channel still runs its session. Only the first end counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Running {
+/// Whether a session still runs, and if not, why it ends. A later value is a stronger reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Running {
     Yes,
     /// The client is gone or has closed the channel.
     Closed,
@@ -1051,13 +1051,14 @@ enum Running {
 }
 
 impl Running {
-    fn end(state: &tokio::sync::watch::Sender<Self>, why: Self) {
+    /// End a session. A stronger reason than `why` stays.
+    pub(super) fn end(state: &tokio::sync::watch::Sender<Self>, why: Self) {
         state.send_if_modified(|now| {
-            let first = *now == Self::Yes;
-            if first {
+            let stronger = why > *now;
+            if stronger {
                 *now = why;
             }
-            first
+            stronger
         });
     }
 }

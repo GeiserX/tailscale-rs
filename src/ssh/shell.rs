@@ -31,6 +31,7 @@
 
 use std::{
     future::Future,
+    process::ExitStatus,
     sync::{Arc, PoisonError},
     time::Duration,
 };
@@ -40,7 +41,7 @@ use pty_process::{OwnedWritePty, Size};
 use russh::{ChannelId, Sig, server::Handle};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{oneshot, watch},
 };
 
 use crate::{
@@ -48,6 +49,7 @@ use crate::{
     ssh::{
         ChannelContext, ChannelEvent, ChannelHandler,
         account::{Accounts, ResolvedUser},
+        channel_server::Running,
         knobs,
         recording::{CastHeader, RecordingRejected, SessionRecording, TailnetDialer},
     },
@@ -298,16 +300,17 @@ struct Limits {
 /// not read.
 const TERMINATION_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Run the session's output pump until it ends, the recording watcher says terminate, or the
-/// policy's `sessionDuration` elapses. Returns the message to end the session with, if any.
+/// Wait until the session must end, whatever it does: the recording watcher says so, the policy's
+/// `sessionDuration` is over, or the client's access is revoked. Returns the message for the client, if
+/// there is one: who revokes the access tells the client itself.
 ///
-/// The termination signals race the whole pump, not just its PTY read: a client that stops
-/// reading blocks the pump on its full window, and must not keep its shell past the cap that way
-/// (Go arms the timer independently of the session I/O, ssh/tailssh/tailssh.go:1464-1472).
-async fn run_until_ended(
-    output: impl Future<Output = Option<String>>,
+/// This goes on for as long as the shell runs, also when the output is blocked, has ended, or has lost
+/// its client. Go stops its timer when the client leaves (`cancelWithTermination`,
+/// `ssh/tailssh/tailssh.go:946-955`), so there such a shell has no cap any more. Here it keeps it.
+async fn mandated_end(
     terminate: Option<oneshot::Receiver<String>>,
     max_duration: Option<Duration>,
+    mut running: watch::Receiver<Running>,
 ) -> Option<String> {
     let terminate = async {
         match terminate {
@@ -328,11 +331,21 @@ async fn run_until_ended(
             None => std::future::pending().await,
         }
     };
+    let revoked = async {
+        if running
+            .wait_for(|now| *now == Running::Revoked)
+            .await
+            .is_err()
+        {
+            // Nobody is left who could revoke it.
+            std::future::pending().await
+        }
+    };
     tokio::select! {
         biased;
+        () = revoked => None,
         message = terminate => Some(message),
         message = deadline => Some(message),
-        ended = output => ended,
     }
 }
 
@@ -376,10 +389,7 @@ impl ChildPid {
     }
 
     /// Wait for the child to exit, reaping it and clearing the PID under the lock.
-    async fn reap(
-        &self,
-        child: &mut tokio::process::Child,
-    ) -> std::io::Result<std::process::ExitStatus> {
+    async fn reap(&self, child: &mut tokio::process::Child) -> std::io::Result<ExitStatus> {
         let mut wait = std::pin::pin!(child.wait());
         std::future::poll_fn(|cx| {
             let mut pid = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -393,41 +403,65 @@ impl ChildPid {
     }
 
     /// Wait for the child to exit, and leave it unreaped, so its process group ID stays its own.
-    /// This never returns once somebody else has reaped it.
-    async fn exited(&self) -> std::process::ExitStatus {
+    /// This never returns once [`reap`](Self::reap) has it.
+    async fn exited(&self) -> std::io::Result<ExitStatus> {
         /// `tokio` can only wait for a child by reaping it.
         const POLL: Duration = Duration::from_millis(20);
+        // Before the first look, so no exit is missed.
+        let mut exits = child_exits();
         loop {
-            if let Some(status) = self.unreaped_status() {
-                return status;
+            if let Some(status) = self.unreaped_status()? {
+                return Ok(status);
             }
-            tokio::time::sleep(POLL).await;
+            match &mut exits {
+                Some(exits) => drop(exits.recv().await),
+                None => tokio::time::sleep(POLL).await,
+            }
         }
     }
 
+    /// Whether the child still runs. If this cannot be told, it does not.
+    fn is_running(&self) -> bool {
+        let mut live = false;
+        self.with_live(|_| live = true);
+        live && matches!(self.unreaped_status(), Ok(None))
+    }
+
     /// The exit status of the child, if it has exited and is unreaped.
-    fn unreaped_status(&self) -> Option<std::process::ExitStatus> {
+    fn unreaped_status(&self) -> std::io::Result<Option<ExitStatus>> {
         use std::os::unix::process::ExitStatusExt as _;
 
         use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
-        let mut found = None;
+        let mut found = Ok(None);
         self.with_live(|pid| {
-            let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
             let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-            found = pid.and_then(|pid| waitid(WaitId::Pid(pid), options).ok().flatten());
+            if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                found = waitid(WaitId::Pid(pid), options);
+            }
         });
-        let found = found?;
-        // The encoding of `wait`: a signal in the low byte, or else an exit code above it.
-        let code = || (found.exit_status().unwrap_or(0) & 0xff) << 8;
-        let raw = found.terminating_signal().unwrap_or_else(code);
-        Some(std::process::ExitStatus::from_raw(raw))
+        Ok(found?.map(|found| {
+            // The encoding of `wait`: a signal in the low byte, or else an exit code above it.
+            let code = || (found.exit_status().unwrap_or(0) & 0xff) << 8;
+            let raw = found.terminating_signal().unwrap_or_else(code);
+            ExitStatus::from_raw(raw)
+        }))
     }
 
     #[cfg(test)]
     fn get(&self) -> u32 {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Tells when a child of this process has exited, whichever it is. `None` if this process cannot hear of
+/// it: a daemon can start with the signal blocked.
+fn child_exits() -> Option<tokio::signal::unix::Signal> {
+    let blocked = nix::sys::signal::SigSet::thread_get_mask();
+    if blocked.is_ok_and(|blocked| blocked.contains(Signal::SIGCHLD)) {
+        return None;
+    }
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok()
 }
 
 /// Why a session ends.
@@ -440,122 +474,124 @@ enum End {
     ClientLeft,
 }
 
-/// Run the session's output pump and wait for the child to exit under the same termination
-/// supervisor (`max_duration` and recording `terminate` signal).
+/// Run a session until its shell has exited, and return how it did.
 ///
-/// If the PTY output ends or errors while the child is still running, both the deadline and the
-/// recording verdict remain active until `child.wait()` completes (Go
-/// `ssh/tailssh/tailssh.go:1464-1472, 1544-1587`). The child is reaped through [`ChildPid::reap`],
-/// so concurrent signal/close paths never signal a recycled PID. Once the shell has exited, `output`
-/// gets at most [`Limits::io_drain`] to end (Go `ssh/tailssh/tailssh.go:1606-1620`).
+/// Whatever happens to the client and to the output, [`mandated_end`] can end the session until then: it
+/// hangs up the shell's process group, and kills it after [`Limits::hup_escalation`]. Once the shell has
+/// exited, `output` gets at most [`Limits::io_drain`] to end (Go `ssh/tailssh/tailssh.go:1606-1620`).
+/// The shell is reaped only after that, so an end that comes in this time still reaches what the shell
+/// left in its group. Go reaps it at once, and then has no group to signal (`ssh/tailssh/monitor.go`).
 ///
-/// `output` must own what it reads from. Dropping it closes the terminal, once the handler has let go
-/// of its half too, and the kernel then hangs the session up.
+/// `output` must own the terminal that it reads from. Dropping it closes the terminal, once the handler
+/// has let go of its half too, and the kernel then hangs the session up.
 ///
-/// `closed` resolves when the channel ends, and that is all that a client that leaves does to its
-/// session: no signal is sent, so what the user made immune to a hangup runs on. A sent value says that
-/// the session must end (Go `killProcessOnContextDone` and `hangupProcess`,
-/// `ssh/tailssh/tailssh.go:1378-1408`, `ssh/tailssh/process_unix.go:126-159`).
+/// A client that leaves does no more to its session than that: no signal is sent, so what the user made
+/// immune to a hangup runs on (Go `killProcessOnContextDone` and `hangupProcess`,
+/// `ssh/tailssh/tailssh.go:1378-1408`, `ssh/tailssh/process_unix.go:126-159`). It gets no `notice`.
 async fn supervise_session<NoticeFut>(
     mut child: tokio::process::Child,
     child_pid: &Arc<ChildPid>,
     output: impl Future<Output = Option<String>>,
     terminate: Option<oneshot::Receiver<String>>,
-    closed: oneshot::Receiver<()>,
+    mut running: watch::Receiver<Running>,
     limits: Limits,
     notice: impl FnOnce(String) -> NoticeFut,
-) -> std::io::Result<std::process::ExitStatus>
+) -> std::io::Result<ExitStatus>
 where
     NoticeFut: Future<Output = ()>,
 {
-    // Boxed, so it can be dropped before the end of this function.
-    let mut output = Box::pin(output);
-    let mut output_ended = false;
-    let mut exit_status: Option<std::io::Result<std::process::ExitStatus>> = None;
-    let end = {
+    let mandated = mandated_end(terminate, limits.max_duration, running.clone());
+    let mut mandated = std::pin::pin!(mandated);
+    // `None` once it has ended or is dropped.
+    let mut output = Some(Box::pin(output));
+    let mut end = {
         let work = async {
-            tokio::select! {
+            let mut exited = std::pin::pin!(child_pid.exited());
+            let reading = async {
+                let message = output.as_mut()?.await;
+                output = None;
+                message
+            };
+            let mut reading = std::pin::pin!(reading);
+            let message = tokio::select! {
                 biased;
-                message = output.as_mut() => {
-                    output_ended = true;
-                    if message.is_some() {
-                        return message;
+                message = &mut reading => {
+                    if message.is_none() {
+                        drop(exited.await);
                     }
-                    exit_status = Some(child_pid.reap(&mut child).await);
-                    None
+                    message
                 }
-                status = child_pid.reap(&mut child) => {
-                    exit_status = Some(status);
-                    let drained = tokio::time::timeout(limits.io_drain, output.as_mut()).await;
-                    output_ended = drained.is_ok();
+                _ = &mut exited => {
+                    let drained = tokio::time::timeout(limits.io_drain, reading).await;
                     drained.unwrap_or_else(|_| {
                         tracing::debug!("ssh: the output did not end with its shell; closing");
                         None
                     })
                 }
-            }
+            };
+            message.map_or(End::Exited, |message| End::Mandated(Some(message)))
         };
         tokio::select! {
             biased;
-            ended = run_until_ended(work, terminate, limits.max_duration) => match ended {
-                Some(message) => End::Mandated(Some(message)),
-                None => End::Exited,
-            },
-            closed = closed => match closed {
-                Ok(()) => End::Mandated(None),
-                // The channel's handler is gone, or says that its client is.
-                Err(_) => End::ClientLeft,
-            },
+            message = &mut mandated => End::Mandated(message),
+            end = work => end,
+            // An error says that the handler of the channel is gone.
+            _ = running.wait_for(|now| *now != Running::Yes) => End::ClientLeft,
         }
     };
 
-    match end {
-        End::Exited => drop(output),
-        End::Mandated(message) => {
-            child_pid.with_live(|pid| signal_shell_group(pid, Signal::SIGHUP));
-            drop(output);
-            let notice = async {
-                if let Some(message) = message {
-                    notice(message).await;
-                }
-            };
-            if exit_status.is_some() {
-                notice.await;
-            } else {
-                // On a task of its own. The notice can block on a client that does not read, and must
-                // not delay the kill. The session ends with its shell, and what the shell leaves in
-                // its group still has its time to clean up, and its kill. The shell stays unreaped
-                // until then, so its group ID cannot belong to somebody else.
-                let kill_at = tokio::time::Instant::now() + limits.hup_escalation;
-                let left = child_pid.clone();
-                let killed = tokio::spawn(async move {
-                    tokio::time::sleep_until(kill_at).await;
-                    left.with_live(|pid| signal_shell_group(pid, Signal::SIGKILL));
-                    left.reap(&mut child).await
-                });
-                let exit = async {
-                    tokio::select! {
-                        status = child_pid.exited() => Ok(status),
-                        status = killed => status.map_err(std::io::Error::other)?,
-                    }
-                };
-                let (status, ()) = tokio::join!(exit, notice);
-                return status;
-            }
-        }
-        End::ClientLeft => {
-            if !output_ended {
+    let client_left = matches!(end, End::ClientLeft);
+    if client_left {
+        let hung_up = async {
+            if let Some(mut output) = output.take() {
                 // What is ready still belongs in the recording. The client gets none of it.
-                drop(tokio::time::timeout(CLOSED_DRAIN, output.as_mut()).await);
+                let drained = tokio::time::timeout(CLOSED_DRAIN, output.as_mut()).await;
+                if let Ok(Some(message)) = drained {
+                    return End::Mandated(Some(message));
+                }
             }
-            drop(output);
-        }
+            drop(child_pid.exited().await);
+            End::Exited
+        };
+        end = tokio::select! {
+            biased;
+            message = &mut mandated => End::Mandated(message),
+            end = hung_up => end,
+        };
     }
 
-    match exit_status {
-        Some(status) => status,
-        None => child_pid.reap(&mut child).await,
-    }
+    let End::Mandated(message) = end else {
+        drop(output);
+        return child_pid.reap(&mut child).await;
+    };
+    child_pid.with_live(|pid| signal_shell_group(pid, Signal::SIGHUP));
+    drop(output);
+    // On a task of its own. The notice can block on a client that does not read, and must not delay the
+    // kill. The session ends with its shell, and what the shell leaves in its group still has its time to
+    // clean up, and its kill. The shell stays unreaped until then, so its group ID cannot belong to
+    // somebody else.
+    let kill_at = tokio::time::Instant::now() + limits.hup_escalation;
+    let left = child_pid.clone();
+    let killed = tokio::spawn(async move {
+        tokio::time::sleep_until(kill_at).await;
+        left.with_live(|pid| signal_shell_group(pid, Signal::SIGKILL));
+        left.reap(&mut child).await
+    });
+    let exit = async {
+        tokio::select! {
+            status = child_pid.exited() => status,
+            status = killed => status.map_err(std::io::Error::other)?,
+        }
+    };
+    let notice = async {
+        if let Some(message) = message
+            && !client_left
+        {
+            notice(message).await;
+        }
+    };
+    let (status, ()) = tokio::join!(exit, notice);
+    status
 }
 
 /// Write the termination `message` to the client, giving up after
@@ -585,9 +621,8 @@ pub struct ShellHandler {
     /// Not a shared `Mutex<Child>`, so `Close`/`Signal` never block on an unbounded
     /// `child.wait().await`.
     child_pid: Arc<ChildPid>,
-    /// Dropped to tell the output pump that the client is gone, so the end of this handler tells it
-    /// too. A value says that the session must end.
-    open: Option<oneshot::Sender<()>>,
+    /// Tells the output pump that the client is gone, or that the session must end.
+    running: watch::Sender<Running>,
     /// Whether the client's input is still open, and where it left the shell's input line.
     stdin: StdinState,
     /// Keeps the shell's input at end-of-file once the client's input has ended. See
@@ -597,6 +632,7 @@ pub struct ShellHandler {
 
 impl Drop for ShellHandler {
     fn drop(&mut self) {
+        Running::end(&self.running, Running::Closed);
         if let Some(task) = self.eof_repeater.take() {
             task.abort();
         }
@@ -634,9 +670,7 @@ async fn repeat_eof(pty: SharedPtyWriter, child: Arc<ChildPid>) {
     let mut wait = EOF_REPEAT_INITIAL;
     loop {
         tokio::time::sleep(wait).await;
-        let mut live = false;
-        child.with_live(|_| live = true);
-        if !live {
+        if !child.is_running() {
             return;
         }
         // A full input queue blocks the write. Give up on this one, so a resize can take the lock.
@@ -884,16 +918,18 @@ impl ChannelHandler for ShellHandler {
         // Pump PTY output → SSH channel data, then report the child's exit status. Runs on the
         // shared tokio runtime so it lives independently of `handle_event` calls.
         let pump_child_pid = child_pid.clone();
-        let (open, closed) = oneshot::channel();
+        let (running, pump_running) = watch::channel(Running::Yes);
         rt.spawn(async move {
             let mut recording = recording;
             // Fires with the message to show the client when the recorder upload failed and the
             // policy says terminate (Go's `TerminateSessionWithMessage`).
             let terminate = recording.as_mut().and_then(|r| r.take_terminate());
-            // It owns the terminal and the recording, so both are released with it.
+            // It owns the terminal, which is closed with it. The recording lasts as long as the shell:
+            // its watcher takes the end of it for the end of the session, and then a recorder that
+            // fails no longer ends the shell (Go closes it after the process has ended, too).
             let output = {
                 let session = session.clone();
-                let (mut pty_read, mut recording) = (pty_read, recording);
+                let (mut pty_read, mut recording) = (pty_read, recording.as_mut());
                 async move {
                     let mut buf = [0u8; 16 * 1024];
                     loop {
@@ -926,7 +962,7 @@ impl ChannelHandler for ShellHandler {
                 &pump_child_pid,
                 output,
                 terminate,
-                closed,
+                pump_running,
                 limits,
                 |message| {
                     let session = session.clone();
@@ -937,6 +973,7 @@ impl ChannelHandler for ShellHandler {
                 },
             )
             .await;
+            drop(recording);
 
             // Report exit status and close the channel within a bounded deadline so a client that
             // stops reading cannot block the pump task forever (Go `ssh/tailssh/tailssh.go:86,
@@ -979,7 +1016,7 @@ impl ChannelHandler for ShellHandler {
             channel_id,
             pty_write: Some(Arc::new(tokio::sync::Mutex::new(pty_write))),
             child_pid,
-            open: Some(open),
+            running,
             stdin: StdinState::new(),
             eof_repeater: None,
         })
@@ -1025,7 +1062,7 @@ impl ChannelHandler for ShellHandler {
             ChannelEvent::Close => {
                 tracing::debug!(channel_id = %self.channel_id, "ssh: closing the terminal");
                 self.release_terminal();
-                self.open = None;
+                Running::end(&self.running, Running::Closed);
             }
         }
         Ok(())
@@ -1033,10 +1070,7 @@ impl ChannelHandler for ShellHandler {
 
     async fn terminate(&mut self) -> Result<(), Self::Error> {
         self.release_terminal();
-        if let Some(open) = self.open.take() {
-            // The pump is gone if the shell has already exited.
-            let _ = open.send(());
-        }
+        Running::end(&self.running, Running::Revoked);
         Ok(())
     }
 }
@@ -1297,37 +1331,42 @@ mod tests {
     /// still fires on time (Go arms the timer apart from the session I/O,
     /// ssh/tailssh/tailssh.go:1464-1472).
     #[tokio::test(start_paused = true)]
-    async fn session_cap_fires_while_output_is_blocked() {
+    async fn the_session_cap_fires_on_time() {
         let start = tokio::time::Instant::now();
-        let ended =
-            run_until_ended(std::future::pending(), None, Some(Duration::from_secs(90))).await;
+        let (_running, watched) = watch::channel(Running::Yes);
+        let ended = mandated_end(None, Some(Duration::from_secs(90)), watched).await;
         assert_eq!(ended.as_deref(), Some("Session timeout of 1m30s elapsed."));
         assert_eq!(start.elapsed(), Duration::from_secs(90));
     }
 
-    /// The recording watcher's terminate message also ends a blocked pump; a watcher that goes
-    /// away without one does not; and with no cap the pump's own end is the session's end.
+    /// The recording watcher's message ends a session, and so does a revocation, which has none. A
+    /// watcher or a server that goes away does not end it, and neither does a client that leaves.
     #[tokio::test(start_paused = true)]
-    async fn terminate_message_ends_a_blocked_pump_and_a_silent_watcher_does_not() {
+    async fn a_verdict_or_a_revocation_ends_a_session_and_silence_does_not() {
         let (tx, rx) = oneshot::channel();
         tx.send("recording lost".to_string()).unwrap();
-        let ended = run_until_ended(std::future::pending(), Some(rx), None).await;
+        let (running, watched) = watch::channel(Running::Yes);
+        let ended = mandated_end(Some(rx), None, watched.clone()).await;
         assert_eq!(ended.as_deref(), Some("recording lost"));
 
         let (tx, rx) = oneshot::channel::<String>();
         drop(tx);
-        let ended = run_until_ended(async { None }, Some(rx), None).await;
-        assert_eq!(ended, None, "the pump ended on its own");
+        let day = Duration::from_secs(24 * 3600);
+        let mut silent = std::pin::pin!(mandated_end(Some(rx), None, watched.clone()));
+        tokio::time::timeout(day, &mut silent)
+            .await
+            .expect_err("no verdict");
+        Running::end(&running, Running::Closed);
+        tokio::time::timeout(day, &mut silent)
+            .await
+            .expect_err("only the client left");
+        Running::end(&running, Running::Revoked);
+        assert_eq!(silent.await, None);
 
-        let (tx, rx) = oneshot::channel::<String>();
-        drop(tx);
-        let blocked = run_until_ended(std::future::pending(), Some(rx), None);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3600), blocked)
-                .await
-                .is_err(),
-            "no cap and no verdict: the session runs on"
-        );
+        let (running, watched) = watch::channel(Running::Yes);
+        drop(running);
+        let ended = tokio::time::timeout(day, mandated_end(None, None, watched)).await;
+        ended.expect_err("nobody can revoke it");
     }
 
     /// EOF stops client input and never kills the shell. `VEOF` ends input at a line start, a line
@@ -1447,10 +1486,7 @@ mod tests {
 
     /// Run `script` in the login shell of `user`, and return what its terminal showed and how it
     /// ended.
-    async fn login_shell_of(
-        user: &ResolvedUser,
-        script: &str,
-    ) -> (String, std::process::ExitStatus) {
+    async fn login_shell_of(user: &ResolvedUser, script: &str) -> (String, ExitStatus) {
         let (mut pty, mut child) = start_shell(user, build_env(user)).await.unwrap();
         pty.write_all(script.as_bytes()).await.unwrap();
         let mut seen = Vec::new();
@@ -1558,14 +1594,14 @@ mod tests {
         script: &str,
         limits: Limits,
         notice: impl Future<Output = ()>,
-        end: impl FnOnce(oneshot::Sender<()>),
-    ) -> std::process::ExitStatus {
+        end: impl FnOnce(watch::Sender<Running>),
+    ) -> ExitStatus {
         let (pty, pts) = pty_process::open().expect("open pty");
         let child = sh_in_pty(["-c", script]).spawn(pts).expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let (mut pty_read, pty_write) = pty.into_split();
         drop(pty_write);
-        let (open, closed) = oneshot::channel();
+        let (open, closed) = watch::channel(Running::Yes);
         let mut open = Some((open, end));
         let output = async move {
             let mut seen = Vec::new();
@@ -1626,7 +1662,7 @@ mod tests {
     async fn a_session_that_must_end_is_hung_up_then_killed() {
         use std::os::unix::process::ExitStatusExt as _;
 
-        let revoke = |open: oneshot::Sender<()>| open.send(()).unwrap();
+        let revoke = |open: watch::Sender<Running>| Running::end(&open, Running::Revoked);
         let hung_up = session_of(&until_hup("exit 7"), LIMITS, async {}, revoke).await;
         assert_eq!(hung_up.code(), Some(7), "its trap ran: {hung_up:?}");
 
@@ -1644,7 +1680,7 @@ mod tests {
             .spawn()
             .expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
-        let (_open, closed) = oneshot::channel();
+        let (_open, closed) = watch::channel(Running::Yes);
         let limits = Limits {
             max_duration: Some(Duration::from_millis(300)),
             ..LIMITS
@@ -1683,7 +1719,7 @@ mod tests {
                       trap 'exit 7' HUP; while :; do sleep 0.05; done";
         let child = sh(script).stdout(holder).spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
-        let (_open, closed) = oneshot::channel();
+        let (_open, closed) = watch::channel(Running::Yes);
         let limits = Limits {
             max_duration: Some(Duration::from_millis(300)),
             hup_escalation: Duration::from_secs(3),
@@ -1715,6 +1751,121 @@ mod tests {
         assert_eq!(said.unwrap().unwrap(), "cleaned-up\n");
     }
 
+    /// Every limit reaches a shell whose client left long ago, also one that ignores the hangup: the cap,
+    /// a recording that fails, and a revocation. Nobody is there to read a notice.
+    #[tokio::test]
+    async fn a_session_that_must_end_ends_without_its_client_too() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum By {
+            Cap,
+            Recording,
+            Revocation,
+        }
+        let one = async |by: By| {
+            let child = sh("trap '' HUP; while :; do sleep 0.05; done").spawn();
+            let child = child.expect("spawn sh");
+            let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+            let (running, watched) = watch::channel(Running::Yes);
+            let (verdict, terminate) = oneshot::channel();
+            let left_for = Duration::from_millis(1500);
+            let limits = Limits {
+                max_duration: (by == By::Cap).then_some(left_for),
+                ..LIMITS
+            };
+            let start = std::time::Instant::now();
+            let session = supervise_session(
+                child,
+                &child_pid,
+                std::future::pending(),
+                Some(terminate),
+                watched,
+                limits,
+                async |message| panic!("{by:?}: nobody reads {message:?}"),
+            );
+            let end = async {
+                Running::end(&running, Running::Closed);
+                tokio::time::sleep(left_for).await;
+                assert!(child_pid.is_running(), "{by:?}: it runs on until then");
+                match by {
+                    By::Cap => {}
+                    By::Recording => verdict.send("lost".to_owned()).unwrap(),
+                    By::Revocation => Running::end(&running, Running::Revoked),
+                }
+            };
+            let both = async { tokio::join!(session, end).0 };
+            let status = tokio::time::timeout(Duration::from_secs(15), both).await;
+            let status = status.unwrap_or_else(|_| panic!("{by:?}: it never ended"));
+            assert_eq!(status.unwrap().signal(), Some(nix::libc::SIGKILL), "{by:?}");
+            assert!(
+                start.elapsed() >= left_for + LIMITS.hup_escalation,
+                "{by:?}"
+            );
+        };
+        tokio::join!(one(By::Cap), one(By::Recording), one(By::Revocation));
+    }
+
+    /// An end that comes while the output of an exited shell drains still reaches what the shell left in
+    /// its process group.
+    #[tokio::test]
+    async fn a_session_that_must_end_while_it_drains_ends_its_group() {
+        // The pipe is open for as long as a process of the group runs.
+        let (mut held, holder) = std::io::pipe().unwrap();
+        let child = sh("(trap '' HUP; exec sleep 1000) & exit 3")
+            .stdout(holder)
+            .spawn()
+            .expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+        let (running, watched) = watch::channel(Running::Yes);
+        let limits = Limits {
+            io_drain: Duration::from_secs(60),
+            ..LIMITS
+        };
+        let session = supervise_session(
+            child,
+            &child_pid,
+            std::future::pending(),
+            None,
+            watched,
+            limits,
+            async |_| {},
+        );
+        let end = async {
+            while child_pid.is_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Well into the drain.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Running::end(&running, Running::Revoked);
+        };
+        let (status, ()) = tokio::join!(session, end);
+        assert_eq!(status.expect("wait").code(), Some(3), "its own status");
+        let read = move || std::io::Read::read_to_end(&mut held, &mut Vec::new());
+        let read = tokio::task::spawn_blocking(read);
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the group is killed")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// An idle session waits for its shell without a timer, and hears of the exit at once. The clock of
+    /// this test moves only when a timer is all that is left to wait for.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_waits_for_its_shell_without_a_timer() {
+        let mut child = sh("sleep 0.3; exit 3").spawn().expect("spawn sh");
+        let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
+        let start = tokio::time::Instant::now();
+        let status = child_pid.exited().await.expect("wait");
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_ne!(child_pid.get(), 0, "it is not reaped");
+        // It is an error if somebody else has reaped it, and not a wait for ever.
+        child.wait().await.unwrap();
+        child_pid.exited().await.expect_err("no such child");
+    }
+
     /// A process that the shell left behind can hold the terminal open. The session waits for its
     /// output for a limited time (Go `ssh/tailssh/tailssh.go:1602-1618`).
     #[tokio::test]
@@ -1724,7 +1875,7 @@ mod tests {
             .spawn()
             .expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
-        let (_open, closed) = oneshot::channel();
+        let (_open, closed) = watch::channel(Running::Yes);
         let output = std::future::pending();
         let session = supervise_session(
             child,
@@ -1748,7 +1899,7 @@ mod tests {
     async fn supervise_session_keeps_deadline_active_after_pty_ends() {
         let child = sh("exec sleep 1000").spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
-        let (_open, closed) = oneshot::channel();
+        let (_open, closed) = watch::channel(Running::Yes);
         let status = tokio::time::timeout(
             Duration::from_secs(10),
             supervise_session(
@@ -1786,7 +1937,7 @@ mod tests {
         let child = sh("exec sleep 1000").spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let killer_pid = child_pid.clone();
-        let (_open, closed) = oneshot::channel();
+        let (_open, closed) = watch::channel(Running::Yes);
         let killer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let pid = killer_pid.get();
@@ -1829,7 +1980,7 @@ mod tests {
             let child = sh("exec sleep 2").spawn().expect("spawn the shell");
             let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
             let (mut recording, mut recorder) = recorder_that_stalls().await;
-            let (open, closed) = oneshot::channel();
+            let (open, closed) = watch::channel(Running::Yes);
             let (blocked_tx, mut blocked) = tokio::sync::watch::channel(0_usize);
 
             let (mut pty_read, _) = pty.into_split();
@@ -1862,9 +2013,9 @@ mod tests {
             while tokio::time::timeout(still, blocked.changed()).await.is_ok() {}
 
             if revoked {
-                open.send(()).unwrap();
+                Running::end(&open, Running::Revoked);
             } else {
-                drop(open);
+                Running::end(&open, Running::Closed);
             }
             tokio::time::timeout(Duration::from_secs(10), holder.wait())
                 .await
@@ -1902,20 +2053,16 @@ mod tests {
         for by in [By::Close, By::Drop, By::Terminate] {
             let (pty, _pts) = pty_process::open().expect("open pty");
             let (_pty_read, pty_write) = pty.into_split();
-            let (open, mut closed) = oneshot::channel();
+            let (running, watched) = watch::channel(Running::Yes);
             let mut handler = ShellHandler {
                 channel_id: russh::ChannelId::decode(&mut &[0u8, 0, 0, 1][..]).unwrap(),
                 pty_write: Some(Arc::new(tokio::sync::Mutex::new(pty_write))),
                 child_pid: Arc::new(ChildPid::new(0)),
-                open: Some(open),
+                running,
                 stdin: StdinState::new(),
                 eof_repeater: None,
             };
-            assert_eq!(
-                closed.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty),
-                "the channel is open"
-            );
+            assert_eq!(*watched.borrow(), Running::Yes);
             let terminal = Arc::downgrade(handler.pty_write.as_ref().unwrap());
             let mut kept = None;
             match by {
@@ -1930,10 +2077,10 @@ mod tests {
                 }
             }
             let want = match by {
-                By::Close | By::Drop => Err(oneshot::error::TryRecvError::Closed),
-                By::Terminate => Ok(()),
+                By::Close | By::Drop => Running::Closed,
+                By::Terminate => Running::Revoked,
             };
-            assert_eq!(closed.try_recv(), want, "{by:?}");
+            assert_eq!(*watched.borrow(), want, "{by:?}");
             assert!(terminal.upgrade().is_none(), "{by:?}: it let go of it");
             drop(kept);
         }
@@ -1947,7 +2094,7 @@ mod tests {
             .spawn()
             .expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
-        let (open, closed) = oneshot::channel::<()>();
+        let (open, closed) = watch::channel(Running::Yes);
         drop(open);
         let mut drained = false;
         let output = async {
