@@ -97,6 +97,28 @@ impl From<url::ParseError> for ConnectionError {
     }
 }
 
+/// Maximum characters shown when logging a cleartext Noise handshake refusal message.
+const DISPLAYED_SERVER_ERROR_CHARS: usize = 256;
+
+/// Escapes and bounds an unauthenticated server refusal message before logging it,
+/// matching [`crate::RateLimitError`] formatting (`ts_control/src/rate_limit.rs:52-68`).
+struct DisplayServerError<'a>(&'a str);
+
+impl fmt::Display for DisplayServerError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cut = self
+            .0
+            .char_indices()
+            .nth(DISPLAYED_SERVER_ERROR_CHARS)
+            .map_or(self.0.len(), |(at, _)| at);
+        write!(f, "{}", self.0[..cut].escape_debug())?;
+        if cut < self.0.len() {
+            write!(f, "... ({} more bytes)", self.0.len() - cut)?;
+        }
+        Ok(())
+    }
+}
+
 impl From<ts_control_noise::Error> for ConnectionError {
     fn from(error: ts_control_noise::Error) -> Self {
         match error {
@@ -104,6 +126,13 @@ impl From<ts_control_noise::Error> for ConnectionError {
                 ConnectionError::Internal(InternalErrorKind::MessageFormat)
             }
             ts_control_noise::Error::HandshakeFailed => {
+                ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
+            }
+            ts_control_noise::Error::ServerError(msg) => {
+                tracing::error!(
+                    server_error = %DisplayServerError(&msg),
+                    "control server refused Noise handshake"
+                );
                 ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
             }
             ts_control_noise::Error::Io(error) => {
@@ -674,5 +703,84 @@ mod tests {
             assert!(connect_h1(&u).await.is_err(), "{scheme}");
         }
         assert_eq!(*recorded.lock().unwrap(), vec![target, target]);
+    }
+
+    #[test]
+    fn server_error_log_escapes_newlines_and_bounds_length() {
+        let injected = DisplayServerError("nope\nERROR forged\r\x1b[31m").to_string();
+        assert!(
+            !injected.contains('\n'),
+            "newline must be escaped: {injected}"
+        );
+        assert!(!injected.contains('\r'), "CR must be escaped: {injected}");
+        assert_eq!(injected, r"nope\nERROR forged\r\u{1b}[31m");
+
+        let long = "a".repeat(DISPLAYED_SERVER_ERROR_CHARS + 50);
+        let formatted = DisplayServerError(&long).to_string();
+        assert!(formatted.ends_with("... (50 more bytes)"), "{formatted}");
+        assert_eq!(
+            formatted.len(),
+            DISPLAYED_SERVER_ERROR_CHARS + "... (50 more bytes)".len()
+        );
+    }
+
+    #[test]
+    fn server_error_conversion_logs_escaped_single_line() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing::{
+            Event, Metadata, Subscriber,
+            field::{Field, Visit},
+            span,
+        };
+
+        #[derive(Default)]
+        struct FieldCapture(Arc<Mutex<Vec<String>>>);
+        impl Visit for FieldCapture {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "server_error" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            }
+        }
+        struct CaptureSub(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for CaptureSub {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut v = FieldCapture(self.0.clone());
+                event.record(&mut v);
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(CaptureSub(captured.clone()), || {
+            let err = ConnectionError::from(ts_control_noise::Error::ServerError("a\nb".into()));
+            assert_eq!(
+                err,
+                ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
+            );
+        });
+
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.len(),
+            1,
+            "expected one server_error log field: {values:?}"
+        );
+        assert!(
+            !values[0].contains('\n'),
+            "server_error log field must not contain a raw newline, got: {:?}",
+            values[0]
+        );
+        assert_eq!(values[0], r"a\nb");
     }
 }

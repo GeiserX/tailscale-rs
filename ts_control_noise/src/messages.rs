@@ -52,6 +52,11 @@ pub struct Initiation {
 /// type/length are validated.
 pub const RESPONSE_PAYLOAD_LEN: usize = 48;
 
+/// Maximum length of a cleartext `MessageType::Error` handshake refusal body we will read
+/// into memory. Bounds allocations against an untrusted `u16` length on the wire while
+/// comfortably holding any human-readable control server error message.
+pub const MAX_ERROR_MESSAGE_LEN: usize = 4096;
+
 impl Initiation {
     /// The fixed length of an [`Initiation`] payload, in bytes.
     pub const PAYLOAD_LEN: usize = 96;
