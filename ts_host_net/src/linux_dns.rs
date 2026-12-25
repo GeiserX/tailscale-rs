@@ -453,6 +453,69 @@ impl Debian {
     }
 }
 
+/// openresolv, whose program is called `resolvconf` too (Go v1.106.8 `net/dns/openresolv.go`).
+pub(crate) struct Openresolv {
+    run: Run,
+}
+
+impl Default for Openresolv {
+    fn default() -> Self {
+        Self {
+            run: Box::new(process::output),
+        }
+    }
+}
+
+impl Openresolv {
+    #[cfg(test)]
+    pub(crate) fn with(run: Run) -> Self {
+        Self { run }
+    }
+
+    const NAME: &str = "tailscale";
+
+    /// First in the order (`-m 0`), and without the settings of others (`-x`).
+    fn set(&self, text: &str, end: Instant) -> Result<(), HostNetError> {
+        let args = ["-m", "0", "-x", "-a", Self::NAME];
+        resolvconf(&self.run, &args, text, left(end))
+    }
+
+    /// With `-f`, it is no error if there are none.
+    fn clear(&self, end: Instant) -> Result<(), HostNetError> {
+        resolvconf(&self.run, &["-f", "-d", Self::NAME], "", left(end))
+    }
+
+    /// The settings of all others, in the order of the program.
+    fn base(&self, end: Instant) -> Result<ResolvConf, HostNetError> {
+        let names = self.read(&["-i"], end)?;
+        let others = names.split_whitespace().filter(|name| *name != Self::NAME);
+        let args: Vec<_> = ["-l"].into_iter().chain(others).collect();
+        // Without names it would print ours too.
+        if args.len() == 1 {
+            return Ok(ResolvConf::default());
+        }
+        ResolvConf::parse(&self.read(&args, end)?)
+    }
+
+    /// What it prints for `-i`, or for `-l` with names. If there is nothing to print, some versions fail:
+    /// with the exit code 2 since 3.17, and with 1 and no message before 3.13.
+    fn read(&self, args: &[&str], end: Instant) -> Result<String, HostNetError> {
+        let mut command = Command::new("resolvconf");
+        let out = (self.run)(command.args(args), "", left(end))?;
+        let silent =
+            [&out.stdout, &out.stderr].map(|text| text.trim_ascii().is_empty()) == [true; 2];
+        // A signal gives no exit code.
+        match out.status.code() {
+            Some(2) => Ok(String::new()),
+            Some(_) if silent => Ok(String::new()),
+            _ => {
+                let out = succeeds(out, &command)?;
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+        }
+    }
+}
+
 /// An error with what `command` said if it failed.
 fn succeeds(out: Output, command: &Command) -> Result<Output, HostNetError> {
     if out.status.success() {
@@ -474,6 +537,7 @@ pub(crate) enum Backend {
     },
     Direct(Direct),
     Debian(Debian),
+    Openresolv(Openresolv),
 }
 
 impl Backend {
@@ -500,6 +564,7 @@ impl Backend {
             Mode::Resolved { miswired } => Ok(Self::Resolved { miswired }),
             Mode::Direct => Ok(Self::Direct(direct)),
             Mode::DebianResolvconf => Ok(Self::Debian(Debian::new(host.root))),
+            Mode::Openresolv => Ok(Self::Openresolv(Openresolv::default())),
             _ => Err(HostNetError::Dns(format!(
                 "systemd-resolved does not answer the DNS queries of this host ({mode:?})"
             ))),
@@ -525,6 +590,9 @@ impl Backend {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.set(&text(&dns.nameservers, &dns.search_domains), end),
             Self::Debian(debian) => debian.set(&text(&dns.nameservers, &dns.search_domains), end),
+            Self::Openresolv(openresolv) => {
+                openresolv.set(&text(&dns.nameservers, &dns.search_domains), end)
+            }
         }
     }
 
@@ -534,6 +602,7 @@ impl Backend {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.clear(end),
             Self::Debian(debian) => debian.clear(end),
+            Self::Openresolv(openresolv) => openresolv.clear(end),
         }
     }
 
@@ -543,6 +612,7 @@ impl Backend {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.close(end),
             Self::Debian(debian) => debian.close(end),
+            Self::Openresolv(openresolv) => openresolv.clear(end),
         }
     }
 
@@ -556,6 +626,7 @@ impl Backend {
             Self::Debian(_) => {
                 Some("perhaps DNS settings in resolvconf and /etc/resolvconf/update-libc.d/tailscale")
             }
+            Self::Openresolv(_) => Some("perhaps DNS settings in openresolv"),
         }
     }
 
@@ -570,6 +641,7 @@ impl Backend {
             Self::Resolved { .. } => return Err(HostNetError::Unsupported),
             Self::Direct(direct) => direct.base()?,
             Self::Debian(debian) => debian.base(end)?,
+            Self::Openresolv(openresolv) => openresolv.base(end)?,
         };
         let mut nameservers = conf.nameservers;
         // Another program can have copied them from us. Our own queries would come back to us.
@@ -584,7 +656,7 @@ impl Backend {
     pub(crate) fn overwritten(&mut self) -> bool {
         match self {
             Self::Direct(direct) => direct.overwritten(Instant::now()),
-            // That program mixes the settings of all others.
+            // Those programs know the settings of all others.
             _ => false,
         }
     }
@@ -1308,7 +1380,9 @@ mod tests {
         etc.disk.write(RESOLV_CONF, b"# Gen").unwrap();
         assert!(Backend::detect_on(host(hangs())).is_err());
         assert_eq!(etc.names(), ["resolv.conf"]);
-        let backend = Backend::detect_on(host(fake(|_| (exit(99), String::new(), "")).0));
+        let mut backend = Backend::detect_on(host(fake(|_| (0, String::new(), "")).0));
+        assert!(matches!(backend, Ok(Backend::Openresolv(_))));
+        backend = Backend::detect_on(host(fake(|_| (exit(99), String::new(), "")).0));
         assert!(matches!(backend, Ok(Backend::Debian(_))));
     }
 
@@ -2248,7 +2322,10 @@ mod tests {
             search_domains: vec!["ts.net".to_owned()],
             match_domains: vec![".".to_owned()],
         };
-        for mut backend in [Backend::Debian(debian)] {
+        for mut backend in [
+            Backend::Openresolv(Openresolv { run: run() }),
+            Backend::Debian(debian),
+        ] {
             let all = Duration::from_millis(100);
             let start = Instant::now();
             backend.set(&dns, start + all).unwrap_err();
@@ -2306,5 +2383,150 @@ mod tests {
         let servers = [[192, 0, 2, 1], [192, 0, 2, 2]].map(IpAddr::from);
         assert_eq!(conf.nameservers, servers);
         assert_eq!(conf.search_domains, ["lan"]);
+    }
+
+    /// Go v1.106.8 `net/dns/openresolv_test.go`, `TestOpenresolvGetBaseConfig`.
+    #[test]
+    fn openresolv_gives_the_settings_of_all_others() {
+        const ETH0: &str = "# resolv.conf from eth0\nnameserver 192.168.1.1\nsearch lan\n";
+        const MAGIC: &str = "nameserver 100.100.100.100\nnameserver 192.168.1.1\n\
+                             nameserver fd7a:115c:a1e0::53\nsearch lan\n";
+        const BOGUS: &str = "No resolv.conf for key bogus\n";
+        const KILLED: i32 = 9;
+        // The name, what `-i` gives, what `-l` gives, whether there is a base, or `None` for an error, and
+        // the calls.
+        type Case = (
+            &'static str,
+            (i32, &'static str, &'static str),
+            (i32, &'static str),
+            Option<bool>,
+            &'static [&'static str],
+        );
+        let none = (exit(99), "");
+        let cases: [Case; 13] = [
+            (
+                "no_snippets_at_all",
+                (exit(2), "", ""),
+                none,
+                Some(false),
+                &["-i"],
+            ),
+            (
+                "no_snippets_with_diagnostic",
+                (exit(2), "", BOGUS),
+                none,
+                Some(false),
+                &["-i"],
+            ),
+            (
+                "only_tailscale_registered",
+                (0, "tailscale\n", ""),
+                none,
+                Some(false),
+                &["-i"],
+            ),
+            (
+                "no_snippets_old_openresolv",
+                (exit(1), "", ""),
+                none,
+                Some(false),
+                &["-i"],
+            ),
+            (
+                "exit_one_with_stderr_fails",
+                (exit(1), "", "Cannot write\n"),
+                none,
+                None,
+                &["-i"],
+            ),
+            (
+                "empty_listing_exit_zero",
+                (0, "", ""),
+                none,
+                Some(false),
+                &["-i"],
+            ),
+            (
+                "tailscale_among_others",
+                (0, "eth0 tailscale wlan0\n", BOGUS),
+                (0, ETH0),
+                Some(true),
+                &["-i", "-l eth0 wlan0"],
+            ),
+            (
+                "no_tailscale_snippet_yet",
+                (0, "eth0\n", ""),
+                (0, ETH0),
+                Some(true),
+                &["-i", "-l eth0"],
+            ),
+            (
+                "listing_fails",
+                (exit(3), "", "unexpected failure\n"),
+                none,
+                None,
+                &["-i"],
+            ),
+            (
+                "exit_one_with_output_fails",
+                (exit(1), "eth0\n", ""),
+                none,
+                None,
+                &["-i"],
+            ),
+            (
+                "killed_by_signal_fails",
+                (KILLED, "", ""),
+                none,
+                None,
+                &["-i"],
+            ),
+            (
+                "snippet_vanished_before_dump",
+                (0, "eth0\n", ""),
+                (exit(2), ""),
+                Some(false),
+                &["-i", "-l eth0"],
+            ),
+            (
+                "quad-100_in_another_snippet",
+                (0, "eth0\n", ""),
+                (0, MAGIC),
+                Some(true),
+                &["-i", "-l eth0"],
+            ),
+        ];
+        for (name, list, dump, base, want) in cases {
+            let (run, calls) = fake(move |args| match args {
+                "-i" => (list.0, list.1.to_owned(), list.2),
+                _ => (dump.0, dump.1.to_owned(), ""),
+            });
+            let got = Backend::Openresolv(Openresolv { run }).base(end());
+            let base = base.map(|some| BaseDns {
+                nameservers: some.then(|| [192, 168, 1, 1].into()).into_iter().collect(),
+                search_domains: some.then(|| "lan".to_owned()).into_iter().collect(),
+            });
+            assert_eq!(got.ok(), base, "{name}");
+            assert_eq!(take(&calls), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn openresolv_gets_our_settings_and_loses_them() {
+        let (run, calls) = fake(|_| (0, String::new(), ""));
+        let mut backend = Backend::Openresolv(Openresolv { run });
+        let dns = HostDns {
+            nameservers: MAGIC_DNS.to_vec(),
+            search_domains: vec!["example.ts.net".to_owned()],
+            match_domains: vec![".".to_owned()],
+            ..HostDns::default()
+        };
+        backend.set(&dns, end()).unwrap();
+        backend.clear(end()).unwrap();
+        backend.close(end()).unwrap();
+        let sent = text(&dns.nameservers, &dns.search_domains);
+        let set = "-m 0 -x -a tailscale".to_owned() + &sent;
+        let clear = "-f -d tailscale";
+        assert_eq!(take(&calls), [&*set, clear, clear]);
     }
 }

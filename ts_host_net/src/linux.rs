@@ -3100,6 +3100,73 @@ mod tests {
         }
     }
 
+    /// All programs of one change have five seconds together. What the caller does between the calls does
+    /// not count, and a new change begins again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_programs_use_up_the_time_of_a_dns_change() {
+        use std::{
+            os::unix::process::ExitStatusExt as _,
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        use crate::{
+            HostNet as _,
+            linux_dns::{Backend, Openresolv, Run},
+        };
+
+        const ALL: Duration = crate::process::DNS_LIMIT;
+        const IDLE: Duration = Duration::from_secs(1);
+        // The limit of each call, and how long all of them took.
+        let calls = Arc::new(Mutex::new((Vec::new(), Duration::ZERO)));
+        let noted = calls.clone();
+        let run: Run = Box::new(move |command, _, limit| {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(100));
+            let mut calls = noted.lock().unwrap();
+            calls.0.push(limit);
+            calls.1 += start.elapsed();
+            let asks = command.get_args().any(|arg| arg == "-i" || arg == "-l");
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: if asks {
+                    "nameserver 192.0.2.1\n".into()
+                } else {
+                    Vec::new()
+                },
+                stderr: Vec::new(),
+            })
+        });
+        let mut host = LinuxHostNet::new();
+        host.dns = Some(Backend::Openresolv(Openresolv::with(run)));
+        let dns = HostDns {
+            if_name: "ts0".to_owned(),
+            nameservers: vec!["100.100.100.100".parse().unwrap()],
+            search_domains: Vec::new(),
+            match_domains: vec![".".to_owned()],
+        };
+        for _ in 0..2 {
+            assert!(!host.splits_dns().unwrap());
+            std::thread::sleep(IDLE);
+            assert_eq!(host.base_dns().unwrap().nameservers.len(), 1);
+            let (_, spent) = *calls.lock().unwrap();
+            std::thread::sleep(IDLE);
+            host.apply_dns(&dns).unwrap();
+            let (limits, _) = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(limits.len(), 3);
+            assert!(limits[0] > ALL - IDLE / 2, "{limits:?}");
+            assert!(limits[2] <= ALL - spent, "{limits:?} {spent:?}");
+            assert!(limits[2] > ALL - spent - IDLE / 2, "{limits:?} {spent:?}");
+        }
+        // Without a server there is no change, and taking the settings back is always a new one.
+        host.splits_dns().unwrap();
+        host.base_dns().unwrap();
+        host.apply_dns(&HostDns::default()).unwrap();
+        let (limits, _) = std::mem::take(&mut *calls.lock().unwrap());
+        assert!(limits[2] > ALL - Duration::from_millis(50), "{limits:?}");
+    }
+
     // Go net/dns/manager.go:375-379. The empty config itself need not name a link.
     #[test]
     fn empty_dns_reverts_only_the_owned_link_once() {
