@@ -5420,6 +5420,21 @@ impl AsRef<MagicSock> for MagicSock {
 /// One receive-pump turn: a datagram or kernel batch, or `None` once the socket is closed.
 type PumpReceived = Result<Option<crate::receive_batch::Received<ReceivedData>>, Error>;
 
+/// Most datagrams that wait between the receive pump and the reader of [`DirectTransport`], as many as
+/// wireguard-go's inbound queues have slots (`DefaultQueueInboundSize`,
+/// `device/queueconstants_default.go:15`). The receive buffer limits the size of each one, so this
+/// limits the memory too.
+const INBOX_DATAGRAMS: usize = 1024;
+
+/// The entries of the inbox: a kernel batch is one entry, and it can be full.
+const fn inbox_entries(kernel_receive_batching: bool) -> usize {
+    if kernel_receive_batching {
+        INBOX_DATAGRAMS / crate::receive_batch::MAX_BATCH
+    } else {
+        INBOX_DATAGRAMS
+    }
+}
+
 /// Longest wait between receive attempts while the underlay keeps returning errors.
 const RECV_PUMP_MAX_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -5438,11 +5453,15 @@ fn recv_pump_backoff(consecutive: u32) -> Option<Duration> {
 /// life of the socket and a persistently failing socket cannot spin. The loop ends only when the
 /// receiving side of `tx` is gone or `recv` reports the socket closed (`Ok(None)`).
 ///
+/// While `tx` is full, the pump waits and does not receive. The excess stays in the socket's buffer
+/// and the kernel drops what does not fit there, as when Go's receive function waits for room in the
+/// queues of wireguard-go. It holds no lock of the socket while it waits.
+///
 /// `yield_between_batches` yields to the scheduler after every four forwarded batches, so a
 /// kernel batch receive that is always ready cannot starve other tasks on the worker.
 async fn receive_pump(
     mut recv: impl AsyncFnMut() -> PumpReceived,
-    tx: mpsc::UnboundedSender<crate::receive_batch::Received<ReceivedData>>,
+    tx: mpsc::Sender<crate::receive_batch::Received<ReceivedData>>,
     yield_between_batches: bool,
 ) {
     let mut turns = 0;
@@ -5454,8 +5473,17 @@ async fn receive_pump(
                     tracing::debug!(errors, "magicsock recv pump recovered");
                     errors = 0;
                 }
-                if !data.is_empty() && tx.send(data).is_err() {
-                    break;
+                if !data.is_empty() {
+                    // `send` uses up the task's turn, as each receive does, also when there is room.
+                    // The pump would yield twice as often, so it calls `send` only to wait.
+                    let open = match tx.try_send(data) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(data)) => tx.send(data).await.is_ok(),
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    };
+                    if !open {
+                        break;
+                    }
                 }
                 turns += 1;
                 if yield_between_batches && turns == 4 {
@@ -5492,16 +5520,15 @@ pub struct DirectTransport {
     kernel_receive_batching: bool,
     inner: Arc<MagicSock>,
     /// Buffers data received via the background pump so `recv` can hand it to the runtime.
-    inbox:
-        tokio::sync::Mutex<mpsc::UnboundedReceiver<crate::receive_batch::Received<ReceivedData>>>,
+    inbox: tokio::sync::Mutex<mpsc::Receiver<crate::receive_batch::Received<ReceivedData>>>,
     _pump: tokio::task::JoinHandle<()>,
 }
 
 impl DirectTransport {
     /// Wrap a [`MagicSock`] and spawn the receive pump that feeds [`UnderlayTransport::recv`].
     pub fn new(inner: Arc<MagicSock>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
         let kernel_receive_batching = crate::receive_batch::enabled();
+        let (tx, rx) = mpsc::channel(inbox_entries(kernel_receive_batching));
         let pump_sock = inner.clone();
         let pump = tokio::spawn(receive_pump(
             async move || {
@@ -5851,7 +5878,7 @@ mod tests {
 
     #[tokio::test]
     async fn receive_bridge_coalesces_ready_packets_with_a_bound_and_peer_fifo() {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INBOX_DATAGRAMS);
         let key = ts_keys::DiscoPrivateKey::random().public_key();
         let other = ts_keys::DiscoPrivateKey::random().public_key();
         let sock = Arc::new(plain_sock().await);
@@ -5869,6 +5896,7 @@ mod tests {
                 relay_vni: None,
                 data: PacketMut::from(&[n][..]),
             }))
+            .await
             .unwrap();
         }
         let batches = transport.recv().await;
@@ -5914,7 +5942,7 @@ mod tests {
         lock(&sock.addr_to_disco).insert(direct, peer);
         sock.confirm_relay_path_for_test(peer, relay, 3);
         for receive_batching in [false, true] {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(INBOX_DATAGRAMS);
             for n in 0..6u8 {
                 let (wire, from) = if n % 2 == 0 {
                     (vec![n], direct)
@@ -5923,7 +5951,9 @@ mod tests {
                 };
                 let data = sock.demux_datagram((PacketMut::from(wire), from)).await;
                 let data = data.unwrap().expect("data of a known peer");
-                tx.send(crate::receive_batch::Received::One(data)).unwrap();
+                tx.send(crate::receive_batch::Received::One(data))
+                    .await
+                    .unwrap();
             }
             let transport = DirectTransport {
                 inner: sock.clone(),
@@ -5972,13 +6002,13 @@ mod tests {
         script: impl IntoIterator<Item = PumpReceived, IntoIter: Send + 'static>,
     ) -> (
         Arc<std::sync::atomic::AtomicUsize>,
-        mpsc::UnboundedReceiver<crate::receive_batch::Received<ReceivedData>>,
+        mpsc::Receiver<crate::receive_batch::Received<ReceivedData>>,
         tokio::task::JoinHandle<()>,
     ) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = calls.clone();
         let mut script = script.into_iter();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(INBOX_DATAGRAMS);
         let pump = tokio::spawn(receive_pump(
             async move || {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -6070,6 +6100,105 @@ mod tests {
             .expect("pump kept receiving from a closed socket")
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// Without a reader the pump fills the inbox and does not receive any more. It goes on, in order
+    /// and without a loss, when the reader takes the datagrams, and it ends when the reader goes away
+    /// while it waits.
+    #[tokio::test(start_paused = true)]
+    async fn receive_pump_waits_for_a_stalled_reader() {
+        const SENT: usize = 5 * INBOX_DATAGRAMS;
+        let script = |n: usize| Ok(Some(pump_data(&n.to_be_bytes())));
+        let (calls, mut rx, _pump) = spawn_scripted_pump((0..SENT).map(script));
+        let settle = async || tokio::time::sleep(Duration::from_secs(1)).await;
+        settle().await;
+        // One more than fits: the pump holds it while it waits.
+        assert_eq!(calls.load(Ordering::Relaxed), INBOX_DATAGRAMS + 1);
+        assert_eq!(rx.len(), INBOX_DATAGRAMS);
+        for expected in 0..SENT {
+            let got: Vec<_> = rx.recv().await.unwrap().into_iter().collect();
+            assert_eq!(got[0].data.as_ref(), expected.to_be_bytes());
+        }
+
+        let (_, rx, pump) = spawn_scripted_pump((0..SENT).map(script));
+        settle().await;
+        assert!(!pump.is_finished());
+        drop(rx);
+        tokio::time::timeout(Duration::from_millis(1), pump)
+            .await
+            .expect("the pump waited for a reader that is gone")
+            .unwrap();
+    }
+
+    /// The inbox of a socket that receives in kernel batches holds as many datagrams.
+    #[test]
+    fn the_inbox_counts_datagrams_not_batches() {
+        assert_eq!(inbox_entries(false), INBOX_DATAGRAMS);
+        assert_eq!(
+            inbox_entries(true) * crate::receive_batch::MAX_BATCH,
+            INBOX_DATAGRAMS
+        );
+    }
+
+    /// While nothing reads the transport, its pump stops and the kernel's buffer takes the rest. The
+    /// socket stays usable: it sends, and nothing that wants its locks waits. What the inbox holds
+    /// arrives when the reader is back, and new datagrams after that.
+    #[tokio::test]
+    async fn a_stalled_direct_transport_leaves_the_socket_usable() {
+        use ts_transport::{BatchRecvIter, UnderlayTransport};
+
+        let sock = Arc::new(plain_sock().await);
+        let peer = DiscoPrivateKey::random().public_key();
+        let peer_sock = UdpSocket::bind(localhost()).await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        lock(&sock.addr_to_disco).insert(peer_addr, peer);
+        let transport = DirectTransport::new(sock.clone());
+        let to = sock.local_addr().unwrap();
+        // Send in small groups and let the pump take each, so that the kernel loses none before the
+        // inbox is full.
+        let mut sent = 0u32;
+        let entries = inbox_entries(crate::receive_batch::enabled());
+        let is_full = |sock: &DirectTransport| {
+            let inbox = sock.inbox.try_lock().unwrap();
+            inbox.len() == entries
+        };
+        while !is_full(&transport) {
+            peer_sock.send_to(&sent.to_be_bytes(), to).await.unwrap();
+            sent += 1;
+            tokio::task::yield_now().await;
+            assert!(sent < 100 * INBOX_DATAGRAMS as u32, "the inbox has a limit");
+        }
+        for _ in 0..100 {
+            peer_sock
+                .send_to(&u32::MAX.to_be_bytes(), to)
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(is_full(&transport));
+
+        sock.sock().await.send_to(b"out", peer_addr).await.unwrap();
+        let mut buf = [0; 8];
+        let got = tokio::time::timeout(Duration::from_secs(5), peer_sock.recv_from(&mut buf));
+        assert_eq!(got.await.unwrap().unwrap().0, 3);
+
+        let mut got = vec![];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while got.last() != Some(&u32::MAX) {
+                for group in transport.recv().await.batch_iter() {
+                    let (_, packets) = group.unwrap();
+                    got.extend(
+                        packets
+                            .into_iter()
+                            .map(|p| u32::from_be_bytes(p.as_ref().try_into().unwrap())),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the pump goes on");
+        assert!(got.is_sorted());
+        assert!(got.len() >= entries);
     }
 
     /// End to end through [`DirectTransport::new`] and a real socket: the pump's first receive
