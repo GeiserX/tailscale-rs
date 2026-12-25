@@ -388,8 +388,14 @@ pub struct DirectManager {
     env: Env,
     /// Whether the last [`LinkState`] had a network, to see it come back.
     network_up: bool,
+    /// When a [`DerpRecvError`] last published [`MeasureNow`](crate::derp_latency::MeasureNow),
+    /// used to coalesce bursts of DERP errors into one latency re-measure.
+    last_derp_error_measure: Option<tokio::time::Instant>,
     tasks: JoinSet<()>,
 }
+
+/// Minimum interval between `MeasureNow` publications triggered by `DerpRecvError` bursts.
+const DERP_ERROR_MEASURE_COALESCE: Duration = Duration::from_secs(5);
 
 #[kameo::messages]
 impl DirectManager {
@@ -498,11 +504,17 @@ impl DirectManager {
                 self.portmap_note_rebind(sock);
                 if r.is_ok() {
                     self.notify_derp_rebind().await;
+                    if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                        tracing::trace!(error = %e, "publishing MeasureNow after rebind");
+                    }
                 }
                 r
             }
             None => {
                 self.notify_derp_rebind().await;
+                if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                    tracing::trace!(error = %e, "publishing MeasureNow after rebind");
+                }
                 Ok(())
             }
         }
@@ -537,8 +549,9 @@ impl DirectManager {
     /// still re-learns reflexives as the re-ping pongs arrive), mirroring how [`run_stun_prober`]
     /// treats those cases.
     ///
-    /// The bare [`rebind`](Self::rebind) message and the `Device::rebind` path are left UNCHANGED so
-    /// a manual embedder's rebind stays a first-class, probe-free socket swap.
+    /// The bare [`rebind`](Self::rebind) message (the `Device::rebind` path) swaps the socket,
+    /// checks DERP connections, and publishes `MeasureNow` to re-measure home DERP latency without
+    /// running the active peer re-ping or STUN sweep.
     #[message]
     pub async fn rebind_and_reprobe(&self) -> Result<(), ts_magicsock::Error> {
         self.reprobe_after(MagicSock::rebind).await
@@ -1276,6 +1289,11 @@ async fn run_stun_prober(
                     continue;
                 }
                 stun_sweep(&sock, &multiderp, &stun_cursor, &env).await;
+                if env.network_up().await
+                    && let Err(e) = env.publish(crate::derp_latency::MeasureNow).await
+                {
+                    tracing::trace!(error = %e, "publishing periodic MeasureNow");
+                }
             }
         }
     }
@@ -1833,6 +1851,7 @@ impl kameo::Actor for DirectManager {
                     shutdown: env.shutdown.clone(),
                     env,
                     network_up,
+                    last_derp_error_measure: None,
                     tasks,
                 });
             }
@@ -2057,6 +2076,7 @@ impl kameo::Actor for DirectManager {
             shutdown: env.shutdown.clone(),
             env,
             network_up,
+            last_derp_error_measure: None,
             tasks,
         })
     }
@@ -2086,10 +2106,22 @@ impl Message<multiderp::DerpRecvError> for DirectManager {
     ) {
         tracing::debug!(
             region_id = %msg.region,
-            "derp receive error; triggering ReSTUN",
+            "derp receive error; triggering ReSTUN and DERP latency re-measure",
         );
         if let Err(e) = self.re_stun().await {
             tracing::trace!(error = %e, "ReSTUN after derp receive error");
+        }
+        if self.network_up {
+            let now = tokio::time::Instant::now();
+            let due = self.last_derp_error_measure.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= DERP_ERROR_MEASURE_COALESCE
+            });
+            if due {
+                self.last_derp_error_measure = Some(now);
+                if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+                    tracing::trace!(error = %e, "publishing MeasureNow after derp receive error");
+                }
+            }
         }
     }
 }
@@ -2119,6 +2151,9 @@ impl Message<LinkState> for DirectManager {
         }
         if let Err(e) = self.re_stun().await {
             tracing::debug!(error = %e, "re-STUN on the return of the network");
+        }
+        if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
+            tracing::trace!(error = %e, "publishing MeasureNow on the return of the network");
         }
     }
 }
@@ -5110,6 +5145,7 @@ mod tests {
             shutdown: env.shutdown.clone(),
             env,
             network_up: true,
+            last_derp_error_measure: None,
             tasks: JoinSet::new(),
         };
         manager.rebind_and_reprobe().await.unwrap();
@@ -5662,5 +5698,193 @@ mod tests {
         stop2_tx.send(true).unwrap();
         task.await.unwrap();
         stale_task.await.unwrap();
+    }
+
+    struct MeasureNowTap(tokio::sync::mpsc::UnboundedSender<()>);
+
+    impl kameo::Actor for MeasureNowTap {
+        type Args = tokio::sync::mpsc::UnboundedSender<()>;
+        type Error = crate::Error;
+        async fn on_start(tx: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(tx))
+        }
+    }
+
+    impl Message<crate::derp_latency::MeasureNow> for MeasureNowTap {
+        type Reply = ();
+        async fn handle(
+            &mut self,
+            _: crate::derp_latency::MeasureNow,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Calling `Rebind` (the `Device::rebind` path) must publish `MeasureNow` on the bus so
+    /// home DERP latency is re-measured after a daemon-triggered rebind.
+    #[tokio::test]
+    async fn rebind_publishes_measure_now_on_bus() {
+        use kameo::actor::Spawn as _;
+        tokio::time::pause();
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        direct.ask(Rebind).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("Rebind must publish MeasureNow on the bus")
+            .expect("tap channel open");
+
+        shutdown_tx.send(true).unwrap();
+    }
+
+    /// `DerpRecvError` must publish a coalesced `MeasureNow` on the bus, and the periodic
+    /// `run_stun_prober` loop must also publish `MeasureNow` while peers are active and the
+    /// network is up.
+    #[tokio::test]
+    async fn derp_recv_error_and_periodic_prober_publish_measure_now() {
+        use kameo::actor::Spawn as _;
+        let (env, shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp.clone()));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        let rid = ts_derp::RegionId(core::num::NonZeroU32::new(1).unwrap());
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first DerpRecvError must publish MeasureNow")
+            .expect("tap open");
+
+        // A second error within the coalescing window must not emit a duplicate MeasureNow.
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "burst DerpRecvError must be coalesced"
+        );
+
+        // After the coalescing window elapses, another DerpRecvError publishes MeasureNow again.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        direct
+            .ask(multiderp::DerpRecvError { region: rid })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("DerpRecvError after coalescing window must publish MeasureNow")
+            .expect("tap open");
+
+        // Periodic prober publishes MeasureNow when peers are active and network is up.
+        let sock = Arc::new(
+            MagicSock::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                DiscoPrivateKey::random(),
+                NodePrivateKey::random().public_key(),
+            )
+            .await
+            .unwrap(),
+        );
+        let peer = node_with_keys(
+            DiscoPrivateKey::random().public_key(),
+            NodePrivateKey::random().public_key(),
+            "peer",
+        );
+        let prober = tokio::spawn(run_stun_prober(
+            sock,
+            db_with(peer),
+            multiderp,
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            env.clone(),
+        ));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("periodic prober must publish MeasureNow while peers are active")
+            .expect("tap open");
+
+        shutdown_tx.send(true).unwrap();
+        prober.await.unwrap();
+    }
+
+    /// Returning from network-down (`LinkState { up: true }`) must publish `MeasureNow` on the
+    /// bus, while going down or receiving a duplicate `up: true` must not.
+    #[tokio::test]
+    async fn link_state_up_publishes_measure_now() {
+        use kameo::actor::Spawn as _;
+        let (env, _shutdown_tx) = crate::peer_tracker::tka_tests::test_env_with_shutdown();
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (_home_tx, home_rx) = tokio::sync::watch::channel(None);
+        let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tap = MeasureNowTap::spawn(tx);
+        env.subscribe::<crate::derp_latency::MeasureNow>(&tap)
+            .await
+            .unwrap();
+
+        // Going down must not publish MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: false })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "link down must not publish MeasureNow"
+        );
+
+        // Coming back up must publish MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: true })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("link up after down must publish MeasureNow")
+            .expect("tap open");
+
+        // Duplicate up must not publish a second MeasureNow.
+        direct
+            .ask(crate::control_runner::LinkState { up: true })
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate link up must not publish MeasureNow"
+        );
     }
 }

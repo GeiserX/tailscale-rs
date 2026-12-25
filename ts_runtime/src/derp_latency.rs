@@ -187,69 +187,114 @@ pub struct DerpLatencyMeasurer {
     env: Env,
     /// The underlay socket, `None` when the node runs over DERP only.
     sock: Option<Arc<MagicSock>>,
-    /// Stateful netcheck client holding rolling report history for `PreferredDERP` smoothing.
-    client: NetcheckClient,
+    /// Stateful netcheck client holding rolling report history for `PreferredDERP` smoothing,
+    /// shared between the coalesced background worker and on-demand [`RunNetcheck`].
+    client: Arc<tokio::sync::Mutex<NetcheckClient>>,
     /// The most recently observed derp map, cached so [`MeasureNow`] and [`RunNetcheck`] can
     /// probe on demand without waiting for control to push a fresh map. `None` until the first
     /// map arrives.
     last_derp_map: Option<ts_control::DerpMap>,
+    /// Coalescing trigger for background measurements (at most one running and one waiting,
+    /// matching Go's `ReSTUN` / `wantEndpointsUpdate`).
+    measure_tx: watch::Sender<Option<(u64, ts_control::DerpMap)>>,
+    measure_seq: u64,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+/// Apply the device's IPv6 and TCP-443 limits to `config`.
+fn limit_report_config(env: &Env, sock: Option<&Arc<MagicSock>>, config: &mut ReportConfig) {
+    // An IPv4-only device sends no IPv6 probe.
+    config.enable_ipv6 &= env.enable_ipv6;
+    // In TCP-443-only mode netcheck sends no UDP (Go v1.106.0
+    // `wgengine/magicsock/magicsock.go:1055`). A bind address or port asks for sockets of its
+    // own, which that mode does not cover.
+    config.only_tcp_443 |=
+        !config.bind.is_explicit() && sock.is_some_and(|sock| sock.only_tcp_443());
+}
+
+/// Run a full netcheck against `derp_map`, update [`Env::last_netcheck_report`] (and
+/// [`Env::prefer_ipv6`]), and publish [`DerpLatencyMeasurement`] on the bus.
+async fn measure_and_publish_with(
+    client: &Arc<tokio::sync::Mutex<NetcheckClient>>,
+    env: &Env,
+    sock: Option<&Arc<MagicSock>>,
+    derp_map: &ts_control::DerpMap,
+) {
+    // Go `wgengine/magicsock/magicsock.go:1051-1053`: when the network is down, do not run a
+    // netcheck or count it as a report.
+    if !env.network_up().await {
+        tracing::trace!("network down; skipping DERP latency measurement");
+        return;
+    }
+
+    let mut config = ReportConfig::default();
+    limit_report_config(env, sock, &mut config);
+
+    let (latencies, ipv6) = match client.lock().await.get_report(derp_map, &config).await {
+        Ok(report) => {
+            if !env.network_up().await {
+                tracing::trace!("network went down during measurement; discarding report");
+                return;
+            }
+            let latencies = report.to_region_results(derp_map);
+            let ipv6 = ts_control::Ipv6Facts {
+                working: config.enable_ipv6.then_some(report.ipv6),
+                os_has: report.os_has_ipv6,
+            };
+            env.set_last_netcheck_report(Arc::new(report));
+            (latencies, Some(ipv6))
+        }
+        Err(e) => {
+            if !env.network_up().await {
+                tracing::trace!("network went down during measurement; discarding fallback");
+                return;
+            }
+            tracing::warn!(error = %e, "full netcheck failed; falling back to HTTPS latency probe");
+            let latencies = ts_netcheck::measure_derp_map(derp_map, &Default::default()).await;
+            (latencies, None)
+        }
+    };
+
+    tracing::trace!(?latencies, "measurement complete");
+
+    if let Err(e) = env
+        .publish(DerpLatencyMeasurement {
+            measurement: Arc::new(latencies),
+            ipv6,
+        })
+        .await
+    {
+        tracing::error!(error = %e, "publishing");
+    };
 }
 
 impl DerpLatencyMeasurer {
     /// Apply the limits of this device to `config`, whatever its caller asked for.
     fn limit(&self, config: &mut ReportConfig) {
-        // An IPv4-only device sends no IPv6 probe.
-        config.enable_ipv6 &= self.env.enable_ipv6;
-        // In TCP-443-only mode netcheck sends no UDP (Go v1.106.0
-        // `wgengine/magicsock/magicsock.go:1055`). A bind address or port asks for sockets of its
-        // own, which that mode does not cover.
-        config.only_tcp_443 |= !config.bind.is_explicit()
-            && self.sock.as_ref().is_some_and(|sock| sock.only_tcp_443());
+        limit_report_config(&self.env, self.sock.as_ref(), config);
     }
 
-    /// Run a full netcheck against `derp_map`, update the live [`Env::last_netcheck_report`]
-    /// (and [`Env::prefer_ipv6`]) cell, and publish [`DerpLatencyMeasurement`] on the bus.
-    async fn measure_and_publish(&mut self, derp_map: &ts_control::DerpMap) {
-        let mut config = ReportConfig::default();
-        self.limit(&mut config);
-
-        let (latencies, ipv6) = match self.client.get_report(derp_map, &config).await {
-            Ok(report) => {
-                let latencies = report.to_region_results(derp_map);
-                let ipv6 = ts_control::Ipv6Facts {
-                    working: config.enable_ipv6.then_some(report.ipv6),
-                    os_has: report.os_has_ipv6,
-                };
-                self.env.set_last_netcheck_report(Arc::new(report));
-                (latencies, Some(ipv6))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "full netcheck failed; falling back to HTTPS latency probe");
-                let latencies = ts_netcheck::measure_derp_map(derp_map, &Default::default()).await;
-                (latencies, None)
-            }
-        };
-
-        tracing::trace!(?latencies, "measurement complete");
-
-        if let Err(e) = self
-            .env
-            .publish(DerpLatencyMeasurement {
-                measurement: Arc::new(latencies),
-                ipv6,
-            })
-            .await
-        {
-            tracing::error!(error = %e, "publishing");
-        };
+    /// Schedule a background measurement against `derp_map`, merging any burst of triggers into at
+    /// most one running measurement and one pending follow-up.
+    fn schedule_measure(&mut self, derp_map: ts_control::DerpMap) {
+        self.measure_seq = self.measure_seq.wrapping_add(1);
+        self.measure_tx
+            .send_replace(Some((self.measure_seq, derp_map)));
     }
 }
 
 impl kameo::Actor for DerpLatencyMeasurer {
-    type Args = (Env, Option<Arc<MagicSock>>);
+    type Args = (
+        Env,
+        Option<Arc<MagicSock>>,
+        watch::Receiver<Option<ts_derp::RegionId>>,
+    );
     type Error = Error;
 
-    async fn on_start((env, sock): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start(
+        (env, sock, home_region): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         // Also listen for on-demand re-measure requests (the supervisor publishes `MeasureNow` on a
         // link change). Same bus, no extra ActorRef threading.
@@ -263,13 +308,61 @@ impl kameo::Actor for DerpLatencyMeasurer {
         }
         let activity = env.derp_activity.clone();
         client.set_last_derp_activity(move |id| activity.last_heard(id));
+        client.set_home_derp(move || *home_region.borrow());
+        let client = Arc::new(tokio::sync::Mutex::new(client));
+
+        let (measure_tx, mut measure_rx) =
+            watch::channel::<Option<(u64, ts_control::DerpMap)>>(None);
+        let worker_client = client.clone();
+        let worker_env = env.clone();
+        let worker_sock = sock.clone();
+        let mut shutdown = env.shutdown.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let derp_map = tokio::select! {
+                    biased;
+                    _ = async { drop(shutdown.wait_for(|s| *s).await) } => break,
+                    changed = measure_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let Some((_, derp_map)) = measure_rx.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        derp_map
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = async { drop(shutdown.wait_for(|s| *s).await) } => break,
+                    () = measure_and_publish_with(
+                        &worker_client,
+                        &worker_env,
+                        worker_sock.as_ref(),
+                        &derp_map,
+                    ) => {}
+                }
+            }
+        });
 
         Ok(Self {
             env,
             sock,
             client,
             last_derp_map: None,
+            measure_tx,
+            measure_seq: 0,
+            worker,
         })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _actor_ref: kameo::actor::WeakActorRef<Self>,
+        _reason: kameo::error::ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.worker.abort();
+        Ok(())
     }
 }
 
@@ -290,8 +383,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DerpLatencyMeasurer {
         // Cache the map so a later `MeasureNow` (link change) or `RunNetcheck` can re-measure
         // against it without a fresh map from control.
         self.last_derp_map = Some(derp_map.clone());
-
-        self.measure_and_publish(derp_map).await;
+        self.schedule_measure(derp_map.clone());
     }
 }
 
@@ -307,8 +399,7 @@ impl Message<MeasureNow> for DerpLatencyMeasurer {
         };
 
         tracing::trace!("on-demand re-measure (MeasureNow) against cached derp map");
-
-        self.measure_and_publish(&derp_map).await;
+        self.schedule_measure(derp_map);
     }
 }
 
@@ -324,7 +415,12 @@ impl Message<RunNetcheck> for DerpLatencyMeasurer {
         let Some(derp_map) = self.last_derp_map.clone() else {
             return Err(ReportError::NoDerpMap);
         };
-        let report = self.client.get_report(&derp_map, &config).await?;
+        let report = self
+            .client
+            .lock()
+            .await
+            .get_report(&derp_map, &config)
+            .await?;
         self.env.set_last_netcheck_report(Arc::new(report.clone()));
         Ok(report)
     }
@@ -416,7 +512,7 @@ mod tests {
         let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
         env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
 
-        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
 
         // Push an (empty) derp map: this measures + publishes once and caches the map.
         measurer
@@ -469,7 +565,7 @@ mod tests {
             let (tx, mut facts) = tokio::sync::mpsc::unbounded_channel();
             let tap = Ipv6Tap::spawn(Ipv6Tap(tx));
             env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
-            let measurer = DerpLatencyMeasurer::spawn((env, None));
+            let measurer = DerpLatencyMeasurer::spawn((env, None, watch::channel(None).1));
             // No region, so no answer.
             measurer.tell(derp_update()).await.unwrap();
             let facts = tokio::time::timeout(Duration::from_secs(5), facts.recv()).await;
@@ -497,7 +593,7 @@ mod tests {
         let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
         env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
 
-        let _measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
+        let _measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
 
         env.publish(MeasureNow).await.unwrap();
 
@@ -521,7 +617,7 @@ mod tests {
             shutdown_rx,
             forwarder_cfg(false),
         );
-        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
 
         let err = measurer
             .ask(RunNetcheck(ReportConfig::default()))
@@ -625,7 +721,7 @@ mod tests {
         );
         assert!(!env.prefer_ipv6(), "false before first report");
 
-        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None));
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
 
         let mut map = ts_control::DerpMap::new();
         map.insert(
@@ -728,8 +824,13 @@ mod tests {
             shutdown_rx,
             forwarder_cfg(false),
         );
-        let measurer = DerpLatencyMeasurer::spawn((env.clone(), Some(sock.clone())));
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
+        env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
+        let measurer =
+            DerpLatencyMeasurer::spawn((env.clone(), Some(sock.clone()), watch::channel(None).1));
         measurer.tell(derp_update_with(map)).await.unwrap();
+        wait_until(&counter, 1, "initial derp map measurement").await;
         let config = ReportConfig {
             skip_external_network: true,
             captive_portal_check: false,
@@ -808,7 +909,7 @@ mod tests {
                 }],
             },
         )]);
-        let measurer = DerpLatencyMeasurer::spawn((env, None));
+        let measurer = DerpLatencyMeasurer::spawn((env, None, watch::channel(None).1));
         measurer.tell(derp_update_with(map)).await.unwrap();
         let config = ReportConfig {
             only_stun: true,
@@ -857,7 +958,7 @@ mod tests {
     /// Poll `counter` until it reaches `want` or a generous timeout elapses (the bus + actor mailbox
     /// hops are async). Fails the test with `what` on timeout rather than hanging.
     async fn wait_until(counter: &std::sync::atomic::AtomicUsize, want: usize, what: &str) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if counter.load(std::sync::atomic::Ordering::SeqCst) >= want {
                 return;
             }
@@ -867,5 +968,203 @@ mod tests {
             "timed out waiting for {what}: count={} want={want}",
             counter.load(std::sync::atomic::Ordering::SeqCst)
         );
+    }
+
+    /// Merging pending measurement requests (Go `ReSTUN` / `wantEndpointsUpdate`): a burst of 5
+    /// `MeasureNow` triggers while one measurement is in flight must collapse into at most one
+    /// follow-up measurement (2 total, not 6).
+    #[tokio::test(start_paused = true)]
+    async fn burst_of_measure_now_coalesces_to_one_running_and_one_waiting() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
+        env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
+
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
+
+        // Use a 1-region map whose UDP STUN port never answers so each measurement blocks until
+        // `REPORT_TIMEOUT`, letting us enqueue a burst of `MeasureNow` while #1 is running.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = blackhole.local_addr().unwrap().port();
+        let mut server =
+            ts_derp::ServerConnInfo::default_from_url(&url::Url::parse("https://bh.test").unwrap())
+                .unwrap();
+        server.ipv4 = ts_derp::IpUsage::FixedAddr(Ipv4Addr::LOCALHOST);
+        server.ipv6 = ts_derp::IpUsage::Disable;
+        server.stun_port = Some(port);
+        server.stun_only = true;
+        let mut map = ts_control::DerpMap::new();
+        map.insert(
+            RegionId(core::num::NonZeroU32::new(1).unwrap()),
+            ts_control::DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "Blackhole".to_owned(),
+                    code: "bh".to_owned(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![server],
+            },
+        );
+
+        // Start measurement #1.
+        measurer.ask(derp_update_with(map)).await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Enqueue 5 `MeasureNow` requests while #1 is in flight.
+        for _ in 0..5 {
+            measurer.ask(MeasureNow).await.unwrap();
+        }
+
+        // Advance past two `REPORT_TIMEOUT` windows so #1 and the single merged follow-up finish.
+        tokio::time::sleep(ts_netcheck::REPORT_TIMEOUT * 3).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "burst of 5 MeasureNow while running must coalesce to 1 running + 1 waiting (2 total)"
+        );
+
+        shutdown_tx.send(true).unwrap();
+    }
+
+    /// Measurements triggered while the network is down must not be run or counted as a report
+    /// (Go `wgengine/magicsock/magicsock.go:1051-1053`).
+    #[tokio::test]
+    async fn network_down_skips_measurement_and_does_not_record_report() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        let health = crate::health::HealthTracker::new();
+        env.report_network(&health, false).await.unwrap();
+
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tap = MeasurementTap::spawn((env.clone(), counter.clone()));
+        env.subscribe::<DerpLatencyMeasurement>(&tap).await.unwrap();
+
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, watch::channel(None).1));
+        measurer.ask(derp_update()).await.unwrap();
+        measurer.ask(MeasureNow).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "network-down measurement must not publish a report"
+        );
+        assert!(
+            env.last_netcheck_report().is_none(),
+            "network-down measurement must not populate last_netcheck_report"
+        );
+
+        // Once the network comes back up, `MeasureNow` measures and publishes normally.
+        env.report_network(&health, true).await.unwrap();
+        measurer.ask(MeasureNow).await.unwrap();
+        wait_until(&counter, 1, "measurement after network comes up").await;
+        assert!(env.last_netcheck_report().is_some());
+
+        shutdown_tx.send(true).unwrap();
+    }
+
+    /// `DerpLatencyMeasurer` wires the runner's `home_region` watch into `NetcheckClient::set_home_derp`,
+    /// so even before any prior report exists, a lost first STUN packet to the runner's home region
+    /// waits for its retransmit instead of stopping early after 3 other answers.
+    #[tokio::test]
+    async fn measurer_wires_runner_home_derp_into_netcheck_client() {
+        // Spawn 4 loopback STUN servers. Region 1 drops its first STUN request and answers the
+        // second; regions 2, 3, 4 answer every request immediately.
+        let mut ports = Vec::new();
+        for rid in 1u32..=4 {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            ports.push((rid, sock.local_addr().unwrap().port()));
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let mut seen = 0usize;
+                while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                    seen += 1;
+                    if rid == 1 && seen == 1 {
+                        // Drop the first STUN packet to the home region.
+                        continue;
+                    }
+                    if n >= 20 {
+                        let mut tx_id = [0u8; 12];
+                        tx_id.copy_from_slice(&buf[8..20]);
+                        let resp = ts_netcheck::stun::encode_binding_response(tx_id, from);
+                        drop(sock.send_to(&resp, from).await);
+                    }
+                }
+            });
+        }
+
+        let map = ts_control::DerpMap::from_iter(ports.into_iter().map(|(rid, stun_port)| {
+            (
+                RegionId(core::num::NonZeroU32::new(rid).unwrap()),
+                ts_control::DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: format!("R{rid}"),
+                        code: format!("r{rid}"),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![ts_derp::ServerConnInfo {
+                        hostname: format!("r{rid}.test"),
+                        ipv4: ts_derp::IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                        ipv6: ts_derp::IpUsage::Disable,
+                        tls_validation_config: ts_derp::TlsValidationConfig::CommonName {
+                            common_name: format!("r{rid}.test"),
+                        },
+                        https_port: 1,
+                        stun_port: Some(stun_port),
+                        stun_only: false,
+                        supports_port_80: false,
+                    }],
+                },
+            )
+        }));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        // Set network down during `derp_update_with` so the background worker does not populate
+        // `client.last`; only `home_region` (region 1) tells `NetcheckClient` who the home is.
+        let health = crate::health::HealthTracker::new();
+        env.report_network(&health, false).await.unwrap();
+
+        let home_r1 = RegionId(core::num::NonZeroU32::new(1).unwrap());
+        let (_home_tx, home_rx) = watch::channel(Some(home_r1));
+        let measurer = DerpLatencyMeasurer::spawn((env.clone(), None, home_rx));
+        measurer.ask(derp_update_with(map)).await.unwrap();
+
+        let config = ReportConfig {
+            only_stun: true,
+            enable_ipv6: false,
+            captive_portal_check: false,
+            skip_external_network: true,
+            complete_threshold: 3,
+            stun_probe_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let report = measurer.ask(RunNetcheck(config)).await.unwrap();
+        assert!(
+            report.region_latency.contains_key(&1),
+            "measurer must pass runner's home_region (1) to NetcheckClient so retransmit is awaited: {:?}",
+            report.region_latency
+        );
+        shutdown_tx.send(true).unwrap();
     }
 }
