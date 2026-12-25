@@ -184,12 +184,22 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
 
 /// Resolve `(host, port)` and dial the first address that connects, applying
 /// [`apply_underlay_bypass`] to each socket before `connect(2)`.
+///
+/// # Panics
+///
+/// Panics if at least two different addresses are left to dial and the Tokio runtime has no time
+/// driver (`enable_time` or `enable_all`).
 pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
     connect_tcp_host_where(host, port, |_| true).await
 }
 
 /// [`connect_tcp_host`], but only to the resolved addresses that `wanted` accepts, such as those
 /// of one address family.
+///
+/// # Panics
+///
+/// Panics if at least two different addresses are left to dial and the Tokio runtime has no time
+/// driver (`enable_time` or `enable_all`).
 pub async fn connect_tcp_host_where(
     host: &str,
     port: u16,
