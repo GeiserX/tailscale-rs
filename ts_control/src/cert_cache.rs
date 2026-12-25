@@ -688,6 +688,13 @@ impl CertCache {
     /// Call `issuer` for `domain`, and remember a rate limit that it reports. The caller holds the
     /// lock of the domain, so whoever waits for it sees the limit.
     async fn issue(&self, domain: &str, issuer: &dyn CertIssuer) -> Result<CertBundle, CertError> {
+        // Both callers checked that an earlier limit is over. Without this, a wall clock that is set
+        // back could make it active again.
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .rate_limits
+            .remove(domain);
         let result = issuer.issue(domain).await;
         if let Err(CertError::RateLimited {
             retry_after,
@@ -3116,6 +3123,59 @@ mod tests {
                     cache.get_or_issue(domain, None, &issuer).await.unwrap();
                 }
             }
+        }
+    }
+
+    /// An issuer whose CA refuses the first order with a rate limit, and then fails each time.
+    #[derive(Default)]
+    struct LimitedThenBroken(AtomicUsize);
+
+    impl CertIssuer for LimitedThenBroken {
+        fn issue(
+            &self,
+            _domain: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<CertBundle, CertError>> + Send + '_>> {
+            let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                Err(if first {
+                    CertError::RateLimited {
+                        retry_after: Some(Duration::from_secs(7200)),
+                        detail: "too many".into(),
+                    }
+                } else {
+                    CertError::Acme("broken".into())
+                })
+            })
+        }
+    }
+
+    /// A rate limit that ended because the clock was set forward stays over when the clock is set
+    /// back, also if the order after it failed.
+    #[tokio::test]
+    async fn a_rate_limit_that_is_over_does_not_come_back() {
+        let domain = "node.tailnet.ts.net";
+        for background in [false, true] {
+            let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+            let clock = Arc::new(FakeClock::new(start));
+            let cache = Arc::new(CertCache::with_clock(clock.clone()));
+            let issuer = LimitedThenBroken::default();
+            let _watched = cache.resolver_for(domain).unwrap();
+            cache.get_or_issue(domain, None, &issuer).await.unwrap_err();
+
+            clock.set_wall(TimeDelta::hours(2));
+            if background {
+                assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
+            } else {
+                cache.get_or_issue(domain, None, &issuer).await.unwrap_err();
+            }
+            assert_eq!(issuer.0.load(Ordering::SeqCst), 2);
+
+            clock.set_wall(TimeDelta::hours(-2));
+            match cache.get_or_issue(domain, None, &issuer).await {
+                Err(CertError::Acme(_)) => {}
+                other => panic!("background {background}: {other:?}"),
+            }
+            assert_eq!(issuer.0.load(Ordering::SeqCst), 3);
         }
     }
 
