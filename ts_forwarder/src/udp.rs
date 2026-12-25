@@ -10,15 +10,13 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::Instant,
-};
+use tokio::time::Instant;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::UdpSocket as OverlayUdpSocket};
 
 use crate::{
     class::RouteTable,
     dialer::RealDialer,
+    flows::{Flows, Permit},
     ipv6_reject::{ip_builder, reject_ipv6},
     syn_gate::Reply,
 };
@@ -41,17 +39,6 @@ fn udp_idle(port: u16) -> Duration {
 const UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max payload we read from a real reply socket in one go.
 const MAX_DATAGRAM: usize = 65_535;
-/// Max concurrent UDP flows per port. Each flow holds a real OS socket (an fd) plus a reply-pump
-/// task, so without a cap a peer sweeping many distinct `(peer, dst)` pairs on one port would
-/// materialize an unbounded number of sockets/tasks between reap cycles — process-wide fd
-/// exhaustion. At the cap a datagram that would open a *new* flow is dropped (fail-closed, never
-/// dialed), so existing flows keep working and the reaper frees slots as flows idle out. Mirrors
-/// the TCP path's `MAX_INFLIGHT_SPLICES`. Go has no such limit: its netstack opens a socket for every
-/// forwarded flow (v1.106.0 `wgengine/netstack/netstack.go:2030-2084,2138-2189`).
-///
-/// `pub(crate)` so the all-port manager's global-cap sizing invariant can be asserted in tests.
-pub(crate) const MAX_UDP_FLOWS: usize = 512;
-
 /// State for one active UDP flow, keyed by `(peer, dst)`.
 struct FlowState {
     real: Arc<tokio::net::UdpSocket>,
@@ -60,11 +47,8 @@ struct FlowState {
     /// updates it too, so a flow that mostly receives (a stream answering a quiet client) is not
     /// reaped while replies are still flowing.
     last: Arc<AtomicU64>,
-    /// Owned permit from the optional process-wide (cross-port) flow semaphore, held for the
-    /// flow's lifetime: it is released when this `FlowState` is dropped (i.e. when the flow is
-    /// reaped for idleness or removed on a send error), freeing a slot in the global budget.
-    /// `None` when no global cap is configured (the explicit-port path).
-    _global_permit: Option<OwnedSemaphorePermit>,
+    /// Given back when the flow is reaped, or removed on a send error.
+    _permit: Permit,
     /// The port's live-flow count, decremented when this flow ends.
     live: Option<Arc<AtomicUsize>>,
 }
@@ -85,12 +69,8 @@ impl Drop for FlowState {
 /// a real OS UDP socket; replies are sent back with the source spoofed as the original
 /// destination so the peer sees answers from the address it targeted.
 ///
-/// `global_flows` is an optional process-wide flow semaphore shared across *all* port relays of
-/// an all-port forwarder. When `Some`, opening a NEW flow must acquire a global permit (in
-/// addition to this relay's per-port [`MAX_UDP_FLOWS`] bound); at the global cap the datagram is
-/// dropped (fail-closed). The permit is stored in the flow's [`FlowState`] and released when the
-/// flow ends, so it bounds the *aggregate* flow count across the up-to-`MAX_PORTS` relays
-/// all-port mode can spawn. When `None` (the explicit-port path) only the per-port cap applies.
+/// A flow that [`Flows`] has no room for is not opened (fail-closed, no dial and no socket), and its
+/// datagram is dropped. Open flows go on.
 ///
 /// `reject` sends a packet back to the peer. An IPv6 datagram that cannot be forwarded is refused
 /// through it, see [`refuse_ipv6`].
@@ -105,7 +85,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
     port: u16,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
-    global_flows: Option<Arc<Semaphore>>,
+    capacity: Flows,
     reject: Option<Reply>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     live: Option<Arc<AtomicUsize>>,
@@ -142,36 +122,9 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                         flow.real.clone()
                     }
                     None => {
-                        // Bound concurrent flows per port: at the cap, drop a datagram that would
-                        // open a NEW flow (fail-closed — no dial, no socket/task) rather than let a
-                        // dst-sweep exhaust fds. Existing flows are unaffected; the reaper frees
-                        // slots as flows idle out.
-                        if flows.len() >= MAX_UDP_FLOWS {
-                            tracing::warn!(
-                                %dst, %peer, max = MAX_UDP_FLOWS,
-                                "drop: at max concurrent udp flows"
-                            );
+                        // Before the dial, so that a refused flow opens no socket.
+                        let Some(permit) = capacity.udp(peer.ip()) else {
                             continue;
-                        }
-                        // Then, if a global (cross-port) cap is configured, reserve a global slot
-                        // for this new flow. Non-blocking `try_acquire_owned` so the recv loop is
-                        // never stalled; at the global cap we DROP the datagram (fail-closed, no
-                        // dial/socket), exactly like the per-port drop. The permit is held in the
-                        // flow's `FlowState` and released when the flow ends. `None` => no global
-                        // gate (behaves as before). Acquired before the dial so an over-cap flow
-                        // opens no real socket.
-                        let global_permit = match &global_flows {
-                            Some(sem) => {
-                                let Ok(gp) = sem.clone().try_acquire_owned() else {
-                                    tracing::warn!(
-                                        %dst, %peer,
-                                        "drop: at max GLOBAL udp flows"
-                                    );
-                                    continue;
-                                };
-                                Some(gp)
-                            }
-                            None => None,
                         };
                         let Some(class) = routes.borrow().classify(dst.ip()) else {
                             tracing::warn!(%dst, %peer, "drop: destination not advertised");
@@ -212,7 +165,7 @@ pub(crate) async fn run_udp_port<D: RealDialer>(
                                 real: real.clone(),
                                 pump,
                                 last,
-                                _global_permit: global_permit,
+                                _permit: permit,
                                 live: live.clone().inspect(|l| {
                                     l.fetch_add(1, Ordering::Relaxed);
                                 }),
@@ -327,7 +280,7 @@ mod tests {
             echo_addr.port(),
             routes,
             Arc::new(crate::DirectDialer),
-            None,
+            Flows::default(),
             None,
             Some(ready),
             None,
@@ -355,6 +308,102 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), round_trip)
             .await
             .expect("the datagram was never relayed");
+    }
+
+    /// A peer that opens all the flows it can leaves room for another one. A flow gives its share
+    /// back when its dial fails, when it is idle and when the relay ends.
+    #[tokio::test]
+    async fn a_port_is_shared_by_all_peers_and_every_flow_gives_its_share_back() {
+        /// Dials what listens on the loopback address. Port 1 cannot be dialed.
+        struct ToSink(SocketAddr);
+        impl RealDialer for ToSink {
+            async fn dial_tcp(
+                &self,
+                _: crate::FlowClass,
+                _: SocketAddr,
+            ) -> Result<tokio::net::TcpStream, crate::DialError> {
+                unreachable!()
+            }
+            async fn dial_udp(
+                &self,
+                class: crate::FlowClass,
+                dst: SocketAddr,
+                src_port: u16,
+            ) -> Result<crate::DialedUdp, crate::DialError> {
+                if src_port == 1 {
+                    return Err(crate::DialError::NotAdvertised);
+                }
+                let mut dialed = crate::DirectDialer.dial_udp(class, self.0, 0).await?;
+                dialed.spoof_src = dst.ip();
+                Ok(dialed)
+            }
+        }
+
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let limits = crate::FlowLimits {
+            sockets: 60,
+            ..Default::default()
+        };
+        let flows = Flows::with_limits(limits);
+        let (peer_ip, peer_ch, fwd_ch) = crate::tcp::tests::linked_stacks().await;
+        let (_routes_tx, routes) =
+            tokio::sync::watch::channel(RouteTable::new(["198.51.100.0/24".parse().unwrap()]));
+        let live = Arc::new(AtomicUsize::new(0));
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        let relay = tokio::spawn(run_udp_port(
+            fwd_ch,
+            443,
+            routes,
+            Arc::new(ToSink(sink.local_addr().unwrap())),
+            flows.clone(),
+            None,
+            Some(ready),
+            Some(live.clone()),
+        ));
+        bound.await.unwrap();
+
+        let wait_for = async |open: usize| {
+            let reached = async {
+                while live.load(Ordering::Relaxed) != open || flows.is_unused() != (open == 0) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+            let now = live.load(Ordering::Relaxed);
+            assert!(reached.is_ok(), "{now} flows, not {open}");
+        };
+        // Send a datagram from `peer` to each of `n` hosts. Then `open` flows are there, no more.
+        let send = async |peer: IpAddr, port: u16, n: u8, open: usize| {
+            let sock = peer_ch.udp_bind(SocketAddr::new(peer, port)).await.unwrap();
+            for host in 0..n {
+                let dst = SocketAddr::from(([198, 51, 100, host], 443));
+                sock.send_to(dst, b"hi").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for(open).await;
+        };
+        send(peer_ip.into(), 1, 9, 0).await;
+        send(peer_ip.into(), 20000, 100, 40).await;
+        {
+            use ts_netstack_smoltcp::netcore::NetstackControl;
+            let other = std::net::Ipv4Addr::new(100, 64, 0, 2);
+            peer_ch
+                .set_ips([peer_ip.into(), other.into()])
+                .await
+                .unwrap();
+            send(other.into(), 20000, 5, 45).await;
+        }
+        tokio::time::pause();
+        tokio::time::sleep(UDP_IDLE * 2).await;
+        tokio::time::resume();
+        wait_for(0).await;
+
+        send(peer_ip.into(), 20001, 5, 5).await;
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(flows.is_unused(), "the end of the relay keeps shares");
     }
 
     /// A datagram to a port on which nothing listens yet comes back as an error of the socket. The
@@ -436,7 +485,7 @@ mod tests {
             443,
             routes,
             Arc::new(Report(dialed)),
-            None,
+            Flows::default(),
             None,
             Some(ready),
             None,
@@ -483,7 +532,7 @@ mod tests {
             443,
             routes,
             Arc::new(dialer),
-            None,
+            Flows::default(),
             Some(Arc::new(move |packet| drop(refused.send(packet)))),
             Some(ready),
             None,

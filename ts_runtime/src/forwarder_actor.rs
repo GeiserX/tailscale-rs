@@ -16,8 +16,8 @@ use netstack::{
 };
 use tokio::task::JoinSet;
 use ts_forwarder::{
-    Admit, DirectDialer, ExitDnsDialer, Forwarder, HostExitDialer, PortGate, ProxyExitDialer,
-    RealDialer, RouteTable, RouteUpdater, SynGate,
+    Admit, DirectDialer, ExitDnsDialer, FlowLimits, Forwarder, HostExitDialer, PortGate,
+    ProxyExitDialer, RealDialer, RouteTable, RouteUpdater, SynGate,
 };
 
 use crate::{
@@ -54,6 +54,7 @@ fn spawn_forwarder<D: RealDialer>(
     ingress: netstack::WakingPipeSender,
     replies: OverlayToDataplane,
     budget: SharedRejectBudget,
+    limits: FlowLimits,
 ) -> (RouteUpdater, SynGate, Option<PortGate>) {
     let (mut forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
@@ -65,6 +66,7 @@ fn spawn_forwarder<D: RealDialer>(
             None,
         ),
     };
+    forwarder.set_flow_limits(limits);
     let syn_gate = forwarder.syn_gate_with_ping_replies(
         ingress,
         rejection_sender(replies.clone(), budget),
@@ -213,15 +215,18 @@ impl kameo::Actor for ForwarderActor {
     type Args = (
         Env,
         netstack::netcore::Config,
+        // `Config::forward_memory`.
+        Option<usize>,
         OverlayToDataplane,
         OverlayFromDataplane,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, config, netstack_up, netstack_down): Self::Args,
+        (env, config, forward_memory, netstack_up, netstack_down): Self::Args,
         _slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
+        let limits = crate::forwarder_limits::flow_limits(&config, forward_memory);
         let max_batch_bytes = crate::netstack_actor::EGRESS_BATCH.saturating_mul(config.mtu);
         let (
             mut netstack,
@@ -309,6 +314,7 @@ impl kameo::Actor for ForwarderActor {
                     netstack_down_tx.clone(),
                     replies,
                     reject_budget,
+                    limits,
                 )
             }
             DialerChoice::HostExit => spawn_forwarder(
@@ -322,6 +328,7 @@ impl kameo::Actor for ForwarderActor {
                 netstack_down_tx.clone(),
                 replies,
                 reject_budget,
+                limits,
             ),
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
@@ -334,6 +341,7 @@ impl kameo::Actor for ForwarderActor {
                 netstack_down_tx.clone(),
                 replies,
                 reject_budget,
+                limits,
             ),
         };
 
@@ -677,7 +685,7 @@ mod tests {
             crate::dataplane::DatapathActivity::new(),
         );
         let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = ForwarderActor::spawn((env, Default::default(), up, down_rx));
+        let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
         down_tx
             .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
             .unwrap();
@@ -695,6 +703,44 @@ mod tests {
             .await
             .expect("the destination was not dialed")
             .unwrap();
+        forwarder.kill();
+    }
+
+    /// `Config::forward_memory` reaches the running forwarder: without room for a connection, it
+    /// refuses one and does not dial.
+    #[tokio::test]
+    async fn forward_memory_limits_the_running_forwarder() {
+        use kameo::actor::Spawn as _;
+        use netstack::netcore::smoltcp::wire::{Ipv6Packet, TcpPacket};
+
+        let backend = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let std::net::SocketAddr::V6(to) = backend.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig {
+                forward_routes: vec!["::1/128".parse().unwrap()],
+                ..cfg(true, false)
+            },
+        );
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+            crate::dataplane::DatapathActivity::new(),
+        );
+        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = ForwarderActor::spawn((env, Default::default(), Some(1), up, down_rx));
+        down_tx
+            .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
+            .unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the SYN was swallowed")
+            .unwrap();
+        let ip = Ipv6Packet::new_checked(answer[0].as_ref()).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.rst(), "expected a reset, got {tcp}");
         forwarder.kill();
     }
 
@@ -723,7 +769,7 @@ mod tests {
             .expect("filler occupies the bounded slot");
 
         let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = ForwarderActor::spawn((env, Default::default(), up, down_rx));
+        let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
 
         // Feed a burst of IPv6 packets into the forwarder ingress pump while the dataplane is full.
         for _ in 0..16 {

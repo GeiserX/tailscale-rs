@@ -226,6 +226,18 @@ pub struct Config {
     /// many flows. [`Self::tcp_receive_buffer_size`] can override the receive side.
     pub tcp_buffer_size: Option<usize>,
 
+    /// How many bytes the forwarded flows of all peers may take together. A TCP connection takes
+    /// its send and its receive buffer, 512 KiB by default, a UDP flow takes 64 KiB, and a port
+    /// opened by [`Self::forward_all_ports`] takes as much as a connection. A flow for which there
+    /// is no room is refused. One peer gets at most two thirds, and less while others use more, so
+    /// it cannot shut them out.
+    ///
+    /// `None` and zero mean room for 3072 TCP connections: 1.5 GiB with the default buffers, and at
+    /// least 192 MiB. Lower it on a host with little memory. A higher value admits more
+    /// connections, but each open one adds work to every packet. Flows also never use more than
+    /// three quarters of the files that the process may open when it starts.
+    pub forward_memory: Option<usize>,
+
     /// Optional WireGuard persistent keepalive. Defaults to `None`, matching Go Tailscale
     /// v1.106.0 (`wgengine/wgcfg/config.go:28-39`). Set a positive interval to opt in.
     ///
@@ -793,6 +805,7 @@ impl From<&Config> for ts_control::Config {
             exit_node_dns: value.exit_node_dns,
             tcp_receive_buffer_size: value.tcp_receive_buffer_size,
             tcp_buffer_size: value.tcp_buffer_size,
+            forward_memory: value.forward_memory,
             persistent_keepalive_interval: value.persistent_keepalive_interval,
             peerapi_port: value.peerapi_port,
             taildrop_dir: value.taildrop_dir.clone(),
@@ -857,6 +870,7 @@ impl Default for Config {
             peerapi_port: None,
             tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
+            forward_memory: None,
             persistent_keepalive_interval: None,
             enable_ipv6: false,
             network_monitor: false,
@@ -917,6 +931,7 @@ mod tests {
             forward_udp_ports: vec![53],
             tcp_receive_buffer_size: Some(1024 * 512),
             tcp_buffer_size: Some(1024 * 128),
+            forward_memory: Some(1 << 30),
             persistent_keepalive_interval: Some(std::time::Duration::from_secs(17)),
             enable_ipv6: true,
             network_monitor: true,
@@ -971,6 +986,7 @@ mod tests {
         assert_eq!(control.forward_udp_ports, vec![53]);
         assert_eq!(control.tcp_receive_buffer_size, Some(1024 * 512));
         assert_eq!(control.tcp_buffer_size, Some(1024 * 128));
+        assert_eq!(control.forward_memory, Some(1 << 30));
         assert_eq!(
             control.persistent_keepalive_interval,
             Some(std::time::Duration::from_secs(17))

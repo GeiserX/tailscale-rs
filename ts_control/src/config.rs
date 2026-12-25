@@ -446,6 +446,19 @@ pub struct Config {
     #[serde(default)]
     pub tcp_buffer_size: Option<usize>,
 
+    /// How many bytes the forwarded flows of all peers may take together. A TCP connection takes
+    /// its send and its receive buffer, 512 KiB by default, a UDP flow takes 64 KiB, and a port
+    /// opened by [`Self::forward_all_ports`] takes as much as a connection. A flow for which there
+    /// is no room is refused. One peer gets at most two thirds, and less while others use more, so
+    /// it cannot shut them out.
+    ///
+    /// `None` and zero mean room for 3072 TCP connections: 1.5 GiB with the default buffers, and at
+    /// least 192 MiB. Lower it on a host with little memory. A higher value admits more
+    /// connections, but each open one adds work to every packet. Flows also never use more than
+    /// three quarters of the files that the process may open when it starts.
+    #[serde(default)]
+    pub forward_memory: Option<usize>,
+
     /// Whether the node uses IPv6 on the underlay, and the userspace netstack a tailnet IPv6
     /// address. Defaults to `false`.
     ///
@@ -1122,6 +1135,7 @@ impl Default for Config {
             netmap_cache_dir: None,
             tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
+            forward_memory: None,
             enable_ipv6: false,
             network_monitor: false,
             wireguard_listen_port: None,
@@ -1954,6 +1968,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.tcp_receive_buffer_size, Some(524288));
         assert_eq!(cfg.tcp_buffer_size, None);
+        assert_eq!(cfg.forward_memory, None);
     }
 
     #[test]
