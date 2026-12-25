@@ -98,3 +98,42 @@ async fn wrong_pin_fails_closed() {
         "handshake with a mismatched pin must fail closed, got Ok"
     );
 }
+
+#[tokio::test]
+async fn genuine_pinned_leaf_with_appended_metacert_succeeds() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["derp.test".to_string()]).unwrap();
+    let leaf = params.self_signed(&key).unwrap();
+    let pin: [u8; 32] = digest(&SHA256, leaf.der().as_ref())
+        .as_ref()
+        .try_into()
+        .unwrap();
+
+    let meta_key = rcgen::KeyPair::generate().unwrap();
+    let mut meta_params = rcgen::CertificateParams::new(vec![]).unwrap();
+    meta_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "derpkey0123456789abcdef");
+    let meta_cert = meta_params.self_signed(&meta_key).unwrap();
+
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone(), meta_cert.der().clone()],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    let addr = spawn_server(config).await;
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::try_from("derp.test").unwrap();
+    let mut tls = ts_tls_util::connect_pinned(name, pin, tcp)
+        .await
+        .expect("genuine pinned leaf with appended metadata certificate must succeed");
+
+    let mut buf = [0u8; 2];
+    tls.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"OK");
+}
