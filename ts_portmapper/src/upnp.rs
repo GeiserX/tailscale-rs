@@ -1513,8 +1513,8 @@ pub(crate) enum VerifyOutcome {
 /// `deadline`), skipping malformed rows and collecting every exact match of ours not in
 /// `skip_ports` before deleting them. A row without a readable protocol is not deleted, as it can be
 /// a TCP rule. Such a row, one that could not be read, a table longer than the bound, or one that
-/// changed before the delete, may hide another rule of ours: what was found is deleted, but the result is then an error, so the caller
-/// keeps the target and scans again.
+/// changed or could not be checked before the delete, may hide another rule of ours: what was found
+/// is deleted, but the result is then an error, so the caller keeps the target and scans again.
 pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     t: &T,
     service: &ServiceEndpoint,
@@ -1630,9 +1630,17 @@ pub(crate) async fn verify_and_delete_unconfirmed<T: PxpTransport>(
     // The row is from the scan. The router can have given its port to another device since then. If
     // the port is not ours any more, the table has changed, so it must be read again.
     let mut changed = false;
+    // One port that cannot be checked does not keep the others open. The first error is returned at
+    // the end, so the caller still keeps the target.
+    let mut failed = None;
     for ext_port in to_delete {
-        changed |=
-            !verify_and_delete_specific(t, service, ext_port, internal_port, deadline).await?;
+        match verify_and_delete_specific(t, service, ext_port, internal_port, deadline).await {
+            Ok(ours) => changed |= !ours,
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    if let Some(e) = failed {
+        return Err(e);
     }
     if saw_malformed || changed || !reached_end {
         return Err(UpnpError::BadHttp(
