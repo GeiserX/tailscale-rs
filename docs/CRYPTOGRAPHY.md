@@ -129,9 +129,10 @@ the implementation's burden, *not* covered by any protocol proof; see §4):
   no valid `mac2` with a `CookieReply` of its own instead of doing the initiation's X25519 work
   (`CookieGenerator`, driven from `Endpoint::recv_from`). `mac1` is checked unconditionally;
   `mac2` is checked only while under load, as in wireguard-go — a peer's non-zero `mac2` is never
-  by itself grounds for rejection. The cookie's return-routability binding is the underlay peer the
-  datagram was attributed to rather than a raw source address, because this engine is sans-io and
-  never sees one; an unattributed receive path (`Endpoint::recv`) simply does not issue cookies.
+  by itself grounds for rejection. The cookie is bound to the way the initiation came
+  (`ts_transport::Path`): the UDP source address, the peer relay and its virtual network identifier, or
+  the DERP region and the peer that its server names. The reply goes back on that way and on no other.
+  An unattributed receive path (`Endpoint::recv`) does not issue cookies.
 
 > **Key-confirmation rule (Dowling & Paterson 2018, IACR 2018/080, §3.1, Thm 1).** WireGuard's bare
 > 1-RTT handshake provides **no explicit key confirmation** — it is KCI-vulnerable until the

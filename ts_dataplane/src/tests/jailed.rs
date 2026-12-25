@@ -124,7 +124,7 @@ impl Net {
     fn carry(&mut self, peer: PeerId, mut to_node: Sealed) -> usize {
         let mut let_in = 0;
         while !to_node.is_empty() {
-            let result = self.node.process_inbound_from(Some(peer), sealed(to_node));
+            let result = self.node.process_inbound_from(derp(peer), sealed(to_node));
             let_in += result.to_local.values().flatten().count();
             let to_peer = sealed(result.to_peers);
             to_node = self.peers[peer.0 as usize - 1]

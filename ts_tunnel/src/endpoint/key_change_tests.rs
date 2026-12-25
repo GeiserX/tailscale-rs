@@ -721,9 +721,11 @@ fn a_key_change_removes_the_peer_holding_the_new_key() {
 fn mac1_and_cookie_state_follow_the_key() {
     let (mut a, mut b) = pair();
     let flood = tests::flood(&a.my_key().public);
-    a.recv_from(Some(ID), flood);
+    a.recv_from(tests::derp(ID), flood);
     let init = send(&mut b, b"x");
-    let reply = only(peer_out(a.recv_from(Some(ID), init.clone())));
+    let out = a.recv_from(tests::derp(ID), init.clone());
+    assert_eq!(out.cookie_replies.len(), 1);
+    let reply = &out.cookie_replies[0].1;
     assert!(matches!(
         Message::try_from(reply.as_ref()),
         Ok(Message::CookieReply(_))

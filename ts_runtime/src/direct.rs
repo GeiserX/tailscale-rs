@@ -33,16 +33,18 @@ use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_magicsock::{
     BindingVerifier, DirectTransport, MagicSock, PeerCapVersionLookup, SelfEndpoint,
 };
+use ts_packet::PacketMut;
 use ts_transport::{
-    BatchRecvIter, PeerId, PeerLookup, UnderlayTransport, UnderlayTransportExt, UnderlayTransportId,
+    BatchRecvIter, Path, PeerId, PeerLookup, UnderlayTransport, UnderlayTransportExt,
+    UnderlayTransportId,
 };
 
 use crate::{
     Env, Error,
     control_runner::LinkState,
     dataplane::{
-        DatapathActivity, DataplaneActor, NewUnderlayTransport, PeerActivity,
-        UnderlayFromDataplane, UnderlayToDataplane,
+        DatapathActivity, DataplaneActor, InstallCookieReplySink, NewUnderlayTransport,
+        PeerActivity, UnderlayFromDataplane, UnderlayToDataplane,
     },
     multiderp::{self, Multiderp},
     peer_tracker::{DiscoKeyMatch, PeerDb, PeerState},
@@ -912,7 +914,7 @@ impl PeerLookup<DiscoPublicKey, PeerId> for DiscoPeerLookup {
 /// A send that finds no trusted path ([`ts_magicsock::Error::NoPath`]) drops its packets and
 /// raises `path_lost`, so the route updater moves the peer back to DERP at once.
 async fn run_direct(
-    transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error>,
+    transport: impl UnderlayTransport<PeerKey = PeerId, Error = ts_magicsock::Error> + Sync,
     mut from_dataplane: UnderlayFromDataplane,
     to_dataplane: UnderlayToDataplane,
     path_lost: Arc<tokio::sync::Notify>,
@@ -932,12 +934,14 @@ async fn run_direct(
         tokio::select! {
             _ = shutdown.changed() => break,
 
-            from_direct = transport.recv() => {
+            from_direct = transport.recv_with_path() => {
                 for ret in from_direct.batch_iter() {
                     match ret {
-                        Ok((peer_id, pkts)) => {
+                        Ok(((peer_id, path), pkts)) => {
                             let pkts = pkts.into_iter().collect::<Vec<_>>();
-                            if !handoff_received(&to_dataplane, peer_id, pkts, handoff_limit).await {
+                            if !handoff_received(&to_dataplane, (peer_id, path), pkts, handoff_limit)
+                                .await
+                            {
                                 tracing::error!("underlay receive channel closed");
                                 return;
                             }
@@ -995,6 +999,32 @@ async fn run_untrusted_copies(
                 let pkts: Vec<_> = pkts.into_iter().collect();
                 if let Err(e) = sock.send_wireguard_untrusted(&disco, &pkts).await {
                     tracing::trace!(error = %e, "sending an untrusted-path copy");
+                }
+            }
+        }
+    }
+}
+
+/// How many cookie replies may wait for the socket before more are dropped. There are some only while
+/// this node is under load, and a peer without one asks again.
+const COOKIE_REPLY_QUEUE: usize = 1024;
+
+/// Send each cookie reply back on the UDP path that its handshake message came on
+/// ([`MagicSock::send_on_path`]). A reply whose path is gone is dropped.
+async fn run_cookie_replies(
+    sock: Arc<MagicSock>,
+    mut replies: tokio::sync::mpsc::Receiver<(Path, PacketMut)>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*shutdown.borrow() {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            reply = replies.recv() => {
+                let Some((path, reply)) = reply else {
+                    break;
+                };
+                if let Err(e) = sock.send_on_path(path, reply.as_ref()).await {
+                    tracing::trace!(error = %e, "sending a cookie reply");
                 }
             }
         }
@@ -1133,18 +1163,18 @@ fn receive_batching_enabled() -> bool {
 /// No detached tasks or new queue: per-peer order and channel failure semantics are unchanged.
 async fn handoff_received(
     to_dataplane: &UnderlayToDataplane,
-    peer_id: PeerId,
+    (peer_id, path): (PeerId, Option<ts_transport::Path>),
     packets: Vec<ts_packet::PacketMut>,
     limit: usize,
 ) -> bool {
     debug_assert!(limit > 0);
     if packets.len() <= limit {
-        return to_dataplane.send((peer_id, packets)).is_ok();
+        return to_dataplane.send_with_path(peer_id, path, packets).is_ok();
     }
     let mut packets = packets.into_iter();
     loop {
         let chunk = packets.by_ref().take(limit).collect();
-        if to_dataplane.send((peer_id, chunk)).is_err() {
+        if to_dataplane.send_with_path(peer_id, path, chunk).is_err() {
             return false;
         }
         if packets.len() == 0 {
@@ -1854,6 +1884,17 @@ impl kameo::Actor for DirectManager {
             DiscoPeerLookup(peer_db.clone()),
             untrusted_from_dataplane,
             untrusted_to_dataplane,
+            env.shutdown.clone(),
+        ));
+        let (cookie_replies, cookie_replies_rx) = tokio::sync::mpsc::channel(COOKIE_REPLY_QUEUE);
+        dataplane
+            .ask(InstallCookieReplySink {
+                sink: cookie_replies,
+            })
+            .await?;
+        tasks.spawn(run_cookie_replies(
+            sock.clone(),
+            cookie_replies_rx,
             env.shutdown.clone(),
         ));
         tasks.spawn(run_unattributed(
@@ -2576,6 +2617,64 @@ mod tests {
         task.abort();
     }
 
+    /// The way that data came reaches the data plane, also through the lookup of the peer. If it got
+    /// lost, the data plane would take the data for authenticated.
+    #[tokio::test]
+    async fn received_data_reaches_the_data_plane_with_its_path() {
+        use ts_transport::{BatchRecvIter, BatchSendIter, Path, PeerLookup};
+
+        const WAY: Path = Path::PeerRelay {
+            relay: SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7777),
+            vni: 5,
+        };
+        type Received<K> = Vec<Result<(K, Vec<ts_packet::PacketMut>), ts_magicsock::Error>>;
+        /// Always receives an empty batch of peer 7.
+        struct Receiving;
+        impl UnderlayTransport for Receiving {
+            type PeerKey = u32;
+            type Error = ts_magicsock::Error;
+            async fn send(&self, _: impl BatchSendIter<u32>) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            async fn recv(&self) -> impl BatchRecvIter<u32, Error = Self::Error> {
+                std::future::pending::<Received<u32>>().await
+            }
+            async fn recv_with_path(
+                &self,
+            ) -> impl BatchRecvIter<(u32, Option<Path>), Error = Self::Error> {
+                tokio::task::yield_now().await;
+                let received: Received<_> = vec![Ok(((7, Some(WAY)), vec![]))];
+                received
+            }
+        }
+        struct Lookup;
+        impl PeerLookup<u32, PeerId> for Lookup {
+            fn lookup_key(&self, key: u32) -> Option<PeerId> {
+                Some(PeerId(key))
+            }
+        }
+        impl PeerLookup<PeerId, u32> for Lookup {
+            fn lookup_key(&self, peer: PeerId) -> Option<u32> {
+                Some(peer.0)
+            }
+        }
+
+        let (from_dataplane, _tx) = UnderlayFromDataplane::for_test(PeerActivity::default());
+        let (to_dataplane, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_direct(
+            Arc::new(Receiving).with_key_lookup(Lookup),
+            from_dataplane,
+            to_dataplane,
+            Default::default(),
+            None,
+            shutdown,
+        ));
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(received.unwrap(), Some((PeerId(7), WAY, vec![])));
+        task.abort();
+    }
+
     /// A source is learned only when its data authenticates as exactly one peer, and each
     /// datagram is decrypted on its own.
     #[tokio::test]
@@ -2796,6 +2895,44 @@ mod tests {
         task.abort();
     }
 
+    /// The running stack sends a cookie reply for a UDP path to the address in that path, although the
+    /// peer has no route at all.
+    #[tokio::test]
+    async fn a_cookie_reply_leaves_the_socket_on_its_own_path() {
+        let stack = crate::key_handoff::tests::Stack::start().await;
+        let sock = stack.direct.ask(SockHandle).await.unwrap().expect("bound");
+        let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let path = Path::Direct(source.local_addr().unwrap());
+        let disco = ts_keys::DiscoPrivateKey::random().public_key();
+        sock.confirm_direct_path_for_test(disco, source.local_addr().unwrap());
+
+        // Enough initiations from a stranger to put the node under load.
+        let mut stranger = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let peer = ts_tunnel::PeerId(1);
+        let config = ts_tunnel::PeerConfig {
+            key: stack.startup,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        };
+        stranger.upsert_peer(peer, config);
+        let mut out = stranger.send([(peer, vec![PacketMut::from(&[0u8; 32][..])])]);
+        let init = out.to_peers.remove(&peer).unwrap().remove(0);
+
+        let (_id, _from_dataplane, to_dataplane) =
+            stack.dataplane.ask(NewUnderlayTransport).await.unwrap();
+        to_dataplane
+            .send_with_path(PeerId(1), Some(path), vec![init; 200])
+            .unwrap();
+
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), source.recv_from(&mut buf))
+            .await
+            .expect("a cookie reply")
+            .unwrap();
+        assert_eq!((n, &buf[..4]), (64, &[3u8, 0, 0, 0][..]));
+    }
+
     /// A lapsed batch handed back by magicsock goes to the peer's DERP send, for a known peer only.
     #[tokio::test]
     async fn a_lapsed_batch_is_sent_over_derp() {
@@ -2932,6 +3069,7 @@ mod tests {
 
     #[tokio::test]
     async fn receive_handoff_bounds_chunks_and_preserves_peer_fifo_and_tails() {
+        let path = ts_transport::Path::Direct(([192, 0, 2, 1], 41641).into());
         for limit in [4, usize::MAX] {
             for count in [0, 1, 4, 5, 16, 64, 65] {
                 let (tx, mut rx) = UnderlayToDataplane::for_test(PeerActivity::default());
@@ -2940,14 +3078,14 @@ mod tests {
                         let packets = (0..count)
                             .map(|n| ts_packet::PacketMut::from(vec![n as u8]))
                             .collect();
-                        assert!(handoff_received(&tx, peer, packets, limit).await);
+                        assert!(handoff_received(&tx, (peer, Some(path)), packets, limit).await);
                     }
                 });
                 for peer in [PeerId(1), PeerId(2)] {
                     let mut received = Vec::new();
                     loop {
-                        let (from, packets) = rx.recv().await.unwrap();
-                        assert_eq!(from, peer);
+                        let (from, took, packets) = rx.recv().await.unwrap();
+                        assert_eq!((from, took), (peer, path));
                         assert!(packets.len() <= limit);
                         assert!(!packets.is_empty() || count == 0);
                         received.extend(packets.into_iter().map(|p| p.as_ref()[0]));
@@ -2969,7 +3107,7 @@ mod tests {
         let producer = tokio::spawn(async move {
             handoff_received(
                 &tx,
-                PeerId(1),
+                (PeerId(1), None),
                 (0..16)
                     .map(|n| ts_packet::PacketMut::from(vec![n]))
                     .collect(),
@@ -2977,7 +3115,7 @@ mod tests {
             )
             .await
         });
-        let (_, first) = rx.recv().await.unwrap();
+        let (_, _, first) = rx.recv().await.unwrap();
         assert_eq!(first.len(), 4);
         // The consumer runs before the whole kernel batch is published, even on one worker.
         assert!(matches!(
