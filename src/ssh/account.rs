@@ -699,8 +699,8 @@ mod tests {
             let (before, after): (Vec<_>, Vec<_>) = drop
                 .0
                 .iter()
+                .filter(|&step| *step != PrivDropStep::SetUid(to))
                 .cloned()
-                .filter(|step| *step != PrivDropStep::SetUid(to))
                 .partition(|step| {
                     matches!(step, PrivDropStep::SetGroups(_) | PrivDropStep::SetGid(_))
                 });
