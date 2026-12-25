@@ -1,6 +1,6 @@
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::frame::{Body, Error, Header, RawHeader};
+use crate::frame::{Body, Error, FrameType, Header, MAX_PACKET_SIZE, RawHeader};
 
 /// A raw DERP frame.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, yoke::Yokeable)]
@@ -74,11 +74,58 @@ impl<'a> RawFrame<'a> {
     where
         T: Body + IntoBytes + Immutable,
     {
+        // Match Go `derp.Client.send` / `ForwardPacket`: the 64 KiB packet limit applies to the
+        // packet payload itself, excluding the 32-byte (or 64-byte) key prefix.
+        if matches!(
+            T::FRAME_TYPE,
+            FrameType::SendPacket | FrameType::ForwardPacket
+        ) && payload_len > MAX_PACKET_SIZE
+        {
+            return Err(Error::InvalidPacketLength(payload_len));
+        }
+
         let bytes = t.as_bytes();
+        let total_len = bytes
+            .len()
+            .checked_add(payload_len)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(Error::InvalidPacketLength(payload_len))?;
 
         Ok(Self {
-            header: Header::new(T::FRAME_TYPE, (bytes.len() + payload_len) as _)?,
+            header: Header::new(T::FRAME_TYPE, total_len)?,
             raw_body: bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+    use crate::frame::{ForwardPacket, SendPacket};
+
+    #[test]
+    fn send_and_forward_packet_apply_max_packet_size_to_payload_only() {
+        let k1 = NodeKeyPair::new().public;
+        let k2 = NodeKeyPair::new().public;
+
+        let send = SendPacket { dest: k1 };
+        let ok = RawFrame::from_body(&send, MAX_PACKET_SIZE)
+            .expect("64 KiB payload plus 32-byte key must be accepted");
+        assert_eq!(ok.header.len() as usize, 32 + MAX_PACKET_SIZE);
+        assert!(matches!(
+            RawFrame::from_body(&send, MAX_PACKET_SIZE + 1),
+            Err(Error::InvalidPacketLength(n)) if n == MAX_PACKET_SIZE + 1
+        ));
+
+        let fwd = ForwardPacket { src: k1, dest: k2 };
+        let ok_fwd = RawFrame::from_body(&fwd, MAX_PACKET_SIZE)
+            .expect("64 KiB payload plus 64-byte keys must be accepted");
+        assert_eq!(ok_fwd.header.len() as usize, 64 + MAX_PACKET_SIZE);
+        assert!(matches!(
+            RawFrame::from_body(&fwd, MAX_PACKET_SIZE + 1),
+            Err(Error::InvalidPacketLength(n)) if n == MAX_PACKET_SIZE + 1
+        ));
     }
 }
