@@ -697,6 +697,57 @@ mod tests {
             .expect("loop task joins");
     }
 
+    /// Go v1.106.8 `wgengine/router/osrouter/router_linux.go:143,356-372`.
+    #[tokio::test(start_paused = true)]
+    async fn deleted_rules_are_restored_at_a_bounded_rate() {
+        let (tx, deleted) = tokio::sync::mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let mut calls = Vec::new();
+        // Another program that deletes the rules as soon as they are back.
+        tx.send(()).await.unwrap();
+        pace_restores(deleted, async || {
+            calls.push(start.elapsed());
+            tx.send(()).await.unwrap();
+            calls.len() < 13
+        })
+        .await;
+        let burst: Vec<_> = (1..=10).map(|n| Duration::from_millis(250 * n)).collect();
+        assert_eq!(calls[..10], burst);
+        for n in 10..13 {
+            let wait = calls[n] - calls[n - 1];
+            assert!(wait > Duration::from_secs(2), "call {n} after {wait:?}");
+        }
+        assert_eq!(calls[12] - calls[11], Duration::from_secs(5));
+    }
+
+    /// The socket of the watch closes with the device, and a watch that fails takes no hint with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_ends_with_its_restores() {
+        let socket = Arc::new(());
+        let watched = socket.clone();
+        let (tx, hints) = tokio::sync::mpsc::channel(1);
+        tx.send(()).await.unwrap();
+        let watch = async move {
+            let _open = (watched, tx);
+            std::future::pending::<()>().await;
+        };
+        let end = Duration::from_secs(60);
+        tokio::time::timeout(end, restore_while(watch, hints, async || false))
+            .await
+            .expect("no restore is left to watch for");
+        assert_eq!(Arc::strong_count(&socket), 1);
+
+        let (tx, hints) = tokio::sync::mpsc::channel(1);
+        let mut restores = 0;
+        let watch = async move { tx.send(()).await.unwrap() };
+        let restore = async || {
+            restores += 1;
+            true
+        };
+        restore_while(watch, hints, restore).await;
+        assert_eq!(restores, 1);
+    }
+
     /// End-to-end through the REAL `NetmonSupervisor` actor and a REAL `ManualLinkMonitor`, driving
     /// a REAL `DirectManager` (full underlay stack: dataplane + multiderp + direct). Fires ONE
     /// synthetic link event and asserts the reaction actually happened: the underlay socket is
@@ -836,6 +887,71 @@ mod tests {
     }
 }
 
+/// Call `restore` after another program deleted policy rules of a TUN device, as systemd-networkd does
+/// when it restarts (Go v1.106.8 `wgengine/router/osrouter/router_linux.go:334-373`). Ends when
+/// `restore` returns `false`. Independent of the opt-in link monitor: without these rules a TUN device
+/// does not work.
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) async fn restore_deleted_rules(restore: impl AsyncFnMut() -> bool) {
+    // One waiting hint is enough: it covers everything before the next call.
+    let (tx, deleted) = tokio::sync::mpsc::channel(1);
+    let watch = async {
+        let result = match system::deleted_rules(tx) {
+            Ok(watch) => watch.await,
+            Err(e) => Err(e),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "cannot see whether other programs delete the policy rules");
+        }
+    };
+    restore_while(watch, deleted, restore).await;
+}
+
+/// [`pace_restores`] beside the `watch` that sends the hints. It ends when `restore` returns `false`,
+/// and the `watch` with it. After the end of the `watch`, `restore` still gets the last hint.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+async fn restore_while(
+    watch: impl Future<Output = ()>,
+    hints: tokio::sync::mpsc::Receiver<()>,
+    restore: impl AsyncFnMut() -> bool,
+) {
+    let watch = async {
+        watch.await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        () = watch => {}
+        () = pace_restores(hints, restore) => {}
+    }
+}
+
+/// Call `restore` for each hint. It waits a little first, so one call covers all the rules that go
+/// together. When they go again and again, it waits longer: ten calls are free, and then there is one
+/// every 5 s, so that it does not fight with the other program at full speed.
+#[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+async fn pace_restores(
+    mut deleted: tokio::sync::mpsc::Receiver<()>,
+    mut restore: impl AsyncFnMut() -> bool,
+) {
+    const SETTLE: Duration = Duration::from_millis(250);
+    const EVERY: Duration = Duration::from_secs(5);
+    const BURST: u32 = 10;
+
+    // When all of the free calls are there again.
+    let mut full = tokio::time::Instant::now();
+    while deleted.recv().await.is_some() {
+        let now = tokio::time::Instant::now();
+        full = full.max(now) + EVERY;
+        tokio::time::sleep((full - now).saturating_sub(EVERY * BURST) + SETTLE).await;
+        // Those that came while waiting are part of this one.
+        while deleted.try_recv().is_ok() {}
+        tracing::warn!("another program deleted policy rules; restoring them");
+        if !restore().await {
+            return;
+        }
+    }
+}
+
 /// Production selector. Constructing it does no work until the opt-in supervisor starts.
 struct SystemLinkMonitor;
 
@@ -885,7 +1001,17 @@ mod system {
     pub(super) fn subscribe(
         tx: mpsc::Sender<()>,
     ) -> io::Result<impl Future<Output = io::Result<()>>> {
-        let fd = open()?;
+        // No route payload becomes state. Even a truncated or multi-message
+        // datagram can only schedule a fresh snapshot after the burst settles.
+        forward(open()?, tx, interesting)
+    }
+
+    /// Send a hint for each message on `fd` that is `wanted`.
+    fn forward(
+        fd: OwnedFd,
+        tx: mpsc::Sender<()>,
+        wanted: fn(&[u8]) -> bool,
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
         // SAFETY: the nonblocking OwnedFd is moved into AsyncFd and its descriptor
         // stays open and unchanged until deregistration and drop.
         let socket = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
@@ -906,22 +1032,88 @@ mod system {
                     }
                 });
                 let Ok(n) = result else { continue };
-                let n = n?;
+                let n = match n {
+                    // The kernel dropped messages, and any of them can be a wanted one.
+                    Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        if tx.send(()).await.is_err() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    n => n?,
+                };
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                // No route payload becomes state. Even a truncated or multi-message
-                // datagram can only schedule a fresh snapshot after the burst settles.
-                if interesting(&buf[..n]) && tx.send(()).await.is_err() {
+                if wanted(&buf[..n]) && tx.send(()).await.is_err() {
                     return Ok(());
                 }
             }
         })
     }
 
-    // Go v1.106.0 net/netmon/netmon_linux.go:59-81. No RTMGRP_LINK.
+    // Go v1.106.0 net/netmon/netmon_linux.go:59-81. No RTMGRP_LINK. Go subscribes to the policy
+    // rules here too, but a change of those is no link change (lines 222-250): see `deleted_rules`.
     #[cfg(target_os = "linux")]
     fn open() -> io::Result<OwnedFd> {
+        netlink(
+            libc::RTMGRP_IPV4_IFADDR
+                | libc::RTMGRP_IPV6_IFADDR
+                | libc::RTMGRP_IPV4_ROUTE
+                | libc::RTMGRP_IPV6_ROUTE,
+        )
+    }
+
+    /// Send a hint each time that somebody deletes a policy rule with a priority of ours (Go
+    /// v1.106.8 `net/netmon/netmon_linux.go:225-250`). Go watches the IPv4 rules only, although it
+    /// has the same rules for IPv6.
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn deleted_rules(
+        tx: mpsc::Sender<()>,
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        // `RTNLGRP_IPV6_RULE` is group 19. It has no `RTMGRP_` name.
+        let ipv6_rules = 1 << (libc::RTNLGRP_IPV6_RULE - 1);
+        forward(
+            netlink(libc::RTMGRP_IPV4_RULE | ipv6_rules)?,
+            tx,
+            is_deleted_rule,
+        )
+    }
+
+    /// Whether a netlink datagram says that a policy rule with a priority of ours is gone: one of the
+    /// hundred from 5200 on, as in Go (v1.106.8 `wgengine/router/osrouter/router_linux.go:350-354`).
+    #[cfg(any(test, all(target_os = "linux", feature = "tun")))]
+    fn is_deleted_rule(mut buf: &[u8]) -> bool {
+        // From the kernel's `linux/rtnetlink.h` and `linux/fib_rules.h`.
+        const RTM_DELRULE: u16 = 33;
+        const FRA_PRIORITY: u16 = 6;
+        // `struct nlmsghdr` and `struct fib_rule_hdr`.
+        const HEADERS: usize = 16 + 12;
+        let u16_at = |b: &[u8], at: usize| Some(u16::from_ne_bytes(*b.get(at..)?.first_chunk()?));
+        let u32_at = |b: &[u8], at: usize| Some(u32::from_ne_bytes(*b.get(at..)?.first_chunk()?));
+        while let (Some(len), Some(kind)) = (u32_at(buf, 0), u16_at(buf, 4)) {
+            let len = len as usize;
+            let mut attributes = buf.get(HEADERS..len).unwrap_or_default();
+            while let (Some(size), Some(name)) = (u16_at(attributes, 0), u16_at(attributes, 2)) {
+                if kind == RTM_DELRULE
+                    && name == FRA_PRIORITY
+                    && u32_at(attributes, 4).is_some_and(|p| (5200..5300).contains(&p))
+                {
+                    return true;
+                }
+                let next = usize::from(size).max(4).next_multiple_of(4);
+                attributes = attributes.get(next..).unwrap_or_default();
+            }
+            buf = buf
+                .get(len.max(16).next_multiple_of(4)..)
+                .unwrap_or_default();
+        }
+        false
+    }
+
+    /// A route netlink socket for the messages of `groups`.
+    #[cfg(target_os = "linux")]
+    fn netlink(groups: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: socket takes only scalar arguments.
         let fd = unsafe {
             libc::socket(
@@ -938,11 +1130,7 @@ mod system {
         // SAFETY: the integer fields, including reserved padding, can all be zero.
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as _;
-        addr.nl_groups = (libc::RTMGRP_IPV4_IFADDR
-            | libc::RTMGRP_IPV6_IFADDR
-            | libc::RTMGRP_IPV4_ROUTE
-            | libc::RTMGRP_IPV6_ROUTE
-            | libc::RTMGRP_IPV4_RULE) as _;
+        addr.nl_groups = groups as _;
         // SAFETY: addr is a fully initialized sockaddr_nl, live for the call.
         if unsafe {
             libc::bind(
@@ -1297,6 +1485,45 @@ mod system {
             tokio::time::timeout(limit, watch_links())
                 .await
                 .expect("both changes, from kernel messages");
+        }
+
+        /// The datagram that the kernel sent for `ip -4 rule del pref 5210`, cut to the priority and
+        /// one attribute before it.
+        fn rule_message(kind: u16, priority: u32) -> Vec<u8> {
+            let mut msg = Vec::new();
+            msg.extend(44u32.to_ne_bytes());
+            msg.extend(kind.to_ne_bytes());
+            msg.extend([0; 10]);
+            msg.extend([2, 0, 0, 0, 254, 0, 0, 1, 0, 0, 0, 0]);
+            for (name, value) in [(15u16, 254), (6, priority)] {
+                msg.extend(8u16.to_ne_bytes());
+                msg.extend(name.to_ne_bytes());
+                msg.extend(value.to_ne_bytes());
+            }
+            msg
+        }
+
+        // Go v1.106.8 wgengine/router/osrouter/router_linux.go:350-354.
+        #[test]
+        fn a_deleted_rule_is_ours_by_its_priority() {
+            const NEW: u16 = 32;
+            const DEL: u16 = 33;
+            for ours in [5200, 5210, 5270, 5299] {
+                assert!(is_deleted_rule(&rule_message(DEL, ours)), "{ours}");
+                assert!(!is_deleted_rule(&rule_message(NEW, ours)), "{ours}");
+            }
+            for other in [0, 5199, 5300, 32766] {
+                assert!(!is_deleted_rule(&rule_message(DEL, other)), "{other}");
+            }
+            // One datagram can hold more messages, and ours can be the last one.
+            let two = [rule_message(DEL, 100), rule_message(DEL, 5230)].concat();
+            assert!(is_deleted_rule(&two));
+            // Cut off anywhere, it must neither count nor loop.
+            let msg = rule_message(DEL, 5210);
+            for len in 0..msg.len() {
+                assert!(!is_deleted_rule(&msg[..len]), "{len}");
+            }
+            assert!(!is_deleted_rule(&[0; 64]));
         }
 
         #[test]
