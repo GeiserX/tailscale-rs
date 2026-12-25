@@ -55,6 +55,10 @@ pub struct LinuxNetfilter {
     pub stateful_filtering: bool,
     /// Control's disable-linux-cgnat-drop-rule node attribute.
     pub remove_cgnat_drop_rule: bool,
+    /// The UDP port on which WireGuard traffic comes in over IPv4, if any. The firewall accepts it.
+    pub udp_port_v4: Option<u16>,
+    /// The same for IPv6.
+    pub udp_port_v6: Option<u16>,
 }
 
 /// Host-FIB routes to steer into the TUN interface (IPv4 and IPv6).

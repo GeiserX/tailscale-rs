@@ -135,6 +135,23 @@ impl Driver {
                     external(CGNAT_RANGE, "DROP");
                 }
             }
+            // iptables_runner.go:640-662, nftables_runner.go:1500-1545. Behind the rules above, so
+            // the port does not let in the addresses that they drop.
+            let port = if v4 {
+                prefs.udp_port_v4
+            } else {
+                prefs.udp_port_v6
+            };
+            // A socket that is not bound yet has port 0.
+            if let Some(port) = port.filter(|port| *port != 0) {
+                filter.rules.push((
+                    input,
+                    rule(
+                        format!("-p udp --dport {port} -j ACCEPT"),
+                        format!("udp dport {port} accept"),
+                    ),
+                ));
+            }
             let mut forward = |expr| filter.rules.push(("ts-forward", expr));
             forward(rule(
                 format!("-i {tun} -j MARK --set-mark 0x40000/0xff0000"),
@@ -1736,11 +1753,39 @@ mod tests {
             netfilter: LinuxNetfilter {
                 mode: NetfilterMode::On,
                 snat_subnet_routes: true,
+                udp_port_v4: Some(41641),
+                udp_port_v6: Some(41642),
                 stateful_filtering: true,
                 ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    /// Before the underlay socket has a port, no rule for one goes in (Go v1.106.8
+    /// `wgengine/router/osrouter/router_linux.go:710-766`).
+    #[test]
+    fn port_zero_gets_no_rule() {
+        let mut routes = routes();
+        let rules = |routes: &HostRoutes| {
+            let mut all = String::new();
+            for backend in [Backend::Ipt, Backend::Nft] {
+                let driver = Driver {
+                    backend,
+                    mode: "test",
+                    v6_filter: true,
+                    v6_nat: true,
+                };
+                for table in driver.tables(routes).unwrap() {
+                    all += &install(backend, &table);
+                }
+            }
+            all.matches("dport").count()
+        };
+        assert_eq!(rules(&routes), 4);
+        routes.netfilter.udp_port_v4 = Some(0);
+        routes.netfilter.udp_port_v6 = Some(0);
+        assert_eq!(rules(&routes), 0);
     }
 
     /// The script for one table when nothing of ours is there yet.
@@ -1799,6 +1844,7 @@ mod tests {
 -A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-A ts-input -m comment --comment ts-host-net -p udp --dport 41641 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 -A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -o tailscale0 -s 100.64.0.0/10 -j DROP
@@ -1815,6 +1861,7 @@ COMMIT
 -I INPUT 1 -m comment --comment ts-host-net -j ts-input
 -I FORWARD 1 -m comment --comment ts-host-net -j ts-forward
 -A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -p udp --dport 41642 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 -A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
