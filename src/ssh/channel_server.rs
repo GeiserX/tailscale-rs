@@ -9,7 +9,8 @@ use std::{
 
 use russh::{
     Channel, ChannelId, ChannelOpenFailure, Pty, Sig,
-    server::{Auth, ChannelOpenHandle, Handle, Msg, Session},
+    keys::Certificate,
+    server::{Auth, ChannelOpenHandle, Handle, Msg, Session, VerifiedPublicKey},
 };
 use tokio::{
     sync::{mpsc, mpsc::UnboundedSender},
@@ -133,6 +134,18 @@ pub trait ChannelHandler: Sized {
 /// cannot send an auth banner from inside a hold, so the server uses instructions
 /// with zero prompts. Holds without a message can complete with none authentication.
 ///
+/// # Methods
+///
+/// The tailnet has already said who the client is, so the policy alone decides. Some clients never
+/// ask for the method "none": a password or a public key of any value gets the same decision (Go
+/// `ServerConfig`, `ssh/tailssh/tailssh.go:590-640`). Others cannot handle a login by "none". For
+/// them, a username that ends in `+password` makes the server ask for a password after it, and any
+/// will do. The suffix is not part of the user that the policy is asked about.
+///
+/// russh calls the handler for each method, also for those that are not in
+/// [`Config::methods`][russh::server::Config::methods]. That list only tells a client what it can
+/// try after a method that the server does not know.
+///
 /// # Messages
 ///
 /// A refused client gets the reason in the same way, with Go's text. A client without
@@ -192,6 +205,10 @@ pub struct ChannelServer<H> {
     welcome: String,
     _handler: PhantomSend<H>,
 }
+
+/// A username that ends in this logs in with a password after "none" (Go `forcePasswordSuffix`,
+/// `ssh/tailssh/tailssh.go:97-102`).
+const FORCE_PASSWORD_SUFFIX: &str = "+password";
 
 struct PhantomSend<H>(PhantomData<fn() -> H>);
 
@@ -650,17 +667,44 @@ fn go_on_with(methods: &[russh::MethodKind]) -> Auth {
     }
 }
 
-/// A text that the client has to see before the login goes on or ends.
-struct Pending {
+/// One try of a client to log in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attempt {
     /// The username as the client sent it.
     user: String,
+    /// It began with "none" and [`FORCE_PASSWORD_SUFFIX`], so a password has to end it.
+    then_password: bool,
+}
+
+impl Attempt {
+    fn new(user: &str, method: russh::MethodKind) -> Self {
+        Self {
+            user: user.to_owned(),
+            then_password: method == russh::MethodKind::None
+                && user.ends_with(FORCE_PASSWORD_SUFFIX),
+        }
+    }
+
+    /// The user that the client asks for (Go `setInfo`, `ssh/tailssh/tailssh.go:791-800`).
+    fn ssh_user(&self) -> &str {
+        self.user
+            .strip_suffix(FORCE_PASSWORD_SUFFIX)
+            .unwrap_or(&self.user)
+    }
+}
+
+/// A login that waits for the client: to show it a text, or for its password.
+struct Pending {
+    attempt: Attempt,
     /// The text is out. The client answers with nothing, which only says that it has it.
     awaiting_reply: bool,
     then: Then,
 }
 
-/// What follows the text of a [`Pending`].
+/// What comes next in a [`Pending`] login.
 enum Then {
+    /// Let the client in with any password. The policy has accepted it.
+    Password,
     /// Ask control. The text is the message of the held action.
     Check {
         context: Box<ChannelContext>,
@@ -672,22 +716,28 @@ enum Then {
 
 impl Pending {
     fn matches(&self, user: &str, reply: bool) -> bool {
-        self.user == user && self.awaiting_reply == reply
+        self.attempt.user == user && self.awaiting_reply == reply
     }
 
-    /// Show the text, or ask the client for the one method that can show it.
-    fn offer(user: &str, then: Then, interactive: bool) -> (Self, Auth) {
-        let auth = if interactive {
-            instructions(match &then {
-                Then::Check { context, .. } => &context.accept.message,
-                Then::Refuse { text } => text,
-            })
-        } else {
-            go_on_with(&[russh::MethodKind::KeyboardInteractive])
+    /// Show the text, or ask the client for the one method that can show it or go on.
+    fn offer(attempt: Attempt, then: Then, interactive: bool) -> (Self, Auth) {
+        let text = match &then {
+            Then::Password => None,
+            Then::Check { context, .. } => Some(&context.accept.message),
+            Then::Refuse { text } => Some(text),
+        };
+        let auth = match text {
+            // What the client did so far counts, and one step is left.
+            None => Auth::Reject {
+                proceed_with_methods: Some((&[russh::MethodKind::Password][..]).into()),
+                partial_success: true,
+            },
+            Some(text) if interactive => instructions(text),
+            Some(_) => go_on_with(&[russh::MethodKind::KeyboardInteractive]),
         };
         let pending = Self {
-            user: user.to_owned(),
-            awaiting_reply: interactive,
+            attempt,
+            awaiting_reply: interactive && text.is_some(),
             then,
         };
         (pending, auth)
@@ -1286,18 +1336,25 @@ pub enum ChannelEvent {
 }
 
 impl<H: ChannelHandler> ChannelServer<H> {
-    /// Show the client a text by keyboard-interactive, now if this request is that already.
-    fn offer(&mut self, user: &str, then: Then, interactive: bool) -> Auth {
-        let (pending, auth) = Pending::offer(user, then, interactive);
+    /// Wait for the client's next request. It gets a text by keyboard-interactive, now if this
+    /// request is that already.
+    fn offer(&mut self, attempt: Attempt, then: Then, interactive: bool) -> Auth {
+        let (pending, auth) = Pending::offer(attempt, then, interactive);
         self.pending = Some(pending);
         auth
     }
 
     /// Refuse a login, and tell the client why.
-    fn refuse(&mut self, user: &str, refusal: Refusal, interactive: bool) -> Auth {
+    fn refuse(&mut self, attempt: Attempt, refusal: Refusal, interactive: bool) -> Auth {
         let Refusal { reason, text } = refusal;
         tracing::warn!(remote = %self.remote, %reason, "ssh: refusing the login");
-        self.offer(user, Then::Refuse { text }, interactive)
+        self.offer(attempt, Then::Refuse { text }, interactive)
+    }
+
+    /// The client is in, so its login deadline ends.
+    fn let_in(&mut self) -> Auth {
+        self.login = None;
+        Auth::Accept
     }
 
     async fn poll_check(
@@ -1351,10 +1408,15 @@ impl<H: ChannelHandler> ChannelServer<H> {
         }
     }
 
-    /// Judge a login as `user`, whatever method it uses (Go `clientAuth`,
-    /// `ssh/tailssh/tailssh.go:446-555`).
-    async fn log_in(&mut self, user: &str) -> std::io::Result<Auth> {
+    /// Judge a login as `user` by `method` (Go `clientAuth`, `ssh/tailssh/tailssh.go:446-555`).
+    async fn log_in(&mut self, user: &str, method: russh::MethodKind) -> std::io::Result<Auth> {
+        // Nothing that an earlier attempt was given counts for this one.
         self.pending = None;
+        self.accepted = None;
+        self.initial_action = None;
+        self.final_action = None;
+        let attempt = Attempt::new(user, method);
+        let user = attempt.ssh_user();
         let judged = match self.dev.ssh_decision(self.remote, user, None).await {
             Ok(judged) => judged,
             Err(error) => {
@@ -1362,19 +1424,20 @@ impl<H: ChannelHandler> ChannelServer<H> {
                     "failed to evaluate tailnet policy",
                     format!("lookup: {error}"),
                 );
-                return Ok(self.refuse(user, refusal, false));
+                return Ok(self.refuse(attempt, refusal, false));
             }
         };
         if judged.src_node.is_none() {
             let refusal = Refusal::new("failed to get connection info", "unknown source node");
-            return Ok(self.refuse(user, refusal, false));
+            return Ok(self.refuse(attempt, refusal, false));
         }
         self.rule_end = judged.rule_end;
         self.may_run_as_itself = judged.may_run_as_itself;
         let accept = match judged.decision {
             SshDecision::Accept(accept) => accept,
             SshDecision::Deny(reason) => {
-                return Ok(self.refuse(user, Refusal::denied(&reason, user), false));
+                let refusal = Refusal::denied(&reason, user);
+                return Ok(self.refuse(attempt, refusal, false));
             }
         };
         if H::NEEDS_LOCAL_USER
@@ -1382,7 +1445,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         {
             // The same text for every cause, so it does not tell which users exist.
             let text = format!("failed to look up local user {:?} ", accept.local_user);
-            return Ok(self.refuse(user, Refusal::new(&text, error.to_string()), false));
+            return Ok(self.refuse(attempt, Refusal::new(&text, error.to_string()), false));
         }
         let initial_action = accept.clone();
         let ctx = ChannelContext {
@@ -1398,16 +1461,16 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 context: Box::new(ctx),
                 initial_action: Box::new(initial_action),
             };
-            return Ok(self.offer(user, check, false));
+            return Ok(self.offer(attempt, check, false));
         }
-        self.finish_auth(user, ctx, initial_action, false).await
+        self.finish_auth(attempt, ctx, initial_action, false).await
     }
 
-    /// Follow the action of `ctx` to its end. `user` is the username as the client sent it, and
-    /// `interactive` says that the request is keyboard-interactive.
+    /// Follow the action of `ctx` to its end. `interactive` says that the request is
+    /// keyboard-interactive.
     async fn finish_auth(
         &mut self,
-        user: &str,
+        attempt: Attempt,
         mut ctx: ChannelContext,
         initial_action: SshAccept,
         interactive: bool,
@@ -1416,7 +1479,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         if was_held {
             let Some(held) = &self.held else {
                 let refusal = Refusal::no_next_action("missing transport");
-                return Ok(self.refuse(user, refusal, interactive));
+                return Ok(self.refuse(attempt, refusal, interactive));
             };
             held.send_replace(true);
             let result = self.poll_check(&ctx, held).await;
@@ -1427,14 +1490,14 @@ impl<H: ChannelHandler> ChannelServer<H> {
             }
             match result {
                 Ok(next) => ctx.accept = next,
-                Err(refusal) => return Ok(self.refuse(user, refusal, interactive)),
+                Err(refusal) => return Ok(self.refuse(attempt, refusal, interactive)),
             }
             if !ctx.accept.hold_and_delegate.is_empty() {
                 let check = Then::Check {
                     context: Box::new(ctx),
                     initial_action: Box::new(initial_action),
                 };
-                return Ok(self.offer(user, check, interactive));
+                return Ok(self.offer(attempt, check, interactive));
             }
         }
         // Control's final action as sent (Go `conn.finalAction`); rechecks compare against it.
@@ -1453,7 +1516,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         {
             let reason = format!("policy changed during held check: {reason}");
             let refusal = Refusal::new("access revoked", reason);
-            return Ok(self.refuse(user, refusal, interactive));
+            return Ok(self.refuse(attempt, refusal, interactive));
         }
         // Gate the final action, including any recording obligation or duration cap inherited or
         // added by control.
@@ -1464,15 +1527,17 @@ impl<H: ChannelHandler> ChannelServer<H> {
         ) {
             let reason = "the policy requires an unsupported capability";
             let refusal = Refusal::new(&message, reason);
-            return Ok(self.refuse(user, refusal, interactive));
+            return Ok(self.refuse(attempt, refusal, interactive));
         }
         tracing::debug!(local_user = %ctx.accept.local_user, "ssh: policy accepted connection");
         self.welcome = ctx.accept.message.clone();
         self.initial_action = Some(initial_action);
         self.final_action = Some(final_action);
         self.accepted = Some(ctx);
-        self.login = None;
-        Ok(Auth::Accept)
+        if attempt.then_password {
+            return Ok(self.offer(attempt, Then::Password, interactive));
+        }
+        Ok(self.let_in())
     }
 }
 
@@ -1485,7 +1550,36 @@ where
 
     #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
     async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
-        Ok(self.log_in(user).await?)
+        Ok(self.log_in(user, russh::MethodKind::None).await?)
+    }
+
+    #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
+    async fn auth_password(&mut self, user: &str, _: &str) -> Result<Auth, Self::Error> {
+        if let Some(pending) = self.pending.take()
+            && matches!(pending.then, Then::Password)
+            && pending.attempt.user == user
+        {
+            return Ok(self.let_in());
+        }
+        Ok(self.log_in(user, russh::MethodKind::Password).await?)
+    }
+
+    #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        _: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(self.log_in(user, russh::MethodKind::PublicKey).await?)
+    }
+
+    #[tracing::instrument(skip_all, fields(user = %user, remote = ?self.remote))]
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        _: &Certificate,
+    ) -> Result<Auth, Self::Error> {
+        Ok(self.log_in(user, russh::MethodKind::PublicKey).await?)
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -1500,21 +1594,23 @@ where
         if !pending.matches(user, response.is_some()) {
             return Ok(Auth::reject());
         }
+        let Pending { attempt, then, .. } = pending;
         let Some(mut answers) = response else {
-            return Ok(self.offer(user, pending.then, true));
+            return Ok(self.offer(attempt, then, true));
         };
         if answers.next().is_some() {
             return Ok(Auth::reject());
         }
-        match pending.then {
+        match then {
             Then::Check {
                 context,
                 initial_action,
             } => Ok(self
-                .finish_auth(user, *context, *initial_action, true)
+                .finish_auth(attempt, *context, *initial_action, true)
                 .await?),
             // No method is left, so the client gives up.
             Then::Refuse { .. } => Ok(go_on_with(&[])),
+            Then::Password => Ok(Auth::reject()),
         }
     }
 
@@ -2019,6 +2115,11 @@ pub(crate) mod tests {
         })
     }
 
+    /// A login as `user` by the method "none".
+    fn attempt(user: &str) -> super::Attempt {
+        super::Attempt::new(user, russh::MethodKind::None)
+    }
+
     fn vars() -> DelegateUrlVars {
         DelegateUrlVars {
             src_node_ip: "100.64.0.1".parse().unwrap(),
@@ -2060,7 +2161,7 @@ pub(crate) mod tests {
             ..ctx.clone()
         };
         {
-            let waiting = server.finish_auth("alice", check, held(FIRST), false);
+            let waiting = server.finish_auth(attempt("alice"), check, held(FIRST), false);
             tokio::pin!(waiting);
             let polled = tokio::time::timeout(Duration::ZERO, &mut waiting).await;
             assert!(polled.is_err(), "it waits");
@@ -2071,7 +2172,7 @@ pub(crate) mod tests {
         assert!(deadline.has_changed().is_ok(), "the deadline still counts");
 
         let auth = server
-            .finish_auth("alice", ctx, accept, false)
+            .finish_auth(attempt("alice"), ctx, accept, false)
             .await
             .unwrap();
         assert!(matches!(auth, Auth::Accept));
@@ -2183,7 +2284,7 @@ pub(crate) mod tests {
         let refuse = || Then::Refuse {
             text: "no".to_owned(),
         };
-        let (pending, auth) = Pending::offer("alice", refuse(), false);
+        let (pending, auth) = Pending::offer(attempt("alice"), refuse(), false);
         let Auth::Reject {
             proceed_with_methods: Some(methods),
             partial_success: false,
@@ -2195,7 +2296,7 @@ pub(crate) mod tests {
         assert!(pending.matches("alice", false));
         assert!(!pending.matches("bob", false));
         assert!(!pending.matches("alice", true));
-        let (pending, auth) = Pending::offer("alice", refuse(), true);
+        let (pending, auth) = Pending::offer(attempt("alice"), refuse(), true);
         let Auth::Partial { instructions, .. } = auth else {
             panic!("no text");
         };
@@ -2203,6 +2304,26 @@ pub(crate) mod tests {
         assert!(pending.matches("alice", true));
         assert!(!pending.matches("bob", true));
         assert!(!pending.matches("alice", false));
+    }
+
+    /// Only "none" and the suffix together ask for a password after it.
+    #[test]
+    fn a_password_suffix_is_not_part_of_the_user() {
+        use russh::MethodKind::{None, Password, PublicKey};
+
+        for (user, method, ssh_user, then_password) in [
+            ("bob", None, "bob", false),
+            ("bob+password", None, "bob", true),
+            ("bob+password", Password, "bob", false),
+            ("bob+password", PublicKey, "bob", false),
+            ("bob+password+password", None, "bob+password", true),
+            ("+password", None, "", true),
+            ("bob+passwords", None, "bob+passwords", false),
+        ] {
+            let attempt = super::Attempt::new(user, method);
+            assert_eq!(attempt.ssh_user(), ssh_user, "{user}");
+            assert_eq!(attempt.then_password, then_password, "{user} {method:?}");
+        }
     }
 
     /// What a refused client reads (Go `ssh/tailssh/tailssh.go:408-434,476-486,526,551`).
@@ -2722,7 +2843,7 @@ pub(crate) mod tests {
             context: Box::new(ctx),
             initial_action: Box::new(initial_hold),
         };
-        let (pending, _) = super::Pending::offer("alice", check, true);
+        let (pending, _) = super::Pending::offer(attempt("alice"), check, true);
         let super::Then::Check {
             context,
             initial_action,

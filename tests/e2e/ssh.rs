@@ -16,7 +16,7 @@ use tailscale::{
         russh::{
             self, Channel, ChannelId, ChannelMsg, MethodKind,
             client::{AuthResult, KeyboardInteractiveAuthResponse as Interactive},
-            keys::{Algorithm, PrivateKey, PublicKeyOrCertificate},
+            keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
             server::Handle,
         },
     },
@@ -620,6 +620,71 @@ async fn a_client_reads_why_it_is_refused_and_its_welcome() {
         fixture.set_policy(vec![rule("guest", reject)]).await;
         assert_eq!(refused(&fixture, "visitor").await, want);
     }
+}
+
+/// The policy decides for a client that never asks for "none", also when the server offers nothing
+/// else. The password and the key do not matter (Go `ServerConfig`, `ssh/tailssh/tailssh.go:590-640`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_or_a_key_logs_in_whom_the_policy_accepts() {
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let addr = (fixture.server.ipv4_addr().await.unwrap(), 2222).into();
+    let config = russh::server::Config {
+        methods: (&[MethodKind::None][..]).into(),
+        ..server_config()
+    };
+    let mut serve = JoinSet::new();
+    let device = fixture.server.clone();
+    serve.spawn(async move {
+        let served = device.serve_ssh::<ChannelServer<WhoAmI>>(config, addr);
+        served.await.unwrap();
+    });
+    let key = || {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        PrivateKeyWithHashAlg::new(Arc::new(key), None)
+    };
+
+    // "visitor" is the only user that the policy maps.
+    for user in ["visitor", "visitor+password", "bob", "bob+password"] {
+        let mut by_password = fixture.connect_to(2222).await;
+        let login = by_password.authenticate_password(user, "any");
+        let password = within("a login by password", login).await.unwrap();
+        let mut by_key = fixture.connect_to(2222).await;
+        let login = by_key.authenticate_publickey(user, key());
+        let key = within("a login by key", login).await.unwrap();
+        for (result, ssh) in [(password, by_password), (key, by_key)] {
+            if user.starts_with("visitor") {
+                assert!(matches!(result, AuthResult::Success), "{user}: {result:?}");
+                assert_eq!(who_am_i(&ssh).await, "guest");
+            } else {
+                assert!(
+                    matches!(result, AuthResult::Failure { .. }),
+                    "{user}: {result:?}"
+                );
+            }
+        }
+    }
+
+    // The suffix asks for a password after "none", from the same user only.
+    let mut ssh = fixture.connect_to(2222).await;
+    for _ in 0..2 {
+        let first = within("none", ssh.authenticate_none("visitor+password")).await;
+        let AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        } = first.unwrap()
+        else {
+            panic!("a password is still needed");
+        };
+        assert_eq!(&*remaining_methods, &[MethodKind::Password]);
+        let other = within("bob", ssh.authenticate_password("bob+password", "any")).await;
+        assert!(matches!(other, Ok(AuthResult::Failure { .. })), "{other:?}");
+    }
+    let first = within("none", ssh.authenticate_none("visitor+password")).await;
+    assert!(matches!(first, Ok(AuthResult::Failure { .. })), "{first:?}");
+    let login = ssh.authenticate_password("visitor+password", "any");
+    let last = within("the password", login).await;
+    assert!(matches!(last, Ok(AuthResult::Success)), "{last:?}");
+    assert_eq!(who_am_i(&ssh).await, "guest");
 }
 
 /// The shell server refuses a login whose local user does not exist. The client reads it at login, not
