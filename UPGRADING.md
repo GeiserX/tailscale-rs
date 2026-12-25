@@ -44,6 +44,14 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
   - Every non-`NULL` entry in `tags` must be valid UTF-8.
   - Every non-`NULL` entry in `advertise_routes` must be valid UTF-8 and a valid CIDR prefix.
 
+### C API (`ts_ffi`) IPv6 address layout
+
+- `ts_in6_addr_t` is now `uint8_t[16]` in network byte order (matching `ts_in_addr_t` and POSIX
+  `struct in6_addr`), instead of `uint16_t[8]` in host byte order. On little-endian platforms,
+  bytes passed to or read from `inet_ntop` and `inet_pton` are no longer byte-swapped. If your C
+  caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
+  update it to treat the 16 bytes as network-order octets.
+
 ## 0.70.0
 
 ### Setting an exit node
