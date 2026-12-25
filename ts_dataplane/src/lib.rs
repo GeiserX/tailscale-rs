@@ -593,6 +593,7 @@ fn inbound_filter_verdict(
     dst: std::net::SocketAddr,
     l4: ts_packetfilter::L4Header,
     frag: Option<Fragment>,
+    drop_later_fragments: bool,
 ) -> bool {
     if drop_before_rules(dst.ip()) {
         tracing::trace!(?dst, "dropping multicast/link-local dst (pre-rule)");
@@ -607,6 +608,16 @@ fn inbound_filter_verdict(
                 if frag.offset_blocks < MIN_FRAG_BLKS {
                     // Potentially overlaps a transport header (RFC 1858); Go demotes to `unknown` → drop.
                     tracing::trace!(?dst, "dropping low-offset IPv4 fragment (RFC 1858)");
+                    return false;
+                }
+                // Differs from Go: Go's `filter.pre()` (`wgengine/filter/filter.go:712-717`)
+                // passes all later fragments at safe offsets before checking peer restrictions.
+                // For peers outside tailnet lock (`peerapi_only_peers`), we drop later fragments
+                // here so they cannot enter the host stack without matching a rule; such a peer
+                // loses fragmented IPv4 replies. Jailed peers and ordinary peers keep Go's
+                // pass-through so fragmented replies through a jailed exit node still arrive.
+                if drop_later_fragments {
+                    tracing::trace!(?dst, "dropping later IPv4 fragment from unsigned peer");
                     return false;
                 }
                 // A valid later fragment — Go maps it to `ipproto.Fragment`, which `pre()` accepts
@@ -644,6 +655,14 @@ fn inbound_filter_verdict(
             return false;
         }
         Some(Fragment::V6(Ipv6Fragment::Later)) => {
+            // Differs from Go: Go's `filter.pre()` (`wgengine/filter/filter.go:712-717`) passes
+            // all later IPv6 fragments before checking peer restrictions. For peers outside
+            // tailnet lock (`peerapi_only_peers`), we drop later fragments here; such a peer loses
+            // fragmented IPv6 replies, while jailed peers and ordinary peers keep Go's behaviour.
+            if drop_later_fragments {
+                tracing::trace!(?dst, "dropping later IPv6 fragment from unsigned peer");
+                return false;
+            }
             // Go `pre()`: `case ipproto.Fragment: return Accept`, same stateless pass-through as
             // IPv4 — and required by RFC 8200 §4.5, which puts reassembly on the receiver.
             tracing::trace!(
@@ -1020,6 +1039,7 @@ fn filter_inbound_from_peer(
         &[],
         false,
         None,
+        false,
         None,
         None,
         false,
@@ -1038,6 +1058,7 @@ fn filter_inbound_from_peer_with_router(
     peerapi_addrs: &[std::net::IpAddr],
     peerapi_only: bool,
     peerapi_only_sources: Option<&PeerApiOnlySources>,
+    drop_later_fragments: bool,
     tsmp_pong_hook: Option<&TsmpPongHook>,
     icmp_hook: Option<&IcmpEchoResponseHook>,
     icmp_has_waiters: bool,
@@ -1332,7 +1353,16 @@ fn filter_inbound_from_peer_with_router(
                 let src_sa = std::net::SocketAddr::new(src, 0);
                 let dst_sa = std::net::SocketAddr::new(dst, 0);
                 if or_in.is_some_and(|r| r.accepts(dst))
-                    && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                    && inbound_filter_verdict(
+                        filter,
+                        flows,
+                        proto,
+                        src_sa,
+                        dst_sa,
+                        l4,
+                        frag,
+                        drop_later_fragments,
+                    )
                 {
                     let port = if dst.is_ipv4() && peerapi_addrs.contains(&dst) {
                         reject_cfg.peerapi_port.unwrap_or(0)
@@ -1350,7 +1380,16 @@ fn filter_inbound_from_peer_with_router(
                     let src_sa = std::net::SocketAddr::new(src, 0);
                     let dst_sa = std::net::SocketAddr::new(dst, 0);
                     if or_in.is_some_and(|r| r.accepts(dst))
-                        && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                        && inbound_filter_verdict(
+                            filter,
+                            flows,
+                            proto,
+                            src_sa,
+                            dst_sa,
+                            l4,
+                            frag,
+                            drop_later_fragments,
+                        )
                     {
                         hook(peer_id, pong);
                     }
@@ -1466,7 +1505,16 @@ fn filter_inbound_from_peer_with_router(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let mut verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+        let mut verdict = inbound_filter_verdict(
+            filter,
+            flows,
+            proto,
+            src,
+            dst,
+            l4,
+            frag,
+            drop_later_fragments,
+        );
 
         // Go `net/tstun/wrap.go:1217-1225` lets every peer open the PeerAPI past the packet filter,
         // and its handlers decide. Here only a peer outside tailnet lock gets that, which has no
@@ -2330,6 +2378,7 @@ impl DataPlane {
                     &self.peerapi_addrs,
                     peerapi_only,
                     outside_lock.then_some(&self.peerapi_only_sources),
+                    outside_lock,
                     self.tsmp_pong_hook.as_ref(),
                     self.icmp_echo_response_hook.as_ref(),
                     icmp_has_waiters,
@@ -2647,6 +2696,7 @@ mod tests {
             std::net::SocketAddr::new(dst, dst_port),
             ts_packetfilter::L4Header::Unknown,
             frag,
+            false,
         )
     }
 
@@ -5728,6 +5778,7 @@ mod tests {
                 std::net::SocketAddr::new(dst, 41234),
                 l4,
                 None,
+                false,
             )
         };
         let syn_ack = ts_packetfilter::L4Header::Tcp {

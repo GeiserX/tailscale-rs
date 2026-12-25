@@ -200,8 +200,8 @@ fn many_connections_make_one_address() {
     assert!(!net.node.peerapi_only_sources.contains(ip));
 }
 
-/// The PeerAPI is not opened by a SYN in fragments. A later fragment gets in, as from every peer, but
-/// without the first one it is nothing. An ordinary peer may send its SYN in fragments.
+/// The PeerAPI is not opened by a SYN in fragments. Later fragments from a peer outside tailnet
+/// lock are dropped, while an ordinary peer's fragmented traffic still passes.
 #[test]
 fn a_syn_in_fragments_does_not_open_the_peerapi() {
     let (mut net, peerapi) = net_with_peerapi();
@@ -213,16 +213,26 @@ fn a_syn_in_fragments_does_not_open_the_peerapi() {
         }
         packet.into()
     };
+    let v6_later = |peer| -> PacketMut {
+        let mut packet = ipv6_fragment_packet(17, MIN_FRAG_BLKS, false, &[0; 64]);
+        let (IpAddr::V6(src), IpAddr::V6(dst)) = (peer_ips(peer)[1], node_ips()[1]) else {
+            panic!()
+        };
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+        packet.into()
+    };
     let syn = tcp_header(4000, 8080, TCP_SYN);
     let first = [&syn[..], &[0; 60]].concat();
-    for (peer, first_gets_in) in [(UNLOCKED, false), (ORDINARY, true)] {
+    for (peer, allowed) in [(UNLOCKED, false), (ORDINARY, true)] {
         let mut sends = |packet| net.peer_sends(peer, packet);
-        assert_eq!(sends(fragment(peer, 0, true, &first)), first_gets_in);
+        assert_eq!(sends(fragment(peer, 0, true, &first)), allowed);
         assert!(
             !sends(fragment(peer, 1, false, &[0; 60])),
             "over the header"
         );
-        assert!(sends(fragment(peer, 10, false, &[0; 60])));
+        assert_eq!(sends(fragment(peer, 10, false, &[0; 60])), allowed);
+        assert_eq!(sends(v6_later(peer)), allowed);
         assert!(sends(fragment(peer, 0, false, &syn)));
     }
 
