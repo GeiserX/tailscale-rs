@@ -1071,7 +1071,7 @@ mod test {
             );
         }
         // Go's version is an `int`. This client holds the nearest version it can.
-        for (v, held) in [(-1i64, 0u16), (i64::from(u16::MAX) + 1, u16::MAX)] {
+        for (v, held) in [(-1i64, 1u16), (i64::from(u16::MAX) + 1, u16::MAX)] {
             let json = alloc::format!(r#"{{ "NodeID": 1, "Cap": {v} }}"#);
             let change = serde_json::from_str::<PeerChange>(&json).expect("PeerChange must decode");
             assert_eq!(change.cap.map(u16::from), Some(held), "Cap {v}");

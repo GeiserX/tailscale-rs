@@ -132,7 +132,7 @@ fn numbers_past_this_clients_types_decode() {
     #[allow(deprecated)]
     let legacy = n.legacy_derp_string;
     assert_eq!(legacy.map(u32::from), Some(70000));
-    assert_eq!(u16::from(node(r#"{"Cap": -1}"#).cap), 0);
+    assert_eq!(u16::from(node(r#"{"Cap": -1}"#).cap), 1);
     #[allow(deprecated)]
     let legacy = node(r#"{"DERP": "127.3.3.40:x"}"#).legacy_derp_string;
     assert_eq!(legacy, None);

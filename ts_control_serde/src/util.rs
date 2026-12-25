@@ -95,8 +95,6 @@ pub fn cap_version<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    // The wire number decides, not the version it becomes: Go applies a negative number, which
-    // becomes the version zero here.
     Option::<i64>::deserialize(d)?
         .filter(|cap| *cap != 0)
         .map(nearest_cap_version)
@@ -114,13 +112,19 @@ where
     nearest_cap_version(Option::<i64>::deserialize(d)?.unwrap_or_default())
 }
 
-/// The capability version `cap`, or the nearest one that the type can hold.
+/// The capability version `cap`, or the nearest one that the type can hold. A negative number is
+/// version 1 and not zero: zero means "not reported" and keeps the version of a known peer, while
+/// Go applies a negative number. Version 1 is below the minimum of every capability, as it is.
 fn nearest_cap_version<E: serde::de::Error>(
     cap: i64,
 ) -> Result<ts_capabilityversion::CapabilityVersion, E> {
     use serde::de::value::SeqDeserializer;
 
-    let cap = cap.clamp(0, u16::MAX.into()) as u16;
+    let cap = if cap < 0 {
+        1
+    } else {
+        cap.min(u16::MAX.into()) as u16
+    };
     // `CapabilityVersion::new` refuses the numbers before the first capability version. The type's
     // own decoder takes them, and takes a tuple struct as the sequence of its fields.
     ts_capabilityversion::CapabilityVersion::deserialize(SeqDeserializer::new([cap].into_iter()))

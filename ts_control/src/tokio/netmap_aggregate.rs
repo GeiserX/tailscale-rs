@@ -3267,6 +3267,16 @@ pub(super) mod tests {
             );
         }
 
+        // Go applies every number but zero, so a negative one replaces 152. It is held as 1.
+        let negative = format!(
+            r#"{{"PeersChanged": [{}]}}"#,
+            base_peer(&format!(
+                r#", "Key": "{key1}", "DiscoKey": "{disco1}", "Cap": -1"#
+            ))
+        );
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &negative]);
+        assert_eq!(u16::from(rows[0].cap), 1);
+
         // Go patches Key and DiscoKey changes (`map.go:808-811, 825-828`), so rotating both while
         // omitting Cap still preserves Cap 152 and installs the new keys.
         let rotate_keys = format!(
