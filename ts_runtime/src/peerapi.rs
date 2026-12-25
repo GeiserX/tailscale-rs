@@ -315,6 +315,41 @@ async fn serve(
     channel: Channel,
     dialer: OverlayDialer,
     listener: TcpListener,
+    view_rx: watch::Receiver<Arc<DnsView>>,
+    filter_rx: LiveFilterRx,
+    cap_grants_rx: watch::Receiver<CapGrants>,
+    forward_exit_egress: bool,
+    host_resolver: crate::peerapi_doh::PeerDnsResolver,
+    taildrop: Option<Arc<TaildropStore>>,
+    funnel_ingress: FunnelIngressSlot,
+    app_connector: Option<Arc<crate::app_connector::AppConnector>>,
+    peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
+    source_filter_of: watch::Receiver<u64>,
+) {
+    serve_with_hooks(
+        channel,
+        dialer,
+        listener,
+        view_rx,
+        filter_rx,
+        cap_grants_rx,
+        forward_exit_egress,
+        host_resolver,
+        taildrop,
+        funnel_ingress,
+        app_connector,
+        peerapi_only_sources,
+        source_filter_of,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_hooks(
+    channel: Channel,
+    dialer: OverlayDialer,
+    listener: TcpListener,
     mut view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
@@ -325,6 +360,7 @@ async fn serve(
     app_connector: Option<Arc<crate::app_connector::AppConnector>>,
     peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
     source_filter_of: watch::Receiver<u64>,
+    on_request_done: Option<Arc<tokio::sync::Notify>>,
 ) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
@@ -392,6 +428,7 @@ async fn serve(
         let funnel_ingress = funnel_ingress.clone();
         let app_connector = app_connector.clone();
         let peerapi_only_sources = peerapi_only_sources.clone();
+        let on_request_done = on_request_done.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let request = route_conn(
@@ -411,6 +448,9 @@ async fn serve(
             );
             let request = Abortable::new(request, registration);
             drop(request.await);
+            if let Some(done) = on_request_done {
+                done.notify_one();
+            }
         });
     }
 }
@@ -791,12 +831,31 @@ pub(crate) struct InsideLock<'a, S> {
     pub(crate) outside: &'a ts_dataplane::PeerApiOnlySources,
 }
 
+/// Marker error returned by [`InsideLock`] when an address moves to a peer outside tailnet lock.
+#[derive(Debug)]
+struct AddressMovedOutsideLock;
+
+impl core::fmt::Display for AddressMovedOutsideLock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a peer outside tailnet lock has the address now")
+    }
+}
+
+impl std::error::Error for AddressMovedOutsideLock {}
+
+fn is_address_moved_outside_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|inner| inner.is::<AddressMovedOutsideLock>())
+}
+
 impl<S> InsideLock<'_, S> {
     fn check(&self) -> std::io::Result<()> {
         if self.outside.contains(self.peer) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "a peer outside tailnet lock has the address now",
+                AddressMovedOutsideLock,
             ));
         }
         Ok(())
@@ -1842,7 +1901,13 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 IDLE_TIMEOUT,
             );
             store
-                .put_file_for_client_with_length(&client_id, &name, reader, offset, Some(expected_len))
+                .put_file_for_client_with_length(
+                    &client_id,
+                    &name,
+                    reader,
+                    offset,
+                    Some(expected_len),
+                )
                 .await
         }
         PutBodyFraming::Chunked => {
@@ -1857,13 +1922,15 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     };
 
     let reply = match put_res {
-        Ok(_total) => timeout(IDLE_TIMEOUT, async {
-            stream
-                .write_all(&taildrop_ok_response_with_headers(extra_headers))
-                .await?;
-            stream.flush().await
-        })
-        .await,
+        Ok(_total) => {
+            timeout(IDLE_TIMEOUT, async {
+                stream
+                    .write_all(&taildrop_ok_response_with_headers(extra_headers))
+                    .await?;
+                stream.flush().await
+            })
+            .await
+        }
         Err(TaildropError::InvalidFileName) => {
             timeout(
                 IDLE_TIMEOUT,
@@ -1884,6 +1951,9 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 write_http_status(&mut stream, "503 Service Unavailable", extra_headers),
             )
             .await
+        }
+        Err(TaildropError::Io(e)) if is_address_moved_outside_lock(&e) => {
+            return Ok(());
         }
         Err(TaildropError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
             tracing::debug!(error = %e, %src, "taildrop put: upload timed out while idle");
@@ -1925,11 +1995,11 @@ fn taildrop_ok_response_with_headers(extra_headers: &str) -> Vec<u8> {
     out
 }
 
-/// Wraps an [`AsyncRead`] and resets a per-read idle deadline whenever progress is made.
+/// Wraps an [`AsyncRead`] and arms an idle deadline only when a read has to wait (`Poll::Pending`).
 ///
-/// An active upload that keeps sending bytes can run without a fixed total duration cap, while a
-/// stalled peer times out with [`std::io::ErrorKind::TimedOut`] instead of holding a request slot
-/// indefinitely.
+/// Starting the timer on `Poll::Pending` and clearing it on `Poll::Ready` ensures slow disk writes
+/// between reads do not consume the idle budget, while a peer that stops sending bytes times out
+/// with [`std::io::ErrorKind::TimedOut`] instead of holding a request slot indefinitely.
 struct IdleTimeoutReader<R> {
     inner: R,
     idle_timeout: Duration,
@@ -2058,9 +2128,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ChunkedBodyReader<S> {
                             )
                         })?;
                         let size_hex = line.split(';').next().unwrap_or("").trim();
-                        if size_hex.is_empty()
-                            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
+                        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                             return Poll::Ready(Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 "malformed chunk size",
@@ -5706,10 +5774,303 @@ pub(crate) mod tests {
         let (call2, _reg2) = callers.enter(ip, &view_rx).unwrap();
         let state_a_renamed = make_state(peer(2, "alpha-renamed"));
         view.update(&env, None, Some(&state_a_renamed));
-        let v4 = Arc::new(view);
+        let v4 = Arc::new(view.clone());
         view_tx.send_replace(v4.clone());
         assert!(call2.view(&view_rx).is_some());
         assert!(callers.moved(v4).is_empty());
         assert!(!call2.handle.is_aborted());
+
+        // Moving to nobody and back between views also aborts old requests, and removed addresses
+        // do not accumulate in `address_epochs`.
+        let empty_state = crate::peer_tracker::PeerState {
+            upserts: Default::default(),
+            deletions: Default::default(),
+            peers: Arc::new(crate::peer_tracker::PeerDb::default()),
+            silent_disco: false,
+            withdrawn: false,
+            map: None,
+            self_key: None,
+        };
+        for i in 10..210i64 {
+            let mut ep = node_at(&format!("e{i}"), &format!("100.64.2.{i}"));
+            ep.id = i;
+            let st = make_state(ep);
+            view.update(&env, None, Some(&st));
+        }
+        view.update(&env, None, Some(&empty_state));
+        assert_eq!(
+            view.address_epochs.len(),
+            0,
+            "removed addresses must not accumulate in address_epochs"
+        );
+        let state_a_back = make_state(peer(2, "alpha-back"));
+        view.update(&env, None, Some(&state_a_back));
+        assert_eq!(view.address_epochs.len(), 2);
+        let v5 = Arc::new(view);
+        view_tx.send_replace(v5.clone());
+        assert!(call2.view(&view_rx).is_none());
+        let moved2 = callers.moved(v5);
+        assert!(moved2.contains(&ip));
+        assert!(call2.handle.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn upload_ended_by_moved_address_writes_no_500_and_returns_ok() {
+        let (root, store) = tmp_store();
+        let peer_ip = src("100.64.0.9").ip();
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let (_v_tx, view_rx) = watch::channel(Arc::new(view));
+        let (_f_tx, filter_rx) = watch::channel(None);
+        let (_g_tx, grants_rx) = watch::channel(Arc::new(Vec::new()));
+        let outside = ts_dataplane::PeerApiOnlySources::default();
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let outside_for_handler = outside.clone();
+        let store_for_handler = store.clone();
+        let handler = tokio::spawn(async move {
+            let checked = InsideLock {
+                stream: server,
+                peer: peer_ip,
+                outside: &outside_for_handler,
+            };
+            handle_taildrop_put_stream(
+                checked,
+                Vec::new(),
+                0,
+                "",
+                "moved.bin".to_owned(),
+                Ok(0),
+                Ok(PutBodyFraming::ContentLength(10)),
+                src("100.64.0.9"),
+                &view_rx,
+                &filter_rx,
+                &grants_rx,
+                Some(store_for_handler),
+            )
+            .await
+        });
+
+        client.write_all(b"abc").await.unwrap();
+        // Move the address to a peer outside tailnet lock mid-upload, then send more bytes so
+        // `InsideLock::poll_read` fires `PermissionDenied`.
+        outside.add(peer_ip);
+        let _unused = client.write_all(b"def").await;
+        let res = handler.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "moved-address upload end must return Ok(()) quietly without attempting 500, got {res:?}"
+        );
+        let mut resp = Vec::new();
+        drop(client.read_to_end(&mut resp).await);
+        assert!(
+            resp.is_empty(),
+            "moved-address upload end must not write a 500 reply, got {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert!(!root.join("moved.bin").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn taildrop_download_answer_in_send_buffer_is_cut_off_when_address_moves() {
+        use netstack::HasChannel;
+
+        let (node, address) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = |peer_id: i64| {
+            let mut me = node_at("self", "100.64.0.1");
+            me.user_id = 10;
+            me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+            let mut peer = node_at(&format!("n{peer_id}"), "100.64.0.9");
+            peer.id = peer_id;
+            peer.user_id = 10;
+            Arc::new(view_with_nodes(me, &[peer]))
+        };
+
+        // Small receive buffer so the NDJSON block-checksum reply stays in the send buffer.
+        let config = netstack::netcore::Config {
+            tcp_receive_buffer_size: Some(64),
+            ..Default::default()
+        };
+        let (mut server, mut client) = netstack::piped_pair(config);
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([address]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view(2));
+        let (root, store) = tmp_store();
+        // Create a 5-block partial file owned by peer n2 so `GET /v0/put/big.bin` produces ~500
+        // bytes of NDJSON — far larger than the 64-byte receive window.
+        let data = vec![0x5Au8; crate::taildrop::BLOCK_SIZE * 4 + 10];
+        std::fs::write(root.join("big.bin.n2.partial"), &data).unwrap();
+
+        let request_done = Arc::new(tokio::sync::Notify::new());
+        let listener = bind(&srv, 8080).await.unwrap();
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            listener,
+            view_rx,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(request_done.clone()),
+        ));
+
+        let all = async {
+            let connect = async |port| {
+                let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                cli.tcp_connect(from, to).await.unwrap()
+            };
+            let mut asked = connect(41000).await;
+            let request = "GET /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\n\r\n";
+            asked.write_all(request.as_bytes()).await.unwrap();
+            // Wait until the handler has written and flushed all 5 NDJSON blocks into the TCP
+            // send buffer (on a condition, never a fixed sleep).
+            request_done.notified().await;
+            let mut waits = connect(41001).await;
+
+            // Move the address to peer n3 while the full NDJSON reply sits in the send buffer.
+            view_tx.send(view(3)).unwrap();
+            let end = waits.read(&mut [0; 1]).await;
+            assert!(matches!(end, Err(_) | Ok(0)));
+
+            let mut answer = Vec::new();
+            let _reset = asked.read_to_end(&mut answer).await;
+            let lines = String::from_utf8_lossy(&answer)
+                .lines()
+                .filter(|l| l.starts_with('{'))
+                .count();
+            assert!(
+                lines < 5,
+                "cut-off Taildrop download must not deliver all 5 checksum blocks, got {lines}"
+            );
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn doh_answer_in_send_buffer_is_cut_off_when_address_moves() {
+        use netstack::HasChannel;
+        use ts_dns_wire::{Name, QType, encode_query};
+
+        #[derive(Debug)]
+        struct AllowAll;
+        impl ts_packetfilter::Filter for AllowAll {
+            fn match_for(
+                &self,
+                _info: &ts_packetfilter::PacketInfo,
+                _caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow")
+            }
+        }
+
+        let (node, address) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = |peer_id: i64| {
+            let mut me = node_at("self", "100.64.0.1");
+            me.hostname = "selfhost".into();
+            me.extra.name = "selfhost.tailnet.ts.net.".into();
+            let mut peer = node_at(&format!("n{peer_id}"), "100.64.0.9");
+            peer.id = peer_id;
+            let mut v = view_with_nodes(me, &[peer]);
+            v.cfg.magic_dns = true;
+            Arc::new(v)
+        };
+
+        // Small receive buffer so the HTTP 200 + DNS answer stays in the send buffer.
+        let config = netstack::netcore::Config {
+            tcp_receive_buffer_size: Some(64),
+            ..Default::default()
+        };
+        let (mut server, mut client) = netstack::piped_pair(config);
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([address]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view(2));
+        let filter = crate::packetfilter::PacketFilterState(Arc::new(AllowAll));
+
+        let request_done = Arc::new(tokio::sync::Notify::new());
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            view_rx,
+            watch::channel(Some(filter)).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(request_done.clone()),
+        ));
+
+        let all = async {
+            let connect = async |port| {
+                let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                cli.tcp_connect(from, to).await.unwrap()
+            };
+            let qname = Name(vec![
+                "selfhost".into(),
+                "tailnet".into(),
+                "ts".into(),
+                "net".into(),
+            ]);
+            let query = encode_query(0x1234, &qname, &QType::A, 1);
+            let req_head = format!(
+                "POST /dns-query HTTP/1.1\r\nHost: peer\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                query.len()
+            );
+            let mut asked = connect(42000).await;
+            asked.write_all(req_head.as_bytes()).await.unwrap();
+            asked.write_all(&query).await.unwrap();
+            // Wait until the DoH handler has written and flushed the full reply into the TCP send
+            // buffer before moving the address.
+            request_done.notified().await;
+            let mut waits = connect(42001).await;
+
+            // Move the address to peer n3 while the DoH reply is waiting in the send buffer.
+            view_tx.send(view(3)).unwrap();
+            let end = waits.read(&mut [0; 1]).await;
+            assert!(matches!(end, Err(_) | Ok(0)));
+
+            let mut answer = Vec::new();
+            let _reset = asked.read_to_end(&mut answer).await;
+            let complete = find_header_end(&answer).is_some_and(|hdr_end| {
+                let head = String::from_utf8_lossy(&answer[..hdr_end]);
+                let cl = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok());
+                cl.is_some_and(|len| answer.len() >= hdr_end + len)
+            });
+            assert!(
+                !complete,
+                "cut-off DoH answer must not be delivered in full after address move"
+            );
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
     }
 }
