@@ -234,6 +234,68 @@ async fn refused_by(mut ssh: russh::client::Handle<Client>, user: &str) -> Strin
     instructions
 }
 
+/// How many connections that have not logged in a peer may have.
+const LOGINS: usize = 8;
+
+/// A peer that opens many connections and never logs in keeps nobody else out. It gets its
+/// share, and a login that is over does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_never_logs_in_keeps_nobody_else_out() {
+    use tokio::io::AsyncReadExt as _;
+
+    let fixture = Fixture::start(json!({ "accept": true })).await;
+    let other = fixture.net.join("other").await;
+    sees_peer(&fixture.server, |p| p.display_name.starts_with("other")).await;
+    let addr: std::net::SocketAddr = (fixture.server.ipv4_addr().await.unwrap(), 22).into();
+    // The server says its version first, on every connection that it serves.
+    let served = async |from: &Device| {
+        let mut conn = from.tcp_connect(addr).await.unwrap();
+        let mut version = [0; 4];
+        let read = conn.read_exact(&mut version).await;
+        read.is_ok().then_some(conn)
+    };
+    // This one waits for the server to listen.
+    drop(fixture.connect().await);
+
+    // More than all the connections that the server takes.
+    let silent = within("the silent connections", async {
+        let mut silent = Vec::new();
+        for _ in 0..80 {
+            silent.extend(served(&fixture.client).await);
+        }
+        silent
+    })
+    .await;
+    assert_eq!(silent.len(), LOGINS, "the share of one peer");
+
+    let conn = other.tcp_connect(addr).await.unwrap();
+    let login = async {
+        let mut ssh = russh::client::connect_stream(Default::default(), conn, Client)
+            .await
+            .unwrap();
+        ssh.authenticate_none("visitor").await
+    };
+    let login = within("the login of the other peer", login).await;
+    assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+
+    // Once it has room again, the first peer gets in as often as it logs in.
+    drop(silent);
+    let mut open = Vec::new();
+    within("the logins after that", async {
+        while open.len() < 2 * LOGINS {
+            let conn = fixture.client.tcp_connect(addr).await.unwrap();
+            let ssh = russh::client::connect_stream(Default::default(), conn, Client).await;
+            // The server can still be busy with the end of the silent ones.
+            let Ok(mut ssh) = ssh else { continue };
+            let login = ssh.authenticate_none("visitor").await;
+            assert!(matches!(login, Ok(AuthResult::Success)), "{login:?}");
+            open.push(ssh);
+        }
+    })
+    .await;
+    assert!(open.iter().all(|ssh| !ssh.is_closed()));
+}
+
 /// Ask an open session who it runs as.
 async fn ask(channel: &mut Channel<russh::client::Msg>) -> String {
     within("the answer", async {

@@ -2083,8 +2083,9 @@ pub(crate) mod tests {
             io: far,
             stalled: stalled.clone(),
         };
-        let addr = "100.64.0.1:22".parse().unwrap();
-        let limiter = crate::ssh::HeldCheckLimiter::default_limits();
+        let addr: std::net::SocketAddr = "100.64.0.1:22".parse().unwrap();
+        let limiter = crate::ssh::PeerLimiter::held_checks();
+        let permit = crate::ssh::PeerLimiter::logins().try_acquire(addr.ip());
         let serving = crate::ssh::serve_conn(
             config,
             transport,
@@ -2092,6 +2093,7 @@ pub(crate) mod tests {
             addr,
             handler,
             limiter,
+            permit.unwrap(),
             crate::ssh::LOGIN_GRACE,
         );
         let serving = tokio::spawn(serving);
@@ -2274,7 +2276,7 @@ pub(crate) mod tests {
             conn,
             rx,
             vars().src_node_ip,
-            crate::ssh::HeldCheckLimiter::default_limits(),
+            crate::ssh::PeerLimiter::held_checks(),
         );
         let control = FakeControl::default();
         let vars = vars();
@@ -2305,7 +2307,7 @@ pub(crate) mod tests {
             conn,
             rx,
             vars().src_node_ip,
-            crate::ssh::HeldCheckLimiter::default_limits(),
+            crate::ssh::PeerLimiter::held_checks(),
         );
         let control = FakeControl::default();
         let vars = vars();

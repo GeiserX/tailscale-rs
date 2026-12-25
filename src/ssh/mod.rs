@@ -100,40 +100,54 @@ const REVOKED_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the last bytes of an ended session may take to reach the client.
 const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Bounds concurrent `holdAndDelegate` checks globally and per peer IP so held checks cannot
-/// exhaust [`MAX_SSH_CONNECTIONS`].
+/// Upper bound on the connections of a single peer that have not logged in. Without it, one peer
+/// could keep all [`MAX_SSH_CONNECTIONS`] slots from everybody else. Go needs no share, because it has
+/// no limit on connections (`ssh/tailssh/tailssh.go:205-236`).
+///
+/// A held check counts too, so this is more than [`MAX_HELD_CHECKS_PER_PEER`].
+const MAX_LOGINS_PER_PEER: usize = 8;
+
+/// Bounds how much of something all peers together and each peer may hold, so that no peer can
+/// take all of [`MAX_SSH_CONNECTIONS`].
 #[derive(Debug)]
-pub(crate) struct HeldCheckLimiter {
+pub(crate) struct PeerLimiter {
     max_total: usize,
     max_per_peer: usize,
-    state: Mutex<HeldCheckState>,
+    state: Mutex<PeerLimiterState>,
 }
 
 #[derive(Debug, Default)]
-struct HeldCheckState {
+struct PeerLimiterState {
     total: usize,
     per_peer: HashMap<IpAddr, usize>,
 }
 
-pub(crate) struct HeldCheckPermit {
-    limiter: Arc<HeldCheckLimiter>,
+pub(crate) struct PeerPermit {
+    limiter: Arc<PeerLimiter>,
+    /// The address that stands for the peer.
     peer_ip: IpAddr,
 }
 
-impl HeldCheckLimiter {
+impl PeerLimiter {
     pub(crate) fn new(max_total: usize, max_per_peer: usize) -> Arc<Self> {
         Arc::new(Self {
             max_total,
             max_per_peer,
-            state: Mutex::new(HeldCheckState::default()),
+            state: Mutex::new(PeerLimiterState::default()),
         })
     }
 
-    pub(crate) fn default_limits() -> Arc<Self> {
+    /// The limits of `holdAndDelegate` checks.
+    pub(crate) fn held_checks() -> Arc<Self> {
         Self::new(MAX_HELD_CHECKS, MAX_HELD_CHECKS_PER_PEER)
     }
 
-    pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<HeldCheckPermit> {
+    /// The limits of connections that have not logged in.
+    pub(crate) fn logins() -> Arc<Self> {
+        Self::new(MAX_SSH_CONNECTIONS, MAX_LOGINS_PER_PEER)
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<PeerPermit> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let peer_count = state.per_peer.get(&peer_ip).copied().unwrap_or(0);
         if state.total >= self.max_total || peer_count >= self.max_per_peer {
@@ -141,14 +155,14 @@ impl HeldCheckLimiter {
         }
         state.total += 1;
         *state.per_peer.entry(peer_ip).or_insert(0) += 1;
-        Some(HeldCheckPermit {
+        Some(PeerPermit {
             limiter: self.clone(),
             peer_ip,
         })
     }
 }
 
-impl Drop for HeldCheckPermit {
+impl Drop for PeerPermit {
     fn drop(&mut self) {
         let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
         state.total = state.total.saturating_sub(1);
@@ -235,6 +249,13 @@ impl crate::Device {
         self.ssh_decision(remote, requested_user, None)
             .await
             .map(|judged| judged.decision)
+    }
+
+    /// The [`share_of`] the peer at `remote`.
+    async fn ssh_share_of(&self, remote: SocketAddr) -> IpAddr {
+        let whois = ts_runtime::peer_tracker::Whois { addr: remote };
+        let who = self.runtime.lookup(whois).await.ok().flatten();
+        share_of(who.as_ref().map(|who| &who.node.tailnet_address))
     }
 
     /// Judge a login from `remote`. The peer and its owner are those the policy was asked about.
@@ -400,21 +421,45 @@ pub trait TailnetServer {
     /// method that waits for something also has to end when the client is gone: see
     /// [`set_transport`](Self::set_transport).
     ///
-    /// The default drops it at once, so the connection has no deadline.
+    /// The server also takes the end of the sender as the login. A peer may have only 8 connections
+    /// that have not logged in, and more are closed at once.
+    ///
+    /// The default drops it at once, so the connection has no deadline, and the server cannot tell
+    /// when the client logs in. All connections of a peer to such a server count, for as long as they
+    /// are open. Retain the sender to let a peer have more.
     fn set_login_deadline(&mut self, _deadline: tokio::sync::watch::Sender<Instant>) {}
 
     /// Notify `close` to close the connection at once, also when the client reads nothing.
     fn set_close(&mut self, _close: Arc<tokio::sync::Notify>) {}
 }
 
-/// Returns once `deadline` has passed, and never if its sender is dropped first.
-async fn login_expired(mut deadline: tokio::sync::watch::Receiver<Instant>) {
+/// The address that stands for a peer in a [`PeerLimiter`]: one for each node, whichever of its
+/// addresses it uses. All sources that are no node have one together, because a subnet router can
+/// send from as many of them as it likes.
+fn share_of(node: Option<&ts_control::TailnetAddress>) -> IpAddr {
+    let Some(address) = node else {
+        return std::net::Ipv4Addr::UNSPECIFIED.into();
+    };
+    // A tailnet without IPv4 leaves it unspecified.
+    match address.ipv4.addr() {
+        v4 if v4.is_unspecified() => address.ipv6.addr().into(),
+        v4 => v4.into(),
+    }
+}
+
+/// Returns once `deadline` has passed, and never if its sender is dropped first. That is the login,
+/// and gives up `permit`.
+async fn login_expired(
+    mut deadline: tokio::sync::watch::Receiver<Instant>,
+    permit: &mut Option<PeerPermit>,
+) {
     loop {
         let at = *deadline.borrow_and_update();
         tokio::select! {
             biased;
             changed = deadline.changed() => {
                 if changed.is_err() {
+                    *permit = None;
                     std::future::pending::<()>().await;
                 }
             }
@@ -433,7 +478,7 @@ fn read_ahead<T>(
     conn: T,
     mut held: tokio::sync::watch::Receiver<bool>,
     peer_ip: IpAddr,
-    held_limiter: Arc<HeldCheckLimiter>,
+    held_limiter: Arc<PeerLimiter>,
 ) -> (
     impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     impl Future<Output = ()>,
@@ -449,7 +494,7 @@ where
     let (reader, mut writer) = tokio::io::duplex(16 * 1024);
     let (near_output, mut far_output) = tokio::io::duplex(16 * 1024);
     let pump = async move {
-        let mut hold_permit: Option<HeldCheckPermit> = None;
+        let mut hold_permit: Option<PeerPermit> = None;
         if *held.borrow_and_update() {
             match held_limiter.try_acquire(peer_ip) {
                 Some(permit) => hold_permit = Some(permit),
@@ -542,13 +587,18 @@ where
 /// The deadline closes the connection at once, but this ends only when that task has: russh gives no
 /// way to abort it while it waits for the handler. So the caller's limit on connections also limits
 /// the tasks, even with a handler that never returns.
+///
+/// `login_permit` is the connection's part of its peer's share of logins. It is given back at the
+/// login, or else at the end. A handler that keeps no deadline never says that its client has logged
+/// in, so its connections keep theirs.
 async fn serve_conn<H, T>(
     config: Arc<russh::server::Config>,
     conn: T,
     peer: SocketAddr,
     local: SocketAddr,
     mut handler: H,
-    held_limiter: Arc<HeldCheckLimiter>,
+    held_limiter: Arc<PeerLimiter>,
+    login_permit: PeerPermit,
     login_grace: std::time::Duration,
 ) where
     H: TailnetServer + Handler + Send + 'static,
@@ -560,10 +610,15 @@ async fn serve_conn<H, T>(
     handler.set_transport(local, held.clone());
     let (login, deadline) = tokio::sync::watch::channel(Instant::now() + login_grace);
     handler.set_login_deadline(login);
+    let share = login_permit.peer_ip;
+    let (mut until_login, _until_end) = match deadline.has_changed() {
+        Ok(_) => (Some(login_permit), None),
+        Err(_) => (None, Some(login_permit)),
+    };
     let close = Arc::new(tokio::sync::Notify::new());
     handler.set_close(close.clone());
 
-    let (stream, input, output) = read_ahead(conn, rx, peer.ip(), held_limiter);
+    let (stream, input, output) = read_ahead(conn, rx, share, held_limiter);
     let session = run_session(config, stream, handler);
     tokio::pin!(session);
     let mut ended = None;
@@ -589,7 +644,7 @@ async fn serve_conn<H, T>(
             () = session => {}
             () = input => {}
             () = close.notified() => {}
-            () = login_expired(deadline) => {
+            () = login_expired(deadline, &mut until_login) => {
                 tracing::info!(
                     %peer,
                     "ssh: login grace period expired before authentication; closing"
@@ -662,7 +717,8 @@ impl crate::Device {
         // so dropping the `serve_ssh` future (the caller's cancellation model) both stops accepting
         // and aborts in-flight sessions instead of leaking them.
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_SSH_CONNECTIONS));
-        let held_limiter = HeldCheckLimiter::default_limits();
+        let held_limiter = PeerLimiter::held_checks();
+        let logins = PeerLimiter::logins();
         let mut sessions = tokio::task::JoinSet::new();
 
         loop {
@@ -675,16 +731,23 @@ impl crate::Device {
             };
             let conn = listener.accept().await?;
             let remote = conn.remote_addr();
-
             let local = conn.local_addr();
             let handler = H::new_client(self.clone(), remote);
             let config = config.clone();
             let held_limiter = held_limiter.clone();
+            let logins = logins.clone();
+            let device = self.clone();
 
             sessions.spawn(async move {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
+                let Some(login_permit) = logins.try_acquire(device.ssh_share_of(remote).await)
+                else {
+                    // Off by default: the peer decides how often this happens.
+                    tracing::debug!(%remote, "ssh: too many logins of this peer in progress");
+                    return;
+                };
                 serve_conn(
                     config,
                     conn,
@@ -692,6 +755,7 @@ impl crate::Device {
                     local,
                     handler,
                     held_limiter,
+                    login_permit,
                     login_grace,
                 )
                 .await;
@@ -753,7 +817,7 @@ mod tests {
         let (held, rx) = tokio::sync::watch::channel(true);
         let peer_ip: std::net::IpAddr = "100.64.0.1".parse().unwrap();
         let (mut stream, pump, _output) =
-            super::read_ahead(conn, rx, peer_ip, super::HeldCheckLimiter::default_limits());
+            super::read_ahead(conn, rx, peer_ip, super::PeerLimiter::held_checks());
         held.send(false).unwrap();
         peer.write_all(&data).await.unwrap();
         drop(peer);
@@ -778,20 +842,28 @@ mod tests {
 
         let start = Instant::now();
         let (login, deadline) = tokio::sync::watch::channel(start + super::LOGIN_GRACE);
-        let expired = super::login_expired(deadline.clone());
-        tokio::pin!(expired);
-        let early = super::LOGIN_GRACE - Duration::from_secs(1);
-        assert!(tokio::time::timeout(early, &mut expired).await.is_err());
-        let moved = Instant::now() + Duration::from_secs(35 * 60);
-        login.send_replace(moved);
-        expired.await;
+        let peer = "100.64.0.1".parse().unwrap();
+        let limiter = super::PeerLimiter::new(1, 1);
+        let mut permit = limiter.try_acquire(peer);
+        let moved = {
+            let expired = super::login_expired(deadline.clone(), &mut permit);
+            tokio::pin!(expired);
+            let early = super::LOGIN_GRACE - Duration::from_secs(1);
+            assert!(tokio::time::timeout(early, &mut expired).await.is_err());
+            let moved = Instant::now() + Duration::from_secs(35 * 60);
+            login.send_replace(moved);
+            expired.await;
+            moved
+        };
         assert_eq!(Instant::now(), moved);
 
         login.send_replace(Instant::now() + super::LOGIN_GRACE);
-        let expired = super::login_expired(deadline);
+        assert!(limiter.try_acquire(peer).is_none(), "it did not log in");
+        let expired = super::login_expired(deadline, &mut permit);
         drop(login);
         let long = Duration::from_secs(24 * 60 * 60);
         assert!(tokio::time::timeout(long, expired).await.is_err());
+        assert!(limiter.try_acquire(peer).is_some(), "it logged in");
     }
 
     /// What a [`Lenient`] server does with a login.
@@ -879,6 +951,7 @@ mod tests {
     fn serve_lenient(
         handler: Lenient,
         pipe: usize,
+        logins: &std::sync::Arc<super::PeerLimiter>,
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let ed25519 = russh::keys::Algorithm::Ed25519;
         let mut config = russh::server::Config {
@@ -888,8 +961,9 @@ mod tests {
         config.inactivity_timeout = super::idle_limit(None, &config);
         let config = std::sync::Arc::new(config);
         let (near, far) = tokio::io::duplex(pipe);
-        let addr = "100.64.0.1:22".parse().unwrap();
-        let limiter = super::HeldCheckLimiter::default_limits();
+        let addr: std::net::SocketAddr = "100.64.0.1:22".parse().unwrap();
+        let limiter = super::PeerLimiter::held_checks();
+        let permit = logins.try_acquire(addr.ip()).expect("a free login");
         let serving = super::serve_conn(
             config,
             far,
@@ -897,6 +971,7 @@ mod tests {
             addr,
             handler,
             limiter,
+            permit,
             super::LOGIN_GRACE,
         );
         (near, tokio::spawn(serving))
@@ -946,7 +1021,8 @@ mod tests {
                 with_deadline,
                 with_close: false,
             };
-            let (near, serving) = serve_lenient(handler, 64 * 1024);
+            let logins = super::PeerLimiter::new(1, 1);
+            let (near, serving) = serve_lenient(handler, 64 * 1024, &logins);
             let mut client = russh::client::connect_stream(Default::default(), near, AnyHost)
                 .await
                 .expect("the key exchange works");
@@ -966,6 +1042,11 @@ mod tests {
             // A handler that never returns keeps russh's task, and so its slot.
             let ended = cut_off && login != Some(Login::Hang);
             assert_eq!(serving.is_finished(), ended, "{case}");
+            // Its peer may start another login once this one is over. That is when it has succeeded,
+            // if the handler tells, and else when the connection has ended.
+            let peer = "100.64.0.1".parse().unwrap();
+            let over = ended || (with_deadline && login == Some(Login::Accept));
+            assert_eq!(logins.try_acquire(peer).is_some(), over, "{case}");
             if cut_off {
                 assert_eq!(
                     start.elapsed().as_secs(),
@@ -992,11 +1073,11 @@ mod tests {
         };
         let start = tokio::time::Instant::now();
         // At once when the handler says so.
-        let (_near, serving) = serve_lenient(handler(true), 64);
+        let (_near, serving) = serve_lenient(handler(true), 64, &super::PeerLimiter::logins());
         serving.await.unwrap();
         assert_eq!(start.elapsed(), std::time::Duration::ZERO);
 
-        let (mut near, serving) = serve_lenient(handler(false), 64);
+        let (mut near, serving) = serve_lenient(handler(false), 64, &super::PeerLimiter::logins());
         near.write_all(b"SSH-2.0-silent\r\n").await.unwrap();
         serving.await.unwrap();
         assert_eq!(start.elapsed(), super::LOGIN_GRACE);
@@ -1009,9 +1090,32 @@ mod tests {
         assert!(near.write_all(b"x").await.is_err());
     }
 
+    /// Nodes have a share each, with or without an IPv4 address, and strangers have one together.
+    #[test]
+    fn each_node_has_one_share() {
+        let node = |v4: &str, v6: &str| ts_control::TailnetAddress {
+            ipv4: v4.parse().unwrap(),
+            ipv6: v6.parse().unwrap(),
+        };
+        for (node, want) in [
+            (
+                Some(node("100.64.0.1/32", "fd7a:115c:a1e0::1/128")),
+                "100.64.0.1",
+            ),
+            (
+                Some(node("0.0.0.0/32", "fd7a:115c:a1e0::1/128")),
+                "fd7a:115c:a1e0::1",
+            ),
+            (None, "0.0.0.0"),
+        ] {
+            let want: std::net::IpAddr = want.parse().unwrap();
+            assert_eq!(super::share_of(node.as_ref()), want);
+        }
+    }
+
     #[test]
     fn held_check_limiter_enforces_per_peer_and_global_caps() {
-        let limiter = super::HeldCheckLimiter::new(3, 2);
+        let limiter = super::PeerLimiter::new(3, 2);
         let peer_a: std::net::IpAddr = "100.64.0.1".parse().unwrap();
         let peer_b: std::net::IpAddr = "100.64.0.2".parse().unwrap();
 
@@ -1044,7 +1148,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn read_ahead_cancels_excess_held_check_and_releases_slot_when_hold_ends() {
-        let limiter = super::HeldCheckLimiter::new(2, 1);
+        let limiter = super::PeerLimiter::new(2, 1);
         let peer_ip: std::net::IpAddr = "100.64.0.1".parse().unwrap();
 
         // First connection enters a hold and acquires the single per-peer slot.
