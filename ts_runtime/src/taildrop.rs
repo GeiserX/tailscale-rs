@@ -352,6 +352,12 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+/// Whether `now` and `seen`, read from one path at two times, describe the same unchanged file. A
+/// rename keeps the modification time, so a file that came later has its own.
+fn same_file(now: &std::fs::Metadata, seen: &std::fs::Metadata) -> bool {
+    now.is_file() && now.len() == seen.len() && now.modified().ok() == seen.modified().ok()
+}
+
 /// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in its directory,
 /// deduplicating against any existing candidate with the same size and SHA-256 digest by removing
 /// `partial` instead of creating a numbered copy (Go `fsFileOps.Rename`,
@@ -359,6 +365,17 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 ///
 /// Count even dangling symlinks as occupied, and never follow a symlink when comparing or renaming.
 fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::Result<()> {
+    finalize_rename_or_dedup_inner(partial, base, want_size, || {})
+}
+
+/// [`finalize_rename_or_dedup`] with a hook that runs after a waiting file was found to be equal,
+/// so a test can take that file exactly then.
+fn finalize_rename_or_dedup_inner(
+    partial: &Path,
+    base: &str,
+    want_size: u64,
+    mut after_equal: impl FnMut(),
+) -> io::Result<()> {
     // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
     // Serialize the existence check and rename across stores, after fsync, like Go
     // feature/taildrop/fileops_fs.go:22,126-143. Release the lock before hashing so slow
@@ -370,7 +387,7 @@ fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::R
 
     for _ in 0..10 {
         let dst_path = partial.with_file_name(&dst_name);
-        let got_size = {
+        let seen = {
             let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
             match std::fs::symlink_metadata(&dst_path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -382,13 +399,15 @@ fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::R
                     if meta.file_type().is_symlink() || !meta.is_file() {
                         None
                     } else {
-                        Some(meta.len())
+                        Some(meta)
                     }
                 }
             }
         };
 
-        if got_size == Some(want_size) {
+        if let Some(seen) = seen
+            && seen.len() == want_size
+        {
             let sum_partial = match partial_hash {
                 Some(h) => h,
                 None => {
@@ -399,8 +418,16 @@ fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::R
             };
             match sha256_file(&dst_path) {
                 Ok(sum_dst) if sum_dst == sum_partial => {
-                    std::fs::remove_file(partial)?;
-                    return Ok(());
+                    after_equal();
+                    // The compared file can be taken from the inbox while it is read. Drop the new
+                    // copy only if that file is still there.
+                    let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
+                    if std::fs::symlink_metadata(&dst_path).is_ok_and(|now| same_file(&now, &seen))
+                    {
+                        std::fs::remove_file(partial)?;
+                        return Ok(());
+                    }
+                    continue;
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -2714,6 +2741,48 @@ mod tests {
         assert!(!root.join("report.txt.partial").exists());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The waiting copy is taken, or taken and replaced, after its bytes were compared. The new
+    /// copy must not be dropped then.
+    #[test]
+    fn duplicate_is_kept_when_the_waiting_copy_goes_away() {
+        for replacement in [None, Some(b"other")] {
+            let root = tmp_root();
+            std::fs::create_dir_all(&root).unwrap();
+            let partial = root.join("a.txt.partial");
+            let waiting = root.join("a.txt");
+            std::fs::write(&waiting, b"hello").unwrap();
+            let old = SystemTime::now() - Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(&waiting)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            std::fs::write(&partial, b"hello").unwrap();
+
+            finalize_rename_or_dedup_inner(&partial, "a.txt", 5, || {
+                std::fs::remove_file(&waiting).unwrap();
+                if let Some(bytes) = replacement {
+                    std::fs::write(&waiting, bytes).unwrap();
+                }
+            })
+            .unwrap();
+
+            let kept = if replacement.is_some() {
+                "a (1).txt"
+            } else {
+                "a.txt"
+            };
+            assert_eq!(
+                std::fs::read(root.join(kept)).ok().as_deref(),
+                Some(&b"hello"[..]),
+                "replacement: {replacement:?}"
+            );
+            assert!(!partial.exists());
+            std::fs::remove_dir_all(&root).ok();
+        }
     }
 
     #[tokio::test]
