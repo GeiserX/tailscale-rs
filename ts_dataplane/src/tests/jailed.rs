@@ -365,3 +365,39 @@ fn a_jailed_flow_does_not_admit_a_reply_from_another_jailed_peer() {
         );
     }
 }
+
+/// Later IPv4 and IPv6 fragments from a jailed peer pass through, matching Go so fragmented
+/// replies through a jailed exit node still arrive.
+#[test]
+fn later_fragments_from_a_jailed_peer_pass_like_go() {
+    let mut net = Net::new();
+    let v4_frag = |peer: PeerId| -> PacketMut {
+        let mut p = v4_packet(UDP, MIN_FRAG_BLKS, false, &[0; 64]);
+        let (IpAddr::V4(s), IpAddr::V4(d)) = (peer_ips(peer)[0], node_ips()[0]) else {
+            panic!()
+        };
+        p[12..16].copy_from_slice(&s.octets());
+        p[16..20].copy_from_slice(&d.octets());
+        p.into()
+    };
+    let v6_frag = |peer: PeerId| -> PacketMut {
+        let mut p = ipv6_fragment_packet(UDP, MIN_FRAG_BLKS, false, &[0; 64]);
+        let (IpAddr::V6(s), IpAddr::V6(d)) = (peer_ips(peer)[1], node_ips()[1]) else {
+            panic!()
+        };
+        p[8..24].copy_from_slice(&s.octets());
+        p[24..40].copy_from_slice(&d.octets());
+        p.into()
+    };
+
+    for peer in [JAILED, ORDINARY] {
+        assert!(
+            net.peer_sends(peer, v4_frag(peer)),
+            "later IPv4 fragment from {peer:?} passes"
+        );
+        assert!(
+            net.peer_sends(peer, v6_frag(peer)),
+            "later IPv6 fragment from {peer:?} passes"
+        );
+    }
+}
