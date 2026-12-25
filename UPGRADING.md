@@ -95,6 +95,13 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   default does not look at the limit for open files. To change it, set `FlowLimits::sockets` and pass
   the limits to `Forwarder::set_flow_limits`.
 
+### Browser URLs from control
+
+- A login URL from control that fails the server's URL rules is now refused instead of shown:
+  startup registration reports `RegistrationError::Control` and an interactive login reports
+  `AuthKind::Rejected`, without including the refused URL. Go refuses only to open the browser and
+  still shows the URL in status; this crate stays stricter on purpose.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
