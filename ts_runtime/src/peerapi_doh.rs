@@ -330,6 +330,7 @@ pub(crate) async fn handle_conn(
     mut stream: crate::peerapi::InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     dialer: &OverlayDialer,
     judged: impl Fn() -> Option<Arc<DnsView>>,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -345,13 +346,14 @@ pub(crate) async fn handle_conn(
 
     let query = match request {
         DohRequest::TooLarge => {
-            return write_status(&mut stream, "413 Payload Too Large").await;
+            return write_status_with_headers(&mut stream, "413 Payload Too Large", extra_headers)
+                .await;
         }
         DohRequest::BadRequest => {
-            return write_status(&mut stream, "400 Bad Request").await;
+            return write_status_with_headers(&mut stream, "400 Bad Request", extra_headers).await;
         }
         DohRequest::NotFound => {
-            return write_status(&mut stream, "404 Not Found").await;
+            return write_status_with_headers(&mut stream, "404 Not Found", extra_headers).await;
         }
         DohRequest::Query(bytes) => bytes,
     };
@@ -371,7 +373,7 @@ pub(crate) async fn handle_conn(
             %src,
             "peerapi doh: 403, the ACL does not grant this peer internet access through us"
         );
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
     }
 
     // Sample the host resolver per request (after headers/body arrive and right before resolving),
@@ -391,7 +393,7 @@ pub(crate) async fn handle_conn(
     {
         tracing::debug!(error = %e, "app connector could not read a DNS answer");
     }
-    write_dns_response(&mut stream, &response).await
+    write_dns_response(&mut stream, &response, extra_headers).await
 }
 
 /// Where Go's `stubResolverForOS` reads the resolver of the host.
@@ -967,9 +969,10 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 async fn write_dns_response(
     stream: &mut (impl AsyncWrite + Unpin),
     dns_msg: &[u8],
+    extra_headers: &str,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         dns_msg.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -983,7 +986,19 @@ pub(crate) async fn write_status(
     stream: &mut (impl AsyncWrite + Unpin),
     status: &str,
 ) -> std::io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    write_status_with_headers(stream, status, "").await
+}
+
+/// Write a bodyless HTTP error response with the given status line and optional pre-formatted
+/// response headers (each ending in `\r\n`).
+pub(crate) async fn write_status_with_headers(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    extra_headers: &str,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await
 }
@@ -2261,6 +2276,7 @@ mod tests {
                     },
                     seed,
                     header_end,
+                    "",
                     &self.server.clone().into(),
                     || judged.clone(),
                     &view_rx,
