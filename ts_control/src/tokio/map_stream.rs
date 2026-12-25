@@ -5,7 +5,6 @@ use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
-use ts_packet::PacketMut;
 use ts_packetfilter as pf;
 use ts_packetfilter_state as pf_state;
 use url::Url;
@@ -203,15 +202,18 @@ pub struct StateUpdate {
 /// buffer.
 ///
 /// The frame length is a `u32` read straight off the (authenticated, ts2021-Noise) control stream;
-/// without a cap, `PacketMut::new(msg_len)` eagerly zero-allocates up to ~4 GiB, so a malformed or
+/// without a cap, a frame could make the client hold up to ~4 GiB, so a malformed or
 /// hostile control frame OOMs the client. Every other framed path in the fork bounds before
 /// allocating (DERP 64 KiB, TKA-sync 10 MiB, control-noise `MAX_MESSAGE_SIZE`); this matches that
 /// discipline. Since we advertise `Compress = "zstd"` (see [`MapRequestBuilder`][crate::MapRequestBuilder]),
-/// this length is the *compressed* frame size; compressed JSON is strictly smaller than its
-/// expansion, so 16 MiB stays comfortably above any real netmap's on-wire size. The decompressed
-/// size is bounded separately by [`MAX_DECODED_NETMAP`] (the decompression-amplification / zip-bomb
-/// guard).
-const MAX_NETMAP_FRAME: u32 = 16 * 1024 * 1024;
+/// this length is the *compressed* frame size.
+///
+/// 256 MiB is Go's `maxCompressedMapResponseSize` (`control/controlclient/direct.go:1468-1474`),
+/// which says that production traffic has hit a 16 MB cap. A frame above the cap ends the poll, and
+/// the next poll starts with the same frame, so a cap below a real netmap keeps the node offline.
+/// The decompressed size is bounded separately by [`MAX_DECODED_NETMAP`] (the
+/// decompression-amplification / zip-bomb guard).
+const MAX_NETMAP_FRAME: u32 = 256 << 20;
 
 /// Upper bound on a single netmap frame *after* zstd decompression — the zip-bomb / decompression-
 /// amplification guard.
@@ -221,9 +223,8 @@ const MAX_NETMAP_FRAME: u32 = 16 * 1024 * 1024;
 /// small compressed frame can expand enormously (a zstd bomb), so the decompressed output is bounded
 /// independently of the on-wire [`MAX_NETMAP_FRAME`]: the reader decompresses at most this many bytes
 /// and ends the stream if a frame would exceed it, rather than letting a hostile (or buggy) control
-/// frame drive an unbounded allocation. 64 MiB matches the default decoder memory ceiling Go's zstd
-/// decoder runs under (`klauspost/compress` `WithDecoderMaxMemory` default) and is far above any real
-/// netmap's decoded size, so it never rejects legitimate traffic.
+/// frame drive an unbounded allocation. 1 GiB is Go's `maxDecodedMapResponseSize`
+/// (`control/controlclient/direct.go:1476-1479`).
 ///
 /// This output cap is the *binding* allocation bound. [`decompress_frame`] passes it to zrip as the
 /// output limit, and zrip enforces it inside the decoder: a raw, RLE or literals-only block is
@@ -237,7 +238,7 @@ const MAX_NETMAP_FRAME: u32 = 16 * 1024 * 1024;
 /// *transient* allocation is therefore about the cap (the output `Vec`, grown by doubling when no
 /// content size is declared, plus the context's kilobytes of decoder tables), freed when the frame
 /// is dropped, and non-stacking (the map poll drives a single frame reader per node).
-const MAX_DECODED_NETMAP: u64 = 64 * 1024 * 1024;
+const MAX_DECODED_NETMAP: u64 = 1 << 30;
 
 /// The largest window a zstd frame may declare, in its window descriptor or (for a single-segment
 /// frame) as its content size, before [`decompress_frame`] refuses it unread.
@@ -308,7 +309,7 @@ fn decompress_frame_within(
 
     // zrip stops at `max` (zip-bomb guard) instead of letting the frame drive an
     // unbounded allocation. The output `Vec` is NOT pre-reserved to the cap: that would force a
-    // 64 MiB allocation on every keep-alive and small netmap. zrip reserves a declared content size
+    // 1 GiB allocation on every keep-alive and small netmap. zrip reserves a declared content size
     // once (refusing one above the cap), and otherwise grows the `Vec` as blocks decode.
     let mut decoded = alloc::vec::Vec::new();
     match zstd.decompress_after_magic_into(&frame[ZSTD_MAGIC.len()..], &mut decoded, max as usize) {
@@ -454,6 +455,26 @@ async fn read_exact_observed(
         buf = &mut buf[count..];
     }
     Ok(true)
+}
+
+/// Read a frame body of `len` bytes, or `None` when the reader ends before it is complete.
+///
+/// The buffer grows with what arrives, so a length alone does not make the client allocate it.
+async fn read_body(
+    reader: &mut (impl AsyncRead + Unpin),
+    len: usize,
+    watchdog: Option<&MapPollWatchdog>,
+) -> std::io::Result<Option<alloc::vec::Vec<u8>>> {
+    const FIRST: usize = 64 << 10;
+    let mut body = alloc::vec::Vec::new();
+    while body.len() < len {
+        let read = body.len();
+        body.resize(len.min((read * 2).max(FIRST)), 0);
+        if !read_exact_observed(reader, &mut body[read..], watchdog).await? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
 }
 
 /// Upper bound on a control-requested `MapResponse.Debug.SleepSeconds` pause
@@ -612,7 +633,6 @@ async fn next_frame(
         return Err(format());
     }
 
-    let mut buf = PacketMut::new(msg_len as usize);
     tracing::trace!(?msg_len, "reading netmap");
 
     // Watchdog the body read too: once the length is in, the body should follow promptly. A
@@ -620,9 +640,10 @@ async fn next_frame(
     if let Some(watchdog) = wd {
         watchdog.reading_frame_part(FramePart::Body, msg_len as usize);
     }
-    match tokio::time::timeout_at(deadline, read_exact_observed(reader, buf.as_mut(), wd)).await {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => {
+    let body = read_body(reader, msg_len as usize, wd);
+    let buf = match tokio::time::timeout_at(deadline, body).await {
+        Ok(Ok(Some(body))) => body,
+        Ok(Ok(None)) => {
             tracing::error!("netmap body cut short");
             return Err(network());
         }
@@ -631,7 +652,7 @@ async fn next_frame(
             return Err(network());
         }
         Err(_elapsed) => return Err(timed_out()),
-    }
+    };
 
     if let Some(watchdog) = wd {
         watchdog.processing_frame();
@@ -645,7 +666,7 @@ async fn next_frame(
     // as-is — graceful degradation, never a silent stall, at no wire-fingerprint cost (the
     // request is byte-identical to Go's either way). A malformed/oversized zstd frame ends the
     // stream with an error so the caller reconnects, mirroring the other frame-read failures.
-    let decoded = decompress_frame(zstd, buf.as_ref()).ok_or_else(format)?;
+    let decoded = decompress_frame(zstd, &buf).ok_or_else(format)?;
     if let Some(watchdog) = wd {
         watchdog.frame_received();
     }
@@ -1741,6 +1762,9 @@ mod tests {
     /// covers frames that do not say). The on-wire `MAX_NETMAP_FRAME` cannot give this protection.
     #[tokio::test]
     async fn rejects_zstd_bomb_exceeding_decoded_bound() {
+        // Go's limits (`control/controlclient/direct.go:1474,1479`).
+        const { assert!(MAX_NETMAP_FRAME == 256 << 20 && MAX_DECODED_NETMAP == 1 << 30) };
+
         // Frame header: an 8-byte content size and a 1 MiB window; then one raw block of `{}`.
         let mut bomb = ZSTD_MAGIC.to_vec();
         bomb.extend_from_slice(&[0b1100_0000, 10 << 3]);
@@ -1758,6 +1782,73 @@ mod tests {
             stream.next().await.is_none(),
             "a frame decompressing past MAX_DECODED_NETMAP must end the stream, not allocate it"
         );
+    }
+
+    /// A length that no body follows makes the client allocate a part of it only.
+    #[tokio::test]
+    async fn a_body_is_allocated_as_it_arrives() {
+        use core::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        /// Gives `left` bytes, then ends. Keeps the largest buffer it was asked to fill.
+        struct Body {
+            left: usize,
+            asked: usize,
+        }
+        impl AsyncRead for Body {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ::tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.asked = self.asked.max(buf.remaining());
+                let count = self.left.min(buf.remaining());
+                buf.initialize_unfilled_to(count).fill(b'x');
+                buf.advance(count);
+                self.left -= count;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let max = MAX_NETMAP_FRAME as usize;
+        for left in [0, 1_000_000] {
+            let mut body = Body { left, asked: 0 };
+            assert!(
+                read_body(&mut body, max, None)
+                    .await
+                    .map_or(true, |b| b.is_none())
+            );
+            assert!(
+                body.asked <= 2 * left.max(64 << 10),
+                "{} for {left}",
+                body.asked
+            );
+        }
+        let mut whole = Body {
+            left: 1_000_000,
+            asked: 0,
+        };
+        let body = read_body(&mut whole, 1_000_000, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.len() == 1_000_000 && body.iter().all(|b| *b == b'x'));
+    }
+
+    /// A map past 16 MiB on the wire, or past 64 MiB decompressed, is one Go takes. Refusing it would
+    /// end every poll at the same frame.
+    #[tokio::test]
+    async fn accepts_a_map_as_large_as_go_does() {
+        let body = |pad: usize| {
+            let filler = "a".repeat(pad << 20);
+            alloc::format!(r#"{{"Pad":"{filler}","Seq":5}}"#)
+        };
+        for buf in [frame_uncompressed(&[&body(17)]), frame(&[&body(65)])] {
+            let mut stream = core::pin::pin!(map_stream(&buf[..]));
+            assert_eq!(stream.next().await.map(|update| update.seq), Some(5));
+        }
     }
 
     /// A frame with a rule that Go refuses clears the filter, whatever its other rules allow.
