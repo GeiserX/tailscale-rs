@@ -722,6 +722,7 @@ pub(crate) async fn verify_and_delete_upnp_specific<T: PxpTransport>(
 ) -> Result<(), MapError> {
     upnp::verify_and_delete_specific(t, service, external_port, internal_port, deadline)
         .await
+        .map(|_deleted| ())
         .map_err(|e| match e {
             upnp::UpnpError::Cap(c) => MapError::Cap(c),
             other => MapError::Upnp(other),
