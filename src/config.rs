@@ -227,15 +227,20 @@ pub struct Config {
     pub tcp_buffer_size: Option<usize>,
 
     /// How many bytes the forwarded flows of all peers may take together. A TCP connection takes
-    /// its send and its receive buffer, 512 KiB by default, a UDP flow takes 64 KiB, and a port
-    /// opened by [`Self::forward_all_ports`] takes as much as a connection. A flow for which there
-    /// is no room is refused. One peer gets at most two thirds, and less while others use more, so
-    /// it cannot shut them out.
+    /// its send and its receive buffer, 512 KiB by default and at least 64 KiB. A UDP flow takes 64
+    /// KiB. Of the ports that [`Self::forward_all_ports`] opens, a TCP port takes as much as a
+    /// connection and a UDP port 16 KiB. A flow for which there is no room is refused. One peer gets
+    /// at most two thirds, and less while others use more, so it cannot shut them out.
     ///
     /// `None` and zero mean room for 3072 TCP connections: 1.5 GiB with the default buffers, and at
-    /// least 192 MiB. Lower it on a host with little memory. A higher value admits more
-    /// connections, but each open one adds work to every packet. Flows also never use more than
-    /// three quarters of the files that the process may open when it starts.
+    /// least 192 MiB. This grows in proportion to [`Self::tcp_buffer_size`] and
+    /// [`Self::tcp_receive_buffer_size`]: a receive buffer of 8 MiB makes it about 24.75 GiB. Set a
+    /// value on a host with less memory. A higher value admits more connections, but each open one
+    /// adds work to every packet.
+    ///
+    /// Two limits do not depend on it. Flows never use more than three quarters of the files that
+    /// the process may open when it starts. At most 1024 ports are open on demand, TCP and UDP
+    /// together.
     pub forward_memory: Option<usize>,
 
     /// Optional WireGuard persistent keepalive. Defaults to `None`, matching Go Tailscale

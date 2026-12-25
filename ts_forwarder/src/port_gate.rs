@@ -769,6 +769,29 @@ mod tests {
         assert!(flows.is_unused());
     }
 
+    /// Every open port slows down every packet. A datagram to each UDP port opens only the share of
+    /// one peer, although their memory is small, and another peer can still open ports.
+    #[test]
+    fn a_udp_sweep_of_all_ports_is_stopped() {
+        let flows = Flows::default();
+        let (g, mut reqs, _ns) = gate_with(flows.clone());
+        let mut opened = 0;
+        for port in 1..=u16::MAX {
+            g.ingress(&udp(port));
+            // The listener comes up, so the packet does not wait.
+            while let Ok(r) = reqs.0.try_recv() {
+                g.mark_open(r);
+                opened += 1;
+            }
+        }
+        assert_eq!(opened, 682);
+        assert_eq!(g.ingress(&from_peer(2, udp(60_000))), Admit::Held);
+        assert_eq!(
+            g.ingress(&from_peer(2, tcp(60_000, true, false))),
+            Admit::Held
+        );
+    }
+
     #[test]
     fn held_packets_are_bounded_and_give_their_share_back() {
         let flows = Flows::default();

@@ -23,6 +23,10 @@ pub(crate) const UDP_FLOW_BYTES: usize = 64 << 10;
 /// What an open UDP port takes in the netstack: two packet buffers and the task that reads them.
 const UDP_PORT_BYTES: usize = 16 << 10;
 
+/// Most ports opened on demand, TCP and UDP together. Each has a socket in the netstack, which looks
+/// at all of them for each packet. So this does not grow with the memory.
+const PORTS: usize = 1024;
+
 /// Most bytes of packets that wait for the listener of their port.
 const HELD_BYTES: usize = 1 << 20;
 
@@ -46,7 +50,7 @@ pub struct FlowLimits {
     /// Most bytes for the buffers of TCP connections, UDP flows and ports opened on demand. A
     /// connection counts until both directions have ended or it failed.
     pub memory: usize,
-    /// The bytes that one TCP connection takes in the netstack: its receive and its send buffer.
+    /// The bytes that one TCP connection counts for: its receive and its send buffer in the netstack.
     pub tcp_connection: usize,
     /// Most OS sockets. Each TCP connection and each UDP flow has one.
     pub sockets: usize,
@@ -55,12 +59,14 @@ pub struct FlowLimits {
 }
 
 impl FlowLimits {
-    /// Memory for 3072 TCP connections that take `bytes` each, or 192 MiB if that is more, so that
-    /// small TCP buffers leave enough for UDP. As many sockets as the OS allows.
+    /// Memory for 3072 TCP connections that take `bytes` each. A connection counts for at least 64
+    /// KiB, like a UDP flow, so that small buffers do not allow more connections and still leave
+    /// enough for UDP. As many sockets as the OS allows.
     pub fn for_tcp_connection(bytes: usize) -> Self {
+        let tcp_connection = bytes.max(UDP_FLOW_BYTES);
         Self {
-            memory: CONNECTIONS.saturating_mul(bytes.max(UDP_FLOW_BYTES)),
-            tcp_connection: bytes,
+            memory: CONNECTIONS.saturating_mul(tcp_connection),
+            tcp_connection,
             sockets: usize::MAX,
             attempts: ATTEMPTS,
         }
@@ -81,11 +87,18 @@ struct Amounts {
     sockets: usize,
     attempts: usize,
     held: usize,
+    ports: usize,
 }
 
 impl Amounts {
-    fn each(self) -> [usize; 4] {
-        [self.memory, self.sockets, self.attempts, self.held]
+    fn each(self) -> [usize; 5] {
+        [
+            self.memory,
+            self.sockets,
+            self.attempts,
+            self.held,
+            self.ports,
+        ]
     }
 }
 
@@ -139,7 +152,7 @@ impl Usage {
 #[derive(Default)]
 struct Inner {
     limits: FlowLimits,
-    usage: [Usage; 4],
+    usage: [Usage; 5],
 }
 
 impl Inner {
@@ -149,6 +162,7 @@ impl Inner {
             sockets: self.limits.sockets,
             attempts: self.limits.attempts,
             held: HELD_BYTES,
+            ports: PORTS,
         };
         for ((usage, limit), amount) in self.usage.iter().zip(limits.each()).zip(amounts.each()) {
             usage.check(limit, peer, amount)?;
@@ -258,6 +272,7 @@ impl Flows {
     fn tcp_port_amounts(limits: &FlowLimits) -> Amounts {
         Amounts {
             memory: limits.tcp_connection,
+            ports: 1,
             ..Default::default()
         }
     }
@@ -265,6 +280,7 @@ impl Flows {
     pub(crate) fn udp_port(&self, peer: IpAddr) -> Option<Permit> {
         self.take(peer, |_| Amounts {
             memory: UDP_PORT_BYTES,
+            ports: 1,
             ..Default::default()
         })
     }
@@ -349,6 +365,11 @@ mod tests {
         assert_eq!(memory(128 << 10), 3 << 27);
         assert_eq!(memory(1), 3 << 26);
         assert_eq!(memory(usize::MAX), usize::MAX);
+        // Smaller buffers do not mean more connections: the netstack looks at each one.
+        for bytes in [1, 8 << 10, 128 << 10] {
+            let flows = Flows::with_limits(FlowLimits::for_tcp_connection(bytes));
+            assert_eq!(take_all(&flows, peer(1)).len(), 2048);
+        }
         // One peer, with nobody else there: not less than the 2048 connections of all peers before.
         let flows = Flows::default();
         assert_eq!(take_all(&flows, peer(1)).len(), 2048);
@@ -384,6 +405,29 @@ mod tests {
         assert!(!flows.has_tcp_port(peer(255)));
         drop(permits);
         assert!(flows.is_unused());
+    }
+
+    /// A peer gets two thirds of the ports, TCP and UDP together, however much memory there is. The
+    /// others can still open some, and all of them come back.
+    #[test]
+    fn ports_are_limited_whatever_the_memory() {
+        for memory in [3 << 29, usize::MAX] {
+            let flows = Flows::with_limits(FlowLimits {
+                memory,
+                ..Default::default()
+            });
+            let mut ports: Vec<_> = (0..100).map(|_| flows.tcp_port(peer(1)).unwrap()).collect();
+            ports.extend(std::iter::from_fn(|| flows.udp_port(peer(1))));
+            assert_eq!(ports.len(), PORTS * 2 / 3);
+            assert!(!flows.has_tcp_port(peer(1)));
+            assert!(flows.has_tcp_port(peer(2)));
+            for n in 2..=255 {
+                ports.extend(std::iter::from_fn(|| flows.udp_port(peer(n))));
+            }
+            assert_eq!(ports.len(), PORTS);
+            drop(ports);
+            assert!(flows.is_unused());
+        }
     }
 
     /// A refusal takes nothing, although the memory was there and only the socket was missing.
