@@ -1114,12 +1114,25 @@ fn filter_inbound_from_peer_with_router(
                 // blocks) + the more-fragments bit so the verdict can mirror Go's
                 // `decode4`/`pre()` fragment handling.
                 let hdr = ipv4.header();
+                let offset_blocks = hdr.fragments_offset().value();
+                let raw_proto = IpProto::new(ipv4.payload().ip_number.0 as _);
+                // Go `decode4` (`net/packet/packet.go:194-198,243-247`): when `fragOfs == 0`,
+                // protocol 255 (`ipproto.Fragment`) and IGMP headers shorter than 8 bytes decode
+                // to `ipproto.Unknown` and are dropped before the ACL.
+                let proto = if offset_blocks == 0
+                    && (raw_proto == IPPROTO_FRAGMENT_SENTINEL
+                        || (raw_proto == IPPROTO_IGMP && sub.len() < IGMP_HEADER_LEN))
+                {
+                    IPPROTO_UNKNOWN
+                } else {
+                    raw_proto
+                };
                 (
-                    IpProto::new(ipv4.payload().ip_number.0 as _),
+                    proto,
                     hdr.source_addr().into(),
                     hdr.destination_addr().into(),
                     Some(Fragment::V4(Ipv4Fragment {
-                        offset_blocks: hdr.fragments_offset().value(),
+                        offset_blocks,
                         more_fragments: hdr.more_fragments(),
                     })),
                 )
@@ -8210,6 +8223,26 @@ mod tests {
                 OutboundVerdict::AcceptWithFlow(IpProto::UDP, _, _)
             ),
             "MagicDNS IPv6 must pass outbound pre-filter"
+        );
+    }
+
+    /// Go `decode4` (`net/packet/packet.go:194-198,243-247`) demotes unfragmented IPv4 protocol
+    /// 255 (`ipproto.Fragment`) and IGMP shorter than 8 bytes to `ipproto.Unknown`, so `pre()`
+    /// drops both even under an allow-all filter, while an 8-byte unicast IGMP passes.
+    #[test]
+    fn inbound_unfragmented_ipv4_proto_255_and_short_igmp_are_dropped_under_allow_all() {
+        let mut flows = flowtrack::FlowCache::default();
+        assert!(
+            !admitted(&AllowAll, &mut flows, v4_packet(0xff, 0, false, &[0; 16])),
+            "unfragmented IPv4 proto 255 must be dropped under AllowAll (Go parity)"
+        );
+        assert!(
+            !admitted(&AllowAll, &mut flows, v4_packet(2, 0, false, &[0; 7])),
+            "unfragmented IPv4 IGMP shorter than 8 bytes must be dropped under AllowAll (Go parity)"
+        );
+        assert!(
+            admitted(&AllowAll, &mut flows, v4_packet(2, 0, false, &[0; 8])),
+            "full 8-byte unicast IGMP passes under AllowAll (Go parity)"
         );
     }
 }
