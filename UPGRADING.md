@@ -14,6 +14,7 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 ### DNS on Linux
 
 - In TUN mode on a host without systemd-resolved, a node now replaces `/etc/resolv.conf` while it runs.
+  Where Debian's `resolvconf` manages that file, the node gives its settings to that program instead.
   Before, it left DNS alone and gave a health warning. If you do not want that, set `Config::accept_dns`
   to `false`, or call `Device::set_accept_dns(false)` on a running node.
 

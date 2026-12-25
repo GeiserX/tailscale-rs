@@ -336,7 +336,122 @@ fn left(end: Instant) -> Duration {
 /// [`process::output`], which the unit tests replace, because they start no programs: for a moment, a new
 /// process has the open files of the one that starts it, also the locks that other tests need to take
 /// again at once.
-type Run = Box<dyn Fn(&mut Command, &str, Duration) -> io::Result<Output> + Send + Sync>;
+pub(crate) type Run = Box<dyn Fn(&mut Command, &str, Duration) -> io::Result<Output> + Send + Sync>;
+
+/// Change something with the command `resolvconf`.
+fn resolvconf(run: &Run, args: &[&str], input: &str, limit: Duration) -> Result<(), HostNetError> {
+    let mut command = Command::new("resolvconf");
+    succeeds(run(command.args(args), input, limit)?, &command).map(drop)
+}
+
+/// The `resolvconf` of Debian (Go v1.106.8 `net/dns/debian_resolvconf.go`). It mixes the settings of
+/// all programs, so a script of ours, which it runs after each change, leaves only our own.
+pub(crate) struct Debian {
+    run: Run,
+    root: PathBuf,
+}
+
+impl Debian {
+    /// The name decides the order of the settings: `tun` comes before the links of the host, should the
+    /// script not work.
+    const NAME: &str = "tun-tailscale.inet";
+    const SCRIPTS: &str = "etc/resolvconf/update-libc.d";
+    /// The one of Go, with a mark, because Go's tailscaled can have its own in the same place.
+    const SCRIPT: &str = concat!(
+        include_str!("resolvconf-workaround.sh"),
+        "# Installed by tailscale-rs.\n"
+    );
+
+    fn new(root: PathBuf) -> Self {
+        Self {
+            run: Box::new(process::output),
+            root,
+        }
+    }
+
+    fn script(&self) -> PathBuf {
+        self.root.join(Self::SCRIPTS).join("tailscale")
+    }
+
+    fn set(&mut self, text: &str, end: Instant) -> Result<(), HostNetError> {
+        self.add_script(end)?;
+        resolvconf(&self.run, &["-a", Self::NAME], text, left(end))
+    }
+
+    fn add_script(&mut self, end: Instant) -> Result<(), HostNetError> {
+        let _lock = lock(&self.root, end)?;
+        let script = self.script();
+        // One of tailscaled does the same.
+        let there = std::fs::read_to_string(&script);
+        if there.is_ok_and(|text| text == Self::SCRIPT || text.contains(Self::NAME)) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.root.join(Self::SCRIPTS))?;
+        // It skips names with a dot.
+        let new = script.with_extension("tmp");
+        std::fs::write(&new, Self::SCRIPT)?;
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&new, mode)?;
+        std::fs::rename(&new, script)?;
+        Ok(())
+    }
+
+    fn clear(&mut self, end: Instant) -> Result<(), HostNetError> {
+        resolvconf(&self.run, &["-d", Self::NAME], "", left(end))
+    }
+
+    fn close(&mut self, end: Instant) -> Result<(), HostNetError> {
+        let cleared = self.clear(end);
+        // Also if the program fails: without our settings, the script does nothing.
+        let removed = self.remove_script(end);
+        cleared.and(removed)
+    }
+
+    /// Also the one of an earlier process, but none of another program.
+    fn remove_script(&self, end: Instant) -> Result<(), HostNetError> {
+        let _lock = lock(&self.root, end)?;
+        let script = self.script();
+        if std::fs::read(&script).is_ok_and(|text| text == Self::SCRIPT.as_bytes()) {
+            std::fs::remove_file(script)?;
+        }
+        Ok(())
+    }
+
+    /// The settings of all others, in the order of the program.
+    fn base(&self, end: Instant) -> Result<ResolvConf, HostNetError> {
+        let there = |names: &[&str]| {
+            let paths: Vec<_> = names.iter().map(|name| self.root.join(name)).collect();
+            let found = paths.iter().position(|path| path.exists());
+            paths[found.unwrap_or_default()].clone()
+        };
+        let list = there(&[
+            "lib/resolvconf/list-records",
+            "usr/lib/resolvconf/list-records",
+        ]);
+        let records = there(&[
+            "etc/resolvconf/run/interface",
+            "run/resolvconf/interface",
+            "var/run/resolvconf/interface",
+        ]);
+        // It lists the files of its working directory.
+        let mut command = Command::new(list);
+        command.current_dir(&records);
+        let names = succeeds((self.run)(&mut command, "", left(end))?, &command)?;
+        let mut text = String::new();
+        for name in String::from_utf8_lossy(&names.stdout).lines() {
+            if name == Self::NAME {
+                continue;
+            }
+            match std::fs::read(records.join(name)) {
+                Ok(record) => text += &(String::from_utf8_lossy(&record) + "\n"),
+                // Its link just went down.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ResolvConf::parse(&text)
+    }
+}
 
 /// An error with what `command` said if it failed.
 fn succeeds(out: Output, command: &Command) -> Result<Output, HostNetError> {
@@ -358,6 +473,7 @@ pub(crate) enum Backend {
         miswired: bool,
     },
     Direct(Direct),
+    Debian(Debian),
 }
 
 impl Backend {
@@ -383,6 +499,7 @@ impl Backend {
         match mode {
             Mode::Resolved { miswired } => Ok(Self::Resolved { miswired }),
             Mode::Direct => Ok(Self::Direct(direct)),
+            Mode::DebianResolvconf => Ok(Self::Debian(Debian::new(host.root))),
             _ => Err(HostNetError::Dns(format!(
                 "systemd-resolved does not answer the DNS queries of this host ({mode:?})"
             ))),
@@ -407,6 +524,7 @@ impl Backend {
         match self {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.set(&text(&dns.nameservers, &dns.search_domains), end),
+            Self::Debian(debian) => debian.set(&text(&dns.nameservers, &dns.search_domains), end),
         }
     }
 
@@ -415,6 +533,7 @@ impl Backend {
         match self {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.clear(end),
+            Self::Debian(debian) => debian.clear(end),
         }
     }
 
@@ -423,6 +542,7 @@ impl Backend {
         match self {
             Self::Resolved { .. } => Ok(()),
             Self::Direct(direct) => direct.close(end),
+            Self::Debian(debian) => debian.close(end),
         }
     }
 
@@ -433,6 +553,9 @@ impl Backend {
             Self::Direct(direct) => direct
                 .is_ours()
                 .then_some("DNS settings in /etc/resolv.conf"),
+            Self::Debian(_) => {
+                Some("perhaps DNS settings in resolvconf and /etc/resolvconf/update-libc.d/tailscale")
+            }
         }
     }
 
@@ -442,10 +565,11 @@ impl Backend {
     }
 
     /// The settings that the host has without ours.
-    pub(crate) fn base(&self) -> Result<BaseDns, HostNetError> {
+    pub(crate) fn base(&self, end: Instant) -> Result<BaseDns, HostNetError> {
         let conf = match self {
             Self::Resolved { .. } => return Err(HostNetError::Unsupported),
             Self::Direct(direct) => direct.base()?,
+            Self::Debian(debian) => debian.base(end)?,
         };
         let mut nameservers = conf.nameservers;
         // Another program can have copied them from us. Our own queries would come back to us.
@@ -460,7 +584,8 @@ impl Backend {
     pub(crate) fn overwritten(&mut self) -> bool {
         match self {
             Self::Direct(direct) => direct.overwritten(Instant::now()),
-            Self::Resolved { .. } => false,
+            // That program mixes the settings of all others.
+            _ => false,
         }
     }
 
@@ -477,7 +602,9 @@ impl Backend {
 /// Undo what an earlier process did, which can have crashed.
 pub(crate) fn clean_up() -> Result<(), HostNetError> {
     let end = Instant::now() + process::DNS_LIMIT;
-    Backend::detect(end)?.close(end)
+    let result = Backend::detect(end).and_then(|mut backend| backend.close(end));
+    // Another program can set the DNS of the host by now.
+    result.and(Debian::new("/".into()).remove_script(end))
 }
 
 /// The text of a `resolv.conf`, byte for byte as Go writes it: other programs, and this one after a
@@ -1181,6 +1308,8 @@ mod tests {
         etc.disk.write(RESOLV_CONF, b"# Gen").unwrap();
         assert!(Backend::detect_on(host(hangs())).is_err());
         assert_eq!(etc.names(), ["resolv.conf"]);
+        let backend = Backend::detect_on(host(fake(|_| (exit(99), String::new(), "")).0));
+        assert!(matches!(backend, Ok(Backend::Debian(_))));
     }
 
     /// The new files have fixed names, so only one process at a time may write them.
@@ -1189,6 +1318,8 @@ mod tests {
         let etc = &Sandbox::new(false, false);
         etc.disk.write(RESOLV_CONF, ORIGINAL.as_bytes()).unwrap();
         let soon = || Instant::now() + Duration::from_millis(30);
+        let mut debian = Debian::new(etc.disk.root.clone());
+        debian.run = fake(|_| (0, String::new(), "")).0;
         let other = etc.disk.lock(end()).unwrap();
         for change in [
             |direct: &mut Direct<_>, end| direct.set(&ours(), end),
@@ -1198,6 +1329,8 @@ mod tests {
             let error = change(&mut Direct::new(etc), soon()).unwrap_err();
             assert!(error.to_string().contains("another process"), "{error}");
         }
+        debian.set(&ours(), soon()).unwrap_err();
+        debian.remove_script(soon()).unwrap_err();
         assert_eq!(etc.names(), ["resolv.conf"]);
         assert_eq!(etc.has(RESOLV_CONF).unwrap(), ORIGINAL);
         // The next one waits.
@@ -1988,13 +2121,190 @@ mod tests {
             fd7a:115c:a1e0::53\nsearch lan\n";
         etc.disk.write(RESOLV_CONF, conf.as_bytes()).unwrap();
         let root = etc.disk.root.clone();
-        let base = Backend::Direct(Direct::new(Disk { root })).base().unwrap();
+        let base = Backend::Direct(Direct::new(Disk { root }))
+            .base(end())
+            .unwrap();
         assert_eq!(base.nameservers, ["192.168.1.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(base.search_domains, ["lan"]);
+    }
+
+    /// Every call as its words and its input, one line each.
+    type Calls = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A [`Run`] that notes each call. `answer` gives the raw status, the output and the messages for the
+    /// arguments.
+    fn fake(
+        answer: impl Fn(&str) -> (i32, String, &'static str) + Send + Sync + 'static,
+    ) -> (Run, Calls) {
+        use std::os::unix::process::ExitStatusExt as _;
+        let calls = Calls::default();
+        let noted = calls.clone();
+        let run: Run = Box::new(move |command, input, _| {
+            let args = command.get_args().map(|a| a.to_str().unwrap());
+            let args = args.collect::<Vec<_>>().join(" ");
+            let (status, stdout, stderr) = answer(&args);
+            noted.lock().unwrap().push(args + input);
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        });
+        (run, calls)
+    }
+
+    fn take(calls: &Calls) -> Vec<String> {
+        std::mem::take(&mut calls.lock().unwrap())
     }
 
     /// The raw status of an exit code.
     const fn exit(code: i32) -> i32 {
         code << 8
+    }
+
+    #[test]
+    fn debian_resolvconf_gets_our_settings_and_loses_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let etc = Sandbox::new(false, false);
+        let mut debian = Debian::new(etc.disk.root.clone());
+        let (run, calls) = fake(|_| (0, String::new(), ""));
+        debian.run = run;
+        // A clean-up at the start, without settings of this process.
+        debian.close(end()).unwrap();
+        for text in [ours(), text(&[], &[])] {
+            debian.set(&text, end()).unwrap();
+        }
+        let hook = "/etc/resolvconf/update-libc.d/tailscale";
+        assert!(
+            etc.has(hook)
+                .unwrap()
+                .contains("[ ! -f tun-tailscale.inet ]")
+        );
+        let meta = std::fs::metadata(etc.disk.path(hook)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        debian.close(end()).unwrap();
+        assert_eq!(etc.has(hook), None);
+        let add = |text: String| "-a tun-tailscale.inet".to_owned() + &text;
+        let remove = || "-d tun-tailscale.inet".to_owned();
+        assert_eq!(
+            take(&calls),
+            [remove(), add(ours()), add(text(&[], &[])), remove()]
+        );
+
+        debian.run = fake(|_| (exit(1), String::new(), "reason")).0;
+        let error = debian.set(&ours(), end()).unwrap_err().to_string();
+        assert!(error.contains("reason"), "{error}");
+        // The script goes away even if the settings do not.
+        assert!(etc.has(hook).is_some());
+        let error = debian.close(end()).unwrap_err().to_string();
+        assert!(error.contains("reason"), "{error}");
+        assert_eq!(etc.has(hook), None);
+    }
+
+    /// Go's tailscaled uses the same path.
+    #[test]
+    fn only_our_own_script_for_debian_goes_away() {
+        let etc = Sandbox::new(false, false);
+        let new = || {
+            let mut debian = Debian::new(etc.disk.root.clone());
+            debian.run = fake(|_| (0, String::new(), "")).0;
+            debian
+        };
+        let hook = "/etc/resolvconf/update-libc.d/tailscale";
+        new().set(&ours(), end()).unwrap();
+        // A later process removes the one of an earlier one.
+        new().remove_script(end()).unwrap();
+        assert_eq!(etc.has(hook), None);
+        for theirs in [include_str!("resolvconf-workaround.sh"), "#!/bin/sh\n"] {
+            etc.disk.write(hook, theirs.as_bytes()).unwrap();
+            new().close(end()).unwrap();
+            assert_eq!(etc.has(hook).unwrap(), theirs);
+        }
+        // That of tailscaled does the same as ours, so it stays in use too.
+        let theirs = include_str!("resolvconf-workaround.sh");
+        etc.disk.write(hook, theirs.as_bytes()).unwrap();
+        new().set(&ours(), end()).unwrap();
+        assert_eq!(etc.has(hook).unwrap(), theirs);
+    }
+
+    /// All calls of one change share its time.
+    #[test]
+    fn every_program_gets_only_the_time_that_is_left() {
+        let limits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run = || -> Run {
+            let limits = limits.clone();
+            Box::new(move |_, _, limit| {
+                limits.lock().unwrap().push(limit);
+                std::thread::sleep(limit.min(Duration::from_millis(30)));
+                Err(io::ErrorKind::TimedOut.into())
+            })
+        };
+        let etc = Sandbox::new(false, false);
+        let mut debian = Debian::new(etc.disk.root.clone());
+        debian.run = run();
+        let dns = HostDns {
+            if_name: "ts0".to_owned(),
+            nameservers: MAGIC_DNS.to_vec(),
+            search_domains: vec!["ts.net".to_owned()],
+            match_domains: vec![".".to_owned()],
+        };
+        for mut backend in [Backend::Debian(debian)] {
+            let all = Duration::from_millis(100);
+            let start = Instant::now();
+            backend.set(&dns, start + all).unwrap_err();
+            backend.clear(start + all).unwrap_err();
+            let limits = std::mem::take(&mut *limits.lock().unwrap());
+            assert!(limits[0] <= all && limits.len() > 1, "{limits:?}");
+            for pair in limits.windows(2) {
+                let slept = pair[0].min(Duration::from_millis(30));
+                assert!(pair[1] <= pair[0] - slept, "{limits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn debian_resolvconf_gives_the_settings_of_all_others() {
+        let etc = Sandbox::new(false, false);
+        for (dir, name) in [
+            ("/usr/lib/resolvconf", "list-records"),
+            ("/run/resolvconf/interface", "unlisted"),
+        ] {
+            std::fs::create_dir_all(etc.disk.path(dir)).unwrap();
+            etc.disk.write(&format!("{dir}/{name}"), b"bad").unwrap();
+        }
+        let records = [
+            // Without a line end.
+            ("eth0.dhclient", "search lan\nnameserver 192.0.2.1"),
+            (Debian::NAME, "nameserver 100.100.100.100\n"),
+            ("wlan0.dhclient", "nameserver 192.0.2.2\n"),
+        ];
+        for (name, record) in records {
+            let name = format!("/run/resolvconf/interface/{name}");
+            etc.disk.write(&name, record.as_bytes()).unwrap();
+        }
+        let mut debian = Debian::new(etc.disk.root.clone());
+        let root = etc.disk.root.clone();
+        debian.run = Box::new(move |command, _, _| {
+            let list = root.join("usr/lib/resolvconf/list-records");
+            assert_eq!(command.get_program(), list);
+            let records = root.join("run/resolvconf/interface");
+            assert_eq!(command.get_current_dir(), Some(&*records));
+            // The last one went away after the list was made.
+            let names = [
+                "eth0.dhclient",
+                Debian::NAME,
+                "wlan0.dhclient",
+                "usb0.dhclient",
+            ];
+            Ok(Output {
+                status: Default::default(),
+                stdout: names.join("\n").into(),
+                stderr: Vec::new(),
+            })
+        });
+        let conf = debian.base(end()).unwrap();
+        let servers = [[192, 0, 2, 1], [192, 0, 2, 2]].map(IpAddr::from);
+        assert_eq!(conf.nameservers, servers);
+        assert_eq!(conf.search_domains, ["lan"]);
     }
 }

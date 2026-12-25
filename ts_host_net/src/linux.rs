@@ -2816,7 +2816,7 @@ mod imp {
         #[cfg(target_os = "linux")]
         fn base_dns(&mut self) -> Result<crate::BaseDns, HostNetError> {
             let left = self.dns_left.unwrap_or(process::DNS_LIMIT);
-            let base = self.ask_dns_backend(left, |backend, _| backend.base())?;
+            let base = self.ask_dns_backend(left, Backend::base)?;
             if base.nameservers.is_empty() {
                 // The caller changes nothing then, so the next change is another one.
                 self.dns_left = None;
