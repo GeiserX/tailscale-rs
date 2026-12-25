@@ -1478,6 +1478,9 @@ pub(crate) async fn verify_and_delete_specific<T: PxpTransport>(
                 ));
             }
             if entry.is_ours(self_ip, internal_port) {
+                // The check and the delete are two requests, and UPnP has no conditional delete. The
+                // router can give the port to another device between them. The check makes this time
+                // short, but it cannot rule it out.
                 delete_mapping(t, service, external_port, deadline).await?;
                 Ok(true)
             } else {
