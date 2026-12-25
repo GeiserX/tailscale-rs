@@ -3011,6 +3011,116 @@ async fn v2_cleanup_goes_on_after_a_row_it_cannot_check() {
     upnp_srv.shutdown();
 }
 
+/// The router gives no clear answer for the port that we asked for. Cleanup still reads the table and
+/// deletes the rule at the port that the router chose, and keeps the target until the requested port
+/// can be checked too.
+#[tokio::test]
+async fn v2_cleanup_reads_the_table_after_a_requested_port_it_cannot_check() {
+    let rule = |port: u16| {
+        let (ip, desc) = ("192.168.1.20".to_owned(), "tailscale-portmap".to_owned());
+        (port, 41642, ip, desc)
+    };
+    for (name, broken_get, broken_delete) in [
+        ("incomplete answer", Some((200, "<a/>")), false),
+        ("server error", Some((500, "oops")), false),
+        ("failed delete", None, true),
+    ] {
+        let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+        let requested = Arc::new(Mutex::new(None::<u16>));
+        let broken = Arc::new(AtomicBool::new(true));
+
+        let (t_c, r_c, b_c) = (table.clone(), requested.clone(), broken.clone());
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddAnyPortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    *r_c.lock().unwrap() = Some(ext);
+                    *t_c.lock().unwrap() = vec![rule(ext), rule(ROUTER_PORT)];
+                    (500, "oops".to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    if ext != ROUTER_PORT
+                        && b_c.load(Ordering::SeqCst)
+                        && let Some((status, answer)) = broken_get
+                    {
+                        return (status, answer.to_owned());
+                    }
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
+                "GetGenericPortMappingEntry" => {
+                    let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                    match t_c.lock().unwrap().get(idx) {
+                        Some(x) => (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(713, "SpecifiedArrayIndexInvalid")),
+                    }
+                }
+                "DeletePortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    if ext != ROUTER_PORT && b_c.load(Ordering::SeqCst) && broken_delete {
+                        return (500, "oops".to_owned());
+                    }
+                    t_c.lock().unwrap().retain(|x| x.0 != ext);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+
+        let upnp_srv = FakeUpnpServer::start(
+            WANIP2_ROOT_DESC.to_owned(),
+            "uuid:v2-requested::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+        let _ = client.tick().await;
+        settle_client(&client).await;
+
+        let ext = requested.lock().unwrap().expect("a create was sent");
+        assert_eq!(*table.lock().unwrap(), [rule(ext)], "{name}");
+        assert_eq!(client.owned_rules(), 1, "{name}");
+
+        broken.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(12));
+            let _ = client.cleanup().await;
+        }
+        assert!(table.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(client.owned_rules(), 0, "{name}");
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+}
+
 /// A row of the table that is ours but for its protocol. Only UDP proves that we made it. Without a
 /// readable protocol it stays on the router, and so does our target, for a later scan.
 #[tokio::test]
