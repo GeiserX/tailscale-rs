@@ -773,6 +773,30 @@ async fn dropping_ssh_reply_cancels_in_flight_control_request() {
     assert!(dropped.await.is_err());
 }
 
+/// Apply the local post-logout cleanup once control answers the logout RPC.
+///
+/// Clears the saved netmap cache on a successful logout so the old account's netmap does not
+/// survive on disk into the next login on the same profile directory. If the cached netmap file
+/// still cannot be removed, returns an error so the caller does not observe a clean logout while
+/// the previous user's map remains on disk.
+async fn finish_logout(
+    result: Result<(), LogoutError>,
+    held: &watch::Sender<Option<NodeKeyHeld>>,
+    epoch: Epoch,
+    cache: Option<&ts_control::NetmapCacheWriter>,
+) -> Result<(), LogoutError> {
+    if result.is_ok() {
+        NodeKeyHeld::deleted(held, epoch);
+        if let Some(cache) = cache
+            && !cache.reset_for_logout().await
+        {
+            tracing::warn!("logout succeeded at control but cached netmap could not be removed");
+            return Err(LogoutError::CacheClearFailed);
+        }
+    }
+    result
+}
+
 /// Apply Go's sticky `PopBrowserURL` semantics to the consent-URL `watch` cell.
 ///
 /// Control sends `MapResponse.PopBrowserURL` empty on nearly every netmap update, so the cell is
@@ -1783,12 +1807,11 @@ mod msg_impl {
                     LogoutStep::Submitted(done) => {
                         self.enter_epoch().await;
                         let (held, epoch) = (self.params.key_held.clone(), self.backend.epoch());
+                        let cache = self.client.netmap_cache().cloned();
                         // The caller may stop waiting; the logout goes on without it.
                         tokio::spawn(async move {
-                            let result = done.await;
-                            if result.is_ok() {
-                                NodeKeyHeld::deleted(&held, epoch);
-                            }
+                            let result =
+                                finish_logout(done.await, &held, epoch, cache.as_ref()).await;
                             replier.send(result);
                         });
                     }
@@ -1809,11 +1832,10 @@ mod msg_impl {
                         let config = self.params.config.clone();
                         let keys = self.params.env.keys.clone();
                         let (held, epoch) = (self.params.key_held.clone(), self.backend.epoch());
+                        let cache = self.client.netmap_cache().cloned();
                         self.spawn_until_shutdown(async move {
                             let result = ts_control::logout(&config, &keys).await;
-                            if result.is_ok() {
-                                NodeKeyHeld::deleted(&held, epoch);
-                            }
+                            let result = finish_logout(result, &held, epoch, cache.as_ref()).await;
                             replier.send(result);
                         });
                     }
@@ -9015,6 +9037,213 @@ pub(crate) mod status_handoff_tests {
                 .contains_key(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR),
             "in-memory warning must stay while lock is active without a state dir"
         );
+    }
+
+    /// A saved netmap must not survive a successful logout into the next user's login on the same
+    /// profile directory: after user A logs out, user B's cold start sees no DERP map and no peer
+    /// from user A's tailnet before control sends user B's first map.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logout_clears_saved_netmap_before_next_user_logs_in() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-logout-clears-netmap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        writer.restore_home_derp(3);
+
+        // User A logs in and caches their tailnet's DERP map and peer.
+        let user_a_keys = ts_keys::NodeState::generate();
+        let frame = r#"{
+            "Node": {"ID": 1, "StableID": "user-a", "Addresses": ["100.64.0.1/32"],
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "user-a-peer", "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "a", "RegionName": "UserA",
+                                          "Latitude": 40.4, "Nodes": []}}}
+        }"#
+        .replace("SELF_KEY", &user_a_keys.node_keys.public.to_string());
+        writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+        assert!(
+            cache.load_state_update().await.is_some(),
+            "user A's netmap must be cached on disk"
+        );
+
+        // A failed logout leaves the cache intact.
+        let held = watch::Sender::new(None);
+        let epoch = Epoch::initial().next();
+        let err = super::finish_logout(
+            Err(ts_control::LogoutError::NetworkError),
+            &held,
+            epoch,
+            Some(&writer),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(
+            cache.load_state_update().await.is_some(),
+            "failed logout must not discard the cache"
+        );
+
+        // A successful logout clears the saved netmap.
+        super::finish_logout(Ok(()), &held, epoch, Some(&writer))
+            .await
+            .expect("logout succeeded");
+        assert!(
+            cache.load_state_update().await.is_none(),
+            "successful logout must remove user A's cached netmap from disk"
+        );
+
+        // User B opens a new device on the same profile directory before control sends a map:
+        // neither user A's DERP map nor user A's peer may be replayed.
+        let user_b_env = crate::peer_tracker::tka_tests::test_env();
+        let home_tx = watch::Sender::new(None);
+        let replayed = super::replay_netmap_cache(
+            &cache,
+            &crate::tka_chain::ChainState::None,
+            &user_b_env,
+            &home_tx,
+        )
+        .await;
+        assert!(
+            user_b_env.derp_map.borrow().is_none(),
+            "user B must not see user A's cached DERP map"
+        );
+        assert!(
+            replayed.home.is_none(),
+            "user B must not inherit user A's cached home DERP"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Exercise the real `ControlRunner::logout` handler with a profile cache directory:
+    /// 1. When control rejects/fails the logout, the cached netmap stays on disk.
+    /// 2. When control confirms the logout but the file cannot be removed (simulated by a
+    ///    non-empty directory at the cache path, which fails `remove_file` even as root), logout
+    ///    returns the distinct `LogoutError::CacheClearFailed`.
+    /// 3. A second logout after the obstruction clears finishes removing the cached netmap.
+    #[tokio::test]
+    async fn logout_handler_clears_cache_after_control_confirms_and_retries_on_delete_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-logout-handler-cache-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        let stack = Stack::start().await;
+        let cache = ts_control::NetmapCache::new(&dir);
+        let writer = ts_control::NetmapCacheWriter::new(cache.clone());
+        let frame = r#"{
+            "Node": {"ID": 1, "StableID": "u1", "Addresses": ["100.64.0.1/32"],
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "a", "RegionName": "A",
+                                          "Latitude": 40.4, "Nodes": []}}}
+        }"#
+        .replace("SELF_KEY", &stack.env.keys.node_keys.public.to_string());
+        writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+        assert!(
+            cache.path().exists(),
+            "cached netmap must exist before logout"
+        );
+
+        let next_response = Arc::new(std::sync::Mutex::new(Err(
+            ts_control::LogoutError::NetworkError,
+        )));
+        let responder_state = next_response.clone();
+        let config = ts_control::Config {
+            netmap_cache_dir: Some(dir.clone()),
+            ..ts_control::Config::default()
+        };
+        let registered = AsyncControlClient::with_logout_responder_for_test(
+            &config,
+            &stack.env.keys,
+            move || responder_state.lock().unwrap().clone(),
+        );
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (state_tx, _state_rx) = watch::channel(crate::DeviceState::Connecting);
+        let runner = ControlRunner::spawn_with_mailbox(
+            Params {
+                config,
+                auth_key: None,
+                env: stack.env.clone(),
+                state_tx,
+                key_tx: stack.key_tx.clone(),
+                key_held: watch::Sender::new(None),
+                tka_authority: watch::Sender::new(None),
+                home_region: watch::Sender::new(None),
+                control_time: watch::Sender::new(None),
+                client_version: watch::Sender::new(None),
+                epoch: watch::Sender::new(Epoch::initial()),
+                tka_store: TkaChainStore::memory(),
+                direct: stack.direct.clone(),
+                multiderp: stack.multiderp.clone(),
+                dataplane: stack.dataplane.clone(),
+                health: crate::health::HealthTracker::new(),
+                registered: Some((
+                    registered.0,
+                    registered.1,
+                    registered.2,
+                    Some((hold_rx, entered_tx)),
+                )),
+            },
+            kameo::mailbox::unbounded(),
+        );
+        entered_rx.await.unwrap();
+        hold_tx.send(true).expect("runner waiting on hold");
+
+        // 1. Control fails the logout: cache must NOT have been deleted beforehand.
+        let err = runner.ask(Logout).await;
+        assert!(
+            matches!(
+                err,
+                Err(kameo::error::SendError::HandlerError(
+                    ts_control::LogoutError::NetworkError
+                ))
+            ),
+            "expected NetworkError, got {err:?}"
+        );
+        assert!(
+            cache.path().exists(),
+            "cache must remain on disk when control does not confirm logout"
+        );
+
+        // 2. Replace the cache file with a non-empty directory so `remove_file` fails even as root.
+        std::fs::remove_file(cache.path()).unwrap();
+        std::fs::create_dir_all(cache.path().join("blocker")).unwrap();
+        *next_response.lock().unwrap() = Ok(());
+        let err = runner.ask(Logout).await;
+        assert!(
+            matches!(
+                err,
+                Err(kameo::error::SendError::HandlerError(
+                    ts_control::LogoutError::CacheClearFailed
+                ))
+            ),
+            "expected distinct CacheClearFailed when control confirms but removal fails, got {err:?}"
+        );
+
+        // 3. Clear the obstruction, restore a regular cache file, and verify a second logout
+        //    finishes removing it.
+        std::fs::remove_dir_all(cache.path()).unwrap();
+        std::fs::write(cache.path(), b"{}").unwrap();
+        assert!(cache.path().exists());
+        runner
+            .ask(Logout)
+            .await
+            .expect("second logout must finish removing the cached netmap");
+        assert!(
+            !cache.path().exists(),
+            "second logout must have removed the cached netmap from disk"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Each newly initialized Tailnet Lock genesis must carry distinct random `(state_id1,

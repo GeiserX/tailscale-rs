@@ -102,6 +102,12 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   `AuthKind::Rejected`, without including the refused URL. Go refuses only to open the browser and
   still shows the URL in status; this crate stays stricter on purpose.
 
+### Logout
+
+- `ts_control::LogoutError` has the new variant `CacheClearFailed`. It is returned when control
+  confirmed the logout, but removing the local cached network map failed; a second logout retries
+  the removal. Add an arm for it where you match all variants.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
