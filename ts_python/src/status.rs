@@ -196,6 +196,9 @@ pub struct PeerState {
     pub state: String,
     /// When the peer entered this state, as Unix milliseconds (Go `PeerWireGuardStateAt`).
     pub at_ms: i64,
+    /// The protocol of an established session, `"wg-v1"` or `"wg-v1-ts-pqh-v1"` (hybrid post-quantum),
+    /// or `None` (Go `Protocol`).
+    pub protocol: Option<&'static str>,
 }
 
 impl From<&tailscale::PeerState> for PeerState {
@@ -203,6 +206,7 @@ impl From<&tailscale::PeerState> for PeerState {
         Self {
             state: value.state.to_string(),
             at_ms: value.at.timestamp_millis(),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
         }
     }
 }

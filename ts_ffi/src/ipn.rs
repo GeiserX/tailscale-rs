@@ -314,7 +314,9 @@ fn watch_opts(mask: u64) -> NotifyWatchOpt {
 ///   (stable ids) instead. With `TS_NOTIFY_PEER_PATCHES`, also `peers_patched`: objects with a
 ///   `stable_id` and the new `online` or `last_seen`.
 /// - `peer_state`: with `TS_NOTIFY_PEER_WIREGUARD_STATE`, an object keyed by peer `stable_id`,
-///   each entry `{"state": "none"|"handshake"|"established"|"expired", "at_ms": <Unix ms>}`.
+///   each entry `{"state": "none"|"handshake"|"established"|"expired", "at_ms": <Unix ms>,
+///   "protocol": <string>|null}`. The protocol of an established session is `"wg-v1"`, or
+///   `"wg-v1-ts-pqh-v1"` if its handshake was a hybrid post-quantum one; else it is `null`.
 /// - `self`: this node, when it changed.
 ///
 /// A node has `stable_id`, `display_name`, `ipv4`, `ipv6`, `online` (`null` for unknown),
@@ -436,6 +438,7 @@ fn notify_json(notify: &Notify) -> Value {
                     let entry = json!({
                         "state": state.state.to_string(),
                         "at_ms": state.at.timestamp_millis(),
+                        "protocol": state.protocol.map(tailscale::SessionProtocol::as_str),
                     });
                     (id.0.clone(), entry)
                 })
@@ -690,9 +693,19 @@ mod tests {
             notify.peer_state = Some([(id, tailscale::PeerState::new(state, at))].into());
             assert_eq!(
                 notify_json(&notify),
-                json!({"peer_state": {"n1": {"state": name, "at_ms": 1_770_091_506_780_i64}}})
+                json!({"peer_state": {"n1": {
+                    "state": name, "at_ms": 1_770_091_506_780_i64, "protocol": null
+                }}})
             );
         }
+        let mut notify = Notify::default();
+        let state = tailscale::PeerState::new(State::Established, at)
+            .with_protocol(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
+        notify.peer_state = Some([(tailscale::StableNodeId("n1".into()), state)].into());
+        assert_eq!(
+            notify_json(&notify)["peer_state"]["n1"]["protocol"],
+            "wg-v1-ts-pqh-v1"
+        );
     }
 
     /// Every list of nodes has the node's fields, and none has traffic counters, whatever the node

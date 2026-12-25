@@ -111,7 +111,7 @@ pub use health::{
 pub use ipn_bus::{
     IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
 };
-pub use peer_state::PeerState;
+pub use peer_state::{PeerState, SessionProtocol};
 pub use proxymap::WhoIsProto;
 pub use status::{
     BackendState, EngineStatus, FileTarget, Location, NetcheckReport, PeerTraffic, RegionLatency,

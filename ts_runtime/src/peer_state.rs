@@ -2,15 +2,56 @@
 //! [IPN bus](crate::ipn_bus): Go `LocalBackend.peerWGState` and `handlePeerWireGuardState`
 //! (`ipn/ipnlocal/local.go:401-414,6186-6250`).
 
+use core::fmt;
 use std::collections::HashMap;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use tokio::sync::{mpsc, oneshot};
 use ts_control::StableNodeId;
 use ts_transport::PeerId;
-use ts_tunnel::PeerWireGuardState;
+use ts_tunnel::{PeerSessionInfo, PeerWireGuardState};
 
 use crate::ipn_bus::{BusSink, Notify};
+
+/// The protocol of a WireGuard session: which kind of handshake made its keys (Go
+/// `ipnstate.ProtocolWireGuardV1` and `ProtocolWireGuardV1TSPQHybridV1`, `ipn/ipnstate/ipnstate.go`).
+///
+/// [`Display`](fmt::Display) writes the name Go uses in JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SessionProtocol {
+    /// Standard WireGuard, whose key exchange is X25519: `wg-v1`.
+    WireGuardV1,
+    /// Tailscale's hybrid handshake, with the post-quantum ML-KEM-768 next to X25519:
+    /// `wg-v1-ts-pqh-v1`. Traffic recorded today stays secret if X25519 is broken later.
+    WireGuardV1PqHybridV1,
+}
+
+impl SessionProtocol {
+    /// The name Go uses for the protocol.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WireGuardV1 => "wg-v1",
+            Self::WireGuardV1PqHybridV1 => "wg-v1-ts-pqh-v1",
+        }
+    }
+
+    /// The protocol of the session `info` is about, or `None` if there is none (Go
+    /// `onPeerWireGuardState`, `ipn/ipnlocal/local.go`).
+    fn of(info: &PeerSessionInfo) -> Option<Self> {
+        (info.state == PeerWireGuardState::Established).then_some(if info.hybrid {
+            Self::WireGuardV1PqHybridV1
+        } else {
+            Self::WireGuardV1
+        })
+    }
+}
+
+impl fmt::Display for SessionProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
 
 /// The WireGuard session state of a peer and when it entered it (Go `ipn.PeerState`,
 /// `ipn/backend.go:581-594`).
@@ -22,13 +63,28 @@ pub struct PeerState {
     /// When the peer entered it, to 10 ms (Go `PeerWireGuardStateAt`). It is recorded with no
     /// watcher too, so a first notification has the time of the change.
     pub at: DateTime<Utc>,
+    /// The protocol of the session (Go `Protocol`). Only an established one has it. It is the protocol
+    /// of the handshake that took place, not the one this node would choose now.
+    pub protocol: Option<SessionProtocol>,
 }
 
 impl PeerState {
     /// A state and when the peer entered it. For tests of code that reads a [`Notify`]: the bus
-    /// makes its own.
+    /// makes its own. It has no protocol; see [`with_protocol`](Self::with_protocol).
     pub fn new(state: PeerWireGuardState, at: DateTime<Utc>) -> Self {
-        Self { state, at }
+        Self {
+            state,
+            at,
+            protocol: None,
+        }
+    }
+
+    /// The same with `protocol` set.
+    pub fn with_protocol(self, protocol: SessionProtocol) -> Self {
+        Self {
+            protocol: Some(protocol),
+            ..self
+        }
     }
 }
 
@@ -83,16 +139,21 @@ impl PeerStates {
 
     /// Hand over a change the tunnel reported (Go `handlePeerWireGuardState`). The tunnel calls this
     /// under the dataplane lock, so it only stamps and queues the change.
-    pub(crate) fn note(&self, peer: PeerId, state: PeerWireGuardState) {
+    pub(crate) fn note(&self, peer: PeerId, info: PeerSessionInfo) {
         let now = Utc::now();
         let at = now
             .duration_round(TimeDelta::milliseconds(10))
             .unwrap_or(now);
-        let change = Command::Change(peer, PeerState { state, at });
+        let state = PeerState {
+            state: info.state,
+            at,
+            protocol: SessionProtocol::of(&info),
+        };
+        let change = Command::Change(peer, state);
         if self.0.send(change).is_err() {
             tracing::error!(
                 ?peer,
-                ?state,
+                state = ?info.state,
                 "the WireGuard session state worker is gone; a change is lost"
             );
         }
@@ -168,14 +229,19 @@ impl Worker {
 
     /// Record a change and send it to each watcher as a notification of its own (Go
     /// `handlePeerWireGuardState`, `ipn/ipnlocal/local.go:6244-6249`).
-    fn change(&mut self, peer: PeerId, new: PeerState) {
+    fn change(&mut self, peer: PeerId, mut new: PeerState) {
         let id = if new.state == PeerWireGuardState::None {
             let Some((id, _)) = self.states.remove(&peer) else {
                 return;
             };
             id
         } else {
-            let known = self.states.get(&peer).map(|(id, _)| id);
+            let old = self.states.get(&peer);
+            // A rekey that changed only the protocol: the peer stays in the state it was in.
+            if let Some((_, old)) = old.filter(|(_, old)| old.state == new.state) {
+                new.at = old.at;
+            }
+            let known = old.map(|(id, _)| id);
             let Some(id) = known.or_else(|| self.names.get(&peer)).cloned() else {
                 tracing::debug!(?peer, "a WireGuard session state for an unknown peer");
                 return;
@@ -230,6 +296,11 @@ mod tests {
     };
 
     const NONE: PeerWireGuardState = PeerWireGuardState::None;
+
+    /// What the tunnel says of a peer with the key of `n1` in `state`, without a hybrid session.
+    fn info(state: PeerWireGuardState) -> PeerSessionInfo {
+        PeerSessionInfo::new([7; 32].into(), state, false)
+    }
 
     /// A snapshot that adds the peer `n1`, its id, and the snapshot that deletes it.
     fn peer_comes_and_goes() -> (Arc<Snapshot>, PeerId, Arc<Snapshot>) {
@@ -311,10 +382,10 @@ mod tests {
     async fn the_bus_sends_the_states_and_then_each_change() {
         let states = PeerStates::spawn();
         let (comes, id, goes) = peer_comes_and_goes();
-        states.note(id, Handshake);
+        states.note(id, info(Handshake));
         states.name(&comes);
         let before = Utc::now() - TimeDelta::milliseconds(10);
-        states.note(id, Handshake);
+        states.note(id, info(Handshake));
         let after = Utc::now() + TimeDelta::milliseconds(10);
 
         let mask = NotifyWatchOpt::PEER_WIREGUARD_STATE | NotifyWatchOpt::INITIAL_STATE;
@@ -328,7 +399,7 @@ mod tests {
 
         states.name(&goes);
         for change in [Established, Expired, NONE] {
-            states.note(id, change);
+            states.note(id, info(change));
         }
         for change in [Established, Expired, NONE] {
             let notify = next(&mut watcher).await;
@@ -337,7 +408,7 @@ mod tests {
         }
 
         // Nothing is left for the next watcher, and a peer that had no session sends nothing.
-        states.note(id, NONE);
+        states.note(id, info(NONE));
         let (state_tx, mut late) = bus(NotifyWatchOpt::PEER_WIREGUARD_STATE, &states);
         state_tx.send_replace(DeviceState::Running);
         {
@@ -349,6 +420,46 @@ mod tests {
         }
     }
 
+    /// An established session has the protocol of its handshake. A rekey with the other kind sends the
+    /// new one and keeps the time (Go `handlePeerWireGuardState`), and it goes with the session.
+    #[tokio::test]
+    async fn the_protocol_of_the_session_is_sent() {
+        let states = PeerStates::spawn();
+        let (comes, id, _) = peer_comes_and_goes();
+        states.name(&comes);
+        let (_state_tx, mut watcher) = bus(NotifyWatchOpt::PEER_WIREGUARD_STATE, &states);
+        let mut next_state = async || {
+            let notify = next(&mut watcher).await;
+            notify.peer_state.unwrap()[&StableNodeId("n1".into())]
+        };
+        states.note(id, info(Handshake));
+        assert_eq!(next_state().await.protocol, None);
+
+        states.note(id, info(Established));
+        let classic = next_state().await;
+        assert_eq!(classic.protocol, Some(SessionProtocol::WireGuardV1));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        states.note(id, PeerSessionInfo::new([7; 32].into(), Established, true));
+        let hybrid = classic.with_protocol(SessionProtocol::WireGuardV1PqHybridV1);
+        assert_eq!(next_state().await, hybrid, "with the time of the first");
+
+        states.note(id, info(Expired));
+        let expired = next_state().await;
+        assert_eq!((expired.state, expired.protocol), (Expired, None));
+    }
+
+    /// The names Go has (`ipn/ipnstate/ipnstate.go`).
+    #[test]
+    fn a_protocol_is_written_as_go_writes_it() {
+        let names = [
+            SessionProtocol::WireGuardV1,
+            SessionProtocol::WireGuardV1PqHybridV1,
+        ];
+        let names = names.map(|protocol| protocol.to_string());
+        assert_eq!(names, ["wg-v1", "wg-v1-ts-pqh-v1"]);
+    }
+
     /// A watcher is registered when it is made: changes before its bus task first runs all reach it
     /// (Go takes the snapshot and registers under one lock, `ipn/ipnlocal/local.go:3980-4009`).
     #[tokio::test]
@@ -358,7 +469,7 @@ mod tests {
         states.name(&comes);
         let (_state_tx, mut watcher) = bus(NotifyWatchOpt::PEER_WIREGUARD_STATE, &states);
         for change in [Handshake, Established, NONE] {
-            states.note(id, change);
+            states.note(id, info(change));
         }
         for change in [Handshake, Established, NONE] {
             assert_eq!(state(&next(&mut watcher).await), change);
@@ -378,7 +489,7 @@ mod tests {
         let (_state_tx, mut suspends) = bus(mask, &states);
         let note = |changes| {
             for i in 0..changes {
-                states.note(id, if i % 2 == 0 { Handshake } else { Established });
+                states.note(id, info(if i % 2 == 0 { Handshake } else { Established }));
             }
         };
         note(NOTIFY_BUFFER);
@@ -399,7 +510,7 @@ mod tests {
         let (comes, id, _) = peer_comes_and_goes();
         states.name(&comes);
         let (_state_tx, mut watcher) = bus(NotifyWatchOpt::PEER_WIREGUARD_STATE, &states);
-        states.note(id, Handshake);
+        states.note(id, info(Handshake));
         assert_eq!(state(&next(&mut watcher).await), Handshake);
 
         // The worker stops at the held queue. So many changes that it gets there before the last.
@@ -408,7 +519,7 @@ mod tests {
         let hook = states.clone();
         std::thread::spawn(move || {
             for i in 0..50_000 {
-                hook.note(id, if i % 2 == 0 { Established } else { Expired });
+                hook.note(id, info(if i % 2 == 0 { Established } else { Expired }));
             }
             noted_tx.send(()).unwrap();
         });
@@ -436,20 +547,14 @@ mod tests {
         over.send(worker.follow(sink, None, false)).unwrap();
         worker.names.insert(PeerId(1), StableNodeId("n1".into()));
         let at = DateTime::UNIX_EPOCH;
-        worker.change(
-            PeerId(1),
-            PeerState {
-                state: Handshake,
-                at,
-            },
-        );
+        worker.change(PeerId(1), PeerState::new(Handshake, at));
         assert_eq!(state(&next(&mut watcher).await), Handshake);
         drop((worker, inbox));
         assert_eq!(end(&mut watcher).await, WatchError::Closed);
 
         let (_state_tx, mut late) = bus(NotifyWatchOpt::PEER_WIREGUARD_STATE, &states);
         assert_eq!(end(&mut late).await, WatchError::Closed);
-        states.note(PeerId(1), Handshake);
+        states.note(PeerId(1), info(Handshake));
         state_tx.send_replace(DeviceState::Running);
         assert_eq!(next(&mut other).await.state, Some(DeviceState::Running));
     }
@@ -461,10 +566,10 @@ mod tests {
         let states = PeerStates::spawn();
         let (comes, id, _) = peer_comes_and_goes();
         states.name(&comes);
-        states.note(id, Handshake);
+        states.note(id, info(Handshake));
         let (state_tx, mut watcher) = bus(NotifyWatchOpt::INITIAL_STATE, &states);
         assert_eq!(next(&mut watcher).await.peer_state, None);
-        states.note(id, Established);
+        states.note(id, info(Established));
         state_tx.send_replace(DeviceState::Running);
         assert_eq!(next(&mut watcher).await.state, Some(DeviceState::Running));
     }
@@ -479,15 +584,15 @@ mod tests {
         let mask = NotifyWatchOpt::PEER_WIREGUARD_STATE | NotifyWatchOpt::SUSPEND_WHEN_BEHIND;
         let (_state_tx, mut watcher) = bus(mask, &states);
         for i in 0..=NOTIFY_BUFFER {
-            states.note(id, if i % 2 == 0 { Handshake } else { Established });
+            states.note(id, info(if i % 2 == 0 { Handshake } else { Established }));
         }
         until(|| watcher.backlog() == (1, true)).await;
         assert!(next(&mut watcher).await.suspended);
 
-        states.note(id, Expired);
+        states.note(id, info(Expired));
         watcher.resume().unwrap();
         assert_eq!(state(&next(&mut watcher).await), Expired);
-        states.note(id, Established);
+        states.note(id, info(Established));
         assert_eq!(state(&next(&mut watcher).await), Established);
     }
 
@@ -501,12 +606,12 @@ mod tests {
         let mask = NotifyWatchOpt::PEER_WIREGUARD_STATE | NotifyWatchOpt::SUSPEND_WHEN_BEHIND;
         let (_state_tx, mut watcher) = bus(mask, &states);
         for i in 0..=NOTIFY_BUFFER {
-            states.note(id, if i % 2 == 0 { Handshake } else { Established });
+            states.note(id, info(if i % 2 == 0 { Handshake } else { Established }));
         }
         until(|| watcher.backlog() == (1, true)).await;
         assert!(next(&mut watcher).await.suspended);
 
-        states.note(id, NONE);
+        states.note(id, info(NONE));
         watcher.resume().unwrap();
         assert_eq!(next(&mut watcher).await.peer_state, Some(HashMap::new()));
     }
@@ -522,17 +627,17 @@ mod tests {
         for mask in [session, session | NotifyWatchOpt::SUSPEND_WHEN_BEHIND] {
             let (_state_tx, mut watcher) = bus(mask, &states);
             for i in 0..NOTIFY_BUFFER {
-                states.note(id, if i % 2 == 0 { Handshake } else { Established });
+                states.note(id, info(if i % 2 == 0 { Handshake } else { Established }));
             }
             until(|| watcher.backlog() == (NOTIFY_BUFFER, false)).await;
 
             // The worker has this change before the bus task can ask it for the replay.
             watcher.resume().unwrap();
-            states.note(id, Expired);
+            states.note(id, info(Expired));
             assert_eq!(state(&next(&mut watcher).await), Expired);
-            states.note(id, Established);
+            states.note(id, info(Established));
             assert_eq!(state(&next(&mut watcher).await), Established);
-            states.note(id, NONE);
+            states.note(id, info(NONE));
             assert_eq!(state(&next(&mut watcher).await), NONE);
         }
     }

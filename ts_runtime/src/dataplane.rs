@@ -794,7 +794,7 @@ impl kameo::Actor for DataplaneActor {
         // `ipn/ipnlocal/local.go:660`).
         let peer_states = env.peer_states.clone();
         let states = peer_states.clone();
-        let hook = move |peer: ts_tunnel::PeerId, state| states.note(PeerId(peer.0), state);
+        let hook = move |peer: ts_tunnel::PeerId, info| states.note(PeerId(peer.0), info);
         dataplane
             .inner()
             .await
