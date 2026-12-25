@@ -13,8 +13,9 @@
 //! * The local user comes **only** from the [`SshAccept`][crate::ssh::SshAccept] produced by the single fail-closed
 //!   authorization decision in [`auth_none`][russh::server::Handler::auth_none]. The handler never
 //!   re-evaluates policy nor falls back to a configured default user.
-//! * If the user cannot be resolved against the local passwd database, [`ShellHandler::new`]
-//!   returns `Err` and the channel is closed — **a shell is never spawned for an unknown user**.
+//! * The login looks the user up in the local passwd database, and is refused if that fails. Every
+//!   shell of the connection runs as the account that was found then. [`ShellHandler::new`] returns
+//!   `Err` without one — **a shell is never spawned for an unknown user**.
 //! * Privileges are dropped in the child's `pre_exec` in the exact order `setgroups` → `setgid` →
 //!   `setuid` (uid **last**, because after `setuid` the process can no longer change its groups or its
 //!   gid), and then checked. The groups are the user's own, read before the fork, so none of the
@@ -764,6 +765,13 @@ fn reset_signals() -> std::io::Result<()> {
     Ok(SigSet::empty().thread_set_mask()?)
 }
 
+/// Who the session of `ctx` runs as: the account that the login was judged for. The name of the policy
+/// can belong to another account by now, so it is not looked up again.
+fn session_user(ctx: &ChannelContext) -> std::io::Result<&ResolvedUser> {
+    let missing = || std::io::Error::other("ssh: the login has no local account");
+    ctx.account.as_ref().ok_or_else(missing)
+}
+
 /// Start the login shell of `user` in a terminal of its own.
 async fn start_shell(
     user: &ResolvedUser,
@@ -771,7 +779,8 @@ async fn start_shell(
 ) -> std::io::Result<(pty_process::Pty, tokio::process::Child)> {
     let (pty, pts) = pty_process::open().map_err(std::io::Error::other)?;
 
-    // Before the fork, because this reads the group database, which can also block.
+    // Before the fork, because this reads the group database, which can also block. The groups are those
+    // that the database gives now to the name and the primary group of the login's account.
     let drop_privileges = {
         let user = user.clone();
         tokio::task::spawn_blocking(move || PrivDrop::to(&user))
@@ -837,8 +846,8 @@ impl ChannelHandler for ShellHandler {
             ));
         }
         // SECURITY: the identity comes solely from the fail-closed `auth_none` decision.
-        let user = account::resolve(&accept.local_user).await?;
-        let env = build_env(&user);
+        let user = session_user(ctx)?;
+        let env = build_env(user);
 
         // SECURITY: start the recording BEFORE the shell exists. Go does the same (the session
         // handler calls `startNewRecording` and only then `launchProcess`), and the ordering is
@@ -847,7 +856,7 @@ impl ChannelHandler for ShellHandler {
         let recording = if accept.recorders.is_empty() {
             None
         } else {
-            let header = session_cast_header(ctx, &user);
+            let header = session_cast_header(ctx, user);
             match SessionRecording::start(
                 &accept.recorders,
                 accept.on_recording_failure.as_ref(),
@@ -873,7 +882,7 @@ impl ChannelHandler for ShellHandler {
             }
         };
 
-        let (pty, child) = start_shell(&user, env).await?;
+        let (pty, child) = start_shell(user, env).await?;
         let (pty_read, pty_write) = pty.into_split();
         let child_pid = Arc::new(ChildPid::new(child.id().unwrap_or(0)));
 
@@ -1109,6 +1118,26 @@ mod tests {
             src_node: None,
             src_login: String::new(),
             conn_id: "ssh-conn-20231114T221320-0011223344".to_string(),
+            account: Some(fake_user()),
+        }
+    }
+
+    /// A shell runs as the account of the login, whoever has the policy's name by now. Without an
+    /// account there is no shell.
+    #[tokio::test]
+    async fn a_shell_runs_as_the_account_of_the_login() {
+        let me = me_in("/").await;
+        for name in ["root", "no-such-user-xyz"] {
+            let mut ctx = ctx();
+            ctx.accept.local_user = name.to_owned();
+            ctx.account = Some(me.clone());
+            let user = session_user(&ctx).unwrap();
+            assert_eq!(user, &me, "{name}");
+            let (seen, status) = login_shell_of(user, "echo uid:$(id -u).; exit 3\n").await;
+            assert!(seen.contains(&format!("uid:{}.", me.uid)), "{seen}");
+            assert_eq!(status.code(), Some(3));
+            ctx.account = None;
+            session_user(&ctx).expect_err("no account");
         }
     }
 

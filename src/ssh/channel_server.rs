@@ -31,7 +31,10 @@ type Request = (ChannelId, ChannelEvent);
 ///
 /// Built once per connection by the fail-closed authorization in
 /// [`auth_none`][russh::server::Handler::auth_none] and handed to every channel opened on it.
+///
+/// Only the server makes one.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ChannelContext {
     /// The authorization decision. Its [`local_user`][SshAccept::local_user] is the policy-mapped
     /// identity the session must run as, and its `recorders` / `on_recording_failure` are the
@@ -49,6 +52,9 @@ pub struct ChannelContext {
     /// Identifier shared by every session multiplexed on this connection, recorded in a session
     /// recording's cast header so the recordings of one connection can be grouped.
     pub conn_id: String,
+    /// The local account that the login was judged for, if the handler needs one (Go
+    /// `conn.localUser`). A session runs as this one, and nobody looks its name up again to decide it.
+    pub(super) account: Option<ResolvedUser>,
 }
 
 /// Handler for a channel session.
@@ -196,8 +202,6 @@ pub struct ChannelServer<H> {
     rule_end: Option<i64>,
     /// Whether the user asked for at login was an account that a rule's `"="` may give.
     may_run_as_itself: bool,
-    /// The local account at login, if the handler needs one (Go `conn.localUser`).
-    account: Option<ResolvedUser>,
     /// Ends the connection when the policy no longer allows it. Set once the client has logged in.
     revoker: Option<Revoker>,
     /// The policy watch and a revocation in progress. They end with the connection.
@@ -1338,7 +1342,6 @@ impl<H> TailnetServer for ChannelServer<H> {
             final_action: None,
             rule_end: None,
             may_run_as_itself: false,
-            account: None,
             revoker: None,
             tasks: JoinSet::new(),
             close: None,
@@ -1445,16 +1448,16 @@ impl<H: ChannelHandler> ChannelServer<H> {
         &self,
         initial: &SshAccept,
         final_action: &SshAccept,
-        ssh_user: &str,
+        ctx: &ChannelContext,
     ) -> Result<(), String> {
         let fresh = self
             .dev
-            .ssh_decision(self.remote, ssh_user, Some(self.may_run_as_itself))
+            .ssh_decision(self.remote, &ctx.ssh_user, Some(self.may_run_as_itself))
             .await
             .map_err(|e| format!("policy lookup failed: {e}"))?;
         let expired = rule_expired(self.rule_end, crate::ssh::now_unix_secs());
         let change = match material_policy_change(initial, final_action, &fresh.decision, expired) {
-            None => account_change(final_action, self.account.as_ref()).await,
+            None => account_change(final_action, ctx.account.as_ref()).await,
             change => change,
         };
         change.map_or(Ok(()), Err)
@@ -1467,7 +1470,6 @@ impl<H: ChannelHandler> ChannelServer<H> {
         self.accepted = None;
         self.initial_action = None;
         self.final_action = None;
-        self.account = None;
         let attempt = Attempt::new(user, method);
         let user = attempt.ssh_user();
         let judged = match self.dev.ssh_decision(self.remote, user, None).await {
@@ -1493,9 +1495,10 @@ impl<H: ChannelHandler> ChannelServer<H> {
                 return Ok(self.refuse(attempt, refusal, false));
             }
         };
+        let mut account = None;
         if H::NEEDS_LOCAL_USER {
             match account::resolve(&accept.local_user).await {
-                Ok(user) => self.account = Some(user),
+                Ok(user) => account = Some(user),
                 Err(error) => {
                     // The same text for every cause, so it does not tell which users exist.
                     let text = format!("failed to look up local user {:?} ", accept.local_user);
@@ -1512,6 +1515,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
             src_node: judged.src_node,
             src_login: judged.src_login,
             conn_id: self.conn_id.clone(),
+            account,
         };
         if !ctx.accept.hold_and_delegate.is_empty() && !ctx.accept.message.is_empty() {
             let check = Then::Check {
@@ -1568,7 +1572,7 @@ impl<H: ChannelHandler> ChannelServer<H> {
         // `ssh/tailssh/tailssh.go:573-579`).
         if was_held
             && let Err(reason) = self
-                .recheck_policy(&initial_action, &final_action, &ctx.ssh_user)
+                .recheck_policy(&initial_action, &final_action, &ctx)
                 .await
         {
             let reason = format!("policy changed during held check: {reason}");
@@ -1687,7 +1691,7 @@ where
             },
             ssh_user: ctx.ssh_user.clone(),
             may_run_as_itself: self.may_run_as_itself,
-            account: self.account.clone(),
+            account: ctx.account.clone(),
             initial: initial.clone(),
             final_accept: final_accept.clone(),
             rule_end: self.rule_end,
@@ -1748,7 +1752,7 @@ where
         // (Go `handleSessionPostSSHAuth`, ssh/tailssh/tailssh.go:850-861). A revoked or narrowed
         // grant revokes the whole connection, as Go `revokeConn` does (tailssh.go:1090-1105).
         if let Err(reason) = self
-            .recheck_policy(initial_action, final_action, &ctx.ssh_user)
+            .recheck_policy(initial_action, final_action, &ctx)
             .await
         {
             tracing::warn!(
@@ -2220,6 +2224,7 @@ pub(crate) mod tests {
             src_node: None,
             src_login: String::new(),
             conn_id: String::new(),
+            account: None,
         };
         // A check first waits for this node, which has no netmap. That wait does not move the
         // deadline, and ends with the connection.
@@ -2906,6 +2911,7 @@ pub(crate) mod tests {
             src_node: None,
             src_login: String::new(),
             conn_id: String::new(),
+            account: None,
         };
         let check = super::Then::Check {
             context: Box::new(ctx),

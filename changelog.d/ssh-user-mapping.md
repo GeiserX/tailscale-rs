@@ -7,4 +7,5 @@
 * **ssh:** On a change of the policy, and before each new session, a shell server checks that the local
   account of a client is still the one of the login. If it was deleted, or has another name, user ID or
   primary group ID, the client's sessions end, as in Go. Before, only a rule that maps to `"="` looked
-  at the account again.
+  at the account again. A login shell runs as the account that the login found, and its name is not
+  looked up a second time. So `ssh::ChannelContext` is `#[non_exhaustive]`, and only the server makes one.
