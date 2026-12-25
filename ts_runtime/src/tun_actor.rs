@@ -2135,23 +2135,45 @@ async fn down_pump(
     to_netstack: ToNetstack,
     self_disco: ts_keys::DiscoPublicKey,
 ) {
-    while let Some(mut bufs) = down.recv().await {
-        // Go tstun isSelfDisco.
-        bufs.retain(|p| {
-            let own = is_self_disco(p.as_ref(), self_disco);
-            if own {
-                tracing::debug!("dropping own disco packet inbound to TUN");
+    // Keep taking batches for local sockets while a device write is pending. Both futures
+    // belong to the pump, so stopping the actor cancels a pending write too.
+    let (to_device, mut writes) = crate::dataplane::overlay_queue();
+    let dispatch = async move {
+        while let Some(mut bufs) = down.recv().await {
+            // Go tstun isSelfDisco.
+            bufs.retain(|p| {
+                let own = is_self_disco(p.as_ref(), self_disco);
+                if own {
+                    tracing::debug!("dropping own disco packet inbound to TUN");
+                }
+                !own
+            });
+            let bufs = to_netstack.divert(bufs);
+            if bufs.is_empty() {
+                continue;
             }
-            !own
-        });
-        let bufs = to_netstack.divert(bufs);
-        if bufs.is_empty() {
-            continue;
+            match to_device.try_send(bufs) {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    static DROPPED: std::sync::LazyLock<&ts_metrics::Metric> =
+                        std::sync::LazyLock::new(|| {
+                            ts_metrics::Metric::new_counter("tun_device_queue_full_dropped_packets")
+                        });
+                    DROPPED.add(dropped as i64);
+                    tracing::trace!(dropped, "TUN device queue full, dropped packets");
+                }
+                Err(_) => return,
+            }
         }
-        if let Err(e) = device.send(bufs).await {
-            tracing::warn!(error = %e, "tun send error");
+    };
+    let write = async move {
+        while let Some(bufs) = writes.recv().await {
+            if let Err(e) = device.send(bufs).await {
+                tracing::warn!(error = %e, "tun send error");
+            }
         }
-    }
+    };
+    tokio::join!(dispatch, write);
 
     tracing::warn!("tun downlink shut down!");
 }
@@ -7900,7 +7922,7 @@ pub(crate) mod tests {
     }
 
     /// Keeps what the pump writes.
-    struct FakeDevice(tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>);
+    struct FakeDevice(tokio::sync::mpsc::Sender<Vec<ts_packet::PacketMut>>);
 
     impl ts_transport::OverlayTransport for FakeDevice {
         type Error = std::io::Error;
@@ -7910,7 +7932,7 @@ pub(crate) mod tests {
             Iter: IntoIterator<Item = ts_packet::PacketMut> + Send,
             Iter::IntoIter: Send,
         {
-            self.0.send(packets.into_iter().collect()).unwrap();
+            self.0.send(packets.into_iter().collect()).await.unwrap();
             Ok(())
         }
 
@@ -7921,11 +7943,77 @@ pub(crate) mod tests {
         }
     }
 
+    /// Hold a device write pending while another full queue of host packets arrives.
+    #[tokio::test]
+    async fn a_stalled_device_does_not_hold_up_a_ready_socket() {
+        use netstack::netcore::{Endpoint, EndpointChange};
+        use ts_dataplane::{async_tokio::OVERLAY_OUTPUT_BYTES, packet_queue::MIN_PACKET_COST};
+
+        let own = Ipv4Addr::new(100, 64, 0, 1);
+        let endpoints = crate::tun_endpoints::TunEndpoints::default();
+        endpoints.add_addresses([own.into()]);
+        endpoints.change(
+            Endpoint::Udp {
+                addr: None,
+                port: 80,
+            },
+            EndpointChange::Opened,
+        );
+        let (queue, mut sockets) = crate::dataplane::overlay_queue();
+        let to_netstack = crate::tun_endpoints::ToNetstack { endpoints, queue };
+        let (dataplane, down) = crate::dataplane::overlay_queue();
+        let (written, mut device) = tokio::sync::mpsc::channel(1);
+        written.try_send(Vec::new()).unwrap();
+        let mut pump = std::pin::pin!(super::down_pump(
+            Arc::new(FakeDevice(written)),
+            down,
+            to_netstack,
+            [0; 32].into(),
+        ));
+        let packet = |port| {
+            let mut bytes = Vec::new();
+            etherparse::PacketBuilder::ipv4([100, 64, 0, 2], own.octets(), 64)
+                .udp(4000, port)
+                .write(&mut bytes, b"data")
+                .unwrap();
+            ts_packet::PacketMut::from(bytes)
+        };
+        let mut read = std::pin::pin!(sockets.recv());
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(dataplane.try_send(vec![packet(81)]).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+
+        let limit = OVERLAY_OUTPUT_BYTES / MIN_PACKET_COST;
+        let host = (0..limit).map(|_| packet(81)).collect();
+        assert_eq!(dataplane.try_send(host).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(
+            dataplane.try_send(vec![packet(80)]).unwrap(),
+            0,
+            "ready socket lost its packet"
+        );
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(
+            futures::poll!(&mut read),
+            std::task::Poll::Ready(Some(vec![packet(80)]))
+        );
+
+        // Only a full device queue drops the next host packet. Unblock it and drain in order.
+        assert_eq!(dataplane.try_send(vec![packet(82)]).unwrap(), 0);
+        assert!(futures::poll!(&mut pump).is_pending());
+        drop(dataplane);
+        assert!(device.try_recv().unwrap().is_empty());
+        tokio::join!(pump, async {
+            assert_eq!(device.recv().await.unwrap(), [packet(81)]);
+            assert_eq!(device.recv().await.unwrap().len(), limit);
+            assert!(device.recv().await.is_none());
+        });
+    }
+
     /// The pump gives a socket of this process its packets and the device all others, in order.
     #[tokio::test]
     async fn the_down_pump_shares_the_packets_between_the_sockets_and_the_device() {
         use netstack::netcore::{Endpoint, EndpointChange};
-        use tokio::sync::mpsc::unbounded_channel;
 
         let own = Ipv4Addr::new(100, 64, 0, 1);
         let endpoints = crate::tun_endpoints::TunEndpoints::default();
@@ -7936,7 +8024,7 @@ pub(crate) mod tests {
         };
         endpoints.change(listener, EndpointChange::Opened);
         let (queue, mut sockets) = crate::dataplane::overlay_queue();
-        let (written, mut device) = unbounded_channel();
+        let (written, mut device) = tokio::sync::mpsc::channel(2);
         let (dataplane, down) = crate::dataplane::overlay_queue();
         let packets = |ports: &[u16]| -> Vec<Vec<u8>> {
             let packet = |port| {
