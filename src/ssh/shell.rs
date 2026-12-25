@@ -695,6 +695,29 @@ fn sig_to_signum(sig: &Sig) -> Option<i32> {
     })
 }
 
+/// The signals that end a session or its programs. A daemon can have them ignored, for example under
+/// `nohup`, and an exec keeps that.
+const ENDING_SIGNALS: [Signal; 5] = [
+    Signal::SIGHUP,
+    Signal::SIGINT,
+    Signal::SIGQUIT,
+    Signal::SIGTERM,
+    Signal::SIGPIPE,
+];
+
+/// Give this process the default actions of [`ENDING_SIGNALS`], and block no signal. It is for a
+/// child between fork and exec: async-signal-safe, and the daemon keeps its own settings.
+fn reset_signals() -> std::io::Result<()> {
+    use nix::sys::signal::{SigHandler, SigSet, signal};
+
+    for ending in ENDING_SIGNALS {
+        // SAFETY: the default action is no function of this process, so no code can run at a time
+        // when it must not.
+        unsafe { signal(ending, SigHandler::SigDfl) }?;
+    }
+    Ok(SigSet::empty().thread_set_mask()?)
+}
+
 /// Start the login shell of `user` in a terminal of its own.
 async fn start_shell(
     user: &ResolvedUser,
@@ -720,9 +743,14 @@ async fn start_shell(
     // SECURITY: the child becomes the user between fork and exec. If any step fails, there is no
     // exec, so the shell never runs with the daemon's identity or groups.
     //
-    // SAFETY: `PrivDrop::apply` makes system calls only and does not allocate, so it may run in
-    // the child of a process with several threads.
-    let cmd = unsafe { cmd.pre_exec(move || drop_privileges.apply()) };
+    // SAFETY: `reset_signals` and `PrivDrop::apply` make system calls only and do not allocate, so
+    // they may run in the child of a process with several threads.
+    let cmd = unsafe {
+        cmd.pre_exec(move || {
+            reset_signals()?;
+            drop_privileges.apply()
+        })
+    };
 
     let child = cmd.spawn(pts).map_err(std::io::Error::other)?;
     Ok((pty, child))
@@ -1259,11 +1287,10 @@ mod tests {
     /// has exited by itself.
     async fn run_shell_to_eof(input: &[u8]) -> String {
         let (pty, pts) = pty_process::open().expect("open pty");
-        let mut child = pty_process::Command::new("/bin/sh")
+        let mut child = sh_in_pty([])
             .env_clear()
             .env("PATH", DEFAULT_PATH)
             .env("PS1", "$ ")
-            .kill_on_drop(true)
             .spawn(pts)
             .expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("sh is running")));
@@ -1327,6 +1354,27 @@ mod tests {
         run_shell_to_eof(b"cat\n").await;
     }
 
+    /// `/bin/sh` with the arguments `args`, for a terminal, with the signals of a session.
+    fn sh_in_pty<const N: usize>(args: [&str; N]) -> pty_process::Command {
+        let cmd = pty_process::Command::new("/bin/sh")
+            .args(args)
+            .kill_on_drop(true);
+        // SAFETY: `reset_signals` is async-signal-safe.
+        unsafe { cmd.pre_exec(reset_signals) }
+    }
+
+    /// `/bin/sh -c script` in a process group of its own, with the signals of a session.
+    fn sh(script: &str) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        // SAFETY: `reset_signals` is async-signal-safe.
+        unsafe { cmd.pre_exec(reset_signals) };
+        cmd
+    }
+
     /// Run `script` in the login shell of `user`, and return what its terminal showed and how it
     /// ended.
     async fn login_shell_of(
@@ -1373,6 +1421,66 @@ mod tests {
         }
     }
 
+    /// A daemon that ignores or blocks signals, for example under `nohup`, does not pass that on. The
+    /// settings count for a whole process, so the test runs itself again.
+    #[test]
+    fn a_shell_gets_the_default_signals() {
+        use nix::sys::signal::{SigHandler, SigSet, signal};
+
+        const CHILD: &str = "TS_RS_TEST_SSH_SIGNALS_CHILD";
+        let Ok(setting) = std::env::var(CHILD) else {
+            for setting in ["ignored", "blocked"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "ssh::shell::tests::a_shell_gets_the_default_signals",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, setting)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let passed = output.status.success() && stdout.contains("1 passed");
+                assert!(passed, "{setting}: {stdout}\n{stderr}");
+            }
+            return;
+        };
+        // On this thread, which also starts the shell: the mask belongs to it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if setting == "blocked" {
+            ENDING_SIGNALS
+                .into_iter()
+                .collect::<SigSet>()
+                .thread_block()
+                .unwrap();
+        } else {
+            for ending in ENDING_SIGNALS {
+                // SAFETY: to ignore a signal runs no code.
+                unsafe { signal(ending, SigHandler::SigIgn) }.unwrap();
+            }
+        }
+        // Each `sh` sends itself one signal, and prints its name if it is still there after it. One
+        // on each line, because a shell gives up a line whose program was interrupted.
+        let mut script = "ulimit -c 0\n".to_owned();
+        for ending in ENDING_SIGNALS {
+            let name = ending.as_str().trim_start_matches("SIG");
+            script += &format!("/bin/sh -c 'kill -{name} $$; echo survived:$0' {name}\n");
+        }
+        script += "echo ran-$((40 + 2)); exit 3\n";
+        let shell = async { login_shell_of(&me_in("/").await, &script).await };
+        let (seen, status) = runtime.block_on(shell);
+        assert!(seen.contains("ran-42"), "{seen}");
+        for ending in ENDING_SIGNALS {
+            let name = ending.as_str().trim_start_matches("SIG");
+            assert!(!seen.contains(&format!("survived:{name}")), "{seen}");
+        }
+        assert_eq!(status.code(), Some(3), "{seen}");
+    }
+
     /// Run `script` in a shell with a terminal of its own, wait until it prints "ready", and run
     /// `end` when it has. Returns the exit status of the session.
     async fn session_of(
@@ -1382,11 +1490,7 @@ mod tests {
         end: impl FnOnce(oneshot::Sender<()>),
     ) -> std::process::ExitStatus {
         let (pty, pts) = pty_process::open().expect("open pty");
-        let mut child = pty_process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .kill_on_drop(true)
-            .spawn(pts)
-            .expect("spawn sh");
+        let mut child = sh_in_pty(["-c", script]).spawn(pts).expect("spawn sh");
         let child_pid = ChildPid::new(child.id().expect("pid"));
         let (mut pty_read, pty_write) = pty.into_split();
         drop(pty_write);
@@ -1464,12 +1568,8 @@ mod tests {
         // The cap has a notice, and this one reaches the client only once the shell's process
         // group is dead: `sleep` keeps the pipe open until then.
         let (mut held, holder) = std::io::pipe().unwrap();
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "trap '' HUP; sleep 1000 & wait; sleep 1000"])
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
+        let mut child = sh("trap '' HUP; sleep 1000 & wait; sleep 1000")
             .stdout(holder)
-            .kill_on_drop(true)
             .spawn()
             .expect("spawn sh");
         let child_pid = ChildPid::new(child.id().expect("pid"));
@@ -1532,14 +1632,7 @@ mod tests {
     /// running, the session deadline must remain active and end the child.
     #[tokio::test]
     async fn supervise_session_keeps_deadline_active_after_pty_ends() {
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", "exec sleep 1000"])
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().expect("spawn sh");
+        let mut child = sh("exec sleep 1000").spawn().expect("spawn sh");
         let child_pid = ChildPid::new(child.id().expect("pid"));
         let (_open, closed) = oneshot::channel();
         let status = tokio::time::timeout(
@@ -1569,14 +1662,7 @@ mod tests {
     /// `child.wait()` (no mutex held across the wait).
     #[tokio::test]
     async fn supervise_session_allows_close_kill_during_wait() {
-        let mut cmd = tokio::process::Command::new("/bin/sh");
-        cmd.args(["-c", "exec sleep 1000"])
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().expect("spawn sh");
+        let mut child = sh("exec sleep 1000").spawn().expect("spawn sh");
         let child_pid = Arc::new(ChildPid::new(child.id().expect("pid")));
         let killer_pid = child_pid.clone();
         let (_open, closed) = oneshot::channel();
@@ -1616,18 +1702,10 @@ mod tests {
         for revoked in [false, true] {
             let (pty, pts) = pty_process::open().expect("open pty");
             // `pty_process` starts it in a session of its own, so the shell's group is not its.
-            let mut holder = pty_process::Command::new("/bin/sh")
-                .args(["-c", "while :; do echo line; done"])
-                .kill_on_drop(true)
+            let mut holder = sh_in_pty(["-c", "while :; do echo line; done"])
                 .spawn(pts)
                 .expect("spawn the process that holds the pty");
-            let mut child = tokio::process::Command::new("/bin/sh")
-                .args(["-c", "exec sleep 2"])
-                .process_group(0)
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .expect("spawn the shell");
+            let mut child = sh("exec sleep 2").spawn().expect("spawn the shell");
             let child_pid = ChildPid::new(child.id().expect("pid"));
             let (mut recording, mut recorder) = recorder_that_stalls().await;
             let (open, closed) = oneshot::channel();
