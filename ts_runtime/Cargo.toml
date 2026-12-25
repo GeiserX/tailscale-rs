@@ -97,7 +97,7 @@ rand.workspace = true
 libc = "0.2"
 # The open-file limit that the forwarder stays under. Safe, unlike `libc::getrlimit`. Already in the
 # graph through other dependencies.
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process"] }
 
 [features]
 default = ["portmapper"]
