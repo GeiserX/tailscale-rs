@@ -93,6 +93,10 @@ pub enum LogoutError {
     /// An internal failure (URL/serde/HTTP). Detail kept coarse for the public surface.
     #[error("error logging out: {0}")]
     Internal(LogoutInternalErrorKind),
+    /// Control confirmed the logout, but the local cached network map could not be removed from
+    /// disk. A second logout retries the removal.
+    #[error("control confirmed logout, but removing the cached network map failed")]
+    CacheClearFailed,
 }
 
 impl From<url::ParseError> for LogoutError {

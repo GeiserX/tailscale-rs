@@ -256,7 +256,9 @@ impl NetmapCacheAck {
     /// not performed; [`flush`](Self::flush) waits for the queue.
     pub async fn submit_installed_with_peers(&self, installed: BTreeSet<NodeId>) {
         match self.writer.on_installed(self, Some(installed)) {
-            (op, true) => self.writer.perform(op).await,
+            (op, true) => {
+                let _ = self.writer.perform(op).await;
+            }
             (op, false) => self.writer.submit(op),
         }
     }
@@ -384,7 +386,9 @@ impl NetmapCacheWriter {
                                 }
                             }
                         }
-                        Job::Perform(op) => worker.perform(Some(op)).await,
+                        Job::Perform(op) => {
+                            let _ = worker.perform(Some(op)).await;
+                        }
                         Job::Flush(done) => drop(done.send(())),
                     }
                 }
@@ -619,6 +623,28 @@ impl NetmapCacheWriter {
         st.clear()
     }
 
+    /// Remove the cached netmap and forget the current session's aggregate after a logout so the
+    /// old account's netmap cannot survive on disk or be re-written by a late home-DERP update
+    /// into the next login. Returns `true` if the cached netmap file is confirmed gone (removed or
+    /// already absent), or `false` if removal failed.
+    ///
+    /// Keeps `home_derp` and `live_home` intact so a subsequent login in the same process stays in
+    /// sync with the runtime's live home DERP watch.
+    ///
+    /// The Tailnet-Lock chain beside the netmap stays: only a verified disablement removes it.
+    pub async fn reset_for_logout(&self) -> bool {
+        let op = {
+            let mut st = self.lock();
+            st.aggregate = Arc::default();
+            st.in_step = false;
+            st.installed = None;
+            st.installed_peers = None;
+            st.installed_regions = Arc::default();
+            st.clear()
+        };
+        self.perform(op).await
+    }
+
     /// Remove the cached netmap now (Go `ClearNetmapCache`). The netmap the writer holds stays, so
     /// the next installed update writes the cache again if the node may cache. No caller outside
     /// tests yet: nothing in this tree exposes Go's LocalAPI route for it.
@@ -701,9 +727,9 @@ impl NetmapCacheWriter {
     /// task goes on and holds the bound owner until the I/O is done, so a file operation already
     /// handed to the blocking pool cannot outlast that hold and land in a directory a new owner
     /// holds.
-    async fn perform(&self, op: Option<Op>) {
+    async fn perform(&self, op: Option<Op>) -> bool {
         let Some(op) = op else {
-            return;
+            return true;
         };
         let writer = Self {
             worker: Arc::default(),
@@ -711,11 +737,12 @@ impl NetmapCacheWriter {
         };
         let task = tokio::spawn(async move {
             let io = writer.io.lock().await;
-            writer.perform_locked(io, op).await;
+            writer.perform_locked(io, op).await
         });
         match task.await {
+            Ok(ok) => ok,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            _ => {}
+            Err(_) => false,
         }
     }
 
@@ -726,7 +753,11 @@ impl NetmapCacheWriter {
     /// only removes, so it is dropped only behind a newer operation that succeeded: one behind a
     /// failed write (a peer-free write after a new authority, say) still has an older netmap to
     /// remove.
-    async fn perform_locked(&self, mut performed: tokio::sync::MutexGuard<'_, Performed>, op: Op) {
+    async fn perform_locked(
+        &self,
+        mut performed: tokio::sync::MutexGuard<'_, Performed>,
+        op: Op,
+    ) -> bool {
         // Held until the I/O is done, so the owner cannot release the directory meanwhile.
         let _owner = match self.owner.get().map(Weak::upgrade) {
             Some(None) => {
@@ -734,7 +765,7 @@ impl NetmapCacheWriter {
                     "netmap cache: the profile directory's owner has released it; dropping an \
                      operation"
                 );
-                return;
+                return false;
             }
             owner => owner.flatten(),
         };
@@ -744,7 +775,7 @@ impl NetmapCacheWriter {
             Op::Discard(_) => performed.succeeded,
         };
         if number <= newest {
-            return;
+            return true;
         }
         performed.run = performed.run.max(number);
         let succeeded = match op {
@@ -760,6 +791,7 @@ impl NetmapCacheWriter {
         if succeeded {
             performed.succeeded = performed.succeeded.max(number);
         }
+        succeeded
     }
 
     /// Serialize the netmap held now and store it, if it is still the installed one; `None` when
@@ -1622,6 +1654,71 @@ mod tests {
         // The netmap is still installed, so the next installed update writes the cache again.
         install(&writer, r#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#).await;
         assert!(cache.load_state_update().await.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A logout removes the cached netmap from disk and forgets the old session's aggregate so a
+    /// late home-DERP update cannot write the logged-out account's map back.
+    #[tokio::test]
+    async fn reset_for_logout_clears_disk_cache_and_blocks_stale_home_derp_rewrite() {
+        let dir = scratch_dir("logout-reset");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        install(&writer, &cache_test_netmap(GRANT, None)).await;
+        cache.store_tka_chain(b"chain").await;
+        assert!(cache.load_state_update().await.is_some());
+
+        writer.reset_for_logout().await;
+        assert!(
+            cache.load_state_update().await.is_none(),
+            "cached netmap must be removed on logout"
+        );
+        assert!(
+            cache.load_tka_chain().await.is_some(),
+            "TKA chain stays until verified disablement"
+        );
+
+        // A late home-DERP update from the old session must not re-write the old netmap.
+        writer.on_home_derp_update(0, 1).await;
+        assert!(
+            cache.load_state_update().await.is_none(),
+            "late home-DERP update after logout must not recreate the cached netmap"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// After a logout and a new login in one process, a home DERP update from the pre-logout home
+    /// (3) to a new home (5) must still update the cached home DERP to 5.
+    #[tokio::test]
+    async fn home_derp_updates_after_logout_and_relogin_in_one_process() {
+        let dir = scratch_dir("logout-relogin-home");
+        let cache = NetmapCache::new(&dir);
+        let writer = NetmapCacheWriter::new(cache.clone());
+        let map_with_3_and_5 = r#"{
+            "Node": {"ID": 1, "StableID": "s1", "Addresses": ["100.64.0.1/32"],
+                     "Key": "nodekey:0101010101010101010101010101010101010101010101010101010101010101",
+                     "CapMap": {"cache-network-maps": null}},
+            "DERPMap": {"Regions": {
+                "3": {"RegionID": 3, "RegionCode": "r3", "RegionName": "R3", "Nodes": []},
+                "5": {"RegionID": 5, "RegionCode": "r5", "RegionName": "R5", "Nodes": []}
+            }}
+        }"#;
+        install(&writer, map_with_3_and_5).await;
+        writer.on_home_derp_update(0, 3).await;
+        assert_eq!(cached_home_derp(&cache), Some(3));
+
+        // Logout clears the cached netmap.
+        writer.reset_for_logout().await;
+        assert!(cache.load_state_update().await.is_none());
+
+        // New login in the same process installs a new map, then home moves from 3 to 5.
+        install(&writer, map_with_3_and_5).await;
+        writer.on_home_derp_update(3, 5).await;
+        assert_eq!(
+            cached_home_derp(&cache),
+            Some(5),
+            "cached home DERP must update to 5 after logout + relogin"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
