@@ -432,7 +432,7 @@ fn nft_handles(family: Family, table: &str, chain: &str, objects: &[Value]) -> V
 ///
 /// iptables cannot read every rule of nft. It then fails, for which `listing` is empty, or it leaves
 /// rules out. For a chain where the numbers differ, [`old_hooks`] looks at the rules in nft instead,
-/// but only if this process sets hooks of its own (`divert`).
+/// but only if this process sets hooks of its own (`divert`), or if the listing shows all of them.
 fn nft_live_over_ipt(
     family: Family,
     table: &str,
@@ -450,10 +450,14 @@ fn nft_live_over_ipt(
         }
         let old = if handles.len() == rules {
             ours.into_iter().map(|at| handles[at]).collect()
-        } else if divert {
-            old_hooks(family, table, base, after)
         } else {
-            vec![]
+            let hooks = old_hooks(family, table, base, after);
+            // If the listing shows as many hooks of ours, these are the ones.
+            if divert || hooks.len() == ours.len() {
+                hooks
+            } else {
+                vec![]
+            }
         };
         // A rule that is replaced in place keeps its handle.
         let shown = |objects: &[Value], handle: u64| {
@@ -663,13 +667,14 @@ fn other_stores(used: Option<Backend>, iptables_is_nft: bool) -> Vec<Backend> {
         .collect()
 }
 
-/// The tables of a family that iptables must be able to read before it writes `target`. A table that
-/// gets no new rules does not count: the rules of the others would go for nothing, and their drops
-/// with them. But if the whole family gets none, nothing else would remove its old rules.
-fn tables_to_read(family: Family, target: &[Table]) -> Vec<&'static str> {
-    let new = target.iter().filter(|t| t.family == family);
-    let new: Vec<_> = new.map(|t| t.name).collect();
-    if new.is_empty() { TABLES.to_vec() } else { new }
+/// The tables of a family where rules of nft have to go before iptables can write. nft always leaves a
+/// rule in `filter` that iptables cannot read, so if iptables reads that table, no earlier run with
+/// nft is there to clean up, and its drops stay until the new ones replace them.
+fn tables_to_sweep(readable: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    if !readable("filter") {
+        return TABLES.to_vec();
+    }
+    TABLES.into_iter().filter(|t| !readable(t)).collect()
 }
 
 #[derive(Default, Clone)]
@@ -933,7 +938,7 @@ mod system {
         // A host can have the nf_tables variant for one family and the legacy one for the other.
         for family in Family::ALL {
             for backend in other_stores(used, iptables_is_nft(family)) {
-                sweep(backend, family, used.is_some());
+                sweep(backend, family, &TABLES, used.is_some());
             }
         }
     }
@@ -951,20 +956,20 @@ mod system {
     /// iptables, the rules of nft have to go first, as Go cleans up before it starts
     /// (wgengine/router/osrouter/router_linux.go:1944-1955). When the earlier process used the same
     /// one, this changes nothing.
-    fn sweep_unreadable(used: Backend, target: &[Table]) {
+    fn sweep_unreadable(used: Backend) {
         if used != Backend::Ipt {
             return;
         }
         for family in Family::ALL {
-            let unreadable = |table: &&str| Backend::Ipt.live(family, table).is_err();
-            if iptables_is_nft(family) && tables_to_read(family, target).iter().any(unreadable) {
-                sweep(Backend::Nft, family, true);
+            if iptables_is_nft(family) {
+                let readable = |table: &str| Backend::Ipt.live(family, table).is_ok();
+                sweep(Backend::Nft, family, &tables_to_sweep(readable), true);
             }
         }
     }
 
-    fn sweep(backend: Backend, family: Family, managed: bool) {
-        for table in TABLES {
+    fn sweep(backend: Backend, family: Family, tables: &[&str], managed: bool) {
+        for table in tables {
             if let Err(error) = commit(&backend, backend, family, table, false, managed, None) {
                 tracing::warn!(%error, ?family, table, "old netfilter rules remain");
             }
@@ -991,7 +996,7 @@ mod system {
             let enabling = routes.netfilter.mode == NetfilterMode::On
                 && !self.installed.iter().any(|t| t.name == "mangle");
             if !self.swept {
-                sweep_unreadable(driver.backend, &tables);
+                sweep_unreadable(driver.backend);
             }
             self.replace(&tables, false)?;
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
@@ -1612,6 +1617,16 @@ mod tests {
             );
             // In nodivert mode that jump can be the one the administrator made for our chains.
             assert_eq!(read(false), [""; 0]);
+            // Unless the listing shows that there are as many hooks of ours.
+            let ours = "-A INPUT -m comment --comment ts-host-net -j ts-input\n";
+            let read = |listing: &str| {
+                nft_live_over_ipt(Family::V4, "filter", &view, listing, &view, false)
+                    .unwrap()
+                    .unwrap()
+                    .unhook
+                    .len()
+            };
+            assert_eq!([read(ours), read(&ours.repeat(2))], [0, 2]);
         }
 
         // A hook of nft from a move that stopped half-way does not hide the old one.
@@ -1625,29 +1640,15 @@ mod tests {
         assert_eq!(live.foreign, ["ts-input"], "nothing shows that it is ours");
     }
 
-    // iptables cannot read a table with rules of nft, for instance of the administrator in mangle.
+    // An administrator can have a rule of nft in mangle. The drops in filter must not go for that.
     #[test]
-    fn only_a_table_that_gets_rules_can_cost_the_old_ones() {
-        let mut routes = routes();
-        let read = |routes: &HostRoutes, driver: Driver| {
-            let target = driver.tables(routes).unwrap();
-            Family::ALL.map(|family| tables_to_read(family, &target))
-        };
-        let no_v6 = Driver {
-            v6_filter: false,
-            ..IPT
-        };
-        let no_v6_nat = Driver {
-            v6_nat: false,
-            ..IPT
-        };
-        assert_eq!(read(&routes, IPT), [TABLES, TABLES]);
-        assert_eq!(read(&routes, no_v6), [TABLES, TABLES]);
-        assert!(!read(&routes, no_v6_nat)[1].contains(&"nat"));
-        routes.netfilter.mode = NetfilterMode::NoDivert;
-        assert_eq!(read(&routes, IPT), [["filter", "nat"]; 2]);
-        assert_eq!(read(&routes, no_v6)[0], ["filter", "nat"]);
-        assert_eq!(read(&routes, no_v6)[1], TABLES);
+    fn a_readable_filter_table_is_not_swept() {
+        let sweep = |unreadable: &[&str]| tables_to_sweep(|t| !unreadable.contains(&t));
+        assert_eq!(sweep(&[]), [""; 0]);
+        assert_eq!(sweep(&["mangle"]), ["mangle"]);
+        assert_eq!(sweep(&["nat", "mangle"]), ["nat", "mangle"]);
+        // An earlier run with nft. iptables can fail to say that the other tables have its rules.
+        assert_eq!(sweep(&["filter"]), TABLES);
     }
 
     #[test]
