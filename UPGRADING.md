@@ -57,6 +57,15 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - A new certificate takes about 30 seconds longer. The node now gives the DNS records for the CA time to
   spread, as Go does. Check your own time limits around the calls that can order one.
 
+### MagicDNS
+
+- Names under a custom search domain from control now go to the configured split-DNS or default
+  resolvers instead of returning `NXDOMAIN`. Only this node's own tailnet suffix is a local
+  MagicDNS zone.
+- Unknown names under this node's own MagicDNS suffix now return `NXDOMAIN` (with the zone's SOA)
+  for `TXT`, `MX`, `ANY`, and `SOA` queries instead of `NODATA` or `NOTIMP`, matching Go
+  tailscaled.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in
