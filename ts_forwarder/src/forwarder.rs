@@ -128,6 +128,10 @@ impl<D: RealDialer> Forwarder<D> {
     /// Set what the flows of all peers may use together, instead of [`FlowLimits::default`]. A flow
     /// over the limit is refused like one that cannot be dialed. One peer cannot use all of it, see
     /// [`Self::set_peer_lookup`].
+    ///
+    /// Without a [`SynGate`] ([`Self::syn_gate`]), a TCP connection counts only from the moment it is
+    /// accepted. The netstack then holds buffers for handshakes in progress that are not in these
+    /// limits, for each port up to its `tcp_listen_backlog`.
     pub fn set_flow_limits(&self, limits: FlowLimits) {
         self.flows.set_limits(limits);
     }
