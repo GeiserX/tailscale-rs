@@ -500,6 +500,20 @@ impl Rig {
         .await;
     }
 
+    /// A map of epoch `epoch` with `names` as control's `CertDomains`.
+    #[cfg(feature = "acme")]
+    async fn names(&self, epoch: Epoch, names: &[&str]) {
+        let mut status = map_status(epoch, self.self_node(self.own, None), &[], None);
+        let MapChange::Rebuild { map, .. } = &mut status.map.as_mut().unwrap().change else {
+            unreachable!("map_status builds a whole map")
+        };
+        Arc::get_mut(map).unwrap().dns = Some(Arc::new(ts_control::DnsConfig {
+            cert_domains: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        }));
+        self.status(status).await;
+    }
+
     fn self_node(&self, key: NodePublicKey, expiry: Option<DateTime<Utc>>) -> Node {
         Node {
             node_key_expiry: expiry,
@@ -596,6 +610,60 @@ fn map_status(
 }
 
 const E0: Epoch = Epoch::initial();
+
+/// Hands out what a TLS listener of this node asks on every handshake.
+#[cfg(feature = "acme")]
+struct ListenerIssuer;
+
+#[cfg(feature = "acme")]
+#[derive(kameo::Reply)]
+struct Issuer(super::AcmeSetDnsIssuer);
+
+#[cfg(feature = "acme")]
+impl Message<ListenerIssuer> for ControlRunner {
+    type Reply = Issuer;
+    async fn handle(&mut self, _: ListenerIssuer, _: &mut Context<Self, Issuer>) -> Issuer {
+        Issuer(super::AcmeSetDnsIssuer {
+            config: self.params.config.clone(),
+            keys: Arc::clone(&self.cert_keys),
+            scope: self.cert_scope.subscribe(),
+        })
+    }
+}
+
+/// A listener reads the names from the last network map, as Go's `resolveCertDomain` does
+/// (`NetMapNoPeers`, `feature/acme/cert.go:741-744`). Without a map there are none. While control
+/// cannot be reached the last map counts, so a name stays until a later map withdraws it.
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn a_certificate_name_outlives_a_lost_control_connection_but_not_its_withdrawal() {
+    use ts_control::{CertError, CertIssuer as _};
+
+    const NAME: &str = "self.example.ts.net";
+    let rig = Rig::start().await;
+    let Issuer(listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+
+    assert!(matches!(listener.check_netmap(), Err(CertError::NoNetmap)));
+    assert!(!listener.owns(NAME), "no map yet");
+
+    rig.names(E0, &[NAME]).await;
+    assert!(listener.owns(NAME));
+
+    for _ in 0..3 {
+        rig.status(rig.server_error()).await;
+        assert!(listener.owns(NAME), "control cannot be reached");
+    }
+    rig.names(E0, &[NAME]).await;
+    assert!(listener.owns(NAME), "control is back");
+
+    rig.names(E0, &[]).await;
+    assert!(!listener.owns(NAME), "withdrawn");
+    rig.status(rig.server_error()).await;
+    assert!(!listener.owns(NAME), "still withdrawn");
+
+    rig.names(E0, &[NAME]).await;
+    assert!(listener.owns(NAME), "given back");
+}
 
 /// Go's `ExpireKey` then `ExtendKey` (`ipn/ipnlocal/state_test.go:1041-1080`) and
 /// `TestEngineReconfigOnStateChange` `Expire` (`:1456`, `:1533`), on the tunnel; and the runtime
