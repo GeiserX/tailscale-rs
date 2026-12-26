@@ -1813,11 +1813,11 @@ fn allow_write(
 
 /// Bounded queue of relayed disco pong replies for one connection. Each reply waits for its turn, as
 /// in Go. When all [`DERP_REPLY_QUEUE`] places are taken, a new reply takes the place of the oldest
-/// one for the same peer, or of the oldest of all if that peer has none. So one peer pinging faster
-/// than the uplink cannot evict other peers' waiting replies.
+/// one for the peer with the most waiting. So one peer pinging faster than the uplink cannot evict
+/// the waiting reply of another peer.
 ///
-/// The place per peer is on purpose and differs from Go, where one queue of 32 for the whole region
-/// drops its oldest entry, whoever it is for (`wgengine/magicsock/magicsock.go:1772-1793`).
+/// This choice is on purpose and differs from Go, where one queue of 32 for the whole region drops
+/// its oldest entry, whoever it is for (`wgengine/magicsock/magicsock.go:1772-1793`).
 #[derive(Default)]
 struct ReplyQueue {
     entries: std::collections::VecDeque<(Stamp, NodePublicKey, Vec<u8>)>,
@@ -1830,8 +1830,15 @@ impl ReplyQueue {
 
     fn push(&mut self, at: Stamp, to: NodePublicKey, frame: Vec<u8>) {
         if self.entries.len() >= DERP_REPLY_QUEUE {
-            let same_peer = self.entries.iter().position(|(_, k, _)| *k == to);
-            self.entries.remove(same_peer.unwrap_or(0));
+            let waiting = |i: &usize| {
+                self.entries
+                    .iter()
+                    .filter(|e| e.1 == self.entries[*i].1)
+                    .count()
+            };
+            // The last of equal counts wins, so the order is reversed: the oldest goes.
+            let oldest = (0..self.entries.len()).rev().max_by_key(waiting);
+            self.entries.remove(oldest.unwrap_or(0));
         }
         self.entries.push_back((at, to, frame));
     }
@@ -8754,8 +8761,8 @@ mod tests {
         assert_eq!(sent, [[0], [1], [2]]);
     }
 
-    /// In a full `ReplyQueue` a peer that keeps pinging loses its own oldest replies, not the reply
-    /// of another peer, and a peer with none waiting still gets a place.
+    /// In a full `ReplyQueue` a peer that keeps pinging loses its own oldest replies, never the only
+    /// reply of another peer, also when a third peer needs a place.
     #[test]
     fn a_full_reply_queue_does_not_evict_other_peers() {
         let mut q = ReplyQueue::default();
@@ -8773,11 +8780,24 @@ mod tests {
         assert_eq!(*first, quiet, "the quiet peer keeps its place");
         assert_eq!(q.entries.back().unwrap().2, [49], "the newest reply waits");
 
-        q.pop();
-        q.push(now, flood, vec![50]);
+        // A peer with none waiting gets the place of the flooder's oldest reply too.
         q.push(now, late, vec![2]);
         assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
+        assert_eq!(q.entries.front().unwrap().1, quiet, "still in its place");
+        assert_eq!(q.entries[1].2, [20], "the flooder lost its oldest reply");
         assert_eq!(q.entries.back().unwrap().1, late);
+    }
+
+    /// When every waiting reply is for another peer, the oldest one goes, as in Go.
+    #[test]
+    fn a_reply_queue_full_of_different_peers_drops_the_oldest() {
+        let mut q = ReplyQueue::default();
+        for i in 0..=u8::try_from(DERP_REPLY_QUEUE).unwrap() {
+            let peer = ts_keys::NodePrivateKey::random().public_key();
+            q.push(Stamp::now(), peer, vec![i]);
+        }
+        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
+        assert_eq!(q.entries.front().unwrap().2, [1]);
     }
 }
 
