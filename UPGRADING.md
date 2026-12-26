@@ -81,12 +81,18 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   to `None` where you list all fields of the struct.
 - With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
   you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
-- The default has room for 3072 TCP connections, of which one peer can have 2048 if it is alone. Before,
-  all peers together had 2048 in all-port mode, and each port had 512. More open connections slow down
-  all flows, because the netstack looks at every one for each packet.
-- Forwarded flows use at most three quarters of the files that the process may open. That limit is often
-  1024 on Linux, which leaves 768 flows, and 256 on macOS, which leaves 192. Raise it (`ulimit -n`) on a
-  busy router before you start the process. Go raises it by itself.
+- The default memory has room for 3072 TCP connections, of which one peer can have 2048 if it is alone.
+  Before, all peers together had 2048 in all-port mode, and each port had 512. More open connections
+  slow down all flows, because the netstack looks at every one for each packet.
+- The limit for open files can lower these numbers. Forwarded flows use at most three quarters of the
+  files that the process may open, and each flow takes one. With 1024 files, which is common on Linux,
+  that is 768 flows, 512 of them for one peer. With 256 files, which is common on macOS, it is 192 and
+  128. All 3072 connections need a limit of 4096 files.
+- On a busy router, raise the soft limit before you start the process, for example with
+  `ulimit -Sn 4096`. The hard limit (`ulimit -Hn`) must allow the value. Go raises the soft limit by
+  itself.
+- Code that uses `ts_forwarder` directly gets no limit for open files. Set `FlowLimits::sockets` and
+  pass it to `Forwarder::set_flow_limits`.
 
 ### Network stack handles
 
