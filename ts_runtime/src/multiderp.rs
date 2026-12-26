@@ -1334,6 +1334,12 @@ where
 /// `wgengine/magicsock/derp.go:329`).
 const DERP_REPLY_QUEUE: usize = 32;
 
+/// How many pings of the server wait for their answer while a write is stuck. Go answers each one,
+/// with no limit (`wgengine/magicsock/derp.go:640-648`). This limit is not reached in practice: a
+/// server sends something to an idle client about once a minute (`derp/derp.go:41-44`), and a stuck
+/// write ends after [`DERP_WRITE_TIMEOUT`]. Go's own server sends keep-alives for that, no pings.
+const DERP_PONG_QUEUE: usize = 32;
+
 /// Maximum time a single DERP write may block before the writer task fails the connection so it
 /// can be closed and redialled even if the server keeps sending KeepAlive frames. A connection
 /// whose write timed out is never reused (avoiding partial frames on a live stream).
@@ -1419,10 +1425,11 @@ where
         //
         // At most one packet/disco batch is in flight to the writer task (`writer_ready`); all
         // remaining outbound frames stay in `from_dataplane` and `disco_rx`, which drop the oldest
-        // under backpressure and survive reconnects. `NotePreferred` and server-ping `Pong` each
-        // have their own `watch` slot so they never block the read loop or get lost behind data.
+        // under backpressure and survive reconnects. `NotePreferred` has a `watch` slot and the
+        // answers to server pings a short queue, so neither blocks the read loop or waits behind
+        // data.
         let (preferred_tx, mut preferred_rx) = watch::channel(is_home.then_some(true));
-        let (pong_tx, mut pong_rx) = watch::channel::<Option<[u8; 8]>>(None);
+        let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<[u8; 8]>(DERP_PONG_QUEUE);
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<DerpWriteCmd>(1);
         let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
         let writer_client = client.clone();
@@ -1445,14 +1452,11 @@ where
                             write_with_timeout(writer_client.note_preferred(pref)).await?;
                         }
                     }
-                    changed = pong_rx.changed() => {
-                        if changed.is_err() {
+                    payload = pong_rx.recv() => {
+                        let Some(payload) = payload else {
                             return Ok(());
-                        }
-                        let payload = *pong_rx.borrow_and_update();
-                        if let Some(payload) = payload {
-                            write_with_timeout(writer_client.send_pong(payload)).await?;
-                        }
+                        };
+                        write_with_timeout(writer_client.send_pong(payload)).await?;
                     }
                     cmd = writer_rx.recv() => {
                         let Some(cmd) = cmd else {
@@ -1549,7 +1553,10 @@ where
                             }
                         }
                         ts_derp::RecvEvent::Ping(payload) => {
-                            pong_tx.send_replace(Some(payload));
+                            // Best effort, as in Go (wgengine/magicsock/derp.go:640-648).
+                            if pong_tx.try_send(payload).is_err() {
+                                tracing::debug!(parent: &span, "too many server pings to answer");
+                            }
                         }
                         ts_derp::RecvEvent::Packet(derp_node_src, pkt) => {
                             let Some(peer_id) = peer_id_for_node_key(peer_db, derp_node_src) else {
@@ -8040,6 +8047,92 @@ mod tests {
         let (second, res) = stuck_region(true).await;
         assert_eq!(second, DERP_WRITE_TIMEOUT.as_secs());
         res.expect_err("the write timed out");
+    }
+
+    /// Each ping of the server gets its own answer, also when several arrive during a stuck write.
+    #[tokio::test(start_paused = true)]
+    async fn every_server_ping_during_a_stuck_write_is_answered() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let pongs = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (home_tx, mut home_rx) = watch::channel(true);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let run = run_derp_once_with(
+            region_id(9),
+            &down,
+            &mut up,
+            &mut home_rx,
+            &mut disco_rx,
+            &mut rebind_rx,
+            &mut net_rx,
+            &mut ever_connected,
+            &mut redial,
+            &peer_db,
+            &direct_sock,
+            &observed,
+            &connected,
+            async || {
+                Ok(GatedWriter {
+                    gate: gate.clone(),
+                    writes: writes.clone(),
+                    reads: Arc::default(),
+                    events: events.clone(),
+                    pongs: pongs.clone(),
+                })
+            },
+        );
+        tokio::pin!(run);
+        let mut turns = async |n: usize| {
+            for _ in 0..n {
+                tokio::select! {
+                    biased;
+                    res = &mut run => panic!("ended early: {res:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        };
+
+        drop(disco_tx.send((
+            ts_keys::NodePrivateKey::random().public_key(),
+            vec![vec![1, 2, 3]],
+        )));
+        turns(20).await;
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "the write is stuck");
+
+        let sent: Vec<_> = (1..=3).map(|n| [n; 8]).collect();
+        events
+            .lock()
+            .unwrap()
+            .extend(sent.iter().copied().map(ts_derp::RecvEvent::Ping));
+        // The loop reads the events after its next turn.
+        home_tx.send_replace(true);
+        turns(20).await;
+        assert!(events.lock().unwrap().is_empty(), "all pings are read");
+        assert!(pongs.lock().unwrap().is_empty(), "behind the stuck write");
+
+        gate.add_permits(1);
+        turns(20).await;
+        assert_eq!(*pongs.lock().unwrap(), sent);
     }
 
     /// Server `Ping` frames delivered by `recv_event` must trigger `send_pong` with the same
