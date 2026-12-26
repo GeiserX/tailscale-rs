@@ -942,7 +942,7 @@ impl TaildropStore {
         // and corrupt the shared partial (Go `incomingFiles.LoadOrInit`,
         // `feature/taildrop/send.go:106-123`).
         let claim = self.claim_in_flight_for(client_id, base)?;
-        // The whole transfer stays in the directory of the claim, also if `root` is replaced.
+        // The whole transfer uses the directory of the claim, also if `root` is replaced.
         let partial = claim.0.clone();
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
@@ -1034,12 +1034,22 @@ impl TaildropStore {
         // (which `stat`s and hashes candidates) goes with them. An I/O error before publication
         // leaves the partial available for a later resume.
         let base = base.to_string();
+        let root = self.root.clone();
         let arrivals = self.arrivals.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             file.flush()?;
             file.sync_all()?;
             drop(file);
 
+            // If the receive folder was replaced during the upload, nobody would find the file in
+            // the old one. Fail as Go does (`feature/taildrop/fileops_fs.go:114-124`), so that the
+            // sender does not take it as delivered.
+            if partial.parent() != Some(root.canonicalize()?.as_path()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the receive folder was replaced during the upload",
+                ));
+            }
             finalize_rename_or_dedup(&partial, &base, total)?;
             // The blocking task can outlive a cancelled put. Keep the name claimed until rename
             // so a concurrent resume cannot truncate the partial during finalization.
@@ -1858,6 +1868,41 @@ mod tests {
         first.unwrap();
         assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"abcdef");
         assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The file would be in the old folder, where nobody looks for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_fails_when_the_root_is_replaced_meanwhile() {
+        let base = tmp_root();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = base.join("receive");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let upload = store.put_file("a.txt", body, 0, 6);
+        let replace = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            while !target.join("a.txt.partial").exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::remove_file(&root).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (upload, ()) = tokio::join!(upload, replace);
+        assert!(matches!(upload, Err(TaildropError::Io(_))), "{upload:?}");
+        assert!(store.waiting_files().unwrap().is_empty());
+        assert!(!target.join("a.txt").exists());
 
         std::fs::remove_dir_all(&base).ok();
     }
