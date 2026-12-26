@@ -81,6 +81,12 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   to `None` where you list all fields of the struct.
 - With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
   you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
+- The default has room for 3072 TCP connections, of which one peer can have 2048 if it is alone. Before,
+  all peers together had 2048 in all-port mode, and each port had 512. More open connections slow down
+  all flows, because the netstack looks at every one for each packet.
+- Forwarded flows use at most three quarters of the files that the process may open. That limit is often
+  1024 on Linux, which leaves 768 flows, and 256 on macOS, which leaves 192. Raise it (`ulimit -n`) on a
+  busy router before you start the process. Go raises it by itself.
 
 ### Network stack handles
 
