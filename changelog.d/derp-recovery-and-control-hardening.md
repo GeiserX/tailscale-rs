@@ -13,7 +13,7 @@
   in-memory Tailnet Lock storage (`no-tailnet-lock-state-dir`) in `HealthTracker`.
 * **control:** Clear the on-disk netmap cache after control confirms a logout, returning the new
   `ts_control::LogoutError::CacheClearFailed` variant if the cached file cannot be removed so a
-  second logout can finish cleanup and a logged-out account's netmap cannot be replayed into the
+  second logout can finish cleanup (the C function `ts_logout` returns -2 for it) and a logged-out account's netmap cannot be replayed into the
   next login on the same profile directory.
 * **control:** Validate every browser URL from control (display-message actions, `PopBrowserURL`,
   and login URLs) against the control server's rules, failing or rejecting login on a refused login

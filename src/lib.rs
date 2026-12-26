@@ -1852,8 +1852,10 @@ impl Device {
     /// Once the control client accepts the logout, it stops this device's map poll, whether or
     /// not control acknowledges the expiry. If the client's command queue is full, the call
     /// returns [`LogoutError::NetworkError`] before it sends anything: the map poll keeps
-    /// running, and control is not asked to expire the key. So an error never confirms that
-    /// control deregistered the node. Follow the call with [`shutdown`](Self::shutdown) whatever
+    /// running, and control is not asked to expire the key. So an error does not confirm that
+    /// control deregistered the node, with one exception: after [`LogoutError::CacheClearFailed`]
+    /// the node is deregistered, but its saved network map is still on disk. Call this again then,
+    /// to remove the map. Follow the last call with [`shutdown`](Self::shutdown) whatever
     /// it returns. It does not tear down the local datapath itself, and it does not delete or
     /// rotate the on-disk node key — re-registering with the same key (a fresh
     /// [`Device::new`]) is the re-login path.
