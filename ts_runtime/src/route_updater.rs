@@ -337,8 +337,10 @@ impl RouteUpdater {
         // reads the cell when it processes the re-broadcast `PeerState`), but both converge on the
         // next queued message and both only ever resolve to a validly-selected exit — the anti-leak
         // coupling never admits a non-exit peer.
-        let exit_node_changed = self.env.exit_node_rx.has_changed().unwrap_or(false);
-        let exit_node_selector = self.env.exit_node_rx.borrow_and_update().clone();
+        let (exit_node_changed, exit_node_selector) = {
+            let selected = self.env.exit_node_rx.borrow_and_update();
+            (selected.has_changed(), selected.clone())
+        };
         let exit_node_id = exit_node_selector
             .as_ref()
             .and_then(|sel| sel.resolve(state.peers.peers().values()));
@@ -1377,6 +1379,81 @@ mod tests {
             reported(),
             None,
             "coalesced clear and re-selection must not resurrect stale ID"
+        );
+    }
+
+    /// Switching away to another selector and back before the updater runs must invalidate the
+    /// cached resolution while the peer is absent, then resolve and retain it again once the peer
+    /// returns.
+    #[tokio::test]
+    async fn coalesced_switch_away_and_back_discards_cached_resolution() {
+        use ts_control::{ExitNodeSelector, StableNodeId};
+
+        let h = Harness::start().await;
+        let selector = ExitNodeSelector::Name("peer1".into());
+        let reported = || crate::control_runner::reported_exit_node_id(&h.env);
+
+        h.exit_node.send_replace(Some(selector.clone()));
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+
+        h.exit_node
+            .send_replace(Some(ExitNodeSelector::Name("peer2".into())));
+        h.exit_node.send_replace(Some(selector));
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(
+            reported(),
+            None,
+            "coalesced switch away and back must not resurrect stale ID"
+        );
+
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(
+            reported(),
+            Some(StableNodeId("n1".into())),
+            "resolves again when the peer returns"
+        );
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(
+            reported(),
+            Some(StableNodeId("n1".into())),
+            "retains the newly resolved ID during subsequent peer loss"
+        );
+    }
+
+    /// A candidate selection that the host refuses never replaced the active selection, so giving
+    /// it up must not bump the watch channel and drop the cached exit-node resolution.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn refused_exit_selection_keeps_cached_resolution() {
+        use ts_control::{ExitNodeSelector, StableNodeId};
+
+        let h = Harness::start().await;
+        let selector = ExitNodeSelector::Name("peer1".into());
+        let reported = || crate::control_runner::reported_exit_node_id(&h.env);
+
+        h.exit_node.send_replace(Some(selector.clone()));
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+
+        let candidate = crate::env::ExitNodeCandidate::new(
+            ExitNodeSelector::Name("peer2".into()),
+            h.exit_node.clone(),
+        );
+        candidate.give_up(Some(selector.clone()));
+        assert_eq!(h.env.exit_node(), Some(selector), "selection never changed");
+
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(
+            reported().map(|id| id.0).as_deref(),
+            Some("n1"),
+            "refused selection lost the ID"
         );
     }
 
