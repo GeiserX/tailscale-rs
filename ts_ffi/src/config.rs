@@ -15,24 +15,28 @@ use crate::{keys::persisted_key_state, util};
 pub struct config<'a> {
     /// The control server URL to use.
     ///
-    /// May be `NULL` to use the default value.
+    /// May be `NULL` or `""` to use the default value. Non-UTF-8 or malformed URLs cause
+    /// [`ts_init`](crate::ts_init) to fail and return `NULL`.
     pub control_server_url: *const c_char,
 
     /// The hostname to use. This will be the device's MagicDNS name, if it's available.
     ///
-    /// May be `NULL` to use the default (the OS-reported hostname).
+    /// May be `NULL` to use the default (the OS-reported hostname). Non-UTF-8 text causes
+    /// [`ts_init`](crate::ts_init) to fail and return `NULL`.
     pub hostname: *const c_char,
 
     /// An array of tags to be requested.
     ///
     /// Use `NULL` as the sentinel for the end of the array.
     ///
-    /// May be `NULL` to indicate that no tags are requested.
+    /// May be `NULL` to indicate that no tags are requested. Every non-`NULL` entry must be valid
+    /// UTF-8; otherwise [`ts_init`](crate::ts_init) fails and returns `NULL`.
     pub tags: *const *const c_char,
 
     /// The client name to report to the control server. This is reported as `Hostinfo.App`.
     ///
-    /// May be `NULL` to use the default (`ts_ffi`).
+    /// May be `NULL` to use the default (`ts_ffi`). Non-UTF-8 text causes
+    /// [`ts_init`](crate::ts_init) to fail and return `NULL`.
     pub client_name: *const c_char,
 
     /// The key state to use.
@@ -47,15 +51,18 @@ pub struct config<'a> {
 
     /// Exit-node selector string (`--exit-node`): a tailnet IP or MagicDNS name.
     ///
-    /// May be `NULL` (the default) for no exit node. Parsing is infallible: a non-IP string is
-    /// treated as a MagicDNS name.
+    /// May be `NULL` (the default) for no exit node. Non-UTF-8 text causes
+    /// [`ts_init`](crate::ts_init) to fail and return `NULL`. Parsing valid UTF-8 is infallible: a
+    /// non-IP string is treated as a MagicDNS name.
     pub exit_node: *const c_char,
 
     /// Subnet routes to advertise (`--advertise-routes`), as a `NULL`-terminated array of CIDR
     /// strings (e.g. `"10.0.0.0/24"`).
     ///
-    /// May be `NULL` for no advertised routes. IPv4 and IPv6 prefixes are advertised. A prefix that
-    /// is never forwarded, such as link-local, is dropped with a warning.
+    /// May be `NULL` for no advertised routes. Every non-`NULL` entry must be valid UTF-8 and a
+    /// valid CIDR prefix; otherwise [`ts_init`](crate::ts_init) fails and returns `NULL`. IPv4 and
+    /// IPv6 prefixes are advertised. A valid prefix that is never forwarded, such as link-local,
+    /// is dropped with a warning.
     pub advertise_routes: *const *const c_char,
 
     /// Whether to advertise this node as an exit node (`--advertise-exit-node`).
@@ -105,58 +112,83 @@ pub struct config<'a> {
 impl config<'_> {
     /// Convert this config into a [`tailscale::Config`].
     ///
+    /// Returns an error (and logs it once) if any non-null string field (`control_server_url`,
+    /// `hostname`, `client_name`, `exit_node`, or any element of `tags` or `advertise_routes`) is
+    /// not valid UTF-8, if `control_server_url` is non-empty and malformed, or if an
+    /// `advertise_routes` entry is not a valid CIDR prefix. `NULL` fields (and `""` for
+    /// `control_server_url`) use their defaults.
+    ///
     /// # Safety
     ///
-    /// All string fields (including elements of `tags`, if any) must be either null or
-    /// NUL-terminated and valid for reads up to the nul-terminator.
+    /// All string fields (including elements of `tags` and `advertise_routes`, if any) must be
+    /// either null or NUL-terminated and valid for reads up to the nul-terminator.
     ///
-    /// The `tags` field must be either null or a pointer to a contiguous array of valid,
-    /// aligned, NUL-terminated strings, fully contained in a single
+    /// The `tags` and `advertise_routes` fields must be either null or pointers to contiguous
+    /// arrays of valid, aligned, NUL-terminated strings, fully contained in a single
     /// [allocation](https://doc.rust-lang.org/std/ptr/index.html#allocation). A null
-    /// pointer must be used to terminate the array.
-    pub unsafe fn to_ts_config(&self) -> tailscale::Config {
+    /// pointer must be used to terminate each array.
+    pub unsafe fn to_ts_config(&self) -> Result<tailscale::Config, &'static str> {
         let mut cfg = tailscale::Config::default();
 
         // SAFETY: validity ensured by preconditions
-        let ctrl_url = unsafe { util::str(self.control_server_url) }.and_then(|u| u.parse().ok());
-
-        if let Some(u) = ctrl_url {
-            cfg.control_server_url = u;
+        match unsafe { util::opt_str(self.control_server_url) } {
+            Ok(None | Some("")) => {}
+            Ok(Some(u)) => match u.parse() {
+                Ok(url) => cfg.control_server_url = url,
+                Err(e) => {
+                    tracing::error!(err = %e, "ts_config: invalid control_server_url");
+                    return Err("invalid control_server_url");
+                }
+            },
+            Err(e) => {
+                tracing::error!(err = %e, "ts_config: control_server_url is not valid UTF-8");
+                return Err("control_server_url is not valid UTF-8");
+            }
         }
 
         // SAFETY: validity ensured by preconditions
-        if let Some(hostname) = unsafe { util::str(self.hostname) } {
-            cfg.requested_hostname = Some(hostname.to_string());
+        match unsafe { util::opt_str(self.hostname) } {
+            Ok(None) => {}
+            Ok(Some(hostname)) => cfg.requested_hostname = Some(hostname.to_owned()),
+            Err(e) => {
+                tracing::error!(err = %e, "ts_config: hostname is not valid UTF-8");
+                return Err("hostname is not valid UTF-8");
+            }
         }
 
         // SAFETY: validity ensured by preconditions
-        cfg.client_name = Some(
-            unsafe { util::str(self.client_name) }
-                .unwrap_or("ts_ffi")
-                .to_owned(),
-        );
+        cfg.client_name = match unsafe { util::opt_str(self.client_name) } {
+            Ok(name) => Some(name.unwrap_or("ts_ffi").to_owned()),
+            Err(e) => {
+                tracing::error!(err = %e, "ts_config: client_name is not valid UTF-8");
+                return Err("client_name is not valid UTF-8");
+            }
+        };
 
         if let Some(key_state) = &self.key_state {
             cfg.key_state = (&**key_state).into();
         }
 
         // SAFETY: by preconditions and function termination on null tag
-        cfg.requested_tags = unsafe {
+        let mut requested_tags = Vec::new();
+        for res in unsafe {
             load_sentinel_array(self.tags, |&tag| {
                 if tag.is_null() {
                     return None;
-                };
-
-                match util::str(tag) {
-                    Some(tag_str) => Some(Some(tag_str.to_owned())),
-                    None => {
-                        tracing::error!("skipping invalid requested tag");
-                        Some(None)
-                    }
                 }
+                Some([util::opt_str(tag)])
             })
+        } {
+            match res {
+                Ok(Some(tag_str)) => requested_tags.push(tag_str.to_owned()),
+                Ok(None) => unreachable!("null tag terminates the sentinel array"),
+                Err(e) => {
+                    tracing::error!(err = %e, "ts_config: requested tag is not valid UTF-8");
+                    return Err("requested tag is not valid UTF-8");
+                }
+            }
         }
-        .collect();
+        cfg.requested_tags = requested_tags;
 
         cfg.accept_routes = self.accept_routes;
         cfg.advertise_exit_node = self.advertise_exit_node;
@@ -166,27 +198,45 @@ impl config<'_> {
         cfg.peerapi_port = (self.peerapi_port != 0).then_some(self.peerapi_port);
 
         // SAFETY: validity ensured by preconditions
-        cfg.exit_node = unsafe { util::str(self.exit_node) }
-            // `ExitNodeSelector::from_str` is infallible.
-            .and_then(|s| s.parse().ok());
+        cfg.exit_node = match unsafe { util::opt_str(self.exit_node) } {
+            Ok(None) => None,
+            Ok(Some(s)) => {
+                // `ExitNodeSelector::from_str` is infallible.
+                let Ok(sel) = s.parse();
+                Some(sel)
+            }
+            Err(e) => {
+                tracing::error!(err = %e, "ts_config: exit_node is not valid UTF-8");
+                return Err("exit_node is not valid UTF-8");
+            }
+        };
 
         // SAFETY: by preconditions and termination on the null sentinel.
-        cfg.advertise_routes = unsafe {
+        let mut advertise_routes = Vec::new();
+        for res in unsafe {
             load_sentinel_array(self.advertise_routes, |&route| {
                 if route.is_null() {
                     return None;
                 }
-
-                match util::str(route).and_then(|s| s.parse().ok()) {
-                    Some(net) => Some(Some(net)),
-                    None => {
-                        tracing::error!("skipping invalid advertised route");
-                        Some(None)
-                    }
-                }
+                Some([util::opt_str(route)])
             })
+        } {
+            match res {
+                Ok(Some(route_str)) => match route_str.parse() {
+                    Ok(net) => advertise_routes.push(net),
+                    Err(e) => {
+                        tracing::error!(err = %e, "ts_config: invalid advertised route");
+                        return Err("invalid advertised route");
+                    }
+                },
+                Ok(None) => unreachable!("null route terminates the sentinel array"),
+                Err(e) => {
+                    tracing::error!(err = %e, "ts_config: advertised route is not valid UTF-8");
+                    return Err("advertised route is not valid UTF-8");
+                }
+            }
         }
-        .collect();
+        cfg.advertise_routes = advertise_routes;
 
         // SAFETY: validity ensured by preconditions
         cfg.forward_tcp_ports =
@@ -195,7 +245,7 @@ impl config<'_> {
         cfg.forward_udp_ports =
             unsafe { load_ports(self.forward_udp_ports, self.forward_udp_ports_len) };
 
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -304,13 +354,13 @@ mod test {
             ..Default::default()
         };
 
-        let cfg = unsafe { config.to_ts_config() };
+        let cfg = unsafe { config.to_ts_config() }.expect("valid config");
         assert_eq!(cfg.requested_tags, vec!["foo", "bar"]);
     }
 
     #[test]
     fn forwarding_defaults() {
-        let cfg = unsafe { config::default().to_ts_config() };
+        let cfg = unsafe { config::default().to_ts_config() }.expect("valid default config");
         assert!(!cfg.accept_routes);
         assert!(!cfg.advertise_exit_node);
         assert!(!cfg.forward_all_ports);
@@ -329,7 +379,11 @@ mod test {
             ..Default::default()
         };
         // SAFETY: every pointer is null.
-        assert!(unsafe { config.to_ts_config() }.auto_update_check);
+        assert!(
+            unsafe { config.to_ts_config() }
+                .expect("valid config")
+                .auto_update_check
+        );
     }
 
     /// A zeroed struct has no PeerAPI.
@@ -341,7 +395,12 @@ mod test {
                 ..Default::default()
             };
             // SAFETY: every pointer is null.
-            assert_eq!(unsafe { config.to_ts_config() }.peerapi_port, expected);
+            assert_eq!(
+                unsafe { config.to_ts_config() }
+                    .expect("valid config")
+                    .peerapi_port,
+                expected
+            );
         }
     }
 
@@ -367,7 +426,7 @@ mod test {
             ..Default::default()
         };
 
-        let cfg = unsafe { config.to_ts_config() };
+        let cfg = unsafe { config.to_ts_config() }.expect("valid config");
         assert!(cfg.accept_routes);
         assert!(cfg.advertise_exit_node);
         assert!(cfg.forward_all_ports);
@@ -385,5 +444,139 @@ mod test {
         );
         assert_eq!(cfg.forward_tcp_ports, vec![80, 443]);
         assert_eq!(cfg.forward_udp_ports, vec![53]);
+    }
+
+    #[test]
+    fn rejects_invalid_control_url_and_non_utf8_fields() {
+        let bad_url = CString::new("not a url").unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_utf8: [c_char; 2] = [-1i8 as c_char, 0];
+
+        // Malformed control URL must fail, not fall back to default.
+        let cfg = config {
+            control_server_url: bad_url.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_url` is NUL-terminated.
+        assert!(unsafe { cfg.to_ts_config() }.is_err());
+
+        // Empty control URL uses the default (matching Go tsnet and ts_server_new).
+        let cfg = config {
+            control_server_url: empty.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `empty` is NUL-terminated.
+        let empty_url_cfg =
+            unsafe { cfg.to_ts_config() }.expect("empty control_server_url uses default");
+        assert_eq!(
+            empty_url_cfg.control_server_url,
+            tailscale::Config::default().control_server_url
+        );
+
+        // Non-UTF-8 tag and bad/non-UTF-8 advertise_routes entries must fail.
+        let good_tag = CString::new("tag:ok").unwrap();
+        let bad_tags = [good_tag.as_ptr(), bad_utf8.as_ptr(), null()];
+        let bad_tag_cfg = config {
+            tags: bad_tags.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_tags` is NULL-terminated with NUL-terminated entries.
+        assert!(unsafe { bad_tag_cfg.to_ts_config() }.is_err());
+
+        let bad_cidr = CString::new("not-a-cidr").unwrap();
+        let bad_cidr_routes = [bad_cidr.as_ptr(), null()];
+        let bad_cidr_cfg = config {
+            advertise_routes: bad_cidr_routes.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_cidr_routes` is NULL-terminated with NUL-terminated entries.
+        assert!(unsafe { bad_cidr_cfg.to_ts_config() }.is_err());
+
+        let bad_utf8_routes = [bad_utf8.as_ptr(), null()];
+        let bad_utf8_routes_cfg = config {
+            advertise_routes: bad_utf8_routes.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_utf8_routes` is NULL-terminated with NUL-terminated entries.
+        assert!(unsafe { bad_utf8_routes_cfg.to_ts_config() }.is_err());
+
+        // Non-UTF-8 control URL, exit_node, hostname, client_name must fail.
+        for cfg in [
+            config {
+                control_server_url: bad_utf8.as_ptr(),
+                ..Default::default()
+            },
+            config {
+                exit_node: bad_utf8.as_ptr(),
+                ..Default::default()
+            },
+            config {
+                hostname: bad_utf8.as_ptr(),
+                ..Default::default()
+            },
+            config {
+                client_name: bad_utf8.as_ptr(),
+                ..Default::default()
+            },
+        ] {
+            // SAFETY: `bad_utf8` is NUL-terminated.
+            assert!(unsafe { cfg.to_ts_config() }.is_err());
+        }
+
+        // NULL fields still produce defaults.
+        // SAFETY: all pointers are null.
+        let default_cfg = unsafe { config::default().to_ts_config() }.expect("nulls use defaults");
+        assert_eq!(
+            default_cfg.control_server_url,
+            tailscale::Config::default().control_server_url
+        );
+        assert!(default_cfg.exit_node.is_none());
+    }
+
+    #[test]
+    fn ts_init_rejects_bad_config_and_non_utf8_auth_token_without_connecting() {
+        let bad_url = CString::new("not a url").unwrap();
+        let bad_utf8: [c_char; 2] = [-1i8 as c_char, 0];
+
+        let bad_url_cfg = config {
+            control_server_url: bad_url.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_url` is NUL-terminated and `auth_token` is null.
+        assert!(unsafe { crate::ts_init(Some(&bad_url_cfg), null()) }.is_none());
+
+        let bad_exit_cfg = config {
+            exit_node: bad_utf8.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `bad_utf8` is NUL-terminated and `auth_token` is null.
+        assert!(unsafe { crate::ts_init(Some(&bad_exit_cfg), null()) }.is_none());
+
+        // Non-UTF-8 auth_token must fail before starting a device.
+        // SAFETY: `bad_utf8` is NUL-terminated.
+        assert!(unsafe { crate::ts_init(None, bad_utf8.as_ptr()) }.is_none());
+
+        let dir =
+            std::env::temp_dir().join(format!("ts_ffi_bad_auth_token_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("keys.json");
+        let c_key_path = CString::new(key_path.to_str().unwrap()).unwrap();
+        let mut ks = persisted_key_state::default();
+        // SAFETY: `c_key_path` is a valid NUL-terminated C string.
+        assert_eq!(
+            unsafe { crate::keys::ts_load_key_file(c_key_path.as_ptr(), true, &mut ks) },
+            0
+        );
+        // SAFETY: both strings are NUL-terminated.
+        let dev = unsafe { crate::ts_init_from_key_file(c_key_path.as_ptr(), bad_utf8.as_ptr()) };
+        let was_none = dev.is_none();
+        if let Some(dev) = dev {
+            crate::ts_deinit(dev);
+        }
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(
+            was_none,
+            "ts_init_from_key_file must reject non-UTF-8 auth_token even when key file exists"
+        );
     }
 }

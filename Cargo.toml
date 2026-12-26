@@ -120,6 +120,7 @@ reqwest = "0.13"
 # without materializing a plain `String` at the engine boundary. Ring-clean: pulls only `zeroize`
 # (already pervasive in this tree), NO aws-lc/openssl/ring — safe for the ring-only invariant.
 secrecy = "0.10"
+same-file = "1.0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"

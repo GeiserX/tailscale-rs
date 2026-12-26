@@ -58,7 +58,7 @@
 //!
 //! ## Note on the cert-pinning constant-time compare
 //!
-//! `ts_tls_util/src/pinned.rs:99` performs the SHA-256 cert-pin compare with
+//! `PinnedCertVerifier::pin_matches` in `ts_tls_util/src/pinned.rs` performs the SHA-256 cert-pin compare with
 //! `subtle::ConstantTimeEq` (`a.ct_eq(&b)`). That `subtle` compare deserves its own dudect bench,
 //! but `subtle` is only a *transitive* dependency of `ts_tunnel` (pulled in under
 //! `chacha20poly1305`/`aes-gcm`) and is not directly nameable here without adding it to

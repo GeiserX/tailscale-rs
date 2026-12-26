@@ -9,7 +9,7 @@
 //! Mirrors `tailcfg`'s `ServiceName`, `VIPService`, `ProtoPortRange`, `ServiceIPMappings`,
 //! `ServiceDetails`, `ServiceAction` and `ServiceActionType`.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 use core::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ pub const SERVICE_NAME_PREFIX: &str = "svc:";
 /// `svc:`-prefix + DNS-label shape is performed by the consumer (see the domain layer), not here —
 /// this is a transparent wire newtype.
 #[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
-pub struct ServiceName<'a>(#[serde(borrow)] pub &'a str);
+pub struct ServiceName<'a>(#[serde(borrow)] pub Cow<'a, str>);
 
 /// A protocol + inclusive port range (`tailcfg.ProtoPortRange`). `proto == 0` means "all protocols"
 /// in Go (`int(0)`); otherwise it is an IP protocol number (6 = TCP, 17 = UDP). A `first..=last`
@@ -183,7 +183,7 @@ impl Serialize for ProtoPortRange {
 
 impl<'de> Deserialize<'de> for ProtoPortRange {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = <&str>::deserialize(deserializer)?;
+        let s = crate::util::text(deserializer)?;
         s.parse().map_err(serde::de::Error::custom)
     }
 }
@@ -206,28 +206,30 @@ fn serialize_ports_go<S: serde::Serializer>(
 fn deserialize_ports_go<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ProtoPortRange>, D::Error> {
-    Ok(Option::<Vec<ProtoPortRange>>::deserialize(deserializer)?.unwrap_or_default())
+    crate::util::without_nulls(deserializer)
 }
 
 /// A Tailscale VIP service definition as fetched from control (`tailcfg.VIPService`).
 ///
 /// This is the *definition* of a service (name, advertised port ranges, active flag); the
 /// host-assigned VIP IPs come separately via [`ServiceIpMappings`].
+#[serde_with::apply(
+    ServiceName<'a> => #[serde(borrow, deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", default)]
 pub struct VipService<'a> {
     /// The `svc:`-prefixed service name.
-    #[serde(borrow)]
     pub name: ServiceName<'a>,
     /// The protocol/port ranges this service is advertised on.
     #[serde(
-        default,
         serialize_with = "serialize_ports_go",
         deserialize_with = "deserialize_ports_go"
     )]
     pub ports: Vec<ProtoPortRange>,
     /// Whether the service is currently active.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub active: bool,
 }
 
@@ -279,7 +281,23 @@ pub struct C2NVIPServicesResponse {
 /// { "svc:samba": ["100.65.32.1", "fd7a:115c:a1e0::1234"] }
 /// ```
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ServiceIpMappings<'a>(#[serde(borrow)] pub BTreeMap<&'a str, Vec<IpAddr>>);
+pub struct ServiceIpMappings<'a>(
+    #[serde(borrow, deserialize_with = "addrs_by_service")] pub BTreeMap<Cow<'a, str>, Vec<IpAddr>>,
+);
+
+/// Deserialize a Go `map[ServiceName][]netip.Addr`.
+fn addrs_by_service<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Cow<'de, str>, Vec<IpAddr>>, D::Error> {
+    #[derive(Default, Deserialize)]
+    struct Addrs(#[serde(deserialize_with = "crate::util::addrs")] Vec<IpAddr>);
+
+    let map = crate::util::text_map::<D, Addrs>(deserializer)?;
+    Ok(map
+        .into_iter()
+        .map(|(name, addrs)| (name, addrs.0))
+        .collect())
+}
 
 impl<'a> ServiceIpMappings<'a> {
     /// All VIP IPs assigned to `service` (matched verbatim incl. the `svc:` prefix), or an empty
@@ -318,43 +336,50 @@ pub const NODE_ATTR_PREFIX_SERVICES: &str = "services/";
 /// build has never heard of, and Go's rule is that *clients should ignore actions with types they
 /// do not recognize* — not that the netmap is malformed. Any slug therefore decodes; ask
 /// [`ServiceActionType::is_known`] whether this build recognizes it.
-#[derive(
-    Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
-)]
-pub struct ServiceActionType<'a>(#[serde(borrow)] pub &'a str);
+#[derive(Default, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+pub struct ServiceActionType<'a>(#[serde(borrow)] pub Cow<'a, str>);
 
 /// `tailcfg.ServiceActionTypeAWSS3`: the port is an AWS S3-compatible endpoint, so an AWS
 /// configuration may be pointed at it and S3 clients used.
-pub const SERVICE_ACTION_TYPE_AWS_S3: ServiceActionType<'static> = ServiceActionType("aws-s3");
+pub const SERVICE_ACTION_TYPE_AWS_S3: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("aws-s3"));
 /// `tailcfg.ServiceActionTypeCockroachDB`: the port is a CockroachDB server.
 pub const SERVICE_ACTION_TYPE_COCKROACH_DB: ServiceActionType<'static> =
-    ServiceActionType("cockroach");
+    ServiceActionType(Cow::Borrowed("cockroach"));
 /// `tailcfg.ServiceActionTypeElasticSearch`: the port is an Elasticsearch server.
 pub const SERVICE_ACTION_TYPE_ELASTIC_SEARCH: ServiceActionType<'static> =
-    ServiceActionType("elasticsearch");
+    ServiceActionType(Cow::Borrowed("elasticsearch"));
 /// `tailcfg.ServiceActionTypeHTTP`: the port is an HTTP server.
-pub const SERVICE_ACTION_TYPE_HTTP: ServiceActionType<'static> = ServiceActionType("http");
+pub const SERVICE_ACTION_TYPE_HTTP: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("http"));
 /// `tailcfg.ServiceActionTypeKubernetes`: the port is a Kubernetes API server, so a Kubernetes
 /// context may be pointed at the service and Kubernetes clients used.
 pub const SERVICE_ACTION_TYPE_KUBERNETES: ServiceActionType<'static> =
-    ServiceActionType("kubernetes");
+    ServiceActionType(Cow::Borrowed("kubernetes"));
 /// `tailcfg.ServiceActionTypeMongoDB`: the port is a MongoDB server.
-pub const SERVICE_ACTION_TYPE_MONGO_DB: ServiceActionType<'static> = ServiceActionType("mongodb");
+pub const SERVICE_ACTION_TYPE_MONGO_DB: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("mongodb"));
 /// `tailcfg.ServiceActionTypeMSSQL`: the port is a Microsoft SQL Server.
-pub const SERVICE_ACTION_TYPE_MSSQL: ServiceActionType<'static> = ServiceActionType("mssql");
+pub const SERVICE_ACTION_TYPE_MSSQL: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("mssql"));
 /// `tailcfg.ServiceActionTypeMySQL`: the port is a MySQL server.
-pub const SERVICE_ACTION_TYPE_MYSQL: ServiceActionType<'static> = ServiceActionType("mysql");
+pub const SERVICE_ACTION_TYPE_MYSQL: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("mysql"));
 /// `tailcfg.ServiceActionTypePostgreSQL`: the port is a PostgreSQL server.
 pub const SERVICE_ACTION_TYPE_POSTGRESQL: ServiceActionType<'static> =
-    ServiceActionType("postgresql");
+    ServiceActionType(Cow::Borrowed("postgresql"));
 /// `tailcfg.ServiceActionTypeRDP`: the port is an RDP server.
-pub const SERVICE_ACTION_TYPE_RDP: ServiceActionType<'static> = ServiceActionType("rdp");
+pub const SERVICE_ACTION_TYPE_RDP: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("rdp"));
 /// `tailcfg.ServiceActionTypeVNC`: the port is a VNC server.
-pub const SERVICE_ACTION_TYPE_VNC: ServiceActionType<'static> = ServiceActionType("vnc");
+pub const SERVICE_ACTION_TYPE_VNC: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("vnc"));
 /// `tailcfg.ServiceActionTypeSSH`: the port is an SSH server.
-pub const SERVICE_ACTION_TYPE_SSH: ServiceActionType<'static> = ServiceActionType("ssh");
+pub const SERVICE_ACTION_TYPE_SSH: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("ssh"));
 /// `tailcfg.ServiceActionTypeTCP`: the port is a generic TCP server.
-pub const SERVICE_ACTION_TYPE_TCP: ServiceActionType<'static> = ServiceActionType("tcp");
+pub const SERVICE_ACTION_TYPE_TCP: ServiceActionType<'static> =
+    ServiceActionType(Cow::Borrowed("tcp"));
 
 /// Every [`ServiceActionType`] this build recognizes, in the order Go's
 /// `ServiceActionType.Valid()` switch lists them. Backs [`ServiceActionType::is_known`] and is
@@ -402,23 +427,29 @@ pub const SERVICE_ACTION_ATTRIBUTE_SKIP_USERNAME: &str = "tailscale.com/cap/skip
 /// Decode-only: this fork *consumes* what control publishes about services it can reach and never
 /// advertises actions of its own, so there is no `Serialize` impl to emit a shape upstream would
 /// have to accept.
+#[serde_with::apply(
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
 #[derive(Default, Debug, Clone, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", default)]
 pub struct ServiceAction<'a> {
     /// The action's type slug (`Type` on the wire). Renamed because `type` is a Rust keyword.
     /// May be a slug this build does not know — see [`ServiceActionType`].
-    #[serde(rename = "Type", borrow, default)]
+    #[serde(
+        rename = "Type",
+        borrow,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub action_type: ServiceActionType<'a>,
     /// The target TCP port. Control guarantees it matches one of the concrete (non-range) TCP
     /// ports in the enclosing [`ServiceDetails::ports`]; nothing here re-checks that, because a
     /// mismatch is control's bug and dropping the action would lose information the consumer may
     /// want to log.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::util::null_to_default")]
     pub port: u16,
     /// An optional human-readable label, shown when a client offers several actions to pick from.
     /// Empty means "infer one from [`ServiceAction::action_type`]".
-    #[serde(borrow, default)]
-    pub display_name: &'a str,
+    pub display_name: Cow<'a, str>,
     /// Optional extra metadata, keyed by attribute name (the
     /// `SERVICE_ACTION_ATTRIBUTE_*` constants). Which attributes apply depends on
     /// [`ServiceAction::action_type`].
@@ -426,8 +457,18 @@ pub struct ServiceAction<'a> {
     /// Values stay as raw JSON (Go's `tailcfg.RawMessage`) because each attribute has its own
     /// schema — a string for a URL, a boolean for skip-username — and an unrecognized attribute
     /// must be ignorable rather than fatal.
-    #[serde(borrow, default)]
-    pub attributes: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
+    #[serde(borrow, deserialize_with = "raw_by_text")]
+    pub attributes: BTreeMap<Cow<'a, str>, &'a serde_json::value::RawValue>,
+}
+
+/// Deserialize a Go map of text to values kept as sent.
+fn raw_by_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Cow<'de, str>, &'de serde_json::value::RawValue>, D::Error> {
+    type Raw<'a> = BTreeMap<ts_packetfilter_serde::CowStr<'a>, &'a serde_json::value::RawValue>;
+
+    let map = Option::<Raw<'de>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(map.into_iter().map(|(key, value)| (key.0, value)).collect())
 }
 
 /// A VIP service that is *visible* to this node, as published by control under a
@@ -439,26 +480,28 @@ pub struct ServiceAction<'a> {
 /// available on those ports.
 ///
 /// Decode-only, for the same reason as [`ServiceAction`].
+#[serde_with::apply(
+    ServiceName<'a> => #[serde(borrow, deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+)]
 #[derive(Default, Debug, Clone, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", default)]
 pub struct ServiceDetails<'a> {
     /// The `svc:`-prefixed service name. This, not the capability-map key, is the canonical name.
-    #[serde(borrow)]
     pub name: ServiceName<'a>,
     /// An optional human-readable label. Empty means clients fall back to
     /// [`ServiceDetails::name`].
-    #[serde(borrow, default)]
-    pub display_name: &'a str,
+    pub display_name: Cow<'a, str>,
     /// The IPv4 and IPv6 addresses assigned to this service — the addresses a client dials.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::util::addrs")]
     pub addrs: Vec<IpAddr>,
     /// The protocol/port combinations the service accepts.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::util::without_nulls")]
     pub ports: Vec<ProtoPortRange>,
     /// How a client may interact with the service. Several actions may name the same port, and not
     /// every port needs one; when this is empty a client may infer default interactions from
     /// [`ServiceDetails::ports`].
-    #[serde(borrow, default)]
+    #[serde(borrow, deserialize_with = "crate::util::without_nulls")]
     pub actions: Vec<ServiceAction<'a>>,
 }
 
@@ -509,7 +552,7 @@ mod tests {
             "Active": true
         }"#;
         let svc: VipService = serde_json::from_str(wire).unwrap();
-        assert_eq!(svc.name, ServiceName("svc:samba"));
+        assert_eq!(svc.name, ServiceName("svc:samba".into()));
         assert_eq!(svc.ports.len(), 1);
         assert_eq!(svc.ports[0].proto, 6);
         assert_eq!(svc.ports[0].first, 445);
@@ -569,7 +612,7 @@ mod tests {
     #[test]
     fn vip_service_round_trips_serialize() {
         let svc = VipService {
-            name: ServiceName("svc:web"),
+            name: ServiceName("svc:web".into()),
             ports: alloc::vec![ProtoPortRange {
                 proto: 0,
                 first: 0,
@@ -676,7 +719,7 @@ mod tests {
         }"#;
         let details: ServiceDetails = serde_json::from_str(wire).unwrap();
 
-        assert_eq!(details.name, ServiceName("svc:postgres"));
+        assert_eq!(details.name, ServiceName("svc:postgres".into()));
         assert_eq!(details.display_name, "Analytics DB");
         assert_eq!(
             details.addrs,
@@ -742,7 +785,10 @@ mod tests {
 
         // Both actions decoded; the unrecognized one is present but flagged.
         assert_eq!(details.actions.len(), 2);
-        assert_eq!(details.actions[0].action_type, ServiceActionType("ftp"));
+        assert_eq!(
+            details.actions[0].action_type,
+            ServiceActionType("ftp".into())
+        );
         assert!(!details.actions[0].action_type.is_known());
         assert_eq!(details.actions[0].display_name, "Some future thing");
         assert!(details.actions[1].action_type.is_known());
@@ -762,7 +808,7 @@ mod tests {
     /// Mirrors Go's `TestServiceActionTypeValid`, including its two negative cases.
     #[test]
     fn service_action_type_known_set_matches_go() {
-        let known: Vec<&str> = SERVICE_ACTION_TYPES.iter().map(|t| t.0).collect();
+        let known: Vec<&str> = SERVICE_ACTION_TYPES.iter().map(|t| &*t.0).collect();
         assert_eq!(
             known,
             alloc::vec![
@@ -784,11 +830,11 @@ mod tests {
         for t in SERVICE_ACTION_TYPES {
             assert!(t.is_known(), "{t:?}");
         }
-        assert!(!ServiceActionType("ftp").is_known());
-        assert!(!ServiceActionType("").is_known());
+        assert!(!ServiceActionType("ftp".into()).is_known());
+        assert!(!ServiceActionType("".into()).is_known());
         // Slugs are exact: no case folding, no URL prefix.
-        assert!(!ServiceActionType("SSH").is_known());
-        assert!(!ServiceActionType("tailscale.com/cap/ssh").is_known());
+        assert!(!ServiceActionType("SSH".into()).is_known());
+        assert!(!ServiceActionType("tailscale.com/cap/ssh".into()).is_known());
     }
 
     /// A service with no actions at all is the pre-actions shape a current control plane still
@@ -797,7 +843,7 @@ mod tests {
     fn service_details_without_actions_parses() {
         let details: ServiceDetails =
             serde_json::from_str(r#"{"Name":"svc:samba","Addrs":["100.65.32.1"]}"#).unwrap();
-        assert_eq!(details.name, ServiceName("svc:samba"));
+        assert_eq!(details.name, ServiceName("svc:samba".into()));
         assert!(details.actions.is_empty());
         assert!(details.ports.is_empty());
         assert_eq!(details.display_name, "");

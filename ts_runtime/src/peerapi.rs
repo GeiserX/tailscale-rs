@@ -20,8 +20,10 @@
 //! The listener binds `0.0.0.0:port` on the netstack, never a host socket. The netstack takes that
 //! for every address of the node, so its tailnet IPv6 address answers too, although only IPv4 is
 //! advertised. The packet filter and the gates below apply to both families. This holds
-//! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server drops the
-//! flow (fail-closed, [`MAX_INFLIGHT`]); a slow request is timed out ([`REQUEST_TIMEOUT`]).
+//! in netstack mode and in TUN mode ([`Server`]). Requests are size-capped; a saturated server or
+//! node drops the flow (fail-closed, [`MAX_INFLIGHT`] / [`MAX_INFLIGHT_PER_NODE`]); header reads
+//! time out after [`HEADER_TIMEOUT`], Taildrop uploads time out when idle for [`IDLE_TIMEOUT`],
+//! and other requests time out after [`REQUEST_TIMEOUT`].
 //!
 //! ## Taildrop access gate (fail-closed)
 //!
@@ -43,6 +45,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -59,7 +62,7 @@ use netstack::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    sync::{Semaphore, watch},
+    sync::watch,
     task::JoinSet,
     time::timeout,
 };
@@ -71,7 +74,7 @@ use crate::{
     magic_dns::DnsView,
     overlay_dialer::OverlayDialer,
     packetfilter::{CapGrants, LiveFilterRx},
-    peerapi_doh::{find_header_end, write_status},
+    peerapi_doh::{find_header_end, write_status_with_headers},
     taildrop::{TaildropError, TaildropStore},
 };
 
@@ -90,15 +93,111 @@ pub(crate) const FILE_SHARING_SEND_PEER_CAP: &str = "https://tailscale.com/cap/f
 /// `ipn/ipnlocal/peerapi.go:634-636`).
 pub(crate) const INGRESS_PEER_CAP: &str = crate::status::PEER_CAPABILITY_INGRESS;
 
-/// Max concurrent in-flight peerAPI requests served at once. Bounds per-flow spawn fan-out so a
-/// flood can't grow tasks without limit; saturated => drop the flow (fail-closed). Mirrors the
-/// `fallback_tcp` / forwarder cap (and the old DoH-only server's cap).
-const MAX_INFLIGHT: usize = 512;
+/// Max concurrent in-flight peerAPI requests served at once across all nodes.
+///
+/// Memory per in-flight connection:
+/// - Netstack TCP socket buffers: `tcp_buffer_size` in each direction (default 256 KiB RX +
+///   256 KiB TX = 512 KiB per socket in `ts_netstack_smoltcp_core/src/config.rs:94`).
+/// - Header read buffer: up to [`MAX_HEADERS`] (16 KiB) + 1 KiB read scratch.
+/// - Async task frame: ~4–5 KiB (Taildrop's 64 KiB copy buffer is heap-allocated only while a
+///   body is being copied, not embedded in the future).
+/// - Active handler state: DoH up to 8 KiB (`peerapi_doh::MAX_REQUEST`); Taildrop PUT up to
+///   64 KiB copy buffer + 16 KiB chunk-framing/trailer scratch (~80 KiB).
+///
+/// With the default 256 KiB socket buffers, 1024 concurrent connections hold ~532 MiB in socket
+/// and header buffers (~616 MiB worst case if every connection is an active Taildrop upload),
+/// while 4 nodes can each hold their full [`MAX_INFLIGHT_PER_NODE`] quota. Small devices should
+/// lower `ts_netstack_smoltcp_core::Config::tcp_buffer_size` to reduce per-socket memory.
+/// Saturated => drop the flow (fail-closed).
+const MAX_INFLIGHT: usize = 1024;
 
-/// How long one peerAPI connection may take to be fully serviced before we give up (fail-closed: a
-/// slow-loris peer can't pin a server task indefinitely). A Taildrop body can be large, so this is
-/// generous relative to the small DoH request.
+/// Max concurrent in-flight peerAPI requests allowed from a single node (keyed by
+/// [`ts_control::StableNodeId`], across all of its addresses).
+///
+/// Matches Go's DNS manager concurrency cap (`net/dns/manager.go:60,663`, `maxActiveQueries = 256`)
+/// so an exit node does not refuse honest DNS clients, while preventing one node from exhausting
+/// [`MAX_INFLIGHT`]. Connections from unknown source addresses are closed immediately on accept
+/// (matching Go `ipn/ipnlocal/peerapi.go:220-226`) and consume no slot.
+const MAX_INFLIGHT_PER_NODE: usize = 256;
+
+/// How long a newly accepted peerAPI connection may take to deliver its HTTP request headers
+/// (up to `\r\n\r\n`) before it is closed and its request slot released.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long an in-progress Taildrop upload may remain idle (waiting for body bytes to arrive) or
+/// stalled writing its reply before it is closed and its request slot released. Active uploads
+/// that keep making progress (or pause for less than 5 minutes, e.g. a slow piped producer) are
+/// not cut off by a total duration cap.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long a non-upload peerAPI request may take before we give up, and the retention window for
+/// `peerapi_only_sources`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Global and per-node concurrency limiter for in-flight peerAPI connections.
+///
+/// Keyed by [`ts_control::StableNodeId`]: all addresses belonging to one node share a single
+/// bucket. Each accepted connection from a known node acquires an [`InflightPermit`] that
+/// releases both the global and per-node counts on drop, so slots are returned on every exit path
+/// (normal completion, timeout, address-move abort, or panic).
+#[derive(Clone)]
+struct InflightSlots {
+    inner: Arc<Mutex<InflightState>>,
+    max_total: usize,
+    max_per_node: usize,
+}
+
+#[derive(Default)]
+struct InflightState {
+    total: usize,
+    per_node: HashMap<ts_control::StableNodeId, usize>,
+}
+
+struct InflightPermit {
+    inner: Arc<Mutex<InflightState>>,
+    node: ts_control::StableNodeId,
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.per_node.get_mut(&self.node) {
+            if *count <= 1 {
+                state.per_node.remove(&self.node);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl InflightSlots {
+    fn new(max_total: usize, max_per_node: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(InflightState::default())),
+            max_total,
+            max_per_node,
+        }
+    }
+
+    fn try_acquire(&self, node: ts_control::StableNodeId) -> Option<InflightPermit> {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.total >= self.max_total {
+            return None;
+        }
+        let node_count = state.per_node.get(&node).copied().unwrap_or(0);
+        if node_count >= self.max_per_node {
+            return None;
+        }
+        state.total += 1;
+        *state.per_node.entry(node.clone()).or_insert(0) += 1;
+        Some(InflightPermit {
+            inner: self.inner.clone(),
+            node,
+        })
+    }
+}
 
 /// Largest header block we will read before the `\r\n\r\n` terminator. The body is read separately
 /// (DoH bounds its own; Taildrop streams the body straight to disk by `Content-Length`). Anything
@@ -216,7 +315,7 @@ async fn serve(
     channel: Channel,
     dialer: OverlayDialer,
     listener: TcpListener,
-    mut view_rx: watch::Receiver<Arc<DnsView>>,
+    view_rx: watch::Receiver<Arc<DnsView>>,
     filter_rx: LiveFilterRx,
     cap_grants_rx: watch::Receiver<CapGrants>,
     forward_exit_egress: bool,
@@ -227,11 +326,47 @@ async fn serve(
     peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
     source_filter_of: watch::Receiver<u64>,
 ) {
+    serve_with_hooks(
+        channel,
+        dialer,
+        listener,
+        view_rx,
+        filter_rx,
+        cap_grants_rx,
+        forward_exit_egress,
+        host_resolver,
+        taildrop,
+        funnel_ingress,
+        app_connector,
+        peerapi_only_sources,
+        source_filter_of,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_hooks(
+    channel: Channel,
+    dialer: OverlayDialer,
+    listener: TcpListener,
+    mut view_rx: watch::Receiver<Arc<DnsView>>,
+    filter_rx: LiveFilterRx,
+    cap_grants_rx: watch::Receiver<CapGrants>,
+    forward_exit_egress: bool,
+    host_resolver: crate::peerapi_doh::PeerDnsResolver,
+    taildrop: Option<Arc<TaildropStore>>,
+    funnel_ingress: FunnelIngressSlot,
+    app_connector: Option<Arc<crate::app_connector::AppConnector>>,
+    peerapi_only_sources: ts_dataplane::PeerApiOnlySources,
+    source_filter_of: watch::Receiver<u64>,
+    on_request_done: Option<Arc<tokio::sync::Notify>>,
+) {
     tracing::debug!(addr = %listener.local_addr(), taildrop = taildrop.is_some(), "peerapi server accepting");
 
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT));
-    // An address stays for two of these, so for longer than a request can take. After a time in which
-    // the program stood still, only one tick is late.
+    let inflight = InflightSlots::new(MAX_INFLIGHT, MAX_INFLIGHT_PER_NODE);
+    // An address stays for two of these, so for longer than a non-upload request can take. After a
+    // time in which the program stood still, only one tick is late.
     let mut forget = tokio::time::interval(REQUEST_TIMEOUT);
     forget.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let sources = peerapi_only_sources.clone();
@@ -261,12 +396,26 @@ async fn serve(
             }
         };
 
-        let Ok(permit) = inflight.clone().try_acquire_owned() else {
+        let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
+        let Some((call, registration)) = callers.enter(stream.remote_addr().ip(), &view_rx) else {
+            // Dropping `stream` closes the flow, and it is about to be aborted.
+            continue;
+        };
+        let Some(owner) = call.owner.clone() else {
+            // Close unknown sources immediately without allocating a slot or reading headers,
+            // matching Go `peerAPIListener.ServeConn` (`ipn/ipnlocal/peerapi.go:220-226`).
+            tracing::debug!(
+                peer = %stream.remote_addr(),
+                "peerapi: closing connection from unknown source"
+            );
+            continue;
+        };
+        let Some(permit) = inflight.try_acquire(owner) else {
             tracing::warn!(
                 peer = %stream.remote_addr(),
-                "peerapi drop: at max in-flight requests ({MAX_INFLIGHT})"
+                "peerapi drop: at max in-flight requests ({MAX_INFLIGHT} total, {MAX_INFLIGHT_PER_NODE} per node)"
             );
-            // Dropping `stream` closes the flow; fail-closed.
+            // Dropping `call` and `stream` releases the registration and closes the flow; fail-closed.
             continue;
         };
 
@@ -279,11 +428,7 @@ async fn serve(
         let funnel_ingress = funnel_ingress.clone();
         let app_connector = app_connector.clone();
         let peerapi_only_sources = peerapi_only_sources.clone();
-        let outside_lock = peerapi_only_sources.contains(stream.remote_addr().ip());
-        let Some((call, registration)) = callers.enter(stream.remote_addr().ip(), &view_rx) else {
-            // Dropping `stream` closes the flow, and it is about to be aborted.
-            continue;
-        };
+        let on_request_done = on_request_done.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let request = route_conn(
@@ -302,8 +447,9 @@ async fn serve(
                 &call,
             );
             let request = Abortable::new(request, registration);
-            if let Err(e) = timeout(REQUEST_TIMEOUT, request).await {
-                tracing::debug!(error = %e, "peerapi: connection timed out");
+            drop(request.await);
+            if let Some(done) = on_request_done {
+                done.notify_one();
             }
         });
     }
@@ -322,11 +468,65 @@ async fn serve(
 #[derive(Clone)]
 struct Callers(Arc<Mutex<Known>>);
 
+/// Per-address ownership generation stored on [`DnsView`].
+///
+/// A `watch` channel coalesces intermediate updates, so comparing only the last view PeerAPI saw
+/// against the newest view would miss an address that moved away from a peer and returned before
+/// PeerAPI woke up. Storing each live address's `(Owner, owned_since)` generation keeps the map
+/// bounded to currently-live addresses while ensuring any move away and back (including through
+/// nobody or merged views) assigns a newer `owned_since` generation and still aborts old requests.
+#[derive(Clone, Default)]
+pub(crate) struct AddressEpochs {
+    owners: Arc<HashMap<IpAddr, (Owner, u64)>>,
+    generation: u64,
+    /// Whether [`record`](Self::record) has populated `owners` for this view. When `true`,
+    /// `Callers` reuses `owners` directly without recomputing the map from `DnsView`.
+    recorded: bool,
+}
+
+impl AddressEpochs {
+    /// Update live per-address ownership generations from the current self node and peer database.
+    pub(crate) fn record(
+        &mut self,
+        self_node: Option<&ts_control::Node>,
+        peers: Option<&crate::peer_tracker::PeerDb>,
+    ) {
+        let now = owners_of(self_node, peers);
+        let next_gen = self.generation.wrapping_add(1);
+        let mut changed = self.owners.keys().any(|ip| !now.contains_key(ip));
+        let mut next = HashMap::with_capacity(now.len());
+        for (ip, new_owner) in now {
+            let owned_since = match self.owners.get(&ip) {
+                Some((was_owner, since)) if !was_owner.lost_to(Some(&new_owner)) => *since,
+                _ => {
+                    changed = true;
+                    next_gen
+                }
+            };
+            next.insert(ip, (new_owner, owned_since));
+        }
+        self.owners = Arc::new(next);
+        self.recorded = true;
+        if changed {
+            self.generation = next_gen;
+        }
+    }
+
+    fn owned_since(&self, ip: IpAddr) -> u64 {
+        self.owners.get(&ip).map_or(0, |(_, since)| *since)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.owners.len()
+    }
+}
+
 struct Known {
     /// The view that `owners` is from. Later ones with the [`same_nodes`] do not replace it.
     view: Arc<DnsView>,
-    /// The [`owners`] in `view`.
-    owners: HashMap<IpAddr, Owner>,
+    /// The [`owners`] in `view`, paired with each address's `owned_since` generation.
+    owners: Arc<HashMap<IpAddr, (Owner, u64)>>,
     /// The addresses that went to another peer, and from which the earlier one can still have a
     /// connection.
     aborting: HashSet<IpAddr>,
@@ -335,7 +535,7 @@ struct Known {
     next_request: u64,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Owner {
     id: ts_control::StableNodeId,
     outside_lock: bool,
@@ -365,8 +565,18 @@ fn own_ips(view: &DnsView) -> impl Iterator<Item = (IpAddr, &ts_control::Node)> 
 
 /// The node of each address: what [`resolve_source_node`] gives for it.
 fn owners(view: &DnsView) -> HashMap<IpAddr, Owner> {
-    let mut owners: HashMap<_, _> = own_ips(view).map(|(ip, me)| (ip, me.into())).collect();
-    if let Some(peers) = view.peers.as_deref() {
+    owners_of(view.self_node.as_ref(), view.peers.as_deref())
+}
+
+fn owners_of(
+    self_node: Option<&ts_control::Node>,
+    peers: Option<&crate::peer_tracker::PeerDb>,
+) -> HashMap<IpAddr, Owner> {
+    let mut owners: HashMap<_, _> = self_node
+        .iter()
+        .flat_map(|me| crate::status::node_ips(me).map(move |ip| (ip.to_canonical(), (*me).into())))
+        .collect();
+    if let Some(peers) = peers {
         let peer_at = crate::src_filter::peers_always_at(peers);
         let ips = peers.peers().values().flat_map(crate::status::node_ips);
         let ips = ips.map(|ip| ip.to_canonical());
@@ -375,20 +585,38 @@ fn owners(view: &DnsView) -> HashMap<IpAddr, Owner> {
     owners
 }
 
+fn owners_with_epochs(view: &DnsView) -> Arc<HashMap<IpAddr, (Owner, u64)>> {
+    if view.address_epochs.recorded {
+        return view.address_epochs.owners.clone();
+    }
+    Arc::new(
+        owners(view)
+            .into_iter()
+            .map(|(ip, owner)| (ip, (owner, view.address_epochs.owned_since(ip))))
+            .collect(),
+    )
+}
+
 /// Whether [`owners`] gives the same for both without a look at each peer. Many views change only
 /// something else.
 fn same_nodes(a: &DnsView, b: &DnsView) -> bool {
     let peers = |view: &DnsView| view.peers.as_ref().map(Arc::as_ptr);
     let own = |(ip, me): (IpAddr, &ts_control::Node)| (ip, Owner::from(me));
-    peers(a) == peers(b) && own_ips(a).map(own).eq(own_ips(b).map(own))
+    a.address_epochs.generation == b.address_epochs.generation
+        && peers(a) == peers(b)
+        && own_ips(a).map(own).eq(own_ips(b).map(own))
 }
 
 impl Known {
-    /// Whether `ip` belongs to a node here, and to the same one in `newest`.
+    /// Whether `ip` belongs to a node here, and to the same one in `newest` without having left
+    /// and returned in between.
     fn has(&self, ip: IpAddr, newest: &DnsView) -> bool {
-        let Some(was) = self.owners.get(&ip) else {
+        let Some((was, was_epoch)) = self.owners.get(&ip) else {
             return false;
         };
+        if newest.address_epochs.owned_since(ip) != *was_epoch {
+            return false;
+        }
         // The search below looks at each peer, and this runs for each request.
         if same_nodes(&self.view, newest) {
             return true;
@@ -404,13 +632,15 @@ struct Call {
     id: u64,
     /// Whether the address belonged to a peer, or to this node, when the connection came in.
     known: bool,
+    /// The node that owned `ip` when the connection came in, or `None` for an unknown address.
+    owner: Option<ts_control::StableNodeId>,
     handle: AbortHandle,
 }
 
 impl Callers {
     fn new(view: Arc<DnsView>) -> Self {
         Self(Arc::new(Mutex::new(Known {
-            owners: owners(&view),
+            owners: owners_with_epochs(&view),
             view,
             aborting: HashSet::new(),
             requests: HashMap::new(),
@@ -439,11 +669,16 @@ impl Callers {
         known.next_request += 1;
         let (handle, registration) = AbortHandle::new_pair();
         known.requests.insert(id, (ip, handle.clone()));
+        let is_known = known.has(ip, &newest.borrow());
+        let owner = is_known
+            .then(|| known.owners.get(&ip).map(|(o, _)| o.id.clone()))
+            .flatten();
         let call = Call {
             callers: self.clone(),
             ip,
             id,
-            known: known.has(ip, &newest.borrow()),
+            known: is_known,
+            owner,
             handle,
         };
         Some((call, registration))
@@ -457,13 +692,18 @@ impl Callers {
             return Vec::new();
         }
         // Only `moved` changes what is replaced below.
-        let now = owners(&view);
+        let now = owners_with_epochs(&view);
         let mut known = self.lock();
         let was = std::mem::replace(&mut known.owners, now);
         known.view = view;
         let lost = was
             .iter()
-            .filter(|(ip, was)| was.lost_to(known.owners.get(ip)));
+            .filter(|(ip, (was_owner, was_epoch))| match known.owners.get(ip) {
+                None => true,
+                Some((now_owner, now_epoch)) => {
+                    was_owner.lost_to(Some(now_owner)) || now_epoch != was_epoch
+                }
+            });
         let gained = known.owners.keys().filter(|ip| !was.contains_key(ip));
         let moved: Vec<_> = lost.map(|(ip, _)| ip).chain(gained).copied().collect();
         known.aborting.extend(&moved);
@@ -591,12 +831,31 @@ pub(crate) struct InsideLock<'a, S> {
     pub(crate) outside: &'a ts_dataplane::PeerApiOnlySources,
 }
 
+/// Marker error returned by [`InsideLock`] when an address moves to a peer outside tailnet lock.
+#[derive(Debug)]
+struct AddressMovedOutsideLock;
+
+impl core::fmt::Display for AddressMovedOutsideLock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a peer outside tailnet lock has the address now")
+    }
+}
+
+impl std::error::Error for AddressMovedOutsideLock {}
+
+fn is_address_moved_outside_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        && err
+            .get_ref()
+            .is_some_and(|inner| inner.is::<AddressMovedOutsideLock>())
+}
+
 impl<S> InsideLock<'_, S> {
     fn check(&self) -> std::io::Result<()> {
         if self.outside.contains(self.peer) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "a peer outside tailnet lock has the address now",
+                AddressMovedOutsideLock,
             ));
         }
         Ok(())
@@ -657,9 +916,14 @@ async fn route_conn(
     peerapi_only_sources: &ts_dataplane::PeerApiOnlySources,
     call: &Call,
 ) -> std::io::Result<()> {
-    let (seed, header_end) = match read_headers(&mut stream).await? {
-        Some(v) => v,
-        None => return Ok(()), // peer closed before sending anything
+    let (seed, header_end) = match timeout(HEADER_TIMEOUT, read_headers(&mut stream)).await {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => return Ok(()), // peer closed before sending anything
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            tracing::debug!(peer = %stream.remote_addr(), "peerapi: header read timed out");
+            return Ok(());
+        }
     };
 
     // Parse just the request line + headers to learn the method and path.
@@ -669,7 +933,7 @@ async fn route_conn(
         Ok(httparse::Status::Complete(_)) => {}
         // We already located \r\n\r\n, so Partial/Err here means malformed headers.
         Ok(httparse::Status::Partial) | Err(_) => {
-            return write_status(&mut stream, "400 Bad Request").await;
+            return write_http_status(&mut stream, "400 Bad Request", "").await;
         }
     }
 
@@ -686,13 +950,20 @@ async fn route_conn(
             peer = %stream.remote_addr(),
             "peerapi: rejecting request that failed origin/host validation"
         );
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", "").await;
     }
 
-    let method = req.method.unwrap_or("");
+    let method = req.method.unwrap_or("").to_owned();
     let full_path = req.path.unwrap_or("");
 
-    let route = classify_route(method, full_path);
+    let route = classify_route(&method, full_path);
+    let extra_headers = if request_should_get_security_headers(&req) {
+        BROWSER_SECURITY_HEADERS
+    } else {
+        ""
+    };
+    let ingress_target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
+    let ingress_src = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
 
     // A peer outside tailnet lock gets the greeting and, with the capability, Funnel ingress. Go
     // refuses it Taildrop by its address (`feature/taildrop/peerapi.go:28-31`), and DNS unless it is
@@ -712,113 +983,129 @@ async fn route_conn(
     );
     let view = call.view(view_rx);
     if (outside_lock && !open_to_all) || (route != Route::Root && view.is_none()) {
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     }
     // What the peer may do goes by this view, also when the address goes to another peer meanwhile.
     let view = view.unwrap_or_default();
     let judged = &watch::channel(view).1;
 
-    match route {
-        Route::TaildropGet { encoded_name } => {
-            let src = stream.remote_addr();
-            handle_taildrop_get(
-                inside_lock(stream),
-                encoded_name,
-                src,
-                judged,
-                filter_rx,
-                cap_grants_rx,
-                taildrop,
-            )
-            .await
-        }
+    let non_upload = match route {
         Route::TaildropPut { encoded_name } => {
             // Extract everything we need from the borrowed `req` into owned values *before* moving
             // `seed` into the handler (the parsed `req` borrows `seed`).
             let offset = parse_range_offset(&req);
-            let content_length =
-                header_value(&req, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            let framing = parse_put_body_framing(&req);
             let src = stream.remote_addr();
             // `req` (which borrows `seed`) is not used past here, so NLL ends the borrow and `seed`
             // can be moved into the handler below.
-            handle_taildrop_put(
+            // Taildrop uploads are bounded by `IDLE_TIMEOUT` per body read rather than a fixed
+            // total duration, so large active transfers on slow links finish cleanly.
+            return handle_taildrop_put(
                 inside_lock(stream),
                 seed,
                 header_end,
+                extra_headers,
                 encoded_name,
                 offset,
-                content_length,
+                framing,
                 src,
                 judged,
                 filter_rx,
                 cap_grants_rx,
                 taildrop,
             )
-            .await
+            .await;
         }
-        // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
-        // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
-        // a peer without access learns nothing about which routes exist here.
-        Route::TaildropMethodNotAllowed => {
-            let src = stream.remote_addr();
-            let allowed =
-                taildrop_allowed(judged, filter_rx, cap_grants_rx, src, taildrop.is_some());
-            let status = if allowed {
-                "405 Method Not Allowed"
-            } else {
-                "403 Forbidden"
-            };
-            write_status(&mut inside_lock(stream), status).await
+        other => other,
+    };
+
+    let res = timeout(REQUEST_TIMEOUT, async {
+        match non_upload {
+            Route::TaildropGet { encoded_name } => {
+                let src = stream.remote_addr();
+                handle_taildrop_get(
+                    inside_lock(stream),
+                    extra_headers,
+                    encoded_name,
+                    src,
+                    judged,
+                    filter_rx,
+                    cap_grants_rx,
+                    taildrop,
+                )
+                .await
+            }
+            Route::TaildropPut { .. } => unreachable!("handled above"),
+            // Go answers a wrong method only after the access gate (`feature/taildrop/peerapi.go:64-71`
+            // before the method switch at `:84`, `ipn/ipnlocal/serve.go:1684-1688` before `:1696`), so
+            // a peer without access learns nothing about which routes exist here.
+            Route::TaildropMethodNotAllowed => {
+                let src = stream.remote_addr();
+                let allowed =
+                    taildrop_allowed(judged, filter_rx, cap_grants_rx, src, taildrop.is_some());
+                let status = if allowed {
+                    "405 Method Not Allowed"
+                } else {
+                    "403 Forbidden"
+                };
+                write_status_with_headers(&mut inside_lock(stream), status, extra_headers).await
+            }
+            Route::Ingress => {
+                let src = stream.remote_addr();
+                handle_ingress(
+                    stream,
+                    extra_headers,
+                    ingress_target,
+                    ingress_src,
+                    src,
+                    judged,
+                    filter_rx,
+                    cap_grants_rx,
+                    funnel_ingress,
+                )
+                .await
+            }
+            Route::IngressMethodNotAllowed => {
+                let src = stream.remote_addr();
+                let allowed = ingress_allowed(judged, filter_rx, cap_grants_rx, src);
+                let status = if allowed {
+                    "405 Method Not Allowed"
+                } else {
+                    "403 Forbidden"
+                };
+                write_status_with_headers(&mut stream, status, extra_headers).await
+            }
+            Route::Root => {
+                let response = root_response(&method, stream.remote_addr().ip(), extra_headers);
+                stream.write_all(response.as_bytes()).await?;
+                stream.flush().await
+            }
+            // Everything else is handed to the DoH handler (which itself returns 404 for a path that
+            // is not `/dns-query`).
+            Route::DohOrOther => {
+                crate::peerapi_doh::handle_conn(
+                    inside_lock(stream),
+                    seed,
+                    header_end,
+                    extra_headers,
+                    dialer,
+                    || call.view(view_rx),
+                    view_rx,
+                    filter_rx,
+                    forward_exit_egress,
+                    host_resolver,
+                    app_connector,
+                )
+                .await
+            }
         }
-        Route::Ingress => {
-            // Extract the ingress headers into owned values before `req` (which borrows `seed`) is
-            // dropped; `handle_ingress` then owns the stream.
-            let target = header_value(&req, INGRESS_TARGET_HEADER).map(str::to_owned);
-            let src_header = header_value(&req, INGRESS_SRC_HEADER).map(str::to_owned);
-            let src = stream.remote_addr();
-            handle_ingress(
-                stream,
-                target,
-                src_header,
-                src,
-                judged,
-                filter_rx,
-                cap_grants_rx,
-                funnel_ingress,
-            )
-            .await
-        }
-        Route::IngressMethodNotAllowed => {
-            let src = stream.remote_addr();
-            let allowed = ingress_allowed(judged, filter_rx, cap_grants_rx, src);
-            let status = if allowed {
-                "405 Method Not Allowed"
-            } else {
-                "403 Forbidden"
-            };
-            write_status(&mut stream, status).await
-        }
-        Route::Root => {
-            let response = root_response(method, stream.remote_addr().ip());
-            stream.write_all(response.as_bytes()).await?;
-            stream.flush().await
-        }
-        // Everything else is handed to the DoH handler (which itself returns 404 for a path that
-        // is not `/dns-query`).
-        Route::DohOrOther => {
-            crate::peerapi_doh::handle_conn(
-                inside_lock(stream),
-                seed,
-                header_end,
-                dialer,
-                || call.view(view_rx),
-                view_rx,
-                filter_rx,
-                forward_exit_egress,
-                host_resolver,
-                app_connector,
-            )
-            .await
+    })
+    .await;
+    match res {
+        Ok(io_res) => io_res,
+        Err(_) => {
+            tracing::debug!(peer = %peer, "peerapi: request timed out");
+            Ok(())
         }
     }
 }
@@ -880,16 +1167,44 @@ fn classify_route(method: &str, full_path: &str) -> Route {
     Route::DohOrOther
 }
 
+/// Browser-protection response headers sent on browser-like PeerAPI requests, matching Go
+/// `ipn/ipnlocal/peerapi.go:408-413`.
+const BROWSER_SECURITY_HEADERS: &str = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; script-src-elem 'none'; script-src-attr 'none'; style-src 'unsafe-inline'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\n";
+
+/// Whether a PeerAPI request looks like a browser and should receive [`BROWSER_SECURITY_HEADERS`],
+/// matching Go `peerAPIRequestShouldGetSecurityHeaders` (`ipn/ipnlocal/peerapi.go:351-369`).
+fn request_should_get_security_headers(req: &httparse::Request<'_, '_>) -> bool {
+    let has_deflate = req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
+        .filter_map(|h| std::str::from_utf8(h.value).ok())
+        .flat_map(|v| v.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("deflate"));
+    if has_deflate {
+        return true;
+    }
+    if let Some(ua) = header_value(req, "user-agent")
+        && (ua.starts_with("Mozilla/") || ua.bytes().filter(|&b| b == b' ').count() > 2)
+    {
+        return true;
+    }
+    if header_value(req, "accept-language").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    false
+}
+
 /// The answer to `/`: Go greets every peer with a small page (v1.106.0
 /// `ipn/ipnlocal/peerapi.go:453-467`), and a PeerAPI ping is a `HEAD` of it that expects a 200.
 /// A `HEAD` gets the headers only.
-fn root_response(method: &str, peer: std::net::IpAddr) -> String {
+fn root_response(method: &str, peer: std::net::IpAddr, extra_headers: &str) -> String {
     let body = format!(
         "<html>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<body>\n\
          <h1>Hello, {peer}</h1>\nThis is my Tailscale device.\n"
     );
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -1193,6 +1508,7 @@ fn ingress_101_response() -> &'static [u8] {
 #[allow(clippy::too_many_arguments)]
 async fn handle_ingress(
     mut stream: TcpStream,
+    extra_headers: &str,
     target: Option<String>,
     src_header: Option<String>,
     src: SocketAddr,
@@ -1204,12 +1520,12 @@ async fn handle_ingress(
     // (1) Capability gate first (Go `ipn/ipnlocal/serve.go:1684-1688`): deny peers without
     // `https://tailscale.com/cap/ingress` before validating headers or leaking funnel state.
     if !ingress_allowed(view_rx, filter_rx, cap_grants_rx, src) {
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
     }
 
     // (2) The target header is mandatory — it names the service this node must serve.
     let Some(target) = target.filter(|target| crate::funnel::is_host_port(target)) else {
-        return write_status(&mut stream, "400 Bad Request").await;
+        return write_status_with_headers(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
     // (3) A funnel listener must be active for that target (sink installed). Snapshot the sink under the lock, then
@@ -1219,7 +1535,7 @@ async fn handle_ingress(
         guard.get(&target).cloned()
     };
     let Some(sink) = sink else {
-        return write_status(&mut stream, "404 Not Found").await;
+        return write_status_with_headers(&mut stream, "404 Not Found", extra_headers).await;
     };
 
     // Hijack: switch the connection into a raw bidirectional stream. From here on the bytes are the
@@ -1299,20 +1615,40 @@ fn percent_decode_strict(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Write an empty-body HTTP/1.1 status response to any async stream.
+/// Write an empty-body HTTP/1.1 status response to any async stream, with optional pre-formatted
+/// headers (each ending in `\r\n`).
+///
+/// Has its own time limit, because some callers have none. A request gives its slot back also when
+/// the peer does not read the answer.
 async fn write_http_status<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     status: &str,
+    extra_headers: &str,
 ) -> std::io::Result<()> {
-    let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    write_bounded(stream, resp.as_bytes()).await
+}
+
+/// Write and flush `resp`, or fail with [`std::io::ErrorKind::TimedOut`] after [`IDLE_TIMEOUT`].
+async fn write_bounded<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    resp: &[u8],
+) -> std::io::Result<()> {
+    timeout(IDLE_TIMEOUT, async {
+        stream.write_all(resp).await?;
+        stream.flush().await
+    })
+    .await?
 }
 
 /// Handle one `GET /v0/put/` (list partials) or `GET /v0/put/<name>` (stream block checksums)
 /// Taildrop resume request (Go `feature/taildrop/peerapi.go:85-123`).
+#[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_get(
     stream: InsideLock<'_, TcpStream>,
+    extra_headers: &str,
     encoded_name: String,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -1322,6 +1658,7 @@ async fn handle_taildrop_get(
 ) -> std::io::Result<()> {
     handle_taildrop_get_stream(
         stream,
+        extra_headers,
         encoded_name,
         src,
         view_rx,
@@ -1334,8 +1671,10 @@ async fn handle_taildrop_get(
 
 /// Stream-generic implementation of [`handle_taildrop_get`] so tests drive the real production
 /// handler over `tokio::io::duplex`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     mut stream: S,
+    extra_headers: &str,
     encoded_name: String,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -1344,12 +1683,12 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     taildrop: Option<Arc<TaildropStore>>,
 ) -> std::io::Result<()> {
     let Some(store) = taildrop else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
     let Some(client_id) =
         taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
     else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
 
     if encoded_name.is_empty() {
@@ -1367,7 +1706,7 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
                 };
                 body.push(b'\n');
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(head.as_bytes()).await?;
@@ -1375,14 +1714,14 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
                 stream.flush().await
             }
             Err(TaildropError::InvalidFileName) => {
-                write_http_status(&mut stream, "400 Bad Request").await
+                write_http_status(&mut stream, "400 Bad Request", extra_headers).await
             }
             Err(TaildropError::Busy) => {
-                write_http_status(&mut stream, "503 Service Unavailable").await
+                write_http_status(&mut stream, "503 Service Unavailable", extra_headers).await
             }
             Err(e) => {
                 tracing::warn!(error = %e, %src, "taildrop get partial list: error");
-                write_http_status(&mut stream, "500 Internal Server Error").await
+                write_http_status(&mut stream, "500 Internal Server Error", extra_headers).await
             }
         }
     } else {
@@ -1390,7 +1729,7 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
         // Run file open, disk reads, and SHA-256 hashing on blocking threads so a peer cannot
         // starve the async runtime; enforce per-peer and global concurrency caps (`503`).
         let Some(name) = percent_decode_strict(&encoded_name) else {
-            return write_http_status(&mut stream, "400 Bad Request").await;
+            return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
         };
         let open_res =
             tokio::task::spawn_blocking(move || store.open_partial_hasher(&client_id, &name))
@@ -1399,18 +1738,21 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
         let mut hasher = match open_res {
             Ok(h) => h,
             Err(TaildropError::InvalidFileName) => {
-                return write_http_status(&mut stream, "400 Bad Request").await;
+                return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
             }
             Err(TaildropError::Busy) => {
-                return write_http_status(&mut stream, "503 Service Unavailable").await;
+                return write_http_status(&mut stream, "503 Service Unavailable", extra_headers)
+                    .await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, %src, "taildrop get partial hashes: open error");
-                return write_http_status(&mut stream, "500 Internal Server Error").await;
+                return write_http_status(&mut stream, "500 Internal Server Error", extra_headers)
+                    .await;
             }
         };
-        let head =
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(head.as_bytes()).await?;
         const BLOCKS_PER_BATCH: usize = 16;
         loop {
@@ -1440,11 +1782,57 @@ async fn handle_taildrop_get_stream<S: AsyncWriteExt + Unpin>(
     }
 }
 
+/// Framing of an incoming `PUT /v0/put/<name>` request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutBodyFraming {
+    /// Explicit `Content-Length: <n>`.
+    ContentLength(u64),
+    /// `Transfer-Encoding: chunked` (unknown total length, Go `feature/taildrop/send.go:73,142`).
+    Chunked,
+}
+
+/// Parse `Transfer-Encoding` / `Content-Length` for a Taildrop PUT. Rejects ambiguous requests
+/// carrying both headers, duplicate `Content-Length`, or unsupported transfer codings.
+fn parse_put_body_framing(req: &httparse::Request<'_, '_>) -> Result<PutBodyFraming, ()> {
+    let mut te_values = Vec::new();
+    let mut cl_values = Vec::new();
+    for h in req.headers.iter() {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            te_values.push(std::str::from_utf8(h.value).map_err(|_| ())?);
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            cl_values.push(std::str::from_utf8(h.value).map_err(|_| ())?);
+        }
+    }
+    if !te_values.is_empty() {
+        if !cl_values.is_empty() {
+            return Err(());
+        }
+        let tokens: Vec<&str> = te_values
+            .into_iter()
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("chunked") {
+            return Ok(PutBodyFraming::Chunked);
+        }
+        return Err(());
+    }
+    if cl_values.len() != 1 {
+        return Err(());
+    }
+    cl_values[0]
+        .trim()
+        .parse::<u64>()
+        .map(PutBodyFraming::ContentLength)
+        .map_err(|_| ())
+}
+
 /// Handle one `PUT /v0/put/<name>` Taildrop transfer.
 ///
 /// On success writes `200 OK` with body `"{}\n"` (Go's `taildropResp`). The access gate
 /// ([`gate_taildrop`]) is enforced first (fail-closed `403`). The file name is percent-decoded then
-/// handed to [`TaildropStore::put_file_for_client`], whose
+/// handed to [`TaildropStore::put_file_for_client_with_length`], whose
 /// [`validate_base_name`][crate::taildrop::validate_base_name] is the security boundary. Error
 /// mapping mirrors Go: `InvalidFileName` → `400`, `FileExists` → `409 Conflict`, `Io` → `500`.
 #[allow(clippy::too_many_arguments)]
@@ -1452,9 +1840,10 @@ async fn handle_taildrop_put(
     stream: InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
-    content_length: Option<u64>,
+    framing: Result<PutBodyFraming, ()>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -1465,9 +1854,10 @@ async fn handle_taildrop_put(
         stream,
         seed,
         header_end,
+        extra_headers,
         encoded_name,
         offset,
-        content_length,
+        framing,
         src,
         view_rx,
         filter_rx,
@@ -1484,9 +1874,10 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     encoded_name: String,
     offset: Result<u64, ()>,
-    content_length: Option<u64>,
+    framing: Result<PutBodyFraming, ()>,
     src: SocketAddr,
     view_rx: &watch::Receiver<Arc<DnsView>>,
     filter_rx: &LiveFilterRx,
@@ -1495,65 +1886,360 @@ async fn handle_taildrop_put_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     // Access gate first — before any name decode or filesystem path is built.
     let Some(store) = taildrop else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
     let Some(client_id) =
         taildrop_authorized_client_id(view_rx, filter_rx, cap_grants_rx, src, true)
     else {
-        return write_http_status(&mut stream, "403 Forbidden").await;
+        return write_http_status(&mut stream, "403 Forbidden", extra_headers).await;
     };
 
     let Some(name) = percent_decode_strict(&encoded_name) else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
     let Ok(offset) = offset else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
+    };
+    let Ok(framing) = framing else {
+        return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
     };
 
-    // Content-Length bounds the body. A missing length is a 400 (we don't support chunked uploads).
-    let Some(content_length) = content_length else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
-    };
-    let Some(expected_len) = offset.checked_add(content_length) else {
-        return write_http_status(&mut stream, "400 Bad Request").await;
-    };
-
-    // Stream the body to the store: feed the already-read seed body bytes first, then the rest of
-    // the stream, capped at exactly `content_length`.
     let body_seed = seed[header_end..].to_vec();
-    let reader = BodyReader::new(body_seed, &mut stream, content_length);
+    let put_res = match framing {
+        PutBodyFraming::ContentLength(content_length) => {
+            let Some(expected_len) = offset.checked_add(content_length) else {
+                return write_http_status(&mut stream, "400 Bad Request", extra_headers).await;
+            };
+            let reader = IdleTimeoutReader::new(
+                BodyReader::new(body_seed, &mut stream, content_length),
+                IDLE_TIMEOUT,
+            );
+            store
+                .put_file_for_client_with_length(
+                    &client_id,
+                    &name,
+                    reader,
+                    offset,
+                    Some(expected_len),
+                )
+                .await
+        }
+        PutBodyFraming::Chunked => {
+            // The time limit is below the decoder: chunk framing also shows that the peer sends.
+            let reader = ChunkedBodyReader::new(
+                body_seed,
+                IdleTimeoutReader::new(&mut stream, IDLE_TIMEOUT),
+            );
+            store
+                .put_file_for_client_with_length(&client_id, &name, reader, offset, None)
+                .await
+        }
+    };
 
-    match store
-        .put_file_for_client(&client_id, &name, reader, offset, expected_len)
-        .await
-    {
+    match put_res {
         Ok(_total) => {
-            stream.write_all(&taildrop_ok_response()).await?;
-            stream.flush().await
+            write_bounded(
+                &mut stream,
+                &taildrop_ok_response_with_headers(extra_headers),
+            )
+            .await
         }
         Err(TaildropError::InvalidFileName) => {
-            write_http_status(&mut stream, "400 Bad Request").await
+            write_http_status(&mut stream, "400 Bad Request", extra_headers).await
         }
-        Err(TaildropError::FileExists) => write_http_status(&mut stream, "409 Conflict").await,
-        Err(TaildropError::Busy) => write_http_status(&mut stream, "503 Service Unavailable").await,
+        Err(TaildropError::FileExists) => {
+            write_http_status(&mut stream, "409 Conflict", extra_headers).await
+        }
+        Err(TaildropError::Busy) => {
+            write_http_status(&mut stream, "503 Service Unavailable", extra_headers).await
+        }
+        Err(TaildropError::Io(e)) if is_address_moved_outside_lock(&e) => Ok(()),
+        Err(TaildropError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            tracing::debug!(error = %e, %src, "taildrop put: upload timed out while idle");
+            Ok(())
+        }
         Err(TaildropError::Io(e)) => {
             tracing::warn!(error = %e, %src, "taildrop put: I/O error");
-            write_http_status(&mut stream, "500 Internal Server Error").await
+            write_http_status(&mut stream, "500 Internal Server Error", extra_headers).await
         }
     }
 }
 
 /// The full Taildrop success response bytes: `200 OK` with body exactly `"{}\n"` and
 /// `Content-Length: 3` (Go `taildropResp`). Pure so the exact wire bytes are unit-testable.
+#[cfg(test)]
 fn taildrop_ok_response() -> Vec<u8> {
+    taildrop_ok_response_with_headers("")
+}
+
+fn taildrop_ok_response_with_headers(extra_headers: &str) -> Vec<u8> {
     const BODY: &[u8] = b"{}\n";
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         BODY.len()
     );
     let mut out = head.into_bytes();
     out.extend_from_slice(BODY);
     out
+}
+
+/// Wraps an [`AsyncRead`] and arms an idle deadline only when a read has to wait (`Poll::Pending`).
+///
+/// Starting the timer on `Poll::Pending` and clearing it on `Poll::Ready` ensures slow disk writes
+/// between reads do not consume the idle budget, while a peer that stops sending bytes times out
+/// with [`std::io::ErrorKind::TimedOut`] instead of holding a request slot indefinitely.
+struct IdleTimeoutReader<R> {
+    inner: R,
+    idle_timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<R> IdleTimeoutReader<R> {
+    fn new(inner: R, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            sleep: None,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for IdleTimeoutReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                self.sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let idle_timeout = self.idle_timeout;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle_timeout)));
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peerapi upload idle timeout",
+                    ))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+/// Maximum length of a single chunk-size line (`<hex>[;ext]\r\n`) accepted by [`ChunkedBodyReader`].
+const MAX_CHUNK_LINE: usize = 4 * 1024;
+
+/// Streaming RFC 9112 §7.1 HTTP/1.1 `Transfer-Encoding: chunked` body decoder over an already-read
+/// seed buffer followed by an [`AsyncRead`] stream.
+///
+/// Errors with [`std::io::ErrorKind::UnexpectedEof`] if the stream ends before the terminating
+/// `0\r\n...\r\n` chunk, so a cut-off chunked Taildrop upload is never finalized as complete.
+struct ChunkedBodyReader<S> {
+    buf: Vec<u8>,
+    pos: usize,
+    stream: S,
+    state: ChunkState,
+}
+
+enum ChunkState {
+    ReadSizeLine,
+    ReadData { remaining: u64 },
+    ReadDataCrlf,
+    ReadTrailers { consumed: usize },
+    Done,
+}
+
+impl<S> ChunkedBodyReader<S> {
+    fn new(seed: Vec<u8>, stream: S) -> Self {
+        Self {
+            buf: seed,
+            pos: 0,
+            stream,
+            state: ChunkState::ReadSizeLine,
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> ChunkedBodyReader<S> {
+    /// Pull at least one more byte from `self.stream` into `self.buf`. Returns `Ok(true)` if
+    /// bytes were appended, or `Ok(false)` on underlying EOF.
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<bool>> {
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut tmp = [0u8; 4096];
+        let mut read_buf = ReadBuf::new(&mut tmp);
+        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read_buf))?;
+        let n = read_buf.filled().len();
+        if n == 0 {
+            return Poll::Ready(Ok(false));
+        }
+        self.buf.extend_from_slice(read_buf.filled());
+        Poll::Ready(Ok(true))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ChunkedBodyReader<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            match self.state {
+                ChunkState::Done => return Poll::Ready(Ok(())),
+                ChunkState::ReadSizeLine => {
+                    if let Some(crlf) = self.buffered().windows(2).position(|w| w == b"\r\n") {
+                        let line = std::str::from_utf8(&self.buffered()[..crlf]).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "non-UTF-8 chunk size line",
+                            )
+                        })?;
+                        let size_hex = line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "malformed chunk size",
+                            )));
+                        }
+                        let size = u64::from_str_radix(size_hex, 16).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "chunk size overflow",
+                            )
+                        })?;
+                        self.consume(crlf + 2);
+                        self.state = if size == 0 {
+                            ChunkState::ReadTrailers { consumed: 0 }
+                        } else {
+                            ChunkState::ReadData { remaining: size }
+                        };
+                        continue;
+                    }
+                    if self.buffered().len() > MAX_CHUNK_LINE {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "chunk size line too long",
+                        )));
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before chunk size line",
+                        )));
+                    }
+                }
+                ChunkState::ReadData { remaining } => {
+                    if out.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let want = remaining.min(out.remaining() as u64) as usize;
+                    if !self.buffered().is_empty() {
+                        let take = want.min(self.buffered().len());
+                        out.put_slice(&self.buffered()[..take]);
+                        self.consume(take);
+                        let left = remaining - take as u64;
+                        self.state = if left == 0 {
+                            ChunkState::ReadDataCrlf
+                        } else {
+                            ChunkState::ReadData { remaining: left }
+                        };
+                        return Poll::Ready(Ok(()));
+                    }
+                    let n = {
+                        let dst = out.initialize_unfilled_to(want);
+                        let mut sub = ReadBuf::new(dst);
+                        ready!(Pin::new(&mut self.stream).poll_read(cx, &mut sub))?;
+                        sub.filled().len()
+                    };
+                    if n == 0 {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof in the middle of chunk data",
+                        )));
+                    }
+                    out.advance(n);
+                    let left = remaining - n as u64;
+                    self.state = if left == 0 {
+                        ChunkState::ReadDataCrlf
+                    } else {
+                        ChunkState::ReadData { remaining: left }
+                    };
+                    return Poll::Ready(Ok(()));
+                }
+                ChunkState::ReadDataCrlf => {
+                    if self.buffered().len() >= 2 {
+                        if &self.buffered()[..2] != b"\r\n" {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "missing CRLF after chunk data",
+                            )));
+                        }
+                        self.consume(2);
+                        self.state = ChunkState::ReadSizeLine;
+                        continue;
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before chunk CRLF",
+                        )));
+                    }
+                }
+                ChunkState::ReadTrailers { consumed } => {
+                    if let Some(crlf) = self.buffered().windows(2).position(|w| w == b"\r\n") {
+                        let line_len = crlf + 2;
+                        let total = consumed.saturating_add(line_len);
+                        if total > MAX_HEADERS {
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "chunked trailers too large",
+                            )));
+                        }
+                        self.consume(line_len);
+                        if crlf == 0 {
+                            self.state = ChunkState::Done;
+                            return Poll::Ready(Ok(()));
+                        }
+                        self.state = ChunkState::ReadTrailers { consumed: total };
+                        continue;
+                    }
+                    if consumed.saturating_add(self.buffered().len()) > MAX_HEADERS {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "chunked trailers too large",
+                        )));
+                    }
+                    if !ready!(self.poll_fill(cx))? {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "eof before terminating chunk trailer CRLF",
+                        )));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// An [`AsyncRead`] over a request body that yields exactly `remaining` bytes: first the bytes
@@ -1611,26 +2297,16 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BodyReader<S> {
         // over `buf`'s unfilled region; read into it in a scope so its mutable borrow of `buf` ends
         // before we advance `buf` by however many bytes landed.
         let want = self.remaining.min(buf.remaining() as u64) as usize;
-        let poll = {
-            let mut limited = buf.take(want);
+        let n = {
+            let dst = buf.initialize_unfilled_to(want);
+            let mut sub = ReadBuf::new(dst);
             let stream = std::pin::Pin::new(&mut self.stream);
-            match tokio::io::AsyncRead::poll_read(stream, cx, &mut limited) {
-                std::task::Poll::Ready(Ok(())) => {
-                    std::task::Poll::Ready(Ok(limited.filled().len()))
-                }
-                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
+            ready!(tokio::io::AsyncRead::poll_read(stream, cx, &mut sub))?;
+            sub.filled().len()
         };
-        match poll {
-            std::task::Poll::Ready(Ok(n)) => {
-                buf.advance(n);
-                self.remaining -= n as u64;
-                std::task::Poll::Ready(Ok(()))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
+        buf.advance(n);
+        self.remaining -= n as u64;
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -2372,10 +3048,10 @@ pub(crate) mod tests {
         assert_eq!(classify_route("GET", "/?x=1"), Route::Root);
 
         let peer = "192.0.2.1".parse().unwrap();
-        let head = root_response("HEAD", peer);
+        let head = root_response("HEAD", peer, "");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.ends_with("\r\n\r\n"), "a HEAD answer has no body");
-        let get = root_response("GET", peer);
+        let get = root_response("GET", peer, "");
         let body = get.strip_prefix(&head).expect("same headers");
         assert!(body.contains("Hello, 192.0.2.1"));
         assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
@@ -2464,6 +3140,7 @@ pub(crate) mod tests {
                 let h = tokio::spawn(async move {
                     handle_taildrop_get_stream(
                         server,
+                        "",
                         encoded_name,
                         src,
                         &view_rx,
@@ -2494,9 +3171,10 @@ pub(crate) mod tests {
                         server,
                         Vec::new(),
                         0,
+                        "",
                         encoded_name,
                         offset,
-                        content_length,
+                        content_length.map(PutBodyFraming::ContentLength).ok_or(()),
                         src,
                         &view_rx,
                         &filter_rx,
@@ -2830,6 +3508,7 @@ pub(crate) mod tests {
                 let h = tokio::spawn(async move {
                     handle_taildrop_get_stream(
                         server,
+                        "",
                         encoded,
                         peer_src,
                         &view_rx,
@@ -2920,9 +3599,10 @@ pub(crate) mod tests {
                     server,
                     Vec::new(),
                     0,
+                    "",
                     "ok.bin".to_string(),
                     Ok(u64::MAX),
-                    Some(1),
+                    Ok(PutBodyFraming::ContentLength(1)),
                     src("100.64.0.9"),
                     &view_rx,
                     &filter_rx,
@@ -3441,6 +4121,7 @@ pub(crate) mod tests {
             let mut dialed = dialed.unwrap();
             handle_ingress(
                 accepted.unwrap(),
+                "",
                 Some(target.to_owned()),
                 None,
                 from,
@@ -3705,13 +4386,16 @@ pub(crate) mod tests {
                 let mut answer = Vec::new();
                 let _reset = asked.read_to_end(&mut answer).await;
                 if case == "nobody" {
-                    // It could get an answer that nothing here would drop in time.
+                    // An unknown source is closed immediately on accept (Go peerapi.go:220-226).
                     let mut unknown = connect(40003).await;
                     let request = "GET /other HTTP/1.1\r\nHost: peer\r\n\r\n";
-                    unknown.write_all(request.as_bytes()).await.unwrap();
-                    let mut status = [0; 12];
-                    unknown.read_exact(&mut status).await.unwrap();
-                    assert_eq!(&status[9..], b"403", "no peer has the address");
+                    drop(unknown.write_all(request.as_bytes()).await);
+                    let mut buf = [0; 1];
+                    let end = unknown.read(&mut buf).await;
+                    assert!(
+                        matches!(end, Ok(0) | Err(_)),
+                        "unknown source must be closed immediately, got {end:?}"
+                    );
                 }
                 answer
             };
@@ -4215,5 +4899,1276 @@ pub(crate) mod tests {
         }
         assert_eq!(out.len() as u64, declared);
         assert_eq!(out, b"abcXXX");
+    }
+
+    /// The clock is paused, so the time limits of the server and of the test do not depend on how
+    /// fast the machine opens the connections.
+    #[tokio::test(start_paused = true)]
+    async fn one_peer_cannot_exhaust_all_peerapi_request_slots() {
+        use netstack::HasChannel;
+
+        let make_peer = |id: i64, ips: &[&str]| {
+            let mut p = node_at(&format!("n{id}"), ips[0]);
+            p.id = id;
+            p.node_key = [id as u8; 32].into();
+            p.tailnet_address.ipv6 = format!("fd7a::{id}/128").parse().unwrap();
+            p.user_id = 10;
+            p.addresses = ips
+                .iter()
+                .map(|ip| format!("{ip}/32").parse().unwrap())
+                .collect();
+            p
+        };
+
+        let node: IpAddr = src("100.64.0.1").ip();
+        let peer_a1: IpAddr = "100.64.0.9".parse().unwrap();
+        let peer_a2: IpAddr = "100.64.1.9".parse().unwrap();
+        let peer_b: IpAddr = "100.64.0.10".parse().unwrap();
+        let peer_c: IpAddr = "100.64.0.11".parse().unwrap();
+        let peer_d: IpAddr = "100.64.0.12".parse().unwrap();
+        let peer_e: IpAddr = "100.64.0.13".parse().unwrap();
+
+        let mut me = node_at("self", "100.64.0.1");
+        me.id = 1;
+        me.node_key = [1u8; 32].into();
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+
+        let view = Arc::new(view_with_nodes(
+            me,
+            &[
+                make_peer(2, &["100.64.0.9", "100.64.1.9"]),
+                make_peer(3, &["100.64.0.10"]),
+                make_peer(4, &["100.64.0.11"]),
+                make_peer(5, &["100.64.0.12"]),
+                make_peer(6, &["100.64.0.13"]),
+            ],
+        ));
+        let (root, store) = tmp_store();
+
+        // Use smaller socket buffers in the test so 1024+ simultaneous sockets stay light, and
+        // split the 6 client IPs across two client stacks (smoltcp caps IPs per interface).
+        let cfg = netstack::netcore::Config {
+            tcp_buffer_size: 4096,
+            ..Default::default()
+        };
+        let (mut server, srv_pipe) = netstack::piped(cfg.clone());
+        let (mut client1, cli1_pipe) = netstack::piped(cfg.clone());
+        let (mut client2, cli2_pipe) = netstack::piped(cfg);
+        let (srv, cli1, cli2) = (
+            server.command_channel(),
+            client1.command_channel(),
+            client2.command_channel(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client1.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client2.run_tokio().await;
+        });
+        let (srv_tx, mut srv_rx) = (srv_pipe.tx, srv_pipe.rx);
+        let (cli1_tx, mut cli1_rx) = (cli1_pipe.tx, cli1_pipe.rx);
+        let (cli2_tx, mut cli2_rx) = (cli2_pipe.tx, cli2_pipe.rx);
+        let srv_tx_from_1 = srv_tx.clone();
+        tasks.spawn(async move {
+            while let Some(pkt) = cli1_rx.recv_async().await {
+                srv_tx_from_1.send_async(&pkt).await;
+            }
+        });
+        tasks.spawn(async move {
+            while let Some(pkt) = cli2_rx.recv_async().await {
+                srv_tx.send_async(&pkt).await;
+            }
+        });
+        tasks.spawn(async move {
+            while let Some(pkt) = srv_rx.recv_async().await {
+                cli1_tx.send_async(&pkt).await;
+                cli2_tx.send_async(&pkt).await;
+            }
+        });
+
+        srv.set_ips([node]).await.unwrap();
+        cli1.set_ips([peer_a1, peer_a2, peer_b]).await.unwrap();
+        cli2.set_ips([peer_c, peer_d, peer_e]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let all = async {
+            let to = SocketAddr::new(node, 8080);
+
+            // Node A opens MAX_INFLIGHT_PER_NODE + 10 connections split across its two addresses.
+            let extra = 10usize;
+            let total_a = MAX_INFLIGHT_PER_NODE + extra;
+            let mut conns_a = Vec::with_capacity(total_a);
+            for i in 0..total_a {
+                let ip = if i % 2 == 0 { peer_a1 } else { peer_a2 };
+                let from = SocketAddr::new(ip, 20000 + i as u16);
+                let mut conn = cli1.tcp_connect(from, to).await.unwrap();
+                drop(conn.write_all(b"G").await);
+                conns_a.push(conn);
+            }
+            // Fence: a GET / from node E proves the accept loop has processed all prior connects.
+            let mut fence = cli2
+                .tcp_connect(SocketAddr::new(peer_e, 39999), to)
+                .await
+                .unwrap();
+            fence
+                .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .await
+                .unwrap();
+            let mut fence_resp = Vec::new();
+            fence.read_to_end(&mut fence_resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&fence_resp).starts_with("HTTP/1.1 200 OK\r\n"),
+                "node E must succeed while node A is at its per-node cap"
+            );
+
+            // Exactly MAX_INFLIGHT_PER_NODE connections of node A must remain open across both
+            // addresses; the excess must have been closed.
+            let mut open_a = Vec::new();
+            for mut conn in conns_a {
+                let mut b = [0u8; 1];
+                match timeout(Duration::from_millis(5), conn.read(&mut b)).await {
+                    Err(_) => open_a.push(conn),
+                    Ok(Ok(0) | Err(_)) => {}
+                    Ok(Ok(n)) => panic!("unexpected {n} bytes on incomplete header conn"),
+                }
+            }
+            assert_eq!(
+                open_a.len(),
+                MAX_INFLIGHT_PER_NODE,
+                "node A must hold exactly {MAX_INFLIGHT_PER_NODE} slots across its two addresses"
+            );
+
+            // Fill the remaining global slots (3 more nodes * 256 = 768 -> 1024 total).
+            let mut other_nodes = Vec::with_capacity(MAX_INFLIGHT - MAX_INFLIGHT_PER_NODE);
+            for (cli, peer_ip) in [(&cli1, peer_b), (&cli2, peer_c), (&cli2, peer_d)] {
+                for i in 0..MAX_INFLIGHT_PER_NODE {
+                    let from = SocketAddr::new(peer_ip, 25000 + i as u16);
+                    let mut conn = cli.tcp_connect(from, to).await.unwrap();
+                    drop(conn.write_all(b"G").await);
+                    other_nodes.push(conn);
+                }
+            }
+            // Wait until the server is full by checking node E is refused.
+            let mut blocked = cli2
+                .tcp_connect(SocketAddr::new(peer_e, 40000), to)
+                .await
+                .unwrap();
+            drop(
+                blocked
+                    .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                    .await,
+            );
+            let mut blocked_resp = Vec::new();
+            drop(blocked.read_to_end(&mut blocked_resp).await);
+            assert!(
+                blocked_resp.is_empty(),
+                "node E must be rejected when all {MAX_INFLIGHT} slots are full"
+            );
+
+            // Hang up node A's connections so its slots are released, then verify node E gets in.
+            for mut conn in open_a {
+                drop(conn.shutdown().await);
+            }
+            let mut succeeded = false;
+            for attempt in 0..40u16 {
+                if let Ok(mut conn_e) = cli2
+                    .tcp_connect(SocketAddr::new(peer_e, 41000 + attempt), to)
+                    .await
+                {
+                    let req = "PUT /v0/put/from-e.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 5\r\n\r\nhello";
+                    if conn_e.write_all(req.as_bytes()).await.is_ok() {
+                        let mut resp = Vec::new();
+                        drop(conn_e.read_to_end(&mut resp).await);
+                        if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n") {
+                            succeeded = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                succeeded,
+                "node E must succeed once node A hangs up and releases its slots"
+            );
+            assert_eq!(std::fs::read(root.join("from-e.txt")).unwrap(), b"hello");
+            drop(other_nodes);
+        };
+        timeout(Duration::from_secs(30), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_active_taildrop_upload_survives_past_five_minutes() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        // Pause 120 seconds mid-upload (simulating a slow piped producer) plus 36 chunks every
+        // 10 seconds = 480 seconds total (> 5 minutes). Must survive and finish with 200 OK.
+        let chunks = 36usize;
+        let head = format!(
+            "PUT /v0/put/slow.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: {chunks}\r\n\r\n"
+        );
+        conn.write_all(head.as_bytes()).await.unwrap();
+        for i in 0..chunks {
+            let gap = if i == 5 { 120 } else { 10 };
+            tokio::time::sleep(Duration::from_secs(gap)).await;
+            conn.write_all(&[b'a' + (i % 26) as u8]).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "active 6-minute upload must finish with 200 OK, got: {resp_str:?}"
+        );
+        assert_eq!(std::fs::read(root.join("slow.bin")).unwrap().len(), chunks);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn inflight_slots_enforces_per_node_and_global_limits_and_releases_on_drop() {
+        let slots = InflightSlots::new(3, 2);
+        let node_a = ts_control::StableNodeId("nA".into());
+        let node_b = ts_control::StableNodeId("nB".into());
+
+        let p1 = slots.try_acquire(node_a.clone()).unwrap();
+        let p2 = slots.try_acquire(node_a.clone()).unwrap();
+        assert!(
+            slots.try_acquire(node_a.clone()).is_none(),
+            "per-node cap must block third slot for node A"
+        );
+
+        // Node B can still acquire the remaining global slot.
+        let p3 = slots.try_acquire(node_b.clone()).unwrap();
+        assert!(
+            slots.try_acquire(node_b).is_none(),
+            "global cap must block fourth total slot"
+        );
+
+        // Dropping a permit releases both per-node and global counts.
+        drop(p1);
+        let p4 = slots.try_acquire(node_a).unwrap();
+        drop((p2, p3, p4));
+        let state = slots.inner.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(state.per_node.is_empty());
+    }
+
+    #[test]
+    fn callers_enter_resolves_multiple_addresses_of_one_node_to_same_owner_bucket() {
+        let mut peer_a = node_at("nA", "100.64.0.9");
+        peer_a.id = 2;
+        peer_a.tailnet_address.ipv6 = "fd7a::9/128".parse().unwrap();
+        peer_a.addresses = vec![
+            "100.64.0.9/32".parse().unwrap(),
+            "fd7a::9/128".parse().unwrap(),
+            "100.64.1.9/32".parse().unwrap(),
+        ];
+        let view = Arc::new(view_with_nodes(node_at("self", "100.64.0.1"), &[peer_a]));
+        let callers = Callers::new(view.clone());
+        let (_tx, rx) = watch::channel(view);
+
+        let ip_v4: IpAddr = "100.64.0.9".parse().unwrap();
+        let ip_v6: IpAddr = "fd7a::9".parse().unwrap();
+        let ip_extra: IpAddr = "100.64.1.9".parse().unwrap();
+        let ip_unknown1: IpAddr = "100.64.99.1".parse().unwrap();
+        let ip_unknown2: IpAddr = "100.64.99.2".parse().unwrap();
+
+        let slots = InflightSlots::new(10, 2);
+        let (c1, _r1) = callers.enter(ip_v4, &rx).unwrap();
+        let (c2, _r2) = callers.enter(ip_v6, &rx).unwrap();
+        let (c3, _r3) = callers.enter(ip_extra, &rx).unwrap();
+        assert_eq!(c1.owner, c2.owner);
+        assert_eq!(c1.owner, c3.owner);
+        let owner = c1.owner.clone().expect("known node must resolve to owner");
+
+        let _p1 = slots.try_acquire(owner.clone()).unwrap();
+        let _p2 = slots.try_acquire(c2.owner.clone().unwrap()).unwrap();
+        assert!(
+            slots.try_acquire(c3.owner.clone().unwrap()).is_none(),
+            "third address of the same node must share the node's slot bucket"
+        );
+
+        let (u1, _ur1) = callers.enter(ip_unknown1, &rx).unwrap();
+        let (u2, _ur2) = callers.enter(ip_unknown2, &rx).unwrap();
+        assert_eq!(u1.owner, None);
+        assert_eq!(u2.owner, None);
+    }
+
+    #[tokio::test]
+    async fn newly_joined_node_gets_in_as_soon_as_it_is_in_the_view() {
+        use netstack::HasChannel;
+
+        let (node, newcomer_ip) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.id = 1;
+        me.node_key = [1u8; 32].into();
+        let view_without = Arc::new(view_with_nodes(me.clone(), &[]));
+        let mut peer = node_at("newcomer", "100.64.0.9");
+        peer.id = 2;
+        peer.node_key = [2u8; 32].into();
+        let view_with_peer = Arc::new(view_with_nodes(me, &[peer]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([newcomer_ip]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view_without);
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            view_rx,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let to = SocketAddr::new(node, 8080);
+        // Before joining, connections from the unknown address are closed at once.
+        let mut before = cli
+            .tcp_connect(SocketAddr::new(newcomer_ip, 40000), to)
+            .await
+            .unwrap();
+        drop(
+            before
+                .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .await,
+        );
+        let mut b = [0u8; 1];
+        assert!(matches!(before.read(&mut b).await, Ok(0) | Err(_)));
+
+        // Publish the view containing the new peer; once abort_moved finishes, it gets 200 OK.
+        view_tx.send(view_with_peer).unwrap();
+        let mut got_ok = false;
+        for attempt in 0..40u16 {
+            if let Ok(mut conn) = cli
+                .tcp_connect(SocketAddr::new(newcomer_ip, 40100 + attempt), to)
+                .await
+                && conn
+                    .write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n\r\n")
+                    .await
+                    .is_ok()
+            {
+                let mut resp = Vec::new();
+                drop(conn.read_to_end(&mut resp).await);
+                if String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n") {
+                    got_ok = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            got_ok,
+            "newly joined node must be served as soon as it is in the view"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_reader_works_with_read_to_end() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            client.write_all(b"world!EXTRA").await.ok();
+            client.shutdown().await.ok();
+        });
+        let mut reader = BodyReader::new(b"hello ".to_vec(), server, 12);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world!");
+    }
+
+    #[tokio::test]
+    async fn chunked_body_reader_works_with_read_to_end() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            client.write_all(b"world\r\n0\r\n\r\n").await.ok();
+            client.shutdown().await.ok();
+        });
+        // Seed contains the first chunk and the header of the second chunk; the second chunk's
+        // payload comes from the underlying stream into `read_to_end`'s uninitialised `ReadBuf`.
+        let mut reader = ChunkedBodyReader::new(b"6\r\nhello \r\n5\r\n".to_vec(), server);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_reader_starts_timer_on_wait_not_during_slow_write() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = IdleTimeoutReader::new(rx, IDLE_TIMEOUT);
+
+        tx.write_all(b"first").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"first");
+
+        // Simulate a slow disk write longer than IDLE_TIMEOUT while not reading from the socket.
+        tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(10)).await;
+
+        // Next read has to wait 1s before data arrives; it must NOT time out immediately.
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.write_all(b"second").await.unwrap();
+        });
+        let n = reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"second");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_taildrop_upload_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        let req =
+            "PUT /v0/put/stalled.bin HTTP/1.1\r\nHost: peer\r\nContent-Length: 100\r\n\r\nabc";
+        conn.write_all(req.as_bytes()).await.unwrap();
+        // Advance past IDLE_TIMEOUT without sending the remaining bytes.
+        tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(5)).await;
+        let mut buf = [0u8; 16];
+        let end = timeout(Duration::from_secs(1), conn.read(&mut buf))
+            .await
+            .expect("idle upload must close within 1s after IDLE_TIMEOUT");
+        assert!(
+            matches!(end, Ok(0) | Err(_)),
+            "idle upload must be closed after IDLE_TIMEOUT, got {end:?}"
+        );
+        assert!(
+            !root.join("stalled.bin").exists(),
+            "incomplete upload must not be finalized"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// The peer sends a request that is refused and never reads the answer, which is larger than
+    /// the buffers.
+    #[tokio::test(start_paused = true)]
+    async fn unread_refusal_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+        let (mut server, mut client) = netstack::piped_pair(netstack::netcore::Config {
+            tcp_buffer_size: 16,
+            ..Default::default()
+        });
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        let done = Arc::new(tokio::sync::Notify::new());
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(done.clone()),
+        ));
+
+        for (port, request) in [
+            (40300, "not http\r\n\r\n"),
+            (40301, "GET / HTTP/1.1\r\nHost: elsewhere.example\r\n\r\n"),
+            (
+                40302,
+                "PUT /v0/put/a.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 1\r\n\r\n",
+            ),
+        ] {
+            let mut conn = cli
+                .tcp_connect(SocketAddr::new(peer_a, port), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            conn.write_all(request.as_bytes()).await.unwrap();
+            assert!(
+                timeout(IDLE_TIMEOUT / 2, done.notified()).await.is_err(),
+                "the answer to {request:?} must still wait for the peer"
+            );
+            timeout(IDLE_TIMEOUT, done.notified())
+                .await
+                .unwrap_or_else(|_| panic!("the refusal of {request:?} must end"));
+            drop(conn);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_header_read_times_out_and_releases_slot() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let mut conn = cli
+            .tcp_connect(SocketAddr::new(peer_a, 40000), SocketAddr::new(node, 8080))
+            .await
+            .unwrap();
+        // Send incomplete headers (no \r\n\r\n) and stall.
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: peer\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(HEADER_TIMEOUT + Duration::from_secs(5)).await;
+        let mut buf = [0u8; 16];
+        let end = timeout(Duration::from_secs(1), conn.read(&mut buf))
+            .await
+            .expect("stalled header read must close within 1s after HEADER_TIMEOUT");
+        assert!(
+            matches!(end, Ok(0) | Err(_)),
+            "stalled header read must be closed after HEADER_TIMEOUT, got {end:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_like_peerapi_requests_get_security_headers_and_go_clients_do_not() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = Arc::new(view_with(true, &[Ipv4Addr::new(100, 64, 0, 9)]));
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let send = |port: u16, req: &'static str| {
+            let cli = cli.clone();
+            async move {
+                let mut conn = cli
+                    .tcp_connect(SocketAddr::new(peer_a, port), SocketAddr::new(node, 8080))
+                    .await
+                    .unwrap();
+                conn.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                conn.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8(resp).unwrap()
+            }
+        };
+
+        let expected_csp = "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; script-src 'none'; script-src-elem 'none'; script-src-attr 'none'; style-src 'unsafe-inline'\r\n";
+        let cases = [
+            (
+                40100,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: Mozilla/5.0\r\n\r\n",
+                true,
+            ),
+            (
+                40101,
+                "GET / HTTP/1.1\r\nHost: peer\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+                true,
+            ),
+            (
+                40102,
+                "GET / HTTP/1.1\r\nHost: peer\r\nAccept-Language: en-US\r\n\r\n",
+                true,
+            ),
+            (
+                40103,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: one two three four\r\n\r\n",
+                true,
+            ),
+            (
+                40104,
+                "GET / HTTP/1.1\r\nHost: peer\r\nUser-Agent: Go-http-client/1.1\r\n\r\n",
+                false,
+            ),
+        ];
+
+        for (port, req, want_headers) in cases {
+            let resp = timeout(Duration::from_secs(10), send(port, req))
+                .await
+                .unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp:?}");
+            assert_eq!(
+                resp.contains(expected_csp),
+                want_headers,
+                "CSP header mismatch for {req:?}: {resp:?}"
+            );
+            assert_eq!(
+                resp.contains("X-Frame-Options: DENY\r\n"),
+                want_headers,
+                "X-Frame-Options mismatch for {req:?}: {resp:?}"
+            );
+            assert_eq!(
+                resp.contains("X-Content-Type-Options: nosniff\r\n"),
+                want_headers,
+                "X-Content-Type-Options mismatch for {req:?}: {resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_taildrop_upload_succeeds_and_truncated_chunked_upload_is_not_finalized() {
+        use netstack::HasChannel;
+
+        let (node, peer_a) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let mut me = node_at("self", "100.64.0.1");
+        me.user_id = 10;
+        me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+        let mut node_a = node_at("nA", "100.64.0.9");
+        node_a.id = 2;
+        node_a.user_id = 10;
+        let view = Arc::new(view_with_nodes(me, &[node_a]));
+        let (root, store) = tmp_store();
+
+        let (mut server, mut client) = netstack::piped_pair(Default::default());
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([peer_a]).await.unwrap();
+        tasks.spawn(serve(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            watch::channel(view).1,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+        ));
+
+        let all = async {
+            // Complete chunked upload (including a chunk extension and trailing header).
+            let mut conn = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40200), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let req = "PUT /v0/put/a.txt HTTP/1.1\r\nHost: peer\r\nTransfer-Encoding: chunked\r\n\r\n\
+                       5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            conn.read_to_end(&mut resp).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200 OK\r\n") && resp_str.ends_with("\r\n\r\n{}\n"),
+                "chunked PUT must return 200 OK, got: {resp_str:?}"
+            );
+            assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello world");
+
+            // Cut-off chunked upload (no terminating 0-length chunk) must NOT be finalized.
+            let mut cut = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40201), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let cut_req = "PUT /v0/put/cut.txt HTTP/1.1\r\nHost: peer\r\nTransfer-Encoding: chunked\r\n\r\n\
+                           5\r\nhello\r\n";
+            cut.write_all(cut_req.as_bytes()).await.unwrap();
+            cut.shutdown().await.unwrap();
+            let mut cut_resp = Vec::new();
+            drop(cut.read_to_end(&mut cut_resp).await);
+            assert!(
+                !root.join("cut.txt").exists(),
+                "cut-off chunked body must not be stored as complete"
+            );
+
+            // Ambiguous Transfer-Encoding + Content-Length must be refused with 400.
+            let mut both = cli
+                .tcp_connect(SocketAddr::new(peer_a, 40202), SocketAddr::new(node, 8080))
+                .await
+                .unwrap();
+            let both_req = "PUT /v0/put/both.txt HTTP/1.1\r\nHost: peer\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            both.write_all(both_req.as_bytes()).await.unwrap();
+            let mut both_resp = Vec::new();
+            both.read_to_end(&mut both_resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&both_resp).starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "both TE and CL must be 400"
+            );
+        };
+        timeout(Duration::from_secs(15), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn address_that_leaves_and_returns_between_views_still_aborts_old_request() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig::from_control_config(&ts_control::Config::default()),
+        );
+        let ip = src("100.64.0.9").ip();
+        let make_state = |peer: ts_control::Node| {
+            let mut db = crate::peer_tracker::PeerDb::default();
+            db.upsert(&reachable(peer));
+            crate::peer_tracker::PeerState {
+                upserts: Default::default(),
+                deletions: Default::default(),
+                peers: Arc::new(db),
+                silent_disco: false,
+                withdrawn: false,
+                map: None,
+                self_key: None,
+            }
+        };
+        let peer = |id: i64, hostname: &str| {
+            let mut p = node_at(&format!("n{id}"), "100.64.0.9");
+            p.id = id;
+            p.hostname = hostname.to_owned();
+            p
+        };
+
+        let mut view = DnsView::new(&env, false);
+        let state_a = make_state(peer(2, "alpha"));
+        view.update(&env, None, Some(&state_a));
+        let v1 = Arc::new(view.clone());
+
+        let callers = Callers::new(v1.clone());
+        let (view_tx, view_rx) = watch::channel(v1);
+        let (call, _reg) = callers.enter(ip, &view_rx).unwrap();
+        assert!(call.view(&view_rx).is_some());
+
+        // Move the address to peer B and immediately back to peer A before `callers.moved` runs.
+        let state_b = make_state(peer(3, "beta"));
+        view.update(&env, None, Some(&state_b));
+        let state_a2 = make_state(peer(2, "alpha"));
+        view.update(&env, None, Some(&state_a2));
+        let v3 = Arc::new(view.clone());
+        view_tx.send_replace(v3.clone());
+
+        // Even before `moved` runs, `call.view` must see the address left and returned.
+        assert!(
+            call.view(&view_rx).is_none(),
+            "old call must not get a view after its address left and returned"
+        );
+        let moved = callers.moved(v3);
+        assert!(
+            moved.contains(&ip),
+            "address that left and returned between views must be aborted, got {moved:?}"
+        );
+        assert!(call.handle.is_aborted());
+        callers.aborted(&moved);
+
+        // A rename of the same peer without losing the address must NOT abort a new call.
+        let (call2, _reg2) = callers.enter(ip, &view_rx).unwrap();
+        let state_a_renamed = make_state(peer(2, "alpha-renamed"));
+        view.update(&env, None, Some(&state_a_renamed));
+        let v4 = Arc::new(view.clone());
+        view_tx.send_replace(v4.clone());
+        assert!(call2.view(&view_rx).is_some());
+        assert!(callers.moved(v4).is_empty());
+        assert!(!call2.handle.is_aborted());
+
+        // Moving to nobody and back between views also aborts old requests, and removed addresses
+        // do not accumulate in `address_epochs`.
+        let empty_state = crate::peer_tracker::PeerState {
+            upserts: Default::default(),
+            deletions: Default::default(),
+            peers: Arc::new(crate::peer_tracker::PeerDb::default()),
+            silent_disco: false,
+            withdrawn: false,
+            map: None,
+            self_key: None,
+        };
+        for i in 10..210i64 {
+            let mut ep = node_at(&format!("e{i}"), &format!("100.64.2.{i}"));
+            ep.id = i;
+            let st = make_state(ep);
+            view.update(&env, None, Some(&st));
+        }
+        view.update(&env, None, Some(&empty_state));
+        assert_eq!(
+            view.address_epochs.len(),
+            0,
+            "removed addresses must not accumulate in address_epochs"
+        );
+        let state_a_back = make_state(peer(2, "alpha-back"));
+        view.update(&env, None, Some(&state_a_back));
+        assert_eq!(view.address_epochs.len(), 2);
+        let v5 = Arc::new(view);
+        view_tx.send_replace(v5.clone());
+        assert!(call2.view(&view_rx).is_none());
+        let moved2 = callers.moved(v5);
+        assert!(moved2.contains(&ip));
+        assert!(call2.handle.is_aborted());
+    }
+
+    /// Bytes of a chunk extension carry no file data, but the peer is not idle while it sends them.
+    #[tokio::test(start_paused = true)]
+    async fn slow_chunk_framing_is_not_idle() {
+        let (root, store) = tmp_store();
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let (_v_tx, view_rx) = watch::channel(Arc::new(view));
+        let (_f_tx, filter_rx) = watch::channel(None);
+        let (_g_tx, grants_rx) = watch::channel(Arc::new(Vec::new()));
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let handler = tokio::spawn(async move {
+            handle_taildrop_put_stream(
+                server,
+                Vec::new(),
+                0,
+                "",
+                "slow.txt".to_owned(),
+                Ok(0),
+                Ok(PutBodyFraming::Chunked),
+                src("100.64.0.9"),
+                &view_rx,
+                &filter_rx,
+                &grants_rx,
+                Some(store),
+            )
+            .await
+        });
+
+        for part in ["5", ";e", "xt", "=1", "\r\nhello\r\n0\r\n\r\n"] {
+            client.write_all(part.as_bytes()).await.unwrap();
+            tokio::time::sleep(IDLE_TIMEOUT / 2).await;
+        }
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        handler.await.unwrap().unwrap();
+        assert!(
+            resp.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert_eq!(std::fs::read(root.join("slow.txt")).unwrap(), b"hello");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn upload_ended_by_moved_address_writes_no_500_and_returns_ok() {
+        let (root, store) = tmp_store();
+        let peer_ip = src("100.64.0.9").ip();
+        let view = view_with(true, &["100.64.0.9".parse().unwrap()]);
+        let (_v_tx, view_rx) = watch::channel(Arc::new(view));
+        let (_f_tx, filter_rx) = watch::channel(None);
+        let (_g_tx, grants_rx) = watch::channel(Arc::new(Vec::new()));
+        let outside = ts_dataplane::PeerApiOnlySources::default();
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let outside_for_handler = outside.clone();
+        let store_for_handler = store.clone();
+        let handler = tokio::spawn(async move {
+            let checked = InsideLock {
+                stream: server,
+                peer: peer_ip,
+                outside: &outside_for_handler,
+            };
+            handle_taildrop_put_stream(
+                checked,
+                Vec::new(),
+                0,
+                "",
+                "moved.bin".to_owned(),
+                Ok(0),
+                Ok(PutBodyFraming::ContentLength(10)),
+                src("100.64.0.9"),
+                &view_rx,
+                &filter_rx,
+                &grants_rx,
+                Some(store_for_handler),
+            )
+            .await
+        });
+
+        client.write_all(b"abc").await.unwrap();
+        // Move the address to a peer outside tailnet lock mid-upload, then send more bytes so
+        // `InsideLock::poll_read` fires `PermissionDenied`.
+        outside.add(peer_ip);
+        let _unused = client.write_all(b"def").await;
+        let res = handler.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "moved-address upload end must return Ok(()) quietly without attempting 500, got {res:?}"
+        );
+        let mut resp = Vec::new();
+        drop(client.read_to_end(&mut resp).await);
+        assert!(
+            resp.is_empty(),
+            "moved-address upload end must not write a 500 reply, got {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        assert!(!root.join("moved.bin").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn taildrop_download_answer_in_send_buffer_is_cut_off_when_address_moves() {
+        use netstack::HasChannel;
+
+        let (node, address) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = |peer_id: i64| {
+            let mut me = node_at("self", "100.64.0.1");
+            me.user_id = 10;
+            me.cap_map.insert(FILE_SHARING_NODE_CAP.into(), vec![]);
+            let mut peer = node_at(&format!("n{peer_id}"), "100.64.0.9");
+            peer.id = peer_id;
+            peer.user_id = 10;
+            Arc::new(view_with_nodes(me, &[peer]))
+        };
+
+        // Small receive buffer so the NDJSON block-checksum reply stays in the send buffer.
+        let config = netstack::netcore::Config {
+            tcp_receive_buffer_size: Some(64),
+            ..Default::default()
+        };
+        let (mut server, mut client) = netstack::piped_pair(config);
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([address]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view(2));
+        let (root, store) = tmp_store();
+        // Create a 5-block partial file owned by peer n2 so `GET /v0/put/big.bin` produces ~500
+        // bytes of NDJSON — far larger than the 64-byte receive window.
+        let data = vec![0x5Au8; crate::taildrop::BLOCK_SIZE * 4 + 10];
+        std::fs::write(root.join("big.bin.n2.partial"), &data).unwrap();
+
+        let request_done = Arc::new(tokio::sync::Notify::new());
+        let listener = bind(&srv, 8080).await.unwrap();
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            listener,
+            view_rx,
+            watch::channel(None).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            Some(store),
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(request_done.clone()),
+        ));
+
+        let all = async {
+            let connect = async |port| {
+                let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                cli.tcp_connect(from, to).await.unwrap()
+            };
+            let mut asked = connect(41000).await;
+            let request = "GET /v0/put/big.bin HTTP/1.1\r\nHost: peer\r\n\r\n";
+            asked.write_all(request.as_bytes()).await.unwrap();
+            // Wait until the handler has written and flushed all 5 NDJSON blocks into the TCP
+            // send buffer (on a condition, never a fixed sleep).
+            request_done.notified().await;
+            let mut waits = connect(41001).await;
+
+            // Move the address to peer n3 while the full NDJSON reply sits in the send buffer.
+            view_tx.send(view(3)).unwrap();
+            let end = waits.read(&mut [0; 1]).await;
+            assert!(matches!(end, Err(_) | Ok(0)));
+
+            let mut answer = Vec::new();
+            let _reset = asked.read_to_end(&mut answer).await;
+            let lines = String::from_utf8_lossy(&answer)
+                .lines()
+                .filter(|l| l.starts_with('{'))
+                .count();
+            assert!(
+                lines < 5,
+                "cut-off Taildrop download must not deliver all 5 checksum blocks, got {lines}"
+            );
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn doh_answer_in_send_buffer_is_cut_off_when_address_moves() {
+        use netstack::HasChannel;
+        use ts_dns_wire::{Name, QType, encode_query};
+
+        #[derive(Debug)]
+        struct AllowAll;
+        impl ts_packetfilter::Filter for AllowAll {
+            fn match_for(
+                &self,
+                _info: &ts_packetfilter::PacketInfo,
+                _caps: ts_packetfilter::filter::CapIter,
+            ) -> Option<&str> {
+                Some("allow")
+            }
+        }
+
+        let (node, address) = (src("100.64.0.1").ip(), src("100.64.0.9").ip());
+        let view = |peer_id: i64| {
+            let mut me = node_at("self", "100.64.0.1");
+            me.hostname = "selfhost".into();
+            me.extra.name = "selfhost.tailnet.ts.net.".into();
+            let mut peer = node_at(&format!("n{peer_id}"), "100.64.0.9");
+            peer.id = peer_id;
+            let mut v = view_with_nodes(me, &[peer]);
+            v.cfg.magic_dns = true;
+            Arc::new(v)
+        };
+
+        // Small receive buffer so the HTTP 200 + DNS answer stays in the send buffer.
+        let config = netstack::netcore::Config {
+            tcp_receive_buffer_size: Some(64),
+            ..Default::default()
+        };
+        let (mut server, mut client) = netstack::piped_pair(config);
+        let (srv, cli) = (server.command_channel(), client.command_channel());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = server.run_tokio().await;
+        });
+        tasks.spawn(async move {
+            let _ = client.run_tokio().await;
+        });
+        srv.set_ips([node]).await.unwrap();
+        cli.set_ips([address]).await.unwrap();
+        let (view_tx, view_rx) = watch::channel(view(2));
+        let filter = crate::packetfilter::PacketFilterState(Arc::new(AllowAll));
+
+        let request_done = Arc::new(tokio::sync::Notify::new());
+        tasks.spawn(serve_with_hooks(
+            srv.clone(),
+            srv.clone().into(),
+            bind(&srv, 8080).await.unwrap(),
+            view_rx,
+            watch::channel(Some(filter)).1,
+            watch::channel(Arc::new(Vec::new())).1,
+            false,
+            watch::channel(None).1.into(),
+            None,
+            FunnelIngressSlot::default(),
+            None,
+            Default::default(),
+            watch::channel(0).1,
+            Some(request_done.clone()),
+        ));
+
+        let all = async {
+            let connect = async |port| {
+                let (from, to) = (SocketAddr::new(address, port), SocketAddr::new(node, 8080));
+                cli.tcp_connect(from, to).await.unwrap()
+            };
+            let qname = Name(vec![
+                "selfhost".into(),
+                "tailnet".into(),
+                "ts".into(),
+                "net".into(),
+            ]);
+            let query = encode_query(0x1234, &qname, &QType::A, 1);
+            let req_head = format!(
+                "POST /dns-query HTTP/1.1\r\nHost: peer\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                query.len()
+            );
+            let mut asked = connect(42000).await;
+            asked.write_all(req_head.as_bytes()).await.unwrap();
+            asked.write_all(&query).await.unwrap();
+            // Wait until the DoH handler has written and flushed the full reply into the TCP send
+            // buffer before moving the address.
+            request_done.notified().await;
+            let mut waits = connect(42001).await;
+
+            // Move the address to peer n3 while the DoH reply is waiting in the send buffer.
+            view_tx.send(view(3)).unwrap();
+            let end = waits.read(&mut [0; 1]).await;
+            assert!(matches!(end, Err(_) | Ok(0)));
+
+            let mut answer = Vec::new();
+            let _reset = asked.read_to_end(&mut answer).await;
+            let complete = find_header_end(&answer).is_some_and(|hdr_end| {
+                let head = String::from_utf8_lossy(&answer[..hdr_end]);
+                let cl = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok());
+                cl.is_some_and(|len| answer.len() >= hdr_end + len)
+            });
+            assert!(
+                !complete,
+                "cut-off DoH answer must not be delivered in full after address move"
+            );
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap();
     }
 }

@@ -18,12 +18,13 @@
 //!
 //! # DNS-01 flow ([RFC 8555] §7) implemented by [`issue_certificate`]
 //!
-//! 1. account key (ECDSA P-256), 2. fetch directory + seed a `Replay-Nonce`, 3. `newAccount`
+//! 1. account key (ECDSA P-256), 2. fetch the directory and a `Replay-Nonce`, 3. `newAccount`
 //! (`jwk` header) → account URL (the `kid`), 4. `newOrder` → authorization + finalize URLs,
 //! 5. POST-as-GET the authorization → the `dns-01` challenge `token`, 6. compute the key
 //! authorization + TXT digest ([RFC 8555] §8.1/§8.4, [RFC 7638] §3) and publish it via the
-//! [`crate::cert::PublishTxt`] seam (control's `set-dns`), 7. signal the challenge ready, poll the
-//! authorization to `valid`, 8. finalize with a fresh-cert-key CSR, poll the order to `valid`,
+//! [`crate::cert::PublishTxt`] seam (control's `set-dns`), 7. after the last record, wait until the CA
+//! can see them ([`crate::cert::PublishTxt::settle`]), signal every challenge ready, poll the
+//! authorizations to `valid` and the order to `ready`, 8. finalize with a fresh-cert-key CSR, poll the order to `valid`,
 //! 9. download the PEM chain and assemble an [`IssuedCert`] (the chain + leaf-key PEMs and a
 //! [`CertifiedKey`] built from them via [`crate::cert::certified_key_from_pem`]).
 //!
@@ -48,6 +49,7 @@
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngExt as _;
 use ring::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
@@ -77,6 +79,32 @@ const DEFAULT_POLL_DELAY: Duration = Duration::from_secs(2);
 /// Go waits for whatever `Retry-After` the CA sends. The cap only stops one huge or hostile value
 /// from parking a renewal for days; with [`MAX_POLL_TRIES`] it bounds the total poll wait.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How often one request is sent at least, before the last error of the CA is returned.
+///
+/// An order can be older than [`MAX_RETRY_TIME`], because the CA can ask for long waits between polls.
+/// A request then still has these tries.
+const MAX_REQUEST_TRIES: u32 = 6;
+
+/// How long after the start of an order a request is still sent more than [`MAX_REQUEST_TRIES`] times.
+/// The wait before that try and the time to get a new nonce count too.
+///
+/// Go tries again until its caller gives up (`tempfork/acme/http.go:172-204`). There is no such caller
+/// for a renewal in the background, so the time is limited here. Go v1.106.8 has no such limit. The
+/// later `issuanceTimeout` of Go (commit 61111234e) is also ten minutes, but for the whole order.
+const MAX_RETRY_TIME: Duration = Duration::from_secs(10 * 60);
+
+/// Longest wait before a retry when the CA names none. Go `defaultBackoff`
+/// (`tempfork/acme/http.go:68-90`).
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Longest wait that a rate limit may ask for and still be waited out inside one order. After a
+/// longer one the caller gets [`CertError::RateLimited`] and can decide.
+const MAX_RATE_LIMIT_WAIT: Duration = MAX_RETRY_BACKOFF;
+
+/// Longest `Retry-After` of a rate limit that is taken as given (7 days, the longest period over
+/// which Let's Encrypt counts). It bounds how long one wrong value can stop a domain.
+const MAX_RATE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Per-request timeout for a single ACME HTTP round-trip (connect + send + read response).
 ///
@@ -226,23 +254,40 @@ fn build_jws(
 /// The DNS-01 challenge material for one authorization: the full TXT record name and its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Dns01Challenge {
-    /// The full record name to publish: `_acme-challenge.<name>`.
+    /// The full record name to publish: `_acme-challenge.<name>`, without the `*.` of a wildcard.
     record_name: String,
     /// The base64url-unpadded TXT value (always 43 chars): `b64u(SHA256(key_authorization))`.
     txt_value: String,
 }
 
+/// The names to order for `name`: `name`, and for a wildcard also the name below it, which the
+/// wildcard does not cover. Go `issueACMECert` and `certRequest` (`feature/acme/cert.go:517-526`,
+/// `feature/acme/certstore.go:312-320`).
+pub(crate) fn order_names(name: &str) -> Vec<String> {
+    core::iter::once(name)
+        .chain(name.strip_prefix("*."))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Compute the DNS-01 record name + TXT value for `name` from the challenge `token` and the
 /// account key's thumbprint ([RFC 8555] §8.1/§8.4).
 ///
-/// Pure (no I/O), so it is unit-testable without a network. The key authorization is
+/// Pure (no I/O), so it is unit-testable without a network.
+///
+/// The CA validates a wildcard at the name below it, so the record of `*.host` is
+/// `_acme-challenge.host` ([RFC 8555] §8.4; Go `fulfillACMEDNS01Challenge`,
+/// `feature/acme/cert.go:671-673`). The key authorization is
 /// `"{token}.{thumbprint}"` and the published TXT value is `b64u_nopad(SHA256(key_authorization))`.
 fn prepare_dns01(name: &str, token: &str, account_key: &AcmeAccountKey) -> Dns01Challenge {
     let thumbprint = account_key.jwk_thumbprint();
     let key_authorization = format!("{token}.{thumbprint}");
     let txt_value = b64u(&sha256(key_authorization.as_bytes()));
     Dns01Challenge {
-        record_name: format!("_acme-challenge.{name}"),
+        record_name: format!(
+            "_acme-challenge.{}",
+            name.strip_prefix("*.").unwrap_or(name)
+        ),
         txt_value,
     }
 }
@@ -269,6 +314,50 @@ impl Parts {
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
+    }
+
+    /// Whether the body is an ACME problem document of `kind`, for example `badNonce`. The case is
+    /// ignored, and only the end of the type is compared, as in Go `isBadNonce`
+    /// (`tempfork/acme/http.go:307-315`).
+    fn is_problem(&self, kind: &str) -> bool {
+        serde_json::from_slice::<Value>(&self.body)
+            .ok()
+            .as_ref()
+            .and_then(|problem| problem.get("type")?.as_str()?.rsplit_once(':'))
+            .is_some_and(|(_, last)| last.eq_ignore_ascii_case(kind))
+    }
+
+    /// Whether the CA refused the request because of a rate limit: status 429, or the problem type
+    /// alone, which is what Go `RateLimit` looks at (`tempfork/acme/types.go:191-206`).
+    fn is_rate_limit(&self) -> bool {
+        self.status == StatusCode::TOO_MANY_REQUESTS || self.is_problem("rateLimited")
+    }
+
+    /// The wait that the `Retry-After` header asks for, if there is a usable one.
+    fn retry_after(&self) -> Option<Duration> {
+        self.header("retry-after").as_deref().and_then(retry_after)
+    }
+
+    /// How long to wait before the request that got this answer is sent again, or `None` if another
+    /// try cannot help, a rate limit lasts longer than [`MAX_RATE_LIMIT_WAIT`], or there were
+    /// [`MAX_REQUEST_TRIES`] and `elapsed` with the wait is not less than [`MAX_RETRY_TIME`].
+    ///
+    /// Go `Client.post` and `isRetriable` (`tempfork/acme/http.go:172-204`, `:321-323`): a used or
+    /// unknown nonce, a server error and a rate limit are worth another try.
+    fn retry_delay(&self, tries: u32, elapsed: Duration) -> Option<Duration> {
+        let retriable =
+            self.is_problem("badNonce") || self.status.is_server_error() || self.is_rate_limit();
+        let named = self.retry_after();
+        let too_long = self.is_rate_limit() && named > Some(MAX_RATE_LIMIT_WAIT);
+        if !retriable || too_long {
+            return None;
+        }
+        let wait = match named {
+            Some(wait) => wait.min(MAX_RETRY_AFTER),
+            None => Duration::from_secs(1 << (tries - 1).min(30)).min(MAX_RETRY_BACKOFF),
+        };
+        let wait = wait + Duration::from_millis(rand::rng().random_range(1..=1000));
+        (tries < MAX_REQUEST_TRIES || elapsed + wait < MAX_RETRY_TIME).then_some(wait)
     }
 }
 
@@ -414,46 +503,103 @@ fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
     })
 }
 
-/// A live ACME session: the directory, the account `kid`, and the current `Replay-Nonce`.
-struct Session {
+/// [`acme_get`] with the retries of [`Parts::retry_delay`]. Go `Client.get`
+/// (`tempfork/acme/http.go:128-156`). `what` names the resource for the error.
+///
+/// `start` is the start of the order. The request has no nonce that the CA could refuse, so such an
+/// answer gets no time beyond the first tries.
+async fn acme_get_retrying(
+    url: &Url,
+    what: &str,
+    start: tokio::time::Instant,
+) -> Result<Parts, CertError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let parts = acme_get(url).await?;
+        if parts.status.is_success() {
+            return Ok(parts);
+        }
+        let elapsed = if parts.is_problem("badNonce") {
+            MAX_RETRY_TIME
+        } else {
+            start.elapsed()
+        };
+        let Some(delay) = parts.retry_delay(tries, elapsed) else {
+            return Err(status_err(what, &parts));
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// A live ACME session: the account key, the directory, the account `kid` and the current
+/// `Replay-Nonce`.
+struct Session<'a> {
+    /// Signs every request.
+    account_key: &'a AcmeAccountKey,
     /// The directory endpoints.
     directory: Directory,
     /// The account URL returned by `newAccount`, used as the `kid` for every later request.
-    kid: String,
-    /// The most recent `Replay-Nonce` (each response refreshes it).
-    nonce: String,
+    kid: Option<String>,
+    /// The nonce of the last answer, until a request uses it.
+    nonce: Option<String>,
+    /// When the order started.
+    start: tokio::time::Instant,
 }
 
-impl Session {
-    /// Take the current nonce, leaving an empty placeholder (it must be refreshed per response).
-    fn take_nonce(&mut self) -> String {
-        std::mem::take(&mut self.nonce)
+impl Session<'_> {
+    /// The nonce for the next request. It is used only once: without a fresh one from the last
+    /// answer, the CA is asked for one (Go `popNonce`, `tempfork/acme/acme.go:692-717`).
+    async fn next_nonce(&mut self) -> Result<String, CertError> {
+        if let Some(nonce) = self.nonce.take() {
+            return Ok(nonce);
+        }
+        acme_get_retrying(&self.directory.new_nonce, "newNonce", self.start)
+            .await?
+            .header("replay-nonce")
+            .ok_or_else(|| CertError::Acme("newNonce response missing Replay-Nonce".into()))
     }
-}
 
-/// POST `payload` to `url` with a `kid`-keyed JWS, refreshing the session nonce from the response.
-///
-/// `payload` is empty (`&[]`) for POST-as-GET. Returns the collected [`Parts`] (status + headers +
-/// body).
-async fn signed_post(
-    session: &mut Session,
-    account_key: &AcmeAccountKey,
-    url: &Url,
-    payload: &[u8],
-) -> Result<Parts, CertError> {
-    let nonce = session.take_nonce();
-    let jws = build_jws(
-        account_key,
-        url.as_str(),
-        &nonce,
-        JwsKey::Kid(&session.kid),
-        payload,
-    )?;
-    let parts = acme_post(url, jws).await?;
-    if let Some(n) = parts.header("replay-nonce") {
-        session.nonce = n;
+    /// POST `payload` to `url`, signed with the account, and return the answer if it is a success.
+    /// An answer that is worth another try gets one, with a new nonce and signature
+    /// ([`Parts::retry_delay`]).
+    ///
+    /// `payload` is empty (`&[]`) for POST-as-GET. `what` names the request for the error.
+    async fn post(&mut self, what: &str, url: &Url, payload: &[u8]) -> Result<Parts, CertError> {
+        let mut tries = 0;
+        loop {
+            let nonce = self.next_nonce().await?;
+            let key = self.kid.as_deref().map_or(JwsKey::Jwk, JwsKey::Kid);
+            let jws = build_jws(self.account_key, url.as_str(), &nonce, key, payload)?;
+            let parts = acme_post(url, jws).await?;
+            self.nonce = parts.header("replay-nonce");
+            if parts.status.is_success() {
+                return Ok(parts);
+            }
+            tries += 1;
+            let Some(delay) = parts.retry_delay(tries, self.start.elapsed()) else {
+                return Err(status_err(what, &parts));
+            };
+            tracing::debug!(
+                what,
+                status = %parts.status,
+                ?delay,
+                "the ACME CA refused a request; trying it again"
+            );
+            tokio::time::sleep(delay).await;
+            if parts.is_problem("badNonce") {
+                // As in Go, trust no nonce from before this answer, and not the one in it.
+                self.nonce = None;
+            }
+            if tries >= MAX_REQUEST_TRIES {
+                let end = self.start + MAX_RETRY_TIME;
+                let Ok(nonce) = tokio::time::timeout_at(end, self.next_nonce()).await else {
+                    return Err(status_err(what, &parts));
+                };
+                self.nonce = Some(nonce?);
+            }
+        }
     }
-    Ok(parts)
 }
 
 /// The product of one successful ACME issuance: the ready-to-serve [`CertifiedKey`] **plus** the
@@ -482,7 +628,25 @@ pub struct IssuedCert {
     pub key_pem: String,
 }
 
+fn build_csr(names: Vec<String>) -> Result<(Vec<u8>, String), CertError> {
+    let mut cert_params = rcgen::CertificateParams::new(names)
+        .map_err(|e| CertError::Acme(format!("building CSR params: {e}")))?;
+    // Clear rcgen's default CommonName ("rcgen self signed cert"): Let's Encrypt treats a
+    // non-empty CN as a requested identifier and rejects the finalize request when it does not
+    // match the order. Leaving the subject empty lets the SAN carry the domain without hitting
+    // the 64-byte CommonName length limit.
+    cert_params.distinguished_name = rcgen::DistinguishedName::new();
+    let cert_key = rcgen::KeyPair::generate()
+        .map_err(|e| CertError::Acme(format!("generating cert key: {e}")))?;
+    let csr = cert_params
+        .serialize_request(&cert_key)
+        .map_err(|e| CertError::Acme(format!("serializing CSR: {e}")))?;
+    Ok((csr.der().to_vec(), cert_key.serialize_pem()))
+}
+
 /// Issue a real certificate for `name` via the full RFC 8555 DNS-01 flow against `directory_url`.
+///
+/// The certificate for a wildcard `*.host` also covers `host`.
 ///
 /// `account_key` is the persisted ACME account key (see [`AcmeAccountKey::generate`]); `publisher`
 /// is the control-plane seam ([`PublishTxt`]) that publishes the `_acme-challenge.<name>` TXT.
@@ -503,56 +667,39 @@ pub async fn issue_certificate(
     account_key: &AcmeAccountKey,
     publisher: &(impl PublishTxt + Sync),
 ) -> Result<IssuedCert, CertError> {
+    let start = tokio::time::Instant::now();
     // 1. Directory.
-    let dir = acme_get(directory_url).await?;
-    let directory = parse_directory(&dir.body)?;
-
-    // 2. Seed a nonce (HEAD-equivalent GET to newNonce; the body is discarded).
-    let nonce = acme_get(&directory.new_nonce)
-        .await?
-        .header("replay-nonce")
-        .ok_or_else(|| CertError::Acme("newNonce response missing Replay-Nonce".into()))?;
+    let dir = acme_get_retrying(directory_url, "directory", start).await?;
+    // 2. The first request asks for a nonce.
+    let mut session = Session {
+        account_key,
+        directory: parse_directory(&dir.body)?,
+        kid: None,
+        nonce: None,
+        start,
+    };
 
     // 3. newAccount (jwk header) → the account URL is the kid for all later requests.
     let account_payload = serde_json::json!({"termsOfServiceAgreed": true}).to_string();
-    let account_jws = build_jws(
-        account_key,
-        directory.new_account.as_str(),
-        &nonce,
-        JwsKey::Jwk,
-        account_payload.as_bytes(),
-    )?;
-    let account_resp = acme_post(&directory.new_account, account_jws).await?;
-    if !account_resp.status.is_success() {
-        return Err(status_err("newAccount", &account_resp));
-    }
-    let kid = account_resp
+    let new_account_url = session.directory.new_account.clone();
+    let kid = session
+        .post("newAccount", &new_account_url, account_payload.as_bytes())
+        .await?
         .header("location")
         .ok_or_else(|| CertError::Acme("newAccount response missing Location (kid)".into()))?;
-    let nonce = account_resp
-        .header("replay-nonce")
-        .ok_or_else(|| CertError::Acme("newAccount response missing Replay-Nonce".into()))?;
-
-    let mut session = Session {
-        directory,
-        kid,
-        nonce,
-    };
+    session.kid = Some(kid);
 
     // 4. newOrder.
-    let order_payload =
-        serde_json::json!({"identifiers": [{"type": "dns", "value": name}]}).to_string();
+    let names = order_names(name);
+    let identifiers: Vec<Value> = names
+        .iter()
+        .map(|name| serde_json::json!({"type": "dns", "value": name}))
+        .collect();
+    let order_payload = serde_json::json!({"identifiers": identifiers}).to_string();
     let new_order_url = session.directory.new_order.clone();
-    let order_resp = signed_post(
-        &mut session,
-        account_key,
-        &new_order_url,
-        order_payload.as_bytes(),
-    )
-    .await?;
-    if !order_resp.status.is_success() {
-        return Err(status_err("newOrder", &order_resp));
-    }
+    let order_resp = session
+        .post("newOrder", &new_order_url, order_payload.as_bytes())
+        .await?;
     let order_url = order_resp
         .header("location")
         .ok_or_else(|| CertError::Acme("newOrder response missing Location (order URL)".into()))?;
@@ -564,24 +711,25 @@ pub async fn issue_certificate(
         .ok_or_else(|| CertError::Acme("order missing authorizations".into()))?
         .iter()
         .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+        .map(|url| Url::parse(url).map_err(|e| CertError::Acme(format!("authorization URL: {e}"))))
+        .collect::<Result<Vec<_>, _>>()?;
     let finalize_url = order
         .get("finalize")
         .and_then(Value::as_str)
         .ok_or_else(|| CertError::Acme("order missing finalize URL".into()))?
         .to_string();
 
-    // 5–7. For each authorization: find dns-01, publish TXT, signal ready, poll to valid.
+    // 5–6. For each authorization: find dns-01, publish TXT.
+    let mut challenge_urls = Vec::new();
     for authz_url in &authorizations {
-        let authz_url = Url::parse(authz_url)
-            .map_err(|e| CertError::Acme(format!("authorization URL: {e}")))?;
-        let authz_resp = signed_post(&mut session, account_key, &authz_url, &[]).await?;
-        if !authz_resp.status.is_success() {
-            return Err(status_err("authorization", &authz_resp));
-        }
+        let authz_resp = session.post("authorization", authz_url, &[]).await?;
         let authz: Value = serde_json::from_slice(&authz_resp.body)
             .map_err(|e| CertError::Acme(format!("authorization JSON: {e}")))?;
+        // The CA can reuse the authorization of an earlier order (Go `issueACMECert`,
+        // `feature/acme/cert.go:704-706`).
+        if authz.get("status").and_then(Value::as_str) == Some("valid") {
+            continue;
+        }
         let challenge = authz
             .get("challenges")
             .and_then(Value::as_array)
@@ -605,50 +753,45 @@ pub async fn issue_certificate(
             .publish_txt(&dns01.record_name, &dns01.txt_value)
             .await?;
 
-        // 7. Signal ready: POST the challenge URL with payload `{}`.
-        let challenge_url = Url::parse(&challenge_url)
-            .map_err(|e| CertError::Acme(format!("challenge URL: {e}")))?;
-        let ready_resp = signed_post(&mut session, account_key, &challenge_url, b"{}").await?;
-        if !ready_resp.status.is_success() {
-            return Err(status_err("challenge-ready", &ready_resp));
-        }
-
-        // Poll the authorization to valid.
-        poll_status(&mut session, account_key, &authz_url, "authorization").await?;
+        challenge_urls.push(
+            Url::parse(&challenge_url)
+                .map_err(|e| CertError::Acme(format!("challenge URL: {e}")))?,
+        );
     }
+    // 7. Signal ready only when every record is published and had time to spread: both records of a
+    // wildcard have the same name, and a resolver of the CA can keep the first answer it gets (Go
+    // `issueACMECert`, `feature/acme/cert.go:739-751`).
+    if !challenge_urls.is_empty() {
+        publisher.settle().await;
+    }
+    for challenge_url in &challenge_urls {
+        // POST the challenge URL with payload `{}`.
+        session
+            .post("challenge-ready", challenge_url, b"{}")
+            .await?;
+    }
+    for authz_url in &authorizations {
+        poll_status(&mut session, authz_url, "authorization", &["valid"]).await?;
+    }
+    // The order becomes `ready` some time after its last authorization is valid, and a CA may refuse
+    // to finalize it before (RFC 8555 section 7.4). Go `WaitOrder` ends at the same two states.
+    let order_url =
+        Url::parse(&order_url).map_err(|e| CertError::Acme(format!("order URL: {e}")))?;
+    poll_status(&mut session, &order_url, "order", &["ready", "valid"]).await?;
 
-    // 8. Finalize: fresh cert key + CSR for `name`.
-    let cert_params = rcgen::CertificateParams::new(vec![name.to_string()])
-        .map_err(|e| CertError::Acme(format!("building CSR params: {e}")))?;
-    let cert_key = rcgen::KeyPair::generate()
-        .map_err(|e| CertError::Acme(format!("generating cert key: {e}")))?;
-    let csr = cert_params
-        .serialize_request(&cert_key)
-        .map_err(|e| CertError::Acme(format!("serializing CSR: {e}")))?;
-    let csr_b64 = b64u(csr.der());
-    let cert_key_pem = cert_key.serialize_pem();
+    // 8. Finalize: fresh cert key + CSR for the names of the order.
+    let (csr_der, cert_key_pem) = build_csr(names)?;
+    let csr_b64 = b64u(&csr_der);
 
-    // Known simplification: we finalize as soon as the last authorization is `valid` without first
-    // polling the order to `ready` (RFC 8555 §7.4 `pending`→`ready`). Most CAs (LE, Pebble) accept
-    // this; a strict CA that enforces the `ready` state could 403 here — a future hardening.
     let finalize_url =
         Url::parse(&finalize_url).map_err(|e| CertError::Acme(format!("finalize URL: {e}")))?;
     let finalize_payload = serde_json::json!({"csr": csr_b64}).to_string();
-    let finalize_resp = signed_post(
-        &mut session,
-        account_key,
-        &finalize_url,
-        finalize_payload.as_bytes(),
-    )
-    .await?;
-    if !finalize_resp.status.is_success() {
-        return Err(status_err("finalize", &finalize_resp));
-    }
+    session
+        .post("finalize", &finalize_url, finalize_payload.as_bytes())
+        .await?;
 
     // 9. Poll the order to valid → it then carries the certificate URL.
-    let order_url =
-        Url::parse(&order_url).map_err(|e| CertError::Acme(format!("order URL: {e}")))?;
-    let final_order = poll_status(&mut session, account_key, &order_url, "order").await?;
+    let final_order = poll_status(&mut session, &order_url, "order", &["valid"]).await?;
     let certificate_url = final_order
         .get("certificate")
         .and_then(Value::as_str)
@@ -658,10 +801,9 @@ pub async fn issue_certificate(
     // 10. Download the PEM chain (POST-as-GET) and assemble the CertifiedKey.
     let certificate_url = Url::parse(&certificate_url)
         .map_err(|e| CertError::Acme(format!("certificate URL: {e}")))?;
-    let cert_resp = signed_post(&mut session, account_key, &certificate_url, &[]).await?;
-    if !cert_resp.status.is_success() {
-        return Err(status_err("certificate-download", &cert_resp));
-    }
+    let cert_resp = session
+        .post("certificate-download", &certificate_url, &[])
+        .await?;
 
     // Assemble the ready-to-serve `CertifiedKey` from the LE chain + the leaf key generated above,
     // and surface those SAME PEMs (one issuance, two consumers). `certified_key_from_pem` verifies
@@ -678,27 +820,24 @@ pub async fn issue_certificate(
     })
 }
 
-/// Poll `url` (POST-as-GET) until its JSON `status` is `valid`, returning the final JSON.
+/// Poll `url` (POST-as-GET) until its JSON `status` is one of `until`, returning the final JSON.
 ///
 /// Errors on `status: "invalid"`, on exhausting [`MAX_POLL_TRIES`], or on HTTP failure. Honors a
 /// `Retry-After` header (seconds, capped at [`MAX_RETRY_AFTER`]) when present, else waits
 /// [`DEFAULT_POLL_DELAY`]. `what` names the resource for error messages.
 async fn poll_status(
-    session: &mut Session,
-    account_key: &AcmeAccountKey,
+    session: &mut Session<'_>,
     url: &Url,
     what: &str,
+    until: &[&str],
 ) -> Result<Value, CertError> {
     for _ in 0..MAX_POLL_TRIES {
-        let resp = signed_post(session, account_key, url, &[]).await?;
-        if !resp.status.is_success() {
-            return Err(status_err(what, &resp));
-        }
+        let resp = session.post(what, url, &[]).await?;
         let delay = poll_delay(resp.header("retry-after").as_deref());
         let value: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| CertError::Acme(format!("{what} poll JSON: {e}")))?;
         match value.get("status").and_then(Value::as_str) {
-            Some("valid") => return Ok(value),
+            Some(status) if until.contains(&status) => return Ok(value),
             Some("invalid") => {
                 return Err(CertError::Acme(format!("{what} became invalid: {value}")));
             }
@@ -708,29 +847,45 @@ async fn poll_status(
         }
     }
     Err(CertError::Acme(format!(
-        "{what} did not reach valid within {MAX_POLL_TRIES} polls"
+        "{what} did not reach {} within {MAX_POLL_TRIES} polls",
+        until.join(" or ")
     )))
 }
 
-/// Delay before the next poll: the `Retry-After` header (seconds) when present, capped at
+/// Delay before the next poll: the `Retry-After` header when present, capped at
 /// [`MAX_RETRY_AFTER`], else [`DEFAULT_POLL_DELAY`].
-fn poll_delay(retry_after: Option<&str>) -> Duration {
-    retry_after
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_POLL_DELAY, |secs| {
-            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
-        })
+fn poll_delay(header: Option<&str>) -> Duration {
+    header
+        .and_then(retry_after)
+        .map_or(DEFAULT_POLL_DELAY, |wait| wait.min(MAX_RETRY_AFTER))
 }
 
-/// Wrap a non-2xx response's status + truncated body preview in [`CertError::Acme`].
+/// The wait that a `Retry-After` value asks for: whole seconds or an HTTP-date, as in Go
+/// `retryAfter` (`tempfork/acme/http.go:95-104`). `None` if it is neither, or a date in the past.
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    crate::tokio::parse_http_date(value)?
+        .duration_since(std::time::SystemTime::now())
+        .ok()
+}
+
+/// Wrap a non-2xx response's status + truncated body preview in [`CertError::Acme`], or in
+/// [`CertError::RateLimited`] if the CA refused the request because of a rate limit.
 fn status_err(what: &str, parts: &Parts) -> CertError {
     let mut preview = parts.body.to_vec();
     preview.truncate(512);
     let preview = String::from_utf8_lossy(&preview);
-    CertError::Acme(format!(
-        "{what} returned status {}: {preview}",
-        parts.status
-    ))
+    let detail = format!("{what} returned status {}: {preview}", parts.status);
+    if parts.is_rate_limit() {
+        return CertError::RateLimited {
+            retry_after: parts.retry_after().map(|wait| wait.min(MAX_RATE_LIMIT)),
+            detail,
+        };
+    }
+    CertError::Acme(detail)
 }
 
 #[cfg(all(test, feature = "acme"))]
@@ -1023,7 +1178,7 @@ mod tests {
     // Pebble integration test elsewhere.
     //
     // What IS testable offline without a refactor are the pure helpers the state machine is built
-    // from: directory parsing, the nonce-carry of `Session`, header extraction (the `Replay-Nonce` /
+    // from: directory parsing, header extraction (the `Replay-Nonce` /
     // `Location` / `Retry-After` reads), and error formatting. We cover those below. (The JWS/JWK/
     // DNS-01 builders and the response-size cap are already covered by the tests above.)
 
@@ -1152,33 +1307,6 @@ mod tests {
         assert_eq!(parts.header("retry-after"), None);
     }
 
-    /// `Session::take_nonce` returns the current nonce and leaves an empty placeholder, so a request
-    /// can never silently reuse a spent nonce (anti-replay): each `signed_post` takes then a fresh
-    /// response must refill it.
-    #[test]
-    fn session_take_nonce_consumes_then_empties() {
-        let directory = match parse_directory(
-            br#"{
-                "newNonce": "https://acme.example/n",
-                "newAccount": "https://acme.example/a",
-                "newOrder": "https://acme.example/o"
-            }"#,
-        ) {
-            Ok(d) => d,
-            Err(e) => panic!("directory must parse: {e:?}"),
-        };
-        let mut session = Session {
-            directory,
-            kid: "https://acme.example/acct/1".to_string(),
-            nonce: "first-nonce".to_string(),
-        };
-        assert_eq!(session.take_nonce(), "first-nonce");
-        // Now spent — a second take yields empty until a response refills `session.nonce`.
-        assert_eq!(session.take_nonce(), "");
-        session.nonce = "second-nonce".to_string();
-        assert_eq!(session.take_nonce(), "second-nonce");
-    }
-
     /// `status_err` (the error path used when the server returns a non-2xx, e.g. an order that goes
     /// `invalid` or any 4xx/5xx) names the failing step, includes the status, and previews the body.
     #[test]
@@ -1230,224 +1358,898 @@ mod tests {
         assert!(matches!(err, CertError::Acme(msg) if msg.contains("not allowed")));
     }
 
-    /// End-to-end RFC 8555 DNS-01 issuance against a local in-process fake ACME server on
-    /// loopback `127.0.0.1:0` (never touches a real ACME CA). It covers the requests from the
-    /// directory to the certificate, the DNS-01 TXT publication and the returned PEM pair. The fake
-    /// server checks neither signatures nor nonces.
-    #[tokio::test]
-    async fn issue_certificate_against_fake_acme_server() {
+    /// The TXT records that a [`FakeCa`] sees, as `(name, value)`.
+    type TxtRecords = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    impl PublishTxt for TxtRecords {
+        fn publish_txt(
+            &self,
+            name: &str,
+            value: &str,
+        ) -> Pin<Box<dyn core::future::Future<Output = Result<(), CertError>> + Send + '_>>
+        {
+            self.lock().unwrap().push((name.into(), value.into()));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn settle(&self) -> Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+    }
+
+    /// One HTTP answer of a [`FakeCa`]: status line, extra header lines, body.
+    type Answer = (&'static str, String, String);
+
+    fn problem(status: &'static str, kind: &str) -> Answer {
+        let body = format!(r#"{{"type":"urn:ietf:params:acme:error:{kind}","detail":"{kind}"}}"#);
+        (status, String::new(), body)
+    }
+
+    /// What a [`FakeCa`] knows about its one account and one order.
+    #[derive(Default)]
+    struct CaState {
+        /// The path of every request so far.
+        requests: Vec<String>,
+        /// Answers to give once each, before the normal one, to a request for that path.
+        scripted: Vec<(&'static str, Answer)>,
+        nonces: std::collections::HashSet<String>,
+        next_nonce: u64,
+        /// The names of the order, and whether the authorization of each is valid.
+        names: Vec<(String, bool)>,
+        /// How many authorizations of the order, from the first, are valid from an earlier order.
+        reused: usize,
+        /// How often the order still shows `pending` after all its authorizations are valid.
+        pending_polls: usize,
+        ready: bool,
+        chain: String,
+    }
+
+    /// An in-process ACME CA on loopback. It never touches a real one. It checks what Let's Encrypt
+    /// checks of the flow: each nonce is used once, the TXT record is there when a challenge is
+    /// accepted, the order is ready before it is finalized, and the CSR has exactly the names of the
+    /// order, its common name included. It does not check signatures.
+    struct FakeCa {
+        directory: Url,
+        state: std::sync::Arc<std::sync::Mutex<CaState>>,
+        records: TxtRecords,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeCa {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FakeCa {
+        async fn start(state: CaState) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let directory = format!("{base}/dir").parse().unwrap();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+            let records = TxtRecords::default();
+            let (state_srv, records_srv) = (state.clone(), records.clone());
+            let task = tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    serve_one(sock, |path, body| {
+                        state_srv
+                            .lock()
+                            .unwrap()
+                            .answer(&base, path, body, &records_srv)
+                    })
+                    .await;
+                }
+            });
+            Self {
+                directory,
+                state,
+                records,
+                task,
+            }
+        }
+
+        async fn issue(&self, name: &str) -> Result<IssuedCert, CertError> {
+            issue_certificate(name, &self.directory, &fresh_key(), &self.records).await
+        }
+
+        /// How often `path` was requested.
+        fn requests(&self, path: &str) -> usize {
+            let state = self.state.lock().unwrap();
+            state.requests.iter().filter(|p| *p == path).count()
+        }
+    }
+
+    /// Read one HTTP request and write the answer of `answer` to its path and body.
+    async fn serve_one(
+        mut sock: tokio::net::TcpStream,
+        answer: impl FnOnce(&str, &[u8]) -> Answer,
+    ) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-            let &tag = input.first()?;
-            let &len_byte = input.get(1)?;
-            let (len, hdr) = if len_byte & 0x80 == 0 {
-                (usize::from(len_byte), 2)
-            } else {
-                let n = usize::from(len_byte & 0x7f);
-                let mut len = 0usize;
-                for &b in input.get(2..2 + n)? {
-                    len = (len << 8) | usize::from(b);
+        let mut buf = Vec::new();
+        let (head, body_at) = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break (String::from_utf8_lossy(&buf[..pos]).into_owned(), pos + 4);
+            }
+            if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                return;
+            }
+        };
+        let body_len = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, v)| v.trim().parse().unwrap());
+        while buf.len() < body_at + body_len {
+            if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let path = head.split_whitespace().nth(1).unwrap_or("/");
+        let (status, headers, body) = answer(path, &buf[body_at..]);
+        let reply = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        drop(sock.write_all(reply.as_bytes()).await);
+    }
+
+    impl CaState {
+        fn answer(&mut self, base: &str, path: &str, body: &[u8], records: &TxtRecords) -> Answer {
+            self.requests.push(path.to_owned());
+            let (status, headers, body) = self.route(base, path, body, records);
+            self.next_nonce += 1;
+            let nonce = format!("nonce-{}", self.next_nonce);
+            self.nonces.insert(nonce.clone());
+            (status, format!("{headers}Replay-Nonce: {nonce}\r\n"), body)
+        }
+
+        fn route(&mut self, base: &str, path: &str, body: &[u8], records: &TxtRecords) -> Answer {
+            let ok = |body: String| ("200 OK", String::new(), body);
+            if path == "/dir" {
+                return ok(format!(
+                    r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/acct","newOrder":"{base}/new-order"}}"#
+                ));
+            }
+            if path == "/nonce" {
+                if let Some(at) = self.scripted.iter().position(|(p, _)| *p == path) {
+                    return self.scripted.remove(at).1;
                 }
-                (len, 2 + n)
+                return ok(String::new());
+            }
+
+            // Everything else is a signed POST.
+            let field = |v: &Value, k: &str| {
+                let raw = URL_SAFE_NO_PAD.decode(v[k].as_str().unwrap()).unwrap();
+                serde_json::from_slice::<Value>(&raw).unwrap_or_default()
             };
-            Some((tag, input.get(hdr..hdr + len)?, input.get(hdr + len..)?))
-        }
-
-        struct CsrPubKey(Vec<u8>);
-        impl rcgen::PublicKeyData for CsrPubKey {
-            fn der_bytes(&self) -> &[u8] {
-                &self.0
+            let jws: Value = serde_json::from_slice(body).unwrap();
+            let nonce = field(&jws, "protected")["nonce"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if !self.nonces.remove(&nonce) {
+                return problem("400 Bad Request", "badNonce");
             }
-            fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-                &rcgen::PKCS_ECDSA_P256_SHA256
+            if let Some(at) = self.scripted.iter().position(|(p, _)| *p == path) {
+                return self.scripted.remove(at).1;
+            }
+            let payload = field(&jws, "payload");
+
+            let order = |status: &str, names: usize| {
+                let authz: Vec<_> = (0..names).map(|i| format!("{base}/authz/{i}")).collect();
+                serde_json::json!({
+                    "status": status,
+                    "authorizations": authz,
+                    "finalize": format!("{base}/finalize"),
+                    "certificate": format!("{base}/cert"),
+                })
+                .to_string()
+            };
+            match path {
+                "/acct" => {
+                    let location = format!("Location: {base}/acct/1\r\n");
+                    ("201 Created", location, r#"{"status":"valid"}"#.into())
+                }
+                "/new-order" => {
+                    self.names = payload["identifiers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| (id["value"].as_str().unwrap().to_owned(), i < self.reused))
+                        .collect();
+                    let location = format!("Location: {base}/order\r\n");
+                    ("201 Created", location, order("pending", self.names.len()))
+                }
+                "/order" if !self.chain.is_empty() => ok(order("valid", self.names.len())),
+                "/order" => {
+                    let valid = self.names.iter().all(|(_, valid)| *valid);
+                    if valid && self.pending_polls > 0 {
+                        self.pending_polls -= 1;
+                    } else {
+                        self.ready = valid;
+                    }
+                    let status = if self.ready { "ready" } else { "pending" };
+                    let (code, _, body) = ok(order(status, self.names.len()));
+                    (code, "Retry-After: 0\r\n".into(), body)
+                }
+                "/finalize" if !self.ready => problem("403 Forbidden", "orderNotReady"),
+                "/finalize" => {
+                    let csr = payload["csr"].as_str().unwrap();
+                    let csr = URL_SAFE_NO_PAD.decode(csr).unwrap();
+                    let want: std::collections::BTreeSet<_> =
+                        self.names.iter().map(|(n, _)| n.clone()).collect();
+                    if csr_identifiers(&csr) != want {
+                        return problem("403 Forbidden", "unauthorized");
+                    }
+                    self.chain = sign_csr(&csr, want.into_iter().collect());
+                    ok(order("processing", self.names.len()))
+                }
+                "/cert" => ok(self.chain.clone()),
+                _ => {
+                    let (kind, index) = path[1..].split_once('/').unwrap();
+                    let (name, valid) = &mut self.names[index.parse::<usize>().unwrap()];
+                    // An authorization names the base domain of a wildcard (RFC 8555 section 7.1.4).
+                    let base_name = name.strip_prefix("*.").unwrap_or(name);
+                    let record = format!("_acme-challenge.{base_name}");
+                    let status = match (kind, *valid) {
+                        ("chall", _) => {
+                            *valid = records.lock().unwrap().iter().any(|(n, _)| *n == record);
+                            "processing"
+                        }
+                        ("authz", true) => "valid",
+                        ("authz", false)
+                            if self.requests.iter().any(|p| p.starts_with("/chall")) =>
+                        {
+                            "invalid"
+                        }
+                        _ => "pending",
+                    };
+                    ok(serde_json::json!({
+                        "status": status,
+                        "identifier": {"type": "dns", "value": base_name},
+                        "challenges": [{
+                            "type": "dns-01",
+                            "url": format!("{base}/chall/{index}"),
+                            "token": format!("token-{index}"),
+                        }],
+                    })
+                    .to_string())
+                }
             }
         }
+    }
 
-        fn csr_pubkey(csr_der: &[u8]) -> CsrPubKey {
-            let (_, req_seq, _) = der_tlv(csr_der).unwrap();
-            let (_, cri, _) = der_tlv(req_seq).unwrap();
-            let (_, _, rest) = der_tlv(cri).unwrap();
-            let (_, _, rest) = der_tlv(rest).unwrap();
-            let (_, spki, _) = der_tlv(rest).unwrap();
-            let (_, _, rest) = der_tlv(spki).unwrap();
-            let (_, bit_str, _) = der_tlv(rest).unwrap();
-            CsrPubKey(bit_str[1..].to_vec())
+    fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let &tag = input.first()?;
+        let &len_byte = input.get(1)?;
+        let (len, hdr) = if len_byte & 0x80 == 0 {
+            (usize::from(len_byte), 2)
+        } else {
+            let n = usize::from(len_byte & 0x7f);
+            let mut len = 0usize;
+            for &b in input.get(2..2 + n)? {
+                len = (len << 8) | usize::from(b);
+            }
+            (len, 2 + n)
+        };
+        Some((tag, input.get(hdr..hdr + len)?, input.get(hdr + len..)?))
+    }
+
+    struct CsrPubKey(Vec<u8>);
+    impl rcgen::PublicKeyData for CsrPubKey {
+        fn der_bytes(&self) -> &[u8] {
+            &self.0
         }
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        }
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
+    fn csr_pubkey(csr_der: &[u8]) -> CsrPubKey {
+        let (_, req_seq, _) = der_tlv(csr_der).unwrap();
+        let (_, cri, _) = der_tlv(req_seq).unwrap();
+        let (_, _, rest) = der_tlv(cri).unwrap();
+        let (_, _, rest) = der_tlv(rest).unwrap();
+        let (_, spki, _) = der_tlv(rest).unwrap();
+        let (_, _, rest) = der_tlv(spki).unwrap();
+        let (_, bit_str, _) = der_tlv(rest).unwrap();
+        CsrPubKey(bit_str[1..].to_vec())
+    }
 
-        // Generate an ephemeral CA for the fake ACME server to sign the CSR.
+    // Extract the set of requested identifiers from a PKCS#10 CSR the way Let's Encrypt
+    // (Boulder) does: Subject CommonName (if any) plus all SAN dNSName entries.
+    fn csr_identifiers(csr_der: &[u8]) -> std::collections::BTreeSet<String> {
+        const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+        const OID_EXT_REQ: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
+
+        let mut idents = std::collections::BTreeSet::new();
+        let (_, req_seq, _) = der_tlv(csr_der).unwrap();
+        let (_, cri, _) = der_tlv(req_seq).unwrap();
+        // version
+        let (_, _, rest) = der_tlv(cri).unwrap();
+        // subject (Name = SEQUENCE OF RDN)
+        let (_, mut subject, rest) = der_tlv(rest).unwrap();
+        while !subject.is_empty() {
+            let (_, mut rdn, next_rdn) = der_tlv(subject).unwrap();
+            subject = next_rdn;
+            while !rdn.is_empty() {
+                let (_, atv, next_atv) = der_tlv(rdn).unwrap();
+                rdn = next_atv;
+                let (oid_tag, oid_val, after_oid) = der_tlv(atv).unwrap();
+                let (_, val_bytes, _) = der_tlv(after_oid).unwrap();
+                if oid_tag == 0x06 && oid_val == OID_COMMON_NAME && !val_bytes.is_empty() {
+                    idents.insert(String::from_utf8_lossy(val_bytes).into_owned());
+                }
+            }
+        }
+        // subjectPKInfo
+        let (_, _, rest) = der_tlv(rest).unwrap();
+        // attributes [0] IMPLICIT
+        if let Some((0xa0, mut attrs, _)) = der_tlv(rest) {
+            while !attrs.is_empty() {
+                let (_, attr, next_attr) = der_tlv(attrs).unwrap();
+                attrs = next_attr;
+                let (oid_tag, oid_val, after_oid) = der_tlv(attr).unwrap();
+                if oid_tag != 0x06 || oid_val != OID_EXT_REQ {
+                    continue;
+                }
+                let (_, vals_set, _) = der_tlv(after_oid).unwrap();
+                let (_, mut exts, _) = der_tlv(vals_set).unwrap();
+                while !exts.is_empty() {
+                    let (_, ext, next_ext) = der_tlv(exts).unwrap();
+                    exts = next_ext;
+                    let (e_tag, e_oid, after_e_oid) = der_tlv(ext).unwrap();
+                    if e_tag != 0x06 || e_oid != OID_SAN {
+                        continue;
+                    }
+                    let (mut t, mut v, rem) = der_tlv(after_e_oid).unwrap();
+                    if t == 0x01 {
+                        // optional critical BOOLEAN
+                        let next = der_tlv(rem).unwrap();
+                        t = next.0;
+                        v = next.1;
+                    }
+                    if t == 0x04 {
+                        let (_, mut gnames, _) = der_tlv(v).unwrap();
+                        while !gnames.is_empty() {
+                            let (gn_tag, gn_val, next_gn) = der_tlv(gnames).unwrap();
+                            gnames = next_gn;
+                            assert_eq!(gn_tag, 0x82, "a dNSName");
+                            idents.insert(String::from_utf8_lossy(gn_val).into_owned());
+                        }
+                    }
+                }
+            }
+        }
+        idents
+    }
+
+    /// The chain of a certificate for `names` and the key of the request `csr`, from a new CA.
+    fn sign_csr(csr: &[u8], names: Vec<String>) -> String {
         let ca_params = rcgen::CertificateParams::new(vec!["fake-acme-ca.local".into()]).unwrap();
         let ca_key = rcgen::KeyPair::generate().unwrap();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let ca_pem = ca_cert.pem();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf = rcgen::CertificateParams::new(names).unwrap();
+        let leaf = leaf.signed_by(&csr_pubkey(csr), &ca, &ca_key).unwrap();
+        format!("{}{}", leaf.pem(), ca.pem())
+    }
 
-        let base_srv = base.clone();
-        let issued_chain = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let issued_chain_srv = issued_chain.clone();
-        let server_task = tokio::spawn(async move {
-            let mut nonce_n: u64 = 1;
-            let mut chall_acked = false;
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_len: Option<usize> = None;
-                let mut header_end: Option<usize> = None;
-                loop {
-                    let n = match sock.read(&mut tmp).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
-                        for line in hdrs.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse().ok();
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        let need = content_len.unwrap_or(0);
-                        if buf.len() >= end + need {
-                            break;
-                        }
-                    }
-                }
-                let Some(end) = header_end else {
-                    continue;
-                };
-                let head = String::from_utf8_lossy(&buf[..end]);
-                let first_line = head.lines().next().unwrap_or("");
-                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                let body = &buf[end..];
-                let nonce = format!("nonce-{nonce_n}");
-                nonce_n += 1;
-
-                let (status, content_type, extra_hdr, resp_body) = match path {
-                    "/dir" => (
-                        "200 OK",
-                        "application/json",
-                        String::new(),
-                        format!(
-                            r#"{{"newNonce":"{base_srv}/nonce","newAccount":"{base_srv}/acct","newOrder":"{base_srv}/order"}}"#
-                        ),
-                    ),
-                    "/nonce" => ("200 OK", "text/plain", String::new(), String::new()),
-                    "/acct" => (
-                        "201 Created",
-                        "application/json",
-                        format!("Location: {base_srv}/acct/1\r\n"),
-                        r#"{"status":"valid"}"#.to_owned(),
-                    ),
-                    "/order" => (
-                        "201 Created",
-                        "application/json",
-                        format!("Location: {base_srv}/order/1\r\n"),
-                        format!(
-                            r#"{{"status":"pending","authorizations":["{base_srv}/authz/1"],"finalize":"{base_srv}/finalize/1"}}"#
-                        ),
-                    ),
-                    "/authz/1" => {
-                        let st = if chall_acked { "valid" } else { "pending" };
-                        (
-                            "200 OK",
-                            "application/json",
-                            String::new(),
-                            format!(
-                                r#"{{"status":"{st}","challenges":[{{"type":"dns-01","url":"{base_srv}/chall/1","token":"fake-token-123"}}]}}"#
-                            ),
-                        )
-                    }
-                    "/chall/1" => {
-                        chall_acked = true;
-                        (
-                            "200 OK",
-                            "application/json",
-                            String::new(),
-                            r#"{"status":"valid"}"#.to_owned(),
-                        )
-                    }
-                    "/finalize/1" => {
-                        let jws: Value = serde_json::from_slice(body).unwrap();
-                        let payload_b64 = jws["payload"].as_str().unwrap();
-                        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
-                        let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
-                        let csr_der = URL_SAFE_NO_PAD
-                            .decode(payload["csr"].as_str().unwrap())
-                            .unwrap();
-                        let pubkey = csr_pubkey(&csr_der);
-                        let leaf_params =
-                            rcgen::CertificateParams::new(vec!["node.tailnet.ts.net".into()])
-                                .unwrap();
-                        let leaf = leaf_params.signed_by(&pubkey, &ca_cert, &ca_key).unwrap();
-                        let chain = format!("{}{}", leaf.pem(), ca_pem);
-                        *issued_chain_srv.lock().unwrap() = chain;
-                        (
-                            "200 OK",
-                            "application/json",
-                            String::new(),
-                            format!(r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#),
-                        )
-                    }
-                    "/order/1" => (
-                        "200 OK",
-                        "application/json",
-                        String::new(),
-                        format!(r#"{{"status":"valid","certificate":"{base_srv}/cert/1"}}"#),
-                    ),
-                    "/cert/1" => (
-                        "200 OK",
-                        "application/pem-certificate-chain",
-                        String::new(),
-                        issued_chain_srv.lock().unwrap().clone(),
-                    ),
-                    _ => (
-                        "404 Not Found",
-                        "text/plain",
-                        String::new(),
-                        "not found".into(),
-                    ),
-                };
-
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nReplay-Nonce: {nonce}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                drop(sock.write_all(reply.as_bytes()).await);
-            }
-        });
-
-        let dir_url: Url = format!("{base}/dir").parse().unwrap();
+    /// The whole flow for one name, from the directory to the certificate.
+    #[tokio::test]
+    async fn issue_certificate_against_fake_acme_server() {
+        let ca = FakeCa::start(CaState::default()).await;
         let account_key = fresh_key();
-        let publisher = MockPublisher::new();
-        let issued = issue_certificate("node.tailnet.ts.net", &dir_url, &account_key, &publisher)
-            .await
-            .expect("fake ACME server issuance must succeed");
+        let issued = issue_certificate(
+            "node.tailnet.ts.net",
+            &ca.directory,
+            &account_key,
+            &ca.records,
+        )
+        .await
+        .expect("the fake CA issues");
 
-        server_task.abort();
-
-        // DNS-01 challenge TXT was published for `_acme-challenge.node.tailnet.ts.net`.
-        let published = publisher.records.lock().unwrap();
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].0, "_acme-challenge.node.tailnet.ts.net");
-        let expected_txt = prepare_dns01("node.tailnet.ts.net", "fake-token-123", &account_key);
-        assert_eq!(published[0].1, expected_txt.txt_value);
-
-        // Cert chain and key PEM are valid and non-empty.
+        let expected = prepare_dns01("node.tailnet.ts.net", "token-0", &account_key);
+        assert_eq!(
+            *ca.records.lock().unwrap(),
+            [(
+                "_acme-challenge.node.tailnet.ts.net".to_owned(),
+                expected.txt_value
+            )]
+        );
         assert!(issued.cert_chain_pem.contains("BEGIN CERTIFICATE"));
         assert!(issued.key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(!issued.certified.cert.is_empty());
+    }
+
+    #[test]
+    fn csr_omits_rcgen_default_common_name() {
+        let (csr_der, _key_pem) = build_csr(vec!["node.tailnet.ts.net".into()]).expect("build_csr");
+        let needle = b"rcgen self signed cert";
+        assert!(
+            !csr_der.windows(needle.len()).any(|w| w == needle),
+            "CSR DER must not contain rcgen's default CommonName"
+        );
+    }
+
+    /// A wildcard is ordered and certified with its base name. Both challenges are at the base name,
+    /// each with its own value, and no record has a `*` in its name.
+    #[tokio::test]
+    async fn a_wildcard_is_issued_with_its_base_name() {
+        let ca = FakeCa::start(CaState::default()).await;
+        let account_key = fresh_key();
+        let name = "*.node.tailnet.ts.net";
+        issue_certificate(name, &ca.directory, &account_key, &ca.records)
+            .await
+            .expect("the fake CA issues");
+
+        let record = "_acme-challenge.node.tailnet.ts.net";
+        let want = ["token-0", "token-1"].map(|token| {
+            let dns01 = prepare_dns01(name, token, &account_key);
+            assert_eq!(dns01.record_name, record);
+            (record.to_owned(), dns01.txt_value)
+        });
+        assert_eq!(*ca.records.lock().unwrap(), want);
+        // The fake CA refuses a CSR with other names than the order.
+        assert_eq!(
+            order_names(name),
+            ["*.node.tailnet.ts.net", "node.tailnet.ts.net"]
+        );
+    }
+
+    /// Publishes to a [`FakeCa`] and notes each step among the requests that the CA gets.
+    struct Noted<'a>(&'a FakeCa);
+
+    impl PublishTxt for Noted<'_> {
+        fn publish_txt(
+            &self,
+            name: &str,
+            value: &str,
+        ) -> Pin<Box<dyn core::future::Future<Output = Result<(), CertError>> + Send + '_>>
+        {
+            let (name, value) = (name.to_owned(), value.to_owned());
+            Box::pin(async move {
+                self.0.state.lock().unwrap().requests.push("publish".into());
+                self.0.records.publish_txt(&name, &value).await
+            })
+        }
+
+        fn settle(&self) -> Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async { self.0.state.lock().unwrap().requests.push("settle".into()) })
+        }
+    }
+
+    /// The CA hears of the first challenge only after every record is published and had time to
+    /// spread. An authorization that is already valid gets no record and no challenge.
+    #[tokio::test]
+    async fn challenges_start_after_all_records_and_skip_valid_authorizations() {
+        for (reused, want) in [
+            (
+                0,
+                &["publish", "publish", "settle", "/chall/0", "/chall/1"][..],
+            ),
+            (1, &["publish", "settle", "/chall/1"][..]),
+            (2, &[][..]),
+        ] {
+            let ca = FakeCa::start(CaState {
+                reused,
+                ..CaState::default()
+            })
+            .await;
+            let name = "*.node.tailnet.ts.net";
+            issue_certificate(name, &ca.directory, &fresh_key(), &Noted(&ca))
+                .await
+                .expect("the fake CA issues");
+            let state = ca.state.lock().unwrap();
+            let steps: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|step| !step.starts_with('/') || step.starts_with("/chall"))
+                .collect();
+            assert_eq!(steps, want, "{reused} valid from an earlier order");
+        }
+    }
+
+    /// A publisher that does not say otherwise waits as long as Go.
+    #[tokio::test(start_paused = true)]
+    async fn records_get_30_seconds_to_spread() {
+        let start = tokio::time::Instant::now();
+        MockPublisher::new().settle().await;
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
+
+    /// The default wait can be made before a runtime runs it, as in `block_on(publisher.settle())`.
+    #[test]
+    fn the_default_wait_can_be_made_outside_a_runtime() {
+        let publisher = MockPublisher::new();
+        let wait = publisher.settle();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(wait);
+    }
+
+    /// A CA can refuse a nonce at any time (RFC 8555 section 6.5). The request is sent again with a
+    /// new one, also `newAccount`, which has no account URL yet.
+    #[tokio::test]
+    async fn a_refused_nonce_is_replaced() {
+        for path in ["/acct", "/new-order", "/finalize"] {
+            let ca = FakeCa::start(CaState {
+                scripted: vec![(path, problem("400 Bad Request", "badNonce"))],
+                ..CaState::default()
+            })
+            .await;
+            if let Err(e) = ca.issue("node.tailnet.ts.net").await {
+                panic!("{path}: {e}");
+            }
+            assert_eq!(ca.requests(path), 2, "{path}");
+            assert_eq!(ca.requests("/nonce"), 2, "{path}: the nonce was replaced");
+        }
+    }
+
+    /// A CA behind several servers can refuse many nonces in a row, and a busy one can answer many
+    /// requests with an error. The order goes on for as long as its time lasts.
+    #[tokio::test]
+    async fn many_temporary_errors_do_not_end_an_order() {
+        let errors = MAX_REQUEST_TRIES as usize + 2;
+        let cases = [
+            ("/new-order", "400 Bad Request", "badNonce"),
+            ("/new-order", "500 Oops", "serverInternal"),
+            ("/new-order", "429 Too Many Requests", "rateLimited"),
+            ("/nonce", "503 Busy", "serverInternal"),
+        ];
+        let runs = cases.map(async |(path, status, kind)| {
+            let ca = FakeCa::start(CaState {
+                scripted: repeated(path, status, kind, errors),
+                ..CaState::default()
+            })
+            .await;
+            if let Err(e) = ca.issue("node.tailnet.ts.net").await {
+                panic!("{path} {status}: {e}");
+            }
+            assert_eq!(ca.requests(path), errors + 1, "{path} {status}");
+            if kind == "badNonce" {
+                assert_eq!(ca.requests("/nonce"), errors + 1, "a new nonce each time");
+            }
+        });
+        futures_util::future::join_all(runs).await;
+    }
+
+    /// A session with `ca` for an order that started `age` ago.
+    async fn session_of_age<'a>(
+        ca: &FakeCa,
+        account_key: &'a AcmeAccountKey,
+        age: Duration,
+    ) -> Session<'a> {
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(age).await;
+        tokio::time::resume();
+        let directory = acme_get(&ca.directory).await.unwrap();
+        Session {
+            account_key,
+            directory: parse_directory(&directory.body).unwrap(),
+            kid: None,
+            nonce: None,
+            start,
+        }
+    }
+
+    /// `count` answers to `path`, all the same and with no wait.
+    fn repeated(
+        path: &'static str,
+        status: &'static str,
+        kind: &str,
+        count: usize,
+    ) -> Vec<(&'static str, Answer)> {
+        let (status, _, body) = problem(status, kind);
+        let answer = (status, "Retry-After: 0\r\n".to_owned(), body);
+        vec![(path, answer); count]
+    }
+
+    /// A CA that wrongly refuses the nonce of a plain GET gets the usual tries, not ten minutes.
+    #[tokio::test]
+    async fn a_plain_get_has_the_usual_tries() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        let ca = FakeCa::start(CaState {
+            scripted: repeated("/nonce", "400 Bad Request", "badNonce", tries + 2),
+            ..CaState::default()
+        })
+        .await;
+        let url = ca.directory.join("/nonce").unwrap();
+        let err = acme_get_retrying(&url, "newNonce", tokio::time::Instant::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("badNonce"), "{err}");
+        assert_eq!(ca.requests("/nonce"), tries);
+    }
+
+    /// The time to get a new nonce counts too. After the first tries, the request is not sent again
+    /// once the time is over, and the CA is not asked for the nonce again.
+    #[tokio::test]
+    async fn a_new_nonce_that_comes_too_late_is_not_used() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        let mut scripted = repeated("/acct", "400 Bad Request", "badNonce", tries);
+        scripted.extend(vec![
+            ("/nonce", ("200 OK", String::new(), String::new()));
+            tries
+        ]);
+        let (status, _, body) = problem("503 Busy", "serverInternal");
+        scripted.push(("/nonce", (status, "Retry-After: 9\r\n".into(), body)));
+        let ca = FakeCa::start(CaState {
+            scripted,
+            ..CaState::default()
+        })
+        .await;
+        let key = fresh_key();
+        // The waits before the last nonce take at most a second each.
+        let age = MAX_RETRY_TIME - Duration::from_secs(8);
+        let mut session = session_of_age(&ca, &key, age).await;
+        let url = session.directory.new_account.clone();
+        let err = session.post("newAccount", &url, b"{}").await.err().unwrap();
+        assert!(err.to_string().contains("badNonce"), "{err}");
+        assert_eq!(ca.requests("/acct"), tries);
+        assert_eq!(ca.requests("/nonce"), tries + 1, "the last one was cut off");
+    }
+
+    /// The CA is not asked again before the time that it named, also not after a short rate limit.
+    #[tokio::test]
+    async fn a_request_waits_as_long_as_the_ca_asks() {
+        for (status, kind) in [
+            ("400 Bad Request", "badNonce"),
+            ("429 Too Many Requests", "rateLimited"),
+            ("503 Busy", "serverInternal"),
+        ] {
+            let (status, _, body) = problem(status, kind);
+            let ca = FakeCa::start(CaState {
+                scripted: vec![("/acct", (status, "Retry-After: 2\r\n".to_owned(), body))],
+                ..CaState::default()
+            })
+            .await;
+            let key = fresh_key();
+            let mut session = session_of_age(&ca, &key, Duration::ZERO).await;
+            let url = session.directory.new_account.clone();
+            let start = std::time::Instant::now();
+            session.post("newAccount", &url, b"{}").await.unwrap();
+            assert!(start.elapsed() >= Duration::from_secs(2), "{status}");
+            assert_eq!(ca.requests("/acct"), 2, "{status}");
+        }
+    }
+
+    /// The CA can ask for long waits between polls, so an order can be older than
+    /// [`MAX_RETRY_TIME`]. A temporary error does not end it: the request has its usual tries.
+    #[tokio::test]
+    async fn a_request_of_an_old_order_has_its_usual_tries() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        let refused = ("400 Bad Request", "badNonce");
+        let broken = ("500 Oops", "serverInternal");
+        for ((status, kind), errors, ok) in [
+            (refused, 1, true),
+            (refused, tries - 1, true),
+            (refused, tries, false),
+            (broken, tries - 1, true),
+            (broken, tries, false),
+        ] {
+            let ca = FakeCa::start(CaState {
+                scripted: repeated("/acct", status, kind, errors),
+                ..CaState::default()
+            })
+            .await;
+            let key = fresh_key();
+            let mut session = session_of_age(&ca, &key, 2 * MAX_RETRY_TIME).await;
+            let url = session.directory.new_account.clone();
+            let answer = session.post("newAccount", &url, b"{}").await;
+            assert_eq!(answer.is_ok(), ok, "{errors} times {status}");
+            assert_eq!(ca.requests("/acct"), tries.min(errors + 1));
+        }
+    }
+
+    /// A server error and a short rate limit are tried again; another refusal is final.
+    #[tokio::test]
+    async fn only_temporary_errors_are_tried_again() {
+        let answer = |status, kind| {
+            let (status, _, body) = problem(status, kind);
+            (status, "Retry-After: 0\r\n".to_owned(), body)
+        };
+        let ca = FakeCa::start(CaState {
+            scripted: vec![
+                ("/new-order", answer("500 Oops", "serverInternal")),
+                ("/new-order", answer("429 Too Many Requests", "rateLimited")),
+            ],
+            ..CaState::default()
+        })
+        .await;
+        ca.issue("node.tailnet.ts.net").await.unwrap();
+        assert_eq!(ca.requests("/new-order"), 3);
+
+        let ca = FakeCa::start(CaState {
+            scripted: vec![("/new-order", answer("403 Forbidden", "rejectedIdentifier"))],
+            ..CaState::default()
+        })
+        .await;
+        let err = ca.issue("node.tailnet.ts.net").await.err().unwrap();
+        assert!(err.to_string().contains("rejectedIdentifier"), "{err}");
+        assert_eq!(ca.requests("/new-order"), 1);
+    }
+
+    /// The order can stay `pending` for a while after its last authorization is valid. It is
+    /// finalized only when it is `ready`.
+    #[tokio::test]
+    async fn an_order_is_finalized_only_when_it_is_ready() {
+        let ca = FakeCa::start(CaState {
+            pending_polls: 2,
+            ..CaState::default()
+        })
+        .await;
+        ca.issue("node.tailnet.ts.net").await.unwrap();
+        assert_eq!(ca.requests("/finalize"), 1);
+        assert_eq!(ca.requests("/order"), 4, "pending twice, ready, then valid");
+    }
+
+    /// The waits between tries grow like Go's, follow the CA when it names one, and end.
+    #[test]
+    fn retry_delays_grow_follow_the_ca_and_end() {
+        let parts = |status, retry_after: Option<&'static str>, body: &'static str| Parts {
+            status,
+            headers: retry_after
+                .map(|v| {
+                    (
+                        ts_http_util::HeaderName::from_static("retry-after"),
+                        ts_http_util::HeaderValue::from_static(v),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            body: bytes::Bytes::from_static(body.as_bytes()),
+        };
+        // Without the random part, which is at most a second.
+        let secs = |p: &Parts, tries| {
+            let delay = p.retry_delay(tries, Duration::ZERO)?;
+            Some((delay - Duration::from_millis(1)).as_secs())
+        };
+        let busy = parts(StatusCode::SERVICE_UNAVAILABLE, None, "");
+
+        let named = parts(StatusCode::SERVICE_UNAVAILABLE, Some("30"), "");
+        assert_eq!(secs(&named, 1), Some(30));
+        let huge = parts(StatusCode::BAD_GATEWAY, Some("18446744073709551615"), "");
+        assert_eq!(secs(&huge, 1), Some(MAX_RETRY_AFTER.as_secs()));
+        // A rate limit is waited out only if it is short.
+        let limit = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(secs(&parts(limit, Some("10"), ""), 1), Some(10));
+        assert_eq!(secs(&parts(limit, Some("11"), ""), 1), None);
+        assert_eq!(secs(&parts(limit, None, ""), 1), Some(1));
+
+        let nonce = r#"{"type":"urn:acme:error:badnonce"}"#;
+        assert_eq!(
+            secs(&parts(StatusCode::BAD_REQUEST, None, nonce), 1),
+            Some(1)
+        );
+        // The request is sent again until the order takes too long.
+        let left = |secs| MAX_RETRY_TIME - Duration::from_secs(secs);
+        let refused = parts(StatusCode::BAD_REQUEST, None, nonce);
+        for answer in [&refused, &busy, &parts(limit, None, "")] {
+            let waits: Vec<_> = (1..=7).map(|n| secs(answer, n)).collect();
+            assert_eq!(waits, [1, 2, 4, 8, 10, 10, 10].map(Some));
+            assert_eq!(secs(answer, 100), Some(10));
+            assert!(answer.retry_delay(100, left(12)).is_some());
+            assert_eq!(answer.retry_delay(100, left(10)), None);
+            // The first tries do not depend on the age of the order.
+            for tries in 1..=MAX_REQUEST_TRIES {
+                let delay = answer.retry_delay(tries, 2 * MAX_RETRY_TIME);
+                assert_eq!(delay.is_some(), tries < MAX_REQUEST_TRIES, "{tries}");
+            }
+        }
+        // Neither the CA nor the wait can move a try behind the end of that time.
+        let named = parts(StatusCode::BAD_REQUEST, Some("600"), nonce);
+        assert_eq!(named.retry_delay(MAX_REQUEST_TRIES, Duration::ZERO), None);
+        let named = parts(StatusCode::BAD_REQUEST, Some("60"), nonce);
+        assert_eq!(secs(&named, MAX_REQUEST_TRIES), Some(60));
+        assert_eq!(named.retry_delay(MAX_REQUEST_TRIES, left(60)), None);
+        let other = r#"{"type":"urn:ietf:params:acme:error:malformed"}"#;
+        assert_eq!(secs(&parts(StatusCode::BAD_REQUEST, None, other), 1), None);
+        assert_eq!(secs(&parts(StatusCode::NOT_FOUND, None, "<html>"), 1), None);
+    }
+
+    /// `Retry-After` can be a number of seconds or a date.
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        assert_eq!(retry_after(" 7 "), Some(Duration::from_secs(7)));
+        assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), None);
+        assert_eq!(retry_after("soon"), None);
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        assert!(retry_after("Fri, 01 Jan 2286 00:00:00 GMT") > Some(year));
+    }
+
+    /// A rate limit that lasts longer than an order can wait ends the order at once, with the time
+    /// that the CA named. The cache keeps it: the other callers ask the CA nothing.
+    #[tokio::test]
+    async fn a_long_rate_limit_reaches_every_caller_and_the_ca_only_once() {
+        struct Issuer(FakeCa);
+        impl crate::CertIssuer for Issuer {
+            fn issue(
+                &self,
+                domain: &str,
+            ) -> Pin<
+                Box<
+                    dyn core::future::Future<Output = Result<crate::CertBundle, CertError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let domain = domain.to_owned();
+                Box::pin(async move { Ok(self.0.issue(&domain).await?.into()) })
+            }
+        }
+
+        let (status, _, body) = problem("429 Too Many Requests", "rateLimited");
+        let limit = (status, "Retry-After: 60\r\n".to_owned(), body);
+        let issuer = Issuer(
+            FakeCa::start(CaState {
+                scripted: vec![("/new-order", limit)],
+                ..CaState::default()
+            })
+            .await,
+        );
+        let cache = crate::CertCache::new();
+        let calls = (0..10).map(|_| cache.get_or_issue("node.tailnet.ts.net", None, &issuer));
+        for result in futures_util::future::join_all(calls).await {
+            match result {
+                Err(CertError::RateLimited {
+                    retry_after: Some(wait),
+                    detail,
+                }) => {
+                    assert!((50..=60).contains(&wait.as_secs()), "{wait:?}");
+                    assert!(detail.contains("newOrder"), "{detail}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(issuer.0.requests("/new-order"), 1);
+    }
+
+    /// What counts as a rate limit, and what the error says about it.
+    #[test]
+    fn status_err_reports_rate_limits() {
+        let err = |status, retry_after: Option<&'static str>, body: &'static str| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = retry_after {
+                headers.insert(
+                    ts_http_util::HeaderName::from_static("retry-after"),
+                    ts_http_util::HeaderValue::from_static(v),
+                );
+            }
+            let body = bytes::Bytes::from_static(body.as_bytes());
+            match status_err(
+                "newOrder",
+                &Parts {
+                    status,
+                    headers,
+                    body,
+                },
+            ) {
+                CertError::RateLimited { retry_after, .. } => Some(retry_after),
+                _ => None,
+            }
+        };
+        let limited = r#"{"type":"urn:ietf:params:acme:error:rateLimited"}"#;
+        let secs = |s| Some(Some(Duration::from_secs(s)));
+        assert_eq!(err(StatusCode::TOO_MANY_REQUESTS, Some("90"), ""), secs(90));
+        assert_eq!(
+            err(StatusCode::TOO_MANY_REQUESTS, None, limited),
+            Some(None)
+        );
+        // Let's Encrypt also answers 503 with this type when it is busy.
+        let busy = StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(err(busy, Some("120"), limited), secs(120));
+        assert_eq!(err(busy, Some("120"), ""), None);
+        assert_eq!(
+            err(StatusCode::TOO_MANY_REQUESTS, Some("99999999999999"), ""),
+            secs(MAX_RATE_LIMIT.as_secs())
+        );
     }
 }

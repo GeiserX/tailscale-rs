@@ -28,6 +28,19 @@ pub unsafe fn str<'a>(c: *const c_char) -> Option<&'a str> {
     unsafe { cstr(c) }.and_then(|cstr| cstr.to_str().ok())
 }
 
+/// Convert `c` to an optional `&str`, distinguishing `NULL` from invalid UTF-8.
+///
+/// Returns `Ok(None)` if `c` is null, `Ok(Some(s))` if `c` is valid UTF-8, and `Err(_)` if `c`
+/// is non-null and not valid UTF-8.
+///
+/// # Safety
+///
+/// `c` must be either null or NUL-terminated and valid for reads up to the NUL-terminator.
+pub unsafe fn opt_str<'a>(c: *const c_char) -> Result<Option<&'a str>, std::str::Utf8Error> {
+    // SAFETY: ensured by function safety precondition.
+    unsafe { cstr(c) }.map(|cstr| cstr.to_str()).transpose()
+}
+
 /// Convert a `(ptr, len)` pair from C into a `&[u8]`, null-safely.
 ///
 /// `core::slice::from_raw_parts` is UB if `ptr` is null — **even when `len == 0`**. A C caller

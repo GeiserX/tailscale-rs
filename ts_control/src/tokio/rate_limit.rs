@@ -95,7 +95,7 @@ fn fallback_retry_after() -> Duration {
 /// tries. Control sends whole seconds in practice, and a date this does not read takes the 5 to
 /// 10 s fallback, so the corners of Go's `time.Parse` (fractions, zone names other than `GMT`)
 /// are not followed.
-fn parse_http_date(value: &str) -> Option<SystemTime> {
+pub(crate) fn parse_http_date(value: &str) -> Option<SystemTime> {
     const FORMATS: [&str; 3] = [
         "%a, %d %b %Y %H:%M:%S GMT",
         "%A, %d-%b-%y %H:%M:%S GMT",

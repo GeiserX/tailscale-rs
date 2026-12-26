@@ -267,7 +267,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: all pointer fields in `cfg` are null.
-        let ts_cfg = unsafe { cfg.to_ts_config() };
+        let ts_cfg = unsafe { cfg.to_ts_config() }.expect("valid config");
         assert_eq!(
             ts_cfg.key_state.disallowed_tka_state_ids,
             vec!["11:22".to_string()]
@@ -376,7 +376,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: all pointer fields in `cfg_after_b` are null.
-        let ts_cfg_after_b = unsafe { cfg_after_b.to_ts_config() };
+        let ts_cfg_after_b = unsafe { cfg_after_b.to_ts_config() }.expect("valid config");
         assert_eq!(
             ts_cfg_after_b.key_state.disallowed_tka_state_ids,
             vec!["11:22".to_string(), "33:44".to_string()]
@@ -392,7 +392,7 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: all pointer fields in `cfg_after_c` are null.
-        let ts_cfg_after_c = unsafe { cfg_after_c.to_ts_config() };
+        let ts_cfg_after_c = unsafe { cfg_after_c.to_ts_config() }.expect("valid config");
         assert_eq!(
             ts_cfg_after_c.key_state.disallowed_tka_state_ids,
             vec![

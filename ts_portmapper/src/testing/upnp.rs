@@ -29,6 +29,10 @@ use crate::{
 type SoapHandler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 type RuleTable = Arc<Mutex<Vec<(u16, u16, String, String)>>>;
 
+/// The port that a fake `WANIPConnection:2` router chooses itself. The client asks for a random port
+/// from 1024 up, so a fixed port in these tests is below that: it can never be the requested one.
+const ROUTER_PORT: u16 = 501;
+
 struct FakeUpnpServer {
     ssdp_addr: SocketAddr,
     http_port: u16,
@@ -2125,22 +2129,25 @@ async fn v2_add_any_lost_answer_finds_router_chosen_port_via_generic_entry() {
                 *req_c.lock().unwrap() = parse_xml_u16(body, "NewExternalPort");
                 (0, String::new())
             }
-            "GetSpecificPortMappingEntry" => (
-                200,
-                resp_specific_entry(41642, "192.168.1.99", "someone-else"),
-            ),
+            "GetSpecificPortMappingEntry" => {
+                let (ip, desc) = match parse_xml_u16(body, "NewExternalPort") {
+                    Some(ROUTER_PORT) => ("192.168.1.20", "tailscale-portmap"),
+                    _ => ("192.168.1.99", "someone-else"),
+                };
+                (200, resp_specific_entry(41642, ip, desc))
+            }
             "GetGenericPortMappingEntry" => {
                 gen_c.fetch_add(1, Ordering::SeqCst);
                 let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap_or(99);
                 match idx {
                     0 => (
                         200,
-                        resp_generic_entry(40000, "UDP", 41642, "192.168.1.99", "someone-else"),
+                        resp_generic_entry(400, "UDP", 41642, "192.168.1.99", "someone-else"),
                     ),
                     1 => (
                         200,
                         resp_generic_entry(
-                            55123,
+                            ROUTER_PORT,
                             "UDP",
                             41642,
                             "192.168.1.20",
@@ -2193,7 +2200,7 @@ async fn v2_add_any_lost_answer_finds_router_chosen_port_via_generic_entry() {
 
     assert!(requested_port.lock().unwrap().is_some());
     assert!(generic_calls.load(Ordering::SeqCst) >= 2);
-    assert_eq!(*deleted_ports.lock().unwrap(), vec![55123]);
+    assert_eq!(*deleted_ports.lock().unwrap(), vec![ROUTER_PORT]);
     assert_eq!(client.owned_rules(), 0);
 
     client.close(Duration::from_secs(1)).await;
@@ -2462,7 +2469,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
     let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
     let lose = Arc::new(AtomicUsize::new(1));
     let broken = Arc::new(AtomicBool::new(true));
-    let choose = Arc::new(Mutex::new(Some(50001u16)));
+    let choose = Arc::new(Mutex::new(Some(ROUTER_PORT)));
 
     let t_c = table.clone();
     let l_c = lose.clone();
@@ -2547,7 +2554,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
     client.set_upnp_enabled(true);
     client.set_local_port(41642).unwrap();
 
-    // First create loses reply (installed 50001) and initial cleanup fails while router is broken.
+    // First create loses reply (installed at `ROUTER_PORT`) and initial cleanup fails while router is broken.
     let _ = client.tick().await;
     settle_client(&client).await;
     // Second create succeeds with a live port.
@@ -2579,7 +2586,7 @@ async fn v2_scan_skips_confirmed_live_rule_and_deletes_lost_rule() {
 async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
     for bad_row in [true, false] {
         let table: RuleTable = Arc::new(Mutex::new(vec![(
-            40000,
+            400,
             5000,
             "192.168.1.99".to_owned(),
             "other".to_owned(),
@@ -2587,7 +2594,7 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
         let shift = Arc::new(AtomicBool::new(!bad_row));
         let garbled = Arc::new(AtomicBool::new(bad_row));
         let lose = Arc::new(AtomicUsize::new(1));
-        let choose = Arc::new(Mutex::new(Some(50001u16)));
+        let choose = Arc::new(Mutex::new(Some(ROUTER_PORT)));
 
         let t_c = table.clone();
         let s_c = shift.clone();
@@ -2618,7 +2625,13 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
                         format!("<a><NewReservedPort>{p}</NewReservedPort></a>"),
                     )
                 }
-                "GetSpecificPortMappingEntry" => (500, resp_fault(714, "NoSuchEntryInArray")),
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
                 "GetGenericPortMappingEntry" => {
                     let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
                     if idx == 0 && g_c.load(Ordering::SeqCst) {
@@ -2679,15 +2692,15 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
         settle_client(&client).await;
 
         if !bad_row {
-            // Table shift hid 50001 on the first scan -> must NOT be forgotten; recheck finds it.
+            // Table shift hid `ROUTER_PORT` on the first scan -> must NOT be forgotten; recheck finds it.
             assert_eq!(client.owned_rules(), 1);
             clock.advance(Duration::from_secs(6));
             let _ = client.cleanup().await;
         }
 
         assert!(
-            !table.lock().unwrap().iter().any(|x| x.0 == 50001),
-            "bad_row={bad_row}: our rule 50001 must be deleted"
+            !table.lock().unwrap().iter().any(|x| x.0 == ROUTER_PORT),
+            "bad_row={bad_row}: our rule at the port the router chose must be deleted"
         );
         if bad_row {
             // The garbled row could hide another rule of ours, so the target is not retired yet.
@@ -2699,6 +2712,616 @@ async fn v2_generic_scan_handles_malformed_row_and_table_shift() {
             }
         }
         assert_eq!(client.owned_rules(), 0, "bad_row={bad_row}");
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+}
+
+/// A WANIPConnection:2 router that lost two answers can hold a rule of ours at the port we asked for
+/// and one more at a port it chose. Cleanup deletes both, and leaves alone every rule that is not
+/// exactly ours, including one with our description for another host or another internal port.
+#[tokio::test]
+async fn v2_cleanup_deletes_the_second_rule_after_the_one_at_the_requested_port() {
+    let me = "192.168.1.20";
+    let desc = "tailscale-portmap";
+    let foreign = [
+        (400, 41642, "192.168.1.99", desc),
+        (401, 41643, me, desc),
+        (402, 41642, me, "other-app"),
+    ]
+    .map(|(ext, int, ip, d)| (ext, int, ip.to_owned(), d.to_owned()));
+    let table: RuleTable = Arc::new(Mutex::new(foreign.to_vec()));
+    let installed = Arc::new(Mutex::new(None::<u16>));
+
+    let t_c = table.clone();
+    let i_c = installed.clone();
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddAnyPortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                *i_c.lock().unwrap() = Some(ext);
+                let mut t = t_c.lock().unwrap();
+                for port in [ext, ROUTER_PORT] {
+                    t.push((port, 41642, me.to_owned(), desc.to_owned()));
+                }
+                (500, "oops".to_owned())
+            }
+            "GetSpecificPortMappingEntry" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                    Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                }
+            }
+            "GetGenericPortMappingEntry" => {
+                let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                match t_c.lock().unwrap().get(idx) {
+                    Some(x) => (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(713, "SpecifiedArrayIndexInvalid")),
+                }
+            }
+            "DeletePortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| x.0 != ext);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        WANIP2_ROOT_DESC.to_owned(),
+        "uuid:v2-second::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let (client, _rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: ManualClock::new(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+
+    let _ = client.tick().await;
+    settle_client(&client).await;
+
+    assert!(installed.lock().unwrap().is_some(), "a create was sent");
+    assert_eq!(
+        *table.lock().unwrap(),
+        foreign,
+        "both rules of ours are gone and no other rule is"
+    );
+    assert_eq!(client.owned_rules(), 0);
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// The router gives the port of our lost rule to another device after the scan read the row. Cleanup
+/// looks at the port once more before it deletes, and leaves the new rule alone. It reads the table
+/// again before it forgets our rule.
+#[tokio::test]
+async fn v2_cleanup_checks_a_row_again_before_it_deletes() {
+    let rule = |ip: &str| {
+        (
+            ROUTER_PORT,
+            41642,
+            ip.to_owned(),
+            "tailscale-portmap".to_owned(),
+        )
+    };
+    let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+
+    let (t_c, a_c) = (table.clone(), asked.clone());
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddAnyPortMapping" => {
+                *t_c.lock().unwrap() = vec![rule("192.168.1.20")];
+                (500, "oops".to_owned())
+            }
+            "GetSpecificPortMappingEntry" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                a_c.lock().unwrap().push(ext);
+                match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                    Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                }
+            }
+            "GetGenericPortMappingEntry" => {
+                let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                let mut t = t_c.lock().unwrap();
+                if let Some(x) = t.get(idx) {
+                    return (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3));
+                }
+                // The scan is over, and nothing is deleted yet.
+                *t = vec![rule("192.168.1.99")];
+                (500, resp_fault(713, "SpecifiedArrayIndexInvalid"))
+            }
+            "DeletePortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| x.0 != ext);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        WANIP2_ROOT_DESC.to_owned(),
+        "uuid:v2-again::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, _rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+    let _ = client.tick().await;
+    settle_client(&client).await;
+
+    assert_eq!(*table.lock().unwrap(), [rule("192.168.1.99")]);
+    assert!(asked.lock().unwrap().contains(&ROUTER_PORT));
+    assert_eq!(client.owned_rules(), 1);
+
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(12));
+        let _ = client.cleanup().await;
+    }
+    assert_eq!(*table.lock().unwrap(), [rule("192.168.1.99")]);
+    assert_eq!(client.owned_rules(), 0);
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// The router lists two rules of ours, and its answer for the first one alone is incomplete. Cleanup
+/// still deletes the second one, and keeps the target until the first one can be checked too.
+#[tokio::test]
+async fn v2_cleanup_goes_on_after_a_row_it_cannot_check() {
+    let rule = |port: u16| {
+        let (ip, desc) = ("192.168.1.20".to_owned(), "tailscale-portmap".to_owned());
+        (port, 41642, ip, desc)
+    };
+    let (first, second) = (ROUTER_PORT, ROUTER_PORT + 1);
+    let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+    let incomplete = Arc::new(AtomicBool::new(true));
+
+    let (t_c, i_c) = (table.clone(), incomplete.clone());
+    let mut control: HashMap<String, SoapHandler> = HashMap::new();
+    control.insert(
+        "/ctl/IPConn".to_owned(),
+        Arc::new(move |action, body| match action {
+            "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+            "AddAnyPortMapping" => {
+                *t_c.lock().unwrap() = vec![rule(first), rule(second)];
+                (500, "oops".to_owned())
+            }
+            "GetSpecificPortMappingEntry" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                if ext == first && i_c.load(Ordering::SeqCst) {
+                    return (200, "<a/>".to_owned());
+                }
+                match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                    Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                }
+            }
+            "GetGenericPortMappingEntry" => {
+                let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                match t_c.lock().unwrap().get(idx) {
+                    Some(x) => (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3)),
+                    None => (500, resp_fault(713, "SpecifiedArrayIndexInvalid")),
+                }
+            }
+            "DeletePortMapping" => {
+                let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                t_c.lock().unwrap().retain(|x| x.0 != ext);
+                (200, RESP_DEL_OK.to_owned())
+            }
+            other => panic!("unexpected action {other}"),
+        }),
+    );
+
+    let upnp_srv = FakeUpnpServer::start(
+        WANIP2_ROOT_DESC.to_owned(),
+        "uuid:v2-goes-on::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+        control,
+    )
+    .await;
+    let pxp_router = FakeRouter::start(RouterOptions {
+        pmp: false,
+        pcp: false,
+        ..RouterOptions::default()
+    })
+    .await
+    .unwrap();
+    let caps = TestCaps::new();
+    caps.add(GW, pxp_router.endpoint());
+    caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+    let clock = ManualClock::new();
+    let (client, _rx) = Client::new(Config {
+        lookup: ScriptedLookup::new(test_gw()),
+        caps,
+        clock: clock.clone(),
+        protos: ProtoSet::BOTH,
+        advertise_nonpublic_external: true,
+        lifetime: NonZeroU32::new(7200).unwrap(),
+    });
+    client.set_upnp_enabled(true);
+    client.set_local_port(41642).unwrap();
+    let _ = client.tick().await;
+    settle_client(&client).await;
+
+    assert_eq!(*table.lock().unwrap(), [rule(first)]);
+    assert_eq!(client.owned_rules(), 1);
+
+    incomplete.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
+        clock.advance(Duration::from_secs(12));
+        let _ = client.cleanup().await;
+    }
+    assert!(table.lock().unwrap().is_empty());
+    assert_eq!(client.owned_rules(), 0);
+
+    client.close(Duration::from_secs(1)).await;
+    pxp_router.shutdown().await;
+    upnp_srv.shutdown();
+}
+
+/// The router lists rules of ours, and never answers the check of one of them. That check does not use
+/// up the time of the pass, so cleanup still deletes the others. The silent port is first the one that
+/// we asked for, then the first one of the table.
+#[tokio::test]
+async fn v2_cleanup_keeps_time_for_the_ports_after_a_silent_one() {
+    let rule = |port: u16| {
+        let (ip, desc) = ("192.168.1.20".to_owned(), "tailscale-portmap".to_owned());
+        (port, 41642, ip, desc)
+    };
+    for requested_is_silent in [true, false] {
+        let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+        let silent = Arc::new(Mutex::new(None::<u16>));
+
+        let (t_c, s_c) = (table.clone(), silent.clone());
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddAnyPortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    let first = if requested_is_silent {
+                        ext
+                    } else {
+                        ROUTER_PORT
+                    };
+                    *s_c.lock().unwrap() = Some(first);
+                    *t_c.lock().unwrap() =
+                        vec![rule(first), rule(ROUTER_PORT + 1), rule(ROUTER_PORT + 2)];
+                    (500, "oops".to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    if *s_c.lock().unwrap() == Some(ext) {
+                        return (1, String::new());
+                    }
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
+                "GetGenericPortMappingEntry" => {
+                    let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                    match t_c.lock().unwrap().get(idx) {
+                        Some(x) => (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(713, "SpecifiedArrayIndexInvalid")),
+                    }
+                }
+                "DeletePortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    t_c.lock().unwrap().retain(|x| x.0 != ext);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+
+        let upnp_srv = FakeUpnpServer::start(
+            WANIP2_ROOT_DESC.to_owned(),
+            "uuid:v2-silent::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+        let _ = client.tick().await;
+        settle_client(&client).await;
+
+        let first = silent.lock().unwrap().take().expect("a create was sent");
+        assert_eq!(
+            *table.lock().unwrap(),
+            [rule(first)],
+            "{requested_is_silent}"
+        );
+        assert_eq!(client.owned_rules(), 1);
+
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(12));
+            let _ = client.cleanup().await;
+        }
+        assert!(table.lock().unwrap().is_empty());
+        assert_eq!(client.owned_rules(), 0);
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+}
+
+/// The router gives no clear answer for the port that we asked for. Cleanup still reads the table and
+/// deletes the rule at the port that the router chose, and keeps the target until the requested port
+/// can be checked too.
+#[tokio::test]
+async fn v2_cleanup_reads_the_table_after_a_requested_port_it_cannot_check() {
+    let rule = |port: u16| {
+        let (ip, desc) = ("192.168.1.20".to_owned(), "tailscale-portmap".to_owned());
+        (port, 41642, ip, desc)
+    };
+    for (name, broken_get, broken_delete) in [
+        ("incomplete answer", Some((200, "<a/>")), false),
+        ("server error", Some((500, "oops")), false),
+        ("failed delete", None, true),
+    ] {
+        let table: RuleTable = Arc::new(Mutex::new(Vec::new()));
+        let requested = Arc::new(Mutex::new(None::<u16>));
+        let broken = Arc::new(AtomicBool::new(true));
+
+        let (t_c, r_c, b_c) = (table.clone(), requested.clone(), broken.clone());
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddAnyPortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    *r_c.lock().unwrap() = Some(ext);
+                    *t_c.lock().unwrap() = vec![rule(ext), rule(ROUTER_PORT)];
+                    (500, "oops".to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    if ext != ROUTER_PORT
+                        && b_c.load(Ordering::SeqCst)
+                        && let Some((status, answer)) = broken_get
+                    {
+                        return (status, answer.to_owned());
+                    }
+                    match t_c.lock().unwrap().iter().find(|x| x.0 == ext) {
+                        Some(x) => (200, resp_specific_entry(x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(714, "NoSuchEntryInArray")),
+                    }
+                }
+                "GetGenericPortMappingEntry" => {
+                    let idx = parse_xml_u16(body, "NewPortMappingIndex").unwrap() as usize;
+                    match t_c.lock().unwrap().get(idx) {
+                        Some(x) => (200, resp_generic_entry(x.0, "UDP", x.1, &x.2, &x.3)),
+                        None => (500, resp_fault(713, "SpecifiedArrayIndexInvalid")),
+                    }
+                }
+                "DeletePortMapping" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort").unwrap();
+                    if ext != ROUTER_PORT && b_c.load(Ordering::SeqCst) && broken_delete {
+                        return (500, "oops".to_owned());
+                    }
+                    t_c.lock().unwrap().retain(|x| x.0 != ext);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+
+        let upnp_srv = FakeUpnpServer::start(
+            WANIP2_ROOT_DESC.to_owned(),
+            "uuid:v2-requested::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+        let _ = client.tick().await;
+        settle_client(&client).await;
+
+        let ext = requested.lock().unwrap().expect("a create was sent");
+        assert_eq!(*table.lock().unwrap(), [rule(ext)], "{name}");
+        assert_eq!(client.owned_rules(), 1, "{name}");
+
+        broken.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(12));
+            let _ = client.cleanup().await;
+        }
+        assert!(table.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(client.owned_rules(), 0, "{name}");
+
+        client.close(Duration::from_secs(1)).await;
+        pxp_router.shutdown().await;
+        upnp_srv.shutdown();
+    }
+}
+
+/// A row of the table that is ours but for its protocol. Only UDP proves that we made it. Without a
+/// readable protocol it stays on the router, and so does our target, for a later scan.
+#[tokio::test]
+async fn v2_cleanup_deletes_no_row_without_the_udp_protocol() {
+    for (protocol, deleted, kept_target) in [
+        (Some("UDP"), true, false),
+        (Some("TCP"), false, false),
+        (Some(""), false, true),
+        (Some("???"), false, true),
+        (None, false, true),
+    ] {
+        let present = Arc::new(AtomicBool::new(false));
+        let p_c = present.clone();
+        let mut control: HashMap<String, SoapHandler> = HashMap::new();
+        control.insert(
+            "/ctl/IPConn".to_owned(),
+            Arc::new(move |action, body| match action {
+                "GetExternalIPAddress" => (200, resp_ext_ip("198.51.100.55")),
+                "AddAnyPortMapping" => {
+                    p_c.store(true, Ordering::SeqCst);
+                    (500, "oops".to_owned())
+                }
+                "GetSpecificPortMappingEntry" => {
+                    let ext = parse_xml_u16(body, "NewExternalPort");
+                    if ext == Some(ROUTER_PORT) && p_c.load(Ordering::SeqCst) {
+                        let row = resp_specific_entry(41642, "192.168.1.20", "tailscale-portmap");
+                        (200, row)
+                    } else {
+                        (500, resp_fault(714, "NoSuchEntryInArray"))
+                    }
+                }
+                "GetGenericPortMappingEntry" => {
+                    let index = parse_xml_u16(body, "NewPortMappingIndex").unwrap();
+                    if index > 0 || !p_c.load(Ordering::SeqCst) {
+                        return (500, resp_fault(713, "SpecifiedArrayIndexInvalid"));
+                    }
+                    let udp = "<NewProtocol>UDP</NewProtocol>";
+                    let row = resp_generic_entry(
+                        ROUTER_PORT,
+                        "UDP",
+                        41642,
+                        "192.168.1.20",
+                        "tailscale-portmap",
+                    );
+                    assert!(row.contains(udp));
+                    let field = protocol.map(|p| format!("<NewProtocol>{p}</NewProtocol>"));
+                    (200, row.replace(udp, &field.unwrap_or_default()))
+                }
+                "DeletePortMapping" => {
+                    assert_eq!(parse_xml_u16(body, "NewExternalPort"), Some(ROUTER_PORT));
+                    p_c.store(false, Ordering::SeqCst);
+                    (200, RESP_DEL_OK.to_owned())
+                }
+                other => panic!("unexpected action {other}"),
+            }),
+        );
+        let upnp_srv = FakeUpnpServer::start(
+            WANIP2_ROOT_DESC.to_owned(),
+            "uuid:v2-protocol::urn:schemas-upnp-org:device:InternetGatewayDevice:2".to_owned(),
+            control,
+        )
+        .await;
+        let pxp_router = FakeRouter::start(RouterOptions {
+            pmp: false,
+            pcp: false,
+            ..RouterOptions::default()
+        })
+        .await
+        .unwrap();
+        let caps = TestCaps::new();
+        caps.add(GW, pxp_router.endpoint());
+        caps.set_upnp_ssdp(GW, Some(upnp_srv.ssdp_addr));
+        let clock = ManualClock::new();
+        let (client, _rx) = Client::new(Config {
+            lookup: ScriptedLookup::new(test_gw()),
+            caps,
+            clock: clock.clone(),
+            protos: ProtoSet::BOTH,
+            advertise_nonpublic_external: true,
+            lifetime: NonZeroU32::new(7200).unwrap(),
+        });
+        client.set_upnp_enabled(true);
+        client.set_local_port(41642).unwrap();
+        let _ = client.tick().await;
+        settle_client(&client).await;
+        client.set_upnp_enabled(false);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(12));
+            let _ = client.cleanup().await;
+        }
+
+        assert_eq!(!present.load(Ordering::SeqCst), deleted, "{protocol:?}");
+        assert_eq!(client.owned_rules() > 0, kept_target, "{protocol:?}");
 
         client.close(Duration::from_secs(1)).await;
         pxp_router.shutdown().await;
@@ -2798,8 +3421,8 @@ async fn v2_lost_renewal_on_different_port_is_cleaned_up() {
     let _ = client.tick().await;
     settle_client(&client).await;
 
-    // Renewal chooses 50002 and loses its reply.
-    *choose.lock().unwrap() = Some(50002);
+    // Renewal gets `ROUTER_PORT` and loses its reply.
+    *choose.lock().unwrap() = Some(ROUTER_PORT);
     lose.store(1, Ordering::SeqCst);
     clock.advance(Duration::from_secs(3700));
     let _ = client.tick().await;
@@ -2809,7 +3432,7 @@ async fn v2_lost_renewal_on_different_port_is_cleaned_up() {
     client.close(Duration::from_secs(2)).await;
     assert!(
         table.lock().unwrap().is_empty(),
-        "both current and lost V2 renewal port 50002 must be deleted at close"
+        "both current and lost V2 renewal ports must be deleted at close"
     );
     assert_eq!(client.owned_rules(), 0);
 

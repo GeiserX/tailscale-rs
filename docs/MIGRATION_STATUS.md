@@ -33,7 +33,7 @@ Verdict legend: **PRESENT** = works, no material gap · **PARTIAL** = works with
 |---|---|---|---|
 | Control protocol (register/auth, map-poll, Noise/TS2021, zstd, capver) | **PARTIAL** | + auto-reauth on key expiry, NeedsMachineAuth-transient, zstd map responses, Container/Env hostinfo — all shipped this cycle. Complete on an unlocked tailnet. A locked tailnet can be joined with a pre-signed auth key. A registration reply that asks for a new signature is refused today. On 2026-10-14 several MapResponse and PingRequest fields were parsed but not acted on (rows C9 to C14; see #859 for what is left) | — |
 | MagicSock / disco / direct paths | **PARTIAL** | STUN/DERP/CallMeMaybe/ping-pong/best-addr work; peer relays present on both sides: the client finds relay servers, allocates an endpoint and sends over it (`ts_runtime/src/direct/relay_client.rs`, `ts_magicsock/src/relay_manager.rs`), and the server is off by default (`Config::relay_server_port`, `ts_magicsock/src/relay_server.rs`); **portmapper: NAT-PMP, PCP and UPnP-IGD present** (`ts_portmapper` + `ts_runtime::portmap`); a full netcheck report (`Device::run_netcheck`), without the ICMP probe | `tsr-7s3` (ping cadence), `tsr-qc3o` (NoPath demand-ping), `tsr-51o6` (flaky test) |
-| WireGuard tunnel | **PARTIAL** | initiator path complete (handshake/session/rekey/replay/cookie-consume); under load the responder answers with a cookie (`ts_tunnel/src/macs.rs`) | `tsr-qn2` (MTU-aware padding) |
+| WireGuard tunnel | **PARTIAL** | initiator path complete (handshake/session/rekey/replay/cookie-consume); under load the node answers with a cookie (`ts_tunnel/src/macs.rs`) and limits the handshakes of each source (`ts_tunnel/src/endpoint/ratelimit.rs`); padding stops at the interface MTU |  |
 | Netstack (userspace TCP/IP + TUN) | **PARTIAL** | TCP/UDP both modes; ingress (#587) and egress (#842) queues are bounded at 4096 and 512 packets, and at that many MTUs of bytes (`ts_runtime/src/netstack_actor.rs:42-61`, `:93-115`); pings to the node's own addresses are answered | `tsr-4pp` (per-session sharding) |
 | MagicDNS | **PARTIAL** | responder, plain and DNS-over-HTTPS upstreams and recursive (TUN) work; `tls://` upstreams are kept but not used, as in Go | `tsr-i2w` (exit-node DoH authoritative-vs-forward) |
 | Packet filter | **PARTIAL** | Go's 512-entry flow cache is ported (`ts_dataplane/src/flowtrack.rs:31-35`) and IPv6 fragments are handled (`ts_dataplane/src/lib.rs:122-215`). `cap:` rules match (`ts_runtime/src/packetfilter.rs`) and a TSMP ping gets its pong. A jailed peer can answer this node and open nothing to it (`ts_dataplane/src/tests/jailed.rs`) | `tsr-ohp` and `tsr-4obf` are closed in the tree (commits `bebe07f`, `3da1d5c`, `e7e4759`) and still open as beads |
@@ -143,10 +143,10 @@ merged or closed.
 
 **P3 (the long tail):** `tsr-o7m8` conn25/4via6, `tsr-v5gw` SSH exec/SFTP, `tsr-ask7` loopback HTTP/UDP,
 `tsr-reh3` tsnet API knobs, `tsr-am9.11` Funnel relay leg, `tsr-i2w` exit-node DNS, `tsr-qc3o` demand-ping,
-`tsr-qn2` MTU padding, `tsr-iyv` UDP-flows config, `tsr-j5z4` docs reconciliation. The code now has peer relays (`tsr-a9x4`),
+`tsr-iyv` UDP-flows config, `tsr-j5z4` docs reconciliation. The code now has peer relays (`tsr-a9x4`),
 DNS-over-HTTPS upstreams (`tsr-3l78`), the peerAPI capability checks and Taildrop resume (`tsr-dlzn`,
 `tsr-cvh`), the netcheck report (`tsr-dsjq`), the certificate cache (`tsr-pyc9`), the responder cookie
-(`tsr-rl3n`), the control polish (`tsr-84mh`, `tsr-cbw4`, `tsr-ajyc`), the live route and host-DNS
+(`tsr-rl3n`), the MTU limit of the tunnel's padding (`tsr-qn2`), the control polish (`tsr-84mh`, `tsr-cbw4`, `tsr-ajyc`), the live route and host-DNS
 updates (`tsr-u5x`), and `tsr-x72n`, `tsr-ohp`, `tsr-4obf` and `tsr-re6d8674`.
 
 > For the authoritative, always-current list: `bd list --status open` (and `bd show <id>` for the full

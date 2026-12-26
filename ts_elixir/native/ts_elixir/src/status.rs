@@ -41,6 +41,9 @@ pub(crate) struct StatusNode {
     pub(crate) tx_bytes: Option<u64>,
     pub(crate) last_handshake: Option<i64>,
     pub(crate) in_engine: Option<bool>,
+    /// The protocols of the current and the last session, or `nil`, like the counters.
+    pub(crate) protocol: Option<&'static str>,
+    pub(crate) last_protocol: Option<&'static str>,
 }
 
 impl StatusNode {
@@ -64,16 +67,20 @@ impl StatusNode {
             tx_bytes: None,
             last_handshake: None,
             in_engine: None,
+            protocol: None,
+            last_protocol: None,
         }
     }
 
-    /// A node of the status, with its traffic counters.
+    /// A node of the status, with its traffic counters and session protocols.
     fn with_traffic(value: tailscale::StatusNode) -> Self {
         Self {
             rx_bytes: Some(value.rx_bytes),
             tx_bytes: Some(value.tx_bytes),
             last_handshake: value.last_handshake.map(|at| at.timestamp()),
             in_engine: Some(value.in_engine),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
+            last_protocol: value.last_protocol.map(tailscale::SessionProtocol::as_str),
             ..Self::from_node(value)
         }
     }
@@ -151,9 +158,11 @@ impl From<tailscale::EngineStatus> for EngineStatus {
 /// WireGuard session state of one peer in an IPN bus notification (Go `ipn.PeerState`).
 #[derive(Debug, Clone, PartialEq, Eq, rustler::NifStruct)]
 #[module = "Tailscale.PeerState"]
+#[rustler(encode)]
 pub(crate) struct PeerState {
     pub(crate) state: String,
     pub(crate) at_ms: i64,
+    pub(crate) protocol: Option<&'static str>,
 }
 
 impl From<tailscale::PeerState> for PeerState {
@@ -161,6 +170,7 @@ impl From<tailscale::PeerState> for PeerState {
         Self {
             state: value.state.to_string(),
             at_ms: value.at.timestamp_millis(),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
         }
     }
 }
@@ -443,7 +453,7 @@ pub(crate) mod tests {
     /// A peer with a different value in each field that a binding could mix up.
     pub(crate) fn engine_node() -> tailscale::StatusNode {
         let wire = ts_control_serde::Node {
-            stable_id: ts_control_serde::StableNodeId("n1"),
+            stable_id: ts_control_serde::StableNodeId("n1".into()),
             name: "peer.tail1.ts.net.".into(),
             addresses: vec![
                 "100.64.0.2/32".parse().unwrap(),
@@ -459,6 +469,8 @@ pub(crate) mod tests {
         node.tx_bytes = 22;
         node.last_handshake = Some("2026-02-03T04:05:07.5Z".parse().unwrap());
         node.in_engine = true;
+        node.protocol = Some(tailscale::SessionProtocol::WireGuardV1);
+        node.last_protocol = Some(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
         node
     }
 
@@ -477,6 +489,8 @@ pub(crate) mod tests {
             tx_bytes: None,
             last_handshake: None,
             in_engine: None,
+            protocol: None,
+            last_protocol: None,
         }
     }
 
@@ -487,6 +501,8 @@ pub(crate) mod tests {
             tx_bytes: Some(22),
             last_handshake: Some(1_770_091_507),
             in_engine: Some(true),
+            protocol: Some("wg-v1"),
+            last_protocol: Some("wg-v1-ts-pqh-v1"),
             ..node()
         };
         let status = Status::from(tailscale::Status {

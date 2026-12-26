@@ -15,10 +15,7 @@
 //!   base64-encodes (not arrays, unlike the sync `MissingAUMs`). The [`marshaled_bytes`] serde module
 //!   maps `Vec<u8>` ⇄ a single standard-base64 string, and an absent/empty field ⇄ an empty `Vec`.
 
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{string::String, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -68,25 +65,13 @@ mod marshaled_bytes {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s: Option<String> = Option::deserialize(deserializer)?;
-        let Some(s) = s else {
-            return Ok(Vec::new());
-        };
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
-        STANDARD
-            .decode(s.as_bytes())
-            .map_err(|e| serde::de::Error::custom(e.to_string()))
-    }
+    pub(super) use crate::hwattest::go_bytes::deserialize;
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     ChaCha20Poly1305BigEndian, Error,
     codec::BiCodec,
     framed_io::FramedIo,
-    messages::{Header, Initiation, MessageType, RESPONSE_PAYLOAD_LEN},
+    messages::{Header, Initiation, MAX_ERROR_MESSAGE_LEN, MessageType, RESPONSE_PAYLOAD_LEN},
 };
 
 type Cipher = ChaCha20Poly1305BigEndian;
@@ -72,11 +72,17 @@ impl Handshake {
 
         // Validate the header BEFORE allocating on its length. `hdr.len` is an attacker-controlled
         // `u16` straight off the wire; a malicious/buggy control server could otherwise force a
-        // 64 KiB zeroed allocation per handshake attempt. Go reads the response into a fixed
-        // 51-byte `responseMessage` and rejects a wrong type/length before trusting it; match that —
-        // the Noise IK response (message 2) body is exactly `RESPONSE_PAYLOAD_LEN` (48) bytes, so
-        // anything else is malformed. The record layer already caps its reads (codec.rs); this
-        // brings the handshake read to the same fail-closed discipline.
+        // 64 KiB zeroed allocation per handshake attempt. Go reads a `msgTypeError` body and
+        // surfaces it (`control/controlbase/handshake.go:142-149`), and otherwise requires a fixed
+        // 51-byte `responseMessage` (3-byte header + 48-byte `RESPONSE_PAYLOAD_LEN` body).
+        if hdr.typ == MessageType::Error {
+            let to_read = usize::from(hdr.len.get()).min(MAX_ERROR_MESSAGE_LEN);
+            let mut msg = vec![0u8; to_read];
+            conn.read_exact(&mut msg).await?;
+            return Err(Error::ServerError(
+                String::from_utf8_lossy(&msg).into_owned(),
+            ));
+        }
         if hdr.typ != MessageType::Response {
             return Err(Error::BadFormat);
         }
@@ -163,6 +169,45 @@ mod tests {
             Err(Error::BadFormat) => {}
             Err(e) => panic!("expected BadFormat, got {e:?}"),
             Ok(_) => panic!("a non-Response handshake reply must be rejected"),
+        }
+    }
+
+    /// A server `MessageType::Error` reply carries a cleartext reason that must be
+    /// preserved in the returned error (Go v1.106.8 `control/controlbase/handshake.go:142-149`).
+    #[tokio::test]
+    async fn server_error_message_is_preserved() {
+        let mut hs = test_handshake();
+        let body = b"nope";
+        let mut frame = vec![MessageType::Error as u8];
+        frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        frame.extend_from_slice(body);
+        let err = hs
+            .complete(&frame[..])
+            .await
+            .err()
+            .expect("server Error reply must fail the handshake");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nope"),
+            "returned error must contain server message, got {msg:?}"
+        );
+    }
+
+    /// An oversized `MessageType::Error` frame reads only the first `MAX_ERROR_MESSAGE_LEN`
+    /// bytes and returns them in `Error::ServerError` instead of allocating 64 KiB or losing
+    /// the refusal message.
+    #[tokio::test]
+    async fn oversized_error_len_is_truncated_to_bound() {
+        let mut hs = test_handshake();
+        let mut frame = vec![MessageType::Error as u8, 0xFF, 0xFF];
+        frame.extend(std::iter::repeat_n(b'x', MAX_ERROR_MESSAGE_LEN));
+        match hs.complete(&frame[..]).await {
+            Err(Error::ServerError(msg)) => {
+                assert_eq!(msg.len(), MAX_ERROR_MESSAGE_LEN);
+                assert!(msg.bytes().all(|b| b == b'x'));
+            }
+            Err(e) => panic!("expected ServerError, got {e:?}"),
+            Ok(_) => panic!("an Error frame must fail the handshake"),
         }
     }
 }

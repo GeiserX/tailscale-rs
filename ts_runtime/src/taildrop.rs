@@ -22,12 +22,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::File,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
+use same_file::Handle;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -329,17 +331,159 @@ fn next_filename(name: &str) -> String {
     format!("{stem} (1){ext}")
 }
 
-/// Probe up to ten destinations as in Go v1.106.0 feature/taildrop/fileops_fs.go:103-151.
-/// Count even dangling symlinks as occupied, and never rename onto an unchecked fallback.
-fn next_available_name(dir: &Path, base: &str) -> io::Result<String> {
-    let mut candidate = base.to_owned();
-    for _ in 0..10 {
-        match std::fs::symlink_metadata(dir.join(&candidate)) {
-            Ok(_) => candidate = next_filename(&candidate),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+/// Stream-hash a regular file at `path` with SHA-256, refusing symlinks atomically via
+/// [`open_nofollow`] (Go `fsFileOps.sha256File`, `feature/taildrop/fileops_fs.go:167-182`).
+fn sha256_file(path: &Path) -> io::Result<([u8; 32], File)> {
+    let mut f = open_nofollow(std::fs::OpenOptions::new().read(true), path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "taildrop path is not a regular file",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+    Ok((hasher.finalize().into(), f))
+}
+
+/// Whether the file at `path` is still `compared`, unchanged since `seen` was read. `compared` is
+/// open, so no other file can have its identity.
+fn is_still_there(path: &Path, seen: &std::fs::Metadata, compared: File) -> io::Result<bool> {
+    let now = std::fs::symlink_metadata(path)?;
+    if !now.is_file() || now.len() != seen.len() || now.modified().ok() != seen.modified().ok() {
+        return Ok(false);
+    }
+    let now = open_nofollow(std::fs::OpenOptions::new().read(true), path)?;
+    Ok(Handle::from_file(now)? == Handle::from_file(compared)?)
+}
+
+/// An upload that has all its bytes and is not published yet.
+struct Upload<'a> {
+    /// The receive folder as configured, so with its links.
+    root: &'a Path,
+    /// The partial file, in the folder that `root` was when the upload started.
+    partial: &'a Path,
+    /// The open partial file. No other file can have its identity while it is open.
+    file: Handle,
+}
+
+impl Upload<'_> {
+    /// Fail if the receive folder or the partial file was replaced since the upload started. Nobody
+    /// would look for the file in the old folder, and a new folder can have another partial file with
+    /// the same name. The sender must not take the file as delivered then (Go fails for a missing one,
+    /// `feature/taildrop/fileops_fs.go:114-124`).
+    fn check_not_replaced(&self) -> io::Result<()> {
+        let now = open_nofollow(std::fs::OpenOptions::new().read(true), self.partial)?;
+        if self.partial.parent() == Some(self.root.canonicalize()?.as_path())
+            && Handle::from_file(now)? == self.file
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the receive folder was replaced during the upload",
+        ))
+    }
+}
+
+/// Rename the partial file to `base` (or a numbered conflict name up to 10 retries) in its directory,
+/// deduplicating against any existing candidate with the same size and SHA-256 digest by removing
+/// the partial file instead of creating a numbered copy (Go `fsFileOps.Rename`,
+/// `feature/taildrop/fileops_fs.go:109-165`).
+///
+/// Count even dangling symlinks as occupied, and never follow a symlink when comparing or renaming.
+///
+/// A comparison can take long, so [`Upload::check_not_replaced`] runs directly before each step that
+/// publishes or drops the partial file.
+fn finalize_rename_or_dedup(upload: &Upload<'_>, base: &str, want_size: u64) -> io::Result<()> {
+    finalize_rename_or_dedup_inner(upload, base, want_size, || {})
+}
+
+/// [`finalize_rename_or_dedup`] with a hook that runs after a waiting file was found to be equal,
+/// so a test can take that file exactly then.
+fn finalize_rename_or_dedup_inner(
+    upload: &Upload<'_>,
+    base: &str,
+    want_size: u64,
+    mut after_equal: impl FnMut(),
+) -> io::Result<()> {
+    // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
+    // Serialize the existence check and rename across stores, after fsync, like Go
+    // feature/taildrop/fileops_fs.go:22,126-143. Release the lock before hashing so slow
+    // SHA-256 reads never stall unrelated renames.
+    static RENAME_MU: Mutex<()> = Mutex::new(());
+
+    let partial = upload.partial;
+    let mut dst_name = base.to_owned();
+    let mut partial_hash: Option<[u8; 32]> = None;
+
+    for _ in 0..10 {
+        let dst_path = partial.with_file_name(&dst_name);
+        let seen = {
+            let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
+            match std::fs::symlink_metadata(&dst_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    upload.check_not_replaced()?;
+                    std::fs::rename(partial, &dst_path)?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        None
+                    } else {
+                        Some(meta)
+                    }
+                }
+            }
+        };
+
+        if let Some(seen) = seen
+            && seen.len() == want_size
+        {
+            let sum_partial = match partial_hash {
+                Some(h) => h,
+                None => {
+                    let (h, _) = sha256_file(partial)?;
+                    partial_hash = Some(h);
+                    h
+                }
+            };
+            match sha256_file(&dst_path) {
+                Ok((sum_dst, compared)) if sum_dst == sum_partial => {
+                    after_equal();
+                    // The compared file can be taken from the inbox while it is read. Drop the new
+                    // copy only if that file is still there.
+                    let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
+                    if is_still_there(&dst_path, &seen, compared).unwrap_or(false) {
+                        upload.check_not_replaced()?;
+                        std::fs::remove_file(partial)?;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Destination was drained between stat and hash; retry the loop.
+                    continue;
+                }
+                Err(_) => {
+                    // Refused (e.g. swapped to a symlink) or unreadable; treat as occupied.
+                }
+            }
+        }
+
+        dst_name = next_filename(&dst_name);
+    }
+
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "too many retries trying to rename taildrop file",
@@ -377,15 +521,51 @@ fn refuse_symlink(path: &Path) -> Result<(), TaildropError> {
 }
 
 /// Open a store file with the given [`OpenOptions`](std::fs::OpenOptions), refusing a
-/// final-component symlink **atomically** in the kernel via `O_NOFOLLOW` and refusing to block on
-/// a planted FIFO via `O_NONBLOCK` on Unix.
+/// final-component symlink **atomically** in the kernel while still allowing a symlink at the
+/// receive root itself (matching Go `feature/taildrop/fileops_fs.go` after `os.Root` confinement
+/// and symlinked-root support).
+///
+/// - On Unix: sets `O_NOFOLLOW | O_NONBLOCK` so a final-component symlink fails with `ELOOP` and
+///   a planted FIFO never blocks.
+/// - On Windows: sets `FILE_FLAG_OPEN_REPARSE_POINT` so `CreateFileW` opens a final-component
+///   reparse point directly without following its target, then inspects the opened handle's
+///   attributes and rejects any reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`) or non-regular file.
+///   Callers never pass `.truncate(true)`, so a planted reparse point cannot be truncated before
+///   the handle check runs.
 fn open_nofollow(opts: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts.open(path)
     }
-    opts.open(path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taildrop path is a reparse point; refusing to follow it",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taildrop path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        opts.open(path)
+    }
 }
 
 /// Open a partial file with `O_NOFOLLOW | O_NONBLOCK` and verify on the opened descriptor that it
@@ -423,8 +603,6 @@ fn partial_name_for(client_id: &str, base: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct TaildropStore {
     root: PathBuf,
-    /// `root` with links resolved, so every store on one directory uses the same [`IN_FLIGHT`] keys.
-    canonical_root: PathBuf,
     /// Active partial-file hash streams per `client_id`, enforcing
     /// [`MAX_CONCURRENT_HASHES_PER_PEER`] and [`MAX_CONCURRENT_HASHES_TOTAL`].
     active_hashes: Arc<Mutex<HashMap<String, usize>>>,
@@ -457,17 +635,42 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Create `path` (and any missing parents) with mode `0700` on Unix (Go
+/// `feature/taildrop/fileops_fs.go:35,49`), without changing the permissions of an existing
+/// directory.
+fn create_dir_all_private(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 impl TaildropStore {
-    /// Create a store rooted at `root`, creating the directory (and parents) if needed.
+    /// Create a store rooted at `root`, creating the directory (and parents) with mode `0700` on
+    /// Unix if needed, without altering an existing directory's permissions.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, TaildropError> {
         let root = root.into();
-        std::fs::create_dir_all(&root)?;
+        create_dir_all_private(&root)?;
         Ok(Self {
-            canonical_root: root.canonicalize()?,
             root,
             active_hashes: Arc::new(Mutex::new(HashMap::new())),
             arrivals: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Ensure the receive directory exists before writing a partial file, recreating it with mode
+    /// `0700` on Unix if it was removed after construction (Go `fsFileOps.root`,
+    /// `feature/taildrop/fileops_fs.go:46-58`). Uses `symlink_metadata` so a dangling symlink at
+    /// `self.root` never creates its target.
+    fn ensure_root(&self) -> Result<(), TaildropError> {
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            create_dir_all_private(&self.root)?;
+        }
+        Ok(())
     }
 
     /// Acquire a concurrency permit for hashing one partial file for `client_id`.
@@ -486,6 +689,8 @@ impl TaildropStore {
     }
 
     /// Claim the partial file of `(client_id, base)`, returning an RAII guard that frees it on drop.
+    /// The guard has the path of the file with the links in `root` resolved now, so every store on
+    /// one directory uses the same [`IN_FLIGHT`] keys, also after the directory was replaced.
     /// Returns [`TaildropError::FileExists`] if another transfer already holds it (Go
     /// `feature/taildrop/send.go:106-123`).
     fn claim_in_flight_for(
@@ -493,7 +698,10 @@ impl TaildropStore {
         client_id: &str,
         base: &str,
     ) -> Result<InFlightGuard, TaildropError> {
-        let key = self.canonical_root.join(partial_name_for(client_id, base));
+        let key = self
+            .root
+            .canonicalize()?
+            .join(partial_name_for(client_id, base));
         if !in_flight().insert(key.clone()) {
             return Err(TaildropError::FileExists);
         }
@@ -604,8 +812,13 @@ impl TaildropStore {
     /// deterministically testable. A partial whose mtime is unreadable or in the future is treated as
     /// fresh (kept) — fail-safe toward never deleting a file that might still be live.
     pub fn reap_abandoned_partials(&self, now: SystemTime, delete_delay: Duration) -> usize {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(e) => e,
+        // With links resolved, so that the paths are those of the claims.
+        let listing = self
+            .root
+            .canonicalize()
+            .and_then(|root| Ok((std::fs::read_dir(&root)?, root)));
+        let (entries, root) = match listing {
+            Ok(found) => found,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
             Err(e) => {
                 tracing::warn!(error = %e, "taildrop reaper: cannot read store dir");
@@ -634,7 +847,7 @@ impl TaildropStore {
             // "no active put", `feature/taildrop/delete.go:88-96`).
             let _in_flight_guard = if is_partial.is_some() {
                 let guard = in_flight();
-                if guard.contains(&self.canonical_root.join(&name)) {
+                if guard.contains(&root.join(&name)) {
                     continue;
                 }
                 Some(guard)
@@ -658,7 +871,7 @@ impl TaildropStore {
             if let Some(target_name) = is_deleted_marker
                 && validate_base_name(target_name).is_some()
             {
-                let target_path = self.root.join(target_name);
+                let target_path = root.join(target_name);
                 if refuse_symlink(&target_path).is_err() {
                     continue;
                 }
@@ -725,21 +938,45 @@ impl TaildropStore {
         &self,
         client_id: &str,
         name: &str,
-        mut reader: R,
+        reader: R,
         offset: u64,
         expected_len: u64,
     ) -> Result<u64, TaildropError>
     where
         R: AsyncRead + Unpin,
     {
+        self.put_file_for_client_with_length(client_id, name, reader, offset, Some(expected_len))
+            .await
+    }
+
+    /// Like [`put_file_for_client`](Self::put_file_for_client), accepting an optional declared
+    /// total length (`None` when the sender streams a chunked body of unknown length, mirroring Go
+    /// `manager.PutFile` with `length < 0`, `feature/taildrop/send.go:73,142`).
+    pub async fn put_file_for_client_with_length<R>(
+        &self,
+        client_id: &str,
+        name: &str,
+        mut reader: R,
+        offset: u64,
+        expected_len: Option<u64>,
+    ) -> Result<u64, TaildropError>
+    where
+        R: AsyncRead + Unpin,
+    {
         validate_client_id(client_id)?;
         let base = validate_base_name(name).ok_or(TaildropError::InvalidFileName)?;
-        let partial = self.partial_path_for(client_id, base);
 
-        // Claim `(client_id, base)` for the whole transfer FIRST, so two concurrent PUTs for the
-        // same peer and base name cannot interleave their `set_len`/`seek`/`write_all` and corrupt
-        // the shared partial (Go `incomingFiles.LoadOrInit`, `feature/taildrop/send.go:106-123`).
+        // Recreate the receive directory if it was deleted after store construction (matching Go
+        // `feature/taildrop/fileops_fs.go:46-58`), without creating a dangling symlink's target.
+        self.ensure_root()?;
+
+        // Claim `(client_id, base)` for the whole transfer before the open, so two concurrent
+        // PUTs for the same peer and base name cannot interleave their `set_len`/`seek`/`write_all`
+        // and corrupt the shared partial (Go `incomingFiles.LoadOrInit`,
+        // `feature/taildrop/send.go:106-123`).
         let claim = self.claim_in_flight_for(client_id, base)?;
+        // The whole transfer uses the directory of the claim, also if `root` is replaced.
+        let partial = claim.0.clone();
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
         // equivalent): the partial must be a regular file we create/own, never a pre-existing
@@ -778,67 +1015,69 @@ impl TaildropStore {
             f
         };
 
+        // Heap-allocate the 64 KiB copy buffer only for the duration of the copy loop so it is
+        // not embedded in the async task future for idle or non-upload PeerAPI connections.
         let mut copied: u64 = 0;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                // Each `write_all` only pushes the chunk into the page cache (microseconds); the
+                // genuinely blocking cost is the terminal `flush`/`sync_all`/`rename` below, which
+                // we hand to a blocking thread so a flood of concurrent transfers can't starve the
+                // tokio worker pool on fsync (see `peerapi::MAX_INFLIGHT`).
+                file.write_all(&buf[..n])?;
+                copied += n as u64;
             }
-            // Each `write_all` only pushes the chunk into the page cache (microseconds); the
-            // genuinely blocking cost is the terminal `flush`/`sync_all`/`rename` below, which we
-            // hand to a blocking thread so a flood of concurrent transfers can't starve the tokio
-            // worker pool on fsync (see `peerapi::MAX_INFLIGHT`).
-            file.write_all(&buf[..n])?;
-            copied += n as u64;
         }
 
-        // Length check (Go `send.go`: error when `copyLength != length`). A body that ended before the
-        // declared length — an interrupted/short stream — must NOT be finalized as a complete file;
-        // leave the `.partial` on disk (with the bytes received so far) so a Range-capable peer can
-        // resume it. `checked_add` rather than a bare `+`: `offset` is an attacker-supplied header and
-        // the bound above already rejects an `offset` past the (real, on-disk) partial length, so this
-        // cannot overflow in practice — but treat an overflow as a length mismatch rather than a panic.
-        let total = match offset.checked_add(copied) {
-            Some(t) if t == expected_len => t,
-            _ => {
+        // Length check (Go `send.go:142`: error when `length >= 0 && copyLength != length`). When
+        // `expected_len` is `Some`, a body that ended before the declared length — an
+        // interrupted/short stream — must NOT be finalized as a complete file; leave the `.partial`
+        // on disk so a Range-capable peer can resume it. When `expected_len` is `None` (chunked
+        // transfer of unknown length), the framing reader itself errors with `UnexpectedEof` if the
+        // stream is cut off before the terminating zero-length chunk, so reaching EOF here means
+        // the stream completed cleanly.
+        let total = match (offset.checked_add(copied), expected_len) {
+            (Some(t), Some(want)) if t == want => t,
+            (Some(t), None) => t,
+            (_, Some(want)) => {
                 return Err(TaildropError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!(
-                        "taildrop body ended early: got {copied} of {expected_len} expected bytes \
+                        "taildrop body ended early: got {copied} of {want} expected bytes \
                          at offset {offset}; leaving partial for resume"
                     ),
                 )));
             }
+            (None, None) => {
+                return Err(TaildropError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "taildrop file length overflow",
+                )));
+            }
         };
 
-        // Finalize off the async runtime: `sync_all` (fsync) and `rename` are the dominant blocking
-        // operations, so run them on a blocking thread. The `File` and both paths are owned by the
-        // closure (`Send + 'static`), and `next_available_name` (which `stat`s candidates) goes with
-        // them. An I/O error before publication leaves the partial available for a later resume.
-        let root = self.root.clone();
+        // Finalize off the async runtime: `sync_all` (fsync), SHA-256 deduplication, and `rename`
+        // are the dominant blocking operations, so run them on a blocking thread. The `File` and
+        // both paths are owned by the closure (`Send + 'static`), and `finalize_rename_or_dedup`
+        // (which `stat`s and hashes candidates) goes with them. An I/O error before publication
+        // leaves the partial available for a later resume.
         let base = base.to_string();
+        let root = self.root.clone();
         let arrivals = self.arrivals.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             file.flush()?;
             file.sync_all()?;
-            drop(file);
-
-            // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
-            // Serialize the probe and rename across stores, after fsync, like Go v1.106.0
-            // feature/taildrop/fileops_fs.go:22,103-123.
-            static RENAME_MU: Mutex<()> = Mutex::new(());
-            let rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
-            let final_name = next_available_name(&root, &base)?;
-            let final_path = root.join(&final_name);
-            if let Err(e) = refuse_symlink(&final_path) {
-                return Err(match e {
-                    TaildropError::Io(io_err) => io_err,
-                    other => io::Error::other(other.to_string()),
-                });
-            }
-            std::fs::rename(&partial, &final_path)?;
-            drop(rename_guard);
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_file(file)?,
+            };
+            finalize_rename_or_dedup(&upload, &base, total)?;
             // The blocking task can outlive a cancelled put. Keep the name claimed until rename
             // so a concurrent resume cannot truncate the partial during finalization.
             drop(claim);
@@ -1528,6 +1767,207 @@ mod tests {
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_nofollow_refuses_a_symlinked_target_atomically() {
+        use std::os::windows::fs::symlink_file;
+
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp_root();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret");
+        std::fs::write(&secret, b"TOP SECRET").unwrap();
+
+        let link = root.join("link.bin");
+        if let Err(e) = symlink_file(&secret, &link) {
+            // Creating symlinks on Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+            // Never pass silently in CI; only skip on unprivileged local developer machines.
+            if std::env::var_os("CI").is_none()
+                && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314))
+            {
+                std::fs::remove_dir_all(&root).ok();
+                std::fs::remove_dir_all(&outside).ok();
+                return;
+            }
+            panic!("failed to create file symlink: {e}");
+        }
+
+        let read_err =
+            open_nofollow(std::fs::OpenOptions::new().read(true), &link).expect_err("read open");
+        assert_eq!(read_err.kind(), io::ErrorKind::InvalidInput);
+
+        let write_err =
+            open_nofollow(std::fs::OpenOptions::new().write(true), &link).expect_err("write open");
+        assert_eq!(write_err.kind(), io::ErrorKind::InvalidInput);
+
+        assert_eq!(std::fs::read(&secret).unwrap(), b"TOP SECRET");
+
+        let regular = root.join("regular.bin");
+        std::fs::write(&regular, b"hello").unwrap();
+        let mut f = open_nofollow(std::fs::OpenOptions::new().read(true), &regular)
+            .expect("open_nofollow on a regular file must succeed");
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut f, &mut got).unwrap();
+        assert_eq!(got, "hello");
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_receive_root_is_allowed_but_dangling_root_and_inner_links_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = tmp_root();
+        std::fs::create_dir_all(&base).unwrap();
+        let share = base.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"SECRET").unwrap();
+
+        // A dangling symlink at the receive root must fail without creating its target.
+        let dangling_root = base.join("dangling");
+        let missing_target = base.join("missing");
+        symlink(&missing_target, &dangling_root).unwrap();
+        assert!(TaildropStore::new(&dangling_root).is_err());
+        assert!(
+            !missing_target.exists(),
+            "dangling root target must never be created"
+        );
+
+        // A symlinked receive root pointing to an existing directory is allowed.
+        let root = base.join("taildrop-link");
+        symlink(&share, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+        store.put_file("ok.txt", &b"hello"[..], 0, 5).await.unwrap();
+        assert_eq!(std::fs::read(share.join("ok.txt")).unwrap(), b"hello");
+
+        // Symlinks inside the symlinked root are still refused.
+        let inner_link = share.join("escape.txt");
+        symlink(&secret, &inner_link).unwrap();
+        assert!(store.open_file("escape.txt").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The receive folder was a link when the store was made, and is a real directory now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_partial_file_has_one_writer_after_the_root_is_replaced() {
+        let base = tmp_root();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = base.join("receive");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::remove_file(&root).unwrap();
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let first = store.put_file("a.txt", body, 0, 6);
+        let during = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            let partial = root.join("a.txt.partial");
+            while std::fs::read(&partial).unwrap_or_default() != b"abc" {
+                tokio::task::yield_now().await;
+            }
+
+            let second = TaildropStore::new(&root).unwrap();
+            assert!(matches!(
+                second.put_file("a.txt", &b"x"[..], 0, 1).await,
+                Err(TaildropError::FileExists)
+            ));
+            let later = SystemTime::now() + Duration::from_secs(48 * 3600);
+            assert_eq!(second.reap_abandoned_partials(later, DELETE_DELAY), 0);
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (first, ()) = tokio::join!(first, during);
+        first.unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"abcdef");
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The file would be in the old folder, where nobody looks for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_fails_when_the_root_is_replaced_meanwhile() {
+        let base = tmp_root();
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = base.join("receive");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let upload = store.put_file("a.txt", body, 0, 6);
+        let replace = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            while !target.join("a.txt.partial").exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::remove_file(&root).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (upload, ()) = tokio::join!(upload, replace);
+        assert!(matches!(upload, Err(TaildropError::Io(_))), "{upload:?}");
+        assert!(store.waiting_files().unwrap().is_empty());
+        assert!(!target.join("a.txt").exists());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A new folder at the same path has another partial file with the same name. The upload must not
+    /// publish that one as its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_fails_when_its_partial_file_is_another_one_now() {
+        let base = tmp_root();
+        let (root, old) = (base.join("receive"), base.join("old"));
+        let store = TaildropStore::new(&root).unwrap();
+        let partial = root.join("a.txt.partial");
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let upload = store.put_file("a.txt", body, 0, 6);
+        let replace = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            while !partial.exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::rename(&root, &old).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&partial, b"other!").unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (upload, ()) = tokio::join!(upload, replace);
+        assert!(matches!(upload, Err(TaildropError::Io(_))), "{upload:?}");
+        assert!(store.waiting_files().unwrap().is_empty());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"other!");
+        assert_eq!(std::fs::read(old.join("a.txt.partial")).unwrap(), b"abcdef");
+
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
@@ -2348,5 +2788,249 @@ mod tests {
         drop(store.open_partial_hasher("peerOverflow", "x.bin").unwrap());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn put_file_deduplicates_identical_file_and_keeps_same_size_different_bytes() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Receiving the same bytes under the same name twice leaves one waiting file and no partial.
+        store
+            .put_file("report.txt", &b"same content"[..], 0, 12)
+            .await
+            .unwrap();
+        store
+            .put_file("report.txt", &b"same content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
+
+        // Different bytes of equal size create a numbered copy.
+        store
+            .put_file("report.txt", &b"diff content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+
+        // Re-sending the second copy deduplicates against `report (1).txt`.
+        store
+            .put_file("report.txt", &b"diff content"[..], 0, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
+
+        // A resumed partial whose completed contents match `report.txt` also deduplicates and
+        // removes the partial file.
+        std::fs::write(root.join("report.txt.partial"), b"same ").unwrap();
+        store
+            .put_file("report.txt", &b"content"[..], 5, 12)
+            .await
+            .unwrap();
+        let names: Vec<String> = store
+            .waiting_files()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, vec!["report (1).txt", "report.txt"]);
+        assert!(!root.join("report.txt.partial").exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The waiting copy is taken, or taken and replaced, after its bytes were compared. The new
+    /// copy must not be dropped then.
+    #[test]
+    fn duplicate_is_kept_when_the_waiting_copy_goes_away() {
+        for replaced in [false, true] {
+            let root = tmp_root();
+            std::fs::create_dir_all(&root).unwrap();
+            let partial = root.join("a.txt.partial");
+            let waiting = root.join("a.txt");
+            let next = root.join("next");
+            let old = SystemTime::now() - Duration::from_secs(60);
+            for (path, bytes) in [(&waiting, b"hello"), (&next, b"other")] {
+                let mut file = std::fs::File::create(path).unwrap();
+                file.write_all(bytes).unwrap();
+                file.set_modified(old).unwrap();
+            }
+            std::fs::write(&partial, b"hello").unwrap();
+
+            let root = root.canonicalize().unwrap();
+            let partial = root.join("a.txt.partial");
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_path(&partial).unwrap(),
+            };
+            finalize_rename_or_dedup_inner(&upload, "a.txt", 5, || {
+                std::fs::remove_file(&waiting).unwrap();
+                if replaced {
+                    std::fs::rename(&next, &waiting).unwrap();
+                }
+            })
+            .unwrap();
+
+            let kept = if replaced { "a (1).txt" } else { "a.txt" };
+            assert_eq!(
+                std::fs::read(root.join(kept)).ok().as_deref(),
+                Some(&b"hello"[..]),
+                "replaced: {replaced}"
+            );
+            assert!(!partial.exists());
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// Another file is at the path of the partial file. This runs on every system.
+    #[test]
+    fn another_partial_file_at_the_same_path_is_not_published() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let (partial, aside) = (root.join("a.txt.partial"), root.join("aside"));
+        std::fs::write(&partial, b"hello").unwrap();
+        let upload = Upload {
+            root: &root,
+            partial: &partial,
+            file: Handle::from_path(&partial).unwrap(),
+        };
+        std::fs::rename(&partial, &aside).unwrap();
+        std::fs::write(&partial, b"other").unwrap();
+
+        assert!(finalize_rename_or_dedup(&upload, "a.txt", 5).is_err());
+        assert!(!root.join("a.txt").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"other");
+
+        // The file of the upload is back.
+        std::fs::rename(&aside, &partial).unwrap();
+        finalize_rename_or_dedup(&upload, "a.txt", 5).unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The link to the receive folder gets another target while the bytes of a waiting copy are
+    /// compared. The waiting copy is still there, or taken.
+    #[cfg(unix)]
+    #[test]
+    fn upload_fails_when_the_root_is_replaced_during_the_comparison() {
+        for taken in [false, true] {
+            let base = tmp_root();
+            for folder in ["first", "second"] {
+                std::fs::create_dir_all(base.join(folder)).unwrap();
+            }
+            let base = base.canonicalize().unwrap();
+            let (first, second) = (base.join("first"), base.join("second"));
+            let root = base.join("receive");
+            std::os::unix::fs::symlink(&first, &root).unwrap();
+            let (partial, waiting) = (first.join("a.txt.partial"), first.join("a.txt"));
+            std::fs::write(&partial, b"hello").unwrap();
+            std::fs::write(&waiting, b"hello").unwrap();
+
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_path(&partial).unwrap(),
+            };
+            let result = finalize_rename_or_dedup_inner(&upload, "a.txt", 5, || {
+                std::fs::remove_file(&root).unwrap();
+                std::os::unix::fs::symlink(&second, &root).unwrap();
+                if taken {
+                    std::fs::remove_file(&waiting).unwrap();
+                }
+            });
+            assert!(result.is_err(), "taken: {taken}");
+            assert!(partial.exists(), "taken: {taken}");
+            assert_eq!(waiting.exists(), !taken);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn put_file_recreates_deleted_receive_folder() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        // Remove the receive directory after store construction, then upload a file.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+
+        store
+            .put_file("recovered.txt", &b"content"[..], 0, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.join("recovered.txt")).unwrap(),
+            b"content"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receive_folder_created_and_recreated_with_mode_0700_preserving_existing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let base = tmp_root();
+        let root = base.join("nested").join("taildrop");
+        let store = TaildropStore::new(&root).unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().mode() & 0o777,
+            0o700,
+            "new receive dir must have mode 0700"
+        );
+
+        // Recreating a deleted receive directory on the next upload also uses 0700.
+        std::fs::remove_dir_all(&root).unwrap();
+        store
+            .put_file("after-delete.txt", &b"hi"[..], 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().mode() & 0o777,
+            0o700,
+            "recreated receive dir must have mode 0700"
+        );
+
+        // An existing directory keeps its permissions untouched.
+        let existing = base.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let store2 = TaildropStore::new(&existing).unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().mode() & 0o777,
+            0o750,
+            "TaildropStore::new must not alter mode of an existing directory"
+        );
+        store2.put_file("keep.txt", &b"ok"[..], 0, 2).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().mode() & 0o777,
+            0o750,
+            "put_file must not alter mode of an existing directory"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -16,7 +16,8 @@ use crate::tokio::{
 
 const CHALLENGE_MAGIC: [u8; 5] = [0xFF, 0xFF, 0xFF, b'T', b'S'];
 const HANDSHAKE_HEADER_KEY: &str = "X-Tailscale-Handshake";
-const MAX_CHALLENGE_LENGTH: usize = 1024;
+/// Maximum early payload length accepted before HTTP/2 (Go v1.106.8 `control/ts2021/conn.go:144`).
+const MAX_CHALLENGE_LENGTH: usize = 10 << 20;
 const UPGRADE_HEADER_VALUE: &str = "tailscale-control-protocol";
 
 lazy_static::lazy_static! {
@@ -96,6 +97,28 @@ impl From<url::ParseError> for ConnectionError {
     }
 }
 
+/// Maximum characters shown when logging a cleartext Noise handshake refusal message.
+const DISPLAYED_SERVER_ERROR_CHARS: usize = 256;
+
+/// Escapes and bounds an unauthenticated server refusal message before logging it,
+/// matching [`crate::RateLimitError`] formatting (`ts_control/src/rate_limit.rs:52-68`).
+struct DisplayServerError<'a>(&'a str);
+
+impl fmt::Display for DisplayServerError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cut = self
+            .0
+            .char_indices()
+            .nth(DISPLAYED_SERVER_ERROR_CHARS)
+            .map_or(self.0.len(), |(at, _)| at);
+        write!(f, "{}", self.0[..cut].escape_debug())?;
+        if cut < self.0.len() {
+            write!(f, "... ({} more bytes)", self.0.len() - cut)?;
+        }
+        Ok(())
+    }
+}
+
 impl From<ts_control_noise::Error> for ConnectionError {
     fn from(error: ts_control_noise::Error) -> Self {
         match error {
@@ -103,6 +126,13 @@ impl From<ts_control_noise::Error> for ConnectionError {
                 ConnectionError::Internal(InternalErrorKind::MessageFormat)
             }
             ts_control_noise::Error::HandshakeFailed => {
+                ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
+            }
+            ts_control_noise::Error::ServerError(msg) => {
+                tracing::error!(
+                    server_error = %DisplayServerError(&msg),
+                    "control server refused Noise handshake"
+                );
                 ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
             }
             ts_control_noise::Error::Io(error) => {
@@ -363,11 +393,21 @@ where
         ));
     }
 
-    // Read and discard the challenge JSON.
-    let mut limited = conn.take(challenge_len as _);
-    tokio::io::copy(&mut limited, &mut tokio::io::sink())
+    // Read and discard the challenge JSON in bounded chunks without allocating the full payload.
+    let mut limited = conn.take(challenge_len as u64);
+    let copied = tokio::io::copy(&mut limited, &mut tokio::io::sink())
         .await
         .map_err(|err| ConnectionError::io_error("body", "challenge", err))?;
+    if copied != challenge_len as u64 {
+        return Err(ConnectionError::io_error(
+            "body",
+            "challenge",
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("truncated early payload: got {copied} of {challenge_len} bytes"),
+            ),
+        ));
+    }
 
     tracing::trace!(
         n_bytes = challenge_len,
@@ -567,6 +607,56 @@ mod tests {
         assert_eq!(out, payload);
     }
 
+    /// An early payload larger than 1024 bytes (e.g. 4 KiB) must be accepted and discarded
+    /// in chunks, matching Go's 10 MiB ceiling (`control/ts2021/conn.go:144`).
+    #[tokio::test]
+    async fn challenge_over_1024_bytes_succeeds() {
+        let json = vec![b' '; 4096];
+        let payload = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+        let mut data = make_challenge(&json);
+        data.extend_from_slice(payload);
+
+        let (mut writer, reader) = duplex(8192);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&data).await.unwrap();
+        });
+
+        let mut conn = read_challenge_packet(reader).await.unwrap();
+        let mut out = Vec::new();
+        conn.read_to_end(&mut out).await.unwrap();
+        write_task.await.unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[tokio::test]
+    async fn challenge_over_10_mib_is_rejected() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&CHALLENGE_MAGIC);
+        header.extend_from_slice(&((MAX_CHALLENGE_LENGTH as u32) + 1).to_be_bytes());
+        let err = read_challenge_packet(&header[..])
+            .await
+            .err()
+            .expect("oversized early payload must fail");
+        assert_eq!(
+            err,
+            ConnectionError::Internal(InternalErrorKind::ChallengeLength)
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_challenge_returns_error() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&CHALLENGE_MAGIC);
+        data.extend_from_slice(&100u32.to_be_bytes());
+        data.extend_from_slice(&[b'x'; 10]);
+        let err = read_challenge_packet(&data[..])
+            .await
+            .err()
+            .expect("truncated early payload must fail");
+        assert_eq!(err, ConnectionError::Internal(InternalErrorKind::Io));
+    }
+
     /// Test that when the server skips the early challenge and goes straight to HTTP/2
     /// (testcontrol behavior), all bytes are preserved -- the 9-byte peek that didn't
     /// match the magic is chained back so the HTTP/2 parser sees the full stream.
@@ -613,5 +703,84 @@ mod tests {
             assert!(connect_h1(&u).await.is_err(), "{scheme}");
         }
         assert_eq!(*recorded.lock().unwrap(), vec![target, target]);
+    }
+
+    #[test]
+    fn server_error_log_escapes_newlines_and_bounds_length() {
+        let injected = DisplayServerError("nope\nERROR forged\r\x1b[31m").to_string();
+        assert!(
+            !injected.contains('\n'),
+            "newline must be escaped: {injected}"
+        );
+        assert!(!injected.contains('\r'), "CR must be escaped: {injected}");
+        assert_eq!(injected, r"nope\nERROR forged\r\u{1b}[31m");
+
+        let long = "a".repeat(DISPLAYED_SERVER_ERROR_CHARS + 50);
+        let formatted = DisplayServerError(&long).to_string();
+        assert!(formatted.ends_with("... (50 more bytes)"), "{formatted}");
+        assert_eq!(
+            formatted.len(),
+            DISPLAYED_SERVER_ERROR_CHARS + "... (50 more bytes)".len()
+        );
+    }
+
+    #[test]
+    fn server_error_conversion_logs_escaped_single_line() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing::{
+            Event, Metadata, Subscriber,
+            field::{Field, Visit},
+            span,
+        };
+
+        #[derive(Default)]
+        struct FieldCapture(Arc<Mutex<Vec<String>>>);
+        impl Visit for FieldCapture {
+            fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+                if field.name() == "server_error" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            }
+        }
+        struct CaptureSub(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for CaptureSub {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut v = FieldCapture(self.0.clone());
+                event.record(&mut v);
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(CaptureSub(captured.clone()), || {
+            let err = ConnectionError::from(ts_control_noise::Error::ServerError("a\nb".into()));
+            assert_eq!(
+                err,
+                ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
+            );
+        });
+
+        let values = captured.lock().unwrap();
+        assert_eq!(
+            values.len(),
+            1,
+            "expected one server_error log field: {values:?}"
+        );
+        assert!(
+            !values[0].contains('\n'),
+            "server_error log field must not contain a raw newline, got: {:?}",
+            values[0]
+        );
+        assert_eq!(values[0], r"a\nb");
     }
 }

@@ -1318,10 +1318,10 @@ revision does not re-derive them.
   follows the peer, and a change counts from the next packet. Go's rules for flows that are open at a
   change hold here too: a TCP connection goes on, and a UDP or SCTP datagram gets in once this node
   has sent one on that flow while the peer was jailed. That flow state is kept when the mark goes
-  away, so a flow from an earlier jailed time can still count when the peer is jailed again. It is not
-  tied to a peer either: when this node changes from one jailed exit node to another, a datagram from
-  the new one gets in if it matches the addresses and ports of a flow that went out through the old
-  one. A refused SYN gets the shields-up reason.
+  away, so a flow from an earlier jailed time can still count when the peer is jailed again. Unlike
+  Go, each jailed flow is keyed by peer as well as tuple, so when this node changes from one jailed
+  exit node to another, a datagram from the new one does not ride a flow that went out through the
+  old one. A refused SYN gets the shields-up reason.
   One difference: Go lets a SYN to the peerAPI port past either filter (the peerAPI row below), so
   a jailed peer reaches the peerAPI of a Go node, and not of this one. Tests:
   `ts_dataplane/src/tests/jailed.rs` and
@@ -2396,11 +2396,11 @@ the page.
   are no build tags here and no equivalent unconditional accessor; the peerapi client is ordinary
   Rust state whose absence is an `Option`, not a panic.
 - **`Sys.ExtraRootCAs` plumbed through the TLS dial paths** (`net/tlsdial`: `a182b864a`) —
-  **already covered**, and by an older mechanism than upstream's. `ts_tls_util` builds its
-  `RootCertStore` from `webpki_roots::TLS_SERVER_ROOTS` and additively loads extra trust anchors from
-  the PEM file named by `TS_RS_EXTRA_CA_PEM`, which is the same capability reached by configuration
-  rather than by a `tsd.Sys` field. Failure to load is logged and non-fatal, so a bad path cannot
-  silently weaken trust — it surfaces as a handshake error.
+  **covered**. `ts_tls_util` verifies server certificates in order against the OS root store
+  (`rustls-native-certs`), then any extra trust anchors from the PEM file named by
+  `TS_RS_EXTRA_CA_PEM`, and finally the bundled `webpki_roots::TLS_SERVER_ROOTS`. Failure to load
+  the OS store or extra PEM file is logged and non-fatal, so a bad path cannot silently weaken
+  trust — it surfaces as a handshake error.
 - **LetsEncrypt Generation Y roots (`YE`, `YR`)** (`net/bakedroots`: `f65372c9b`) — **not
   applicable as a port**, but it names a real maintenance obligation. Go bakes a hand-curated root
   list into the binary because a Go client cannot rely on the OS trust store everywhere; this tree

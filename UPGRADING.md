@@ -5,6 +5,73 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Unreleased
 
+### Types of the control protocol
+
+These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapability`,
+`ts_peercapability` and `ts_control`. A program that uses only `Device` does not need them.
+
+- Text is `Cow<str>`. It was `&str`, which cannot hold text that control sent with a JSON escape. This
+  includes the keys of maps, for example in `DisplayMessage` maps, `DnsConfig::routes` and
+  `ts_packetfilter_serde::Map`. Write `"name".into()` where you build a value, and `&*text` or
+  `as_deref()` where you need a `&str`.
+- `NodeCap`, `StableNodeId`, `ServiceName` and `ServiceActionType` hold such text and are no longer
+  `Copy`. Read them by reference, or clone them.
+- `ServiceProto` and `DnsResolverAddr` have the new variant `Other`, with the text of a value that this
+  version does not know. Add an arm for it. `ServiceProto` is now `ServiceProto<'a>`.
+- `LinkType::Other` holds a `Cow<str>`. It was a `&str`.
+- `FilterRule` has the new variant `Refused`, for a rule that makes the whole packet filter invalid. If you
+  apply rules yourself, allow nothing while any chunk has such a rule.
+- `PacketFilterRules::named` in `ts_control` is private. Use `PacketFilterRules::chunks()`, which gives the
+  name and the chunk. It gives nothing while the filter is refused.
+- `RegisterResponse::node_key_signature` holds the bytes of the signature. It was their base64 text.
+  Remove your own base64 decoding.
+- `ts_control_serde::util` no longer has these functions:
+  - `deserialize_base64_string`: decode the text in your own code.
+  - `deserialize_string_option`: use `text`, take empty text as `None`, and parse the rest.
+  - `null_values_dropped`: use `ts_packetfilter_serde::deserialize_map`. It takes a function that returns
+    `None` for an entry to leave out.
+
+### Packet filters
+
+- A packet filter with a rule that this node cannot apply now allows nothing, as in Go.
+
+### Taildrop
+
+- Taildrop permission is checked when the upload starts, as in Go. There is no limit for the total time
+  of an upload any more. So an upload already in progress completes even if the peer's permission is
+  withdrawn meanwhile. It still ends if the address moves to another peer, or if no data arrives for 5
+  minutes.
+- An upload now fails if the receive folder is replaced while the upload runs, so the sender does not
+  take the file as delivered. This is stricter than Go on purpose. Go uses only the path of the partial
+  file, so it can publish another partial file that is at the same path.
+
+### Certificates
+
+- `CertError` has the new variant `RateLimited`. Add an arm for it where you match all variants.
+  `Device::cert_pair`, `Device::get_certificate` and `Device::listen_tls` return it when the CA limits
+  how much it issues. Before, this was `CertError::Acme` with the answer of the CA as text.
+- `retry_after` says how long to wait. Before that time, a call that needs a new certificate asks the
+  CA nothing and returns the same error, with the time that is left. A cached certificate that is
+  still good enough for the call is returned as before. If you answer HTTP requests, send status 429
+  with `Retry-After`, as Go's LocalAPI does.
+- A new certificate takes about 30 seconds longer. The node now gives the DNS records for the CA time to
+  spread, as Go does. Check your own time limits around the calls that can order one.
+- A TLS listener now refuses handshakes for a name that control has withdrawn from the node, as in Go.
+  It serves the name again when control gives it back. A logout withdraws every name, until the first
+  network map of the next login.
+- `CertCache::resolver_for` now also takes the `CertIssuer` that says whether the node may hold the
+  certificate. Pass the issuer that you order with. `CertIssuer::owns` is called on every handshake, so
+  it must not block.
+
+### MagicDNS
+
+- Names under a custom search domain from control now go to the configured split-DNS or default
+  resolvers instead of returning `NXDOMAIN`. Only this node's own tailnet suffix is a local
+  MagicDNS zone.
+- Unknown names under this node's own MagicDNS suffix now return `NXDOMAIN` (with the zone's SOA)
+  for `TXT`, `MX`, `ANY`, and `SOA` queries instead of `NODATA` or `NOTIMP`, matching Go
+  tailscaled.
+
 ### Forwarder
 
 - `ts_forwarder::RealDialer::dial_udp` has a third argument, `src_port: u16`: the source port that the
@@ -25,6 +92,79 @@ changes are in [CHANGELOG.md](CHANGELOG.md).
 - A command for a socket that the stack has freed now always gets `Error::missing_socket()`, or `Ok` for
   the `Close` of a UDP or raw socket. Before, it could reach a later socket.
 - If you use `TcpStream`, `UdpSocket`, `RawSocket` or `TcpListener`, you have nothing to change.
+
+### TLS pins and DERP dialing
+
+- `ts_derp::TlsValidationConfig` has the new variant `InvalidPin`. Add an arm for it where you match
+  all variants. An unreadable `sha256-raw:` pin now produces `InvalidPin` and fails closed instead of
+  falling back to public-PKI hostname validation.
+- Pinned DERP certificates (`ts_tls_util::connect_pinned`) now check `notBefore`/`notAfter` validity
+  dates, verify a matching DNS SAN when dialed by hostname (IP literals and empty DERP hostnames skip
+  the SAN check), and reject extra certificates unless they are DERP metadata certificates. Single-label
+  wildcards such as `*.lan` are not accepted in pinned SANs. Regenerate any self-signed DERP or test
+  certificate that lacks a matching SAN or has expired. The `sha256-raw:` pin covers the whole certificate,
+  so compute it again from the new certificate and update it wherever you set it.
+- `ts_netns::connect_tcp_host` and `connect_tcp_host_where` now need the time driver of Tokio when a name
+  has more than one address, and panic without it. If you build the runtime yourself, call `enable_time` or
+  `enable_all`.
+
+### Control Noise handshake
+
+- `ts_control_noise::Error` has the new variant `ServerError(String)`. Add an arm for it where you
+  match all variants. `ts_control` logs the refusal text escaped and shortened, and maps it to
+  `InternalErrorKind::NoiseHandshake`.
+
+### C API (`ts_ffi`) configuration validation
+
+- `ts_init` and `ts_init_from_key_file` now return `NULL` when given malformed or non-UTF-8
+  configuration text instead of falling back to defaults or dropping entries:
+  - `control_server_url` must be `NULL`, `""` (both select the default server), or a valid UTF-8
+    URL.
+  - `hostname`, `client_name`, `exit_node`, and `auth_token` must be `NULL` or valid UTF-8.
+  - Every non-`NULL` entry in `tags` must be valid UTF-8.
+  - Every non-`NULL` entry in `advertise_routes` must be valid UTF-8 and a valid CIDR prefix.
+
+### C API (`ts_ffi`) IPv6 address layout
+
+- `ts_in6_addr_t` is now `uint8_t[16]` in network byte order (matching `ts_in_addr_t` and POSIX
+  `struct in6_addr`), instead of `uint16_t[8]` in host byte order. On little-endian platforms,
+  bytes passed to or read from `inet_ntop` and `inet_pton` are no longer byte-swapped. If your C
+  caller indexed `ts_in6_addr_t` as host-order `uint16_t` segments or swapped bytes manually,
+  update it to treat the 16 bytes as network-order octets.
+
+### Where a datagram came from
+
+These changes matter only if you use the packet engine without `Device`.
+
+- `ts_tunnel::Endpoint::recv_from` takes a `Source` instead of a `PeerId`. `source.peer` is the peer as
+  before. `source.path` is the way the datagram came: `Path::Direct` with the UDP source address,
+  `Path::PeerRelay` with the address of the relay and its virtual network identifier, or
+  `Path::Authenticated` for a transport that authenticates the peer, as DERP does.
+- `ts_tunnel::RecvResult` has the new field `cookie_replies`. Cookie replies are no longer in `to_peers`.
+  Send each one back to its `Source`, and nowhere else. If that way is gone, drop it.
+- `ts_dataplane::DataPlane::process_inbound_from` takes the peer and the `Path` together.
+  `InboundResult` has the new field `cookie_replies`, with the peer, the `Path` and the packet.
+- `new_underlay_transport` and `new_drop_oldest_underlay_transport` of the async `DataPlane` return an
+  `UnderlaySender`. Its `send` is for a transport that authenticates the peer. Any other transport must
+  use `send_with_path`.
+- The async `DataPlane` sends a cookie reply for `Path::Authenticated` to that transport. It gives the
+  others to the queue that you set with the new `install_cookie_reply_sink`, and drops them if there is
+  none. Take them from there and send them with the new `ts_magicsock::MagicSock::send_on_path`.
+- `ts_transport::UnderlayTransport` has the new method `recv_with_path`. Implement it if your transport
+  finds the peer by the source address. The default says that the transport authenticates the peer.
+- `ts_magicsock::ReceivedData` has the new field `relay_vni`. Set it to `None` where you build the struct
+  for data that did not come through a peer relay.
+
+### Protocol of a WireGuard session
+
+- `ts_tunnel::Endpoint::set_session_state_hook` calls the hook with a `PeerSessionInfo` instead of a
+  `PeerWireGuardState`. Read `info.state` for the state. `info.key` is the node key of the peer, and
+  `info.hybrid` says if the handshake was a hybrid post-quantum one. The hook also runs when a rekey
+  changes only that.
+- A watcher of `NotifyWatchOpt::PEER_WIREGUARD_STATE` can get a second `Established` for a peer, with
+  the same time, if the protocol changed. `PeerState::protocol` has the new one.
+- `StatusNode` has the new fields `protocol` and `last_protocol`, both `Option<SessionProtocol>`. Add them
+  where you build the struct, and add `..` where you match all its fields.
 
 ## 0.70.0
 

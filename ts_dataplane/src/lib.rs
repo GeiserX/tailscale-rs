@@ -11,7 +11,7 @@ use ts_overlay_router as or;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 use ts_tunnel::{Endpoint, NodeKeyPair};
 use ts_underlay_router as ur;
 
@@ -28,28 +28,34 @@ pub use peerapi_only::PeerApiOnlySources;
 /// cloud-metadata address `169.254.169.254` (Go `isAllowedLinkLocal`).
 const ALLOWED_LINK_LOCAL_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(169, 254, 169, 254);
 
-/// Whether an inbound packet to destination `dst` must be dropped BEFORE consulting the ACL rules,
-/// mirroring Go's filter `pre()`: drop multicast destinations (`ReasonMulticast`) and link-local
-/// unicast destinations that are not the allowlisted cloud-metadata address (`ReasonLinkLocalUnicast`).
-/// Returning `true` means drop. This runs ahead of `can_access` so a permissive ACL cannot admit the
-/// multicast / link-local traffic Go rejects unconditionally.
+/// Whether a packet to destination `dst` must be dropped BEFORE consulting the ACL rules,
+/// mirroring Go's filter `pre()` (`wgengine/filter/filter.go:674-710`): drop multicast
+/// destinations (`ReasonMulticast`) and link-local unicast destinations that are not the
+/// allowlisted cloud-metadata address (`ReasonLinkLocalUnicast`). Returning `true` means drop.
 ///
 /// Go's `isAllowedLinkLocal` is `dst == gcpDNSAddr || any(LinkLocalAllowHooks)`; only the static
 /// `gcpDNSAddr` arm is modeled here. The dynamic `LinkLocalAllowHooks` slice is empty in a plain
 /// engine/tsnet embedding (its only upstream producer is the GCP metadata path), so the omission is
 /// behaviorally equivalent for this fork; a feature that needs a dynamic link-local allowlist would
-/// have to extend this. Like Go's `netip.Addr` predicates, an IPv4-mapped-IPv6 destination (e.g.
-/// `::ffff:224.0.0.1`) matches NEITHER arm and falls through to the ACL — we deliberately do not
-/// canonicalize/unmap, to stay byte-faithful to Go (see the mapped-v6 test cases).
+/// have to extend this.
+///
+/// Go's `netip.Addr.IsMulticast` and `IsLinkLocalUnicast` unmap IPv4-mapped IPv6 addresses, so
+/// `::ffff:224.0.0.1` and `::ffff:169.254.x.x` are dropped, whereas `q.Dst.Addr() == gcpDNSAddr`
+/// does not unmap, so `::ffff:169.254.169.254` is also dropped. Check the plain IPv4 metadata
+/// address first, then canonicalize before testing multicast and link-local ranges.
 fn drop_before_rules(dst: std::net::IpAddr) -> bool {
+    if dst == std::net::IpAddr::V4(ALLOWED_LINK_LOCAL_V4) {
+        return false;
+    }
+    let dst = dst.to_canonical();
     if dst.is_multicast() {
         return true;
     }
     match dst {
-        // IPv4 link-local is 169.254.0.0/16; allow only the cloud-metadata address (Go parity).
-        std::net::IpAddr::V4(v4) => v4.is_link_local() && v4 != ALLOWED_LINK_LOCAL_V4,
+        // IPv4 link-local is 169.254.0.0/16.
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
         // IPv6 unicast link-local is fe80::/10. (`Ipv6Addr::is_unicast_link_local` is unstable, so
-        // test the prefix directly.) This fork is IPv4-only by default, but match Go for any v6.
+        // test the prefix directly.)
         std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
     }
 }
@@ -198,6 +204,12 @@ const IP6_FRAG_HEADER_LEN: usize = 8;
 /// port, verification tag, checksum. Go's `decode4`/`decode6` refuse an SCTP packet shorter than
 /// this rather than guess at its ports.
 const SCTP_HEADER_LEN: usize = 12;
+
+/// IANA protocol number for IGMP (Go `ipproto.IGMP`).
+const IPPROTO_IGMP: IpProto = IpProto::new(2);
+
+/// Length of an IGMP header (Go `net/packet.igmpHeaderLength`).
+const IGMP_HEADER_LEN: usize = 8;
 
 /// How an IPv6 packet whose base header's Next Header is the Fragment extension header classifies —
 /// the port of Go `net/packet.Parsed.decode6Fragment` plus the sub-protocol switch `decode6` runs
@@ -462,6 +474,13 @@ fn decode4_first_fragment(
             };
             Some((0, 0, l4))
         }
+        // Go `case ipproto.IGMP`: bounds-check the 8-byte IGMP header.
+        IPPROTO_IGMP => {
+            if sub.len() < IGMP_HEADER_LEN {
+                return None;
+            }
+            Some((0, 0, ts_packetfilter::L4Header::Unknown))
+        }
         // Go's internal later-fragment sentinel, seen as a real protocol number on the wire: Go
         // `case ipproto.Fragment: q.IPProto = unknown`, so this is a drop, not a port-0 pass.
         IPPROTO_FRAGMENT_SENTINEL => None,
@@ -587,12 +606,13 @@ enum Fragment {
 /// it.
 fn inbound_filter_verdict(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &mut flowtrack::FlowLookup<'_>,
     proto: IpProto,
     src: std::net::SocketAddr,
     dst: std::net::SocketAddr,
     l4: ts_packetfilter::L4Header,
     frag: Option<Fragment>,
+    drop_later_fragments: bool,
 ) -> bool {
     if drop_before_rules(dst.ip()) {
         tracing::trace!(?dst, "dropping multicast/link-local dst (pre-rule)");
@@ -607,6 +627,16 @@ fn inbound_filter_verdict(
                 if frag.offset_blocks < MIN_FRAG_BLKS {
                     // Potentially overlaps a transport header (RFC 1858); Go demotes to `unknown` → drop.
                     tracing::trace!(?dst, "dropping low-offset IPv4 fragment (RFC 1858)");
+                    return false;
+                }
+                // Differs from Go: Go's `filter.pre()` (`wgengine/filter/filter.go:712-717`)
+                // passes all later fragments at safe offsets before checking peer restrictions.
+                // For peers outside tailnet lock (`peerapi_only_peers`), we drop later fragments
+                // here so they cannot enter the host stack without matching a rule; such a peer
+                // loses fragmented IPv4 replies. Jailed peers and ordinary peers keep Go's
+                // pass-through so fragmented replies through a jailed exit node still arrive.
+                if drop_later_fragments {
+                    tracing::trace!(?dst, "dropping later IPv4 fragment from unsigned peer");
                     return false;
                 }
                 // A valid later fragment — Go maps it to `ipproto.Fragment`, which `pre()` accepts
@@ -644,6 +674,14 @@ fn inbound_filter_verdict(
             return false;
         }
         Some(Fragment::V6(Ipv6Fragment::Later)) => {
+            // Differs from Go: Go's `filter.pre()` (`wgengine/filter/filter.go:712-717`) passes
+            // all later IPv6 fragments before checking peer restrictions. For peers outside
+            // tailnet lock (`peerapi_only_peers`), we drop later fragments here; such a peer loses
+            // fragmented IPv6 replies, while jailed peers and ordinary peers keep Go's behaviour.
+            if drop_later_fragments {
+                tracing::trace!(?dst, "dropping later IPv6 fragment from unsigned peer");
+                return false;
+            }
             // Go `pre()`: `case ipproto.Fragment: return Accept`, same stateless pass-through as
             // IPv4 — and required by RFC 8200 §4.5, which puts reassembly on the receiver.
             tracing::trace!(
@@ -1012,13 +1050,15 @@ fn filter_inbound_from_peer(
     reject_cfg: RejectConfig,
     harvest: &mut InboundHarvest,
 ) {
+    let mut table = flowtrack::FlowLookup::Shared(flows);
     filter_inbound_from_peer_with_router(
         filter,
-        flows,
+        &mut table,
         None,
         &[],
         false,
         None,
+        false,
         None,
         None,
         false,
@@ -1032,11 +1072,12 @@ fn filter_inbound_from_peer(
 #[allow(clippy::too_many_arguments)]
 fn filter_inbound_from_peer_with_router(
     filter: &(dyn ts_packetfilter::Filter + Send + Sync),
-    flows: &mut flowtrack::FlowCache,
+    flows: &mut flowtrack::FlowLookup<'_>,
     or_in: Option<&or::inbound::Router>,
     peerapi_addrs: &[std::net::IpAddr],
     peerapi_only: bool,
     peerapi_only_sources: Option<&PeerApiOnlySources>,
+    drop_later_fragments: bool,
     tsmp_pong_hook: Option<&TsmpPongHook>,
     icmp_hook: Option<&IcmpEchoResponseHook>,
     icmp_has_waiters: bool,
@@ -1073,12 +1114,25 @@ fn filter_inbound_from_peer_with_router(
                 // blocks) + the more-fragments bit so the verdict can mirror Go's
                 // `decode4`/`pre()` fragment handling.
                 let hdr = ipv4.header();
+                let offset_blocks = hdr.fragments_offset().value();
+                let raw_proto = IpProto::new(ipv4.payload().ip_number.0 as _);
+                // Go `decode4` (`net/packet/packet.go:194-198,243-247`): when `fragOfs == 0`,
+                // protocol 255 (`ipproto.Fragment`) and IGMP headers shorter than 8 bytes decode
+                // to `ipproto.Unknown` and are dropped before the ACL.
+                let proto = if offset_blocks == 0
+                    && (raw_proto == IPPROTO_FRAGMENT_SENTINEL
+                        || (raw_proto == IPPROTO_IGMP && sub.len() < IGMP_HEADER_LEN))
+                {
+                    IPPROTO_UNKNOWN
+                } else {
+                    raw_proto
+                };
                 (
-                    IpProto::new(ipv4.payload().ip_number.0 as _),
+                    proto,
                     hdr.source_addr().into(),
                     hdr.destination_addr().into(),
                     Some(Fragment::V4(Ipv4Fragment {
-                        offset_blocks: hdr.fragments_offset().value(),
+                        offset_blocks,
                         more_fragments: hdr.more_fragments(),
                     })),
                 )
@@ -1331,7 +1385,16 @@ fn filter_inbound_from_peer_with_router(
                 let src_sa = std::net::SocketAddr::new(src, 0);
                 let dst_sa = std::net::SocketAddr::new(dst, 0);
                 if or_in.is_some_and(|r| r.accepts(dst))
-                    && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                    && inbound_filter_verdict(
+                        filter,
+                        flows,
+                        proto,
+                        src_sa,
+                        dst_sa,
+                        l4,
+                        frag,
+                        drop_later_fragments,
+                    )
                 {
                     let port = if dst.is_ipv4() && peerapi_addrs.contains(&dst) {
                         reject_cfg.peerapi_port.unwrap_or(0)
@@ -1349,7 +1412,16 @@ fn filter_inbound_from_peer_with_router(
                     let src_sa = std::net::SocketAddr::new(src, 0);
                     let dst_sa = std::net::SocketAddr::new(dst, 0);
                     if or_in.is_some_and(|r| r.accepts(dst))
-                        && inbound_filter_verdict(filter, flows, proto, src_sa, dst_sa, l4, frag)
+                        && inbound_filter_verdict(
+                            filter,
+                            flows,
+                            proto,
+                            src_sa,
+                            dst_sa,
+                            l4,
+                            frag,
+                            drop_later_fragments,
+                        )
                     {
                         hook(peer_id, pong);
                     }
@@ -1465,7 +1537,16 @@ fn filter_inbound_from_peer_with_router(
         let src = std::net::SocketAddr::new(src, src_port);
         let dst = std::net::SocketAddr::new(dst, dst_port);
 
-        let mut verdict = inbound_filter_verdict(filter, flows, proto, src, dst, l4, frag);
+        let mut verdict = inbound_filter_verdict(
+            filter,
+            flows,
+            proto,
+            src,
+            dst,
+            l4,
+            frag,
+            drop_later_fragments,
+        );
 
         // Go `net/tstun/wrap.go:1217-1225` lets every peer open the PeerAPI past the packet filter,
         // and its handlers decide. Here only a peer outside tailnet lock gets that, which has no
@@ -1483,8 +1564,10 @@ fn filter_inbound_from_peer_with_router(
                 && !filter.shields_up()
                 && peerapi_addrs.contains(&dst.ip());
             // Any packet, not only a SYN: this peer can have got the address of an open connection.
+            // If this peer exceeded its address cap (or the interval is full), drop the packet here
+            // so no unrecorded address reaches the PeerAPI and other peers stay unaffected.
             if verdict && let Some(sources) = peerapi_only_sources {
-                sources.add(src.ip());
+                verdict = sources.try_add(peer_id, src.ip());
             }
         }
 
@@ -1637,6 +1720,13 @@ fn metric_out_to_wg_drop_tsmp() -> &'static ts_metrics::Metric {
     M.get_or_init(|| ts_metrics::Metric::new_counter("tstun_out_to_wg_drop_tsmp"))
 }
 
+/// The `tstun_out_to_wg_drop_filter` counter (Go `metricPacketOutDropFilter`,
+/// `net/tstun/wrap.go:819,1619`), incremented whenever the outbound pre-filter drops a packet.
+fn metric_out_to_wg_drop_filter() -> &'static ts_metrics::Metric {
+    static M: std::sync::OnceLock<&'static ts_metrics::Metric> = std::sync::OnceLock::new();
+    M.get_or_init(|| ts_metrics::Metric::new_counter("tstun_out_to_wg_drop_filter"))
+}
+
 /// Whether the IP packet `b`, written into the TUN by a local host process, carries TSMP and must
 /// therefore be dropped before it reaches WireGuard.
 ///
@@ -1657,10 +1747,10 @@ fn metric_out_to_wg_drop_tsmp() -> &'static ts_metrics::Metric {
 ///
 /// Go tests the decoded `p.IPProto`, so a *malformed* proto-99 packet decodes to `ipproto.Unknown`
 /// rather than TSMP and slips past this particular check — only to be dropped one step later by the
-/// outbound ACL, whose `pre()` refuses `ipproto.Unknown` outright. This tree has no outbound ACL at
-/// all, so there is no second refusal to fall through to; testing the header's protocol byte
-/// reaches Go's *net* verdict (nothing carrying proto 99 leaves the host) in one step instead of
-/// two. Concretely, three shapes are dropped here that Go's TSMP arm alone would not:
+/// outbound pre-filter (`Filter.pre` refusing `ipproto.Unknown`). Testing the header's protocol
+/// byte here reaches Go's *net* verdict (nothing carrying proto 99 leaves the host) directly and
+/// attributes malformed TSMP to the TSMP drop counter. Concretely, three shapes are caught here
+/// before `outbound_filter_verdict`:
 ///
 /// - an IPv4 TSMP packet that is fragmented, truncated, or shorter than `minTSMPSize`;
 /// - an IPv6 packet whose Fragment extension header names TSMP but whose first fragment is too
@@ -1702,114 +1792,159 @@ fn outbound_packet_carries_tsmp(b: &[u8]) -> bool {
     }
 }
 
-/// The UDP or SCTP flow an outbound packet belongs to — `(proto, src, dst)` with the packet's own
-/// source and destination — or `None` for anything Go's `UpdateOutboundFlowState` switch would not
-/// record. The caller hands it to [`flowtrack::FlowCache::record_outbound`], which stores the
-/// reverse.
-///
-/// This is Go's `net/packet.Parsed.decode4`/`decode6` narrowed to the two protocols that switch has
-/// arms for, and it keeps that decoder's refusals rather than guessing:
-///
-/// - **The protocol comes from the base header only** — `decode4`'s `b[9]`, `decode6`'s `b[6]` —
-///   so an IPv6 packet behind a chained extension header is not recorded even though etherparse can
-///   walk to its UDP header. Go never reaches that header either, so recording it would be this
-///   tree inventing a flow upstream does not track.
-/// - **A non-first IPv4 fragment is not a flow.** `decode4` classifies it `ipproto.Fragment`, which
-///   matches neither arm of Go's switch; it also has no transport header, so its ports would be
-///   invented.
-/// - **A leading IPv6 Fragment header is stepped over**, exactly as `decode6` does, so the *first*
-///   fragment of an outbound datagram records the same tuple an unfragmented one would.
-/// - **A truncated SCTP common header records nothing** (Go's `q.IPProto = unknown`), rather than
-///   recording a flow on ports read as 0 — an entry keyed on port 0 would admit inbound SCTP that
-///   no outbound packet ever justified.
-fn outbound_udp_or_sctp_flow(
-    b: &[u8],
-) -> Option<(IpProto, std::net::SocketAddr, std::net::SocketAddr)> {
-    let pkt = etherparse::SlicedPacket::from_ip(b).ok()?;
+/// Result of Go's outbound packet filter (`Filter.RunOut` = `Filter.pre` + `Filter.runOut`,
+/// `wgengine/filter/filter.go:476-487,625-650,688-720`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboundVerdict {
+    /// Drop before flow tracking and routing (short, malformed/unknown protocol, multicast, or
+    /// non-allowlisted link-local unicast).
+    Drop,
+    /// Forward without recording a UDP/SCTP reverse-flow entry (non-UDP/SCTP packets and valid
+    /// later fragments).
+    Accept,
+    /// Forward and record this outbound UDP or SCTP flow so replies are admitted.
+    AcceptWithFlow(IpProto, std::net::SocketAddr, std::net::SocketAddr),
+}
 
-    // Go's `sub`: the bytes from the sub-protocol header onwards. Only the SCTP arm reads it,
-    // because etherparse's `TransportSlice` has no SCTP variant.
-    let sub = match &pkt.net {
-        Some(etherparse::NetSlice::Ipv4(ipv4)) => ipv4.payload().payload,
-        Some(etherparse::NetSlice::Ipv6(ipv6)) => ipv6.payload().payload,
-        _ => &[][..],
-    };
+/// Apply Go's `net/packet.Parsed.Decode` (`net/packet/packet.go:104-409`) and `Filter.pre`
+/// (`wgengine/filter/filter.go:688-720`) to an outbound packet written by the local device, in
+/// Go's exact order:
+///
+/// 1. Buffer shorter than an IPv4 base header (`< 20` bytes) -> [`OutboundVerdict::Drop`].
+/// 2. Decode IPv4 or IPv6 headers and transport-header bounds (`unknown` protocol, truncated
+///    length/header, bad IHL, RFC 1858 low-offset fragment, Hop-by-Hop proto 0, sentinel `0xff`)
+///    -> [`OutboundVerdict::Drop`].
+/// 3. Multicast or non-allowlisted link-local unicast destination ([`drop_before_rules`], which
+///    exempts plain IPv4 `169.254.169.254`) -> [`OutboundVerdict::Drop`]. Runs before the
+///    later-fragment pass-through, matching `wgengine/filter/filter.go:703-717`.
+/// 4. Valid later fragment (`offset >= MIN_FRAG_BLKS`) -> [`OutboundVerdict::Accept`] without
+///    recording flow state.
+/// 5. UDP or SCTP -> [`OutboundVerdict::AcceptWithFlow`] (Go `UpdateOutboundFlowState`); all other
+///    decoded protocols -> [`OutboundVerdict::Accept`].
+///
+/// Deliberate differences from Go:
+/// - An IPv4 header length (`IHL`) below 5 (`subofs < 20`) is dropped here; Go's `decode4`
+///   (`net/packet/packet.go:154-159`) only checks `subofs > q.length`.
+/// - Go does not run `Filter.RunOut` on injected netstack packets (`net/tstun/wrap.go:1060-1095`),
+///   whereas in this engine every local outbound packet enters [`DataPlane::process_outbound`] and
+///   passes through this filter.
+///
+/// Runs in a single zero-allocation pass over `b`, reusing [`decode4_first_fragment`] and
+/// [`decode6_first_fragment`].
+fn outbound_filter_verdict(b: &[u8]) -> OutboundVerdict {
+    if b.len() < IP4_HEADER_LEN {
+        return OutboundVerdict::Drop;
+    }
 
-    let (proto, src_ip, dst_ip, v6_first_fragment_ports) = match &pkt.net {
-        Some(etherparse::NetSlice::Ipv4(ipv4)) => {
-            let hdr = ipv4.header();
-            if hdr.fragments_offset().value() > 0 {
-                return None;
+    let (dst_ip, flow, is_later_fragment) = match b[0] >> 4 {
+        4 => {
+            let total_len = usize::from(u16::from_be_bytes([b[2], b[3]]));
+            if b.len() < total_len {
+                return OutboundVerdict::Drop;
             }
-            (
-                IpProto::new(i64::from(ipv4.payload().ip_number.0)),
-                std::net::IpAddr::from(hdr.source_addr()),
-                std::net::IpAddr::from(hdr.destination_addr()),
-                None,
-            )
+            let subofs = usize::from(b[0] & 0x0f) << 2;
+            if subofs < IP4_HEADER_LEN || subofs > total_len {
+                return OutboundVerdict::Drop;
+            }
+            let src_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[12], b[13], b[14], b[15]));
+            let dst_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[16], b[17], b[18], b[19]));
+            let proto = IpProto::new(i64::from(b[9]));
+            let frag_ofs = u16::from_be_bytes([b[6], b[7]]) & 0x1fff;
+
+            if frag_ofs > 0 {
+                if frag_ofs < MIN_FRAG_BLKS {
+                    return OutboundVerdict::Drop;
+                }
+                (dst_ip, None, true)
+            } else {
+                if proto == IPPROTO_UNKNOWN {
+                    return OutboundVerdict::Drop;
+                }
+                let Some((src_port, dst_port, _)) = decode4_first_fragment(proto, &b[subofs..])
+                else {
+                    return OutboundVerdict::Drop;
+                };
+                let flow = matches!(proto, IpProto::UDP | IpProto::SCTP).then(|| {
+                    (
+                        proto,
+                        std::net::SocketAddr::new(src_ip, src_port),
+                        std::net::SocketAddr::new(dst_ip, dst_port),
+                    )
+                });
+                (dst_ip, flow, false)
+            }
         }
-        Some(etherparse::NetSlice::Ipv6(ipv6)) => {
-            let hdr = ipv6.header();
-            let src_ip = std::net::IpAddr::from(hdr.source_addr());
-            let dst_ip = std::net::IpAddr::from(hdr.destination_addr());
-            if hdr.next_header().0 == IP6_FRAG_HEADER {
-                // Go `decode6Fragment`: a first fragment yields the real sub-protocol and its
-                // ports; a later or malformed one yields no flow at all.
-                let Ipv6Fragment::First {
+        6 => {
+            if b.len() < IP6_HEADER_LEN {
+                return OutboundVerdict::Drop;
+            }
+            let total_len = usize::from(u16::from_be_bytes([b[4], b[5]])) + IP6_HEADER_LEN;
+            if b.len() < total_len {
+                return OutboundVerdict::Drop;
+            }
+            let src_octets: [u8; 16] = b[8..24].try_into().expect("16 bytes");
+            let dst_octets: [u8; 16] = b[24..40].try_into().expect("16 bytes");
+            let src_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(src_octets));
+            let dst_ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(dst_octets));
+            let next_hdr = b[6];
+
+            let decoded = if next_hdr == IP6_FRAG_HEADER {
+                decode6_fragment(b)
+            } else {
+                decode6_first_fragment(IpProto::new(i64::from(next_hdr)), &b[IP6_HEADER_LEN..])
+            };
+            match decoded {
+                Ipv6Fragment::Unknown => return OutboundVerdict::Drop,
+                Ipv6Fragment::Later => (dst_ip, None, true),
+                Ipv6Fragment::First {
                     proto,
                     src_port,
                     dst_port,
-                    // The flow cache keys on Go's `flowtrack.Tuple` — proto and both address/port
-                    // pairs — and nothing else, so the L4 header is not part of an outbound flow.
                     l4: _,
-                } = decode6_fragment(b)
-                else {
-                    return None;
-                };
-                (proto, src_ip, dst_ip, Some((src_port, dst_port)))
-            } else {
-                (
-                    IpProto::new(i64::from(hdr.next_header().0)),
-                    src_ip,
-                    dst_ip,
-                    None,
-                )
+                } => {
+                    if proto == IPPROTO_UNKNOWN {
+                        return OutboundVerdict::Drop;
+                    }
+                    let flow = matches!(proto, IpProto::UDP | IpProto::SCTP).then(|| {
+                        (
+                            proto,
+                            std::net::SocketAddr::new(src_ip, src_port),
+                            std::net::SocketAddr::new(dst_ip, dst_port),
+                        )
+                    });
+                    (dst_ip, flow, false)
+                }
             }
         }
-        // Not an IP packet at all; `or_out.route` drops it a moment later for want of a
-        // destination address.
-        _ => return None,
+        _ => return OutboundVerdict::Drop,
     };
 
-    /// Go `net/packet.udpHeaderLength`.
-    const UDP_HEADER_LEN: usize = 8;
+    // Go `Filter.pre` (`wgengine/filter/filter.go:703-717`): multicast and non-allowlisted
+    // link-local unicast drops run after `ipproto.Unknown` and before the later-fragment accept.
+    if drop_before_rules(dst_ip) {
+        return OutboundVerdict::Drop;
+    }
+    if is_later_fragment {
+        return OutboundVerdict::Accept;
+    }
 
-    // Go's `decode4`/`decode6` read both ports straight out of `sub` — `sub[0:2]` and `sub[2:4]` —
-    // after a bounds check, for exactly the protocols below. Reading them here rather than from
-    // etherparse's `TransportSlice` is not a shortcut: etherparse deliberately refuses to descend
-    // into a fragmenting payload, so a *first* IPv4 fragment would otherwise surface no ports at
-    // all, where Go reads them and records the flow like an unfragmented datagram's.
-    let (src_port, dst_port) = match (proto, v6_first_fragment_ports) {
-        (IpProto::UDP | IpProto::SCTP, Some(ports)) => ports,
-        (IpProto::UDP, None) => {
-            if sub.len() < UDP_HEADER_LEN {
-                return None;
-            }
-            (
-                u16::from_be_bytes([sub[0], sub[1]]),
-                u16::from_be_bytes([sub[2], sub[3]]),
-            )
-        }
-        (IpProto::SCTP, None) => sctp_ports(sub)?,
-        // Every other protocol: Go's switch has no arm for it, so nothing is recorded.
-        _ => return None,
-    };
+    match flow {
+        Some((proto, src, dst)) => OutboundVerdict::AcceptWithFlow(proto, src, dst),
+        None => OutboundVerdict::Accept,
+    }
+}
 
-    Some((
-        proto,
-        std::net::SocketAddr::new(src_ip, src_port),
-        std::net::SocketAddr::new(dst_ip, dst_port),
-    ))
+/// The UDP or SCTP flow an outbound packet belongs to — `(proto, src, dst)` with the packet's own
+/// source and destination — or `None` for anything Go's `UpdateOutboundFlowState` switch would not
+/// record.
+#[cfg(test)]
+fn outbound_udp_or_sctp_flow(
+    b: &[u8],
+) -> Option<(IpProto, std::net::SocketAddr, std::net::SocketAddr)> {
+    match outbound_filter_verdict(b) {
+        OutboundVerdict::AcceptWithFlow(proto, src, dst) => Some((proto, src, dst)),
+        OutboundVerdict::Drop | OutboundVerdict::Accept => None,
+    }
 }
 
 /// A data plane subsystem that can be the subject of timer events.
@@ -1942,9 +2077,13 @@ pub struct DataPlane {
     /// configuration — nothing outside this crate has anything to set it to.
     flows: flowtrack::FlowCache,
 
-    /// The same for the flows to [`jailed_peers`](Self::jailed_peers). Go's jailed filter keeps its
-    /// own state too.
-    jailed_flows: flowtrack::FlowCache,
+    /// Peer-keyed reverse-flow tracking for [`jailed_peers`](Self::jailed_peers).
+    ///
+    /// Differs from Go: Go's jailed filter shares one tuple-keyed flow LRU across all jailed
+    /// peers, so a reply matching a flow opened through one jailed peer can be admitted from
+    /// another. Keying each entry by `(PeerId, Tuple)` keeps replies scoped to the peer the flow
+    /// was opened through while preserving Go's single `LRU_MAX` eviction policy.
+    jailed_flows: flowtrack::JailedFlowCache,
 
     /// Netmap snapshot for the TSMP disco-key advertisement this node sends on session
     /// establishment (Go capability version 144). `None` (the default) advertises nothing at all,
@@ -2025,7 +2164,7 @@ impl DataPlane {
             wg_next_at: None,
             capture: None,
             flows: flowtrack::FlowCache::default(),
-            jailed_flows: flowtrack::FlowCache::default(),
+            jailed_flows: flowtrack::JailedFlowCache::default(),
             disco_advertisement: None,
             peerapi_port: None,
             peerapi_addrs: Vec::new(),
@@ -2061,39 +2200,56 @@ impl DataPlane {
             }
         }
 
+        // Go `tstun.Wrapper.filterPacketOutboundToWireGuard` (`net/tstun/wrap.go:767-826`) and
+        // `filter.Filter.RunOut` (`wgengine/filter/filter.go:476-487,625-650,688-720`):
+        // 1. Refuse host-written TSMP before anything else (`metric_out_to_wg_drop_tsmp`).
+        // 2. Apply Go's `Filter.pre` (short, malformed/unknown protocol, multicast, non-allowlisted
+        //    link-local unicast, and later-fragment pass-through).
+        // 3. Record reverse-flow state for surviving UDP/SCTP packets (`UpdateOutboundFlowState`),
+        //    keyed by peer for jailed peers.
+        //
+        // Note: Go does not run `Filter.RunOut` on injected netstack packets
+        // (`net/tstun/wrap.go:1060-1095`), whereas in this engine every local outbound packet
+        // passes through `process_outbound` and is filtered here.
+        let or_out = &self.or_out;
+        let jailed_peers = &self.jailed_peers;
+        let jailed_flows = &mut self.jailed_flows;
+        let flows = &mut self.flows;
         packets.retain(|p| {
-            if outbound_packet_carries_tsmp(p.as_ref()) {
+            let bytes = p.as_ref();
+            if outbound_packet_carries_tsmp(bytes) {
                 tracing::debug!("[unexpected] TSMP packet written into the tun; dropping");
                 metric_out_to_wg_drop_tsmp().inc();
                 return false;
             }
-            true
-        });
-
-        // Go `filter.Filter.UpdateOutboundFlowState`, called from `RunOut` for every packet read
-        // off the TUN and — since upstream `e0677ccc7` — from `net/tstun`'s injected path too,
-        // because packets produced by netstack never pass `RunOut` and "a netstack-side dial of UDP
-        // would send fine but the reply would be dropped as `no matching rule`". Every outbound
-        // packet in this engine comes from the netstack, so this is that call site. It runs after
-        // the TSMP refusal above, matching Go's order in `filterPacketOutboundToWireGuard`, and
-        // before `or_out.route` consumes the batch.
-        for p in &packets {
-            if let Some((proto, src, dst)) = outbound_udp_or_sctp_flow(p.as_ref()) {
-                // Go `outboundPacketIsJailed` (`net/tstun/wrap.go:674-681`): the filter that will
-                // judge the reply has to know the flow.
-                let jailed = !self.jailed_peers.is_empty()
-                    && self
-                        .or_out
-                        .lookup_peer(dst.ip())
-                        .is_some_and(|peer| self.jailed_peers.contains(&peer));
-                let flows = if jailed {
-                    &mut self.jailed_flows
-                } else {
-                    &mut self.flows
-                };
-                flows.record_outbound(proto, src, dst);
+            match outbound_filter_verdict(bytes) {
+                OutboundVerdict::Drop => {
+                    tracing::trace!(len = bytes.len(), "dropping outbound packet (Go pre())");
+                    metric_out_to_wg_drop_filter().inc();
+                    false
+                }
+                OutboundVerdict::Accept => true,
+                OutboundVerdict::AcceptWithFlow(proto, src, dst) => {
+                    // Go `outboundPacketIsJailed` (`net/tstun/wrap.go:674-681`): the filter that
+                    // will judge the reply has to know the flow. Unlike Go, jailed flows are keyed
+                    // by peer so a reply allowed for one jailed peer never admits a datagram from
+                    // another.
+                    let jailed_peer = if !jailed_peers.is_empty() {
+                        or_out
+                            .lookup_peer(dst.ip())
+                            .filter(|peer| jailed_peers.contains(peer))
+                    } else {
+                        None
+                    };
+                    if let Some(peer) = jailed_peer {
+                        jailed_flows.record_outbound_for(peer, proto, src, dst);
+                    } else {
+                        flows.record_outbound(proto, src, dst);
+                    }
+                    true
+                }
             }
-        }
+        });
 
         let or::outbound::Result {
             to_wireguard,
@@ -2157,13 +2313,11 @@ impl DataPlane {
 
     /// Processes packets an underlay transport received and attributed to peer `from`.
     ///
-    /// The attribution is what lets the WireGuard layer answer a handshake initiation with a
-    /// cookie while it is under load: the reply has to go back where the initiation came from, and
-    /// in this stack that origin is a peer, not a source address. See
-    /// [`ts_tunnel::Endpoint::recv_from`].
+    /// The peer and the [`Path`] are what lets the WireGuard layer answer a handshake initiation with
+    /// a cookie while it is under load. See [`ts_tunnel::Endpoint::recv_from`].
     pub fn process_inbound_from(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<(PeerId, Path)>,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
         self.process_inbound_reporting(from, packets, false).0
@@ -2189,17 +2343,22 @@ impl DataPlane {
     /// unattributed path needs them, so the hot path allocates nothing for it).
     fn process_inbound_reporting(
         &mut self,
-        from: Option<PeerId>,
+        from: Option<(PeerId, Path)>,
         packets: impl IntoIterator<Item = PacketMut>,
         report: bool,
     ) -> (InboundResult, Vec<PeerId>) {
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
+            cookie_replies,
             sessions_established,
-        } = self
-            .wireguard
-            .recv_from(from.map(|p| ts_tunnel::PeerId(p.0)), packets);
+        } = self.wireguard.recv_from(
+            from.map(|(peer, path)| ts_tunnel::Source {
+                peer: ts_tunnel::PeerId(peer.0),
+                path,
+            }),
+            packets,
+        );
 
         let mut authenticated = Vec::new();
         if report {
@@ -2292,27 +2451,35 @@ impl DataPlane {
                 let jailed = self.jailed_peers.contains(&peer_id);
                 let outside_lock = self.peerapi_only_peers.contains(&peer_id);
                 let peerapi_only = !jailed && outside_lock;
-                let (filter, flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) = if jailed {
-                    (&JAILED_FILTER, &mut self.jailed_flows)
-                } else if peerapi_only {
-                    // With shields up, a refused SYN has to say so.
-                    let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
-                        if self.packet_filter.shields_up() {
-                            &JAILED_FILTER
-                        } else {
-                            &ts_packetfilter::DropAllFilter
-                        };
-                    (filter, &mut self.flows)
-                } else {
-                    (self.packet_filter.as_ref(), &mut self.flows)
-                };
+                let (filter, mut flows): (&(dyn ts_packetfilter::Filter + Send + Sync), _) =
+                    if jailed {
+                        (
+                            &JAILED_FILTER,
+                            flowtrack::FlowLookup::Jailed(&mut self.jailed_flows, peer_id),
+                        )
+                    } else if peerapi_only {
+                        // With shields up, a refused SYN has to say so.
+                        let filter: &(dyn ts_packetfilter::Filter + Send + Sync) =
+                            if self.packet_filter.shields_up() {
+                                &JAILED_FILTER
+                            } else {
+                                &ts_packetfilter::DropAllFilter
+                            };
+                        (filter, flowtrack::FlowLookup::Shared(&mut self.flows))
+                    } else {
+                        (
+                            self.packet_filter.as_ref(),
+                            flowtrack::FlowLookup::Shared(&mut self.flows),
+                        )
+                    };
                 filter_inbound_from_peer_with_router(
                     filter,
-                    flows,
+                    &mut flows,
                     Some(&self.or_in),
                     &self.peerapi_addrs,
                     peerapi_only,
                     outside_lock.then_some(&self.peerapi_only_sources),
+                    outside_lock,
                     self.tsmp_pong_hook.as_ref(),
                     self.icmp_echo_response_hook.as_ref(),
                     icmp_has_waiters,
@@ -2396,9 +2563,9 @@ impl DataPlane {
             // sealed first and so hold the lower nonces, where Go would have numbered the priority
             // message first. That is invisible to the peer. A WireGuard receiver accepts an
             // earlier counter after a later one by construction, and the inversion is bounded by
-            // the send queue a session flushes on activation (`MAX_QUEUED_PER_PEER`, 32 packets) —
-            // two orders of magnitude inside the 8128-packet anti-replay window WireGuard
-            // receivers carry (`ts_tunnel`'s `ReplayWindow::WINDOW_SIZE`, wireguard-go parity).
+            // the send queue a session flushes on activation (`MAX_QUEUED_PER_PEER`, 128 packets) —
+            // far inside the 8128-packet anti-replay window WireGuard receivers carry
+            // (`ts_tunnel`'s `ReplayWindow::WINDOW_SIZE`, wireguard-go parity).
             for (peer, mut packets) in priority {
                 let queued = to_peers.entry(peer).or_default();
                 packets.append(queued);
@@ -2413,6 +2580,10 @@ impl DataPlane {
         let to_local = self.or_in.route(to_local.into_iter().flatten());
         // Echoed retries: a hybrid response to a retried initiation carries the retry bit.
         let to_peers = self.route_mirroring_retries(to_peers);
+        let cookie_replies = cookie_replies
+            .into_iter()
+            .map(|(from, reply)| (PeerId(from.peer.0), from.path, reply))
+            .collect();
 
         self.schedule_wireguard();
 
@@ -2420,6 +2591,7 @@ impl DataPlane {
             InboundResult {
                 to_local,
                 to_peers,
+                cookie_replies,
                 learned_disco_keys: harvest.learned_disco_keys,
                 rejected_flows: harvest.rejected_flows,
             },
@@ -2546,6 +2718,11 @@ pub struct InboundResult {
     pub to_local: HashMap<OverlayTransportId, Vec<PacketMut>>,
     /// Encrypted packets to be sent to wireguard peers by the underlay.
     pub to_peers: HashMap<(UnderlayTransportId, PeerId), Vec<PacketMut>>,
+    /// Cookie replies, each with the peer and the path that its handshake message came with.
+    ///
+    /// Send each one back on exactly that path, or drop it if the path is gone. The peer's route does
+    /// not count here: a cookie proves that its holder gets what is sent on the path in it.
+    pub cookie_replies: Vec<(PeerId, Path, PacketMut)>,
     /// Disco keys peers advertised over TSMP in this batch, each paired with the WireGuard peer
     /// whose session carried it (Go `tstun.Wrapper` publishing `events.PeerDiscoKeyUpdate`, which
     /// `wgengine` turns into a `magicsock.Conn.HandleDiscoKeyAdvertisement` call).
@@ -2590,6 +2767,11 @@ mod tests {
     /// Records `(path, bytes)` for each capture-hook invocation in a test.
     type CaptureLog = Arc<Mutex<Vec<(CapturePath, Vec<u8>)>>>;
 
+    /// `peer` over a DERP region.
+    pub(super) fn derp(peer: PeerId) -> Option<(PeerId, Path)> {
+        Some((peer, Path::Authenticated(UnderlayTransportId(0))))
+    }
+
     /// [`inbound_filter_verdict`] against an **empty** flow cache and with **no decoded L4 header**,
     /// which is the verdict for a packet that is not a reply to anything this node sent. Every case
     /// that predates the reverse-flow cache is exactly that case, so they all go through here and
@@ -2606,14 +2788,16 @@ mod tests {
         dst_port: u16,
         frag: Option<Fragment>,
     ) -> bool {
+        let mut flows = flowtrack::FlowCache::default();
         inbound_filter_verdict(
             filter,
-            &mut flowtrack::FlowCache::default(),
+            &mut flowtrack::FlowLookup::Shared(&mut flows),
             proto,
             std::net::SocketAddr::new(src, 0),
             std::net::SocketAddr::new(dst, dst_port),
             ts_packetfilter::L4Header::Unknown,
             frag,
+            false,
         )
     }
 
@@ -2652,16 +2836,24 @@ mod tests {
             !drop_before_rules(ip("fec0::1")),
             "just past fe80::/10 passes (locks the 0xffc0/0xfe80 mask)"
         );
-        // IPv4-mapped-IPv6 destinations match NEITHER arm and fall through to the ACL, exactly as
-        // Go's `netip.Addr` predicates do (no unmap/canonicalize). Pinning this guards against a
-        // future "canonicalize to be safe" refactor silently diverging from Go.
+        // Go's `netip.Addr.IsMulticast` and `IsLinkLocalUnicast` unmap IPv4-mapped IPv6 addresses,
+        // so mapped multicast and link-local destinations are dropped. `q.Dst.Addr() == gcpDNSAddr`
+        // does not unmap, so mapped `169.254.169.254` is dropped too.
         assert!(
-            !drop_before_rules(ip("::ffff:224.0.0.1")),
-            "4in6-mapped multicast falls through to the ACL, matching Go"
+            drop_before_rules(ip("::ffff:224.0.0.1")),
+            "4in6-mapped multicast is dropped, matching Go netip.Addr.IsMulticast"
         );
         assert!(
-            !drop_before_rules(ip("::ffff:169.254.1.1")),
-            "4in6-mapped link-local falls through to the ACL, matching Go"
+            drop_before_rules(ip("::ffff:169.254.1.1")),
+            "4in6-mapped link-local is dropped, matching Go netip.Addr.IsLinkLocalUnicast"
+        );
+        assert!(
+            drop_before_rules(ip("::ffff:169.254.169.254")),
+            "4in6-mapped metadata address is dropped (Go gcpDNSAddr check does not unmap)"
+        );
+        assert!(
+            !drop_before_rules(ip("::ffff:100.64.0.5")),
+            "4in6-mapped unicast falls through to the ACL"
         );
         assert!(
             !drop_before_rules(ip("100.64.0.5")),
@@ -4894,10 +5086,10 @@ mod tests {
         buf
     }
 
-    /// What `process_outbound` refuses, mirroring the `p.IPProto == ipproto.TSMP` arm of Go
-    /// `tstun.filterPacketOutboundToWireGuard` — plus the three shapes this tree drops that Go's
-    /// TSMP arm alone does not, because there is no outbound ACL behind it here to refuse them as
-    /// `ipproto.Unknown`. See [`outbound_packet_carries_tsmp`].
+    /// What `process_outbound` refuses as host-originated TSMP, mirroring the
+    /// `p.IPProto == ipproto.TSMP` arm of Go `tstun.filterPacketOutboundToWireGuard` — plus the
+    /// three malformed/fragmented TSMP shapes caught here ahead of `outbound_filter_verdict`. See
+    /// [`outbound_packet_carries_tsmp`].
     #[test]
     fn outbound_tsmp_classification_matches_go_decode() {
         let v4_src = std::net::IpAddr::from([100, 64, 0, 1]);
@@ -4942,9 +5134,9 @@ mod tests {
             "IPv6 UDP passes"
         );
 
-        // Go demotes a *fragmented* IPv4 TSMP packet to `ipproto.Unknown`, which its outbound ACL
-        // then drops for "unknown proto". With no outbound ACL here the protocol byte is the whole
-        // verdict, so the refusal happens one step earlier and the packet still never ships.
+        // Go demotes a *fragmented* IPv4 TSMP packet to `ipproto.Unknown`, which `Filter.pre`
+        // then drops for "unknown proto". Testing the protocol byte here refuses it one step
+        // earlier under the TSMP drop counter so it never ships either way.
         let mut fragmented = v4.clone();
         fragmented[6] = 0x20; // More Fragments
         assert!(
@@ -5686,14 +5878,16 @@ mod tests {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         let src = ip("100.64.0.9");
         let verdict = |proto, dst, l4| {
+            let mut flows = flowtrack::FlowCache::default();
             inbound_filter_verdict(
                 &AllowAll,
-                &mut flowtrack::FlowCache::default(),
+                &mut flowtrack::FlowLookup::Shared(&mut flows),
                 proto,
                 std::net::SocketAddr::new(src, 443),
                 std::net::SocketAddr::new(dst, 41234),
                 l4,
                 None,
+                false,
             )
         };
         let syn_ack = ts_packetfilter::L4Header::Tcp {
@@ -6615,6 +6809,131 @@ mod tests {
         (a, b, b_addr)
     }
 
+    /// Handshake initiations to `to` from someone it does not know, enough to put it under load.
+    pub(super) fn flood(to: ts_tunnel::PeerConfig) -> Vec<PacketMut> {
+        let mut stranger = Endpoint::new(NodeKeyPair::new());
+        let peer = ts_tunnel::PeerId(1);
+        stranger.upsert_peer(peer, to);
+        let mut out = stranger.send([(peer, vec![PacketMut::from(&[0u8; 32][..])])]);
+        let init = out.to_peers.remove(&peer).unwrap().remove(0);
+        vec![init; 200]
+    }
+
+    /// A handshake under load goes through after one retry on every path, whatever the best route of
+    /// the receiver is, also when that route is dead. The cookie goes back on the path of the
+    /// initiation and on no other, and it changes nothing about the route.
+    #[test]
+    fn a_cookie_reply_goes_back_on_the_path_of_the_initiation() {
+        let peer = PeerId(1);
+        let old = Path::Direct("192.0.2.1:41641".parse().unwrap());
+        let new = Path::Direct("198.51.100.7:1024".parse().unwrap());
+        let relayed = Path::PeerRelay {
+            relay: "192.0.2.9:7777".parse().unwrap(),
+            vni: 4,
+        };
+        let over_derp = Path::Authenticated(DERP);
+        // The paths of each send of A, the receiver's route to A, and the paths that work.
+        let cases: [(&str, &[Path], UnderlayTransportId, &[Path]); 6] = [
+            (
+                "DERP in, dead UDP route",
+                &[over_derp],
+                DIRECT,
+                &[over_derp],
+            ),
+            (
+                "DERP in, live UDP route",
+                &[over_derp, old],
+                DIRECT,
+                &[over_derp, old],
+            ),
+            (
+                "the same, the UDP copy first",
+                &[old, over_derp],
+                DIRECT,
+                &[over_derp, old],
+            ),
+            ("UDP in, DERP route", &[old], DERP, &[over_derp, old]),
+            ("a new address", &[new], DIRECT, &[over_derp, new]),
+            ("a peer relay", &[relayed], DIRECT, &[over_derp, relayed]),
+        ];
+        for (name, sends, route, works) in cases {
+            let (mut a, mut b, b_addr) = mirrored_pair(false);
+            b.ur_out.table.insert(peer, route);
+            let flood = flood(ts_tunnel::PeerConfig {
+                key: a.wireguard.peer_key(ts_tunnel::PeerId(1)).unwrap(),
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            });
+            let one = |out: HashMap<_, Vec<PacketMut>>| {
+                let packets = out.into_values().next().expect("a packet");
+                assert_eq!(packets.len(), 1, "{name}");
+                packets.into_iter().next().unwrap()
+            };
+
+            let init = one(a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers);
+            drop(b.process_inbound(flood.clone()));
+            for &path in sends {
+                let out = b.process_inbound_from(Some((peer, path)), vec![init.clone()]);
+                assert!(out.to_peers.is_empty(), "{name}: nothing on the route");
+                let [(to, back, reply)] = &out.cookie_replies[..] else {
+                    panic!("{name}: {} cookie replies", out.cookie_replies.len());
+                };
+                assert_eq!((*to, *back), (peer, path), "{name}");
+                assert!(works.contains(back), "{name}: the sender gets it");
+                drop(a.process_inbound_from(Some((peer, path)), vec![reply.clone()]));
+            }
+            assert_eq!(b.ur_out.table.get(&peer), Some(&route), "{name}");
+
+            let retry = one(a.process_events_at(Instant::now() + RETRY_DUE).to_peers);
+            drop(b.process_inbound(flood.clone()));
+            let mut answers = sends.iter().filter_map(|&path| {
+                let out = b.process_inbound_from(Some((peer, path)), vec![retry.clone()]);
+                (!out.to_peers.is_empty()).then(|| one(out.to_peers))
+            });
+            let answer = answers
+                .next()
+                .unwrap_or_else(|| panic!("{name}: an answer"));
+            assert!(answers.next().is_none(), "{name}: one answer");
+            let data = a.process_inbound_from(Some((peer, over_derp)), vec![answer]);
+            assert!(!data.to_peers.is_empty(), "{name}: the session is up");
+        }
+    }
+
+    /// Someone who sends with the address of another machine does not get the cookie: it goes to that
+    /// address only. Without it, no handshake message is answered.
+    #[test]
+    fn a_sender_that_is_not_at_its_address_gets_no_cookie() {
+        let peer = PeerId(1);
+        let claimed = Path::Direct("192.0.2.1:41641".parse().unwrap());
+        for route in [DIRECT, DERP] {
+            let (mut a, mut b, b_addr) = mirrored_pair(false);
+            b.ur_out.table.insert(peer, route);
+            let flood = flood(ts_tunnel::PeerConfig {
+                key: a.wireguard.peer_key(ts_tunnel::PeerId(1)).unwrap(),
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            });
+            let mut sent = a
+                .process_outbound(vec![mirror_test_datagram(b_addr)])
+                .to_peers;
+            for retry in 1..=3 {
+                let init: Vec<_> = sent.into_values().next().unwrap();
+                drop(b.process_inbound(flood.clone()));
+                let out = b.process_inbound_from(Some((peer, claimed)), init);
+                assert!(out.to_peers.is_empty(), "nothing on another path");
+                let paths: Vec<_> = out.cookie_replies.iter().map(|r| r.1).collect();
+                assert_eq!(paths, [claimed]);
+                sent = a
+                    .process_events_at(Instant::now() + RETRY_DUE * retry)
+                    .to_peers;
+            }
+        }
+    }
+
     /// The queued event is always the endpoint's next one, and a packet that does not move that time
     /// leaves the event alone.
     #[test]
@@ -7041,10 +7360,10 @@ mod tests {
         first: PacketMut,
     ) {
         let init = to_peer(&a.process_outbound(vec![first.clone()]).to_peers, b_peer);
-        let resp = to_peer(&b.process_inbound_from(Some(a_peer), init).to_peers, a_peer);
-        let data = to_peer(&a.process_inbound_from(Some(b_peer), resp).to_peers, b_peer);
+        let resp = to_peer(&b.process_inbound_from(derp(a_peer), init).to_peers, a_peer);
+        let data = to_peer(&a.process_inbound_from(derp(b_peer), resp).to_peers, b_peer);
         assert_eq!(
-            delivered(&b.process_inbound_from(Some(a_peer), data)),
+            delivered(&b.process_inbound_from(derp(a_peer), data)),
             vec![first],
             "the session is up and carried the staged datagram"
         );
@@ -7118,7 +7437,7 @@ mod tests {
             .remove(&ts_tunnel::PeerId(1))
             .expect("the session is up");
         assert_eq!(sealed.len(), 5);
-        let at_a = a.process_inbound_from(Some(PeerId(1)), sealed);
+        let at_a = a.process_inbound_from(derp(PeerId(1)), sealed);
 
         assert_eq!(delivered(&at_a), vec![long.clone(), short.clone()]);
         assert_eq!(
@@ -7181,12 +7500,12 @@ mod tests {
             largest.clone(),
         ]);
         assert_eq!(
-            delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(1)))),
+            delivered(&b.process_inbound_from(derp(PeerId(1)), to_peer(&out.to_peers, PeerId(1)))),
             vec![largest],
             "B gets the largest packet and not the one past it"
         );
         assert_eq!(
-            delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out.to_peers, PeerId(2)))),
+            delivered(&c.process_inbound_from(derp(PeerId(1)), to_peer(&out.to_peers, PeerId(2)))),
             vec![small]
         );
         assert_eq!(out.loopback[&OverlayTransportId(9)], vec![looped]);
@@ -7255,8 +7574,8 @@ mod tests {
                 "nothing goes anywhere but the two peers"
             );
             (
-                delivered(&b.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(1)))),
-                delivered(&c.process_inbound_from(Some(PeerId(1)), to_peer(&out, PeerId(2)))),
+                delivered(&b.process_inbound_from(derp(PeerId(1)), to_peer(&out, PeerId(1)))),
+                delivered(&c.process_inbound_from(derp(PeerId(1)), to_peer(&out, PeerId(2)))),
             )
         };
 
@@ -7299,7 +7618,7 @@ mod tests {
             .to_peers;
         let from_c = to_peer(&from_c, PeerId(1));
         assert_eq!(
-            delivered(&a.process_inbound_from(Some(PeerId(2)), from_c)),
+            delivered(&a.process_inbound_from(derp(PeerId(2)), from_c)),
             vec![udp(c_addr, a_addr, b"from c")]
         );
 
@@ -7317,7 +7636,7 @@ mod tests {
 
         // And what C sends now is refused: A has no session to open it with.
         let more = c.process_outbound(vec![udp(c_addr, a_addr, b"after removal")]);
-        let at_a = a.process_inbound_from(Some(PeerId(2)), to_peer(&more.to_peers, PeerId(1)));
+        let at_a = a.process_inbound_from(derp(PeerId(2)), to_peer(&more.to_peers, PeerId(1)));
         assert!(delivered(&at_a).is_empty());
         assert!(at_a.to_peers.is_empty(), "and nothing is sent back to it");
     }
@@ -7706,6 +8025,224 @@ mod tests {
             res.to_local.values().map(Vec::len).sum::<usize>(),
             1,
             "host ICMP echo reply with same id/seq but different payload must pass through"
+        );
+    }
+
+    /// Outbound multicast, non-allowlisted link-local and malformed packets are dropped before
+    /// flow tracking and routing even with an exit node default route, incrementing
+    /// `tstun_out_to_wg_drop_filter`, while `169.254.169.254`, valid later fragments, MagicDNS,
+    /// 4via6, subnet routes and exit-node unicast still pass.
+    #[test]
+    fn outbound_pre_filter_drops_multicast_link_local_and_malformed_with_exit_node() {
+        let peer = PeerId(1);
+        let make_dp = || {
+            let mut dp = DataPlane::new(NodeKeyPair::new());
+            dp.wireguard.upsert_peer(
+                ts_tunnel::PeerId(peer.0),
+                ts_tunnel::PeerConfig {
+                    key: NodeKeyPair::new().public,
+                    psk: [0u8; 32].into(),
+                    persistent_keepalive_interval: None,
+                    hybrid: false,
+                },
+            );
+            dp.ur_out.table.insert(peer, 0.into());
+            let mut routes = ts_bart::Table::default();
+            for net in ["0.0.0.0/0", "::/0"] {
+                routes.insert(
+                    net.parse().unwrap(),
+                    or::outbound::RouteAction::Wireguard(peer),
+                );
+            }
+            dp.or_out.swap(routes);
+            dp
+        };
+        let mut dp = make_dp();
+
+        let src4 = std::net::SocketAddr::new([100, 64, 0, 1].into(), 40000);
+        let v6_udp_to = |dst: &str| {
+            let mut p = ipv6_udp_packet(&udp_header(53));
+            p[24..40].copy_from_slice(&dst.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            p
+        };
+
+        let mcast4_dst: std::net::SocketAddr = "224.0.0.251:5353".parse().unwrap();
+        let ll4_dst: std::net::SocketAddr = "169.254.1.2:80".parse().unwrap();
+        let drops = [
+            ("IPv4 multicast", v4_udp_packet(src4, mcast4_dst, b"mdns")),
+            ("IPv4 link-local", v4_udp_packet(src4, ll4_dst, b"ll")),
+            ("IPv6 multicast", v6_udp_to("ff02::fb")),
+            ("IPv6 link-local", v6_udp_to("fe80::1")),
+            ("4in6-mapped multicast", v6_udp_to("::ffff:224.0.0.1")),
+            ("4in6-mapped link-local", v6_udp_to("::ffff:169.254.1.1")),
+            ("4in6-mapped metadata", v6_udp_to("::ffff:169.254.169.254")),
+            // Later fragment to multicast/link-local is still dropped (Go pre() order).
+            ("later v4 fragment to multicast", {
+                let mut p = v4_packet(17, MIN_FRAG_BLKS, false, &[0; 16]);
+                p[16..20].copy_from_slice(&[224, 0, 0, 251]);
+                p
+            }),
+            ("later v6 fragment to link-local", {
+                let mut p = ipv6_fragment_packet(17, MIN_FRAG_BLKS, false, &[0; 16]);
+                p[24..40]
+                    .copy_from_slice(&"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+                p
+            }),
+            // Malformed packets: short, bad version, truncated length/headers, low-offset frag,
+            // short IGMP (< 8 bytes), unknown proto (0) / Hop-by-Hop, and sentinel (0xff).
+            ("empty", vec![]),
+            ("too short", vec![0x45; 19]),
+            ("bad IP version", vec![0x30; 40]),
+            ("truncated IPv4 total_len", {
+                let mut p = v4_udp_packet(src4, "192.0.2.80:80".parse().unwrap(), b"hello");
+                p.truncate(p.len() - 1);
+                p
+            }),
+            ("bad IPv4 IHL < 5", {
+                let mut p = v4_udp_packet(src4, "192.0.2.80:80".parse().unwrap(), b"hello");
+                p[0] = 0x44;
+                p
+            }),
+            (
+                "truncated IPv4 TCP header",
+                v4_packet(6, 0, false, &[0; 19]),
+            ),
+            (
+                "truncated IPv4 UDP header",
+                v4_packet(17, 0, false, &[0; 7]),
+            ),
+            (
+                "truncated IPv4 SCTP header",
+                v4_packet(132, 0, false, &[0; 11]),
+            ),
+            (
+                "truncated IPv4 ICMP header",
+                v4_packet(1, 0, false, &[0; 3]),
+            ),
+            (
+                "truncated IPv4 IGMP header",
+                v4_packet(2, 0, false, &[0; 7]),
+            ),
+            (
+                "low-offset IPv4 fragment",
+                v4_packet(17, 1, false, &[0; 16]),
+            ),
+            ("IPv4 proto 0", v4_packet(0, 0, false, &[0; 16])),
+            ("IPv4 proto 0xff", v4_packet(0xff, 0, false, &[0; 16])),
+            ("truncated IPv6 payload", {
+                let mut p = v6_udp_to("2001:db8::80");
+                p.truncate(p.len() - 1);
+                p
+            }),
+            ("IPv6 Hop-by-Hop (proto 0)", ipv6_packet(0, &[0; 16])),
+            ("IPv6 proto 0xff", ipv6_packet(0xff, &[0; 16])),
+            (
+                "low-offset IPv6 fragment",
+                ipv6_fragment_packet(17, 1, false, &[0; 16]),
+            ),
+        ];
+        let drop_count_before = metric_out_to_wg_drop_filter().value();
+        let expected_drops = drops.len() as i64;
+        for (why, pkt) in drops {
+            assert!(
+                dp.process_outbound(vec![PacketMut::from(pkt)])
+                    .to_peers
+                    .is_empty(),
+                "outbound {why} must be dropped"
+            );
+        }
+        assert!(
+            metric_out_to_wg_drop_filter().value() >= drop_count_before + expected_drops,
+            "tstun_out_to_wg_drop_filter must count every outbound pre-filter drop"
+        );
+        assert!(
+            !dp.flows.admits_inbound(IpProto::UDP, mcast4_dst, src4),
+            "dropped multicast packet must not record a flow"
+        );
+        assert!(
+            !dp.flows.admits_inbound(IpProto::UDP, ll4_dst, src4),
+            "dropped link-local packet must not record a flow"
+        );
+
+        // An 8-byte unicast IGMP packet satisfies the IGMP length check (unlike the 7-byte one).
+        assert_eq!(
+            outbound_filter_verdict(&v4_packet(2, 0, false, &[0; 8])),
+            OutboundVerdict::Accept,
+            "full 8-byte unicast IGMP passes outbound_filter_verdict"
+        );
+
+        // Exceptions and normal traffic must still pass.
+        for (why, pkt) in [
+            (
+                "169.254.169.254 metadata exception",
+                v4_udp_packet(src4, "169.254.169.254:80".parse().unwrap(), b"meta"),
+            ),
+            (
+                "subnet route",
+                v4_udp_packet(src4, "10.77.0.5:80".parse().unwrap(), b"subnet"),
+            ),
+            (
+                "exit-node IPv4 unicast",
+                v4_udp_packet(src4, "192.0.2.80:443".parse().unwrap(), b"exit4"),
+            ),
+            ("exit-node IPv6 unicast", v6_udp_to("2001:db8::80")),
+            ("4via6", v6_udp_to("fd7a:115c:a1e0:b1a::1")),
+            (
+                "valid later IPv4 fragment",
+                v4_packet(17, MIN_FRAG_BLKS, false, &[0; 16]),
+            ),
+            (
+                "valid later IPv6 fragment",
+                ipv6_fragment_packet(17, MIN_FRAG_BLKS, false, &[0; 16]),
+            ),
+        ] {
+            let mut fresh = make_dp();
+            assert!(
+                !fresh
+                    .process_outbound(vec![PacketMut::from(pkt)])
+                    .to_peers
+                    .is_empty(),
+                "outbound {why} must pass"
+            );
+        }
+
+        // MagicDNS addresses are intercepted locally rather than routed to a peer, so check
+        // `outbound_filter_verdict` directly to verify the pre-filter admits them.
+        let magic4 = v4_udp_packet(src4, "100.100.100.100:53".parse().unwrap(), b"dns");
+        assert!(
+            matches!(
+                outbound_filter_verdict(&magic4),
+                OutboundVerdict::AcceptWithFlow(IpProto::UDP, _, _)
+            ),
+            "MagicDNS IPv4 must pass outbound pre-filter"
+        );
+        let magic6 = v6_udp_to("fd7a:115c:a1e0::53");
+        assert!(
+            matches!(
+                outbound_filter_verdict(&magic6),
+                OutboundVerdict::AcceptWithFlow(IpProto::UDP, _, _)
+            ),
+            "MagicDNS IPv6 must pass outbound pre-filter"
+        );
+    }
+
+    /// Go `decode4` (`net/packet/packet.go:194-198,243-247`) demotes unfragmented IPv4 protocol
+    /// 255 (`ipproto.Fragment`) and IGMP shorter than 8 bytes to `ipproto.Unknown`, so `pre()`
+    /// drops both even under an allow-all filter, while an 8-byte unicast IGMP passes.
+    #[test]
+    fn inbound_unfragmented_ipv4_proto_255_and_short_igmp_are_dropped_under_allow_all() {
+        let mut flows = flowtrack::FlowCache::default();
+        assert!(
+            !admitted(&AllowAll, &mut flows, v4_packet(0xff, 0, false, &[0; 16])),
+            "unfragmented IPv4 proto 255 must be dropped under AllowAll (Go parity)"
+        );
+        assert!(
+            !admitted(&AllowAll, &mut flows, v4_packet(2, 0, false, &[0; 7])),
+            "unfragmented IPv4 IGMP shorter than 8 bytes must be dropped under AllowAll (Go parity)"
+        );
+        assert!(
+            admitted(&AllowAll, &mut flows, v4_packet(2, 0, false, &[0; 8])),
+            "full 8-byte unicast IGMP passes under AllowAll (Go parity)"
         );
     }
 }

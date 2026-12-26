@@ -248,9 +248,9 @@ pub use ts_runtime::{
     NetcheckReport, NetcheckReportConfig, NetcheckReportError, Notify, NotifyWatchOpt, PeerPatch,
     PeerState, PeerTraffic, PeerWireGuardState, PingError, PortMapFacets, PortMapProbeResult,
     PortMapStatus, ProbeBindConfig, RegionLatency, RegistrationError, RelayClientInfo,
-    RelayServerSession, RelayServerStatus, Severity, Status, StatusNode, TaildropTargetStatus,
-    TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState, UnhealthyStateAction, WarnableCode,
-    WatchError, WhoIs, WhoIsProto,
+    RelayServerSession, RelayServerStatus, SessionProtocol, Severity, Status, StatusNode,
+    TaildropTargetStatus, TailnetStatus, TkaLogEntry, TkaWriteError, UnhealthyState,
+    UnhealthyStateAction, WarnableCode, WatchError, WhoIs, WhoIsProto,
 };
 #[cfg(feature = "tun")]
 #[doc(inline)]
@@ -2577,6 +2577,8 @@ impl Device {
     /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
     /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
     /// [`ts_control::CertError::Acme`].
+    /// While the CA limits how much it issues, a call that needs a new certificate returns
+    /// [`ts_control::CertError::RateLimited`] with the time to wait.
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,
@@ -2592,10 +2594,13 @@ impl Device {
     /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
     /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
     /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
-    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Without `acme` (or when issuance is
-    /// unavailable), surfaces the same fail-closed [`ts_control::CertError`] rather than ever
-    /// serving a self-signed cert or downgrading to plaintext. Terminate accepted overlay streams
-    /// with [`ts_control::accept_tls`].
+    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Handshakes fail, as in Go, while control
+    /// does not let this node hold a certificate for `cfg.name`: it must be one of the
+    /// [`cert_domains`](Self::cert_domains), or the wildcard of one if the node may use wildcards.
+    ///
+    /// Without `acme` (or when issuance is unavailable), surfaces the same fail-closed
+    /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
+    /// plaintext. Terminate accepted overlay streams with [`ts_control::accept_tls`].
     ///
     /// It does not wait for the node: with `acme`, it fails with
     /// [`ts_control::CertError::NoNetmap`] before the first network map, which

@@ -1,6 +1,6 @@
 use core::marker::PhantomData;
 
-use crate::{BatchRecvIter, BatchSendIter, UnderlayTransport};
+use crate::{BatchRecvIter, BatchSendIter, Path, UnderlayTransport};
 
 /// Trait providing key lookup from one type to another.
 pub trait PeerLookup<From, To> {
@@ -53,6 +53,22 @@ where
                 Ok((key, pkts)) => {
                     let k = self.lookup.lookup_key(key)?;
                     Some(Ok((k, pkts)))
+                }
+                Err(e) => Some(Err(e)),
+            })
+    }
+
+    async fn recv_with_path(
+        &self,
+    ) -> impl BatchRecvIter<(DstKey, Option<Path>), Error = Self::Error> {
+        self.inner
+            .recv_with_path()
+            .await
+            .batch_iter()
+            .filter_map(|result| match result {
+                Ok(((key, path), pkts)) => {
+                    let k = self.lookup.lookup_key(key)?;
+                    Some(Ok(((k, path), pkts)))
                 }
                 Err(e) => Some(Err(e)),
             })

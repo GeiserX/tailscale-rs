@@ -5,7 +5,7 @@ use alloc::borrow::Cow;
 ///
 /// A name can hold a JSON escape (Go writes `&` as `\u0026`), which a `&str` could not decode.
 #[serde_with::apply(
-    Cow<'a, str> => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")] #[serde(skip_serializing_if = "str::is_empty")],
     Option => #[serde(skip_serializing_if = "Option::is_none")],
      _ => #[serde(default)],
 )]
@@ -38,6 +38,9 @@ pub struct Location<'a> {
     ///
     /// A value of 0 means the exit node does not have a priority preference. Negative values are
     /// valid and rank below 0 (used by traffic steering).
-    #[serde(skip_serializing_if = "crate::util::is_default")]
+    #[serde(
+        deserialize_with = "crate::util::null_to_default",
+        skip_serializing_if = "crate::util::is_default"
+    )]
     pub priority: i64,
 }

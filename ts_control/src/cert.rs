@@ -60,6 +60,9 @@ use tokio_rustls::rustls::{
 /// the ACME engine ([`crate::acme`], `acme` feature) calls it without depending on the actor types.
 /// `name` is the FULL record name (`_acme-challenge.<host>.<tailnet>.ts.net`), `value` the
 /// base64url-unpadded DNS-01 digest. Returning `Err` fails the issuance closed (no cert).
+///
+/// One name can get more than one value: a wildcard order needs two at the same name. A publisher must
+/// keep the earlier values, as control does (Go `issueACMECert`, `feature/acme/cert.go:691-695`).
 #[cfg(feature = "acme")]
 pub trait PublishTxt {
     /// Publish the DNS-01 challenge TXT record via `POST /machine/set-dns`. Resolves once control
@@ -69,7 +72,23 @@ pub trait PublishTxt {
         name: &str,
         value: &str,
     ) -> std::pin::Pin<Box<dyn core::future::Future<Output = Result<(), CertError>> + Send + '_>>;
+
+    /// Wait until the CA can see the published records. It is called once per order, after the last
+    /// record is published and before the CA is asked to look at the first one.
+    ///
+    /// The default waits [`DNS_SETTLE`]. Override it if your records are visible at once, for example
+    /// in a test.
+    fn settle(&self) -> std::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send + '_>> {
+        // Tokio makes a timer only inside a runtime, so make it when the future runs, not before.
+        Box::pin(async { tokio::time::sleep(DNS_SETTLE).await })
+    }
 }
+
+/// How long an order waits between the last published TXT record and the first challenge. Go
+/// `defaultDNSSettle` (`feature/acme/acme.go:185-190`), the same 30 seconds: control answers before the
+/// record is on all DNS servers of the zone, and the CA looks from several places that must all see it.
+#[cfg(feature = "acme")]
+pub const DNS_SETTLE: core::time::Duration = core::time::Duration::from_secs(30);
 
 /// Map a [`crate::tokio::SetDnsError`] into [`CertError::Acme`].
 ///
@@ -150,7 +169,11 @@ pub async fn issue_cert_pair_via_setdns(
     account_key: &crate::acme::AcmeAccountKey,
     directory_url: &url::Url,
 ) -> Result<crate::acme::IssuedCert, CertError> {
-    if !is_tailnet_name(name) {
+    // The order for a wildcard also has the name below it: `*.ts.net` would ask for `ts.net`.
+    if !crate::acme::order_names(name)
+        .iter()
+        .all(|name| is_tailnet_name(name))
+    {
         return Err(CertError::NotTailnetName(name.to_string()));
     }
     let publisher = SetDnsPublisher::new(config, node_keystate);
@@ -199,6 +222,17 @@ pub enum CertError {
     },
     /// An ACME-protocol-level failure (order/challenge/finalize).
     Acme(String),
+    /// The ACME CA limits how many requests or certificates it takes. Go `certRateLimitedError`
+    /// (`feature/acme/errors.go:14-37`), which its LocalAPI answers with status 429.
+    ///
+    /// [`CertCache`](crate::CertCache) keeps this for the domain: until the time is over, it asks the
+    /// CA nothing and answers a call that needs a new certificate with this error.
+    RateLimited {
+        /// How long to wait before the next try. `None` if the CA did not say.
+        retry_after: Option<std::time::Duration>,
+        /// The refused step and the answer of the CA.
+        detail: String,
+    },
     /// I/O failure (network, file, etc.).
     Io(std::io::Error),
     /// A rustls / crypto-material failure (bad key, mismatched cert, provider).
@@ -225,6 +259,16 @@ impl core::fmt::Display for CertError {
                 )
             }
             CertError::Acme(e) => write!(f, "ACME error: {e}"),
+            CertError::RateLimited {
+                retry_after,
+                detail,
+            } => {
+                write!(f, "rate limit of the ACME CA")?;
+                if let Some(wait) = retry_after {
+                    write!(f, " (try again in {} s)", wait.as_secs())?;
+                }
+                write!(f, ": {detail}")
+            }
             CertError::Io(e) => write!(f, "I/O error: {e}"),
             CertError::Rustls(e) => write!(f, "rustls error: {e}"),
             CertError::NotTailnetName(name) => {
@@ -253,6 +297,7 @@ impl std::error::Error for CertError {
             CertError::Rustls(e) => Some(e),
             CertError::Unimplemented { .. }
             | CertError::Acme(_)
+            | CertError::RateLimited { .. }
             | CertError::NotTailnetName(_)
             | CertError::NotCertDomain(_)
             | CertError::NoNetmap => None,
@@ -416,6 +461,30 @@ mod tests {
         .await
         .expect_err("must refuse a non-tailnet name without touching the network");
         assert!(matches!(err, CertError::NotTailnetName(_)));
+    }
+
+    /// Every name of the order must be a tailnet name, also the one that a wildcard adds. A wildcard
+    /// below a tailnet passes the check, and fails only at the CA, which nobody runs here.
+    #[cfg(feature = "acme")]
+    #[tokio::test]
+    async fn issue_via_setdns_checks_every_name_of_the_order() {
+        let config = crate::Config::default();
+        let keystate = ts_keys::NodeState::generate();
+        let (account_key, _der) = crate::acme::AcmeAccountKey::generate().expect("generate");
+        let directory = "http://127.0.0.1:1/dir".parse().unwrap();
+
+        for (name, refused) in [
+            ("*.ts.net", true),
+            ("*.ts.net.", true),
+            ("*.host.tail1234.ts.net", false),
+        ] {
+            let err =
+                issue_certificate_via_setdns(&config, &keystate, name, &account_key, &directory)
+                    .await
+                    .expect_err("there is no CA");
+            let by_name = matches!(err, CertError::NotTailnetName(_));
+            assert_eq!(by_name, refused, "{name}: {err}");
+        }
     }
 
     /// `SetDnsPublisher` implements [`PublishTxt`] (compile-level assertion).

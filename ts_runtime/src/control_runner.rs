@@ -1911,10 +1911,9 @@ mod msg_impl {
                 };
                 self.spawn_request(replier, async move {
                     issuer.check_netmap()?;
-                    cache
-                        .get_or_issue(&name, None, &issuer)
-                        .await
-                        .and_then(|_| cache.resolver_for(&name))
+                    cache.get_or_issue(&name, None, &issuer).await?;
+                    // The listener asks the issuer on each handshake whether the name is still ours.
+                    cache.resolver_for(&name, Arc::new(issuer))
                 });
             }
 
@@ -3121,6 +3120,10 @@ impl ControlRunner {
     /// authority task is stopped and joined, so nothing of the old epoch writes the profile's
     /// chain after the logout returns.
     async fn enter_epoch(&mut self) {
+        // Without a map this node may hold a certificate for no name. First, as the wait below for
+        // the authority task may have to let a chain write finish.
+        #[cfg(feature = "acme")]
+        self.cert_scope.send_replace(CertScope::default());
         // The epoch moved first (`Backend::logout`). The peer tracker drops the old session's map
         // (Go `resetForProfileChangeLocked`); the broker delivers in publication order, so the
         // reset lands behind every map of the old epoch the runner published. It is published
@@ -4216,6 +4219,14 @@ mod cert_owner_tests {
         });
         assert!(issuer.owns("*.me.tail.ts.net"));
         assert!(!issuer.owns("*.other.tail.ts.net"));
+
+        // Control can withdraw the names again.
+        scope_tx.send_replace(CertScope {
+            netmap: true,
+            ..CertScope::default()
+        });
+        assert!(!issuer.owns("me.tail.ts.net"));
+        assert!(!issuer.owns("*.me.tail.ts.net"));
     }
 
     /// The runtime's cert entry points go through `get_or_issue`, which refuses a wildcard the

@@ -124,7 +124,7 @@ impl Net {
     fn carry(&mut self, peer: PeerId, mut to_node: Sealed) -> usize {
         let mut let_in = 0;
         while !to_node.is_empty() {
-            let result = self.node.process_inbound_from(Some(peer), sealed(to_node));
+            let result = self.node.process_inbound_from(derp(peer), sealed(to_node));
             let_in += result.to_local.values().flatten().count();
             let to_peer = sealed(result.to_peers);
             to_node = self.peers[peer.0 as usize - 1]
@@ -322,4 +322,82 @@ pub(super) fn refusals(net: &mut Net) -> Vec<(u16, RejectReason)> {
         .filter_map(|(_, packet)| TailscaleRejectedHeader::parse(packet))
         .map(|reject| (reject.dst.port(), reject.reason))
         .collect()
+}
+
+fn sctp(src: SocketAddr, dst: SocketAddr) -> PacketMut {
+    let mut hdr = [0u8; 12];
+    hdr[..2].copy_from_slice(&src.port().to_be_bytes());
+    hdr[2..4].copy_from_slice(&dst.port().to_be_bytes());
+    ip_packet(src.ip(), dst.ip(), 132, &hdr)
+}
+
+/// A UDP or SCTP flow opened through one jailed exit node must not admit a matching datagram from a
+/// different jailed peer after the exit route moves.
+#[test]
+fn a_jailed_flow_does_not_admit_a_reply_from_another_jailed_peer() {
+    for family in 0..2 {
+        let mut net = Net::new();
+        net.node.jailed_peers = [JAILED, ORDINARY].into();
+        net.route(&[JAILED, ORDINARY], Some(JAILED));
+
+        let local = SocketAddr::new(node_ips()[family], 5100);
+        let remote = SocketAddr::new(internet_ips()[family], 443);
+
+        net.node_sends(JAILED, udp(local, remote));
+        net.node_sends(JAILED, sctp(local, remote));
+        assert!(
+            net.peer_sends(JAILED, udp(remote, local)),
+            "the peer the UDP flow was opened through gets its reply"
+        );
+        assert!(
+            net.peer_sends(JAILED, sctp(remote, local)),
+            "the peer the SCTP flow was opened through gets its reply"
+        );
+
+        net.route(&[JAILED, ORDINARY], Some(ORDINARY));
+        assert!(
+            !net.peer_sends(ORDINARY, udp(remote, local)),
+            "another jailed peer must not ride a UDP flow opened through the first jailed peer"
+        );
+        assert!(
+            !net.peer_sends(ORDINARY, sctp(remote, local)),
+            "another jailed peer must not ride an SCTP flow opened through the first jailed peer"
+        );
+    }
+}
+
+/// Later IPv4 and IPv6 fragments from a jailed peer pass through, matching Go so fragmented
+/// replies through a jailed exit node still arrive.
+#[test]
+fn later_fragments_from_a_jailed_peer_pass_like_go() {
+    let mut net = Net::new();
+    let v4_frag = |peer: PeerId| -> PacketMut {
+        let mut p = v4_packet(UDP, MIN_FRAG_BLKS, false, &[0; 64]);
+        let (IpAddr::V4(s), IpAddr::V4(d)) = (peer_ips(peer)[0], node_ips()[0]) else {
+            panic!()
+        };
+        p[12..16].copy_from_slice(&s.octets());
+        p[16..20].copy_from_slice(&d.octets());
+        p.into()
+    };
+    let v6_frag = |peer: PeerId| -> PacketMut {
+        let mut p = ipv6_fragment_packet(UDP, MIN_FRAG_BLKS, false, &[0; 64]);
+        let (IpAddr::V6(s), IpAddr::V6(d)) = (peer_ips(peer)[1], node_ips()[1]) else {
+            panic!()
+        };
+        p[8..24].copy_from_slice(&s.octets());
+        p[24..40].copy_from_slice(&d.octets());
+        p.into()
+    };
+
+    for peer in [JAILED, ORDINARY] {
+        assert!(
+            net.peer_sends(peer, v4_frag(peer)),
+            "later IPv4 fragment from {peer:?} passes"
+        );
+        assert!(
+            net.peer_sends(peer, v6_frag(peer)),
+            "later IPv6 fragment from {peer:?} passes"
+        );
+    }
 }

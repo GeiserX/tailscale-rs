@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use ts_keys::NodePublicKey;
 use ts_time::TimeRange;
 
 use super::{Endpoint, EndpointState, HANDSHAKE_RETRANSMIT_COALESCE, Peer, TimerKind};
@@ -45,29 +46,66 @@ impl fmt::Display for PeerWireGuardState {
     }
 }
 
+/// What a [session state hook](Endpoint::set_session_state_hook) hears about a peer (wireguard-go
+/// `PeerSessionInfo`, `device/device.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerSessionInfo {
+    /// The node key the peer has the session under. The last report of a peer that changed its key
+    /// has the old one.
+    pub key: NodePublicKey,
+    /// The state the peer is in now.
+    pub state: PeerWireGuardState,
+    /// Whether the handshake of the session was a hybrid post-quantum one, with ML-KEM-768 next to
+    /// X25519. This is the handshake that took place, not what [`PeerConfig::hybrid`] asks for. It is
+    /// `false` in every state but [`PeerWireGuardState::Established`].
+    ///
+    /// [`PeerConfig::hybrid`]: crate::PeerConfig::hybrid
+    pub hybrid: bool,
+}
+
+impl PeerSessionInfo {
+    /// A report. For tests of a hook: the endpoint makes its own.
+    pub fn new(key: NodePublicKey, state: PeerWireGuardState, hybrid: bool) -> Self {
+        Self { key, state, hybrid }
+    }
+}
+
 /// Called with each transition ([`Endpoint::set_session_state_hook`]).
 ///
 /// The unwind bounds keep those traits on [`Endpoint`].
 pub(super) type Hook =
-    Box<dyn Fn(PeerId, PeerWireGuardState) + Send + Sync + UnwindSafe + RefUnwindSafe>;
+    Box<dyn Fn(PeerId, PeerSessionInfo) + Send + Sync + UnwindSafe + RefUnwindSafe>;
 
 /// A peer's current state.
 #[derive(Default)]
 pub(super) struct SessionState {
     current: PeerWireGuardState,
+    /// Whether the established session is a hybrid one.
+    hybrid: bool,
     /// Whether a keypair was derived since the peer last held none (Go `hasKeyMaterial`). Kept
     /// apart from the keypairs because expired ones are retired here before Go drops them (D4).
     derived: bool,
 }
 
 impl Peer {
-    /// Go `noteSessionStateLocked` (`device/peer.go:552-563`): only a change is reported.
-    fn note_session_state(&mut self, endpoint: &EndpointState, state: PeerWireGuardState) {
-        if core::mem::replace(&mut self.session_state.current, state) != state
-            && let Some(hook) = &endpoint.session_state_hook
-        {
-            hook(self.id, state);
+    /// Go `noteSessionStateLocked` and `noteSessionEstablishedLocked` (`device/peer.go`): only a
+    /// change is reported. A rekey with the other kind of handshake is one.
+    fn note_session(&mut self, endpoint: &EndpointState, state: PeerWireGuardState, hybrid: bool) {
+        let session = &mut self.session_state;
+        if (session.current, session.hybrid) == (state, hybrid) {
+            return;
         }
+        (session.current, session.hybrid) = (state, hybrid);
+        if let Some(hook) = &endpoint.session_state_hook {
+            let key = self.config.key;
+            hook(self.id, PeerSessionInfo { key, state, hybrid });
+        }
+    }
+
+    /// Note a state without a usable session, or of no session at all.
+    fn note_session_state(&mut self, endpoint: &EndpointState, state: PeerWireGuardState) {
+        self.note_session(endpoint, state, false);
     }
 
     /// An initiation goes out (Go `noteSessionHandshakeStarted`): a peer with a usable session
@@ -89,10 +127,11 @@ impl Peer {
     }
 
     /// A keypair was derived (Go `timersSessionDerived`, `device/timers.go:215-226`): the session
-    /// is established, expires in 180 s, and the peer goes idle in 540 s.
-    pub(super) fn note_session_derived(&mut self, endpoint: &mut EndpointState) {
+    /// is established, expires in 180 s, and the peer goes idle in 540 s. `hybrid` is the kind of the
+    /// handshake that derived it.
+    pub(super) fn note_session_derived(&mut self, endpoint: &mut EndpointState, hybrid: bool) {
         self.session_state.derived = true;
-        self.note_session_state(endpoint, PeerWireGuardState::Established);
+        self.note_session(endpoint, PeerWireGuardState::Established, hybrid);
         let target = Instant::now() + REJECT_AFTER_TIME;
         let tr = TimeRange::new(target, target + HANDSHAKE_RETRANSMIT_COALESCE);
         self.timers.arm(
@@ -129,14 +168,15 @@ impl Peer {
 
 impl Endpoint {
     /// Call `hook` with each change of a peer's session state (wireguard-go
-    /// `Device.SetSessionStateFunc`, `device/device.go:800`), in the order they happen.
+    /// `Device.SetSessionStateFunc`, `device/device.go:800`), in the order they happen. A rekey that
+    /// changes only the kind of the handshake is a change too.
     ///
     /// It runs inside the endpoint's calls, so it must be quick. A peer starts in
     /// [`PeerWireGuardState::None`], and goes back to it when it is removed, changes its node key or
     /// PSK, or has no new keys for 540 s. Changes before this call are not repeated.
     pub fn set_session_state_hook(
         &mut self,
-        hook: impl Fn(PeerId, PeerWireGuardState) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+        hook: impl Fn(PeerId, PeerSessionInfo) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
     ) {
         self.state.session_state_hook = Some(Box::new(hook));
     }

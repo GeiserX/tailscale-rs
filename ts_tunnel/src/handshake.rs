@@ -66,6 +66,20 @@ fn must_cipher(key: &[u8]) -> ChaCha20Poly1305 {
     ChaCha20Poly1305::new_from_slice(key).unwrap()
 }
 
+/// The X25519 shared secret of `secret` and `public`, or `None` if it is all zeros.
+///
+/// A public key of small order gives zero whatever the private key is, so such a secret is known to
+/// everyone and proves nothing about who holds which key. Every key exchange of the handshake goes
+/// through here (wireguard-go `sharedSecret`, `device/noise-helpers.go`, which returns
+/// `errInvalidPublicKey`). `was_contributory` compares in constant time.
+fn dh(
+    secret: &x25519_dalek::StaticSecret,
+    public: &x25519_dalek::PublicKey,
+) -> Option<x25519_dalek::SharedSecret> {
+    let shared = secret.diffie_hellman(public);
+    shared.was_contributory().then_some(shared)
+}
+
 /// Use HKDF to derive two 32-byte values (wireguard-go `KDF2`; the first is `KDF1`).
 ///
 /// The chaining key is always 32 bytes in the handshake; it is a slice so that the KDF can be
@@ -286,7 +300,7 @@ impl ReceivedHandshake {
         let mut handshake = HandshakeState::new(my_static.public, pkt.is_hybrid())
             .mix_hash(pkt.ephemeral_pub()) // e
             .mix_key(pkt.ephemeral_pub()) // e (extra mixing required by psk variant)
-            .mix_key(my_static_dalek.diffie_hellman(&peer_ephemeral).as_bytes()); // es (reversed because this is the responder)
+            .mix_key(dh(&my_static_dalek, &peer_ephemeral)?.as_bytes()); // es (reversed because this is the responder)
         let mut peer_kem = None;
         if let Some(sealed) = pkt.kem_ek_sealed() {
             // e1: the initiator's ML-KEM key, sealed at nonce 0. An invalid key (the FIPS 203
@@ -297,11 +311,7 @@ impl ReceivedHandshake {
         }
         let handshake = handshake
             .decrypt(pkt.static_pub_sealed(), &mut peer_static_bytes)? // s (nonce 1 after e1)
-            .mix_key(
-                my_static_dalek
-                    .diffie_hellman(&x25519_dalek::PublicKey::from(peer_static_bytes))
-                    .as_bytes(),
-            ) // ss
+            .mix_key(dh(&my_static_dalek, &peer_static_bytes.into())?.as_bytes()) // ss
             .decrypt(pkt.timestamp_sealed(), timestamp.as_mut_bytes())?; // payload
 
         Some(ReceivedHandshake {
@@ -322,25 +332,27 @@ impl ReceivedHandshake {
 
     /// Finalize the handshake, producing a handshake response of the initiation's kind and the
     /// keypair it derives, which receives on `session_id` (wireguard-go `CreateMessageResponse`
-    /// and the responder half of `BeginSymmetricSession`).
+    /// and the responder half of `BeginSymmetricSession`). Also returns the response's `mac1`, which
+    /// authenticates a cookie reply to it. `None` if a key exchange gives zero.
     pub(crate) fn respond(
         self,
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
         now: Instant,
-    ) -> (Box<Keypair>, PacketMut) {
+    ) -> Option<(Box<Keypair>, PacketMut, Mac)> {
         let peer_id = self.send_id;
         let kem = self.peer_kem.as_ref().map(EncapKey::encapsulate);
         let my_ephemeral = x25519_dalek::StaticSecret::random();
-        let (session_keys, pkt) = self.respond_with(&my_ephemeral, kem, session_id, psk, macs);
+        let (session_keys, pkt, mac1) =
+            self.respond_with(&my_ephemeral, kem, session_id, psk, macs)?;
 
         let keypair = Keypair::new(
             TransmitSession::new(session_keys.responder_to_initiator, peer_id, now),
             ReceiveSession::new(session_keys.initiator_to_responder, session_id, now),
             false,
         );
-        (keypair, pkt)
+        Some((keypair, pkt, mac1))
     }
 
     /// [`Self::respond`] with the responder's ephemeral key and, for a hybrid initiation, the
@@ -352,7 +364,7 @@ impl ReceivedHandshake {
         session_id: SessionId,
         psk: &Psk,
         macs: &MACSender,
-    ) -> (SessionKeys, PacketMut) {
+    ) -> Option<(SessionKeys, PacketMut, Mac)> {
         let my_ephemeral_pub = x25519_dalek::PublicKey::from(my_ephemeral).to_bytes();
         let mut kem_ct_sealed = [0; KEM_CT_SEALED_LEN];
         let mut auth_tag = [0; 16];
@@ -361,18 +373,14 @@ impl ReceivedHandshake {
             .handshake
             .mix_hash(&my_ephemeral_pub) // e
             .mix_key(&my_ephemeral_pub) // e (extra mixing required by psk variant)
-            .mix_key(my_ephemeral.diffie_hellman(&self.peer_ephemeral).as_bytes()); // ee
+            .mix_key(dh(my_ephemeral, &self.peer_ephemeral)?.as_bytes()); // ee
         if let Some((ct, ss)) = &kem {
             // ekem1: seal the KEM ciphertext under the `ee` key, then mix the KEM secret into the
             // chaining key before `se` (wireguard-go `CreateMessageResponse`).
             handshake = handshake.encrypt(&ct[..], &mut kem_ct_sealed).mix_key(ss);
         }
         let session_keys = handshake
-            .mix_key(
-                my_ephemeral
-                    .diffie_hellman(&self.peer_static.into())
-                    .as_bytes(),
-            ) // se (reversed because this is the responder)
+            .mix_key(dh(my_ephemeral, &self.peer_static.into())?.as_bytes()) // se (reversed because this is the responder)
             .mix_psk(psk) // psk
             .encrypt(&[], &mut auth_tag) // payload (empty, but must encrypt to generate an auth tag)
             .finish();
@@ -407,8 +415,8 @@ impl ReceivedHandshake {
                 .as_bytes(),
             )
         };
-        macs.write_macs(pkt.as_mut());
-        (session_keys, pkt)
+        let mac1 = macs.write_macs(pkt.as_mut());
+        Some((session_keys, pkt, mac1))
     }
 
     pub fn peer_static(&self) -> NodePublicKey {
@@ -418,13 +426,16 @@ impl ReceivedHandshake {
 
 /// Generate a handshake initiation message for a peer, without MACs. With `hybrid` it is a
 /// 1348-byte hybrid initiation carrying a fresh ML-KEM-768 key.
+///
+/// `None` if the peer's static key is of small order: no session with it could be secret
+/// (wireguard-go `CreateMessageInitiation`).
 pub fn initiate_handshake(
     endpoint_static: NodePrivateKey,
     peer_static: NodePublicKey,
     session_id: SessionId,
     timestamp: TAI64N,
     hybrid: bool,
-) -> (SentHandshake, PacketMut) {
+) -> Option<(SentHandshake, PacketMut)> {
     initiate_with(
         endpoint_static,
         peer_static,
@@ -444,7 +455,7 @@ fn initiate_with(
     timestamp: TAI64N,
     ephemeral: x25519_dalek::StaticSecret,
     kem: Option<DecapKey>,
-) -> (SentHandshake, PacketMut) {
+) -> Option<(SentHandshake, PacketMut)> {
     let ephemeral_pub = x25519_dalek::PublicKey::from(&ephemeral).to_bytes();
     // Derive from borrows: `endpoint_static` is moved into `SentHandshake.my_static` below and is
     // no longer `Copy`, so the public-key and DH derivations must not consume it here.
@@ -456,18 +467,14 @@ fn initiate_with(
     let mut handshake = HandshakeState::new(peer_static, kem.is_some())
         .mix_hash(&ephemeral_pub) // e
         .mix_key(&ephemeral_pub) // e (extra mixing required by psk variant)
-        .mix_key(ephemeral.diffie_hellman(&peer_static.into()).as_bytes()); // es
+        .mix_key(dh(&ephemeral, &peer_static.into())?.as_bytes()); // es
     if let Some(kem) = &kem {
         // e1: the ML-KEM key, sealed at nonce 0 under the `es` key. `s` follows at nonce 1.
         handshake = handshake.encrypt(&kem.ek_bytes(), &mut kem_ek_sealed);
     }
     let handshake = handshake
         .encrypt(endpoint_static_pub.as_bytes(), &mut static_pub_sealed) // s
-        .mix_key(
-            x25519_dalek::StaticSecret::from(&endpoint_static)
-                .diffie_hellman(&peer_static.into())
-                .as_bytes(),
-        ) // ss
+        .mix_key(dh(&(&endpoint_static).into(), &peer_static.into())?.as_bytes()) // ss
         .encrypt(timestamp.as_bytes(), &mut timestamp_sealed); // payload
 
     let pkt = if kem.is_some() {
@@ -503,7 +510,7 @@ fn initiate_with(
         handshake,
     };
 
-    (ret, pkt)
+    Some((ret, pkt))
 }
 
 /// A partially completed sent handshake.
@@ -529,7 +536,7 @@ impl SentHandshake {
             .clone()
             .mix_hash(packet.ephemeral_pub()) // e
             .mix_key(packet.ephemeral_pub()) // e (extra mixing required by psk variant)
-            .mix_key(self.my_ephemeral.diffie_hellman(&peer_ephemeral).as_bytes()); // ee
+            .mix_key(dh(&self.my_ephemeral, &peer_ephemeral)?.as_bytes()); // ee
         if let (Some(sealed), Some(kem)) = (packet.kem_ct_sealed(), &self.kem) {
             // ekem1: open the KEM ciphertext under the `ee` key and mix in the secret. A forged
             // ciphertext decapsulates to an unrelated secret, and the auth tag below fails.
@@ -538,11 +545,7 @@ impl SentHandshake {
             handshake = handshake.mix_key(&kem.decapsulate(&ct));
         }
         handshake
-            .mix_key(
-                x25519_dalek::StaticSecret::from(&self.my_static)
-                    .diffie_hellman(&peer_ephemeral)
-                    .as_bytes(),
-            ) // se
+            .mix_key(dh(&(&self.my_static).into(), &peer_ephemeral)?.as_bytes()) // se
             .mix_psk(psk) // psk
             .decrypt(packet.auth_tag(), &mut []) // payload (empty, but must decrypt to verify auth tag)
             .map(|handshake| handshake.finish())
@@ -625,9 +628,10 @@ impl Handshake {
         self.initiated.take().map(|(id, sent, _)| (id, sent))
     }
 
-    /// Our mac1 from the in-flight initiation, needed to authenticate a cookie reply.
-    pub(crate) fn mac1(&self) -> Option<&Mac> {
-        self.initiated.as_ref().map(|(.., mac1)| mac1)
+    /// The session id and mac1 of the in-flight initiation: what a response or a cookie reply to
+    /// it has to match.
+    pub(crate) fn initiated_mac1(&self) -> Option<(SessionId, &Mac)> {
+        self.initiated.as_ref().map(|(id, _, mac1)| (*id, mac1))
     }
 
     /// Whether an initiation carrying `timestamp` is a replay.
@@ -733,7 +737,8 @@ pub(crate) mod tests {
             SessionId::from(1),
             TAI64N::from(std::time::SystemTime::now()),
             true,
-        );
+        )
+        .unwrap();
         let SentHandshake {
             id: _,
             my_ephemeral,
@@ -1003,6 +1008,217 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every encoding of a point of small order that has 255 bits: 0, 1, the two points of order 8,
+    /// and p-1, p and p+1. A key exchange with any of them gives zero, whatever the private key.
+    fn low_order_points() -> Vec<[u8; 32]> {
+        let near_p = |last: u8| {
+            let mut point = [0xff; 32];
+            (point[0], point[31]) = (last, 0x7f);
+            point
+        };
+        let order_8 = [
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        ];
+        let mut one = [0; 32];
+        one[0] = 1;
+        let mut points = vec![[0; 32], one, near_p(0xec), near_p(0xed), near_p(0xee)];
+        points.extend(order_8.map(|hex| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap()));
+        points
+    }
+
+    /// An initiation to `to` whose sender knows no private key, or only the one of its static key:
+    /// every value a low-order public key makes zero is sealed as zero. `mac1` is valid.
+    fn initiation_with_zero_secrets(
+        to: &NodeKeyPair,
+        ephemeral: ([u8; 32], [u8; 32]),
+        from: ([u8; 32], [u8; 32]),
+    ) -> PacketMut {
+        let ((ephemeral_pub, es), (static_pub, ss)) = (ephemeral, from);
+        let mut msg = HandshakeInitiation {
+            sender_id: SessionId::from(7),
+            ephemeral_pub,
+            ..Default::default()
+        };
+        HandshakeState::new(to.public, false)
+            .mix_hash(&ephemeral_pub)
+            .mix_key(&ephemeral_pub)
+            .mix_key(&es)
+            .encrypt(&static_pub, &mut msg.static_pub_sealed)
+            .mix_key(&ss)
+            .encrypt(TAI64N::now().as_bytes(), &mut msg.timestamp_sealed);
+        let mut pkt = PacketMut::from(msg.as_bytes());
+        MACSender::new(&to.public).write_macs(pkt.as_mut());
+        pkt
+    }
+
+    /// The responder drops an initiation whose ephemeral key (`es`) or static key (`ss`) makes the
+    /// shared secret zero, although each of its fields opens (wireguard-go
+    /// `ConsumeMessageInitiation`, `device/noise-protocol.go:477-480,540-543`).
+    #[test]
+    fn an_initiation_with_a_zero_shared_secret_is_dropped() {
+        let (me, peer) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let secret = |private: &x25519_dalek::StaticSecret| {
+            *private.diffie_hellman(&me.public.into()).as_bytes()
+        };
+        let ephemeral = fixed_static(3);
+        let ephemeral = (
+            x25519_dalek::PublicKey::from(&ephemeral).to_bytes(),
+            secret(&ephemeral),
+        );
+        let from = (
+            peer.public.to_bytes(),
+            secret(&x25519_dalek::StaticSecret::from(&peer.private)),
+        );
+        let received = |pkt: PacketMut| {
+            ReceivedHandshake::new(as_init(&pkt), &me, &MACReceiver::new(&me.public)).is_some()
+        };
+        assert!(
+            received(initiation_with_zero_secrets(&me, ephemeral, from)),
+            "control: the same construction with honest keys is accepted"
+        );
+        for point in low_order_points() {
+            let low = (point, [0; 32]);
+            let name = hex::encode(point);
+            assert!(
+                !received(initiation_with_zero_secrets(&me, low, from)),
+                "es {name}"
+            );
+            assert!(
+                !received(initiation_with_zero_secrets(&me, ephemeral, low)),
+                "ss {name}"
+            );
+        }
+    }
+
+    /// The responder refuses to answer when its ephemeral key meets a low-order key of the peer, in
+    /// `ee` or in `se` (wireguard-go `CreateMessageResponse`, `device/noise-protocol.go`). Reading
+    /// the initiation already refuses both keys, so the handshake is altered after that.
+    #[test]
+    fn a_response_with_a_zero_shared_secret_is_not_sent() {
+        let (me, peer) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let respond = |ephemeral: Option<[u8; 32]>, from: Option<[u8; 32]>, hybrid| {
+            let (_, mut pkt) = initiate_handshake(
+                peer.private.clone(),
+                me.public,
+                SessionId::from(1),
+                TAI64N::now(),
+                hybrid,
+            )
+            .unwrap();
+            MACSender::new(&me.public).write_macs(pkt.as_mut());
+            let mut received =
+                ReceivedHandshake::new(as_init(&pkt), &me, &MACReceiver::new(&me.public)).unwrap();
+            if let Some(point) = ephemeral {
+                received.peer_ephemeral = point.into();
+            }
+            if let Some(point) = from {
+                received.peer_static = point.into();
+            }
+            let macs = MACSender::new(&peer.public);
+            received
+                .respond(SessionId::from(2), &[0; 32].into(), &macs, Instant::now())
+                .is_some()
+        };
+        for hybrid in [false, true] {
+            assert!(respond(None, None, hybrid), "control: honest keys");
+            for point in low_order_points() {
+                let name = hex::encode(point);
+                assert!(!respond(Some(point), None, hybrid), "ee {name}");
+                assert!(!respond(None, Some(point), hybrid), "se {name}");
+            }
+        }
+    }
+
+    /// The initiator drops a response whose ephemeral key makes `ee` and `se` zero, although its
+    /// tag verifies (wireguard-go `ConsumeMessageResponse`, `device/noise-protocol.go`), and the
+    /// initiation stays in flight for the real response.
+    #[test]
+    fn a_response_with_a_zero_shared_secret_is_dropped() {
+        let (me, peer) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let psk = Psk::from([0; 32]);
+        let (sent, mut initiation) = initiate_handshake(
+            me.private.clone(),
+            peer.public,
+            SessionId::from(1),
+            TAI64N::now(),
+            false,
+        )
+        .unwrap();
+        let state = sent.handshake.clone();
+        let mac1 = MACSender::new(&peer.public).write_macs(initiation.as_mut());
+        let mut handshake = Handshake::none();
+        handshake.set_initiated(sent, mac1);
+        let macs = MACReceiver::new(&me.public);
+        let mut finish = |pkt: &PacketMut| {
+            handshake
+                .finish(as_resp(pkt), &psk, &macs, false, Instant::now())
+                .is_some()
+        };
+        for point in low_order_points() {
+            let mut msg = HandshakeResponse {
+                sender_id: SessionId::from(2),
+                receiver_id: SessionId::from(1),
+                ephemeral_pub: point,
+                ..Default::default()
+            };
+            state
+                .clone()
+                .mix_hash(&point)
+                .mix_key(&point)
+                .mix_key(&[0; 32]) // ee
+                .mix_key(&[0; 32]) // se
+                .mix_psk(&psk)
+                .encrypt(&[], &mut msg.auth_tag);
+            let mut pkt = PacketMut::from(msg.as_bytes());
+            MACSender::new(&me.public).write_macs(pkt.as_mut());
+            assert!(!finish(&pkt), "{}", hex::encode(point));
+        }
+        let (_, response, _) =
+            ReceivedHandshake::new(as_init(&initiation), &peer, &MACReceiver::new(&peer.public))
+                .unwrap()
+                .respond(
+                    SessionId::from(2),
+                    &psk,
+                    &MACSender::new(&me.public),
+                    Instant::now(),
+                )
+                .unwrap();
+        assert!(finish(&response), "the real response still completes");
+    }
+
+    /// No initiation is built for a static key of small order.
+    #[test]
+    fn an_initiation_to_a_low_order_static_key_is_not_built() {
+        for point in low_order_points() {
+            for hybrid in [false, true] {
+                let sent = initiate_handshake(
+                    NodePrivateKey::random(),
+                    point.into(),
+                    SessionId::from(1),
+                    TAI64N::now(),
+                    hybrid,
+                );
+                assert!(sent.is_none(), "{}", hex::encode(point));
+            }
+        }
+    }
+
+    /// The helper itself: zero for each low-order point, the plain X25519 result otherwise.
+    #[test]
+    fn dh_refuses_exactly_a_zero_result() {
+        let secret = fixed_static(3);
+        for point in low_order_points() {
+            assert_eq!(secret.diffie_hellman(&point.into()).as_bytes(), &[0; 32]);
+            assert!(dh(&secret, &point.into()).is_none());
+        }
+        let public = x25519_dalek::PublicKey::from(&fixed_static(4));
+        assert_eq!(
+            dh(&secret, &public).unwrap().as_bytes(),
+            secret.diffie_hellman(&public).as_bytes()
+        );
+    }
+
     #[test]
     fn test_handshake() {
         handshake_round_trip(false);
@@ -1024,7 +1240,8 @@ pub(crate) mod tests {
             a_session,
             a_init_time,
             hybrid,
-        );
+        )
+        .unwrap();
         assert_eq!(init_pkt.as_ref().len(), if hybrid { 1348 } else { 148 });
         let handshake_mac = a_mac_send.write_macs(init_pkt.as_mut());
 
@@ -1053,8 +1270,9 @@ pub(crate) mod tests {
         assert_eq!(a_state.chaining_key, b_handshake.handshake.chaining_key);
         assert_eq!(a_state.hash, b_handshake.handshake.hash);
         let b_session = SessionId::random(); // B wants to receive at this ID
-        let (mut b_session, response_pkt) =
-            b_handshake.respond(b_session, &psk, &b_mac_send, Instant::now());
+        let (mut b_session, response_pkt, _) = b_handshake
+            .respond(b_session, &psk, &b_mac_send, Instant::now())
+            .unwrap();
 
         // Peer A receives response
         assert_eq!(response_pkt.as_ref().len(), if hybrid { 1196 } else { 92 });
@@ -1073,12 +1291,12 @@ pub(crate) mod tests {
 
         // They can now communicate
         let mut packets = vec![PacketMut::from("xyzzy".as_bytes())];
-        a_session.send.encrypt(packets.iter_mut());
+        a_session.send.encrypt(packets.iter_mut(), 0);
         let b_received = b_session.recv.decrypt(packets);
         assert_eq!(b_received, pad16(b"xyzzy"));
 
         let mut packets = vec![PacketMut::from("plover".as_bytes())];
-        b_session.send.encrypt(&mut packets);
+        b_session.send.encrypt(&mut packets, 0);
         let a_received = a_session.recv.decrypt(packets);
         assert_eq!(a_received, pad16(b"plover"));
     }

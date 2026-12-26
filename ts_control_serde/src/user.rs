@@ -12,27 +12,30 @@ pub type UserId = i64;
 
 /// Represents a [`User`] from a specific identity provider (IdP), not associated with any
 /// particular Tailnet.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde_with::apply(
+    LoginId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    UserId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct Login<'a> {
     /// The unique integer ID of this login. Unused on the Tailscale node-side, but used by the
     /// control plane.
     #[serde(rename = "ID")]
     pub id: LoginId,
     /// A string representation of the IdP itself, e.g. "google", "github", "okta_foo", etc.
-    #[serde(borrow)]
-    pub provider: &'a str,
+    pub provider: Cow<'a, str>,
     /// An email address or "email-ish" string (e.g. "alice@github") associated with this Tailscale
     /// user, according to the IdP.
-    #[serde(borrow)]
     pub login_name: Cow<'a, str>,
     /// If populated, the display name of this Tailscale user, according to the IdP. Can be
     /// overridden by a value in the [`User::display_name`] field.
-    #[serde(borrow, default)]
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user, according to the
     /// IdP. Can be overridden by a value in the [`User::profile_pic_url`] field.
-    #[serde(rename = "ProfilePicURL", borrow, default)]
+    #[serde(rename = "ProfilePicURL")]
     pub profile_pic_url: Option<Cow<'a, str>>,
 }
 
@@ -43,44 +46,53 @@ pub struct Login<'a> {
 ///
 /// Some fields are inherited from the [`Login`]s and can be overridden, such as
 /// [`User::display_name`] and [`User::profile_pic_url`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde_with::apply(
+    LoginId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    UserId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct User<'a> {
     /// The unique integer ID of this Tailscale user.
     #[serde(rename = "ID")]
     pub id: UserId,
     /// If populated, the display name of this Tailscale user. Overrides the value in any IdP-
     /// provided [`Login::display_name`] field.
-    #[serde(borrow, default)]
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user. Overrides the
     /// IdP-provided value in any [`Login::profile_pic_url`] field.
-    #[serde(rename = "ProfilePicURL", borrow, default)]
+    #[serde(rename = "ProfilePicURL")]
     pub profile_pic_url: Option<Cow<'a, str>>,
     /// The date and time that this Tailscale user was created, in the UTC timezone.
-    #[serde(default)]
+    #[serde(deserialize_with = "crate::hwattest::go_time::deserialize")]
     pub created: Option<DateTime<Utc>>,
 }
 
 /// Display-friendly data for a [`User`]. Includes the [`Login::login_name`] for display purposes.
 /// but *not* the [`Login::provider`]. Also includes derived data from one of the [`Login`]s
 /// associated with a [`User`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde_with::apply(
+    LoginId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    UserId => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct UserProfile<'a> {
     /// The unique integer ID of this Tailscale user this [`UserProfile`] is associated with.
     #[serde(rename = "ID")]
     pub id: UserId,
     /// An email address or "email-ish" string (e.g. "alice@github") associated with this Tailscale
     /// user's [`UserProfile`], according to the IdP. For display purposes only.
-    #[serde(borrow, default)]
     pub login_name: Cow<'a, str>,
     /// If populated, the display name of this Tailscale user (e.g. "Alice Smith"), according to
     /// the IdP.
-    #[serde(borrow, default)]
     pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user.
-    #[serde(rename = "ProfilePicURL", borrow, default)]
+    #[serde(rename = "ProfilePicURL")]
     pub profile_pic_url: Option<Cow<'a, str>>,
     /// A subset of the groups that contain this user and that the coordination server was
     /// configured to report to this node: either SCIM groups (e.g. `engineering@example.com`) or
@@ -96,7 +108,7 @@ pub struct UserProfile<'a> {
     /// so it decodes to an **empty** list, never a missing profile. `null` (what a non-Go control
     /// plane emits for an empty slice) lands the same way, per the crate-wide `null_to_default`
     /// convention for bare `Vec` fields.
-    #[serde(borrow, default, deserialize_with = "crate::util::null_to_default")]
+    #[serde(borrow, deserialize_with = "crate::util::texts")]
     pub groups: Vec<Cow<'a, str>>,
 }
 

@@ -183,6 +183,9 @@ pub enum TlsValidationConfig {
         /// The SHA-256 digest (32 bytes) of the expected self-signed cert's DER.
         sha256: [u8; 32],
     },
+    /// A `sha256-raw:` pin could not be decoded and must fail closed rather than
+    /// falling back to public-PKI validation.
+    InvalidPin,
     /// The certificate has the given common name.
     CommonName {
         /// The common name the certificate should have.
@@ -198,7 +201,8 @@ impl TlsValidationConfig {
 
     /// Convert a string to a validation config.
     ///
-    /// `hostname` is used as a fallback if `s` is empty or invalid.
+    /// `hostname` is used when `s` is empty. A `sha256-raw:` prefix with an unreadable hex
+    /// digest produces [`TlsValidationConfig::InvalidPin`] so dialing fails closed.
     pub fn from_str(s: &str, hostname: &str) -> TlsValidationConfig {
         match s {
             "" => TlsValidationConfig::CommonName {
@@ -206,16 +210,13 @@ impl TlsValidationConfig {
             },
             x if x.starts_with(Self::TLS_SELFSIGNED_PREFIX) => {
                 let mut buf = [0u8; 32];
-                let bs = x.strip_prefix(Self::TLS_SELFSIGNED_PREFIX).unwrap().trim();
+                let bs = x.strip_prefix(Self::TLS_SELFSIGNED_PREFIX).unwrap();
 
                 match hex::decode_to_slice(bs, &mut buf) {
                     Ok(()) => TlsValidationConfig::SelfSigned { sha256: buf },
                     Err(e) => {
-                        tracing::error!(error = %e, "invalid tls selfsigned cert, falling back to hostname");
-
-                        TlsValidationConfig::CommonName {
-                            common_name: hostname.to_owned(),
-                        }
+                        tracing::error!(error = %e, "invalid sha256-raw DERP pin; refusing server");
+                        TlsValidationConfig::InvalidPin
                     }
                 }
             }
@@ -223,5 +224,33 @@ impl TlsValidationConfig {
                 common_name: x.to_owned(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_sha256_raw_pin_does_not_fall_back_to_common_name() {
+        for bad in [
+            "sha256-raw:zz",
+            "sha256-raw:",
+            "sha256-raw:deadbeef",
+            "sha256-raw: 0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let cfg = TlsValidationConfig::from_str(bad, "derp.example");
+            assert_eq!(
+                cfg,
+                TlsValidationConfig::InvalidPin,
+                "malformed pin {bad:?} must fail closed"
+            );
+        }
+
+        let valid = format!("sha256-raw:{}", "ab".repeat(32));
+        assert_eq!(
+            TlsValidationConfig::from_str(&valid, "derp.example"),
+            TlsValidationConfig::SelfSigned { sha256: [0xab; 32] }
+        );
     }
 }

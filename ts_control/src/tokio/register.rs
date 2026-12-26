@@ -212,7 +212,7 @@ fn classify_login(resp: &RegisterResponse) -> Result<LoginAnswer, RegistrationEr
     if !resp.error.is_empty() {
         return Err(RegistrationError::Rejected(resp.error.to_string()));
     }
-    if resp.node_key_signature.is_some_and(|sig| !sig.is_empty()) {
+    if !resp.node_key_signature.is_empty() {
         return Ok(LoginAnswer::Demand);
     }
     if resp.node_key_expired {
@@ -242,27 +242,27 @@ pub(super) fn register_hostinfo<'a>(
         hostname: carried
             .current_hostname(config)
             .map(std::borrow::Cow::Borrowed),
-        app: client_name,
-        ipn_version: &host.ipn_version,
-        os: &host.os,
-        os_version: &host.os_version,
-        go_arch: &host.go_arch,
-        go_version: &host.go_version,
-        machine: &host.machine,
-        distro: &host.distro,
-        distro_version: &host.distro_version,
-        distro_code_name: &host.distro_code_name,
+        app: client_name.into(),
+        ipn_version: host.ipn_version.as_str().into(),
+        os: host.os.as_str().into(),
+        os_version: host.os_version.as_str().into(),
+        go_arch: host.go_arch.as_str().into(),
+        go_version: host.go_version.as_str().into(),
+        machine: host.machine.as_str().into(),
+        distro: host.distro.as_str().into(),
+        distro_version: host.distro_version.as_str().into(),
+        distro_code_name: host.distro_code_name.as_str().into(),
         container: host.container,
         env: host.env,
-        cloud: &host.cloud,
-        package: crate::hostinfo::PACKAGE_TSNET,
+        cloud: host.cloud.as_str().into(),
+        package: crate::hostinfo::PACKAGE_TSNET.into(),
         userspace: Some(true),
         routable_ips: {
             let routes = carried.current_routes(config);
             (!routes.is_empty()).then_some(routes)
         },
         request_tags: {
-            let tags: Vec<&str> = config.tags.iter().map(String::as_str).collect();
+            let tags: Vec<_> = config.tags.iter().map(Into::into).collect();
             (!tags.is_empty()).then_some(tags)
         },
         services: {
@@ -285,10 +285,10 @@ pub(super) fn register_hostinfo<'a>(
         // `/remoteapi/localapi/*` handler, which here is an installed LocalAPI.
         remote_config: config.advertises_remote_config(),
         // Advertise-side VIP services hash (empty when no services are advertised).
-        services_hash,
+        services_hash: services_hash.into(),
         // The host keys of the SSH servers now running (Go `ipn/ipnlocal/local.go:7087-7100`).
         ssh_host_keys: (!ssh_host_keys.is_empty())
-            .then(|| ssh_host_keys.iter().map(String::as_str).collect()),
+            .then(|| ssh_host_keys.iter().map(Into::into).collect()),
         // The node's current NetInfo, as every map request carries it (Go `hostInfoLocked`,
         // `control/controlclient/direct.go:577-580`, sent by `doLogin` at `:651`). Control keeps
         // the home DERP region and NAT facts from the first contact, and a re-register on a
@@ -763,7 +763,7 @@ mod tests {
     }
 
     /// Go's register responses, with and without a signature to re-sign, parse. The field holds
-    /// Go's base64 text, and nothing for Go's `null`. How a response with a signature is classified
+    /// the bytes of Go's base64 text, and none for Go's `null`. How a response with a signature is classified
     /// is left out on purpose: Go answers it with a re-sign (`mustRegen`, `direct.go:860-861`),
     /// which nothing here does yet, so a test would only pin the gap.
     #[test]
@@ -773,8 +773,14 @@ mod tests {
             let body = go.text(field);
             let wire: serde_json::Value = serde_json::from_str(body).unwrap();
             let resp: RegisterResponse = serde_json::from_str(body).expect(field);
+            // A node's `KeySignature` is the same bytes, and is written as Go writes them.
+            let node = ts_control_serde::Node {
+                key_signature: resp.node_key_signature,
+                ..Default::default()
+            };
+            let node = serde_json::to_value(&node).unwrap();
             assert_eq!(
-                resp.node_key_signature,
+                node.get("KeySignature").and_then(|sig| sig.as_str()),
                 wire["NodeKeySignature"].as_str(),
                 "{field}"
             );

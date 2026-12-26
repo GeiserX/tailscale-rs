@@ -1,6 +1,9 @@
 //! The UDP socket engine: one socket carrying disco + WireGuard, demuxed by magic prefix.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::{
+    hash::Hash,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -18,7 +21,7 @@ use tokio::{
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPrivateKey, DiscoPublicKey, NodePublicKey};
 use ts_packet::PacketMut;
-use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
+use ts_transport::{BatchRecvIter, BatchSendIter, Path, UnderlayTransport};
 
 use crate::{
     connected::ConnectedSockets,
@@ -43,10 +46,25 @@ pub struct ReceivedData {
     /// The disco key of the sender (the magicsock identity; the route layer maps this to a
     /// node/peer id).
     pub from_disco: DiscoPublicKey,
-    /// The source address the datagram arrived from.
+    /// The source address the datagram arrived from. For a peer relay it is the relay's address.
     pub from_addr: SocketAddr,
+    /// The virtual network identifier, if the datagram came through a peer relay.
+    pub relay_vni: Option<u32>,
     /// The WireGuard datagram payload.
     pub data: PacketMut,
+}
+
+impl ReceivedData {
+    /// The way the datagram came. The peer was looked up by it, and nothing authenticated it yet.
+    pub fn path(&self) -> Path {
+        match self.relay_vni {
+            None => Path::Direct(self.from_addr),
+            Some(vni) => Path::PeerRelay {
+                relay: self.from_addr,
+                vni,
+            },
+        }
+    }
 }
 
 struct ReceiveState {
@@ -1463,8 +1481,14 @@ impl MagicSock {
     ///   `is_unique_local()`), link-local (`fe80::/10`, `is_unicast_link_local()`) and multicast.
     ///   These mirror the IPv4 rejections (a peer must not steer host-sourced probes at loopback,
     ///   private/ULA or link-local surfaces); only routable global unicast is probed.
+    ///
+    /// An IPv4-mapped IPv6 address (`::ffff:0:0/96`) has to pass both: the IPv6 gate
+    /// ([`target_ip`](Self::target_ip)), and then the rules for the IPv4 address in it.
     fn is_pingable_candidate(&self, addr: &SocketAddr) -> bool {
-        match addr.ip() {
+        let Some(ip) = self.target_ip(addr) else {
+            return false;
+        };
+        match ip {
             IpAddr::V4(ip) => {
                 !(ip.is_unspecified()
                     || ip.is_loopback()
@@ -1474,19 +1498,13 @@ impl MagicSock {
                     || ip.is_private())
             }
             IpAddr::V6(ip) => {
-                // IPv6 candidates are gated off by default (IPv4-only deployment). When the gate
-                // is off, preserve the exact historical behavior: every IPv6 candidate is
-                // rejected. The same when the socket cannot send to one, whatever the gate says.
-                if !self.enable_ipv6 || !self.sends_ipv6() {
-                    return false;
-                }
-                // Gate on: accept only a routable global unicast address. `is_unique_local`
+                // Accept only a routable global unicast address. `is_unique_local`
                 // (`fc00::/7`) and `is_unicast_link_local` (`fe80::/10`) are stable; `is_global`
                 // is not, so the global-unicast predicate is composed from stable rejections.
                 // Consequently this is intentionally permissive: it also admits documentation
-                // (`2001:db8::/32`), IPv4-mapped (`::ffff:0:0/96`), and Teredo/6to4 ranges that a
-                // stable `is_global` would reject. These are unlikely on a real interface and at
-                // worst yield a dead candidate that falls back to DERP — never a leak or panic.
+                // (`2001:db8::/32`) and Teredo/6to4 ranges that a stable `is_global` would reject.
+                // These are unlikely on a real interface and at worst yield a dead candidate that
+                // falls back to DERP.
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_multicast()
@@ -1494,6 +1512,18 @@ impl MagicSock {
                     || ip.is_unicast_link_local())
             }
         }
+    }
+
+    /// The address that a datagram to `addr` goes to, for the filters above and below: an IPv4-mapped
+    /// IPv6 address is the IPv4 address in it. `None` if this socket sends nothing to `addr`.
+    ///
+    /// That is so for every address in IPv6 form when IPv6 is gated off (the default, an IPv4-only
+    /// deployment) or when the socket is IPv4-only, whatever the gate says. It includes the mapped form
+    /// of a public IPv4 address: an IPv4 socket cannot send to that form, and only a dual-stack socket
+    /// sees sources in it. The IPv4 form of the same address needs no gate.
+    fn target_ip(&self, addr: &SocketAddr) -> Option<IpAddr> {
+        let sends = addr.is_ipv4() || (self.enable_ipv6 && self.sends_ipv6());
+        sends.then(|| addr.ip().to_canonical())
     }
 
     /// Whether a pong-observed reflexive address may be advertised: a global address by
@@ -1531,14 +1561,18 @@ impl MagicSock {
     ///   cannot carry (why Go's `handleCallMeMaybe` skips it).
     ///
     /// IPv6 is gated exactly as in `is_pingable_candidate` (the `enable_ipv6` gate and a socket
-    /// that can send IPv6); past the gate a unique-local address is accepted like RFC 1918.
+    /// that can send IPv6); past the gate a unique-local address is accepted like RFC 1918. An
+    /// IPv4-mapped address is judged as there, by the gate and then by the IPv4 rules here.
     ///
     /// Learning a candidate only makes it a ping target: it becomes the path data is sent on only
     /// after a pong answers one of *our* pings to it (see [`PeerPaths::note_pong`]). The number a
     /// peer can add is bounded by `MAX_INBOUND_CALLMEMAYBE_ENDPOINTS` per message and
     /// `MAX_LEARNED_CANDIDATES_PER_PEER` in total.
     fn is_learnable_candidate(&self, addr: &SocketAddr) -> bool {
-        match addr.ip() {
+        let Some(ip) = self.target_ip(addr) else {
+            return false;
+        };
+        match ip {
             IpAddr::V4(ip) => {
                 !(ip.is_unspecified()
                     || ip.is_loopback()
@@ -1547,9 +1581,6 @@ impl MagicSock {
                     || ip.is_broadcast())
             }
             IpAddr::V6(ip) => {
-                if !self.enable_ipv6 || !self.sends_ipv6() {
-                    return false;
-                }
                 !(ip.is_unspecified()
                     || ip.is_loopback()
                     || ip.is_multicast()
@@ -3213,6 +3244,67 @@ impl MagicSock {
         self.send_via_relay(peer, addr, vni, data).await
     }
 
+    /// Send one WireGuard datagram back on the UDP path that another one came on.
+    ///
+    /// This is for a cookie reply, which must reach the sender at the address that it claims, so the
+    /// peer's best path does not count. Nothing about the peer's paths changes, whatever the send
+    /// does. Fails with [`Error::NoPath`] if the path is gone: this node knows no peer there any more,
+    /// or the path is not a UDP one.
+    ///
+    /// Go hands the reply of an unknown source to that source (`case *lazyEndpoint` in `Conn.Send`,
+    /// `wgengine/magicsock/magicsock.go`), and so also the reply to an initiation through a peer relay,
+    /// from a known source or not (`receiveIP`). For a direct source that it knows, and for DERP, it
+    /// uses the peer's best path.
+    pub async fn send_on_path(&self, path: Path, data: &[u8]) -> Result<(), Error> {
+        let mut sock = self.sock.subscribe();
+        tokio::select! {
+            biased;
+            // As in `send_wireguard_untrusted`: with no socket, drop it.
+            _ = sock.wait_for(Option::is_none) => Ok(()),
+            r = self.send_to_source(path, data) => r,
+        }
+    }
+
+    async fn send_to_source(&self, path: Path, data: &[u8]) -> Result<(), Error> {
+        let m = crate::metrics::metrics();
+        let sent = match path {
+            Path::Direct(addr) => {
+                self.peer_for_source(addr).ok_or(Error::NoPath)?;
+                let sent = self.send_udp(data, addr).await;
+                if matches!(sent, Ok(true)) {
+                    crate::metrics::record_udp_batch(m.send_udp, m.send_udp_bytes, &[data]);
+                }
+                sent
+            }
+            Path::PeerRelay { relay, vni } => {
+                lock(&self.relay_paths)
+                    .peer_for_addr(relay, vni, Instant::now())
+                    .ok_or(Error::NoPath)?;
+                if !self.relay_reply_target_allowed(&relay) {
+                    return Err(Error::NoPath);
+                }
+                let wire = disco::geneve_encap_wireguard(vni, data);
+                let sent = self.send_relay_datagram(&wire, relay).await;
+                if matches!(sent, Ok(true)) {
+                    m.send_peer_relay.inc();
+                    m.send_peer_relay_bytes.add(data.len() as i64);
+                }
+                sent
+            }
+            Path::Authenticated(_) => return Err(Error::NoPath),
+        };
+        // A refusal in TCP-443-only mode is not an error, as for every other UDP send.
+        sent.map(drop).inspect_err(|_| m.send_udp_error.inc())
+    }
+
+    /// The peer that owns a UDP source address. The IPv4 form of an IPv4-mapped address is looked up
+    /// first: it is the key that the netmap and the attribution by authenticated data use.
+    fn peer_for_source(&self, from: SocketAddr) -> Option<DiscoPublicKey> {
+        let a2d = lock(&self.addr_to_disco);
+        let canonical = SocketAddr::new(from.ip().to_canonical(), from.port());
+        a2d.get(&canonical).or_else(|| a2d.get(&from)).copied()
+    }
+
     /// Send one WireGuard datagram to `peer` through the peer relay at `addr` on `vni`, trusted or
     /// not.
     async fn send_via_relay(
@@ -3524,6 +3616,7 @@ impl MagicSock {
                     return Ok(Some(ReceivedData {
                         from_disco,
                         from_addr: from,
+                        relay_vni: Some(vni),
                         data: {
                             buf.truncate_front(offset);
                             buf
@@ -3535,15 +3628,7 @@ impl MagicSock {
 
         if !disco::looks_like_disco(datagram) {
             // WireGuard data: attribute it to the peer that owns this source address.
-            // The IPv4 form an IPv4-mapped source carries is looked up first: it is the key the
-            // netmap and authenticated-data attribution use.
-            let from_disco = {
-                let a2d = self.addr_to_disco.lock().unwrap();
-                let canonical = SocketAddr::new(from.ip().to_canonical(), from.port());
-                a2d.get(&canonical).or_else(|| a2d.get(&from)).copied()
-            };
-
-            let Some(from_disco) = from_disco else {
+            let Some(from_disco) = self.peer_for_source(from) else {
                 self.hand_off_unattributed(from, buf);
                 return Ok(None);
             };
@@ -3560,6 +3645,7 @@ impl MagicSock {
             return Ok(Some(ReceivedData {
                 from_disco,
                 from_addr: from,
+                relay_vni: None,
                 data: buf,
             }));
         }
@@ -4624,7 +4710,9 @@ impl MagicSock {
     /// [`relayManager.handshakeServerEndpoint`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/relaymanager.go
     fn relay_addr_allowed(&self, addr: &SocketAddr) -> bool {
         #[cfg(test)]
-        if self.allow_loopback_relay.load(Ordering::Relaxed) && addr.ip().is_loopback() {
+        if self.allow_loopback_relay.load(Ordering::Relaxed)
+            && addr.ip().to_canonical().is_loopback()
+        {
             return true;
         }
         self.is_pingable_candidate(addr)
@@ -4647,7 +4735,10 @@ impl MagicSock {
     /// ping at it. That is the scanner the anti-leak rules exist to prevent, so the same class filter
     /// runs here.
     ///
-    /// It is scoped to those two branches and no further. A relayed `Pong` replies to nothing: it
+    /// A cookie reply that goes back to the source of a relayed WireGuard message
+    /// ([`send_on_path`](Self::send_on_path)) passes the same filter.
+    ///
+    /// It is scoped to those branches and no further. A relayed `Pong` replies to nothing: it
     /// only records the source in the `(addr, VNI) → peer` map that attributes *inbound* relayed
     /// WireGuard, and only after `note_pong` matched a transaction id from a ping this node itself
     /// sent to an already-sanitized address. Nothing this node emits is aimed at a pong's source —
@@ -4672,7 +4763,7 @@ impl MagicSock {
         if self.relay_addr_allowed(from) {
             return true;
         }
-        tracing::debug!(%from, "dropping peer-relay disco that would reply to a forbidden source");
+        tracing::debug!(%from, "dropping a peer-relay message whose reply would go to a forbidden source");
         false
     }
 
@@ -5442,6 +5533,47 @@ impl DirectTransport {
     pub fn sock(&self) -> &Arc<MagicSock> {
         &self.inner
     }
+
+    /// One batch of received packets, grouped by `key`. Packets with the same key stay in order.
+    async fn recv_grouped<K: Eq + Hash>(
+        &self,
+        key: impl Fn(&ReceivedData) -> K,
+    ) -> Vec<Result<(K, ReceivedPackets), Error>> {
+        let mut inbox = self.inbox.lock().await;
+        let Some(first) = inbox.recv().await else {
+            return Vec::new();
+        };
+        if !self.receive_batching {
+            return first
+                .into_iter()
+                .map(|data| Ok((key(&data), ReceivedPackets::One([data.data].into_iter()))))
+                .collect::<Vec<_>>();
+        }
+        let mut groups = HashMap::new();
+        for data in first {
+            groups
+                .entry(key(&data))
+                .or_insert_with(Vec::new)
+                .push(data.data);
+        }
+        if !self.kernel_receive_batching {
+            for _ in 1..64 {
+                let Ok(batch) = inbox.try_recv() else {
+                    break;
+                };
+                for data in batch {
+                    groups
+                        .entry(key(&data))
+                        .or_insert_with(Vec::new)
+                        .push(data.data);
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(key, packets)| Ok((key, ReceivedPackets::Many(packets.into_iter()))))
+            .collect::<Vec<_>>()
+    }
 }
 
 impl Drop for DirectTransport {
@@ -5492,45 +5624,14 @@ impl UnderlayTransport for DirectTransport {
     }
 
     async fn recv(&self) -> impl BatchRecvIter<Self::PeerKey, Error = Self::Error> {
-        let mut inbox = self.inbox.lock().await;
-        let Some(first) = inbox.recv().await else {
-            return Vec::new();
-        };
-        if !self.receive_batching {
-            return first
-                .into_iter()
-                .map(|data| {
-                    Ok((
-                        data.from_disco,
-                        ReceivedPackets::One([data.data].into_iter()),
-                    ))
-                })
-                .collect::<Vec<_>>();
-        }
-        let mut groups = HashMap::new();
-        for data in first {
-            groups
-                .entry(data.from_disco)
-                .or_insert_with(Vec::new)
-                .push(data.data);
-        }
-        if !self.kernel_receive_batching {
-            for _ in 1..64 {
-                let Ok(batch) = inbox.try_recv() else {
-                    break;
-                };
-                for data in batch {
-                    groups
-                        .entry(data.from_disco)
-                        .or_insert_with(Vec::new)
-                        .push(data.data);
-                }
-            }
-        }
-        groups
-            .into_iter()
-            .map(|(peer, packets)| Ok((peer, ReceivedPackets::Many(packets.into_iter()))))
-            .collect::<Vec<_>>()
+        self.recv_grouped(|data| data.from_disco).await
+    }
+
+    async fn recv_with_path(
+        &self,
+    ) -> impl BatchRecvIter<(Self::PeerKey, Option<Path>), Error = Self::Error> {
+        self.recv_grouped(|data| (data.from_disco, Some(data.path())))
+            .await
     }
 }
 
@@ -5758,6 +5859,7 @@ mod tests {
             tx.send(crate::receive_batch::Received::One(ReceivedData {
                 from_disco: if n % 2 == 0 { key } else { other },
                 from_addr: localhost(),
+                relay_vni: None,
                 data: PacketMut::from(&[n][..]),
             }))
             .unwrap();
@@ -5792,6 +5894,57 @@ mod tests {
         );
     }
 
+    /// A receive with the paths gives the source address of direct data, and the relay and its VNI of
+    /// relayed data. Packets of one peer that came different ways stay apart, and each way in order.
+    #[tokio::test]
+    async fn received_data_carries_its_path() {
+        use ts_transport::{BatchRecvIter, UnderlayTransport};
+
+        let sock = Arc::new(plain_sock().await);
+        let peer = DiscoPrivateKey::random().public_key();
+        let direct: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let relay: SocketAddr = "192.0.2.2:7777".parse().unwrap();
+        lock(&sock.addr_to_disco).insert(direct, peer);
+        sock.confirm_relay_path_for_test(peer, relay, 3);
+        for receive_batching in [false, true] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for n in 0..6u8 {
+                let (wire, from) = if n % 2 == 0 {
+                    (vec![n], direct)
+                } else {
+                    (disco::geneve_encap_wireguard(3, &[n]).to_vec(), relay)
+                };
+                let data = sock.demux_datagram((PacketMut::from(wire), from)).await;
+                let data = data.unwrap().expect("data of a known peer");
+                tx.send(crate::receive_batch::Received::One(data)).unwrap();
+            }
+            let transport = DirectTransport {
+                inner: sock.clone(),
+                receive_batching,
+                kernel_receive_batching: false,
+                inbox: tokio::sync::Mutex::new(rx),
+                _pump: tokio::spawn(std::future::pending()),
+            };
+            let mut got = HashMap::<_, Vec<u8>>::new();
+            let mut groups = 0;
+            while got.values().map(Vec::len).sum::<usize>() < 6 {
+                for group in transport.recv_with_path().await.batch_iter() {
+                    let (from, packets) = group.unwrap();
+                    let packets = packets.into_iter().map(|packet| packet[0]);
+                    got.entry(from).or_default().extend(packets);
+                    groups += 1;
+                }
+            }
+            let relayed = Path::PeerRelay { relay, vni: 3 };
+            let want = HashMap::from([
+                ((peer, Some(Path::Direct(direct))), vec![0, 2, 4]),
+                ((peer, Some(relayed)), vec![1, 3, 5]),
+            ]);
+            assert_eq!(got, want);
+            assert_eq!(groups, if receive_batching { 2 } else { 6 });
+        }
+    }
+
     fn host_unreachable() -> Error {
         Error::Io(std::io::ErrorKind::HostUnreachable.into())
     }
@@ -5800,6 +5953,7 @@ mod tests {
         crate::receive_batch::Received::One(ReceivedData {
             from_disco: DiscoPrivateKey::random().public_key(),
             from_addr: localhost(),
+            relay_vni: None,
             data: PacketMut::from(payload),
         })
     }
@@ -6659,6 +6813,60 @@ mod tests {
         // IPv4 behavior is identical whether the gate is on or off.
         assert!(sock.is_pingable_candidate(&"203.0.113.7:41641".parse().unwrap()));
         assert!(!sock.is_pingable_candidate(&"10.0.0.5:41641".parse().unwrap()));
+    }
+
+    /// An IPv4-mapped IPv6 address has to pass the rules of the IPv4 address in it: a datagram to it
+    /// goes to that IPv4 host. The mapped form itself needs what every IPv6 address needs, the gate and
+    /// a dual-stack socket, because no other socket can send to it.
+    #[tokio::test]
+    async fn an_ipv4_mapped_address_is_judged_as_its_ipv4_address() {
+        type Filter = fn(&MagicSock, &SocketAddr) -> bool;
+        let filters: [(&str, Filter); 3] = [
+            ("pingable", MagicSock::is_pingable_candidate),
+            ("relay", MagicSock::relay_addr_allowed),
+            ("learnable", MagicSock::is_learnable_candidate),
+        ];
+        let addr = |ip: &str| -> SocketAddr { format!("[::ffff:{ip}]:41641").parse().unwrap() };
+        let sock = sock_with_ipv6(true).await;
+        assert!(sock.sends_ipv6());
+        let mut wrong = Vec::new();
+        for (name, allowed) in filters {
+            for ip in [
+                "0.0.0.0",
+                "127.0.0.1",
+                "127.5.6.7",
+                "169.254.1.1",
+                "169.254.169.254",
+                "224.0.0.1",
+                "255.255.255.255",
+            ] {
+                if allowed(&sock, &addr(ip)) {
+                    wrong.push((name, ip));
+                }
+            }
+            // A peer on the same network is reached directly, but no relay is there.
+            for ip in ["10.0.0.1", "172.16.3.4", "192.168.1.1"] {
+                if allowed(&sock, &addr(ip)) != (name == "learnable") {
+                    wrong.push((name, ip));
+                }
+            }
+            if !allowed(&sock, &addr("203.0.113.7")) {
+                wrong.push((name, "203.0.113.7"));
+            }
+        }
+        assert_eq!(wrong, []);
+
+        for sock in [
+            sock_with_ipv6(false).await,
+            plain_sock().await.with_enable_ipv6(true),
+        ] {
+            for (name, allowed) in filters {
+                let public = addr("203.0.113.7");
+                assert!(!allowed(&sock, &public), "{name}: the mapped form");
+                let plain = "203.0.113.7:41641".parse().unwrap();
+                assert!(allowed(&sock, &plain), "{name}: the IPv4 form");
+            }
+        }
     }
 
     /// `enable_ipv6` alone does not make an IPv6 candidate pingable: the socket has to be able to
@@ -12115,6 +12323,139 @@ mod tests {
         assert_eq!(a.untrusted_addr(&peer), None);
         a.send_wireguard_untrusted(&peer, &[b"n"]).await.unwrap();
         assert!(sends.try_recv().is_err(), "nothing after a rebind");
+    }
+
+    /// A reply on a UDP path goes to the address in the path, framed for the relay if it is one, and
+    /// not to the best path. That one stays as it is, also when the send fails. A path that is gone, a
+    /// VNI that is not the peer's and a path that is not UDP get nothing.
+    #[tokio::test]
+    async fn a_reply_goes_to_the_path_and_not_to_the_best_one() {
+        let our_disco = DiscoPrivateKey::random();
+        let (a, mut sends) = relay_client(&our_disco).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let bind = || tokio::net::UdpSocket::bind(localhost());
+        let (best, other, relay) = (
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+            bind().await.unwrap(),
+        );
+        let addr = |s: &tokio::net::UdpSocket| s.local_addr().unwrap();
+        a.confirm_relay_path_for_test(peer, addr(&relay), 7);
+        a.confirm_direct_path_for_test(peer, addr(&best));
+        lock(&a.addr_to_disco).insert(addr(&other), peer);
+        let recv = async |s: &tokio::net::UdpSocket| {
+            let mut buf = [0u8; 64];
+            let got = tokio::time::timeout(Duration::from_secs(5), s.recv_from(&mut buf)).await;
+            buf[..got.expect("a datagram").unwrap().0].to_vec()
+        };
+        let silent = async |s: &tokio::net::UdpSocket| {
+            let mut buf = [0u8; 64];
+            let got = tokio::time::timeout(Duration::from_millis(50), s.recv_from(&mut buf)).await;
+            assert!(got.is_err(), "nothing more");
+        };
+        let relayed = |relay, vni| Path::PeerRelay { relay, vni };
+
+        a.send_on_path(Path::Direct(addr(&other)), b"d")
+            .await
+            .unwrap();
+        assert_eq!(recv(&other).await, b"d");
+        a.send_on_path(relayed(addr(&relay), 7), b"r")
+            .await
+            .unwrap();
+        assert_eq!(
+            recv(&relay).await,
+            disco::geneve_encap_wireguard(7, b"r").to_vec()
+        );
+        assert_eq!(sends.try_recv().unwrap().0, addr(&relay));
+
+        let gone = bind().await.unwrap();
+        for path in [
+            Path::Direct(addr(&gone)),
+            Path::Direct(addr(&relay)),
+            relayed(addr(&relay), 8),
+            relayed(addr(&other), 7),
+            Path::Authenticated(ts_transport::UnderlayTransportId(1)),
+        ] {
+            let err = a.send_on_path(path, b"x").await.unwrap_err();
+            assert!(matches!(err, Error::NoPath), "{path:?}: {err:?}");
+        }
+
+        // An error on the best address does not count against it.
+        lock(&a.unreachable).insert(addr(&best));
+        let err = a
+            .send_on_path(Path::Direct(addr(&best)), b"x")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert_eq!(a.best_addr(&peer), Some(addr(&best)));
+        assert_eq!(a.relay_path(&peer), Some((addr(&relay), 7)));
+
+        // With no socket the reply is dropped at once.
+        a.sock.send_replace(None);
+        let sent = a.send_on_path(Path::Direct(addr(&other)), b"x");
+        tokio::time::timeout(Duration::from_secs(2), sent)
+            .await
+            .expect("no wait for a socket")
+            .unwrap();
+        for s in [&best, &other, &relay, &gone] {
+            silent(s).await;
+        }
+    }
+
+    /// A relay may send from an address that this node must not send to, also in its IPv4-mapped form.
+    /// Its data counts, but it gets no reply there.
+    #[tokio::test]
+    async fn no_reply_goes_to_a_forbidden_relay_source() {
+        let sock = sock_with_ipv6(true).await;
+        assert!(sock.sends_ipv6());
+        let mut sends = sock.tap_relay_sends();
+        for relay in [
+            "127.0.0.1:40013",
+            "[::ffff:127.0.0.1]:40013",
+            "169.254.1.1:40013",
+            "[::ffff:169.254.1.1]:40013",
+        ] {
+            let relay = relay.parse().unwrap();
+            let peer = DiscoPrivateKey::random().public_key();
+            sock.confirm_relay_path_for_test(peer, relay, 3);
+            let path = Path::PeerRelay { relay, vni: 3 };
+            let sent = sock.send_on_path(path, b"x").await;
+            assert!(matches!(sent, Err(Error::NoPath)), "{relay}: {sent:?}");
+            assert!(sends.try_recv().is_err(), "{relay}");
+        }
+    }
+
+    /// A cookie reply comes back from the address that the initiation went to. It is accepted from each
+    /// address that this node sends a peer's packets to, trusted or not.
+    #[tokio::test]
+    async fn a_cookie_reply_is_accepted_from_every_address_that_is_sent_to() {
+        let (sock, _sends) = relay_client(&DiscoPrivateKey::random()).await;
+        let peer = DiscoPrivateKey::random().public_key();
+        let direct: SocketAddr = "127.0.0.1:40012".parse().unwrap();
+        let relay: SocketAddr = "127.0.0.1:40013".parse().unwrap();
+        let mut reply = [0u8; 64];
+        reply[0] = 3;
+        let accepted = async |wire: Vec<u8>, from| {
+            let got = sock.demux_datagram((PacketMut::from(wire), from)).await;
+            let got = got.unwrap().expect("the reply is accepted");
+            assert_eq!((got.from_disco, got.data.as_ref()), (peer, &reply[..]));
+        };
+
+        sock.confirm_direct_path_for_test(peer, direct);
+        assert_eq!(sock.best_addr(&peer), Some(direct));
+        accepted(reply.to_vec(), direct).await;
+        sock.lapse_direct_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((direct, None)));
+        accepted(reply.to_vec(), direct).await;
+
+        let framed = disco::geneve_encap_wireguard(3, &reply);
+        sock.confirm_relay_path_for_test(peer, relay, 3);
+        assert_eq!(sock.relay_path(&peer), Some((relay, 3)));
+        accepted(framed.to_vec(), relay).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sock.lapse_relay_trust_for_test(&peer);
+        assert_eq!(sock.untrusted_addr(&peer), Some((relay, Some(3))));
+        accepted(framed.to_vec(), relay).await;
     }
 
     /// With both a direct and a relay path lapsed, only the one trusted last gets the copy: Go has

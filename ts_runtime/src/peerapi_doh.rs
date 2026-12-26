@@ -330,6 +330,7 @@ pub(crate) async fn handle_conn(
     mut stream: crate::peerapi::InsideLock<'_, TcpStream>,
     seed: Vec<u8>,
     header_end: usize,
+    extra_headers: &str,
     dialer: &OverlayDialer,
     judged: impl Fn() -> Option<Arc<DnsView>>,
     view_rx: &watch::Receiver<Arc<DnsView>>,
@@ -345,13 +346,14 @@ pub(crate) async fn handle_conn(
 
     let query = match request {
         DohRequest::TooLarge => {
-            return write_status(&mut stream, "413 Payload Too Large").await;
+            return write_status_with_headers(&mut stream, "413 Payload Too Large", extra_headers)
+                .await;
         }
         DohRequest::BadRequest => {
-            return write_status(&mut stream, "400 Bad Request").await;
+            return write_status_with_headers(&mut stream, "400 Bad Request", extra_headers).await;
         }
         DohRequest::NotFound => {
-            return write_status(&mut stream, "404 Not Found").await;
+            return write_status_with_headers(&mut stream, "404 Not Found", extra_headers).await;
         }
         DohRequest::Query(bytes) => bytes,
     };
@@ -371,7 +373,7 @@ pub(crate) async fn handle_conn(
             %src,
             "peerapi doh: 403, the ACL does not grant this peer internet access through us"
         );
-        return write_status(&mut stream, "403 Forbidden").await;
+        return write_status_with_headers(&mut stream, "403 Forbidden", extra_headers).await;
     }
 
     // Sample the host resolver per request (after headers/body arrive and right before resolving),
@@ -391,7 +393,7 @@ pub(crate) async fn handle_conn(
     {
         tracing::debug!(error = %e, "app connector could not read a DNS answer");
     }
-    write_dns_response(&mut stream, &response).await
+    write_dns_response(&mut stream, &response, extra_headers).await
 }
 
 /// Where Go's `stubResolverForOS` reads the resolver of the host.
@@ -967,9 +969,10 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
 async fn write_dns_response(
     stream: &mut (impl AsyncWrite + Unpin),
     dns_msg: &[u8],
+    extra_headers: &str,
 ) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{extra_headers}Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         dns_msg.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -977,13 +980,16 @@ async fn write_dns_response(
     stream.flush().await
 }
 
-/// Write a bodyless HTTP error response with the given status line (e.g. `"400 Bad Request"`).
-/// Shared with the peerAPI router ([`crate::peerapi`]).
-pub(crate) async fn write_status(
+/// Write a bodyless HTTP error response with the given status line and optional pre-formatted
+/// response headers (each ending in `\r\n`).
+pub(crate) async fn write_status_with_headers(
     stream: &mut (impl AsyncWrite + Unpin),
     status: &str,
+    extra_headers: &str,
 ) -> std::io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let head = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await
 }
@@ -1166,6 +1172,11 @@ mod tests {
                 exit_node_filtered_set: filtered.iter().map(|s| s.to_string()).collect(),
                 ..Default::default()
             },
+            self_node: Some(peer_node(
+                "self-host",
+                "100.64.254.254/32",
+                "fd7a:115c:a1e0::fe/128",
+            )),
             // The accept-dns gate defaults to `false` (Default); set it true so these DoH tests
             // exercise the serving/forwarding path, not the gated-off REFUSED path.
             accept_dns: true,
@@ -2261,6 +2272,7 @@ mod tests {
                     },
                     seed,
                     header_end,
+                    "",
                     &self.server.clone().into(),
                     || judged.clone(),
                     &view_rx,
@@ -2406,6 +2418,34 @@ mod tests {
         assert!(response.ends_with(&[192, 0, 2, 77]));
     }
 
+    async fn loopback_udp() -> tokio::net::UdpSocket {
+        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    /// `udp` with a TCP listener on the same port. A port that is free for UDP can be taken for TCP.
+    /// Then both sockets get another port.
+    async fn udp_and_tcp(
+        mut udp: tokio::net::UdpSocket,
+    ) -> (tokio::net::UdpSocket, tokio::net::TcpListener) {
+        loop {
+            match tokio::net::TcpListener::bind(udp.local_addr().unwrap()).await {
+                Ok(tcp) => return (udp, tcp),
+                // The new socket is open before the old one closes, so its port is another one.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => udp = loopback_udp().await,
+                Err(e) => panic!("cannot listen on loopback: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_for_tcp_is_not_used() {
+        let (udp, held) = udp_and_tcp(loopback_udp().await).await;
+        let taken = held.local_addr().unwrap();
+        let (udp, tcp) = udp_and_tcp(udp).await;
+        assert_ne!(tcp.local_addr().unwrap(), taken);
+        assert_eq!(tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+    }
+
     /// The resolver of this host gets nothing more once the tunnel is withdrawn: neither the retry
     /// over TCP nor a new question. The peer gets SERVFAIL and nothing is learned.
     #[tokio::test]
@@ -2413,9 +2453,8 @@ mod tests {
         let dns = PeerDns::start().await;
         let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
         for withdraw in [false, true] {
-            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (udp, tcp) = udp_and_tcp(loopback_udp().await).await;
             let resolver = udp.local_addr().unwrap();
-            let tcp = tokio::net::TcpListener::bind(resolver).await.unwrap();
             let (retried_tx, mut retried) = tokio::sync::mpsc::unbounded_channel();
             let mut tasks = tokio::task::JoinSet::new();
             let view_tx = dns.view_tx.clone();

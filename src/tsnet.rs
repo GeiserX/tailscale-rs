@@ -5665,21 +5665,22 @@ mod key_commit_tests {
 
         /// SHA-256 of the DER form of the certificate in [`test_acceptor`].
         const TEST_CERT_SHA256: [u8; 32] = [
-            0x5f, 0xab, 0xe2, 0x94, 0xc3, 0xd8, 0x6b, 0xcc, 0x01, 0x76, 0x9a, 0x55, 0xc9, 0xe0,
-            0x81, 0xec, 0x10, 0x6e, 0x26, 0x99, 0xde, 0x23, 0x86, 0xfd, 0x6c, 0xc6, 0x52, 0x02,
-            0xc6, 0x88, 0xe1, 0x11,
+            0xbc, 0x89, 0x84, 0x60, 0x65, 0x2b, 0x29, 0x78, 0x14, 0x9d, 0x95, 0xe4, 0xff, 0x06,
+            0x79, 0xff, 0x39, 0xc6, 0x6b, 0xd6, 0x11, 0xb8, 0x8e, 0x7f, 0x46, 0xd5, 0xb8, 0x51,
+            0x9d, 0x23, 0xcd, 0xb0,
         ];
 
-        // Test-only, self-signed funnel.invalid certificate and PKCS#8 Ed25519 key with an
-        // all-zero seed.
+        // Test-only, self-signed funnel.invalid certificate (with DNS SAN funnel.invalid)
+        // and PKCS#8 Ed25519 key with an all-zero seed.
         fn test_acceptor() -> crate::TlsAcceptor {
             let cert = b"-----BEGIN CERTIFICATE-----
-MIIBDzCBwqADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDDA5mdW5uZWwuaW52YWxp
-ZDAeFw0yNjEyMTIxMjI2MDBaFw0zNjEyMDkxMjI2MDBaMBkxFzAVBgNVBAMMDmZ1
+MIIBJzCB2qADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDDA5mdW5uZWwuaW52YWxp
+ZDAeFw0yNjEyMjUwMjMxMDVaFw0zNjEyMjIwMjMxMDVaMBkxFzAVBgNVBAMMDmZ1
 bm5lbC5pbnZhbGlkMCowBQYDK2VwAyEAO2onvM62pC1io6jQKm8Nc2UyFXcd4kOm
-OsBIoYtZ2imjLzAtMB0GA1UdDgQWBBSMMMl+f9VGDOO5YttM11h57s2KvTAMBgNV
-HRMBAf8EAjAAMAUGAytlcANBAMp6zCpJFN8H5xfmIToOD4R+LqwbbF4ghqYMCLSS
-KDxrmyqjS2QfUAu03dnCd3DyjyEaupwVhbaKgnSU+oIjNAk=
+OsBIoYtZ2imjRzBFMB0GA1UdDgQWBBSMMMl+f9VGDOO5YttM11h57s2KvTAZBgNV
+HREEEjAQgg5mdW5uZWwuaW52YWxpZDAJBgNVHRMEAjAAMAUGAytlcANBADUAyRwZ
+oQfsp+u1Orht+GRFigmn1i3fGBFsjRv7hlwl4U8f9bjt4cxxtywySuHjk90ztQBa
+ptko7czCEvtVqQU=
 -----END CERTIFICATE-----";
             let key = b"-----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA

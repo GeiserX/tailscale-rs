@@ -21,6 +21,9 @@ bytes.workspace = true
 # (and `UnhealthyState` serializes to Go's `health.State` JSON). Already in the graph with `serde`
 # via `ts_control`.
 chrono = { workspace = true, features = ["serde"] }
+# Whether two open files are the same one, for Taildrop. Already in the graph; std has this for Unix
+# only.
+same-file.workspace = true
 # ETag hashing for `health::UnhealthyState`: SHA-256 as Go does (`health/state.go:57-67`). Already
 # in the graph (0.10.9) through other dependencies; pure-Rust, ring-clean.
 sha2.workspace = true

@@ -10,6 +10,9 @@ defmodule Tailscale.StatusNode do
   - `rx_bytes`, `tx_bytes`, `last_handshake` (Unix seconds, or `nil` when there was none) and
     `in_engine`: the WireGuard traffic with a peer. Only `Tailscale.status/1` measures it: these
     fields are `nil` in a netmap and in a notification.
+  - `protocol`: the protocol of the current WireGuard session with a peer: `"wg-v1"`, or
+    `"wg-v1-ts-pqh-v1"` if its handshake was a hybrid post-quantum one. `nil` without a session.
+    `last_protocol` stays after the session ends. Only `Tailscale.status/1` fills them too.
 
   The actual struct is produced on the Rust side.
   """
@@ -26,7 +29,9 @@ defmodule Tailscale.StatusNode do
           rx_bytes: non_neg_integer() | nil,
           tx_bytes: non_neg_integer() | nil,
           last_handshake: integer() | nil,
-          in_engine: boolean() | nil
+          in_engine: boolean() | nil,
+          protocol: String.t() | nil,
+          last_protocol: String.t() | nil
         }
 
   defstruct [
@@ -40,6 +45,8 @@ defmodule Tailscale.StatusNode do
     :tx_bytes,
     :last_handshake,
     :in_engine,
+    :protocol,
+    :last_protocol,
     is_exit_node: false,
     allowed_routes: []
   ]

@@ -14,7 +14,7 @@ use std::{
 
 use tokio::sync::{Mutex, mpsc, oneshot};
 use ts_packet::PacketMut;
-use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
 use crate::{EventResult, InboundResult, OutboundResult, drop_oldest};
@@ -37,6 +37,9 @@ pub type DataplaneToUnderlay = mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>;
 
 /// Queue for packets entering the data plane "up" from an underlay transport.
 pub type DataplaneFromUnderlay = mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>)>;
+
+/// Bounded queue for cookie replies to UDP paths ([`DataPlane::install_cookie_reply_sink`]).
+pub type CookieReplySink = mpsc::Sender<(Path, PacketMut)>;
 
 /// Key binding an in-flight TSMP ping waiter to its authenticated peer, both endpoints, and
 /// token.
@@ -140,6 +143,51 @@ pub type DiscoKeysFromDataplane = mpsc::UnboundedReceiver<LearnedDiscoKey>;
 
 // TODO: wire in overlay/underlay transport traits
 
+/// Packets that an underlay transport received from a peer, and the way they came.
+pub type ReceivedFromPeer = (PeerId, Path, Vec<PacketMut>);
+
+/// The queue for packets that one underlay transport received.
+#[derive(Debug, Clone)]
+pub struct UnderlaySender {
+    tx: mpsc::UnboundedSender<ReceivedFromPeer>,
+    transport: UnderlayTransportId,
+}
+
+impl UnderlaySender {
+    /// Queue packets from `peer`. The transport itself authenticates the peer, as DERP does.
+    pub fn send(
+        &self,
+        (peer, packets): (PeerId, Vec<PacketMut>),
+    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+        self.send_with_path(peer, None, packets)
+    }
+
+    /// Queue packets from `peer` that took `path`. `None` is for a transport that authenticates the
+    /// peer itself ([`Self::send`]).
+    pub fn send_with_path(
+        &self,
+        peer: PeerId,
+        path: Option<Path>,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+        let path = path.unwrap_or(Path::Authenticated(self.transport));
+        self.tx.send((peer, path, packets))
+    }
+
+    /// Whether the data plane has gone away.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// A sender with its receiver, for a test of what sends.
+    #[doc(hidden)]
+    pub fn for_test() -> (Self, mpsc::UnboundedReceiver<ReceivedFromPeer>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let transport = UnderlayTransportId(0);
+        (Self { tx, transport }, rx)
+    }
+}
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
@@ -147,7 +195,7 @@ pub struct DataPlane {
 
     transports_changed: tokio::sync::Notify,
 
-    underlay_down: DataplaneToUnderlay,
+    underlay_down: mpsc::UnboundedSender<ReceivedFromPeer>,
     overlay_up: DataplaneToOverlay,
     bounded_overlay_up: BoundedDataplaneToOverlay,
 
@@ -202,6 +250,9 @@ struct CoreState {
     /// embedder that does not wire a sink is not left delivering TSMP control messages to its
     /// local stack.
     disco_key_sink: Option<DataplaneToDiscoKeySink>,
+
+    /// Where the cookie replies for UDP paths go. `None` drops them.
+    cookie_reply_sink: Option<CookieReplySink>,
 }
 
 /// State that must be held during async polling.
@@ -211,7 +262,7 @@ struct PollState {
     /// Bounded queue for packets entering the data plane from runtime overlay transports.
     from_overlay_bounded: mpsc::Receiver<Vec<PacketMut>>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
-    from_underlay: DataplaneFromUnderlay,
+    from_underlay: mpsc::UnboundedReceiver<ReceivedFromPeer>,
 }
 
 impl DataPlane {
@@ -288,6 +339,7 @@ impl DataPlane {
                 overlay_transports: Default::default(),
                 underlay_transports: Default::default(),
                 disco_key_sink: None,
+                cookie_reply_sink: None,
             }),
 
             poll_state: Mutex::new(PollState {
@@ -301,16 +353,12 @@ impl DataPlane {
     /// Allocate a new underlay transport.
     pub async fn new_underlay_transport(
         &self,
-    ) -> (
-        UnderlayTransportId,
-        DataplaneFromUnderlay,
-        DataplaneToUnderlay,
-    ) {
+    ) -> (UnderlayTransportId, DataplaneFromUnderlay, UnderlaySender) {
         let (tx, rx) = mpsc::unbounded_channel();
         let id = self
             .register_underlay_transport(UnderlayQueue::Unbounded(tx))
             .await;
-        (id, rx, self.underlay_down.clone())
+        (id, rx, self.underlay_sender(id))
     }
 
     /// Allocate a new underlay transport whose queue keeps only the newest `limit` packets while
@@ -322,13 +370,20 @@ impl DataPlane {
     ) -> (
         UnderlayTransportId,
         drop_oldest::Receiver<PeerId, PacketMut>,
-        DataplaneToUnderlay,
+        UnderlaySender,
     ) {
         let (tx, rx) = drop_oldest::channel(limit);
         let id = self
             .register_underlay_transport(UnderlayQueue::DropOldest(tx))
             .await;
-        (id, rx, self.underlay_down.clone())
+        (id, rx, self.underlay_sender(id))
+    }
+
+    fn underlay_sender(&self, transport: UnderlayTransportId) -> UnderlaySender {
+        UnderlaySender {
+            tx: self.underlay_down.clone(),
+            transport,
+        }
     }
 
     async fn register_underlay_transport(&self, queue: UnderlayQueue) -> UnderlayTransportId {
@@ -397,6 +452,15 @@ impl DataPlane {
         self.core_state.lock().await.disco_key_sink = sink;
     }
 
+    /// Install (`Some`) or clear (`None`) the sink for cookie replies to a handshake message that came
+    /// on a [`Path::Direct`] or [`Path::PeerRelay`]. Whoever reads it sends each reply to the address
+    /// in its path and nowhere else.
+    ///
+    /// Replies for a [`Path::Authenticated`] go to that transport and need no sink.
+    pub async fn install_cookie_reply_sink(&self, sink: Option<CookieReplySink>) {
+        self.core_state.lock().await.cookie_reply_sink = sink;
+    }
+
     /// Run the data plane forever, moving packets from the input queues to output queues.
     pub async fn run(&self) -> Infallible {
         loop {
@@ -409,7 +473,7 @@ impl DataPlane {
     pub async fn step(&self) {
         enum SelectResult {
             OverlayDown(Vec<PacketMut>),
-            UnderlayUp(PeerId, Vec<PacketMut>),
+            UnderlayUp((PeerId, Path), Vec<PacketMut>),
             TransportsChanged,
             Event,
         }
@@ -455,10 +519,10 @@ impl DataPlane {
                 }
 
                 underlay_pkts = underlay_up.recv() => {
-                    let (peer_id, underlay_pkts) = underlay_pkts.unwrap();
+                    let (peer_id, path, underlay_pkts) = underlay_pkts.unwrap();
                     tracing::trace!(%peer_id, n_underlay_pkts = underlay_pkts.len());
 
-                    SelectResult::UnderlayUp(peer_id, underlay_pkts)
+                    SelectResult::UnderlayUp((peer_id, path), underlay_pkts)
                 }
 
                 _ = self.transports_changed.notified() => {
@@ -478,6 +542,7 @@ impl DataPlane {
         let mut core = self.core_state.lock().await;
 
         let mut learned_disco_keys = Vec::new();
+        let mut cookie_replies = Vec::new();
 
         let (to_peers, to_local) = match select_result {
             SelectResult::OverlayDown(overlay_down) => {
@@ -486,10 +551,11 @@ impl DataPlane {
 
                 (Some(to_peers), Some(loopback))
             }
-            SelectResult::UnderlayUp(peer_id, underlay_up) => {
+            SelectResult::UnderlayUp(from, underlay_up) => {
                 let InboundResult {
                     to_local,
                     to_peers,
+                    cookie_replies: replies,
                     learned_disco_keys: learned,
                     // Peers' TSMP rejected-connection messages are logged (at `debug!` — the
                     // record is peer-supplied and unmatched, so it must not be able to drive an
@@ -497,9 +563,10 @@ impl DataPlane {
                     // them; nothing in this task has a flow table to match them against, so there
                     // is no second consumer here yet.
                     rejected_flows: _,
-                } = core.sync.process_inbound_from(Some(peer_id), underlay_up);
+                } = core.sync.process_inbound_from(Some(from), underlay_up);
 
                 learned_disco_keys = learned;
+                cookie_replies = replies;
 
                 (Some(to_peers), Some(to_local))
             }
@@ -511,6 +578,7 @@ impl DataPlane {
         };
 
         dispatch(&core, to_peers, to_local, learned_disco_keys).await;
+        send_cookie_replies(&core, cookie_replies).await;
     }
 
     /// Register a waiter for a TSMP pong authenticated from `peer_id` with `pong.src == expected_src`,
@@ -622,6 +690,8 @@ impl DataPlane {
             InboundResult {
                 to_local,
                 to_peers,
+                // A source that nobody knows gets no cookie.
+                cookie_replies: _,
                 learned_disco_keys,
                 rejected_flows: _,
             },
@@ -691,6 +761,26 @@ async fn dispatch(
             if sink.send(learned).is_err() {
                 tracing::debug!("disco key sink closed; dropping TSMP disco-key advertisement");
                 break;
+            }
+        }
+    }
+}
+
+/// Send each cookie reply back on the path of the message that it answers, and on no other.
+async fn send_cookie_replies(core: &CoreState, replies: Vec<(PeerId, Path, PacketMut)>) {
+    for (peer, path, reply) in replies {
+        match (path, &core.cookie_reply_sink) {
+            (Path::Authenticated(transport), _) => {
+                write_to_underlay(core, [((transport, peer), vec![reply])]).await;
+            }
+            (Path::Direct(_) | Path::PeerRelay { .. }, Some(sink)) => {
+                // The packet pump does not wait for the reader. The peer asks again.
+                if sink.try_send((path, reply)).is_err() {
+                    tracing::debug!(%peer, "cookie reply queue full or closed, dropping the reply");
+                }
+            }
+            (Path::Direct(_) | Path::PeerRelay { .. }, None) => {
+                tracing::debug!(%peer, "nothing sends cookie replies over UDP, dropping the reply");
             }
         }
     }
@@ -895,6 +985,7 @@ mod tests {
                         (derp, UnderlayQueue::Unbounded(tx_derp)),
                     ]),
                     disco_key_sink: None,
+                    cookie_reply_sink: None,
                 };
                 let mut receivers = HashMap::from([(direct, rx_direct), (derp, rx_derp)]);
                 drop(receivers.remove(&closed));
@@ -935,6 +1026,109 @@ mod tests {
             assert_eq!(rx.recv().await, Some((peer, vec![packet])));
         }
         assert_eq!(rx.recv().await, None);
+    }
+
+    /// What a transport receives keeps its path. Without one, the transport itself is the path, so two
+    /// DERP regions are two.
+    #[tokio::test]
+    async fn received_packets_keep_their_path() {
+        let dp = DataPlane::new(NodeKeyPair::new());
+        let (first, _rx, first_up) = dp.new_underlay_transport().await;
+        let (second, _rx, second_up) = dp.new_drop_oldest_underlay_transport(32).await;
+        assert_ne!(first, second);
+        let direct = Path::Direct(([192, 0, 2, 1], 41641).into());
+        let peer = PeerId(1);
+        first_up.send((peer, vec![])).unwrap();
+        second_up.send((peer, vec![])).unwrap();
+        second_up
+            .send_with_path(peer, Some(direct), vec![])
+            .unwrap();
+        let received = &mut dp.poll_state.lock().await.from_underlay;
+        for path in [
+            Path::Authenticated(first),
+            Path::Authenticated(second),
+            direct,
+        ] {
+            assert_eq!(received.recv().await, Some((peer, path, vec![])));
+        }
+    }
+
+    /// A cookie reply goes to the transport of the message that it answers, also when the peer's route
+    /// is another one, or to the sink with its UDP path. Without a sink, or with a full one, it is
+    /// dropped.
+    #[tokio::test]
+    async fn a_cookie_reply_leaves_on_its_own_path() {
+        let keys = NodeKeyPair::new();
+        let peer = PeerId(1);
+        let direct = Path::Direct(([192, 0, 2, 1], 41641).into());
+        let relayed = Path::PeerRelay {
+            relay: ([192, 0, 2, 9], 7777).into(),
+            vni: 4,
+        };
+        let dp = DataPlane::new(keys.clone());
+        let (route, mut route_rx, route_up) = dp.new_underlay_transport().await;
+        let (other, mut other_rx, other_up) = dp.new_underlay_transport().await;
+        {
+            let mut core = dp.inner().await;
+            core.ur_out.table.insert(peer, route);
+            core.derp_routes.insert(peer, route);
+        }
+        let flood = crate::tests::flood(ts_tunnel::PeerConfig {
+            key: keys.public,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        });
+        let is_reply = |p: &PacketMut| p.len() == 64 && p[0] == 3;
+
+        // No sink yet: nothing takes the replies for a UDP path.
+        route_up
+            .send_with_path(peer, Some(direct), flood.clone())
+            .unwrap();
+        dp.step().await;
+        assert!(route_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+
+        let (sink, mut sink_rx) = mpsc::channel(flood.len());
+        dp.install_cookie_reply_sink(Some(sink)).await;
+        for path in [direct, relayed] {
+            route_up
+                .send_with_path(peer, Some(path), flood.clone())
+                .unwrap();
+            dp.step().await;
+            let mut n = 0;
+            while let Ok((to, reply)) = sink_rx.try_recv() {
+                assert_eq!(to, path);
+                assert!(is_reply(&reply));
+                n += 1;
+            }
+            assert!(n > 0, "{path:?}");
+            assert!(route_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+        }
+
+        other_up.send((peer, flood.clone())).unwrap();
+        dp.step().await;
+        let mut n = 0;
+        while let Ok((to, replies)) = other_rx.try_recv() {
+            assert_eq!((to, replies.len()), (peer, 1));
+            assert!(is_reply(&replies[0]));
+            n += 1;
+        }
+        assert!(n > 0);
+        assert!(route_rx.try_recv().is_err() && sink_rx.try_recv().is_err());
+
+        // A transport that is gone, and a full sink.
+        let gone = Path::Authenticated(UnderlayTransportId(other.0 + 7));
+        let (sink, mut sink_rx) = mpsc::channel(1);
+        dp.install_cookie_reply_sink(Some(sink)).await;
+        for path in [gone, direct] {
+            route_up
+                .send_with_path(peer, Some(path), flood.clone())
+                .unwrap();
+            dp.step().await;
+        }
+        assert_eq!(sink_rx.try_recv().unwrap().0, direct);
+        assert!(sink_rx.try_recv().is_err());
+        assert!(route_rx.try_recv().is_err() && other_rx.try_recv().is_err());
     }
 
     /// A retried handshake handed back by the direct transport goes over DERP once: not again when
@@ -1023,6 +1217,7 @@ mod tests {
                 overlay_transports: HashMap::from([(a, tx_a), (b, tx_b)]),
                 underlay_transports: Default::default(),
                 disco_key_sink: None,
+                cookie_reply_sink: None,
             };
             let mut receivers = HashMap::from([(a, rx_a), (b, rx_b)]);
             drop(receivers.remove(&closed));

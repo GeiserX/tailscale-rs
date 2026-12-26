@@ -39,7 +39,11 @@ pub struct TokenRequest {
 pub struct TokenResponse {
     /// The signed JWT. Its claims include `sub` = this node's MagicDNS name and `aud` = the
     /// requested [`TokenRequest::audience`], plus node/user/tailnet metadata. Opaque to this crate.
-    #[serde(rename = "id_token")]
+    #[serde(
+        rename = "id_token",
+        default,
+        deserialize_with = "crate::util::null_to_default"
+    )]
     pub id_token: String,
 }
 

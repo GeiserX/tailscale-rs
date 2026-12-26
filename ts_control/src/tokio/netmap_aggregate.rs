@@ -246,6 +246,12 @@ struct RawFrame<'a> {
     display_messages: Option<BTreeMap<String, &'a RawValue>>,
 }
 
+/// The elements of a raw list that [`MapResponse`] keeps when it decodes the same list: it leaves
+/// out the `null` ones, so each element pairs up with the decoded one.
+fn elements<'a>(list: &Option<Vec<&'a RawValue>>) -> impl Iterator<Item = &'a RawValue> {
+    list.iter().flatten().copied().filter(|raw| !is_null(raw))
+}
+
 /// `PeersChangedPatch` field → the `Node` field it replaces, and whether the decoded patch carries
 /// it. Which values count as carried is [`PeerChange`](crate::PeerChange)'s decision, so the
 /// wire-level patch below and [`PeerChange::apply_to`](crate::PeerChange::apply_to) cannot disagree
@@ -428,7 +434,7 @@ impl NetmapAggregate {
         let mut needs_fresh_session = self.needs_fresh_session;
         let mut opening = self.opening_pending;
         if let Some(requested) = &self.stream_start {
-            let handle = typed.map_session_handle;
+            let handle = &*typed.map_session_handle;
             let resumed =
                 !handle.is_empty() && handle == requested && session.as_deref() == Some(handle);
             if resumed && needs_fresh_session {
@@ -503,11 +509,7 @@ impl NetmapAggregate {
 
         // Go keeps every profile of the session (`lastUserProfile`) and puts the netmap's users'
         // into the netmap (`addUserProfile`); `to_frame` does the second half.
-        for (profile, raw_profile) in typed
-            .user_profiles
-            .iter()
-            .zip(raw.user_profiles.iter().flatten())
-        {
+        for (profile, raw_profile) in typed.user_profiles.iter().zip(elements(&raw.user_profiles)) {
             self.user_profiles
                 .insert(profile.id, (*raw_profile).to_owned());
         }
@@ -532,6 +534,7 @@ impl NetmapAggregate {
         }
         if let Some(id) = typed
             .domain_data_plane_audit_log_id
+            .as_deref()
             .filter(|id| !id.is_empty())
         {
             self.domain_audit_log_id = id.to_string();
@@ -549,11 +552,12 @@ impl NetmapAggregate {
                 }
                 if is_null(message) {
                     self.display_messages.remove(id);
-                } else {
+                } else if super::fold::keeps_message_id(id) {
                     self.display_messages
                         .insert(id.clone(), (*message).to_owned());
                 }
             }
+            super::fold::drop_excess_messages(&mut self.display_messages);
         }
         if let Some(tka) = raw.tka_info {
             self.tka_info = Some(tka.to_owned());
@@ -580,7 +584,7 @@ impl NetmapAggregate {
             // whose rows the runtime installs.
             self.peers = peers
                 .iter()
-                .zip(raw.peers.iter().flatten())
+                .zip(elements(&raw.peers))
                 .map(|(node, raw)| (node.id, peer(node, raw)))
                 .collect();
             return Ok(());
@@ -598,7 +602,7 @@ impl NetmapAggregate {
                 .peers_changed
                 .iter()
                 .flatten()
-                .zip(raw.peers_changed.iter().flatten())
+                .zip(elements(&raw.peers_changed))
             {
                 let mut row = peer(wire, raw);
                 // Only a restated known peer needs its decoded rows, decoded from the row this
@@ -1226,6 +1230,35 @@ pub(super) mod tests {
         );
     }
 
+    /// The decoder leaves out a `null` row, and the raw rows after it still belong to the right
+    /// peers and users.
+    #[test]
+    fn a_null_row_does_not_shift_the_rows_after_it() {
+        let mut aggregate = aggregate(&[r#"{"Node": {"ID": 1, "User": 7},
+            "Peers": [null, {"ID": 2, "User": 8, "Name": "two."}, {"ID": 3, "Name": "three."}],
+            "UserProfiles": [null, {"ID": 7, "LoginName": "seven"}, {"ID": 8, "LoginName": "eight"}]}"#]);
+        aggregate
+            .apply(
+                br#"{"PeersChanged": [null, {"ID": 4, "Name": "four."}]}"#,
+                t0(),
+            )
+            .unwrap();
+        let frame = frame_of(&aggregate);
+        let rows = |list: &str, text: &str| {
+            let rows = value(&frame, list);
+            let row = |row: &serde_json::Value| format!("{} {}", row["ID"], row[text]);
+            rows.as_array().unwrap().iter().map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("Peers", "Name"),
+            [r#"2 "two.""#, r#"3 "three.""#, r#"4 "four.""#]
+        );
+        assert_eq!(
+            rows("UserProfiles", "LoginName"),
+            [r#"7 "seven""#, r#"8 "eight""#]
+        );
+    }
+
     fn frame_of(aggregate: &NetmapAggregate) -> Vec<u8> {
         aggregate.to_frame().expect("the aggregate has a self node")
     }
@@ -1799,6 +1832,31 @@ pub(super) mod tests {
             ["m3"]
         );
         assert!(ids(r#"{"DisplayMessages": {"*": null}}"#).is_empty());
+    }
+
+    /// The cached netmap keeps the display messages that the folded map keeps, also when control
+    /// removes some after it sent more than the limit.
+    #[test]
+    fn display_messages_have_the_limits_of_the_fold() {
+        let title = serde_json::json!({ "Title": "t" });
+        let mut many: serde_json::Map<_, _> = (0..super::super::fold::MAX_MESSAGES + 10)
+            .map(|i| (format!("m{i:04}"), title.clone()))
+            .collect();
+        many.insert("a".repeat(5000), title);
+        let frames = [
+            test_map(),
+            serde_json::json!({ "DisplayMessages": many }).to_string(),
+            r#"{"DisplayMessages": {"m0000": null}}"#.to_string(),
+        ];
+        let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+        for sent in 1..=frames.len() {
+            let live = super::super::fold::tests::folded(&frames[..sent], t0());
+            let cached = aggregate(&frames[..sent]).non_peer_fold().expect("decodes");
+            assert_eq!(
+                cached.display_messages, live.display_messages,
+                "{sent} frames"
+            );
+        }
     }
 
     /// Go's DERP-map fold: a `null` `Regions` keeps the old regions and `omitDefaultRegions`, a
@@ -2804,9 +2862,8 @@ pub(super) mod tests {
         let chunks = |frames: &[&str]| {
             view(frames)
                 .packet_filter()
-                .named
-                .iter()
-                .map(|(name, chunk)| (name.clone(), chunk.rules.clone()))
+                .chunks()
+                .map(|(name, chunk)| (name.to_owned(), chunk.rules.clone()))
                 .collect::<Vec<_>>()
         };
         let first = format!(
@@ -3209,6 +3266,16 @@ pub(super) mod tests {
                 "cap_field={cap_field:?}"
             );
         }
+
+        // Go applies every number but zero, so a negative one replaces 152. It is held as 1.
+        let negative = format!(
+            r#"{{"PeersChanged": [{}]}}"#,
+            base_peer(&format!(
+                r#", "Key": "{key1}", "DiscoKey": "{disco1}", "Cap": -1"#
+            ))
+        );
+        let rows = assert_installed_and_replayed_peers_match(&[&init, &negative]);
+        assert_eq!(u16::from(rows[0].cap), 1);
 
         // Go patches Key and DiscoKey changes (`map.go:808-811, 825-828`), so rotating both while
         // omitting Cap still preserves Cap 152 and installs the new keys.

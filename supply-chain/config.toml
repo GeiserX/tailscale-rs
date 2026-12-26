@@ -1299,7 +1299,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.openssl-probe]]
 version = "0.2.1"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.ordered-float]]
 version = "4.6.0"
@@ -1687,7 +1687,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rustls-native-certs]]
 version = "0.8.3"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.rustls-pemfile]]
 version = "2.2.0"
@@ -1735,7 +1735,7 @@ criteria = "safe-to-deploy"
 
 [[exemptions.schannel]]
 version = "0.1.29"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.schemars]]
 version = "0.9.0"
@@ -1767,11 +1767,11 @@ criteria = "safe-to-deploy"
 
 [[exemptions.security-framework]]
 version = "3.7.0"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.security-framework-sys]]
 version = "2.17.0"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.semver]]
 version = "1.0.9"

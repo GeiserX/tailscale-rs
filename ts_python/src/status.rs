@@ -48,6 +48,11 @@ pub struct NodeTraffic {
     pub last_handshake: Option<i64>,
     /// Whether the peer is currently installed in the WireGuard engine (Go `InEngine`).
     pub in_engine: bool,
+    /// The protocol of the current WireGuard session, `"wg-v1"` or `"wg-v1-ts-pqh-v1"` (hybrid
+    /// post-quantum), or `None` (Go `Protocol`).
+    pub protocol: Option<&'static str>,
+    /// The protocol of the last session, which stays after the session ends (Go `LastProtocol`).
+    pub last_protocol: Option<&'static str>,
 }
 
 impl From<&tailscale::StatusNode> for StatusNode {
@@ -72,6 +77,8 @@ impl From<&tailscale::StatusNode> for NodeTraffic {
             tx_bytes: value.tx_bytes,
             last_handshake: value.last_handshake.map(|at| at.timestamp()),
             in_engine: value.in_engine,
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
+            last_protocol: value.last_protocol.map(tailscale::SessionProtocol::as_str),
         }
     }
 }
@@ -196,6 +203,9 @@ pub struct PeerState {
     pub state: String,
     /// When the peer entered this state, as Unix milliseconds (Go `PeerWireGuardStateAt`).
     pub at_ms: i64,
+    /// The protocol of an established session, `"wg-v1"` or `"wg-v1-ts-pqh-v1"` (hybrid post-quantum),
+    /// or `None` (Go `Protocol`).
+    pub protocol: Option<&'static str>,
 }
 
 impl From<&tailscale::PeerState> for PeerState {
@@ -203,6 +213,7 @@ impl From<&tailscale::PeerState> for PeerState {
         Self {
             state: value.state.to_string(),
             at_ms: value.at.timestamp_millis(),
+            protocol: value.protocol.map(tailscale::SessionProtocol::as_str),
         }
     }
 }
@@ -457,7 +468,7 @@ pub(crate) mod tests {
     /// A peer with a different value in each field that a binding could mix up.
     pub(crate) fn node() -> tailscale::StatusNode {
         let wire = ts_control_serde::Node {
-            stable_id: ts_control_serde::StableNodeId("n1"),
+            stable_id: ts_control_serde::StableNodeId("n1".into()),
             name: "peer.tail1.ts.net.".into(),
             addresses: vec![
                 "100.64.0.2/32".parse().unwrap(),
@@ -473,6 +484,8 @@ pub(crate) mod tests {
         node.tx_bytes = 22;
         node.last_handshake = Some("2026-02-03T04:05:07.5Z".parse().unwrap());
         node.in_engine = true;
+        node.protocol = Some(tailscale::SessionProtocol::WireGuardV1);
+        node.last_protocol = Some(tailscale::SessionProtocol::WireGuardV1PqHybridV1);
         node
     }
 
@@ -493,7 +506,8 @@ pub(crate) mod tests {
             let expected = c"{'stable_id': 'n1', 'display_name': 'peer.tail1.ts.net',
                 'ipv4': '100.64.0.2', 'ipv6': 'fd7a:115c:a1e0::2', 'online': True,
                 'last_seen': 1770091506, 'allowed_routes': ['10.0.0.0/24'], 'is_exit_node': False,
-                'rx_bytes': 11, 'tx_bytes': 22, 'last_handshake': 1770091507, 'in_engine': True}";
+                'rx_bytes': 11, 'tx_bytes': 22, 'last_handshake': 1770091507, 'in_engine': True,
+                'protocol': 'wg-v1', 'last_protocol': 'wg-v1-ts-pqh-v1'}";
             assert_py_eq(&s.get_item("self_node").unwrap().unwrap(), expected);
             let peers = s.get_item("peers").unwrap().unwrap();
             assert_eq!(peers.len().unwrap(), 1);

@@ -6,6 +6,11 @@ use serde::Deserialize;
 /// packaging type, including whether this node is already running it.
 ///
 /// This type does not include a URL to download the latest version, as that varies by platform.
+#[serde_with::apply(
+    bool => #[serde(deserialize_with = "crate::util::null_to_default")],
+    Cow<'a, str> => #[serde(borrow, deserialize_with = "crate::util::text")],
+    Option<Cow<'a, str>> => #[serde(borrow, deserialize_with = "crate::util::text_option")],
+)]
 #[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ClientVersion<'a> {
@@ -18,7 +23,6 @@ pub struct ClientVersion<'a> {
     ///
     /// Owned when the JSON string has an escape, which a plain `&str` refuses, and with it the whole
     /// map response.
-    #[serde(borrow)]
     pub latest_version: Cow<'a, str>,
     /// Indicates this Tailscale node is missing an important security update. The update may be in
     /// [`ClientVersion::latest_version`] or any earlier version.
@@ -39,11 +43,10 @@ pub struct ClientVersion<'a> {
     /// response.
     ///
     /// Wire key `NotifyURL` (Go's `URL` acronym), not the `PascalCase` default `NotifyUrl`.
-    #[serde(rename = "NotifyURL", borrow)]
+    #[serde(rename = "NotifyURL")]
     pub notify_url: Option<Cow<'a, str>>,
     /// The text to show in the notification. Only populated when [`ClientVersion::notify`] is
     /// `true`.
-    #[serde(borrow)]
     pub notify_text: Option<Cow<'a, str>>,
 }
 

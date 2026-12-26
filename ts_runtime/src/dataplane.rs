@@ -12,10 +12,11 @@ use tokio::sync::mpsc;
 use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{
     AdvertisementTarget, DiscoAdvertisementState,
+    async_tokio::{ReceivedFromPeer, UnderlaySender},
     drop_oldest::{self, Stamp},
 };
 use ts_packet::PacketMut;
-use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_transport::{OverlayTransportId, Path, PeerId, UnderlayTransportId};
 
 use crate::{
     Error,
@@ -321,22 +322,35 @@ pub(crate) fn is_wireguard_data(packet: &[u8]) -> bool {
 /// ([`PeerActivity`]) is structural: every underlay transport records it by construction.
 #[derive(Debug, Clone)]
 pub struct UnderlayToDataplane {
-    tx: mpsc::UnboundedSender<(PeerId, Vec<PacketMut>)>,
+    tx: UnderlaySender,
     activity: PeerActivity,
 }
 
 impl UnderlayToDataplane {
     /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. As with
     /// [`OverlayToDataplane::send_async`], nothing is noted when the dataplane has gone away.
+    ///
+    /// For a transport that authenticates the peer, as DERP does. Any other gives the path
+    /// ([`send_with_path`](Self::send_with_path)).
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
-    ) -> Result<(), mpsc::error::SendError<(PeerId, Vec<PacketMut>)>> {
-        if self.tx.is_closed() {
-            return Err(mpsc::error::SendError((peer, packets)));
+    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+        self.send_with_path(peer, None, packets)
+    }
+
+    /// [`send`](Self::send), with the way the packets came if the transport does not authenticate
+    /// the peer.
+    pub fn send_with_path(
+        &self,
+        peer: PeerId,
+        path: Option<Path>,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::SendError<ReceivedFromPeer>> {
+        if !self.tx.is_closed() {
+            self.activity.note(peer, &packets);
         }
-        self.activity.note(peer, &packets);
-        self.tx.send((peer, packets))
+        self.tx.send_with_path(peer, path, packets)
     }
 
     /// Whether the dataplane end has gone away.
@@ -348,8 +362,8 @@ impl UnderlayToDataplane {
     #[cfg(test)]
     pub(crate) fn for_test(
         activity: PeerActivity,
-    ) -> (Self, mpsc::UnboundedReceiver<(PeerId, Vec<PacketMut>)>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> (Self, mpsc::UnboundedReceiver<ReceivedFromPeer>) {
+        let (tx, rx) = UnderlaySender::for_test();
         (Self { tx, activity }, rx)
     }
 }
@@ -675,6 +689,16 @@ impl DataplaneActor {
         self.dataplane.process_unattributed(packets).await
     }
 
+    /// Set where the cookie replies for UDP paths go; see
+    /// [`ts_dataplane::async_tokio::DataPlane::install_cookie_reply_sink`].
+    #[message]
+    pub async fn install_cookie_reply_sink(
+        &self,
+        sink: ts_dataplane::async_tokio::CookieReplySink,
+    ) {
+        self.dataplane.install_cookie_reply_sink(Some(sink)).await;
+    }
+
     /// Send already encrypted packets to `peer` over its DERP transport; see
     /// [`ts_dataplane::async_tokio::DataPlane::send_via_derp`]. Returns whether it had one.
     #[message]
@@ -787,13 +811,14 @@ impl kameo::Actor for DataplaneActor {
             let mut dp = dataplane.inner().await;
             dp.peerapi_port = env.peerapi_port;
             dp.peerapi_only_sources = env.peerapi_only_sources.clone();
+            dp.wireguard.set_mtu(env.overlay_mtu);
         }
 
         // Before the first peer, so no transition is missed (Go sets it early in `NewLocalBackend`,
         // `ipn/ipnlocal/local.go:660`).
         let peer_states = env.peer_states.clone();
         let states = peer_states.clone();
-        let hook = move |peer: ts_tunnel::PeerId, state| states.note(PeerId(peer.0), state);
+        let hook = move |peer: ts_tunnel::PeerId, info| states.note(PeerId(peer.0), info);
         dataplane
             .inner()
             .await
@@ -1445,6 +1470,19 @@ pub(crate) mod test_support {
             let mut dp = self.dataplane.inner().await;
             let packets = vec![PacketMut::new(20)];
             drop(dp.wireguard.send([(ts_tunnel::PeerId(to.0.0), packets)]));
+        }
+    }
+
+    /// The MTU that limits the tunnel's padding.
+    #[cfg(feature = "tun")]
+    pub(crate) struct TunnelMtu;
+
+    #[cfg(feature = "tun")]
+    impl Message<TunnelMtu> for DataplaneActor {
+        type Reply = usize;
+
+        async fn handle(&mut self, _: TunnelMtu, _ctx: &mut Context<Self, usize>) -> usize {
+            self.dataplane.inner().await.wireguard.mtu()
         }
     }
 
@@ -2694,6 +2732,9 @@ mod tests {
         assert!(routed(&dp, b) && !routed(&dp, a));
     }
 
+    /// The way of a packet that came over DERP.
+    const DERP: Path = Path::Authenticated(UnderlayTransportId(0));
+
     /// Both ends of a tunnel as plain data planes, driven by hand: every datagram is carried (or
     /// held) by the test, and what a node delivers is read off its inbound result.
     struct Pair {
@@ -2754,11 +2795,15 @@ mod tests {
             let mut to_b: Datagrams = vec![];
             while !to_a.is_empty() || !to_b.is_empty() {
                 let packets = std::mem::take(&mut to_a).into_iter().map(Into::into);
-                let result = self.a.process_inbound_from(Some(self.b_at_a), packets);
+                let result = self
+                    .a
+                    .process_inbound_from(Some((self.b_at_a, DERP)), packets);
                 at_a.extend(payloads(&result));
                 to_b.extend(datagrams(result.to_peers));
                 let packets = std::mem::take(&mut to_b).into_iter().map(Into::into);
-                let result = self.b.process_inbound_from(Some(self.a_at_b), packets);
+                let result = self
+                    .b
+                    .process_inbound_from(Some((self.a_at_b, DERP)), packets);
                 at_b.extend(payloads(&result));
                 to_a.extend(datagrams(result.to_peers));
             }
@@ -2768,7 +2813,10 @@ mod tests {
         /// What A's tunnel does with one datagram from B, before any routing: the underlay routes
         /// are empty while withdrawn, so a reply is only visible here.
         fn a_tunnel_receives(&mut self, datagram: &[u8]) -> ts_tunnel::RecvResult {
-            let from = Some(ts_tunnel::PeerId(self.b_at_a.0));
+            let from = Some(ts_tunnel::Source {
+                peer: ts_tunnel::PeerId(self.b_at_a.0),
+                path: DERP,
+            });
             self.a.wireguard.recv_from(from, [datagram.into()])
         }
     }
@@ -2913,7 +2961,9 @@ mod tests {
         assert!(!result.to_peers.is_empty(), "answered once recovered");
         // B takes the answer, completes the session and sends what it queued; A delivers it.
         let reply: Vec<_> = result.to_peers.into_values().flatten().collect();
-        let from_b = pair.b.process_inbound_from(Some(pair.a_at_b), reply);
+        let from_b = pair
+            .b
+            .process_inbound_from(Some((pair.a_at_b, DERP)), reply);
         let (at_a, _) = pair.carry_to_a(datagrams(from_b.to_peers));
         assert_eq!(at_a, vec![b"queued".to_vec()]);
     }
