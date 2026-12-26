@@ -31,13 +31,6 @@ pub(super) fn release(root: &Path) -> Release {
     let properties = read(root, properties);
     let properties = parse(&properties);
     let get = |key| properties.get(key).copied().unwrap_or_default();
-    // These systems have no `ID` and no `VERSION_ID`, but their own names for the version.
-    match known {
-        "synology" => return numbered(known, get("productversion")),
-        "openwrt" => return numbered(known, get("DISTRIB_RELEASE")),
-        "unraid" => return numbered(known, get("version")),
-        _ => {}
-    }
 
     let id = get("ID");
     let mut release = Release {
@@ -65,6 +58,14 @@ pub(super) fn release(root: &Path) -> Release {
     let pretty_name = get("PRETTY_NAME");
     if release.version.is_empty() && !pretty_name.ends_with("/sid") {
         release.version = pretty_name.to_owned();
+    }
+    // These systems have their own names for the version; Go overrides only the version so any
+    // standard `ID` or `VERSION_CODENAME` in the vendor file is preserved.
+    match known {
+        "synology" => release.version = get("productversion").to_owned(),
+        "openwrt" => release.version = get("DISTRIB_RELEASE").to_owned(),
+        "unraid" => release.version = get("version").to_owned(),
+        _ => {}
     }
     release
 }
@@ -333,5 +334,42 @@ mod tests {
         assert_eq!(device_model(&Root::new(&[tree]).0), "Raspberry Pi 4");
         assert_eq!(device_model(&Root::new(&[tree, synology]).0), "DS916+-j");
         assert_eq!(device_model(&Root::new(&[]).0), "");
+    }
+
+    #[test]
+    fn vendor_version_preserves_codename_and_id() {
+        assert_release(
+            &[
+                ("etc/openwrt_version", "24.10"),
+                (
+                    "etc/openwrt_release",
+                    "DISTRIB_RELEASE='24.10'\nID=vendor\nVERSION_CODENAME=stable\n",
+                ),
+            ],
+            "vendor",
+            "24.10",
+            "stable",
+        );
+        assert_release(
+            &[
+                ("usr/syno/", ""),
+                (
+                    "etc.defaults/VERSION",
+                    "productversion=\"7.2\"\nID=dsm\nVERSION_CODENAME=geminilake\n",
+                ),
+            ],
+            "dsm",
+            "7.2",
+            "geminilake",
+        );
+        assert_release(
+            &[(
+                "etc/unraid-version",
+                "version=\"6.12.10\"\nID=unraid-pro\nVERSION_CODENAME=lts\n",
+            )],
+            "unraid-pro",
+            "6.12.10",
+            "lts",
+        );
     }
 }

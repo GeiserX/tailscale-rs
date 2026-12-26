@@ -94,33 +94,81 @@ fn has_socket(sockets: &str) -> bool {
 
 /// What `loginctl` prints, if it ends well before `end`.
 fn loginctl(args: &[&str], end: Instant) -> Option<String> {
-    let mut command = Command::new(find_program("loginctl")?);
+    if Instant::now() >= end {
+        return None;
+    }
+    run_program(&find_program("loginctl")?, args, end)
+}
+
+fn run_program(program: &Path, args: &[&str], end: Instant) -> Option<String> {
+    let mut command = Command::new(program);
     for var in SERVICE_VARS {
         command.env_remove(var);
     }
-    let mut child = command
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    run_program_with(end, || command.spawn().ok())
+}
+
+fn run_program_with(
+    end: Instant,
+    spawn: impl FnOnce() -> Option<std::process::Child>,
+) -> Option<String> {
+    if Instant::now() >= end {
+        return None;
+    }
+    let mut child = spawn()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let Ok(reader) = thread::Builder::new().spawn(move || {
+        let mut printed = String::new();
+        let res = stdout.read_to_string(&mut printed).map(|_| printed);
+        drop(tx.send(res));
+    }) else {
+        drop(child.kill());
+        drop(thread::Builder::new().spawn(move || drop(child.wait())));
+        return None;
+    };
     let status = loop {
         match child.try_wait() {
-            Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(1)),
+            Ok(None) => {
+                let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+                    break None;
+                };
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
             Ok(status) => break status,
             Err(_) => break None,
         }
     };
     let Some(status) = status else {
-        child.kill().ok();
+        drop(child.kill());
         // Not here: a program can be in a system call that it cannot leave yet.
-        thread::Builder::new().spawn(move || child.wait()).ok();
+        // Reap the child and join the reader thread on a cleanup thread so neither leaks.
+        drop(thread::Builder::new().spawn(move || {
+            drop(child.wait());
+            drop(reader.join());
+        }));
         return None;
     };
-    let mut printed = String::new();
-    child.stdout?.read_to_string(&mut printed).ok()?;
-    status.success().then_some(printed)
+    let remaining = end
+        .checked_duration_since(Instant::now())
+        .unwrap_or_default();
+    let result = match rx.recv_timeout(remaining) {
+        Ok(res) => {
+            drop(reader.join());
+            res.ok()
+        }
+        Err(_) => {
+            // A grandchild could still hold stdout open; join the reader asynchronously.
+            drop(thread::Builder::new().spawn(move || drop(reader.join())));
+            None
+        }
+    };
+    status.success().then_some(result).flatten()
 }
 
 /// Go takes no program from a relative directory in `PATH` either (`os/exec`, `ErrDot`).
@@ -185,5 +233,99 @@ mod tests {
     fn a_probe_leaves_an_answer() {
         probe();
         assert!(known().is_some());
+    }
+
+    #[cfg(unix)]
+    struct TempDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use core::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ts-rs-desktop-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write_script(&self, name: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.0.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_logind_response_is_drained_before_wait() {
+        let dir = TempDir::new("large");
+        let payload_path = dir.0.join("sessions.json");
+        let prefix = r#"[{"session":"1","pad":""#;
+        let suffix = "\"}]";
+        let pad_len = 524_288 - prefix.len() - suffix.len();
+        let mut payload = String::with_capacity(524_288);
+        payload.push_str(prefix);
+        payload.extend(std::iter::repeat_n('x', pad_len));
+        payload.push_str(suffix);
+        assert_eq!(payload.len(), 524_288);
+        std::fs::write(&payload_path, &payload).unwrap();
+
+        let script = dir.write_script(
+            "loginctl",
+            &format!("#!/bin/sh\ncat '{}'\n", payload_path.display()),
+        );
+        let output = run_program(
+            &script,
+            &["list-sessions", "--json=short"],
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert_eq!(output.as_ref().map(String::len), Some(524_288));
+        let sessions: Vec<serde_json::Value> = serde_json::from_str(&output.unwrap()).unwrap();
+        assert_eq!(sessions[0]["session"], "1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_budget_starts_no_more_commands() {
+        let dir = TempDir::new("budget");
+        let script = dir.write_script("loginctl", "#!/bin/sh\necho tty\n");
+        let mut spawned = false;
+        let out = run_program_with(Instant::now() + Duration::from_secs(2), || {
+            spawned = true;
+            Command::new(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        });
+        assert!(spawned, "fixture must spawn within budget");
+        assert_eq!(out.as_deref(), Some("tty\n"));
+
+        spawned = false;
+        let out = run_program_with(Instant::now() - Duration::from_secs(1), || {
+            spawned = true;
+            Command::new(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        });
+        assert!(out.is_none());
+        assert!(!spawned, "spawned loginctl after expired deadline");
     }
 }
