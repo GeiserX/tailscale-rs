@@ -337,7 +337,8 @@ impl RouteUpdater {
         // reads the cell when it processes the re-broadcast `PeerState`), but both converge on the
         // next queued message and both only ever resolve to a validly-selected exit — the anti-leak
         // coupling never admits a non-exit peer.
-        let exit_node_selector = self.env.exit_node();
+        let exit_node_changed = self.env.exit_node_rx.has_changed().unwrap_or(false);
+        let exit_node_selector = self.env.exit_node_rx.borrow_and_update().clone();
         let exit_node_id = exit_node_selector
             .as_ref()
             .and_then(|sel| sel.resolve(state.peers.peers().values()));
@@ -459,13 +460,38 @@ impl RouteUpdater {
             }
         }
 
-        if let (Some(selector), Some(id)) = (&exit_node_selector, &exit_node_id) {
-            let resolved = Some((selector.clone(), id.clone()));
-            self.env.resolved_exit_node.send_if_modified(|last| {
-                let changed = *last != resolved;
-                *last = resolved;
-                changed
-            });
+        match (&exit_node_selector, &exit_node_id) {
+            (Some(selector), Some(id)) => {
+                let resolved = Some((selector.clone(), id.clone()));
+                self.env.resolved_exit_node.send_if_modified(|last| {
+                    let changed = *last != resolved;
+                    *last = resolved;
+                    changed
+                });
+            }
+            (None, _) => {
+                self.env.resolved_exit_node.send_if_modified(|last| {
+                    let changed = last.is_some();
+                    *last = None;
+                    changed
+                });
+            }
+            (Some(selector), None) => {
+                // Keep a cached resolution only while the same selection stays uninterrupted.
+                // Any watch update (clear, switch away, or a coalesced clear/re-selection) or a
+                // selector mismatch invalidates it so a fresh unresolved selection never
+                // resurrects a stale peer ID.
+                self.env.resolved_exit_node.send_if_modified(|last| {
+                    let stale =
+                        exit_node_changed || last.as_ref().is_some_and(|(of, _)| of != selector);
+                    if stale && last.is_some() {
+                        *last = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
         }
 
         // The active exit node for `Runtime::status`.
@@ -1294,8 +1320,68 @@ mod tests {
         assert_eq!(routes.get(&ids[1]), Some(&h.tid), "direct peer unchanged");
     }
 
-    /// What a name was resolved to stays known while the peer is not in the network map, and only a
-    /// peer that matches the next selection replaces it.
+    #[tokio::test]
+    async fn clearing_exit_discards_previous_resolution() {
+        use ts_control::{ExitNodeSelector, StableNodeId};
+
+        let h = Harness::start().await;
+        let selector = ExitNodeSelector::Name("peer1".into());
+        let reported = || crate::control_runner::reported_exit_node_id(&h.env);
+
+        h.exit_node.send_replace(Some(selector.clone()));
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(
+            reported(),
+            Some(StableNodeId("n1".into())),
+            "continuous selection retains ID during peer loss"
+        );
+
+        h.exit_node.send_replace(None);
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(reported(), None);
+
+        h.exit_node.send_replace(Some(selector.clone()));
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(reported(), None, "fresh selection with no matching peer");
+
+        // Changing away to another selector and back while peer1 is absent must also not
+        // resurrect the stale resolution.
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        h.exit_node
+            .send_replace(Some(ExitNodeSelector::Name("nobody".into())));
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(reported(), None);
+        h.exit_node.send_replace(Some(selector.clone()));
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(
+            reported(),
+            None,
+            "returning to absent peer after another selector must not resurrect stale ID"
+        );
+
+        // Watch updates that coalesce a clear and re-selection before the updater runs must also
+        // invalidate the cached resolution.
+        h.updater.ask(snapshot(&[disco()]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+        h.updater.ask(snapshot(&[]).0).await.unwrap();
+        assert_eq!(reported(), Some(StableNodeId("n1".into())));
+        h.exit_node.send_replace(None);
+        h.exit_node.send_replace(Some(selector));
+        h.updater.ask(RecomputeRoutes).await.unwrap();
+        assert_eq!(
+            reported(),
+            None,
+            "coalesced clear and re-selection must not resurrect stale ID"
+        );
+    }
+
+    /// What a name was resolved to stays known while the peer is not in the network map, and is
+    /// cleared once the selection changes away (so a fresh unresolved choice never reuses it).
     #[tokio::test]
     async fn the_resolved_exit_node_outlives_its_peer() {
         use ts_control::{ExitNodeSelector, StableNodeId};
@@ -1324,7 +1410,7 @@ mod tests {
         reachable();
         h.settle(Some(both.clone()), |r| r.contains_key(&ids[1]))
             .await;
-        assert_eq!(*resolved.borrow(), of("peer1", "n1"), "no match");
+        assert_eq!(*resolved.borrow(), None, "selection changed with no match");
         h.exit_node.send_replace(Some(by_name("peer2")));
         let mut resolved = resolved;
         h.updater.tell(RecomputeRoutes).await.unwrap();

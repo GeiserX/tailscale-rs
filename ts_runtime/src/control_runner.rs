@@ -10402,3 +10402,11 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod withdrawal_tests;
+
+#[cfg(test)]
+pub(crate) fn reported_exit_node_id(env: &crate::Env) -> Option<ts_control::StableNodeId> {
+    selected_exit_node_id(
+        env.exit_node_rx.borrow().as_ref(),
+        env.resolved_exit_node.borrow().as_ref(),
+    )
+}
