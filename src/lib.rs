@@ -2594,8 +2594,9 @@ impl Device {
     /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
     /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
     /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
-    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). While control does not list `cfg.name`
-    /// in [`cert_domains`](Self::cert_domains), handshakes fail, as in Go.
+    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Handshakes fail, as in Go, while control
+    /// does not let this node hold a certificate for `cfg.name`: it must be one of the
+    /// [`cert_domains`](Self::cert_domains), or the wildcard of one if the node may use wildcards.
     ///
     /// Without `acme` (or when issuance is unavailable), surfaces the same fail-closed
     /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
