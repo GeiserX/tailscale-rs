@@ -2594,10 +2594,12 @@ impl Device {
     /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
     /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
     /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
-    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Without `acme` (or when issuance is
-    /// unavailable), surfaces the same fail-closed [`ts_control::CertError`] rather than ever
-    /// serving a self-signed cert or downgrading to plaintext. Terminate accepted overlay streams
-    /// with [`ts_control::accept_tls`].
+    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). While control does not list `cfg.name`
+    /// in [`cert_domains`](Self::cert_domains), handshakes fail, as in Go.
+    ///
+    /// Without `acme` (or when issuance is unavailable), surfaces the same fail-closed
+    /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
+    /// plaintext. Terminate accepted overlay streams with [`ts_control::accept_tls`].
     ///
     /// It does not wait for the node: with `acme`, it fails with
     /// [`ts_control::CertError::NoNetmap`] before the first network map, which
