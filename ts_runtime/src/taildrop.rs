@@ -22,12 +22,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::File,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
+use same_file::Handle;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -331,7 +333,7 @@ fn next_filename(name: &str) -> String {
 
 /// Stream-hash a regular file at `path` with SHA-256, refusing symlinks atomically via
 /// [`open_nofollow`] (Go `fsFileOps.sha256File`, `feature/taildrop/fileops_fs.go:167-182`).
-fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
+fn sha256_file(path: &Path) -> io::Result<([u8; 32], File)> {
     let mut f = open_nofollow(std::fs::OpenOptions::new().read(true), path)?;
     if !f.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
@@ -349,21 +351,18 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
             Err(e) => return Err(e),
         }
     }
-    Ok(hasher.finalize().into())
+    Ok((hasher.finalize().into(), f))
 }
 
-/// Whether `now` and `seen`, read from one path at two times, describe the same unchanged file. A
-/// rename keeps the modification time, so a file that came later has its own. Two files can still
-/// have the same time, so on Unix the file itself must be the same too.
-fn same_file(now: &std::fs::Metadata, seen: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (now.dev(), now.ino()) != (seen.dev(), seen.ino()) {
-            return false;
-        }
+/// Whether the file at `path` is still `compared`, unchanged since `seen` was read. `compared` is
+/// open, so no other file can have its identity.
+fn is_still_there(path: &Path, seen: &std::fs::Metadata, compared: File) -> io::Result<bool> {
+    let now = std::fs::symlink_metadata(path)?;
+    if !now.is_file() || now.len() != seen.len() || now.modified().ok() != seen.modified().ok() {
+        return Ok(false);
     }
-    now.is_file() && now.len() == seen.len() && now.modified().ok() == seen.modified().ok()
+    let now = open_nofollow(std::fs::OpenOptions::new().read(true), path)?;
+    Ok(Handle::from_file(now)? == Handle::from_file(compared)?)
 }
 
 /// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in its directory,
@@ -419,19 +418,18 @@ fn finalize_rename_or_dedup_inner(
             let sum_partial = match partial_hash {
                 Some(h) => h,
                 None => {
-                    let h = sha256_file(partial)?;
+                    let (h, _) = sha256_file(partial)?;
                     partial_hash = Some(h);
                     h
                 }
             };
             match sha256_file(&dst_path) {
-                Ok(sum_dst) if sum_dst == sum_partial => {
+                Ok((sum_dst, compared)) if sum_dst == sum_partial => {
                     after_equal();
                     // The compared file can be taken from the inbox while it is read. Drop the new
                     // copy only if that file is still there.
                     let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
-                    if std::fs::symlink_metadata(&dst_path).is_ok_and(|now| same_file(&now, &seen))
-                    {
+                    if is_still_there(&dst_path, &seen, compared).unwrap_or(false) {
                         std::fs::remove_file(partial)?;
                         return Ok(());
                     }
@@ -2810,10 +2808,7 @@ mod tests {
             for (path, bytes) in [(&waiting, b"hello"), (&next, b"other")] {
                 let mut file = std::fs::File::create(path).unwrap();
                 file.write_all(bytes).unwrap();
-                // On Unix the two files differ also when their times are equal.
-                if cfg!(unix) || path == &waiting {
-                    file.set_modified(old).unwrap();
-                }
+                file.set_modified(old).unwrap();
             }
             std::fs::write(&partial, b"hello").unwrap();
 
