@@ -455,6 +455,18 @@ mod tests {
         }
     }
 
+    /// The first connection to a port takes room for itself, then for the listener of the port. That
+    /// needs a budget of three connections, as the docs of `forward_memory` say.
+    #[test]
+    fn the_first_connection_to_a_port_needs_room_for_three() {
+        for (room, opens) in [(1, false), (2, false), (3, true)] {
+            let flows = Flows::with_limits(room_for(room, true));
+            let connection = flows.tcp(peer(1));
+            assert!(connection.is_some());
+            assert_eq!(flows.tcp_port(peer(1)).is_some(), opens, "room for {room}");
+        }
+    }
+
     /// Peers that take all they can leave room for one more peer each time.
     #[test]
     fn greedy_peers_leave_room_for_others() {
