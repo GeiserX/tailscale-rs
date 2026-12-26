@@ -999,19 +999,23 @@ impl CertCache {
     }
 
     /// Resolve the current [`CertifiedKey`] for a TLS handshake on `domain`, waking the background
-    /// renewal loop if the certificate has crossed its renewal threshold and is not in backoff.
+    /// renewal loop if there is no certificate, or it has crossed its renewal threshold, and the
+    /// domain is not in backoff.
     fn resolve_for_handshake(&self, domain: &str) -> Option<Arc<CertifiedKey>> {
         let (cert, should_wake) = {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = state.entries.get(domain)?;
+            let entry = state.entries.get(domain);
             // Sample the clock after reading the entry (see `status`).
             let now = self.clock.now();
-            let valid = entry.validity.is_valid_at(now);
-            let needs_renewal = entry.validity.is_expired_at(now) || now > entry.renew_at;
+            // No entry: the first order failed, or control withdrew the name during it.
+            let needs_renewal =
+                entry.is_none_or(|e| e.validity.is_expired_at(now) || now > e.renew_at);
             let retry_ready = state.held(domain, &*self.clock).is_zero();
             let not_renewing = !state.renewing.contains(domain);
             (
-                valid.then(|| Arc::clone(&entry.bundle.certified)),
+                entry
+                    .filter(|e| e.validity.is_valid_at(now))
+                    .map(|e| Arc::clone(&e.bundle.certified)),
                 needs_renewal && retry_ready && not_renewing,
             )
         };
@@ -1965,6 +1969,52 @@ mod tests {
             assert_eq!(cache.entry_generation(domain) == before, withdrawn);
             assert_eq!(cache.consecutive_failures(domain), 0);
         }
+    }
+
+    /// A name that control withdraws during its first order has no certificate. When control gives
+    /// it back, the next handshake wakes the renewal loop, which sleeps for up to an hour.
+    #[tokio::test]
+    async fn a_handshake_without_a_certificate_wakes_the_renewal_loop() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut inner = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        inner.gate = Some(Arc::clone(&gate));
+        let issuer = Withdrawable::new(inner);
+        let settle = async || {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let resolver = cache
+            .resolver_for(domain, Arc::clone(&issuer) as Arc<dyn CertIssuer>)
+            .unwrap();
+        let acceptor = tls_acceptor_with_resolver(resolver).unwrap();
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&issuer) as Arc<dyn CertIssuer>);
+        settle().await;
+        assert_eq!(issuer.inner.calls(), 1, "the first order");
+        issuer.allow(false);
+        gate.notify_one();
+        settle().await;
+        assert_eq!(cache.entry_generation(domain), None);
+
+        assert!(!serves(&acceptor, domain).await);
+        settle().await;
+        assert_eq!(issuer.inner.calls(), 1, "no order for a withdrawn name");
+
+        issuer.allow(true);
+        assert!(!serves(&acceptor, domain).await);
+        settle().await;
+        assert_eq!(issuer.inner.calls(), 2, "the handshake wakes the loop");
+        gate.notify_one();
+        settle().await;
+        assert!(serves(&acceptor, domain).await);
+        handle.cancel();
     }
 
     #[tokio::test]
