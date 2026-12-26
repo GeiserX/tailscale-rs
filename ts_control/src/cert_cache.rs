@@ -73,10 +73,10 @@ pub const MAX_CONCURRENT_RENEWALS: usize = 4;
 /// How long a background renewal attempt waits for the per-domain lock (5 minutes).
 ///
 /// A synchronous issuance can hold the lock through a long ACME order, and a renewal slot parked
-/// on that lock must not stall other domains. Issuance itself has no overall deadline, as in Go
-/// (`feature/acme/cert.go:142-151`): each ACME request has its own timeout, polling stops after a
-/// fixed number of tries, a request is sent a fixed number of times, and each `Retry-After` wait is
-/// capped.
+/// on that lock must not stall other domains. Issuance itself has no overall deadline here (Go has
+/// one, `issuanceTimeout` in `feature/acme/cert.go:236-239`): each ACME request has its own timeout,
+/// polling stops after a fixed number of tries, a request is sent again only a fixed number of times
+/// or, after a refused nonce, for a fixed time, and each `Retry-After` wait is capped.
 pub const RENEWAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Compute the exponential retry backoff for `consecutive_failures` (1-indexed).
@@ -1068,9 +1068,9 @@ impl CertCache {
     ) -> Result<(), CertError> {
         // The deadline bounds only the wait for the per-domain lock: a synchronous `get_or_issue`
         // can hold the lock through a long ACME order, and a slot parked on that lock must not
-        // stall other domains past `renewal_timeout`. Issuance below has no overall deadline, as
-        // in Go (`feature/acme/cert.go:142-151`): each ACME request has its own timeout and
-        // polling is capped, so a long `Retry-After` does not drop the order.
+        // stall other domains past `renewal_timeout`. Issuance below has no overall deadline: each
+        // ACME request has its own timeout and polling is capped, so a long `Retry-After` does not
+        // drop the order.
         // Use `checked_add` so an unrepresentable timeout (e.g. `Duration::MAX`) waits without a
         // deadline instead of panicking.
         let deadline = tokio::time::Instant::now().checked_add(self.renewal_timeout);

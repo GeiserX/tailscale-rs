@@ -83,8 +83,16 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How often one request is sent before the last error of the CA is returned.
 ///
 /// Go tries again until its caller gives up (`tempfork/acme/http.go:172-204`). There is no such caller
-/// for a renewal in the background, so the number is limited here.
+/// for a renewal in the background, so the number is limited here. A refused nonce does not count: see
+/// [`MAX_NONCE_RETRY_TIME`].
 const MAX_REQUEST_TRIES: u32 = 6;
+
+/// How long after the start of an order a request with a refused nonce is still sent again.
+///
+/// A CA can refuse a nonce at any time, and the request itself is fine (RFC 8555 section 6.5). Go has
+/// no limit for the number of tries, only one for the time of the whole order (`issuanceTimeout`,
+/// `feature/acme/cert.go:236-239`).
+const MAX_NONCE_RETRY_TIME: Duration = Duration::from_secs(10 * 60);
 
 /// Longest wait before a retry when the CA names none. Go `defaultBackoff`
 /// (`tempfork/acme/http.go:68-90`).
@@ -332,16 +340,21 @@ impl Parts {
 
     /// How long to wait before the request that got this answer is sent again, or `None` if another
     /// try cannot help, `tries` were enough, or a rate limit lasts longer than
-    /// [`MAX_RATE_LIMIT_WAIT`].
+    /// [`MAX_RATE_LIMIT_WAIT`]. For a refused nonce, `elapsed` counts instead of `tries`.
     ///
     /// Go `Client.post` and `isRetriable` (`tempfork/acme/http.go:172-204`, `:321-323`): a used or
     /// unknown nonce, a server error and a rate limit are worth another try.
-    fn retry_delay(&self, tries: u32) -> Option<Duration> {
-        let retriable =
-            self.is_problem("badNonce") || self.status.is_server_error() || self.is_rate_limit();
+    fn retry_delay(&self, tries: u32, elapsed: Duration) -> Option<Duration> {
+        let bad_nonce = self.is_problem("badNonce");
+        let retriable = bad_nonce || self.status.is_server_error() || self.is_rate_limit();
         let named = self.retry_after();
         let too_long = self.is_rate_limit() && named > Some(MAX_RATE_LIMIT_WAIT);
-        if !retriable || too_long || tries >= MAX_REQUEST_TRIES {
+        let enough = if bad_nonce {
+            elapsed >= MAX_NONCE_RETRY_TIME
+        } else {
+            tries >= MAX_REQUEST_TRIES
+        };
+        if !retriable || too_long || enough {
             return None;
         }
         let wait = match named {
@@ -497,6 +510,7 @@ fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
 /// [`acme_get`] with the retries of [`Parts::retry_delay`]. Go `Client.get`
 /// (`tempfork/acme/http.go:128-156`). `what` names the resource for the error.
 async fn acme_get_retrying(url: &Url, what: &str) -> Result<Parts, CertError> {
+    let start = tokio::time::Instant::now();
     let mut tries = 0;
     loop {
         tries += 1;
@@ -504,7 +518,7 @@ async fn acme_get_retrying(url: &Url, what: &str) -> Result<Parts, CertError> {
         if parts.status.is_success() {
             return Ok(parts);
         }
-        let Some(delay) = parts.retry_delay(tries) else {
+        let Some(delay) = parts.retry_delay(tries, start.elapsed()) else {
             return Err(status_err(what, &parts));
         };
         tokio::time::sleep(delay).await;
@@ -522,6 +536,8 @@ struct Session<'a> {
     kid: Option<String>,
     /// The nonce of the last answer, until a request uses it.
     nonce: Option<String>,
+    /// When the order started.
+    start: tokio::time::Instant,
 }
 
 impl Session<'_> {
@@ -543,9 +559,8 @@ impl Session<'_> {
     ///
     /// `payload` is empty (`&[]`) for POST-as-GET. `what` names the request for the error.
     async fn post(&mut self, what: &str, url: &Url, payload: &[u8]) -> Result<Parts, CertError> {
-        let mut tries = 0;
+        let (mut tries, mut refused_nonces) = (0, 0);
         loop {
-            tries += 1;
             let nonce = self.next_nonce().await?;
             let key = self.kid.as_deref().map_or(JwsKey::Jwk, JwsKey::Kid);
             let jws = build_jws(self.account_key, url.as_str(), &nonce, key, payload)?;
@@ -554,10 +569,17 @@ impl Session<'_> {
             if parts.status.is_success() {
                 return Ok(parts);
             }
-            let Some(delay) = parts.retry_delay(tries) else {
+            let bad_nonce = parts.is_problem("badNonce");
+            let count = if bad_nonce {
+                &mut refused_nonces
+            } else {
+                &mut tries
+            };
+            *count += 1;
+            let Some(delay) = parts.retry_delay(*count, self.start.elapsed()) else {
                 return Err(status_err(what, &parts));
             };
-            if parts.is_problem("badNonce") {
+            if bad_nonce {
                 // As in Go, trust no nonce from before this answer, and not the one in it.
                 self.nonce = None;
             }
@@ -637,6 +659,7 @@ pub async fn issue_certificate(
     account_key: &AcmeAccountKey,
     publisher: &(impl PublishTxt + Sync),
 ) -> Result<IssuedCert, CertError> {
+    let start = tokio::time::Instant::now();
     // 1. Directory.
     let dir = acme_get_retrying(directory_url, "directory").await?;
     // 2. The first request asks for a nonce.
@@ -645,6 +668,7 @@ pub async fn issue_certificate(
         directory: parse_directory(&dir.body)?,
         kid: None,
         nonce: None,
+        start,
     };
 
     // 3. newAccount (jwk header) → the account URL is the kid for all later requests.
@@ -1856,6 +1880,28 @@ mod tests {
         }
     }
 
+    /// Refused nonces do not use up the tries of a request. A CA behind several servers can refuse
+    /// many in a row.
+    #[tokio::test]
+    async fn many_refused_nonces_do_not_end_an_order() {
+        let refusals = MAX_REQUEST_TRIES as usize + 2;
+        let refused = || {
+            let (status, _, body) = problem("400 Bad Request", "badNonce");
+            (
+                "/new-order",
+                (status, "Retry-After: 0\r\n".to_owned(), body),
+            )
+        };
+        let ca = FakeCa::start(CaState {
+            scripted: std::iter::repeat_with(refused).take(refusals).collect(),
+            ..CaState::default()
+        })
+        .await;
+        ca.issue("node.tailnet.ts.net").await.unwrap();
+        assert_eq!(ca.requests("/new-order"), refusals + 1);
+        assert_eq!(ca.requests("/nonce"), refusals + 1, "a new nonce each time");
+    }
+
     /// A server error and a short rate limit are tried again; another refusal is final.
     #[tokio::test]
     async fn only_temporary_errors_are_tried_again() {
@@ -1916,7 +1962,7 @@ mod tests {
         };
         // Without the random part, which is at most a second.
         let secs = |p: &Parts, tries| {
-            let delay = p.retry_delay(tries)?;
+            let delay = p.retry_delay(tries, Duration::ZERO)?;
             Some((delay - Duration::from_millis(1)).as_secs())
         };
         let busy = parts(StatusCode::SERVICE_UNAVAILABLE, None, "");
@@ -1938,6 +1984,14 @@ mod tests {
             secs(&parts(StatusCode::BAD_REQUEST, None, nonce), 1),
             Some(1)
         );
+        // A refused nonce is tried again until the order takes too long.
+        let refused = parts(StatusCode::BAD_REQUEST, None, nonce);
+        let waits: Vec<_> = (1..=7).map(|n| secs(&refused, n)).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 10, 10, 10].map(Some));
+        assert_eq!(secs(&refused, 100), Some(10));
+        let last = MAX_NONCE_RETRY_TIME - Duration::from_secs(1);
+        assert!(refused.retry_delay(100, last).is_some());
+        assert_eq!(refused.retry_delay(1, MAX_NONCE_RETRY_TIME), None);
         let other = r#"{"type":"urn:ietf:params:acme:error:malformed"}"#;
         assert_eq!(secs(&parts(StatusCode::BAD_REQUEST, None, other), 1), None);
         assert_eq!(secs(&parts(StatusCode::NOT_FOUND, None, "<html>"), 1), None);
