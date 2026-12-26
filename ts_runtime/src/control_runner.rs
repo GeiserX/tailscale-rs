@@ -1911,10 +1911,9 @@ mod msg_impl {
                 };
                 self.spawn_request(replier, async move {
                     issuer.check_netmap()?;
-                    cache
-                        .get_or_issue(&name, None, &issuer)
-                        .await
-                        .and_then(|_| cache.resolver_for(&name))
+                    cache.get_or_issue(&name, None, &issuer).await?;
+                    // The listener asks the issuer on each handshake whether the name is still ours.
+                    cache.resolver_for(&name, Arc::new(issuer))
                 });
             }
 
@@ -4216,6 +4215,14 @@ mod cert_owner_tests {
         });
         assert!(issuer.owns("*.me.tail.ts.net"));
         assert!(!issuer.owns("*.other.tail.ts.net"));
+
+        // Control can withdraw the names again.
+        scope_tx.send_replace(CertScope {
+            netmap: true,
+            ..CertScope::default()
+        });
+        assert!(!issuer.owns("me.tail.ts.net"));
+        assert!(!issuer.owns("*.me.tail.ts.net"));
     }
 
     /// The runtime's cert entry points go through `get_or_issue`, which refuses a wildcard the
