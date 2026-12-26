@@ -353,8 +353,16 @@ fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// Whether `now` and `seen`, read from one path at two times, describe the same unchanged file. A
-/// rename keeps the modification time, so a file that came later has its own.
+/// rename keeps the modification time, so a file that came later has its own. Two files can still
+/// have the same time, so on Unix the file itself must be the same too.
 fn same_file(now: &std::fs::Metadata, seen: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (now.dev(), now.ino()) != (seen.dev(), seen.ino()) {
+            return false;
+        }
+    }
     now.is_file() && now.len() == seen.len() && now.modified().ok() == seen.modified().ok()
 }
 
@@ -2747,38 +2755,36 @@ mod tests {
     /// copy must not be dropped then.
     #[test]
     fn duplicate_is_kept_when_the_waiting_copy_goes_away() {
-        for replacement in [None, Some(b"other")] {
+        for replaced in [false, true] {
             let root = tmp_root();
             std::fs::create_dir_all(&root).unwrap();
             let partial = root.join("a.txt.partial");
             let waiting = root.join("a.txt");
-            std::fs::write(&waiting, b"hello").unwrap();
+            let next = root.join("next");
             let old = SystemTime::now() - Duration::from_secs(60);
-            std::fs::File::options()
-                .write(true)
-                .open(&waiting)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
+            for (path, bytes) in [(&waiting, b"hello"), (&next, b"other")] {
+                let mut file = std::fs::File::create(path).unwrap();
+                file.write_all(bytes).unwrap();
+                // On Unix the two files differ also when their times are equal.
+                if cfg!(unix) || path == &waiting {
+                    file.set_modified(old).unwrap();
+                }
+            }
             std::fs::write(&partial, b"hello").unwrap();
 
             finalize_rename_or_dedup_inner(&partial, "a.txt", 5, || {
                 std::fs::remove_file(&waiting).unwrap();
-                if let Some(bytes) = replacement {
-                    std::fs::write(&waiting, bytes).unwrap();
+                if replaced {
+                    std::fs::rename(&next, &waiting).unwrap();
                 }
             })
             .unwrap();
 
-            let kept = if replacement.is_some() {
-                "a (1).txt"
-            } else {
-                "a.txt"
-            };
+            let kept = if replaced { "a (1).txt" } else { "a.txt" };
             assert_eq!(
                 std::fs::read(root.join(kept)).ok().as_deref(),
                 Some(&b"hello"[..]),
-                "replacement: {replacement:?}"
+                "replaced: {replaced}"
             );
             assert!(!partial.exists());
             std::fs::remove_dir_all(&root).ok();
