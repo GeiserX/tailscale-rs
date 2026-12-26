@@ -5139,3 +5139,80 @@ async fn an_auth_key_that_control_quotes_is_removed() {
     let (json, _) = client.next_request("/machine/register", |_| true).await;
     assert_eq!(json["Auth"]["AuthKey"], KEY, "the key itself is sent");
 }
+
+#[tokio::test(start_paused = true)]
+async fn initial_auto_exit_node_placeholder_is_not_reported() {
+    let mut setup = Setup::default();
+    setup.config.exit_node = Some(crate::ExitNodeSelector::StableId(crate::StableNodeId(
+        "auto:any".into(),
+    )));
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    let (first, _) = client.next_update().await;
+    assert_eq!(first["Hostinfo"].get("ExitNodeID"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_auto_exit_node_does_not_overwrite_real_id() {
+    let mut setup = Setup::default();
+    setup.config.exit_node = Some(crate::ExitNodeSelector::StableId(crate::StableNodeId(
+        "n-real".into(),
+    )));
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    assert_eq!(
+        client.next_update().await.0["Hostinfo"]["ExitNodeID"],
+        "n-real"
+    );
+    client
+        .handle
+        .set_exit_node_id(Some(crate::StableNodeId("auto:any".into())));
+    client.handle.set_hostname("other".into());
+    let (changed, _) = client.next_update().await;
+    assert_eq!(changed["Hostinfo"]["ExitNodeID"], "n-real");
+    client.handle.set_exit_node_id(None);
+    assert_eq!(
+        client.next_update().await.0["Hostinfo"].get("ExitNodeID"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn auto_exit_node_placeholder_is_absent_at_registration_and_logout() {
+    let config = crate::Config {
+        exit_node: Some(crate::ExitNodeSelector::StableId(crate::StableNodeId(
+            "auto:any".into(),
+        ))),
+        ..Default::default()
+    };
+    let keys = ts_keys::NodeState::generate();
+    let (conn, mut received) = crate::tokio::fake_control::connect().await;
+    let carried = CarriedNodeState::default();
+    register_login(
+        &config,
+        &carried,
+        &config.server_url,
+        None,
+        None,
+        &keys,
+        &conn,
+    )
+    .await
+    .unwrap();
+    crate::tokio::logout::logout_with(&config, &carried, &config.server_url, &keys, &conn)
+        .await
+        .unwrap();
+    let ids = [0, 1].map(|_| {
+        received.try_recv().unwrap().1["Hostinfo"]
+            .get("ExitNodeID")
+            .cloned()
+    });
+    assert_eq!(ids, [None, None]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plaintext_store_reports_explicit_false() {
+    let mut setup = Setup::default();
+    setup.config.program.state_encrypted = Some(false);
+    let mut client = start_with(setup, |_| FakeControl::with_keep_alives());
+    let (first, _) = client.next_update().await;
+    assert_eq!(first["Hostinfo"]["StateEncrypted"], false);
+}

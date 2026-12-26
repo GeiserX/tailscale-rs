@@ -1075,7 +1075,17 @@ impl ControlHandle {
 
     /// Set which exit node this node uses (`Hostinfo.ExitNodeID`, Go
     /// `ipn/ipnlocal/local.go:7215-7226`), `None` for none.
+    ///
+    /// Go's `"auto:any"` placeholder (`ipn.UnresolvedExitNodeID`) means resolution is still pending,
+    /// so it is skipped here without overwriting the last real ID (Go
+    /// `ipn/ipnlocal/local.go:7239-7243,7773-7784`).
     pub fn set_exit_node_id(&self, id: Option<crate::StableNodeId>) {
+        if id
+            .as_ref()
+            .is_some_and(|id| id.0 == crate::config::UNRESOLVED_EXIT_NODE_ID)
+        {
+            return;
+        }
         let id = id.map_or_else(String::new, |id| id.0);
         self.carried.send_if_modified(|carried| {
             let changed = carried.exit_node_id.as_ref() != Some(&id);

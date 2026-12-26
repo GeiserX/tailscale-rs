@@ -8,6 +8,11 @@ lazy_static::lazy_static! {
     pub static ref DEFAULT_CONTROL_SERVER: Url = Url::parse("https://controlplane.tailscale.com/").unwrap();
 }
 
+/// Placeholder stable ID used while automatic exit-node selection is pending resolution
+/// (Go `ipn.UnresolvedExitNodeID`, `ipn/prefs.go:1194-1201`). Never sent in `Hostinfo.ExitNodeID`.
+#[cfg(feature = "async_tokio")]
+pub(crate) const UNRESOLVED_EXIT_NODE_ID: &str = "auto:any";
+
 /// The port mapper's options (NAT-PMP/PCP; Go `net/portmapper`). Transport-only, like the other
 /// dataplane fields: `ts_control` never reads it and does not depend on the port mapper.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1025,11 +1030,12 @@ impl Config {
     }
 
     /// The ID of the exit node at the start, empty for none. One chosen by address or name has an ID
-    /// only once the network map is there.
+    /// only once the network map is there, and Go's `"auto:any"` placeholder
+    /// (`ipn.UnresolvedExitNodeID`) is never sent to control.
     #[cfg(feature = "async_tokio")]
     pub(crate) fn exit_node_id(&self) -> &str {
         match &self.exit_node {
-            Some(crate::ExitNodeSelector::StableId(id)) => &id.0,
+            Some(crate::ExitNodeSelector::StableId(id)) if id.0 != UNRESOLVED_EXIT_NODE_ID => &id.0,
             _ => "",
         }
     }
