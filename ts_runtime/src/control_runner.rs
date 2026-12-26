@@ -645,6 +645,7 @@ impl ControlRunner {
         let config = &self.params.config;
         let keys = self.handoff.keys().clone();
         self.map_hold.blocked = self.backend.blocked();
+        let current = self.authority.ends_task(generation);
         let enforced = self
             .map_hold
             .take_task_result(
@@ -657,7 +658,11 @@ impl ControlRunner {
                 |authority, kind| start_tka_task(authority, config, keys, kind, self_ref),
             )
             .await;
-        self.update_tka_health();
+        // The result of a task that a logout ended says nothing: the logout cleared the warnings.
+        // Go drops it with its map (`ipn/ipnlocal/local.go:2111-2115`).
+        if current {
+            self.update_tka_health();
+        }
         let Some(authority) = enforced else {
             return;
         };
@@ -9017,12 +9022,8 @@ pub(crate) mod status_handoff_tests {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (state_tx, mut state_rx) = watch::channel(crate::DeviceState::Connecting);
         let config = ts_control::Config::default();
-        let registered = AsyncControlClient::unstarted_for_test(
-            &config,
-            &stack.env.keys,
-            Epoch::initial(),
-            LoginGen::next(),
-        );
+        let registered =
+            AsyncControlClient::with_logout_responder_for_test(&config, &stack.env.keys, || Ok(()));
         let runner = ControlRunner::spawn_with_mailbox(
             Params {
                 config,
@@ -9088,6 +9089,26 @@ pub(crate) mod status_handoff_tests {
                 .contains_key(crate::health::codes::NO_TAILNET_LOCK_STATE_DIR),
             "in-memory warning must stay while lock is active without a state dir"
         );
+
+        // After a logout, a sync result from before it does not bring the warning back.
+        runner.ask(map_status(None, &unsigned_self)).await.unwrap();
+        let locked_out = || {
+            let state = health.current_state();
+            state
+                .warnings
+                .contains_key(crate::health::codes::TAILNET_LOCK)
+        };
+        assert!(locked_out());
+        runner.ask(Logout).await.expect("logged out");
+        assert!(!locked_out(), "the logout clears the warning");
+        runner
+            .ask(TkaSynced {
+                result: Ok(crate::tka_chain::SyncOutcome::Unchanged),
+                generation: 0,
+            })
+            .await
+            .unwrap();
+        assert!(!locked_out(), "a stale sync result restored the warning");
     }
 
     /// A saved netmap must not survive a successful logout into the next user's login on the same
