@@ -169,20 +169,28 @@ fn write_both(a: (&mut *mut c_char, String), b: (&mut *mut c_char, String)) -> f
 /// [`ts_deinit`](crate::ts_deinit). The key file, if any, is left as it is, so a new device made from
 /// it has to log in again.
 ///
-/// Blocks while the device is still registering. Returns 0 on success and a negative number on
-/// error.
+/// Blocks while the device is still registering. Returns 0 on success, -2 when the device is logged
+/// out but its saved network map could not be removed from disk, and another negative number on any
+/// other error. After -2, call this again before [`ts_deinit`](crate::ts_deinit) to retry the
+/// removal. After any other error it is not confirmed that the device is logged out.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_logout(dev: Option<&device>) -> ffi::c_int {
     ffi_guard(move || {
         let dev = non_null!(dev, "logout", -1);
-        match TOKIO_RUNTIME.block_on(dev.inner.logout()) {
-            Ok(()) => 0,
-            Err(e) => {
-                tracing::error!(err = %e, "logout");
-                -1
-            }
-        }
+        logout_code(TOKIO_RUNTIME.block_on(dev.inner.logout()))
     })
+}
+
+/// What [`ts_logout`] returns for `result`.
+fn logout_code(result: Result<(), tailscale::LogoutError>) -> ffi::c_int {
+    let Err(e) = result else {
+        return 0;
+    };
+    tracing::error!(err = %e, "logout");
+    match e {
+        tailscale::LogoutError::CacheClearFailed => -2,
+        _ => -1,
+    }
 }
 
 /// Replace this device's whole Serve config and bind its ports on the tailnet (like
@@ -524,6 +532,16 @@ mod tests {
         assert_eq!(ts_logout(None), -1);
         assert!(ts_watch_ipn_bus(None, 0).is_none());
         ts_ipn_bus_close(None);
+    }
+
+    /// Only -2 tells the caller that the device is logged out and a second call has work left.
+    #[test]
+    fn logout_tells_a_leftover_network_map_from_a_failure() {
+        use tailscale::LogoutError;
+
+        assert_eq!(logout_code(Ok(())), 0);
+        assert_eq!(logout_code(Err(LogoutError::CacheClearFailed)), -2);
+        assert_eq!(logout_code(Err(LogoutError::NetworkError)), -1);
     }
 
     /// The two outputs of [`ts_suggest_exit_node`] are written together or not at all.

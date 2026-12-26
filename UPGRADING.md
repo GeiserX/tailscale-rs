@@ -107,6 +107,8 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - `ts_control::LogoutError` has the new variant `CacheClearFailed`. It is returned when control
   confirmed the logout, but removing the local cached network map failed; a second logout retries
   the removal. Add an arm for it where you match all variants.
+- For this case the C function `ts_logout` returns -2. Call it again before `ts_deinit`. It returns -1
+  for every other error, and then it is not confirmed that the device is logged out.
 
 ### DERP client
 

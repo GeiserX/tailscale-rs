@@ -1810,8 +1810,10 @@ impl Runtime {
     /// client accepts the logout, the map poll stays stopped whether or not the expiry request
     /// succeeds. If the client's command queue is full, the runner returns
     /// [`ts_control::LogoutError::NetworkError`] at once: the logout was not submitted, the map
-    /// poll keeps running, and no expiry request was sent. So an error never confirms
-    /// deregistration. The caller shuts the runtime down after a logout either way (with
+    /// poll keeps running, and no expiry request was sent. So an error does not confirm
+    /// deregistration, except [`ts_control::LogoutError::CacheClearFailed`]: control expired the
+    /// key, but the saved network map is still on disk, and another logout before the shutdown
+    /// retries its removal. The caller shuts the runtime down after a logout either way (with
     /// [`graceful_shutdown`](Self::graceful_shutdown)); the logout does not do it, and does not
     /// touch the on-disk node key. The kameo delegated-reply send error is flattened the same way
     /// as `fetch_id_token`: a handler error carries the real [`ts_control::LogoutError`]; any other

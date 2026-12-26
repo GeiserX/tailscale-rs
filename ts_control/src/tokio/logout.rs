@@ -84,6 +84,9 @@ impl fmt::Display for LogoutInternalErrorKind {
 }
 
 /// Errors from a logout request.
+///
+/// [`CacheClearFailed`](Self::CacheClearFailed) is the only one that confirms the logout. After any
+/// other, control may or may not have expired the node key.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum LogoutError {
     /// A transient network error; the request may succeed on retry. The node may or may not have
@@ -94,7 +97,7 @@ pub enum LogoutError {
     #[error("error logging out: {0}")]
     Internal(LogoutInternalErrorKind),
     /// Control confirmed the logout, but the local cached network map could not be removed from
-    /// disk. A second logout retries the removal.
+    /// disk. Log out again before the shutdown: that retries the removal.
     #[error("control confirmed logout, but removing the cached network map failed")]
     CacheClearFailed,
 }
