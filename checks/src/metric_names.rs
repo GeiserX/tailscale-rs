@@ -43,7 +43,12 @@ pub fn run(_args: &Args) -> BoxResult<()> {
 fn names(source: &str) -> impl Iterator<Item = &str> {
     CONSTRUCTORS.iter().flat_map(move |constructor| {
         source.split(constructor).skip(1).filter_map(|arguments| {
-            let (name, _) = arguments.trim_start().strip_prefix('"')?.split_once('"')?;
+            let literal = arguments.trim_start();
+            // A raw string, with or without `#`.
+            let literal = literal
+                .strip_prefix('r')
+                .map_or(literal, |raw| raw.trim_start_matches('#'));
+            let (name, _) = literal.strip_prefix('"')?.split_once('"')?;
             Some(name)
         })
     })
@@ -61,17 +66,31 @@ mod tests {
 
     #[test]
     fn finds_names_and_tells_bad_ones() {
-        let source = r#"
+        let source = r###"
             Metric::new_gauge("a_1").set(1);
             new_counter(
                 "4b",
             );
             Metric::new_counter_with_reason("c-d", "4_is_fine_here");
             Metric::new_counter(name);
-        "#;
+            Metric::new_counter(reason);
+            Metric::new_gauge(r"5e");
+            Metric::new_gauge(r"f_1");
+            Metric::new_gauge(r#"6g"#);
+        "###;
         let mut all: Vec<_> = names(source).map(|name| (name, is_valid(name))).collect();
         all.sort_unstable();
-        assert_eq!(all, [("4b", false), ("a_1", true), ("c-d", false)]);
+        assert_eq!(
+            all,
+            [
+                ("4b", false),
+                ("5e", false),
+                ("6g", false),
+                ("a_1", true),
+                ("c-d", false),
+                ("f_1", true),
+            ]
+        );
         assert!(!is_valid(""));
     }
 }
