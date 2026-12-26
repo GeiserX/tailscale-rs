@@ -511,8 +511,9 @@ fn parse_directory(body: &[u8]) -> Result<Directory, CertError> {
 
 /// [`acme_get`] with the retries of [`Parts::retry_delay`]. Go `Client.get`
 /// (`tempfork/acme/http.go:128-156`). `what` names the resource for the error.
+///
+/// The request has no nonce that the CA could refuse, so such an answer gets no extra time.
 async fn acme_get_retrying(url: &Url, what: &str) -> Result<Parts, CertError> {
-    let start = tokio::time::Instant::now();
     let mut tries = 0;
     loop {
         tries += 1;
@@ -520,7 +521,7 @@ async fn acme_get_retrying(url: &Url, what: &str) -> Result<Parts, CertError> {
         if parts.status.is_success() {
             return Ok(parts);
         }
-        let Some(delay) = parts.retry_delay(tries, start.elapsed()) else {
+        let Some(delay) = parts.retry_delay(tries, MAX_NONCE_RETRY_TIME) else {
             return Err(status_err(what, &parts));
         };
         tokio::time::sleep(delay).await;
@@ -1945,6 +1946,21 @@ mod tests {
         let (status, _, body) = problem(status, kind);
         let answer = (status, "Retry-After: 0\r\n".to_owned(), body);
         vec![(path, answer); count]
+    }
+
+    /// A CA that wrongly refuses the nonce of a plain GET gets the usual tries, not ten minutes.
+    #[tokio::test]
+    async fn a_plain_get_has_the_usual_tries() {
+        let tries = MAX_REQUEST_TRIES as usize;
+        let ca = FakeCa::start(CaState {
+            scripted: repeated("/nonce", "400 Bad Request", "badNonce", tries + 2),
+            ..CaState::default()
+        })
+        .await;
+        let url = ca.directory.join("/nonce").unwrap();
+        let err = acme_get_retrying(&url, "newNonce").await.err().unwrap();
+        assert!(err.to_string().contains("badNonce"), "{err}");
+        assert_eq!(ca.requests("/nonce"), tries);
     }
 
     /// The time to get a new nonce counts too. After the first tries, the request is not sent again
