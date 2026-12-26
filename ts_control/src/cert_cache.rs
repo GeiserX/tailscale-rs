@@ -73,10 +73,10 @@ pub const MAX_CONCURRENT_RENEWALS: usize = 4;
 /// How long a background renewal attempt waits for the per-domain lock (5 minutes).
 ///
 /// A synchronous issuance can hold the lock through a long ACME order, and a renewal slot parked
-/// on that lock must not stall other domains. Issuance itself has no overall deadline here (Go has
-/// one, `issuanceTimeout` in `feature/acme/cert.go:236-239`): each ACME request has its own timeout,
-/// polling stops after a fixed number of tries, a request is sent again only a fixed number of times
-/// or, after a refused nonce, for a fixed time, and each `Retry-After` wait is capped.
+/// on that lock must not stall other domains. Issuance itself has no overall deadline here, as in
+/// Go v1.106.8 (`issuanceTimeout` came later): each ACME request has its own timeout, polling stops
+/// after a fixed number of tries, a request is sent again only a fixed number of times or for a fixed
+/// time, and each `Retry-After` wait is capped.
 pub const RENEWAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Compute the exponential retry backoff for `consecutive_failures` (1-indexed).
