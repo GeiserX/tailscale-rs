@@ -444,7 +444,12 @@ const VIA_ADDITIONS_ENV: &str = "TS_4VIA6_ALLOW_LOCAL";
 
 /// The targets of [`VIA_ADDITIONS_ENV`], read once.
 static VIA_ADDITIONS: LazyLock<Vec<RangeInclusive<Ipv4Addr>>> = LazyLock::new(|| {
-    let value = std::env::var(VIA_ADDITIONS_ENV).unwrap_or_default();
+    // The unit tests expect no exceptions, whatever is set where they run.
+    let value = if cfg!(test) {
+        String::new()
+    } else {
+        std::env::var(VIA_ADDITIONS_ENV).unwrap_or_default()
+    };
     let (ranges, rejected) = parse_via_additions(&value);
     for entry in rejected {
         tracing::warn!(
