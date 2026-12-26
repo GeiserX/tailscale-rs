@@ -365,20 +365,52 @@ fn is_still_there(path: &Path, seen: &std::fs::Metadata, compared: File) -> io::
     Ok(Handle::from_file(now)? == Handle::from_file(compared)?)
 }
 
-/// Rename `partial` to `base` (or a numbered conflict name up to 10 retries) in its directory,
+/// An upload that has all its bytes and is not published yet.
+struct Upload<'a> {
+    /// The receive folder as configured, so with its links.
+    root: &'a Path,
+    /// The partial file, in the folder that `root` was when the upload started.
+    partial: &'a Path,
+    /// The open partial file. No other file can have its identity while it is open.
+    file: Handle,
+}
+
+impl Upload<'_> {
+    /// Fail if the receive folder or the partial file was replaced since the upload started. Nobody
+    /// would look for the file in the old folder, and a new folder can have another partial file with
+    /// the same name. The sender must not take the file as delivered then (Go fails for a missing one,
+    /// `feature/taildrop/fileops_fs.go:114-124`).
+    fn check_not_replaced(&self) -> io::Result<()> {
+        let now = open_nofollow(std::fs::OpenOptions::new().read(true), self.partial)?;
+        if self.partial.parent() == Some(self.root.canonicalize()?.as_path())
+            && Handle::from_file(now)? == self.file
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the receive folder was replaced during the upload",
+        ))
+    }
+}
+
+/// Rename the partial file to `base` (or a numbered conflict name up to 10 retries) in its directory,
 /// deduplicating against any existing candidate with the same size and SHA-256 digest by removing
-/// `partial` instead of creating a numbered copy (Go `fsFileOps.Rename`,
+/// the partial file instead of creating a numbered copy (Go `fsFileOps.Rename`,
 /// `feature/taildrop/fileops_fs.go:109-165`).
 ///
 /// Count even dangling symlinks as occupied, and never follow a symlink when comparing or renaming.
-fn finalize_rename_or_dedup(partial: &Path, base: &str, want_size: u64) -> io::Result<()> {
-    finalize_rename_or_dedup_inner(partial, base, want_size, || {})
+///
+/// A comparison can take long, so [`Upload::check_not_replaced`] runs directly before each step that
+/// publishes or drops the partial file.
+fn finalize_rename_or_dedup(upload: &Upload<'_>, base: &str, want_size: u64) -> io::Result<()> {
+    finalize_rename_or_dedup_inner(upload, base, want_size, || {})
 }
 
 /// [`finalize_rename_or_dedup`] with a hook that runs after a waiting file was found to be equal,
 /// so a test can take that file exactly then.
 fn finalize_rename_or_dedup_inner(
-    partial: &Path,
+    upload: &Upload<'_>,
     base: &str,
     want_size: u64,
     mut after_equal: impl FnMut(),
@@ -389,6 +421,7 @@ fn finalize_rename_or_dedup_inner(
     // SHA-256 reads never stall unrelated renames.
     static RENAME_MU: Mutex<()> = Mutex::new(());
 
+    let partial = upload.partial;
     let mut dst_name = base.to_owned();
     let mut partial_hash: Option<[u8; 32]> = None;
 
@@ -398,6 +431,7 @@ fn finalize_rename_or_dedup_inner(
             let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
             match std::fs::symlink_metadata(&dst_path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    upload.check_not_replaced()?;
                     std::fs::rename(partial, &dst_path)?;
                     return Ok(());
                 }
@@ -430,6 +464,7 @@ fn finalize_rename_or_dedup_inner(
                     // copy only if that file is still there.
                     let _rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
                     if is_still_there(&dst_path, &seen, compared).unwrap_or(false) {
+                        upload.check_not_replaced()?;
                         std::fs::remove_file(partial)?;
                         return Ok(());
                     }
@@ -1037,18 +1072,12 @@ impl TaildropStore {
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             file.flush()?;
             file.sync_all()?;
-            drop(file);
-
-            // If the receive folder was replaced during the upload, nobody would find the file in
-            // the old one. Fail as Go does (`feature/taildrop/fileops_fs.go:114-124`), so that the
-            // sender does not take it as delivered.
-            if partial.parent() != Some(root.canonicalize()?.as_path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "the receive folder was replaced during the upload",
-                ));
-            }
-            finalize_rename_or_dedup(&partial, &base, total)?;
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_file(file)?,
+            };
+            finalize_rename_or_dedup(&upload, &base, total)?;
             // The blocking task can outlive a cancelled put. Keep the name claimed until rename
             // so a concurrent resume cannot truncate the partial during finalization.
             drop(claim);
@@ -1901,6 +1930,42 @@ mod tests {
         assert!(matches!(upload, Err(TaildropError::Io(_))), "{upload:?}");
         assert!(store.waiting_files().unwrap().is_empty());
         assert!(!target.join("a.txt").exists());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A new folder at the same path has another partial file with the same name. The upload must not
+    /// publish that one as its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_fails_when_its_partial_file_is_another_one_now() {
+        let base = tmp_root();
+        let (root, old) = (base.join("receive"), base.join("old"));
+        let store = TaildropStore::new(&root).unwrap();
+        let partial = root.join("a.txt.partial");
+
+        let (mut sender, body) = tokio::io::duplex(64);
+        let upload = store.put_file("a.txt", body, 0, 6);
+        let replace = async {
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"abc")
+                .await
+                .unwrap();
+            while !partial.exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::rename(&root, &old).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&partial, b"other!").unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut sender, b"def")
+                .await
+                .unwrap();
+            drop(sender);
+        };
+        let (upload, ()) = tokio::join!(upload, replace);
+        assert!(matches!(upload, Err(TaildropError::Io(_))), "{upload:?}");
+        assert!(store.waiting_files().unwrap().is_empty());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"other!");
+        assert_eq!(std::fs::read(old.join("a.txt.partial")).unwrap(), b"abcdef");
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -2812,7 +2877,14 @@ mod tests {
             }
             std::fs::write(&partial, b"hello").unwrap();
 
-            finalize_rename_or_dedup_inner(&partial, "a.txt", 5, || {
+            let root = root.canonicalize().unwrap();
+            let partial = root.join("a.txt.partial");
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_path(&partial).unwrap(),
+            };
+            finalize_rename_or_dedup_inner(&upload, "a.txt", 5, || {
                 std::fs::remove_file(&waiting).unwrap();
                 if replaced {
                     std::fs::rename(&next, &waiting).unwrap();
@@ -2828,6 +2900,43 @@ mod tests {
             );
             assert!(!partial.exists());
             std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
+    /// The link to the receive folder gets another target while the bytes of a waiting copy are
+    /// compared. The waiting copy is still there, or taken.
+    #[cfg(unix)]
+    #[test]
+    fn upload_fails_when_the_root_is_replaced_during_the_comparison() {
+        for taken in [false, true] {
+            let base = tmp_root();
+            for folder in ["first", "second"] {
+                std::fs::create_dir_all(base.join(folder)).unwrap();
+            }
+            let base = base.canonicalize().unwrap();
+            let (first, second) = (base.join("first"), base.join("second"));
+            let root = base.join("receive");
+            std::os::unix::fs::symlink(&first, &root).unwrap();
+            let (partial, waiting) = (first.join("a.txt.partial"), first.join("a.txt"));
+            std::fs::write(&partial, b"hello").unwrap();
+            std::fs::write(&waiting, b"hello").unwrap();
+
+            let upload = Upload {
+                root: &root,
+                partial: &partial,
+                file: Handle::from_path(&partial).unwrap(),
+            };
+            let result = finalize_rename_or_dedup_inner(&upload, "a.txt", 5, || {
+                std::fs::remove_file(&root).unwrap();
+                std::os::unix::fs::symlink(&second, &root).unwrap();
+                if taken {
+                    std::fs::remove_file(&waiting).unwrap();
+                }
+            });
+            assert!(result.is_err(), "taken: {taken}");
+            assert!(partial.exists(), "taken: {taken}");
+            assert_eq!(waiting.exists(), !taken);
+            std::fs::remove_dir_all(&base).ok();
         }
     }
 
