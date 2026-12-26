@@ -2017,6 +2017,54 @@ mod tests {
         handle.cancel();
     }
 
+    /// Handshakes without a certificate do not wake the loop while the order runs, or during the
+    /// backoff after it failed, so they never add an order.
+    #[tokio::test]
+    async fn handshakes_without_a_certificate_do_not_repeat_a_pending_or_failed_order() {
+        let domain = "node.tail.ts.net";
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let cache = Arc::new(CertCache::with_clock(
+            Arc::clone(&clock) as Arc<dyn CertClock>
+        ));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        issuer.gate = Some(Arc::clone(&gate));
+        issuer.set_fail(true);
+        let issuer = Arc::new(issuer);
+        let settle = async || {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let resolver = cache.resolver_for(domain, any_name()).unwrap();
+        let acceptor = tls_acceptor_with_resolver(resolver).unwrap();
+        let mut handle = cache.spawn_renewal_loop(Arc::clone(&issuer) as Arc<dyn CertIssuer>);
+        settle().await;
+        assert_eq!(issuer.calls(), 1, "the first order");
+
+        for (failures, when) in [(0, "pending"), (1, "failed")] {
+            assert_eq!(cache.consecutive_failures(domain), failures);
+            let wakes = *cache.wake.borrow();
+            for _ in 0..8 {
+                assert!(!serves(&acceptor, domain).await);
+            }
+            settle().await;
+            assert_eq!(*cache.wake.borrow(), wakes, "{when}");
+            assert_eq!(issuer.calls(), 1, "{when}");
+            gate.notify_one();
+            settle().await;
+        }
+
+        // The backoff has run out: the next handshake starts the second order.
+        clock.advance(TimeDelta::seconds(61));
+        assert!(!serves(&acceptor, domain).await);
+        settle().await;
+        assert_eq!(issuer.calls(), 2);
+        handle.cancel();
+    }
+
     #[tokio::test]
     async fn renewal_failure_keeps_old_cert_and_applies_exponential_backoff() {
         let domain = "node.tail.ts.net";
