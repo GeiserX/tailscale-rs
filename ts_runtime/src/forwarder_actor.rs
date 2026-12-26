@@ -9,33 +9,22 @@
 //!
 //! [`NetstackActor`]: crate::netstack_actor::NetstackActor
 
-use std::{
-    net::IpAddr,
-    sync::{Arc, RwLock},
-};
-
-use kameo::{
-    actor::ActorRef,
-    message::{Context, Message},
-};
+use kameo::actor::ActorRef;
 use netstack::{
     HasChannel,
     netcore::{Channel, NetstackControl},
 };
 use tokio::task::JoinSet;
-use ts_bart::RoutingTable;
 use ts_forwarder::{
     Admit, DirectDialer, ExitDnsDialer, FlowLimits, Forwarder, HostExitDialer, PortGate,
     ProxyExitDialer, RealDialer, RouteTable, RouteUpdater, SynGate,
 };
-use ts_transport::PeerId;
 
 use crate::{
     Error,
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
     env::Env,
-    peer_tracker::PeerDb,
-    src_filter::SourceFilterState,
+    src_filter::SourceOwners,
 };
 
 pub struct ForwarderActor {
@@ -44,20 +33,6 @@ pub struct ForwarderActor {
     /// Live handle to swap the forwarder's accept/dial route table at runtime (a
     /// `set_advertise_routes`). New flows see the new set; in-flight flows keep their classification.
     route_updater: RouteUpdater,
-    owners: SourceOwners,
-}
-
-/// The table by which the dataplane checks which peer may send from an address, and those peers.
-/// The forwarder counts flows by the control ID of the node, because a new key makes the node another
-/// peer while its flows are open. Each network map replaces both at once, and nobody holds the lock for longer than one
-/// lookup.
-type SourceOwners = Arc<RwLock<(Arc<ts_bart::Table<PeerId>>, Arc<PeerDb>)>>;
-
-fn owner_of(owners: &SourceOwners, source: IpAddr) -> Option<u64> {
-    let owners = owners.read().unwrap_or_else(|e| e.into_inner());
-    let (table, peers) = &*owners;
-    let node = peers.peers().get(table.lookup(source)?)?;
-    Some(node.id.cast_unsigned())
 }
 
 /// Build a [`Forwarder`] with the given dialer and spawn its run loop onto `joinset`.
@@ -94,7 +69,7 @@ fn spawn_forwarder<D: RealDialer>(
         ),
     };
     forwarder.set_flow_limits(limits);
-    forwarder.set_peer_lookup(move |source| owner_of(&owners, source));
+    forwarder.set_peer_lookup(move |source| owners.node_at(source));
     let syn_gate = forwarder.syn_gate_with_ping_replies(
         ingress,
         rejection_sender(replies.clone(), budget),
@@ -252,11 +227,9 @@ impl kameo::Actor for ForwarderActor {
 
     async fn on_start(
         (env, config, forward_memory, netstack_up, netstack_down): Self::Args,
-        slf: ActorRef<Self>,
+        _: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
-        // Before the first network map: whoever publishes the table starts after this.
-        env.subscribe::<SourceFilterState>(&slf).await?;
-        let owners = SourceOwners::default();
+        let owners = env.source_owners.clone();
         let limits = crate::forwarder_limits::flow_limits(&config, forward_memory);
         let max_batch_bytes = crate::netstack_actor::EGRESS_BATCH.saturating_mul(config.mtu);
         let (
@@ -440,7 +413,6 @@ impl kameo::Actor for ForwarderActor {
             joinset,
             channel,
             route_updater,
-            owners,
         })
     }
 
@@ -470,18 +442,6 @@ impl ForwarderActor {
     #[message]
     pub fn update_routes(&self, routes: Vec<ipnet::IpNet>) {
         self.route_updater.update(RouteTable::new(routes));
-    }
-}
-
-impl Message<SourceFilterState> for ForwarderActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
-        let mut owners = self.owners.write().unwrap_or_else(|e| e.into_inner());
-        let old = std::mem::replace(&mut *owners, (msg.0, msg.1));
-        drop(owners);
-        // After the lock, because it can be large.
-        drop(old);
     }
 }
 
@@ -796,7 +756,7 @@ mod tests {
 
     /// A forwarder with room for 9 TCP connections, of which a peer that is alone gets 6.
     struct SmallForwarder {
-        env: Env,
+        dataplane: kameo::actor::ActorRef<crate::dataplane::DataplaneActor>,
         forwarder: kameo::actor::ActorRef<ForwarderActor>,
         down: tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>,
         up: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
@@ -825,11 +785,12 @@ mod tests {
             );
             let (down, down_rx) = tokio::sync::mpsc::unbounded_channel();
             let memory = Some(9 * (512 << 10));
-            let args = (env.clone(), Default::default(), memory, replies, down_rx);
+            let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+            let args = (env, Default::default(), memory, replies, down_rx);
             let forwarder = ForwarderActor::spawn(args);
             forwarder.ask(GetChannel).await.unwrap();
             Self {
-                env,
+                dataplane,
                 forwarder,
                 down,
                 up,
@@ -838,19 +799,14 @@ mod tests {
             }
         }
 
-        /// Returns when the forwarder has these peers.
-        async fn publish(&self, peers: &crate::peer_tracker::PeerDb) {
+        /// Returns when the dataplane lets these peers send. Nobody else hears of them, so the forwarder
+        /// must know them from then on.
+        async fn install(&self, peers: &crate::peer_tracker::PeerDb) {
             use crate::src_filter::{SourceFilterState, source_filter};
 
             let filter = source_filter(peers, true, None);
             let state = SourceFilterState(filter.into(), peers.clone().into());
-            self.env.publish(state).await.unwrap();
-            // The bus answers in order, and so does the forwarder.
-            self.env
-                .subscribe::<SourceFilterState>(&self.forwarder)
-                .await
-                .unwrap();
-            self.forwarder.ask(GetChannel).await.unwrap();
+            self.dataplane.ask(state).await.unwrap();
         }
 
         /// Whether a connection from `src` is accepted.
@@ -912,7 +868,7 @@ mod tests {
         let mut peers = crate::peer_tracker::PeerDb::default();
         peers.upsert(&router(1));
         peers.upsert(&plain_node(2, 2));
-        small.publish(&peers).await;
+        small.install(&peers).await;
 
         let open = small.connect_from_subnet(0x100).await;
         assert!(
@@ -922,6 +878,7 @@ mod tests {
         assert_eq!(open, 6);
         assert!(!small.connects("fd7a:115c:a1e0::1").await);
         small.forwarder.kill();
+        small.dataplane.kill();
     }
 
     /// A node with a new key is a new peer, but its open connections still count for it. Another node
@@ -932,14 +889,15 @@ mod tests {
         let mut peers = crate::peer_tracker::PeerDb::default();
         let before = peers.upsert(&router(1));
         peers.upsert(&plain_node(2, 2));
-        small.publish(&peers).await;
+        small.install(&peers).await;
         assert_eq!(small.connect_from_subnet(0x100).await, 6);
 
         assert_ne!(peers.upsert(&router(3)), before);
-        small.publish(&peers).await;
+        small.install(&peers).await;
         assert_eq!(small.connect_from_subnet(0x200).await, 0);
         assert!(small.connects("fd7a:115c:a1e0::2").await);
         small.forwarder.kill();
+        small.dataplane.kill();
     }
 
     /// Inline IPv6 rejections in the forwarder ingress pump never block when the bounded
