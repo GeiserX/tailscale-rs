@@ -410,6 +410,9 @@ jobs:
       # ring-only feature set: `tailscale` has no `default` feature, so `--no-default-features`
       # leaves `ssh`/`axum` off while keeping the full tailnet/TLS (ring) daemon path.
       MUSL_FLAGS: -p geiserx_tailscale --no-default-features
+      # target/ is restored from an earlier run of `main`. With its incremental state, rustc can stop
+      # with "Found unstable fingerprints". `Cross.toml` forwards this one too.
+      CARGO_INCREMENTAL: 0
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
