@@ -220,6 +220,9 @@ async fn measure_and_publish_with(
     sock: Option<&Arc<MagicSock>>,
     derp_map: &ts_control::DerpMap,
 ) {
+    // Before the check below: the wait for another netcheck can outlast the network.
+    let mut client = client.lock().await;
+
     // Go `wgengine/magicsock/magicsock.go:1051-1053`: when the network is down, do not run a
     // netcheck or count it as a report.
     if !env.network_up().await {
@@ -230,7 +233,7 @@ async fn measure_and_publish_with(
     let mut config = ReportConfig::default();
     limit_report_config(env, sock, &mut config);
 
-    let (latencies, ipv6) = match client.lock().await.get_report(derp_map, &config).await {
+    let (latencies, ipv6) = match client.get_report(derp_map, &config).await {
         Ok(report) => {
             if !env.network_up().await {
                 tracing::trace!("network went down during measurement; discarding report");
@@ -250,10 +253,13 @@ async fn measure_and_publish_with(
                 return;
             }
             tracing::warn!(error = %e, "full netcheck failed; falling back to HTTPS latency probe");
-            let latencies = ts_netcheck::measure_derp_map(derp_map, &Default::default()).await;
+            let Some(latencies) = measure_by_https(env, derp_map).await else {
+                return;
+            };
             (latencies, None)
         }
     };
+    drop(client);
 
     tracing::trace!(?latencies, "measurement complete");
 
@@ -266,6 +272,20 @@ async fn measure_and_publish_with(
     {
         tracing::error!(error = %e, "publishing");
     };
+}
+
+/// The latencies by HTTPS alone, for when no netcheck can run. `None` if the network went down
+/// meanwhile.
+async fn measure_by_https(
+    env: &Env,
+    derp_map: &ts_control::DerpMap,
+) -> Option<Vec<ts_netcheck::RegionResult>> {
+    let latencies = ts_netcheck::measure_derp_map(derp_map, &Default::default()).await;
+    if !env.network_up().await {
+        tracing::trace!("network went down during measurement; discarding fallback");
+        return None;
+    }
+    Some(latencies)
 }
 
 impl DerpLatencyMeasurer {
@@ -1077,6 +1097,92 @@ mod tests {
         assert!(env.last_netcheck_report().is_some());
 
         shutdown_tx.send(true).unwrap();
+    }
+
+    /// A map with one region at `127.0.0.1`: STUN on `stun_port`, HTTPS on `https_port`.
+    fn one_region(stun_port: u16, https_port: u16) -> ts_control::DerpMap {
+        let mut server =
+            ts_derp::ServerConnInfo::default_from_url(&url::Url::parse("https://r1.test").unwrap())
+                .unwrap();
+        server.ipv4 = ts_derp::IpUsage::FixedAddr(Ipv4Addr::LOCALHOST);
+        server.ipv6 = ts_derp::IpUsage::Disable;
+        server.stun_port = Some(stun_port);
+        server.https_port = https_port;
+        ts_control::DerpMap::from_iter([(
+            RegionId(core::num::NonZeroU32::new(1).unwrap()),
+            ts_control::DerpRegion {
+                info: ts_derp::RegionInfo {
+                    name: "R1".to_owned(),
+                    code: "r1".to_owned(),
+                    no_measure_no_home: false,
+                },
+                servers: vec![server],
+            },
+        )])
+    }
+
+    /// A measurement that waited for another netcheck sends nothing if the network went down
+    /// meanwhile.
+    #[tokio::test]
+    async fn no_probe_when_the_network_went_down_during_the_wait_for_the_client() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        let health = crate::health::HealthTracker::new();
+        env.report_network(&health, true).await.unwrap();
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let map = one_region(stun.local_addr().unwrap().port(), 1);
+        let client = Arc::new(tokio::sync::Mutex::new(NetcheckClient::default()));
+
+        let other = client.clone().lock_owned().await;
+        let task = tokio::spawn({
+            let (client, env, map) = (client.clone(), env.clone(), map);
+            async move { measure_and_publish_with(&client, &env, None, &map).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        env.report_network(&health, false).await.unwrap();
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the measurement ends")
+            .unwrap();
+        let mut buf = [0; 64];
+        assert!(stun.try_recv(&mut buf).is_err(), "a probe was sent");
+    }
+
+    /// The HTTPS fallback gives no result if the network went down while it ran.
+    #[tokio::test]
+    async fn the_https_fallback_is_dropped_when_the_network_goes_down() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            forwarder_cfg(false),
+        );
+        let health = crate::health::HealthTracker::new();
+        env.report_network(&health, true).await.unwrap();
+        let https = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let map = one_region(1, https.local_addr().unwrap().port());
+
+        let up = async {
+            // The probe has begun. It fails when the server hangs up.
+            drop(https.accept().await.unwrap());
+        };
+        let (kept, ()) = tokio::join!(measure_by_https(&env, &map), up);
+        assert!(kept.is_some(), "a result with the network up counts");
+
+        let down = async {
+            let (probe, _) = https.accept().await.unwrap();
+            env.report_network(&health, false).await.unwrap();
+            drop(probe);
+            // A retry finds nobody.
+            drop(https);
+        };
+        let (dropped, ()) = tokio::join!(measure_by_https(&env, &map), down);
+        assert!(dropped.is_none());
     }
 
     /// `DerpLatencyMeasurer` wires the runner's `home_region` watch into `NetcheckClient::set_home_derp`,
