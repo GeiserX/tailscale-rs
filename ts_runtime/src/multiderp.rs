@@ -539,6 +539,19 @@ impl Redial {
     }
 }
 
+/// When the newest frame for the region was queued, sent or not: Go's `activeDerp.lastWrite`, which
+/// a send sets before the frame waits for the writer (`wgengine/magicsock/derp.go:363,378`).
+fn last_queued(
+    redial: &Redial,
+    from_dataplane: &UnderlayFromDataplane,
+    disco_rx: &drop_oldest::Receiver<NodePublicKey, Vec<u8>>,
+) -> Option<Stamp> {
+    redial
+        .last_write
+        .max(from_dataplane.newest_queued())
+        .max(disco_rx.newest())
+}
+
 /// Whether something queued at `at` has waited too long to be sent, or to keep a region in use.
 fn expired(at: Stamp) -> bool {
     at.at.elapsed() >= DERP_INACTIVE_CLEANUP
@@ -1478,14 +1491,15 @@ where
             // does not keep this node connected to it (wgengine/magicsock/derp.go:997-1027).
             // The handshake can take that long too: then this closes at once, unless something newer
             // is queued.
-            let inactivity_timeout = redial
-                .last_write
-                .filter(|_| !*home_derp_rx.borrow())
-                .map(|at| at.at + DERP_INACTIVE_CLEANUP);
-
             let has_reply = !pending_replies.is_empty();
             let has_disco = disco_rx.newest().is_some();
             let has_data = from_dataplane.newest_queued().is_some();
+            // As in Go, the time counts from when a frame was queued, also for one that waits
+            // behind a stuck write: the region closes then, and does not wait for the write.
+            let inactivity_timeout = last_queued(redial, from_dataplane, disco_rx)
+                .filter(|_| !*home_derp_rx.borrow())
+                .map(|at| at.at + DERP_INACTIVE_CLEANUP);
+
             let allow_reply = writer_ready
                 && allow_write(WriteTurn::Reply, write_turn, has_reply, has_disco, has_data);
             let allow_disco = writer_ready
@@ -1639,9 +1653,9 @@ where
                 },
 
                 _ = option_timeout(inactivity_timeout) => {
+                    // A frame queued during the wait moves the deadline.
                     if !*home_derp_rx.borrow()
-                        && from_dataplane.newest_queued().is_none()
-                        && disco_rx.newest().is_none()
+                        && last_queued(redial, from_dataplane, disco_rx).is_none_or(expired)
                     {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
                         break;
@@ -7847,6 +7861,185 @@ mod tests {
                 "unsent frames from connection 1 must be delivered on connection 2"
             );
         }
+    }
+
+    /// A connection whose writes wait for a permit of `gate`. It reads the given events, then
+    /// nothing, and counts how often the region loop asks for the next one.
+    struct GatedWriter {
+        gate: Arc<tokio::sync::Semaphore>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        events: Arc<std::sync::Mutex<std::collections::VecDeque<ts_derp::RecvEvent>>>,
+        pongs: Arc<std::sync::Mutex<Vec<[u8; 8]>>>,
+    }
+
+    impl UnderlayTransport for GatedWriter {
+        type PeerKey = NodePublicKey;
+        type Error = ts_derp::Error;
+
+        async fn send(
+            &self,
+            _packet_batch: impl ts_transport::BatchSendIter<Self::PeerKey>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(
+            &self,
+        ) -> impl ts_transport::BatchRecvIter<Self::PeerKey, Error = Self::Error> {
+            std::future::pending::<[Result<(NodePublicKey, [PacketMut; 1]), Self::Error>; 1]>()
+                .await
+        }
+    }
+
+    impl DerpSession for GatedWriter {
+        fn local_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        async fn ping(&self, _timeout: Duration) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn note_preferred(&self, _preferred: bool) -> Result<(), ts_derp::Error> {
+            Ok(())
+        }
+
+        async fn recv_event(&self) -> Result<ts_derp::RecvEvent, ts_derp::Error> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = self.events.lock().unwrap().pop_front();
+            match next {
+                Some(event) => Ok(event),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn send_one(
+            &self,
+            _node_key: NodePublicKey,
+            _msg: &[u8],
+        ) -> Result<(), ts_derp::Error> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
+            Ok(())
+        }
+
+        async fn send_pong(&self, payload: [u8; 8]) -> Result<(), ts_derp::Error> {
+            self.pongs.lock().unwrap().push(payload);
+            Ok(())
+        }
+    }
+
+    /// Run a region that is not the home and whose first write never ends. A second frame is queued
+    /// after 30 s, and with `fed` another one every 30 s from then on. Returns after how many
+    /// seconds its connection closed, with the error if it ended with one. Its loop must stay quiet all the time.
+    async fn stuck_region(fed: bool) -> (u64, Result<(), ts_derp::Error>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let activity = crate::dataplane::PeerActivity::default();
+        let (mut up, _route) = UnderlayFromDataplane::derp_for_test(activity.clone());
+        let (down, _down_rx) = UnderlayToDataplane::for_test(activity);
+        let (_home_tx, mut home_rx) = watch::channel(false);
+        let (disco_tx, mut disco_rx) = drop_oldest::channel(DISCO_QUEUE_FRAMES);
+        let (_rebind_tx, mut rebind_rx) = watch::channel(RebindSignal::default());
+        let (_net_tx, mut net_rx) = watch::channel(Link {
+            up: true,
+            back_at: None,
+            lost_at: None,
+        });
+        let mut ever_connected = false;
+        let mut redial = Redial::default();
+        let peer_db: RwLock<Option<Arc<PeerDb>>> = RwLock::new(None);
+        let direct_sock: RwLock<Option<Arc<MagicSock>>> = RwLock::new(None);
+        let observed: RwLock<HashMap<PeerId, RegionId>> = RwLock::new(HashMap::new());
+        let connected = AtomicBool::new(false);
+
+        let run = run_derp_once_with(
+            region_id(9),
+            &down,
+            &mut up,
+            &mut home_rx,
+            &mut disco_rx,
+            &mut rebind_rx,
+            &mut net_rx,
+            &mut ever_connected,
+            &mut redial,
+            &peer_db,
+            &direct_sock,
+            &observed,
+            &connected,
+            async || {
+                Ok(GatedWriter {
+                    gate: gate.clone(),
+                    writes: writes.clone(),
+                    reads: reads.clone(),
+                    events: Arc::default(),
+                    pongs: Arc::default(),
+                })
+            },
+        );
+        tokio::pin!(run);
+
+        let queue = || {
+            let to = ts_keys::NodePrivateKey::random().public_key();
+            drop(disco_tx.send((to, vec![vec![1, 2, 3]])));
+        };
+        queue();
+        while writes.load(Ordering::SeqCst) == 0 {
+            tokio::select! {
+                biased;
+                res = &mut run => panic!("ended early: {res:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+
+        for second in 1..=300 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if second == 30 || (fed && second % 30 == 0) {
+                queue();
+            }
+            let before = reads.load(Ordering::SeqCst);
+            for _ in 0..20 {
+                tokio::select! {
+                    biased;
+                    res = &mut run => return (second, res),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            // Closed on purpose: the region waits for its next frame, so `run` goes on.
+            if !connected.load(Ordering::Relaxed) {
+                return (second, Ok(()));
+            }
+            let turns = reads.load(Ordering::SeqCst) - before;
+            assert!(
+                turns < 5,
+                "{turns} turns in second {second} with nothing to do"
+            );
+        }
+        panic!("the connection never closed");
+    }
+
+    /// A stuck write with a frame behind it does not keep the loop busy, and the region closes as
+    /// idle 60 s after the last frame was queued, as in Go
+    /// (`wgengine/magicsock/derp.go:363,997-1027`).
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_region_with_a_stuck_write_closes_after_its_last_queued_frame() {
+        let (second, res) = stuck_region(false).await;
+        assert_eq!(second, 90);
+        res.expect("closed on purpose");
+    }
+
+    /// While frames keep coming the region is in use, so only the time limit of the write ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_region_in_use_with_a_stuck_write_ends_at_the_write_timeout() {
+        let (second, res) = stuck_region(true).await;
+        assert_eq!(second, DERP_WRITE_TIMEOUT.as_secs());
+        res.expect_err("the write timed out");
     }
 
     /// Server `Ping` frames delivered by `recv_event` must trigger `send_pong` with the same
