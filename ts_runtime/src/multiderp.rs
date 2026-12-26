@@ -1329,9 +1329,9 @@ where
     }
 }
 
-/// Maximum peers with a waiting relayed disco pong reply on one connection (one waiting reply
-/// per peer, replacing older ones in place; Go's per-region `derpWriteCh` holds 32 packets,
-/// `wgengine/magicsock/derp.go:329`).
+/// How many relayed disco pong replies wait on one connection. When it is full, the oldest one goes,
+/// whoever it is for, as in Go's queue of the region (`wgengine/magicsock/derp.go:329`,
+/// `wgengine/magicsock/magicsock.go:1772-1793`).
 const DERP_REPLY_QUEUE: usize = 32;
 
 /// How many pings of the server wait for their answer while a write is stuck. Go answers each one,
@@ -1811,13 +1811,7 @@ fn allow_write(
     winner == Some(kind)
 }
 
-/// Bounded queue of relayed disco pong replies for one connection. Each reply waits for its turn, as
-/// in Go. When all [`DERP_REPLY_QUEUE`] places are taken, a new reply takes the place of the oldest
-/// one for the peer with the most waiting. So one peer pinging faster than the uplink cannot evict
-/// the waiting reply of another peer.
-///
-/// This choice is on purpose and differs from Go, where one queue of 32 for the whole region drops
-/// its oldest entry, whoever it is for (`wgengine/magicsock/magicsock.go:1772-1793`).
+/// The relayed disco pong replies that wait for their turn on one connection.
 #[derive(Default)]
 struct ReplyQueue {
     entries: std::collections::VecDeque<(Stamp, NodePublicKey, Vec<u8>)>,
@@ -1830,15 +1824,7 @@ impl ReplyQueue {
 
     fn push(&mut self, at: Stamp, to: NodePublicKey, frame: Vec<u8>) {
         if self.entries.len() >= DERP_REPLY_QUEUE {
-            let waiting = |i: &usize| {
-                self.entries
-                    .iter()
-                    .filter(|e| e.1 == self.entries[*i].1)
-                    .count()
-            };
-            // The last of equal counts wins, so the order is reversed: the oldest goes.
-            let oldest = (0..self.entries.len()).rev().max_by_key(waiting);
-            self.entries.remove(oldest.unwrap_or(0));
+            self.entries.pop_front();
         }
         self.entries.push_back((at, to, frame));
     }
@@ -8302,8 +8288,7 @@ mod tests {
     }
 
     /// With a slow writer, one peer sending relayed disco pings faster than the writer cannot
-    /// starve other peers' relay data (data keeps at least a third of write slots) and cannot push
-    /// out other peers' pending disco replies.
+    /// starve other peers' relay data (data keeps at least a third of write slots).
     #[tokio::test(start_paused = true)]
     async fn slow_writer_shares_slots_fairly_under_ping_flood() {
         let our_disco = DiscoPrivateKey::random();
@@ -8318,8 +8303,6 @@ mod tests {
         let flooder_disco = DiscoPrivateKey::random();
         let flooder_key = ts_keys::NodePrivateKey::random().public_key();
         let data_peer_key = ts_keys::NodePrivateKey::random().public_key();
-        let quiet_ping_disco = DiscoPrivateKey::random();
-        let quiet_ping_key = ts_keys::NodePrivateKey::random().public_key();
 
         let mut db = PeerDb::default();
         let mut n_flood = relay_peer(flooder_key);
@@ -8330,18 +8313,7 @@ mod tests {
         n_data.id = 2;
         n_data.stable_id = ts_control::StableNodeId("data-peer".to_string());
         let data_peer_id = db.upsert(&n_data);
-        let mut n_quiet = relay_peer(quiet_ping_key);
-        n_quiet.id = 3;
-        n_quiet.stable_id = ts_control::StableNodeId("quiet-ping".to_string());
-        db.upsert(&n_quiet);
 
-        let quiet_ping_bytes = ts_magicsock::seal_ping(
-            &quiet_ping_disco,
-            quiet_ping_key,
-            &our_disco.public_key(),
-            [1u8; 12],
-        )
-        .unwrap();
         let flood_ping_bytes = ts_magicsock::seal_ping(
             &flooder_disco,
             flooder_key,
@@ -8357,14 +8329,11 @@ mod tests {
         }
 
         struct SlowWriterDerp {
-            quiet_key: NodePublicKey,
-            quiet_ping: Vec<u8>,
             flood_key: NodePublicKey,
             flood_ping: Vec<u8>,
             recv_seq: std::sync::atomic::AtomicUsize,
             data_writes: Arc<std::sync::atomic::AtomicUsize>,
             reply_writes: Arc<std::sync::atomic::AtomicUsize>,
-            reply_peers: Arc<std::sync::Mutex<Vec<NodePublicKey>>>,
             target_writes: usize,
         }
 
@@ -8412,24 +8381,9 @@ mod tests {
                     )));
                 }
                 let seq = self.recv_seq.fetch_add(1, Ordering::SeqCst);
-                if seq == 0 {
-                    // Occupy the first write slot with a flooder ping.
-                    return Ok(ts_derp::RecvEvent::Packet(
-                        self.flood_key,
-                        pkt_of(&self.flood_ping),
-                    ));
-                }
-                if seq == 1 {
-                    // Queue a quiet peer's ping while the writer is busy.
-                    return Ok(ts_derp::RecvEvent::Packet(
-                        self.quiet_key,
-                        pkt_of(&self.quiet_ping),
-                    ));
-                }
                 if seq < 45 {
-                    // Burst more than DERP_REPLY_QUEUE pings from the flooder while the first
-                    // write is still in progress, which would evict the quiet peer from a single
-                    // shared FIFO reply queue.
+                    // Burst more than DERP_REPLY_QUEUE pings while the first write is still in
+                    // progress.
                     return Ok(ts_derp::RecvEvent::Packet(
                         self.flood_key,
                         pkt_of(&self.flood_ping),
@@ -8444,12 +8398,11 @@ mod tests {
 
             async fn send_one(
                 &self,
-                node_key: NodePublicKey,
+                _node_key: NodePublicKey,
                 _msg: &[u8],
             ) -> Result<(), ts_derp::Error> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 self.reply_writes.fetch_add(1, Ordering::SeqCst);
-                self.reply_peers.lock().unwrap().push(node_key);
                 Ok(())
             }
 
@@ -8478,7 +8431,6 @@ mod tests {
 
         let data_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reply_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let reply_peers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let target_writes = 45;
 
         // Continuously feed relay data packets for the other peer.
@@ -8491,7 +8443,6 @@ mod tests {
 
         let dw = data_writes.clone();
         let rw = reply_writes.clone();
-        let rp = reply_peers.clone();
         drop(
             run_derp_once_with(
                 region_id(11),
@@ -8508,21 +8459,16 @@ mod tests {
                 &observed,
                 &connected,
                 || {
-                    let quiet_ping = quiet_ping_bytes.clone();
                     let flood_ping = flood_ping_bytes.clone();
                     let dw = dw.clone();
                     let rw = rw.clone();
-                    let rp = rp.clone();
                     async move {
                         Ok(SlowWriterDerp {
-                            quiet_key: quiet_ping_key,
-                            quiet_ping,
                             flood_key: flooder_key,
                             flood_ping,
                             recv_seq: std::sync::atomic::AtomicUsize::new(0),
                             data_writes: dw,
                             reply_writes: rw,
-                            reply_peers: rp,
                             target_writes,
                         })
                     }
@@ -8542,10 +8488,6 @@ mod tests {
         assert!(
             data * 3 >= total,
             "relay data of other peers must keep at least 1/3 of write slots under ping flood: data={data}, replies={replies}"
-        );
-        assert!(
-            reply_peers.lock().unwrap().contains(&quiet_ping_key),
-            "one peer's ping flood must not evict another peer's pending disco reply"
         );
     }
 
@@ -8761,43 +8703,20 @@ mod tests {
         assert_eq!(sent, [[0], [1], [2]]);
     }
 
-    /// In a full `ReplyQueue` a peer that keeps pinging loses its own oldest replies, never the only
-    /// reply of another peer, also when a third peer needs a place.
+    /// A full `ReplyQueue` drops its oldest reply, whoever it is for, as in Go.
     #[test]
-    fn a_full_reply_queue_does_not_evict_other_peers() {
+    fn a_full_reply_queue_drops_the_oldest() {
         let mut q = ReplyQueue::default();
-        let quiet = ts_keys::NodePrivateKey::random().public_key();
-        let flood = ts_keys::NodePrivateKey::random().public_key();
-        let late = ts_keys::NodePrivateKey::random().public_key();
-        let now = Stamp::now();
-
-        q.push(now, quiet, vec![1]);
-        for i in 0u8..50 {
-            q.push(now, flood, vec![i]);
+        let first = ts_keys::NodePrivateKey::random().public_key();
+        let busy = ts_keys::NodePrivateKey::random().public_key();
+        q.push(Stamp::now(), first, vec![0]);
+        for i in 1..=u8::try_from(DERP_REPLY_QUEUE).unwrap() {
+            q.push(Stamp::now(), busy, vec![i]);
         }
-        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
-        let (_, first, _) = q.entries.front().unwrap();
-        assert_eq!(*first, quiet, "the quiet peer keeps its place");
-        assert_eq!(q.entries.back().unwrap().2, [49], "the newest reply waits");
-
-        // A peer with none waiting gets the place of the flooder's oldest reply too.
-        q.push(now, late, vec![2]);
-        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
-        assert_eq!(q.entries.front().unwrap().1, quiet, "still in its place");
-        assert_eq!(q.entries[1].2, [20], "the flooder lost its oldest reply");
-        assert_eq!(q.entries.back().unwrap().1, late);
-    }
-
-    /// When every waiting reply is for another peer, the oldest one goes, as in Go.
-    #[test]
-    fn a_reply_queue_full_of_different_peers_drops_the_oldest() {
-        let mut q = ReplyQueue::default();
-        for i in 0..=u8::try_from(DERP_REPLY_QUEUE).unwrap() {
-            let peer = ts_keys::NodePrivateKey::random().public_key();
-            q.push(Stamp::now(), peer, vec![i]);
-        }
-        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
-        assert_eq!(q.entries.front().unwrap().2, [1]);
+        let sent: Vec<_> = std::iter::from_fn(|| q.pop())
+            .map(|(_, _, f)| f[0])
+            .collect();
+        assert_eq!(sent, Vec::from_iter(1..=32));
     }
 }
 
