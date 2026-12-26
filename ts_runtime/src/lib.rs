@@ -7122,6 +7122,51 @@ mod tests {
         (runtime, state)
     }
 
+    /// When the host refuses a new exit-node selection in TUN mode, the existing selection never
+    /// changed and control must keep seeing its previously resolved `ExitNodeID` even while that
+    /// peer is temporarily absent from the netmap (Go `ipn/ipnlocal/local.go:5891-5917`).
+    #[cfg(feature = "tun")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_exit_selection_keeps_reported_exit_node_id() {
+        let (runtime, state) = spawn_tun_runtime_with_scripted_host().await;
+        let current: ts_control::ExitNodeSelector = "100.64.0.1".parse().unwrap();
+        let candidate: ts_control::ExitNodeSelector = "100.64.0.2".parse().unwrap();
+        let reported = || crate::control_runner::reported_exit_node_id(&runtime.env).map(|i| i.0);
+        let settle = async || {
+            let tracker = runtime.peer_tracker.upgrade().unwrap();
+            tracker.ask(peer_tracker::RepublishState).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+
+        runtime.exit_node_tx.send_replace(Some(current.clone()));
+        settle().await;
+        runtime.env.resolved_exit_node.send_replace(Some((
+            current.clone(),
+            ts_control::StableNodeId("n1".into()),
+        )));
+        settle().await;
+        assert_eq!(
+            reported().as_deref(),
+            Some("n1"),
+            "control: republishing while the peer is absent keeps the cached ID"
+        );
+
+        *state.partial.lock().unwrap() = Some(true);
+        let err = runtime.set_exit_node(Some(candidate)).await.unwrap_err();
+        *state.partial.lock().unwrap() = None;
+        assert_eq!(err.kind, ErrorKind::HostRoutesFailed);
+
+        settle().await;
+        assert_eq!(runtime.exit_node(), Some(current));
+        let got = reported();
+        Arc::try_unwrap(runtime)
+            .ok()
+            .unwrap()
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+        assert_eq!(got.as_deref(), Some("n1"), "refused selection lost the ID");
+    }
+
     #[cfg(feature = "tun")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_exit_node_rolls_back_on_host_route_failure() {

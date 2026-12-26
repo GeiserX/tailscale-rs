@@ -624,10 +624,12 @@ impl ExitNodeCandidate {
 
     /// Go back to `previous`. After this, [`select`](Self::select) does nothing.
     pub(crate) fn give_up(&self, previous: Option<ts_control::ExitNodeSelector>) {
-        self.exit_node.send_modify(|selected| {
+        self.exit_node.send_if_modified(|selected| {
             self.given_up
                 .store(true, core::sync::atomic::Ordering::SeqCst);
+            let changed = *selected != previous;
             *selected = previous;
+            changed
         });
     }
 }
