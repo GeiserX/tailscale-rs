@@ -36,7 +36,7 @@ const PORTS: usize = 1024;
 /// Most bytes of packets that wait for the listener of their port.
 const HELD_BYTES: usize = 1 << 20;
 
-/// How many TCP connections fit by default. The netstack looks at every socket for each packet, so
+/// How many flows fit by default. The netstack looks at every socket for each packet, so
 /// thousands of idle ones slow down all flows, however small their buffers are.
 const CONNECTIONS: usize = 3072;
 
@@ -67,13 +67,14 @@ pub struct FlowLimits {
 impl FlowLimits {
     /// Memory for 3072 TCP connections that take `bytes` each. A connection counts for at least 64
     /// KiB, like a UDP flow, so that small buffers do not allow more connections and still leave
-    /// enough for UDP. As many sockets as the OS allows.
+    /// enough for UDP. All flows together get 3072 OS sockets. This does not look at the limit of the
+    /// process for open files: set [`Self::sockets`] to what the process can spare.
     pub fn for_tcp_connection(bytes: usize) -> Self {
         let tcp_connection = bytes.max(UDP_FLOW_BYTES);
         Self {
             memory: CONNECTIONS.saturating_mul(tcp_connection),
             tcp_connection,
-            sockets: usize::MAX,
+            sockets: CONNECTIONS,
             attempts: ATTEMPTS,
         }
     }
@@ -430,6 +431,28 @@ mod tests {
         // One peer, with nobody else there: not less than the 2048 connections of all peers before.
         let flows = Flows::default();
         assert_eq!(take_all(&flows, peer(1)).len(), 2048);
+    }
+
+    /// A caller that sets no limits gets one for the OS sockets too. The memory has room for many more
+    /// UDP flows.
+    #[test]
+    fn default_sockets_are_limited() {
+        for limits in [FlowLimits::default(), FlowLimits::for_tcp_connection(1)] {
+            let flows = Flows::with_limits(FlowLimits {
+                memory: usize::MAX,
+                ..limits
+            });
+            let mut open: Vec<_> = (0..5000).map_while(|_| flows.udp(peer(1))).collect();
+            assert_eq!(open.len(), 2048);
+            // The others get the rest, for TCP and UDP together.
+            open.extend(
+                (0..5000).map_while(|n| flows.udp(IpAddr::from([10, 0, (n >> 8) as u8, n as u8]))),
+            );
+            assert_eq!(open.len(), 3072);
+            assert!(flows.tcp(peer(2)).is_none());
+            drop(open);
+            assert!(flows.is_unused());
+        }
     }
 
     /// Peers that take all they can leave room for one more peer each time.

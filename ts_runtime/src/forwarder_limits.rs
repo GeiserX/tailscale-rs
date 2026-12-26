@@ -15,9 +15,7 @@ fn limits(tcp_connection: usize, memory: Option<usize>, open_files: Option<usize
     if let Some(memory) = memory.filter(|&bytes| bytes != 0) {
         limits.memory = memory;
     }
-    if let Some(files) = open_files {
-        limits.sockets = files - files / 4;
-    }
+    limits.sockets = open_files.map_or(usize::MAX, |files| files - files / 4);
     limits
 }
 
@@ -42,7 +40,10 @@ mod tests {
     fn limits_follow_the_config_and_the_host() {
         let default = FlowLimits::for_tcp_connection(128 << 10);
         for unset in [None, Some(0)] {
-            assert_eq!(limits(128 << 10, unset, None), default);
+            let set = limits(128 << 10, unset, None);
+            assert_eq!(set.memory, default.memory);
+            // Without a limit for files there is none for sockets.
+            assert_eq!(set.sockets, usize::MAX);
         }
         let set = limits(128 << 10, Some(5 << 20), Some(1024));
         assert_eq!((set.memory, set.sockets), (5 << 20, 768));

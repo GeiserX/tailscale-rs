@@ -91,8 +91,9 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - On a busy router, raise the soft limit before you start the process, for example with
   `ulimit -Sn 4096`. The hard limit (`ulimit -Hn`) must allow the value. Go raises the soft limit by
   itself.
-- Code that uses `ts_forwarder` directly gets no limit for open files. Set `FlowLimits::sockets` and
-  pass it to `Forwarder::set_flow_limits`.
+- Code that uses `ts_forwarder` directly gets 3072 sockets for all flows, TCP and UDP together. This
+  default does not look at the limit for open files. To change it, set `FlowLimits::sockets` and pass
+  the limits to `Forwarder::set_flow_limits`.
 
 ### Network stack handles
 
