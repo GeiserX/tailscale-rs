@@ -503,7 +503,13 @@ impl Rig {
     /// A map of epoch `epoch` with `names` as control's `CertDomains`.
     #[cfg(feature = "acme")]
     async fn names(&self, epoch: Epoch, names: &[&str]) {
-        let mut status = map_status(epoch, self.self_node(self.own, None), &[], None);
+        self.names_and_lock(epoch, names, None).await;
+    }
+
+    /// [`names`](Self::names) with control's lock status.
+    #[cfg(feature = "acme")]
+    async fn names_and_lock(&self, epoch: Epoch, names: &[&str], lock: Option<TkaStatus>) {
+        let mut status = map_status(epoch, self.self_node(self.own, None), &[], lock);
         let MapChange::Rebuild { map, .. } = &mut status.map.as_mut().unwrap().change else {
             unreachable!("map_status builds a whole map")
         };
@@ -623,12 +629,17 @@ struct Issuer(super::AcmeSetDnsIssuer);
 impl Message<ListenerIssuer> for ControlRunner {
     type Reply = Issuer;
     async fn handle(&mut self, _: ListenerIssuer, _: &mut Context<Self, Issuer>) -> Issuer {
-        Issuer(super::AcmeSetDnsIssuer {
-            config: self.params.config.clone(),
-            keys: Arc::clone(&self.cert_keys),
-            scope: self.cert_scope.subscribe(),
-        })
+        listener_issuer(self)
     }
+}
+
+#[cfg(feature = "acme")]
+fn listener_issuer(runner: &ControlRunner) -> Issuer {
+    Issuer(super::AcmeSetDnsIssuer {
+        config: runner.params.config.clone(),
+        keys: Arc::clone(&runner.cert_keys),
+        scope: runner.cert_scope.subscribe(),
+    })
 }
 
 /// A listener reads the names from the last network map, as Go's `resolveCertDomain` does
@@ -684,6 +695,59 @@ async fn a_logout_withdraws_the_certificate_names() {
 
     rig.names(E0.next(), &[NAME]).await;
     assert!(listener.owns(NAME), "the names of the new login");
+}
+
+/// Runs a logout's [`ControlRunner::enter_epoch`] and answers whether it had ended at its first
+/// wait, and whether a listener still held the name then.
+#[cfg(feature = "acme")]
+struct EnterEpoch(&'static str);
+
+#[cfg(feature = "acme")]
+impl Message<EnterEpoch> for ControlRunner {
+    type Reply = (bool, bool);
+    async fn handle(
+        &mut self,
+        EnterEpoch(name): EnterEpoch,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        use ts_control::CertIssuer as _;
+
+        let Issuer(listener) = listener_issuer(self);
+        let mut enter = std::pin::pin!(self.enter_epoch());
+        let ended = futures::poll!(&mut enter).is_ready();
+        let owned = listener.owns(name);
+        if !ended {
+            enter.await;
+        }
+        (ended, owned)
+    }
+}
+
+/// A logout withdraws the certificate names before it waits for the authority task, which may have
+/// to finish a chain write, so no handshake uses them during that wait.
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn a_logout_withdraws_the_certificate_names_before_its_first_wait() {
+    use ts_control::CertIssuer as _;
+
+    const NAME: &str = "self.example.ts.net";
+    let rig = Rig::with(Setup {
+        hanging_lock: true,
+        ..Setup::default()
+    })
+    .await;
+    let Issuer(listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+    // The sync this map starts is the task that the logout stops and waits for.
+    let lock = Some(TkaStatus {
+        head: "ahead".into(),
+        disabled: false,
+    });
+    rig.names_and_lock(E0, &[NAME], lock).await;
+    assert!(listener.owns(NAME));
+
+    let (ended, owned) = rig.runner.ask(EnterEpoch(NAME)).await.unwrap();
+    assert!(!ended, "the logout waits for the task");
+    assert!(!owned, "the names are gone by then");
 }
 
 /// Go's `ExpireKey` then `ExtendKey` (`ipn/ipnlocal/state_test.go:1041-1080`) and

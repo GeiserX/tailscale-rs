@@ -3120,6 +3120,10 @@ impl ControlRunner {
     /// authority task is stopped and joined, so nothing of the old epoch writes the profile's
     /// chain after the logout returns.
     async fn enter_epoch(&mut self) {
+        // Without a map this node may hold a certificate for no name. First, as the wait below for
+        // the authority task may have to let a chain write finish.
+        #[cfg(feature = "acme")]
+        self.cert_scope.send_replace(CertScope::default());
         // The epoch moved first (`Backend::logout`). The peer tracker drops the old session's map
         // (Go `resetForProfileChangeLocked`); the broker delivers in publication order, so the
         // reset lands behind every map of the old epoch the runner published. It is published
@@ -3138,9 +3142,6 @@ impl ControlRunner {
         self.legacy.reset();
         // Go `setNetMapLocked(nil)` (`ipn/ipnlocal/local.go:8864,7815`).
         self.params.health.set_control_health(BTreeMap::new());
-        // Without a map this node may hold a certificate for no name.
-        #[cfg(feature = "acme")]
-        self.cert_scope.send_replace(CertScope::default());
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
