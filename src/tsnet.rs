@@ -5173,6 +5173,9 @@ mod key_commit_tests {
         /// error, and one that also serves the tailnet is not.
         #[cfg(feature = "tun")]
         async fn listen_funnel_needs_the_peerapi(dir: &std::path::Path) {
+            // Without the netmap that an earlier scenario cached in `dir`: from its self node, a device
+            // in TUN mode would create the interface, which fails without root and stops the device.
+            let dir = &dir.join("funnel-peerapi");
             for (tun, peerapi_port) in [
                 (false, None),
                 (false, Some(41641)),
