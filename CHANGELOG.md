@@ -219,6 +219,225 @@ Record breaking or significant changes here. All dates are UTC.
 
 * **tunnel:** keep the start of a burst while the handshake runs ([f4bb983](https://github.com/GeiserX/tailscale-rs/commit/f4bb983439a8cd9a337e8855b00a65b6831bd9a2))
 
+<!-- changelog.d -->
+### Change details
+
+* **acme:** After a failed certificate renewal, a system clock that is set back no longer delays the
+  next try. `CertClock` has the new method `monotonic`, with a default.
+* **control:** ACME certificate requests no longer carry rcgen's default `CommonName`
+  (`"rcgen self signed cert"`), which caused Let's Encrypt to reject the finalize step. The subject
+  is now left empty so the SAN extension carries the requested domain.
+* **acme:** The node publishes all DNS records of a certificate order, waits 30 seconds, and only then
+  asks the CA to look at them, as Go does. Before, the CA could look too early and refuse the order.
+  `PublishTxt` has the new method `settle` for this wait, with a default. Names that the CA has already
+  validated are not validated again.
+* **acme:** **Breaking:** `CertError` has the new variant `RateLimited`, with the time that the CA asks
+  to wait. After such an answer the node does not order a certificate for that domain again until the
+  time is over. A call that needs a new certificate gets the same error at once, with the time that is
+  left.
+* **acme:** One refused nonce or one server error of the CA no longer ends the whole certificate
+  order. The node sends the request again and waits in between as Go does. It sends a request up to six
+  times, and more often for up to ten minutes from the start of the order. It finalizes an order only
+  when the CA reports it as ready.
+* **acme:** A wildcard certificate (`*.host.tailnet.ts.net`, which needs the `dns-subdomain-resolve`
+  capability) could not be issued, because its challenge record was published under a name that the CA
+  does not look at. The certificate now also covers the name without `*.`, as in Go.
+* **axum:** `axum::Listener::accept` no longer spins at full CPU when the netstack shuts down; it
+  parks cleanly on `InternalChannelClosed` and backs off for 1 s on transient accept errors.
+* **dataplane:** Key jailed peer UDP and SCTP reply tracking by peer as well as flow tuple so a
+  reply allowed for one jailed peer does not open the way for another.
+* **dataplane:** Drop later IPv4 and IPv6 fragments from peers outside tailnet lock instead of
+  passing them ahead of the filter; jailed peers and ordinary peers keep fragmented traffic.
+* **dataplane:** Cap PeerAPI source tracking per peer in the dataplane and drop packets from
+  unrecorded addresses past the cap instead of marking every address restricted, so one peer with
+  many addresses cannot restrict other peers.
+* **dataplane:** Drop outbound multicast, non-allowlisted link-local (still allowing plain IPv4
+  `169.254.169.254`), and malformed packets before flow tracking and routing, and count drops in
+  `tstun_out_to_wg_drop_filter`.
+* **dataplane:** Drop inbound unfragmented IPv4 protocol 255 and short IGMP packets before the
+  ACL, matching Go's packet decoder.
+* **derp:** A relayed packet close to 64 KiB no longer drops the DERP connection. Outgoing packets
+  over 64 KiB are logged and skipped on the transport send path instead of ending the session.
+* **derp:** Run DERP writes on a dedicated per-connection writer task with a 120-second write
+  timeout, keeping unsent data packets and outbound disco frames in the existing drop-oldest queues
+  across stalls and reconnects, and surface server `Ping` frames as `ts_derp::RecvEvent::Ping` so a
+  stalled write can no longer block the 120-second read deadline, rebind handling, or shutdown.
+  Callers using `ts_derp::Client::recv_event` directly must now handle `RecvEvent::Ping(payload)`
+  and reply via `ts_derp::Client::send_pong(payload)`.
+* **derp:** Re-measure DERP latency after `Device::rebind`, when the network comes back up, on DERP
+  receive/dial errors (coalesced), and during periodic active-peer STUN sweeps (merging concurrent
+  measurement requests, skipping measurements while the network is down, and probing the active home
+  region up to four times before early-stop); ignore DERP latency jitter when deciding whether
+  `NetInfo` changed; and pick a non-sticky fallback home region when all latency probes fail.
+* **health:** Surface Tailnet Lock lockout (`tailnet-lock`, including unsigned self keys) and
+  in-memory Tailnet Lock storage (`no-tailnet-lock-state-dir`) in `HealthTracker`.
+* **control:** Clear the on-disk netmap cache after control confirms a logout, returning the new
+  `ts_control::LogoutError::CacheClearFailed` variant if the cached file cannot be removed so a
+  second logout can finish cleanup (the C function `ts_logout` returns -2 for it) and a logged-out account's netmap cannot be replayed into the
+  next login on the same profile directory.
+* **control:** Validate every browser URL from control (display-message actions, `PopBrowserURL`,
+  and login URLs) against the control server's rules, failing or rejecting login on a refused login
+  URL; refuse userinfo on all of them and also refuse odd scheme slashes and percent-encoding in
+  the host on display-message action URLs.
+* **ffi:** **BREAKING:** `ts_init` and `ts_init_from_key_file` now fail and return `NULL` instead
+  of falling back to defaults or dropping entries when `control_server_url` is malformed, when
+  `advertise_routes` contains an unparseable CIDR, or when `control_server_url`, `hostname`,
+  `client_name`, `exit_node`, `auth_token`, or any entry of `tags` or `advertise_routes` is not
+  valid UTF-8. `NULL` and `""` for `control_server_url` still select the default control server.
+* **ffi:** **BREAKING:** `ts_in6_addr_t` now stores `uint8_t[16]` in network byte order instead of
+  `uint16_t[8]` in host byte order, matching `ts_in_addr_t` and POSIX `struct in6_addr` so
+  `inet_ntop` and `inet_pton` work directly without byte-swapping. Update C callers that accessed
+  `ts_in6_addr_t` as host-order `uint16_t` segments.
+* **forwarder:** A forwarded UDP flow leaves this host from the source port that the client uses, if that
+  port is free, as in Go. Before, it was always a random port. `RealDialer::dial_udp` gets that port as a
+  third argument: pass it on, or ignore it if your dialer picks its own.
+* **forwarder:** The environment variable `TS_4VIA6_ALLOW_LOCAL` works as in Go. It lists IPv4 ranges,
+  prefixes or addresses that a 4via6 route may reach although they are loopback, link-local or otherwise
+  refused. It does not apply to traffic that goes through `exit_proxy`.
+* **forwarder:** One peer can no longer use up the forwarder for the others. The caps of 512 TCP
+  connections and 512 UDP flows per port are gone. All forwarded flows now share a budget of memory and OS
+  sockets, and a single peer gets at most two thirds of it, less while others are busy. All addresses
+  of a peer count together, also those of the subnets it routes. If you use `ts_forwarder` directly, call
+  `Forwarder::set_peer_lookup` for that, otherwise each address counts as a peer. The same share
+  holds for the 1024 ports that can be open on demand. The budget has room for 3072 TCP connections, 1.5
+  GiB with the default buffers, and grows with the size of the buffers. The new `Config::forward_memory`
+  of `tailscale` and `ts_control` changes it. Exhaustive literals of either struct need
+  `forward_memory: None`.
+* **control:** The live network map, from which a node reports its health, holds at most 256 health
+  problems and 256 display messages from control, and at most 4096 bytes of each text. Go has no limit.
+* **linux:** With firewall management off, a node no longer empties `ts-*` chains that another program
+  made. It removes only the ones that it knows to be its own: their rules carry its comment, or its hook
+  is the only rule that jumps to them. Chains that a crash left in nodivert mode have no comment, so
+  they stay. Remove them by hand, or start the node once with firewall management on.
+* **linux:** When a node changes from iptables (the nf_tables variant) to native nftables, the rule that
+  drops spoofed tailnet addresses has no gap. The new rules replace the old ones of a table in one
+  transaction. If it fails, the old ones stay.
+* **runtime:** MagicDNS maps hyphenated 4via6 names (`<ipv4-with-hyphens>-via-<site-id>`, bare or
+  with a label under `.ts.net` or `.tailscale.net`) to `fd7a:115c:a1e0:b1a::/64` IPv6 addresses for
+  `AAAA` and `ANY` queries, and returns `NODATA` for `A` queries, matching Go tailscaled.
+* **runtime:** MagicDNS treats only this node's own tailnet suffix as a local zone, not every
+  control-pushed search domain. Names under custom search domains now go to split-DNS routes or
+  default resolvers instead of returning NXDOMAIN. An exact control route for the MagicDNS suffix
+  replaces the local zone, while local zones take precedence over longer routes below them,
+  matching Go tailscaled.
+* **runtime:** MagicDNS answers forward `A` (`100.100.100.100`) and `AAAA` (`fd7a:115c:a1e0::53`)
+  queries for `magicdns.localhost-tailscale-daemon`, matching Go tailscaled.
+* **control:** A node takes a network map of up to 256 MiB on the wire and 1 GiB decompressed, the limits
+  of Go. Before, the limits were 16 MiB and 64 MiB, and a node in a very large tailnet got no map.
+* **control:** A node decodes a network map as Go does, field by field. Before, one escaped character
+  (`\u0026` for `&`), one unknown name, one `null` or one number out of range in any field made the node
+  refuse the whole map, and every later map had the same value. A value that Go cannot decode still ends
+  the poll, but for one case: an array in place of an object can be accepted. An endpoint with an IPv6
+  zone, which Go keeps, is left out.
+* **filter:** A packet filter now allows nothing, as in Go, if one of its rules has a `SrcBits` list that
+  is not empty or a `Bits` value that is not `null` in `DstPorts`. An invalid string in `SrcIPs` is
+  still left out alone.
+* **control:** Text in the types of `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapability` and
+  `ts_peercapability` is `Cow<str>` and no longer `&str`, because `&str` cannot hold a decoded escape.
+  Write `"name".into()` where you build one of these types. Read a `NodeCap`, `StableNodeId`,
+  `ServiceName` or `ServiceActionType` by reference: they are no longer `Copy`.
+  * `ServiceProto` and `DnsResolverAddr` have a new variant `Other` with the text as sent.
+    `ServiceProto` has a lifetime.
+  * `FilterRule` has a new variant `Refused`.
+  * `PacketFilterRules::named` is private. Read the chunks with `PacketFilterRules::chunks()`, which
+    gives none while the filter is refused.
+  * `RegisterResponse::node_key_signature` holds the bytes and not their base64 text.
+  * `ts_control_serde::util` no longer has `deserialize_base64_string`, `deserialize_string_option` and
+    `null_values_dropped`.
+
+  See `UPGRADING.md`.
+* **netstack:** Data or a close that was meant for a connection that had already ended could reach an
+  unrelated connection of the same node. This is fixed. `ts_netstack_smoltcp_core` now identifies a socket
+  by the new type `SocketId`, not by smoltcp's `SocketHandle`. Change the type where you store the handle of
+  a response or send it with a command. `TcpStream` and the other socket types work as before.
+* **peerapi:** Concurrent PeerAPI requests are now capped per node by stable node ID within a
+  shared global limit, connections from unknown sources are closed immediately on accept, header
+  reads time out if they stall, and Taildrop uploads use an idle timeout instead of a fixed total
+  cutoff so active or pausing uploads finish cleanly while stalled connections release their slots.
+* **peerapi:** Browser-like PeerAPI requests now receive `Content-Security-Policy`,
+  `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff` response headers.
+* **peerapi:** Per-address ownership generations are tracked on live owners across view updates so
+  PeerAPI aborts open requests even when an address moves to another peer and returns between
+  observed views.
+* **taildrop:** Incoming `PUT /v0/put/<name>` uploads now accept `Transfer-Encoding: chunked`
+  without `Content-Length`, deduplicate identical waiting files by size and SHA-256 instead of
+  creating numbered copies, create and recreate the receive directory with mode `0700` on Unix
+  without altering existing directories, and refuse final-component reparse points atomically on
+  Windows while still allowing a symlink at the receive root.
+* **runtime:** Serve now closes a connection that does not finish its TLS handshake in 30 seconds, as
+  Funnel does. A `Proxy` or `Path` target also closes one that does not send its HTTP request head in
+  30 seconds.
+* **derp:** `TlsValidationConfig` has a new `InvalidPin` variant for unreadable `sha256-raw:` pins
+  so they fail closed instead of falling back to public-PKI hostname validation. Add an arm for
+  `TlsValidationConfig::InvalidPin` where you match all variants.
+* **tls:** Pinned certificates (`ts_tls_util::connect_pinned`) now enforce `notBefore`/`notAfter`
+  validity dates, verify a matching DNS SAN when dialed by hostname, and reject unexpected extra
+  certificates (ignoring DERP metadata certificates). Ensure self-signed DERP certificates carry a
+  matching SAN and valid dates.
+* **tls:** Control and DERP TLS dials now check the operating system certificate store first (loaded
+  once off the async worker pool), then `TS_RS_EXTRA_CA_PEM`, then the bundled root certificates.
+* **derp:** TLS handshakes now send `HostName` as the ClientHello SNI while validating the presented
+  certificate against `CertName`.
+* **netns:** Resolved TCP addresses are now raced with IPv6-first interleaving and a 300 ms Happy
+  Eyeballs stagger (with immediate launch on fast failure), so an unresponsive address does not
+  block control or DERP dials.
+* **control:** Early Noise payloads up to 10 MiB are now accepted and stream-discarded.
+* **control-noise:** `ts_control_noise::Error` has a new `ServerError(String)` variant carrying the
+  server's cleartext handshake refusal message (up to 4096 bytes). Add an arm for
+  `Error::ServerError` where you match all variants. In `ts_control`, the refusal text is logged
+  escaped and truncated and mapped to `InternalErrorKind::NoiseHandshake`.
+* **tls:** **Breaking:** A TLS listener refuses handshakes for a name that control has withdrawn from the
+  node, as in Go, and a certificate that arrives after that is not stored. `CertCache::resolver_for`
+  takes the issuer that knows the names of the node. A logout withdraws every name.
+* **portmapper:** The UPnP clean-up no longer deletes a rule that the router lists without a readable
+  protocol, because it can be the TCP rule of another program.
+* **portmapper:** Clean-up on a router with `WANIPConnection:2` checks a port again directly before it
+  deletes the rule. If the port is not of this node any more, the rule stays and the table is read again. A
+  port that cannot be checked does not stop the clean-up of the others,
+  and it does not use up their time.
+* **portmapper:** On a router with `WANIPConnection:2`, clean-up after a lost answer stopped at the
+  first rule that it deleted. A second rule of this node at a port that the router chose stayed there,
+  without an end if the lease was permanent. Clean-up now reads the whole table and deletes each rule
+  that is exactly of this node.
+* **tunnel:** A WireGuard handshake stops if one of its X25519 key exchanges gives zero. A public key of
+  small order does that, and then the shared secret is not secret. wireguard-go makes the same check.
+* **tunnel:** Up to 128 packets for each peer now wait while its handshake runs. Before, only the last 32
+  did, so the start of a burst was lost. The packets that wait for all peers together use at most about
+  16 MiB, plus the newest packet of each peer.
+* **tunnel:** The padding of a packet no longer goes past the MTU of the overlay interface. With an MTU
+  that is not a multiple of 16, for example 1420, a full packet became up to 15 bytes too large for the
+  path. If you use `ts_tunnel::Endpoint` directly, set the MTU with the new `Endpoint::set_mtu`.
+* **tunnel:** A handshake initiation counts as load only if its `mac1` is valid. A node asks for cookies when
+  many such initiations wait at the same time, or when they take up much of its time. Otherwise a peer
+  connects at its first try.
+* **tunnel (breaking):** The cookie that a node under load gives to a peer is now good only on the way that
+  the peer asked for it: one UDP address, one session of a peer relay, or one DERP region. Before, it was
+  good on every way to the node. A peer that changes its way gets a new cookie. The node also sends the
+  cookie back on that same way. Before, it used its own best way to the peer, so a peer that did not
+  receive there could not connect while the load lasted. `Endpoint::recv_from` and the interfaces that
+  lead to it take the way of a datagram, and return cookies apart from the other packets. UPGRADING.md
+  has the list.
+* **magicsock:** With IPv6 on, an IPv4 address that is written as an IPv6 address (`::ffff:a.b.c.d`) now has to
+  pass the same checks as the plain IPv4 address before the node sends to it as a peer relay or as an
+  endpoint of a peer.
+* **tunnel:** A node under load now also limits how many handshake messages it takes from each source, as
+  wireguard-go does. A source is an IPv4 address, an IPv6 /64, one session of a peer relay, or one peer in
+  a DERP region. So one source does not use up the limit of a peer that comes another way. The node also
+  asks for a cookie before it processes a handshake response. An earlier version of this library cannot
+  use a cookie that it gets for a response, so a handshake with a peer on an earlier version can have to
+  wait until the load ends.
+* **device:** `PeerState` on the IPN bus has the new field `protocol`: `SessionProtocol::WireGuardV1`, or
+  `WireGuardV1PqHybridV1` if the handshake of the session was a hybrid post-quantum one. It is what the
+  two nodes negotiated, and `None` without a session. The C, Python and Elixir bindings have it as
+  `"wg-v1"` or `"wg-v1-ts-pqh-v1"`, the names Go uses.
+* **tunnel:** The hook of `Endpoint::set_session_state_hook` gets a `PeerSessionInfo`, with the state, the
+  node key and whether the session is hybrid, instead of a `PeerWireGuardState`.
+* **device:** `StatusNode` has the new fields `protocol` and `last_protocol`: the protocol of the current
+  WireGuard session with a peer, and of the last one, which stays after the session ends. `last_protocol`
+  belongs to the node key: it is forgotten when no peer in the network map has that key any more. The
+  bindings and the LocalAPI status (`Protocol`, `LastProtocol`) have them too.
+<!-- /changelog.d -->
+
 ## [0.70.0](https://github.com/GeiserX/tailscale-rs/compare/v0.69.0...v0.70.0) (2026-12-24)
 
 ### Security
