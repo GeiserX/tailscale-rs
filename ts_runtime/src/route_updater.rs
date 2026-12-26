@@ -1118,6 +1118,8 @@ mod tests {
             pub exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
             pub tid: UnderlayTransportId,
             pub routes: watch::Receiver<Option<Routes>>,
+            #[cfg(feature = "tun")]
+            pub active_exit: watch::Receiver<Option<StableNodeId>>,
             _tap: ActorRef<RouteTap>,
             _shutdown: watch::Sender<bool>,
             _home: watch::Sender<Option<ts_derp::RegionId>>,
@@ -1239,7 +1241,9 @@ mod tests {
                 let tap = RouteTap::spawn(tap_tx);
                 tap.wait_for_startup().await;
                 env.subscribe::<PeerRouteUpdate>(&tap).await.unwrap();
-                let (active_exit_tx, _) = watch::channel(None);
+                let (active_exit_tx, active_exit_rx) = watch::channel(None);
+                #[cfg(not(feature = "tun"))]
+                drop(active_exit_rx);
                 let updater = RouteUpdater::spawn((
                     multiderp.clone(),
                     direct.clone(),
@@ -1257,6 +1261,8 @@ mod tests {
                     exit_node: prefs.exit_node,
                     tid,
                     routes,
+                    #[cfg(feature = "tun")]
+                    active_exit: active_exit_rx,
                     _tap: tap,
                     _shutdown: shutdown,
                     _home: home,
@@ -1385,6 +1391,12 @@ mod tests {
     /// Switching away to another selector and back before the updater runs must invalidate the
     /// cached resolution while the peer is absent, then resolve and retain it again once the peer
     /// returns.
+    ///
+    /// Note: `RouteUpdater::rebuild_and_publish` reads `(selected.has_changed(), selected.clone())`
+    /// from a single `borrow_and_update()` guard so a clear-and-reselect landing between two
+    /// separate reads (`has_changed()` followed by `borrow_and_update()`) cannot be missed and
+    /// silently resurrect the stale ID. That concurrent interleaving is not tested directly here
+    /// because reproducing it without a production hook would require a timing race.
     #[tokio::test]
     async fn coalesced_switch_away_and_back_discards_cached_resolution() {
         use ts_control::{ExitNodeSelector, StableNodeId};
@@ -1455,6 +1467,86 @@ mod tests {
             Some("n1"),
             "refused selection lost the ID"
         );
+    }
+
+    /// When `ExitNodeCandidate::give_up` genuinely changes the selected exit node (rolling back a
+    /// previously selected candidate to a different node or to `None`), the watch channel must
+    /// still notify and `RouteUpdater` must update both the reported and active exit-node IDs.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn changing_give_up_notifies_and_updates_exit_resolution() {
+        use ts_control::{ExitNodeSelector, StableNodeId};
+
+        let h = Harness::start().await;
+        let mut rx = h.exit_node.subscribe();
+        let (one, two) = (disco(), disco());
+        let reported = || crate::control_runner::reported_exit_node_id(&h.env);
+        let active = || h.active_exit.borrow().clone();
+
+        for back_to in [Some("peer1"), None] {
+            let previous = back_to.map(|n| ExitNodeSelector::Name(n.into()));
+            let want_prev = back_to.map(|_| StableNodeId("n1".into()));
+
+            h.exit_node.send_replace(previous.clone());
+            h.updater.ask(snapshot(&[one, two]).0).await.unwrap();
+            assert_eq!(reported(), want_prev);
+            assert_eq!(active(), want_prev);
+
+            // (a) Candidate is selected, observed by the updater, then rolled back to `previous`.
+            let candidate = crate::env::ExitNodeCandidate::new(
+                ExitNodeSelector::Name("peer2".into()),
+                h.exit_node.clone(),
+            );
+            rx.mark_unchanged();
+            candidate.select();
+            assert!(rx.has_changed().unwrap(), "select must notify");
+            h.updater.ask(RecomputeRoutes).await.unwrap();
+            assert_eq!(reported(), Some(StableNodeId("n2".into())));
+            assert_eq!(active(), Some(StableNodeId("n2".into())));
+
+            rx.mark_unchanged();
+            candidate.give_up(previous.clone());
+            assert!(
+                rx.has_changed().unwrap(),
+                "give_up that changes the selection to {back_to:?} must notify"
+            );
+            assert_eq!(h.env.exit_node(), previous);
+            h.updater.ask(RecomputeRoutes).await.unwrap();
+            assert_eq!(
+                reported(),
+                want_prev,
+                "route updater must react to rollback to {back_to:?} (reported ID)"
+            );
+            assert_eq!(
+                active(),
+                want_prev,
+                "route updater must react to rollback to {back_to:?} (active exit node)"
+            );
+
+            // A late `select` after `give_up` is a no-op and must not notify.
+            rx.mark_unchanged();
+            candidate.select();
+            assert!(!rx.has_changed().unwrap(), "late select must not notify");
+            assert_eq!(h.env.exit_node(), previous);
+
+            // (b) Coalesced `select` + `give_up` while peers are absent must still invalidate
+            // the cached resolution because the selection actually changed away and back.
+            h.updater.ask(snapshot(&[]).0).await.unwrap();
+            assert_eq!(reported(), want_prev);
+            assert_eq!(active(), None);
+            let candidate = crate::env::ExitNodeCandidate::new(
+                ExitNodeSelector::Name("peer2".into()),
+                h.exit_node.clone(),
+            );
+            candidate.select();
+            candidate.give_up(previous.clone());
+            h.updater.ask(RecomputeRoutes).await.unwrap();
+            assert_eq!(
+                reported(),
+                None,
+                "coalesced select + give_up back to {back_to:?} with absent peer must clear stale ID"
+            );
+        }
     }
 
     /// What a name was resolved to stays known while the peer is not in the network map, and is
