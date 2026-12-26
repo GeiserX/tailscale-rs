@@ -2413,6 +2413,34 @@ mod tests {
         assert!(response.ends_with(&[192, 0, 2, 77]));
     }
 
+    async fn loopback_udp() -> tokio::net::UdpSocket {
+        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    /// `udp` with a TCP listener on the same port. A port that is free for UDP can be taken for TCP.
+    /// Then both sockets get another port.
+    async fn udp_and_tcp(
+        mut udp: tokio::net::UdpSocket,
+    ) -> (tokio::net::UdpSocket, tokio::net::TcpListener) {
+        loop {
+            match tokio::net::TcpListener::bind(udp.local_addr().unwrap()).await {
+                Ok(tcp) => return (udp, tcp),
+                // The new socket is open before the old one closes, so its port is another one.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => udp = loopback_udp().await,
+                Err(e) => panic!("cannot listen on loopback: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_for_tcp_is_not_used() {
+        let (udp, held) = udp_and_tcp(loopback_udp().await).await;
+        let taken = held.local_addr().unwrap();
+        let (udp, tcp) = udp_and_tcp(udp).await;
+        assert_ne!(tcp.local_addr().unwrap(), taken);
+        assert_eq!(tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+    }
+
     /// The resolver of this host gets nothing more once the tunnel is withdrawn: neither the retry
     /// over TCP nor a new question. The peer gets SERVFAIL and nothing is learned.
     #[tokio::test]
@@ -2420,9 +2448,8 @@ mod tests {
         let dns = PeerDns::start().await;
         let connector = crate::app_connector::tests::connector(&["app.example.com"], &[]);
         for withdraw in [false, true] {
-            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (udp, tcp) = udp_and_tcp(loopback_udp().await).await;
             let resolver = udp.local_addr().unwrap();
-            let tcp = tokio::net::TcpListener::bind(resolver).await.unwrap();
             let (retried_tx, mut retried) = tokio::sync::mpsc::unbounded_channel();
             let mut tasks = tokio::task::JoinSet::new();
             let view_tx = dns.view_tx.clone();
