@@ -75,6 +75,150 @@ Record breaking or significant changes here. All dates are UTC.
 * **runtime:** the peer tracker no longer waits for netmap cache writes (#715). It hands each acknowledgement, with the peers it installed, to an ordered worker in the cache writer, which serializes the netmap outside the writer's state lock and writes it; with 20,000 peers that took about 32 ms per update on the tracker. A burst of queued writes serializes the netmap once. The removals on a withdrawn grant and a missed update are still performed before the tracker moves on, as Go performs them, and `Runtime::graceful_shutdown` waits for the queued writes within its timeout: a shutdown that times out can leave the older cache on disk. A write the worker reaches after a newer frame was folded removes the cache instead, until that frame's acknowledgement writes it. **API note:** `NetmapCacheAck` gains `submit_installed_with_peers` (async; it waits only for those removals), `submit_installed_peers_changed` and `flush`; they need a Tokio runtime. `ts_runtime::peer_tracker::FlushNetmapCache` is new.
 * **runtime:** install a map frame that only changes known peers' endpoints, home DERP region, online state or last-seen time in place, as Go's map session hands its backend node mutations instead of a whole netmap (`tryHandleIncrementally`, `control/controlclient/map.go:277-355`). Since #740 every such frame ran the whole admission again: expiry, the Tailnet-Lock verdicts and the rotation check over every peer. On the `map_frame` bench from #772, at 1,000 and 5,000 peers, a frame now costs 1.5x less with the lock off and 1.7-1.9x less with it on. Any other change in the frame, control's `disable-delta-updates` attribute, a new lock authority, a change of control's clock, a key that expired since the last admission, and a last admission made while the clock was below the expiry floor (where the expiry pass skips every peer, as Go's `flagExpiredPeers` does) still run the whole admission. A peer the lock kept out stays out, as Go skips a mutation for a peer its lock filtered (`ipn/ipnlocal/node_backend.go:1203-1214`).
 
+## [0.71.0](https://github.com/GeiserX/tailscale-rs/compare/v0.70.0...v0.71.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **derp:** `ts_derp::RecvEvent` has the new variant `Ping`. Code that calls `recv_event` itself must answer it with `send_pong`.
+* **control:** remove the saved network map when the node logs out
+* **tls:** refuse handshakes for a name that control has withdrawn
+* **acme:** CertError has the new variant RateLimited. It replaces CertError::Acme for an answer of the CA with status 429 or with the problem type rateLimited.
+* **tunnel:** accept a handshake cookie only on the way it was asked for
+* **device:** StatusNode has the new public fields protocol and last_protocol. Code that builds the struct must set them.
+* **device:** the hook of `ts_tunnel::Endpoint::set_session_state_hook` gets a `PeerSessionInfo` instead of a `PeerWireGuardState`.
+* **control:** take every map value that Go takes, so one odd value does not end the map
+* **ffi:** ts_in6_addr_t in the C header changes from uint16_t[8] in host byte order to uint8_t[16] in network byte order.
+* **ffi:** ts_init and ts_init_from_key_file now return NULL when given malformed or non-UTF-8 configuration strings, non-UTF-8 tags, or invalid advertise_routes entries instead of falling back to defaults or skipping bad entries.
+* **control-noise:** surface control server handshake error messages
+* **tls:** enforce validity, hostname, and extra-certificate checks on pinned certs
+* **derp:** fail closed on malformed sha256-raw certificate pin
+* **netstack:** ts_netstack_smoltcp_core identifies a socket by the new type SocketId, not by smoltcp's SocketHandle. This changes Request::handle, the responses Connected, Accepted, Bound and Opened, and the request functions.
+* **forwarder:** keep one peer from using up the forwarder for the others
+* **forwarder:** keep the source port of a client's UDP flow
+
+### Features
+
+* **acme:** tell callers about a rate limit of the CA and wait for its end ([d24cd50](https://github.com/GeiserX/tailscale-rs/commit/d24cd50f16d06c85eea8e2c98f3e7ca4b2377b45))
+* **device:** keep the protocol of a peer's last session ([93822e6](https://github.com/GeiserX/tailscale-rs/commit/93822e6e82a51fcae4245bf78c781a60fe8a590c))
+* **device:** say whether a peer's session is post-quantum ([0f195ee](https://github.com/GeiserX/tailscale-rs/commit/0f195ee0d09c00225d8caaa1e6c505aea5bffd5f))
+* **forwarder:** let a deployer open chosen local 4via6 targets ([e4a075d](https://github.com/GeiserX/tailscale-rs/commit/e4a075d3746caed2ebc8461fcb48be4192f41295))
+* **magic-dns:** map 4via6 names to IPv6 addresses ([9dd58b3](https://github.com/GeiserX/tailscale-rs/commit/9dd58b3cbafc0415cf57b670085d04a3fa3fe29c))
+* **taildrop:** accept chunked uploads without Content-Length ([eda162a](https://github.com/GeiserX/tailscale-rs/commit/eda162ade6c195520ab4f2d485c34bbf2c357bf3))
+* **tls:** verify against system root certificates before baked-in roots ([204ff02](https://github.com/GeiserX/tailscale-rs/commit/204ff021c1306c291e83f926f806f16ce030c008))
+
+
+### Bug Fixes
+
+* **acme:** check every name of a certificate order ([0cb1d51](https://github.com/GeiserX/tailscale-rs/commit/0cb1d5135bd7814eb8519c0a60db76c555d95c1c))
+* **acme:** count the wait of a refused nonce against the time of the order ([5b67a59](https://github.com/GeiserX/tailscale-rs/commit/5b67a59a7994d029fe3e9ec100482441dc255a2c))
+* **acme:** do not give up on an order because of refused nonces ([639fe73](https://github.com/GeiserX/tailscale-rs/commit/639fe73705a4846ce74202897dcc09987d3c5539))
+* **acme:** do not give up on an order because of server errors ([b64010c](https://github.com/GeiserX/tailscale-rs/commit/b64010c5ab18d70a5d370ffadb00dffae43c6443))
+* **acme:** do not let a rate limit come back after it is over ([061b891](https://github.com/GeiserX/tailscale-rs/commit/061b891c27ad7c28f9e37d6c51824feb0a806477))
+* **acme:** do not lose an order to a refused nonce or a busy CA ([afe9ab9](https://github.com/GeiserX/tailscale-rs/commit/afe9ab97542214f1f3e30902d08c8a1aa87080ca))
+* **acme:** give a refused nonce its usual tries in an old order ([fbb4458](https://github.com/GeiserX/tailscale-rs/commit/fbb4458504dc4ce83617cb0a003fb56029290951))
+* **acme:** give DNS records time to spread before the CA looks ([3c875fa](https://github.com/GeiserX/tailscale-rs/commit/3c875fa5d4aa161b3c2b694a7037ae15141d7093))
+* **acme:** make the timer of the DNS wait when the future runs ([9b4fa17](https://github.com/GeiserX/tailscale-rs/commit/9b4fa17fd3fa77d8ff6ab22635e1b618cf6530ed))
+* **acme:** order a wildcard certificate the way the CA validates it ([a4dd101](https://github.com/GeiserX/tailscale-rs/commit/a4dd1017a4aec6dce04895bbe1e7e73ab1194467))
+* **acme:** retry a failed renewal on time after the clock was set back ([846083b](https://github.com/GeiserX/tailscale-rs/commit/846083b9573ff8cfe37ec4a21b08784f1fa7a70b))
+* **acme:** send a plain GET with a refused nonce only six times ([d57f7ef](https://github.com/GeiserX/tailscale-rs/commit/d57f7efa0bfc1036dee8a518b21b472f380a824e))
+* **axum:** park listener on netstack shutdown and back off on accept errors ([68c4b13](https://github.com/GeiserX/tailscale-rs/commit/68c4b13350816929d5e0192d333c2ad2c601b6f5))
+* **checks:** look at metric names in raw strings too ([59ce09a](https://github.com/GeiserX/tailscale-rs/commit/59ce09a287d0b02d4d4c561903b1f1e40a47c79d))
+* **control-noise:** surface control server handshake error messages ([6feeec0](https://github.com/GeiserX/tailscale-rs/commit/6feeec04fc496d689694c29edc475791f4f23393))
+* **control:** apply a negative capability version from a peer patch ([76ff4ee](https://github.com/GeiserX/tailscale-rs/commit/76ff4eeb3fb9751b60a90e022344ebe455de05a8))
+* **control:** apply the size limit to repaired map text ([665f129](https://github.com/GeiserX/tailscale-rs/commit/665f129b027fe7db79d3ee8d7bb2d15cac023c1d))
+* **control:** bound the health messages that a node keeps from control ([64754cf](https://github.com/GeiserX/tailscale-rs/commit/64754cff00dbace0905efefbb17556cfb06a3cf0))
+* **control:** keep the same display messages in the cached map ([d53a018](https://github.com/GeiserX/tailscale-rs/commit/d53a0187e38ed6c12141be2dea34127a215e0a78))
+* **control:** omit rcgen default CommonName from ACME CSRs ([6680334](https://github.com/GeiserX/tailscale-rs/commit/6680334fed6d378c1ec554b131835f3d8bdc59ec))
+* **control:** open only browser URLs that belong to the control server ([12289be](https://github.com/GeiserX/tailscale-rs/commit/12289be96d6761965228d6a8d04d997beba9886d))
+* **control:** raise early Noise payload limit to 10 MiB ([038bea7](https://github.com/GeiserX/tailscale-rs/commit/038bea7ce9091b68a9ed21854d5ead1342b9f649))
+* **control:** raise the map size limits to Go's, so a very large tailnet gets its map ([391fad1](https://github.com/GeiserX/tailscale-rs/commit/391fad1e530768c0eda0b9ed5eb819c6d6f72b1f))
+* **control:** remove the saved network map when the node logs out ([3c80a20](https://github.com/GeiserX/tailscale-rs/commit/3c80a20662dce2ac0e2425c99e9ebb4126dde195))
+* **control:** replace a peer's capability version when a full row sends a negative one ([15925ce](https://github.com/GeiserX/tailscale-rs/commit/15925ce7decd53de93dc7296fc3087a04a70164e))
+* **control:** take every map value that Go takes, so one odd value does not end the map ([c2123bc](https://github.com/GeiserX/tailscale-rs/commit/c2123bc31f8ccc1128a694af3069c18d2c73cfe1))
+* **dataplane:** cap peerapi-only source tracking per peer ([bd91bb1](https://github.com/GeiserX/tailscale-rs/commit/bd91bb1339888d544fa78576659f33be52fd6772))
+* **dataplane:** drop later IP fragments from unsigned peerapi-only peers ([874999c](https://github.com/GeiserX/tailscale-rs/commit/874999c7357017f3fb4350ca9b1ea72fff7d53c7))
+* **dataplane:** drop outbound multicast, link-local and malformed packets ([419d6d8](https://github.com/GeiserX/tailscale-rs/commit/419d6d8af0b781a703c6ef545bcf9c100e44ab4d))
+* **dataplane:** drop unfragmented inbound IPv4 proto 255 and short IGMP ([0ac07ac](https://github.com/GeiserX/tailscale-rs/commit/0ac07ac15eafad86e1a57853a3633a60a11e07f0))
+* **dataplane:** key jailed peer flow tracking by peer ([1ace690](https://github.com/GeiserX/tailscale-rs/commit/1ace690a7a45c3b554a80dfc32fb30c8819b70d5))
+* **derp:** align frame header ceiling with Go's 1 MiB receive limit ([2fcedd6](https://github.com/GeiserX/tailscale-rs/commit/2fcedd64f862f40342eae853767ad530a394a3e0))
+* **derp:** answer every ping of the relay, also after a stuck write ([65a8598](https://github.com/GeiserX/tailscale-rs/commit/65a8598b68f1ba928979b88c4040552eb2eb60c2))
+* **derp:** choose a home relay even when every latency check fails ([a8e168d](https://github.com/GeiserX/tailscale-rs/commit/a8e168df8ba463202d16b279124c51bcdde856c3))
+* **derp:** close an idle region 60 s after the last queued frame, also behind a stuck write ([1215d37](https://github.com/GeiserX/tailscale-rs/commit/1215d371b981e73200656cfdfc23d7ee040dfa62))
+* **derp:** drop a relay measurement when the network went down meanwhile ([3a731a4](https://github.com/GeiserX/tailscale-rs/commit/3a731a4132ce164e94c5dbb521f5cacc07e8bb93))
+* **derp:** fail closed on malformed sha256-raw certificate pin ([783c8d2](https://github.com/GeiserX/tailscale-rs/commit/783c8d2c18e5bebeedb1daa93fe455c97d516e0c))
+* **derp:** keep reading from a relay while a write to it is stuck ([a8ca78f](https://github.com/GeiserX/tailscale-rs/commit/a8ca78f8f9083241ee34a54170571352ffcbd34d))
+* **derp:** measure the relays again when a relay fails or the network returns ([89adce2](https://github.com/GeiserX/tailscale-rs/commit/89adce2e3465cb35203d81a389068504509770b0))
+* **derp:** send HostName as TLS SNI and verify against CertName ([ee03efc](https://github.com/GeiserX/tailscale-rs/commit/ee03efc8f81a76468f2c7bc1beebfe22f2b56b63))
+* **ffi:** fail closed on invalid config strings and auth token in ts_init ([13a2cda](https://github.com/GeiserX/tailscale-rs/commit/13a2cda8fd7b968d25f4c53028a97489fbd732e8))
+* **ffi:** store ts_in6_addr_t as network-order octets ([193e517](https://github.com/GeiserX/tailscale-rs/commit/193e51773f1df71c44ae4f840e45df5f8b4420b3))
+* **ffi:** tell a leftover network map from a failed logout ([db0b9e1](https://github.com/GeiserX/tailscale-rs/commit/db0b9e17b69125585fb717b2c4b704336f260d22))
+* **filter:** write a refused rule so that it is refused again ([218d4df](https://github.com/GeiserX/tailscale-rs/commit/218d4df6fc817f001a0bde3bfb5efa5c2f109b71))
+* **forwarder:** charge a reopened port to the peer that reopens it ([fbd4c68](https://github.com/GeiserX/tailscale-rs/commit/fbd4c689371b3fe2be6dd204567c878296fdcb29))
+* **forwarder:** count all addresses of a peer as one in the flow budget ([cd6a96d](https://github.com/GeiserX/tailscale-rs/commit/cd6a96d2ecfe560e6f9d0d5fec038d4b2e022042))
+* **forwarder:** count an on-demand port until its listener has stopped ([3d95494](https://github.com/GeiserX/tailscale-rs/commit/3d95494760e83228921b2178b85252d9230d19ea))
+* **forwarder:** do not count a SYN as delivered to a stopped netstack ([ba4cf36](https://github.com/GeiserX/tailscale-rs/commit/ba4cf3671d286cba4fd5eb96abf02dfe47df55a4))
+* **forwarder:** give the 4via6 gauge a name that Prometheus accepts ([a3b876c](https://github.com/GeiserX/tailscale-rs/commit/a3b876c561fdd88d49faf22e37ac0dd7df270cc2))
+* **forwarder:** keep one peer from using up the forwarder for the others ([00a1061](https://github.com/GeiserX/tailscale-rs/commit/00a1061c12e1f175a96350861f55cc3684bb4af2))
+* **forwarder:** keep the source port of a client's UDP flow ([86b36cc](https://github.com/GeiserX/tailscale-rs/commit/86b36ccc30b7988d55b9ff6a5c489664686317a0))
+* **forwarder:** know the sender of each packet that the dataplane lets in ([01fb8fa](https://github.com/GeiserX/tailscale-rs/commit/01fb8fa1b0275ad7c8f7e16838e08c695b790433))
+* **forwarder:** limit the ports that peers can open on demand again ([3f01dbd](https://github.com/GeiserX/tailscale-rs/commit/3f01dbd988e8a17ad4d96e6e1bb21f8ab34967a8))
+* **forwarder:** limit the sockets of a forwarder that sets no limits itself ([2af43a7](https://github.com/GeiserX/tailscale-rs/commit/2af43a7d110cb6482d6cb52bf543d656be73c287))
+* **health:** do not show a Tailnet Lock warning again after a logout ([141eb84](https://github.com/GeiserX/tailscale-rs/commit/141eb845c641db780e7076ebd654bb45b3206d04))
+* **health:** tell the user when Tailnet Lock keeps the node out ([29d592e](https://github.com/GeiserX/tailscale-rs/commit/29d592e4f834cfe24bb926675d908dc8020988e4))
+* **linux:** clean up old firewall rules for each address family ([7057524](https://github.com/GeiserX/tailscale-rs/commit/705752485b852b5433d5ce71dcc76385c40d10e2))
+* **linux:** find old rules by what nft and iptables show of them ([6a86a09](https://github.com/GeiserX/tailscale-rs/commit/6a86a09ef72618ea4df0bcd1e8396c2789b0d0a9))
+* **linux:** keep a readable filter table when the node writes with iptables ([2c17b22](https://github.com/GeiserX/tailscale-rs/commit/2c17b2231f4ff8701558be34bc902691a996099b))
+* **linux:** keep the filter rules if only another table is unreadable ([677c555](https://github.com/GeiserX/tailscale-rs/commit/677c55532c693b402d7307d0069091dadb7ced32))
+* **linux:** keep the spoofing guard and the chains of other programs in a firewall takeover ([7eb6f86](https://github.com/GeiserX/tailscale-rs/commit/7eb6f867a2603c9b1b7e2e1b02adb3d99eae4a22))
+* **linux:** let nft take over hooks that iptables cannot list ([36dfd8e](https://github.com/GeiserX/tailscale-rs/commit/36dfd8e2ab20675488c59fa1ef6cab5b3adef5af))
+* **linux:** remove old nft rules of a family that gets no new ones ([2236f84](https://github.com/GeiserX/tailscale-rs/commit/2236f8481df166d21c161a41f1ef3fb1b674e1a9))
+* **linux:** take over hooks only in tables that get new ones ([ff896fb](https://github.com/GeiserX/tailscale-rs/commit/ff896fbfbddbf1bc817e71a94660b58ffcf0bbf8))
+* **magic-dns:** answer forward A and AAAA for magicdns.localhost-tailscale-daemon ([599bf91](https://github.com/GeiserX/tailscale-rs/commit/599bf912ded230dcb177fa5115c82c924d83325a))
+* **magic-dns:** keep custom search domains out of the local MagicDNS zone ([19b71da](https://github.com/GeiserX/tailscale-rs/commit/19b71da6672faed99679cdfd9c6e843115c712be))
+* **netns:** race resolved TCP addresses with Happy Eyeballs staggering ([ee3555f](https://github.com/GeiserX/tailscale-rs/commit/ee3555f16a778c7a5ae2f9a0b7275ab3ca038ffd))
+* **netstack:** keep a stream of an ended connection off the next one ([c19476c](https://github.com/GeiserX/tailscale-rs/commit/c19476c105a4b5bc7425b266fa78cd29ec743bd3))
+* **peerapi:** abort open requests when an address leaves and returns ([d971e8c](https://github.com/GeiserX/tailscale-rs/commit/d971e8ca36764ae3970cec0df60e8650a2447740))
+* **peerapi:** count chunk framing as activity in an upload ([6a8751f](https://github.com/GeiserX/tailscale-rs/commit/6a8751f51eeed7e2746b8506286d96747b25df83))
+* **peerapi:** end a refusal that the peer does not read ([7de676c](https://github.com/GeiserX/tailscale-rs/commit/7de676c01bf6c87a6d6c1c07edd2c21107ac42a5))
+* **peerapi:** end moved-address uploads quietly and test send cutoffs ([0a6c8ea](https://github.com/GeiserX/tailscale-rs/commit/0a6c8ea3e04ba00b7b4f960ca91c88e7822fb296))
+* **peerapi:** give each node its own part of the request slots, and close stalled uploads ([538bd3e](https://github.com/GeiserX/tailscale-rs/commit/538bd3ed243b2c85dad2d71148f6f751024b901a))
+* **peerapi:** send browser protection headers on browser-like replies ([0d6a4b1](https://github.com/GeiserX/tailscale-rs/commit/0d6a4b129c9b34567c8c3fc36d216f1f855cc0a4))
+* **portmapper:** check a port again before its UPnP rule is deleted ([6f74eee](https://github.com/GeiserX/tailscale-rs/commit/6f74eeeee0af9eac7c111f7c89af535d4d35a13d))
+* **portmapper:** go on with the UPnP clean-up after a port that cannot be checked ([fc95aca](https://github.com/GeiserX/tailscale-rs/commit/fc95aca635708ee4403b2765060009d356814bf8))
+* **portmapper:** keep time for the other ports when one UPnP check gets no answer ([5249569](https://github.com/GeiserX/tailscale-rs/commit/5249569ea86c519934e2d07cc9e36296a05d8ab1))
+* **portmapper:** leave UPnP rules without a protocol on the router ([111687e](https://github.com/GeiserX/tailscale-rs/commit/111687e852e369d7bcea3bf52a27a0f966bedac0))
+* **portmapper:** read the UPnP table after a requested port that cannot be checked ([79240e4](https://github.com/GeiserX/tailscale-rs/commit/79240e46159d1b9799a7d14843b2152144242df6))
+* **portmapper:** read the whole table before a lost UPnP mapping is forgotten ([4bc2975](https://github.com/GeiserX/tailscale-rs/commit/4bc2975594f579350e5dfcfd5f16fe717baf5388))
+* **runtime:** apply 30s timeout to Serve TLS handshake and HTTP head read ([85f80e5](https://github.com/GeiserX/tailscale-rs/commit/85f80e5cb76f7892b6c495ba518ec7943d0eb483))
+* **runtime:** keep the last protocol of a node key that moved to another peer ([7bef4ee](https://github.com/GeiserX/tailscale-rs/commit/7bef4ee83da5dcbe7fa8ab1f42e2c07113a76a38))
+* **taildrop:** check for a replaced receive folder directly before publishing ([77f324d](https://github.com/GeiserX/tailscale-rs/commit/77f324d5d019aac3f665cc453b6fc0daf24885c2))
+* **taildrop:** compare the file identity on Windows too ([184f3df](https://github.com/GeiserX/tailscale-rs/commit/184f3dfa92e948f202fbcb7ab7cb3e3cc8f43d03))
+* **taildrop:** compare the file itself before dropping a repeated upload ([0b314cc](https://github.com/GeiserX/tailscale-rs/commit/0b314cc982ec75b2ffbd447e3bb2762c6b0cc73d))
+* **taildrop:** create and recreate the receive folder with mode 0700 ([abe346d](https://github.com/GeiserX/tailscale-rs/commit/abe346dc4d5e340e5a2bf96fae627b8367f316f0))
+* **taildrop:** deduplicate repeated incoming files by size and SHA-256 ([219817c](https://github.com/GeiserX/tailscale-rs/commit/219817c4c0d324964ffe34bcff03b5c93ab8d54f))
+* **taildrop:** fail an upload whose receive folder was replaced meanwhile ([746d5a8](https://github.com/GeiserX/tailscale-rs/commit/746d5a80ee837e58908892cc078f5cbd433e308e))
+* **taildrop:** keep a repeated file when the first copy is taken meanwhile ([b7b8209](https://github.com/GeiserX/tailscale-rs/commit/b7b82090aeba03b27aa19229e6479394b30370af))
+* **taildrop:** keep one writer per file when the receive folder is replaced ([78a10b6](https://github.com/GeiserX/tailscale-rs/commit/78a10b6ef305bb4830a64ce7a6ef98623fb153d4))
+* **taildrop:** refuse symlinks atomically on Windows and run tests in CI ([4d82d20](https://github.com/GeiserX/tailscale-rs/commit/4d82d20210b5cf1bfb4169a78dcb6362ed18f875))
+* **tls:** enforce validity, hostname, and extra-certificate checks on pinned certs ([8247126](https://github.com/GeiserX/tailscale-rs/commit/8247126a49421df922787072b4450fae47882a3e))
+* **tls:** refuse a certificate date that is not made of digits ([ee48f30](https://github.com/GeiserX/tailscale-rs/commit/ee48f30f8d1e29120b320b62ccbb185d3fe9aeb5))
+* **tls:** refuse a certificate date with a day that the month does not have ([9b22d71](https://github.com/GeiserX/tailscale-rs/commit/9b22d719b454461ee9145acb058d2f0c7d96d15e))
+* **tls:** refuse handshakes for a name that control has withdrawn ([85e56eb](https://github.com/GeiserX/tailscale-rs/commit/85e56eb062d33b5eb88fa37984412ed60ef7d38e))
+* **tls:** wake the renewal loop at a handshake without a certificate ([6a94cd9](https://github.com/GeiserX/tailscale-rs/commit/6a94cd9a671b7089723fe18d3d738d3712fe9670))
+* **tls:** withdraw the certificate names at a logout ([0ac7cc4](https://github.com/GeiserX/tailscale-rs/commit/0ac7cc4f95c0b9aad36a7c0756533e23a79ebdbb))
+* **tls:** withdraw the certificate names before a logout waits ([f85e372](https://github.com/GeiserX/tailscale-rs/commit/f85e3724d86c7ad8b43b29f6e508d83a326db9aa))
+* **tunnel:** accept a handshake cookie only on the way it was asked for ([6822f3f](https://github.com/GeiserX/tailscale-rs/commit/6822f3f262d4086cad214331f6766f3559cf583a))
+* **tunnel:** count only handshakes with a valid mac1 as load ([76b68fe](https://github.com/GeiserX/tailscale-rs/commit/76b68fedd05b5b5cbf627aad9944d97738da0d25))
+* **tunnel:** keep full packets within the interface MTU ([19b3a39](https://github.com/GeiserX/tailscale-rs/commit/19b3a39882cfc58a18caebb2956629a6f86ef724))
+* **tunnel:** limit the handshakes of each source while under load ([2a6d6bf](https://github.com/GeiserX/tailscale-rs/commit/2a6d6bfbba6052f938fd7e3ee90c9045e883e473))
+* **tunnel:** stop a WireGuard handshake whose shared secret is zero ([3aca0f4](https://github.com/GeiserX/tailscale-rs/commit/3aca0f4dc9643ab0c39a1c979f086df0ef0120b0))
+
+
+### Performance Improvements
+
+* **tunnel:** keep the start of a burst while the handshake runs ([f4bb983](https://github.com/GeiserX/tailscale-rs/commit/f4bb983439a8cd9a337e8855b00a65b6831bd9a2))
+
 ## [0.70.0](https://github.com/GeiserX/tailscale-rs/compare/v0.69.0...v0.70.0) (2026-12-24)
 
 ### Security
