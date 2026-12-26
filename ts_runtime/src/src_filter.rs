@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    net::IpAddr,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use kameo::{
     actor::ActorRef,
@@ -28,9 +31,35 @@ impl kameo::Actor for SourceFilterUpdater {
     }
 }
 
-/// A source filter, and the [snapshot](PeerDb::snapshot) of the peers it is for.
-#[derive(Clone)]
-pub struct SourceFilterState(pub Arc<Table<PeerId>>, pub u64);
+/// A source filter, and the peers it is for.
+#[derive(Clone, Default)]
+pub struct SourceFilterState(pub Arc<Table<PeerId>>, pub Arc<PeerDb>);
+
+/// The source filter that the dataplane checks packets by, for the forwarder: it counts a flow for the
+/// node that may send from its address.
+///
+/// The dataplane replaces both in one step, so the forwarder knows the sender of every packet that
+/// passes the filter. One case remains. If an address moves to another node while a packet from it
+/// waits for the forwarder, the flow counts for the new node until it ends.
+#[derive(Clone, Default)]
+pub(crate) struct SourceOwners(Arc<RwLock<SourceFilterState>>);
+
+impl SourceOwners {
+    /// Returns the old state, which can be large: drop it after the lock of the dataplane.
+    pub(crate) fn replace(&self, state: SourceFilterState) -> SourceFilterState {
+        let mut current = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *current, state)
+    }
+
+    /// The control ID of the node that may send from `source`. Not the peer, because a new key makes
+    /// the node another peer while its flows are open.
+    pub(crate) fn node_at(&self, source: IpAddr) -> Option<u64> {
+        let current = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let SourceFilterState(table, peers) = &*current;
+        let node = peers.peers().get(table.lookup(source)?)?;
+        Some(node.id.cast_unsigned())
+    }
+}
 
 impl Message<Arc<PeerState>> for SourceFilterUpdater {
     type Reply = ();
@@ -64,7 +93,7 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
 
         tracing::trace!(updated_source_filter = ?src_filter);
 
-        let state = SourceFilterState(Arc::new(src_filter), state_update.peers.snapshot());
+        let state = SourceFilterState(Arc::new(src_filter), state_update.peers.clone());
         if let Err(e) = self.env.publish(state).await {
             tracing::error!(error = %e, "publishing source filter state");
         }
@@ -72,7 +101,7 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
 }
 
 /// The inbound source filter for `peers`: which peer may send from each prefix.
-fn source_filter(
+pub(crate) fn source_filter(
     peers: &PeerDb,
     accept_routes: bool,
     exit_node: Option<&ts_control::StableNodeId>,

@@ -53,6 +53,25 @@ node. On a small box that forwards many concurrent flows, set
 the trade. `None` keeps the throughput-optimized 256 KiB default. Both the application and
 forwarder netstacks share this one value (see `ts_runtime::netstack_config_from`).
 
+**The bound.** Forwarded flows have no cap by count, per port or in total. They share one budget
+(`ts_forwarder/src/flows.rs`): memory, OS sockets, TCP attempts in progress, and ports opened on
+demand. A TCP connection takes its two buffers but at least 64 KiB, a UDP flow 64 KiB, an on-demand
+TCP port as much as a connection, and a UDP port 16 KiB. The memory defaults to 3072 TCP
+connections, so it follows the buffer sizes: **1.5 GiB** with 256 KiB buffers, 384 MiB with 64 KiB
+ones, never less than 192 MiB, and about 24.75 GiB with a `tcp_receive_buffer_size` of 8 MiB. Set
+`Config::forward_memory` if that is too much for the host. The sockets are three quarters of the
+open-file limit of the process. The ports are at most 1024, TCP and UDP together, whatever the
+memory is. A peer may hold up to twice what is still free: two thirds if it is alone, less when
+others are busy. All addresses that the peer may send from count together. `ForwarderActor` finds
+the peer in the table that the dataplane checks sources with, and counts by its control ID, not by
+`PeerId`, which changes with the node key (`Forwarder::set_peer_lookup`). Without a lookup each
+address counts as a peer. Every flow holds a `Permit` that gives its share back on drop, so a new
+path that opens a flow must take one and keep it until the flow ends.
+
+The default is not higher on a host with more memory, because the netstack looks at every socket for
+each packet. In a test with 2,000 idle connections a small write took about ten times as long as
+with none.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->
 ## Beads Issue Tracker
 

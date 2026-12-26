@@ -6,10 +6,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::task::JoinSet;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel, netsock::TcpStream as OverlayTcpStream};
 
-use crate::{class::RouteTable, dialer::RealDialer};
+use crate::{class::RouteTable, dialer::RealDialer, flows::Flows};
 
 /// Forwarder-owned set of in-flight channel-only TCP splice tasks.
 ///
@@ -56,29 +56,14 @@ impl SpliceSpawner {
 /// its sockets indefinitely. On timeout the flow is dropped (fail-closed) — never direct-dialed.
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Max concurrent in-flight spliced TCP connections per port listener.
-///
-/// Bounds the per-flow `tokio::spawn` fan-out so a flood of accepts (especially under all-port
-/// mode) cannot grow tasks/sockets without limit. When saturated, new flows are dropped rather
-/// than queued — dropping an over-cap flow is fail-closed (it is never direct-dialed).
-///
-/// `pub(crate)` so the all-port manager's global-cap sizing invariant can be asserted in tests.
-pub(crate) const MAX_INFLIGHT_SPLICES: usize = 512;
-
 /// Run a TCP forwarder for a single port.
 ///
 /// Listens on the wildcard address `0.0.0.0:port` of the forwarder's any-IP netstack, so it
 /// captures inbound flows to *any* destination IP on this port. With a SYN gate, the
 /// accepted stream returns to the matching dial task. Channel-only callers still
-/// classify and dial here, with the following limits.
+/// classify and dial here.
 ///
-/// `global_inflight` is an optional process-wide flow semaphore shared across *all* port
-/// listeners of an all-port forwarder. When `Some`, each accepted flow must acquire a global
-/// permit (in addition to this listener's per-port [`MAX_INFLIGHT_SPLICES`] bound) before it is
-/// spliced; at the global cap the flow is dropped (fail-closed). This bounds the *aggregate*
-/// concurrent flow count across the up-to-`MAX_PORTS` listeners all-port mode can spawn, whose
-/// per-port caps would otherwise multiply into a multi-hundred-GiB ceiling. When `None` (the
-/// explicit-port path, whose port set is operator-bounded) only the per-port cap applies.
+/// A connection that [`Flows`] has no room for is dropped (fail-closed, never dialed).
 ///
 /// Loops until the netstack channel closes.
 pub(crate) async fn run_tcp_port<D: RealDialer>(
@@ -86,7 +71,7 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
     port: u16,
     routes: tokio::sync::watch::Receiver<RouteTable>,
     dialer: Arc<D>,
-    global_inflight: Option<Arc<Semaphore>>,
+    flows: Flows,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     splices: SpliceSpawner,
 ) -> Result<(), ts_netstack_smoltcp::netcore::Error> {
@@ -108,46 +93,17 @@ pub(crate) async fn run_tcp_port<D: RealDialer>(
         }
     }
 
-    // Bounds concurrent spliced flows on this listener; saturated => drop new flows.
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_SPLICES));
-
     loop {
         let overlay = listener.accept().await?;
-        // Acquire a slot up front; if none is free we are at capacity, so drop the flow rather
-        // than spawn an unbounded task. Dropping is fail-closed: it never direct-dials.
-        let Ok(permit) = inflight.clone().try_acquire_owned() else {
-            tracing::warn!(
-                %port,
-                peer = %overlay.remote_addr(),
-                "drop: at max in-flight tcp splices ({MAX_INFLIGHT_SPLICES})"
-            );
+        // Dropping is fail-closed: it never direct-dials.
+        let Some(permit) = flows.tcp(overlay.remote_addr().ip()) else {
             continue;
-        };
-        // Then, if a global (cross-port) cap is configured, acquire an owned global permit too.
-        // Ordering is per-port first (above) then global (here): both are non-blocking
-        // `try_acquire_owned`, so neither can stall the accept loop and there is no lock held
-        // across an await. At the global cap we DROP the flow (fail-closed, never direct-dial),
-        // exactly like the per-port drop. `None` => no global gate (behaves as before).
-        let global_permit = match &global_inflight {
-            Some(sem) => {
-                let Ok(gp) = sem.clone().try_acquire_owned() else {
-                    tracing::warn!(
-                        %port,
-                        peer = %overlay.remote_addr(),
-                        "drop: at max GLOBAL in-flight tcp splices"
-                    );
-                    continue;
-                };
-                Some(gp)
-            }
-            None => None,
         };
         let routes = routes.borrow().clone();
         let dialer = dialer.clone();
         splices.spawn(async move {
-            // Hold both permits for the whole splice lifetime; released on drop.
+            // Hold it for the whole splice lifetime; released on drop.
             let _permit = permit;
-            let _global = global_permit;
             splice_one(overlay, routes, dialer).await;
         });
     }
@@ -214,12 +170,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         DirectDialer, PortSpec,
-        syn_gate::{Limits, Owner},
+        flows::Flows,
+        syn_gate::{Owner, Timeouts},
     };
 
     /// Go wgengine/netstack/netstack.go:1721-1727 releases attempt slots at
     /// establishment. Two established splices can share one attempt slot,
-    /// but their buffer reservations must still prevent a third splice.
+    /// but the third one is over the share of one peer: two of three.
     #[tokio::test]
     async fn global_cap_bounds_aggregate_inflight_across_two_ports() {
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -264,11 +221,11 @@ pub(crate) mod tests {
         let dialer = Arc::new(DirectDialer);
         let owner = Owner::default();
         let replies = from_peer.tx.clone();
+        let mut limits = crate::FlowLimits::default();
+        limits.attempts = 1;
+        limits.memory = 3 * limits.tcp_connection;
+        let flows = Flows::with_limits(limits);
         let gate = gated.then(|| {
-            let mut limits = Limits::new(true);
-            limits.attempts = 1;
-            limits.per_client = 1;
-            limits.splices = 2;
             owner.gate(
                 dialer.clone(),
                 routes.clone(),
@@ -276,10 +233,10 @@ pub(crate) mod tests {
                 None,
                 to_fwd.tx.clone(),
                 Arc::new(move |p| assert!(replies.try_send(&p))),
-                limits,
+                flows.clone(),
+                Timeouts::default(),
             )
         });
-        let global = Arc::new(Semaphore::new(2));
         let splices = SpliceTasks::default();
         for port in ports {
             let (ready, registered) = tokio::sync::oneshot::channel();
@@ -289,7 +246,7 @@ pub(crate) mod tests {
                     port,
                     routes.clone(),
                     owner.listeners(dialer.clone()),
-                    None,
+                    flows.clone(),
                     Some(ready),
                     splices.spawner(),
                 ));
@@ -299,7 +256,7 @@ pub(crate) mod tests {
                     port,
                     routes.clone(),
                     dialer.clone(),
-                    Some(global.clone()),
+                    flows.clone(),
                     Some(ready),
                     splices.spawner(),
                 ));
@@ -339,8 +296,13 @@ pub(crate) mod tests {
             assert!(extra.is_err(), "over-cap SYN must be reset");
         } else {
             // Channel-only API has no ingress hook. Preserve its splice bound.
-            assert_eq!(global.available_permits(), 0);
             assert_eq!(extra.unwrap().read(&mut [0]).await.unwrap(), 0);
+        }
+
+        // The end of a connection gives its share back.
+        drop(held);
+        while !flows.is_unused() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -398,7 +360,7 @@ pub(crate) mod tests {
             dst.port(),
             routes,
             Arc::new(DirectDialer),
-            None,
+            Flows::default(),
             Some(ready),
             splices.spawner(),
         ));

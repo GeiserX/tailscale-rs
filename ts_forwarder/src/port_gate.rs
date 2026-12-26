@@ -26,6 +26,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -35,6 +36,8 @@ use ts_netstack_smoltcp::{
     WakingPipeSender,
     netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket},
 };
+
+use crate::flows::{Flows, Permit};
 
 /// Transport protocol of a gated port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,9 +49,6 @@ pub(crate) enum Proto {
 /// Max packets held for one port while its listener is being opened. A browser opening a page
 /// sends a handful of parallel SYNs to the same cold port; far more than this is a flood.
 const MAX_HELD_PER_PORT: usize = 32;
-
-/// Max bytes held across all opening ports. Bounds what a port sweep can pin in the gate.
-const MAX_HELD_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -77,6 +77,8 @@ struct Held {
     packet: Vec<u8>,
     /// Told when the ingress queue accepts the packet, and dropped with it otherwise.
     released: Option<oneshot::Sender<()>>,
+    /// Bounds what a port sweep can pin in the gate.
+    permit: Permit,
 }
 
 /// One port's listener generation: what the manager is asked to open and reports back about.
@@ -89,11 +91,10 @@ struct Inner {
     tcp: Vec<Slot>,
     udp: Vec<Slot>,
     held: HashMap<(Proto, u16), Vec<Held>>,
-    held_bytes: usize,
     next_generation: u32,
-    /// Ports that are opening, open or closing, across both protocols.
-    active: usize,
-    max_active: usize,
+    /// Ports that are opening, open or closing, each charged to the peer that opened it.
+    active: HashMap<(Proto, u16), Permit>,
+    flows: Flows,
     open_requests: tokio::sync::mpsc::UnboundedSender<PortRef>,
 }
 
@@ -104,7 +105,7 @@ pub enum Admit {
     Passed,
     /// Held until its port's listener is up.
     Held,
-    /// Dropped: the ingress queue was full, or the hold budget / active-port cap was reached.
+    /// Dropped: the ingress queue was full, or there is no room for another port or held packet.
     Dropped,
 }
 
@@ -122,9 +123,9 @@ pub struct PortGate {
 pub(crate) struct OpenRequests(pub(crate) tokio::sync::mpsc::UnboundedReceiver<PortRef>);
 
 impl PortGate {
-    /// A gate feeding `ingress` (the forwarder netstack's ingress queue), allowing at most
-    /// `max_active` ports (TCP and UDP together) to be opening, open or closing at once.
-    pub(crate) fn new(ingress: WakingPipeSender, max_active: usize) -> (Self, OpenRequests) {
+    /// A gate feeding `ingress` (the forwarder netstack's ingress queue). `flows` limits the ports
+    /// that are opening, open or closing at once.
+    pub(crate) fn new(ingress: WakingPipeSender, flows: Flows) -> (Self, OpenRequests) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let closed = Slot {
             state: State::Closed,
@@ -140,10 +141,9 @@ impl PortGate {
             tcp: vec![closed; 1 << 16],
             udp: vec![closed; 1 << 16],
             held: HashMap::new(),
-            held_bytes: 0,
             next_generation: 1,
-            active: 0,
-            max_active,
+            active: HashMap::new(),
+            flows,
             open_requests: tx,
         };
         (
@@ -160,9 +160,9 @@ impl PortGate {
 
     /// Avoid dialing a new TCP port we already know cannot get a listener.
     /// Ingress rechecks under the lock after the asynchronous dial.
-    pub(crate) fn can_open_tcp(&self, port: u16) -> bool {
+    pub(crate) fn can_open_tcp(&self, peer: IpAddr, port: u16) -> bool {
         let inner = self.lock();
-        inner.active < inner.max_active || inner.tcp[port as usize].state != State::Closed
+        inner.tcp[port as usize].state != State::Closed || inner.flows.has_tcp_port(peer)
     }
 
     /// Offer one inbound packet to the forwarder netstack.
@@ -191,7 +191,7 @@ impl PortGate {
     ) -> Admit {
         let mut inner = self.lock();
 
-        let Some((proto, port, initiating)) = classify(packet) else {
+        let Some((peer, proto, port, initiating)) = classify(packet) else {
             return inner.pass(packet, admit);
         };
         let now = inner.now();
@@ -202,25 +202,21 @@ impl PortGate {
                 inner.pass(packet, admit)
             }
             State::Opening | State::Closing if initiating => {
-                inner.hold(proto, port, packet, released)
+                inner.hold(peer, proto, port, packet, released)
             }
             State::Opening | State::Closing | State::Closed if !initiating => {
                 inner.pass(packet, admit)
             }
             _ => {
-                if inner.active >= inner.max_active {
-                    tracing::debug!(?proto, %port, "port gate: at max active ports; dropping");
+                let Some(permit) = inner.port_permit(proto, peer) else {
                     return Admit::Dropped;
-                }
-                if inner.held_bytes + packet.len() > MAX_HELD_BYTES {
-                    return Admit::Dropped;
-                }
+                };
                 let Some(generation) = inner.request_open(proto, port, now) else {
                     return Admit::Dropped;
                 };
-                inner.active += 1;
+                inner.active.insert((proto, port), permit);
                 tracing::trace!(?proto, %port, generation, "port gate: opening");
-                inner.hold(proto, port, packet, released)
+                inner.hold(peer, proto, port, packet, released)
             }
         }
     }
@@ -232,12 +228,11 @@ impl PortGate {
     /// `held` in between.
     pub(crate) fn withdraw_or_ingress(&self, held: &[u8], instead: &[u8]) -> Option<Admit> {
         let mut inner = self.lock();
-        if let Some((proto, port, _)) = classify(held)
+        if let Some((_, proto, port, _)) = classify(held)
             && let Some(queue) = inner.held.get_mut(&(proto, port))
             && let Some(i) = queue.iter().position(|h| h.packet[..] == *held)
         {
-            let len = queue.remove(i).packet.len();
-            inner.held_bytes -= len;
+            queue.remove(i);
             return None;
         }
         Some(inner.pass(instead, None))
@@ -257,12 +252,17 @@ impl PortGate {
         let held = inner.take_held(proto, port);
         let total = held.len();
         let mut refused = 0;
-        for Held { packet, released } in held {
-            let sent = if inner.batch_ingress {
-                inner.ingress.try_send_deferred(&packet)
-            } else {
-                inner.ingress.try_send(&packet)
-            };
+        for Held {
+            packet, released, ..
+        } in held
+        {
+            // A stack that has stopped takes no packet, although sending to it succeeds.
+            let sent = !inner.ingress.is_closed()
+                && if inner.batch_ingress {
+                    inner.ingress.try_send_deferred(&packet)
+                } else {
+                    inner.ingress.try_send(&packet)
+                };
             if !sent {
                 refused += 1;
             } else if let Some(released) = released {
@@ -283,19 +283,25 @@ impl PortGate {
 
     /// Listener `port_ref` has ended (exited, failed, panicked or was aborted). Ignored unless it
     /// is the port's current generation. If the port was closing and packets arrived meanwhile, it
-    /// re-opens right away with a new generation, returned for the manager to start; otherwise the
-    /// port closes and anything still held for it is dropped.
+    /// re-opens right away with a new generation, returned for the manager to start. The port is then
+    /// charged to the first peer with a held packet that has room for it. If there is none, the port
+    /// closes and anything still held for it is dropped.
     pub(crate) fn listener_ended(&self, (proto, port, generation): PortRef) -> Option<PortRef> {
         let mut inner = self.lock();
         let slot = inner.slots(proto)[port as usize];
         if slot.state == State::Closed || slot.generation != generation {
             return None;
         }
-        let has_held = inner
-            .held
-            .get(&(proto, port))
-            .is_some_and(|h| !h.is_empty());
-        if slot.state == State::Closing && has_held {
+        // The old listener is gone, and with it the share of the peer that opened it.
+        inner.active.remove(&(proto, port));
+        let permit = match inner.held.get(&(proto, port)) {
+            Some(held) if slot.state == State::Closing => held
+                .iter()
+                .find_map(|h| inner.port_permit(proto, h.permit.source())),
+            _ => None,
+        };
+        if let Some(permit) = permit {
+            inner.active.insert((proto, port), permit);
             let now = inner.now();
             let new_generation = inner.bump_generation();
             let slot = &mut inner.slots(proto)[port as usize];
@@ -306,7 +312,6 @@ impl PortGate {
         }
         inner.take_held(proto, port);
         inner.slots(proto)[port as usize].state = State::Closed;
-        inner.active -= 1;
         None
     }
 
@@ -359,6 +364,13 @@ impl Inner {
         }
     }
 
+    fn port_permit(&self, proto: Proto, peer: IpAddr) -> Option<Permit> {
+        match proto {
+            Proto::Tcp => self.flows.tcp_port(peer),
+            Proto::Udp => self.flows.udp_port(peer),
+        }
+    }
+
     fn bump_generation(&mut self) -> u32 {
         let g = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
@@ -378,9 +390,7 @@ impl Inner {
     }
 
     fn take_held(&mut self, proto: Proto, port: u16) -> Vec<Held> {
-        let held = self.held.remove(&(proto, port)).unwrap_or_default();
-        self.held_bytes -= held.iter().map(|h| h.packet.len()).sum::<usize>();
-        held
+        self.held.remove(&(proto, port)).unwrap_or_default()
     }
 
     fn pass(&self, packet: &[u8], admit: Option<AdmissionCallback<'_>>) -> Admit {
@@ -393,46 +403,49 @@ impl Inner {
 
     fn hold(
         &mut self,
+        peer: IpAddr,
         proto: Proto,
         port: u16,
         packet: &[u8],
         released: Option<oneshot::Sender<()>>,
     ) -> Admit {
-        let budget_left = MAX_HELD_BYTES - self.held_bytes;
         let held = self.held.entry((proto, port)).or_default();
-        if held.len() >= MAX_HELD_PER_PORT || packet.len() > budget_left {
+        if held.len() >= MAX_HELD_PER_PORT {
             return Admit::Dropped;
         }
+        let Some(permit) = self.flows.held_packet(peer, packet.len()) else {
+            return Admit::Dropped;
+        };
         held.push(Held {
             packet: packet.to_vec(),
             released,
+            permit,
         });
-        self.held_bytes += packet.len();
         Admit::Held
     }
 }
 
-/// `(protocol, destination port, opens a flow)` for an unfragmented TCP/UDP packet; `None`
+/// `(peer, protocol, destination port, opens a flow)` for an unfragmented TCP/UDP packet; `None`
 /// for anything the gate passes through untouched.
-fn classify(packet: &[u8]) -> Option<(Proto, u16, bool)> {
-    let (protocol, payload) = if packet.first()? >> 4 == 6 {
+fn classify(packet: &[u8]) -> Option<(IpAddr, Proto, u16, bool)> {
+    let (peer, protocol, payload) = if packet.first()? >> 4 == 6 {
         let ip = Ipv6Packet::new_checked(packet).ok()?;
-        (ip.next_header(), ip.payload())
+        (ip.src_addr().into(), ip.next_header(), ip.payload())
     } else {
         let ip = Ipv4Packet::new_checked(packet).ok()?;
         if ip.more_frags() || ip.frag_offset() != 0 {
             return None;
         }
-        (ip.next_header(), ip.payload())
+        (ip.src_addr().into(), ip.next_header(), ip.payload())
     };
     match protocol {
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(payload).ok()?;
-            Some((Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack()))
+            Some((peer, Proto::Tcp, tcp.dst_port(), tcp.syn() && !tcp.ack()))
         }
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(payload).ok()?;
-            Some((Proto::Udp, udp.dst_port(), true))
+            Some((peer, Proto::Udp, udp.dst_port(), true))
         }
         _ => None,
     }
@@ -480,10 +493,21 @@ mod tests {
         ipv4(IpProtocol::Udp, &dg, 0)
     }
 
-    fn gate(max_active: usize) -> (PortGate, OpenRequests, WakingPipe) {
+    fn gate() -> (PortGate, OpenRequests, WakingPipe) {
+        gate_with(Flows::default())
+    }
+
+    fn gate_with(flows: Flows) -> (PortGate, OpenRequests, WakingPipe) {
         let (ours, netstack_side) = WakingPipe::unbounded();
-        let (g, reqs) = PortGate::new(ours.tx, max_active);
+        let (g, reqs) = PortGate::new(ours.tx, flows);
         (g, reqs, netstack_side)
+    }
+
+    /// `packet` from another peer.
+    fn from_peer(n: u8, mut packet: Vec<u8>) -> Vec<u8> {
+        let peer = Ipv4Address::new(100, 64, 0, n);
+        Ipv4Packet::new_unchecked(&mut packet).set_src_addr(peer);
+        packet
     }
 
     fn drain(rx: &mut WakingPipe) -> Vec<Vec<u8>> {
@@ -498,7 +522,7 @@ mod tests {
     /// ask for a second one.
     #[test]
     fn ipv6_packets_share_the_port_with_ipv4() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         let ipv6 = |next: IpProtocol, transport: &[u8]| {
             let mut buf = vec![0u8; 40 + transport.len()];
             let mut ip = Ipv6Packet::new_unchecked(&mut buf);
@@ -527,7 +551,7 @@ mod tests {
 
     #[test]
     fn cold_syn_is_held_then_released_in_order() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         let syn1 = tcp(443, true, false);
         let syn2 = tcp(443, true, false);
 
@@ -547,9 +571,27 @@ mod tests {
         assert_eq!(drain(&mut ns), vec![data]);
     }
 
+    /// Whoever waits for a held packet must hear that it is lost if the stack stops first.
+    #[test]
+    fn a_held_packet_is_not_released_to_a_stopped_stack() {
+        for stopped in [false, true] {
+            let (g, mut reqs, ns) = gate();
+            let (released, mut told) = oneshot::channel();
+            assert_eq!(
+                g.ingress_tracked(&tcp(443, true, false), released),
+                Admit::Held
+            );
+            let port = reqs.0.try_recv().unwrap();
+            let ns = (!stopped).then_some(ns);
+            assert_eq!(g.mark_open(port), usize::from(stopped));
+            assert_eq!(told.try_recv().is_ok(), !stopped);
+            drop(ns);
+        }
+    }
+
     #[test]
     fn cold_udp_is_held_then_released() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         let q = udp(53);
         assert_eq!(g.ingress(&q), Admit::Held);
         let r = reqs.0.try_recv().unwrap();
@@ -560,7 +602,7 @@ mod tests {
 
     #[test]
     fn non_syn_and_non_ipv4_pass_through_closed_ports() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         let ack = tcp(443, false, true);
         assert_eq!(g.ingress(&ack), Admit::Passed);
         let v6 = {
@@ -578,7 +620,7 @@ mod tests {
 
     #[test]
     fn listener_failure_drops_held_and_next_syn_reopens() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         assert_eq!(g.ingress(&tcp(8080, true, false)), Admit::Held);
         let r = reqs.0.try_recv().unwrap();
         assert_eq!(g.listener_ended(r), None);
@@ -594,7 +636,7 @@ mod tests {
     /// newer one that isn't registered yet.
     #[test]
     fn stale_ready_does_not_release_new_generation() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         g.ingress(&tcp(443, true, false));
         let old = reqs.0.try_recv().unwrap();
         g.listener_ended(old);
@@ -614,7 +656,7 @@ mod tests {
     /// or drop what it holds.
     #[test]
     fn stale_exit_does_not_close_new_generation() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         g.ingress(&tcp(443, true, false));
         let old = reqs.0.try_recv().unwrap();
         g.mark_open(old);
@@ -638,7 +680,7 @@ mod tests {
     /// re-opens the port once teardown completes, instead of racing the old listener's removal.
     #[test]
     fn syn_during_teardown_is_held_and_reopens() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         g.ingress(&tcp(443, true, false));
         let old = reqs.0.try_recv().unwrap();
         g.mark_open(old);
@@ -659,9 +701,49 @@ mod tests {
         assert_eq!(drain(&mut ns), vec![syn]);
     }
 
+    /// A port that re-opens is charged to the peer whose packet re-opens it, not to the one that
+    /// opened it first. A peer without room does not re-open it, but does not stop another one.
+    #[test]
+    fn a_reopened_port_is_charged_to_the_peer_that_reopens_it() {
+        let flows = Flows::default();
+        let (g, mut reqs, _ns) = gate_with(flows.clone());
+        let addr = |n: u8| IpAddr::from([100, 64, 0, n]);
+        let syn = |peer| from_peer(peer, tcp(443, true, false));
+        let close = |r| {
+            g.mark_open(r);
+            let claimed = g.claim_for_teardown(Duration::ZERO, Duration::MAX, never_busy);
+            assert_eq!(claimed, vec![r]);
+        };
+        let payers = || [1, 2, 3].map(|n| flows.ports_of(addr(n)));
+
+        assert_eq!(g.ingress(&syn(1)), Admit::Held);
+        let first = reqs.0.try_recv().unwrap();
+        close(first);
+        assert_eq!(g.ingress(&syn(2)), Admit::Held);
+        let second = g.listener_ended(first).expect("peer 2 has room");
+        assert_eq!(payers(), [0, 1, 0]);
+
+        // Peer 1 has its whole share in other ports. Peer 3 re-opens the port for both.
+        let _share: Vec<_> = std::iter::from_fn(|| flows.udp_port(addr(1))).collect();
+        close(second);
+        assert_eq!(g.ingress(&syn(1)), Admit::Held);
+        assert_eq!(g.ingress(&syn(3)), Admit::Held);
+        let third = g.listener_ended(second).expect("peer 3 has room");
+        assert_eq!(payers(), [682, 0, 1]);
+
+        // Alone it is refused, and learns that its packet is lost.
+        close(third);
+        let (released, mut lost) = oneshot::channel();
+        assert_eq!(g.ingress_tracked(&syn(1), released), Admit::Held);
+        assert_eq!(g.listener_ended(third), None);
+        assert_eq!(lost.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert_eq!(payers(), [682, 0, 0]);
+        assert_eq!(g.lock().tcp[443].state, State::Closed);
+    }
+
     #[test]
     fn teardown_claims_only_idle_open_ports_not_busy_or_opening() {
-        let (g, mut reqs, _ns) = gate(16);
+        let (g, mut reqs, _ns) = gate();
         g.ingress(&tcp(443, true, false));
         g.ingress(&udp(443));
         g.ingress(&tcp(80, true, false));
@@ -687,7 +769,7 @@ mod tests {
 
     #[test]
     fn stuck_opening_is_claimed_and_its_held_packets_dropped() {
-        let (g, mut reqs, mut ns) = gate(16);
+        let (g, mut reqs, mut ns) = gate();
         g.ingress(&tcp(9000, true, false));
         let r = reqs.0.try_recv().unwrap();
         assert_eq!(
@@ -703,23 +785,82 @@ mod tests {
         assert!(drain(&mut ns).is_empty());
     }
 
+    /// A peer that sweeps ports leaves room for the ports of others, and a port gives its share back
+    /// when its listener ends.
     #[test]
-    fn caps_bound_active_ports_and_held_packets() {
-        let (g, mut reqs, _ns) = gate(2);
-        assert_eq!(g.ingress(&tcp(1, true, false)), Admit::Held);
-        assert_eq!(g.ingress(&udp(2)), Admit::Held);
-        assert_eq!(g.ingress(&tcp(3, true, false)), Admit::Dropped);
-        let first = reqs.0.try_recv().unwrap();
-        assert!(reqs.0.try_recv().is_ok());
-        assert!(reqs.0.try_recv().is_err());
+    fn a_port_sweep_leaves_ports_for_other_peers() {
+        let mut limits = crate::FlowLimits::default();
+        limits.memory = 9 * limits.tcp_connection;
+        let flows = Flows::with_limits(limits);
+        let (g, mut reqs, _ns) = gate_with(flows.clone());
+        let sweep = |peer: u8, ports: std::ops::Range<u16>| {
+            ports
+                .filter(|&port| g.ingress(&from_peer(peer, tcp(port, true, false))) == Admit::Held)
+                .count()
+        };
+        assert_eq!(sweep(1, 1..100), 6);
+        assert!(!g.can_open_tcp([100, 64, 0, 1].into(), 200));
+        assert!(
+            g.can_open_tcp([100, 64, 0, 1].into(), 1),
+            "it is open already"
+        );
+        assert!(g.can_open_tcp([100, 64, 0, 2].into(), 200));
+        assert_eq!(sweep(2, 200..300), 2);
+        assert_eq!(sweep(3, 300..400), 1);
 
-        for _ in 1..MAX_HELD_PER_PORT {
+        let ports: Vec<_> = std::iter::from_fn(|| reqs.0.try_recv().ok()).collect();
+        assert_eq!(ports.len(), 9);
+        for port in ports {
+            g.mark_open(port);
+            assert_eq!(g.listener_ended(port), None);
+        }
+        assert!(flows.is_unused());
+    }
+
+    /// Every open port slows down every packet. A datagram to each UDP port opens only the share of
+    /// one peer, although their memory is small, and another peer can still open ports.
+    #[test]
+    fn a_udp_sweep_of_all_ports_is_stopped() {
+        let flows = Flows::default();
+        let (g, mut reqs, _ns) = gate_with(flows.clone());
+        let mut opened = 0;
+        for port in 1..=u16::MAX {
+            g.ingress(&udp(port));
+            // The listener comes up, so the packet does not wait.
+            while let Ok(r) = reqs.0.try_recv() {
+                g.mark_open(r);
+                opened += 1;
+            }
+        }
+        assert_eq!(opened, 682);
+        assert_eq!(g.ingress(&from_peer(2, udp(60_000))), Admit::Held);
+        assert_eq!(
+            g.ingress(&from_peer(2, tcp(60_000, true, false))),
+            Admit::Held
+        );
+    }
+
+    #[test]
+    fn held_packets_are_bounded_and_give_their_share_back() {
+        let flows = Flows::default();
+        let (g, mut reqs, _ns) = gate_with(flows.clone());
+        for _ in 0..MAX_HELD_PER_PORT {
             assert_eq!(g.ingress(&tcp(1, true, false)), Admit::Held);
         }
         assert_eq!(g.ingress(&tcp(1, true, false)), Admit::Dropped);
+        g.listener_ended(reqs.0.try_recv().unwrap());
+        assert!(flows.is_unused());
 
-        // Ending a listener frees its active slot.
-        g.listener_ended(first);
-        assert_eq!(g.ingress(&tcp(3, true, false)), Admit::Held);
+        // One peer with large datagrams to many ports does not use up the bytes for all.
+        let mut dg = vec![0u8; 60_000];
+        let mut packet = UdpPacket::new_unchecked(&mut dg);
+        packet.set_len(60_000);
+        let mut large = |port| {
+            UdpPacket::new_unchecked(&mut dg).set_dst_port(port);
+            ipv4(IpProtocol::Udp, &dg, 0)
+        };
+        assert_eq!(g.ingress(&large(1)), Admit::Held);
+        assert!((2..100).any(|port| g.ingress(&large(port)) == Admit::Dropped));
+        assert_eq!(g.ingress(&from_peer(2, large(200))), Admit::Held);
     }
 }

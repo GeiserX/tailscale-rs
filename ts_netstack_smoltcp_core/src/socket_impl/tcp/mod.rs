@@ -61,16 +61,7 @@ impl Netstack {
     ///
     /// [`TcpStream`]: ::ts_netstack_smoltcp_socket::tcp::stream::TcpStream
     fn new_tcp_socket(&self) -> tcp::Socket<'static> {
-        // Go v1.106.0 wgengine/netstack/netstack.go:319-328 and
-        // netstack_tcpbuf_default.go:13-16 cap receive growth at 8 MiB. smoltcp 0.14
-        // has no post-read resize API. Only an explicit override reserves a larger ring.
-        const MAX_RX: usize = 8 << 20;
-        let tx = self.config.tcp_buffer_size;
-        let rx = self
-            .config
-            .tcp_receive_buffer_size
-            .filter(|&size| size != 0)
-            .map_or(tx, |size| size.min(MAX_RX));
+        let (rx, tx) = self.config.tcp_rings();
         let mut sock = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; rx]),
             tcp::SocketBuffer::new(vec![0; tx]),
@@ -126,6 +117,7 @@ mod tests {
             let socket = stack.new_tcp_socket();
             assert_eq!(socket.recv_capacity(), expected);
             assert_eq!(socket.send_capacity(), 65536);
+            assert_eq!(stack.config.tcp_socket_memory(), expected + 65536);
         }
     }
 

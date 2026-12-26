@@ -1031,12 +1031,12 @@ No commit is new at this pin, so this list is the previous revision's, carried u
 re-checked: the seven commits in `023255e8a..e2ed43239`. One of them is §A row 147; the rest are here so the next
 revision does not re-derive them.
 
-- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **not ported.**
+- **`ipn/ipnlocal`: exceptions to the 4via6 target filter** (`f31cfaec3`) — **ported since.**
   Upstream added `TS_4VIA6_ALLOW_LOCAL`, an envknob of IPv4 ranges/prefixes/addresses that
   `viaTargetAllowed` consults *before* its loopback / multicast / unspecified / broadcast / CGNAT /
   link-local refusals, so a deployer can deliberately expose host-scoped addresses through a 4via6
-  subnet router. The filter itself is here: `dial_target` (`ts_forwarder/src/dialer.rs`) refuses those
-  targets for every dialer, and nothing can make an exception. The refusal is the sole check on the
+  subnet router. `dial_target` (`ts_forwarder/src/dialer.rs`) reads the same variable. The proxy
+  dialer makes no exception. The refusal is the sole check on the
   embedded IPv4 target, because the packet filter only ever sees the outer via address.
 - **`control/controlclient`: `mapSession` no longer runs in its own goroutine** (`4b60ec876`) —
   **not applicable**, and worth one sentence of *why* because it touches a swept core package. The

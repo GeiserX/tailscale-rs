@@ -456,6 +456,12 @@ impl WakingPipeSender {
         self.try_send_inner(buf, Bytes::copy_from_slice, false)
     }
 
+    /// Whether the remote end of the pipe is gone. The `try_send` methods report success then, as
+    /// there is nothing to retry, but nobody gets the packet.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_disconnected()
+    }
+
     /// Publish receive readiness after synchronous batch admission.
     pub fn notify_receive(&self) {
         self.remote_waker.wake();

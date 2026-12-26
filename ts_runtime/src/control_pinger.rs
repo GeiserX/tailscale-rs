@@ -1614,7 +1614,10 @@ mod tests {
         src_in.insert(ipnet::IpNet::from(peer_v4), peer_pid);
         src_in.insert(ipnet::IpNet::from(peer_v6), peer_pid);
         dataplane
-            .tell(crate::src_filter::SourceFilterState(Arc::new(src_in), 0))
+            .tell(crate::src_filter::SourceFilterState(
+                Arc::new(src_in),
+                Default::default(),
+            ))
             .await
             .unwrap();
         drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);
@@ -1904,7 +1907,10 @@ mod tests {
         src_in.insert(ipnet::IpNet::from(peer_v4), peer_pid);
         src_in.insert(ipnet::IpNet::from(peer_v6), peer_pid);
         dataplane
-            .tell(crate::src_filter::SourceFilterState(Arc::new(src_in), 0))
+            .tell(crate::src_filter::SourceFilterState(
+                Arc::new(src_in),
+                Default::default(),
+            ))
             .await
             .unwrap();
         drop(dataplane.ask(crate::dataplane::PacketPumpAbortHandle).await);

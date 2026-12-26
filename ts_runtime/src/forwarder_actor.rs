@@ -16,14 +16,15 @@ use netstack::{
 };
 use tokio::task::JoinSet;
 use ts_forwarder::{
-    Admit, DirectDialer, ExitDnsDialer, Forwarder, HostExitDialer, PortGate, ProxyExitDialer,
-    RealDialer, RouteTable, RouteUpdater, SynGate,
+    Admit, DirectDialer, ExitDnsDialer, FlowLimits, Forwarder, HostExitDialer, PortGate,
+    ProxyExitDialer, RealDialer, RouteTable, RouteUpdater, SynGate,
 };
 
 use crate::{
     Error,
     dataplane::{OverlayFromDataplane, OverlayToDataplane},
     env::Env,
+    src_filter::SourceOwners,
 };
 
 pub struct ForwarderActor {
@@ -54,6 +55,8 @@ fn spawn_forwarder<D: RealDialer>(
     ingress: netstack::WakingPipeSender,
     replies: OverlayToDataplane,
     budget: SharedRejectBudget,
+    limits: FlowLimits,
+    owners: SourceOwners,
 ) -> (RouteUpdater, SynGate, Option<PortGate>) {
     let (mut forwarder, gate) = match forwarder_mode(all_ports) {
         ForwarderMode::AllPorts => {
@@ -65,6 +68,8 @@ fn spawn_forwarder<D: RealDialer>(
             None,
         ),
     };
+    forwarder.set_flow_limits(limits);
+    forwarder.set_peer_lookup(move |source| owners.node_at(source));
     let syn_gate = forwarder.syn_gate_with_ping_replies(
         ingress,
         rejection_sender(replies.clone(), budget),
@@ -213,15 +218,19 @@ impl kameo::Actor for ForwarderActor {
     type Args = (
         Env,
         netstack::netcore::Config,
+        // `Config::forward_memory`.
+        Option<usize>,
         OverlayToDataplane,
         OverlayFromDataplane,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, config, netstack_up, netstack_down): Self::Args,
-        _slf: ActorRef<Self>,
+        (env, config, forward_memory, netstack_up, netstack_down): Self::Args,
+        _: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
+        let owners = env.source_owners.clone();
+        let limits = crate::forwarder_limits::flow_limits(&config, forward_memory);
         let max_batch_bytes = crate::netstack_actor::EGRESS_BATCH.saturating_mul(config.mtu);
         let (
             mut netstack,
@@ -309,6 +318,8 @@ impl kameo::Actor for ForwarderActor {
                     netstack_down_tx.clone(),
                     replies,
                     reject_budget,
+                    limits,
+                    owners.clone(),
                 )
             }
             DialerChoice::HostExit => spawn_forwarder(
@@ -322,6 +333,8 @@ impl kameo::Actor for ForwarderActor {
                 netstack_down_tx.clone(),
                 replies,
                 reject_budget,
+                limits,
+                owners.clone(),
             ),
             DialerChoice::Direct => spawn_forwarder(
                 &mut joinset,
@@ -334,6 +347,8 @@ impl kameo::Actor for ForwarderActor {
                 netstack_down_tx.clone(),
                 replies,
                 reject_budget,
+                limits,
+                owners.clone(),
             ),
         };
 
@@ -632,7 +647,10 @@ mod tests {
 
     /// Minimal IPv6 TCP SYN (40-byte IPv6 header + 20-byte TCP header) with valid checksum.
     fn ipv6_syn(to: core::net::SocketAddrV6) -> Vec<u8> {
-        let src = core::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1);
+        ipv6_syn_from("fd7a:115c:a1e0::1".parse().unwrap(), to)
+    }
+
+    fn ipv6_syn_from(src: core::net::Ipv6Addr, to: core::net::SocketAddrV6) -> Vec<u8> {
         let dst = *to.ip();
         let mut v6_syn = vec![0u8; 60];
         v6_syn[0] = 0x60; // version 6
@@ -677,7 +695,7 @@ mod tests {
             crate::dataplane::DatapathActivity::new(),
         );
         let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = ForwarderActor::spawn((env, Default::default(), up, down_rx));
+        let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
         down_tx
             .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
             .unwrap();
@@ -696,6 +714,190 @@ mod tests {
             .expect("the destination was not dialed")
             .unwrap();
         forwarder.kill();
+    }
+
+    /// `Config::forward_memory` reaches the running forwarder: without room for a connection, it
+    /// refuses one and does not dial.
+    #[tokio::test]
+    async fn forward_memory_limits_the_running_forwarder() {
+        use kameo::actor::Spawn as _;
+        use netstack::netcore::smoltcp::wire::{Ipv6Packet, TcpPacket};
+
+        let backend = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let std::net::SocketAddr::V6(to) = backend.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let env = Env::new(
+            ts_keys::NodeState::generate(),
+            shutdown_rx,
+            ForwarderConfig {
+                forward_routes: vec!["::1/128".parse().unwrap()],
+                ..cfg(true, false)
+            },
+        );
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+            crate::dataplane::DatapathActivity::new(),
+        );
+        let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = ForwarderActor::spawn((env, Default::default(), Some(1), up, down_rx));
+        down_tx
+            .send(vec![ts_packet::PacketMut::from(ipv6_syn(to))])
+            .unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the SYN was swallowed")
+            .unwrap();
+        let ip = Ipv6Packet::new_checked(answer[0].as_ref()).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.rst(), "expected a reset, got {tcp}");
+        forwarder.kill();
+    }
+
+    /// A forwarder with room for 9 TCP connections, of which a peer that is alone gets 6.
+    struct SmallForwarder {
+        dataplane: kameo::actor::ActorRef<crate::dataplane::DataplaneActor>,
+        forwarder: kameo::actor::ActorRef<ForwarderActor>,
+        down: tokio::sync::mpsc::UnboundedSender<Vec<ts_packet::PacketMut>>,
+        up: tokio::sync::mpsc::Receiver<Vec<ts_packet::PacketMut>>,
+        backend: tokio::net::TcpListener,
+        _shutdown: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl SmallForwarder {
+        async fn new() -> Self {
+            use kameo::actor::Spawn as _;
+
+            let backend = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+            let port = backend.local_addr().unwrap().port();
+            let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let env = Env::new(
+                ts_keys::NodeState::generate(),
+                shutdown_rx,
+                ForwarderConfig {
+                    forward_routes: vec!["::1/128".parse().unwrap()],
+                    forward_tcp_ports: vec![port],
+                    ..cfg(false, false)
+                },
+            );
+            let (replies, up) = crate::dataplane::OverlayToDataplane::for_test(
+                crate::dataplane::DatapathActivity::new(),
+            );
+            let (down, down_rx) = tokio::sync::mpsc::unbounded_channel();
+            let memory = Some(9 * (512 << 10));
+            let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
+            let args = (env, Default::default(), memory, replies, down_rx);
+            let forwarder = ForwarderActor::spawn(args);
+            forwarder.ask(GetChannel).await.unwrap();
+            Self {
+                dataplane,
+                forwarder,
+                down,
+                up,
+                backend,
+                _shutdown,
+            }
+        }
+
+        /// Returns when the dataplane lets these peers send. Nobody else hears of them, so the forwarder
+        /// must know them from then on.
+        async fn install(&self, peers: &crate::peer_tracker::PeerDb) {
+            use crate::src_filter::{SourceFilterState, source_filter};
+
+            let filter = source_filter(peers, true, None);
+            let state = SourceFilterState(filter.into(), peers.clone().into());
+            self.dataplane.ask(state).await.unwrap();
+        }
+
+        /// Whether a connection from `src` is accepted.
+        async fn connects(&mut self, src: &str) -> bool {
+            use netstack::netcore::smoltcp::wire::{Ipv6Packet, TcpPacket};
+
+            let std::net::SocketAddr::V6(to) = self.backend.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let src: core::net::Ipv6Addr = src.parse().unwrap();
+            let syn = ts_packet::PacketMut::from(ipv6_syn_from(src, to));
+            self.down.send(vec![syn]).unwrap();
+            loop {
+                let limit = std::time::Duration::from_secs(10);
+                let answer = tokio::time::timeout(limit, self.up.recv()).await;
+                let answer = answer.expect("no answer").unwrap();
+                let ip = Ipv6Packet::new_checked(answer[0].as_ref()).unwrap();
+                // Not a repeated SYN-ACK for an earlier one.
+                if ip.dst_addr() == src {
+                    return !TcpPacket::new_checked(ip.payload()).unwrap().rst();
+                }
+            }
+        }
+
+        /// How many connections from 20 addresses in the subnet of [`router`] are accepted.
+        async fn connect_from_subnet(&mut self, first: u16) -> usize {
+            let mut open = 0;
+            for host in first..first + 20 {
+                open += usize::from(self.connects(&format!("2001:db8::{host:x}")).await);
+            }
+            open
+        }
+    }
+
+    /// Node 1 at `fd7a:115c:a1e0::1`, with a route for `2001:db8::/32`.
+    fn router(key: u8) -> ts_control::Node {
+        let mut node = plain_node(1, key);
+        node.accepted_routes.push("2001:db8::/32".parse().unwrap());
+        node
+    }
+
+    fn plain_node(id: i64, key: u8) -> ts_control::Node {
+        use crate::peer_tracker::tka_tests::{at_addresses, peer_node};
+
+        let node = peer_node(&format!("n{id}"), [key; 32], vec![]);
+        let mut node = at_addresses(node, &[&format!("fd7a:115c:a1e0::{id:x}/128")]);
+        node.id = id;
+        // Without one, nobody can reach the node and it gets no routes.
+        node.disco_key = Some([key; 32].into());
+        node.accepted_routes = node.addresses.clone();
+        node
+    }
+
+    /// A peer may send from every address of its routes. All of them together get the share of one
+    /// peer, so another peer still gets a connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subnet_router_gets_the_share_of_one_peer() {
+        let mut small = SmallForwarder::new().await;
+        let mut peers = crate::peer_tracker::PeerDb::default();
+        peers.upsert(&router(1));
+        peers.upsert(&plain_node(2, 2));
+        small.install(&peers).await;
+
+        let open = small.connect_from_subnet(0x100).await;
+        assert!(
+            small.connects("fd7a:115c:a1e0::2").await,
+            "one peer has all {open} connections"
+        );
+        assert_eq!(open, 6);
+        assert!(!small.connects("fd7a:115c:a1e0::1").await);
+        small.forwarder.kill();
+        small.dataplane.kill();
+    }
+
+    /// A node with a new key is a new peer, but its open connections still count for it. Another node
+    /// has its own share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_key_brings_no_second_share() {
+        let mut small = SmallForwarder::new().await;
+        let mut peers = crate::peer_tracker::PeerDb::default();
+        let before = peers.upsert(&router(1));
+        peers.upsert(&plain_node(2, 2));
+        small.install(&peers).await;
+        assert_eq!(small.connect_from_subnet(0x100).await, 6);
+
+        assert_ne!(peers.upsert(&router(3)), before);
+        small.install(&peers).await;
+        assert_eq!(small.connect_from_subnet(0x200).await, 0);
+        assert!(small.connects("fd7a:115c:a1e0::2").await);
+        small.forwarder.kill();
+        small.dataplane.kill();
     }
 
     /// Inline IPv6 rejections in the forwarder ingress pump never block when the bounded
@@ -723,7 +925,7 @@ mod tests {
             .expect("filler occupies the bounded slot");
 
         let (down_tx, down_rx) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = ForwarderActor::spawn((env, Default::default(), up, down_rx));
+        let forwarder = ForwarderActor::spawn((env, Default::default(), None, up, down_rx));
 
         // Feed a burst of IPv6 packets into the forwarder ingress pump while the dataplane is full.
         for _ in 0..16 {

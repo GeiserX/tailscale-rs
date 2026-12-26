@@ -788,7 +788,10 @@ pub(crate) mod tests {
             let mut src = ts_bart::Table::default();
             src.insert(prefix, peer);
             self.dataplane
-                .ask(crate::src_filter::SourceFilterState(Arc::new(src), 0))
+                .ask(crate::src_filter::SourceFilterState(
+                    Arc::new(src),
+                    Default::default(),
+                ))
                 .await
                 .unwrap();
             peer
@@ -931,7 +934,10 @@ pub(crate) mod tests {
         let mut src = ts_bart::Table::default();
         src.insert("0.0.0.0/0".parse().unwrap(), b_at_a);
         a.dataplane
-            .ask(crate::src_filter::SourceFilterState(Arc::new(src), 0))
+            .ask(crate::src_filter::SourceFilterState(
+                Arc::new(src),
+                Default::default(),
+            ))
             .await
             .unwrap();
         b.accept_to(2).await;

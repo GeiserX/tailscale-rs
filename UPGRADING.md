@@ -72,6 +72,29 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   for `TXT`, `MX`, `ANY`, and `SOA` queries instead of `NODATA` or `NOTIMP`, matching Go
   tailscaled.
 
+### Forwarder
+
+- `ts_forwarder::RealDialer::dial_udp` has a third argument, `src_port: u16`: the source port that the
+  client uses. Add it where you implement the trait. Bind that port if it is free, as `DirectDialer`
+  does, or ignore it. Add it where you call the method too, and pass 0 if any port will do.
+- `tailscale::Config` and `ts_control::Config` have the new field `forward_memory: Option<usize>`. Set it
+  to `None` where you list all fields of the struct.
+- With `None`, the flows that a subnet router or exit node forwards can take 1.5 GiB together, or more if
+  you set larger TCP buffers. Set `forward_memory` to a number of bytes if the host has less to spare.
+- The default memory has room for 3072 TCP connections, of which one peer can have 2048 if it is alone.
+  Before, all peers together had 2048 in all-port mode, and each port had 512. More open connections
+  slow down all flows, because the netstack looks at every one for each packet.
+- The limit for open files can lower these numbers. Forwarded flows use at most three quarters of the
+  files that the process may open, and each flow takes one. With 1024 files, which is common on Linux,
+  that is 768 flows, 512 of them for one peer. With 256 files, which is common on macOS, it is 192 and
+  128. All 3072 connections need a limit of 4096 files.
+- On a busy router, raise the soft limit before you start the process, for example with
+  `ulimit -Sn 4096`. The hard limit (`ulimit -Hn`) must allow the value. Go raises the soft limit by
+  itself.
+- Code that uses `ts_forwarder` directly gets 3072 sockets for all flows, TCP and UDP together. This
+  default does not look at the limit for open files. To change it, set `FlowLimits::sockets` and pass
+  the limits to `Forwarder::set_flow_limits`.
+
 ### Network stack handles
 
 - `ts_netstack_smoltcp_core` has the new type `SocketId`. It replaces smoltcp's `SocketHandle` in

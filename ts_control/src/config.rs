@@ -446,6 +446,26 @@ pub struct Config {
     #[serde(default)]
     pub tcp_buffer_size: Option<usize>,
 
+    /// How many bytes the forwarded flows of all peers may take together. A TCP connection takes
+    /// its send and its receive buffer, 512 KiB by default and at least 64 KiB. A UDP flow takes 64
+    /// KiB. Of the ports that [`Self::forward_all_ports`] opens, a TCP port takes as much as a
+    /// connection and a UDP port 16 KiB. A flow for which there is no room is refused. One peer gets
+    /// at most two thirds, and less while others use more, so it cannot shut them out. All addresses
+    /// that it may send from count together: its own and those of the subnets it routes.
+    ///
+    /// `None` and zero mean room for 3072 TCP connections: 1.5 GiB with the default buffers, and at
+    /// least 192 MiB. This grows in proportion to [`Self::tcp_buffer_size`] and
+    /// [`Self::tcp_receive_buffer_size`]: a receive buffer of 8 MiB makes it about 24.75 GiB. Set a
+    /// value on a host with less memory. If there is only room for a single flow, the first peer that
+    /// asks gets it, and the others are refused until it ends. A higher value admits more
+    /// connections, but each open one adds work to every packet.
+    ///
+    /// Two limits do not depend on it. Flows never use more than three quarters of the files that
+    /// the process may open when it starts. At most 1024 ports are open on demand, TCP and UDP
+    /// together.
+    #[serde(default)]
+    pub forward_memory: Option<usize>,
+
     /// Whether the node uses IPv6 on the underlay, and the userspace netstack a tailnet IPv6
     /// address. Defaults to `false`.
     ///
@@ -1122,6 +1142,7 @@ impl Default for Config {
             netmap_cache_dir: None,
             tcp_receive_buffer_size: None,
             tcp_buffer_size: None,
+            forward_memory: None,
             enable_ipv6: false,
             network_monitor: false,
             wireguard_listen_port: None,
@@ -1954,6 +1975,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.tcp_receive_buffer_size, Some(524288));
         assert_eq!(cfg.tcp_buffer_size, None);
+        assert_eq!(cfg.forward_memory, None);
     }
 
     #[test]

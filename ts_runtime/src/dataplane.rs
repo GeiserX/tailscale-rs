@@ -25,7 +25,7 @@ use crate::{
     peer_state::PeerStates,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, PeerRoutesInner, SelfRouteUpdate},
-    src_filter::SourceFilterState,
+    src_filter::{SourceFilterState, SourceOwners},
     tun_endpoints::TunEndpoints,
 };
 
@@ -547,6 +547,8 @@ pub struct DataplaneActor {
     installed_routes: Arc<tokio::sync::watch::Sender<crate::env::InstalledRoutes>>,
     /// The same cell as [`Env::source_filter_of`].
     source_filter_of: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The same cell as [`Env::source_owners`].
+    source_owners: SourceOwners,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -861,6 +863,7 @@ impl kameo::Actor for DataplaneActor {
             clock_offset: env.clock_offset.clone(),
             installed_routes: env.installed_routes.clone(),
             source_filter_of: env.source_filter_of.clone(),
+            source_owners: env.source_owners.clone(),
             datapath_activity,
             peer_activity,
             peer_states,
@@ -930,11 +933,16 @@ impl Message<SourceFilterState> for DataplaneActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
-        {
+        let snapshot = msg.1.snapshot();
+        let old = {
+            // Both under this lock: no packet passes the new filter before the forwarder knows its
+            // sender.
             let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
-        }
-        self.source_filter_of.send_replace(msg.1);
+            dp.src_filter_in = msg.0.clone();
+            self.source_owners.replace(msg)
+        };
+        drop(old);
+        self.source_filter_of.send_replace(snapshot);
 
         tracing::trace!("applied new source filter");
     }

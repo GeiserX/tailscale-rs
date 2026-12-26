@@ -8,8 +8,9 @@ use crate::{
     all_port::{run_gated_all_ports, run_tcp_all_ports, run_udp_all_ports},
     class::RouteTable,
     dialer::RealDialer,
+    flows::{FlowLimits, Flows},
     port_gate::{OpenRequests, PortGate},
-    syn_gate::{Limits, Owner, Reply, SynGate},
+    syn_gate::{Owner, Reply, SynGate, Timeouts},
     tcp::{SpliceTasks, run_tcp_port},
     udp::run_udp_port,
 };
@@ -57,6 +58,8 @@ pub struct Forwarder<D: RealDialer> {
     syn_owner: Option<Owner>,
     /// Sends a refusal to the peer. Set together with the SYN gate.
     reject: Option<Reply>,
+    /// What the peers use together. The gates share it.
+    flows: Flows,
 }
 
 impl<D: RealDialer> Forwarder<D> {
@@ -118,7 +121,35 @@ impl<D: RealDialer> Forwarder<D> {
             gated: None,
             syn_owner: None,
             reject: None,
+            flows: Flows::default(),
         }
+    }
+
+    /// Set what the flows of all peers may use together, instead of [`FlowLimits::default`]. A flow
+    /// over the limit is refused like one that cannot be dialed. One peer cannot use all of it, see
+    /// [`Self::set_peer_lookup`].
+    ///
+    /// Without a [`SynGate`] ([`Self::syn_gate`]), a TCP connection counts only from the moment it is
+    /// accepted. The netstack then holds buffers for handshakes in progress that are not in these
+    /// limits, for each port up to its `tcp_listen_backlog`.
+    pub fn set_flow_limits(&self, limits: FlowLimits) {
+        self.flows.set_limits(limits);
+    }
+
+    /// Say which peer may send from an address, so that all addresses of a peer share its part of the
+    /// [`FlowLimits`]. `lookup` gives a number that no other peer has and that the peer keeps when
+    /// its key changes, or `None` if nobody may send from the address. All addresses without a peer count as one.
+    ///
+    /// It is called for each new flow, not for each packet, and must not block. It may answer
+    /// differently later: a flow that is open stays counted for the peer that it had at the start.
+    ///
+    /// Without this, each source address counts as a peer. Then a peer that sends from many
+    /// addresses, as a subnet router does, can use everything.
+    pub fn set_peer_lookup(
+        &self,
+        lookup: impl Fn(std::net::IpAddr) -> Option<u64> + Send + Sync + 'static,
+    ) {
+        self.flows.set_peer_lookup(Arc::new(lookup));
     }
 
     /// Construct an all-port forwarder whose ingress goes through a [`PortGate`].
@@ -134,7 +165,6 @@ impl<D: RealDialer> Forwarder<D> {
         dialer: D,
         ingress: WakingPipeSender,
     ) -> (Self, PortGate) {
-        let (gate, requests) = PortGate::new(ingress, crate::all_port::MAX_PORTS);
         let mut fwd = Self::new_with_spec(
             channel,
             routes,
@@ -142,6 +172,7 @@ impl<D: RealDialer> Forwarder<D> {
             PortSpec::Ports(vec![]),
             PortSpec::Ports(vec![]),
         );
+        let (gate, requests) = PortGate::new(ingress, fwd.flows.clone());
         fwd.gated = Some((gate.clone(), requests));
         (fwd, gate)
     }
@@ -185,13 +216,12 @@ impl<D: RealDialer> Forwarder<D> {
         if matches!(self.tcp, PortSpec::All) {
             // A raw observer depends on a SYN retransmit. The SYN gate
             // suppresses duplicates, so use on-demand TCP listeners instead.
-            self.gated = Some(PortGate::new(ingress.clone(), crate::all_port::MAX_PORTS));
+            self.gated = Some(PortGate::new(ingress.clone(), self.flows.clone()));
             self.tcp = PortSpec::Ports(vec![]);
         }
         self.reject = Some(reject.clone());
         let owner = self.syn_owner.get_or_insert_with(Owner::default);
         let gate = self.gated.as_ref().map(|(gate, _)| gate.clone());
-        let all = gate.is_some();
         owner.gate_with_ping_replies(
             self.dialer.clone(),
             self.routes_rx.clone(),
@@ -200,7 +230,8 @@ impl<D: RealDialer> Forwarder<D> {
             ingress,
             reject,
             ping_reply,
-            Limits::new(all),
+            self.flows.clone(),
+            Timeouts::default(),
         )
     }
 
@@ -245,8 +276,12 @@ impl<D: RealDialer> Forwarder<D> {
             let dialer = dialer.clone();
             let splices = splices.spawner();
             let reject = self.reject.clone();
+            let flows = self.flows.clone();
             tasks.spawn(async move {
-                run_gated_all_ports(channel, routes, dialer, gate, requests, splices, reject).await
+                run_gated_all_ports(
+                    channel, routes, dialer, gate, requests, splices, reject, flows,
+                )
+                .await
             });
         }
 
@@ -257,11 +292,9 @@ impl<D: RealDialer> Forwarder<D> {
                     let routes = self.routes_rx.clone();
                     let dialer = dialer.clone();
                     let splices = splices.spawner();
-                    // Explicit-port mode: no global cap. The port set is operator-configured and
-                    // bounded, so the per-port caps suffice; a global cap could wrongly throttle a
-                    // legitimately busy multi-port config. (All-port mode passes `Some(..)`.)
+                    let flows = self.flows.clone();
                     tasks.spawn(async move {
-                        run_tcp_port(channel, port, routes, dialer, None, None, splices).await
+                        run_tcp_port(channel, port, routes, dialer, flows, None, splices).await
                     });
                 }
             }
@@ -270,9 +303,10 @@ impl<D: RealDialer> Forwarder<D> {
                 let routes = self.routes_rx.clone();
                 let dialer = dialer.clone();
                 let splices = splices.spawner();
-                tasks.spawn(
-                    async move { run_tcp_all_ports(channel, routes, dialer, splices).await },
-                );
+                let flows = self.flows.clone();
+                tasks.spawn(async move {
+                    run_tcp_all_ports(channel, routes, dialer, splices, flows).await
+                });
             }
         }
 
@@ -283,10 +317,9 @@ impl<D: RealDialer> Forwarder<D> {
                     let routes = self.routes_rx.clone();
                     let dialer = dialer.clone();
                     let reject = self.reject.clone();
-                    // Explicit-port mode: no global cap (bounded, operator-chosen port set; the
-                    // per-port caps suffice). All-port mode passes `Some(..)`.
+                    let flows = self.flows.clone();
                     tasks.spawn(async move {
-                        run_udp_port(channel, port, routes, dialer, None, reject, None, None).await
+                        run_udp_port(channel, port, routes, dialer, flows, reject, None, None).await
                     });
                 }
             }
@@ -295,8 +328,10 @@ impl<D: RealDialer> Forwarder<D> {
                 let routes = self.routes_rx.clone();
                 let dialer = dialer.clone();
                 let reject = self.reject.clone();
-                tasks
-                    .spawn(async move { run_udp_all_ports(channel, routes, dialer, reject).await });
+                let flows = self.flows.clone();
+                tasks.spawn(async move {
+                    run_udp_all_ports(channel, routes, dialer, reject, flows).await
+                });
             }
         }
 

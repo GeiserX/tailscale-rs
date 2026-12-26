@@ -522,6 +522,10 @@ pub struct Env {
     /// can still come from the peer that had it in an earlier snapshot.
     pub(crate) source_filter_of: Arc<watch::Sender<u64>>,
 
+    /// Which node may send from an address, written by the dataplane together with its source filter
+    /// and read by the forwarder.
+    pub(crate) source_owners: crate::src_filter::SourceOwners,
+
     /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
     /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
     /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
@@ -822,6 +826,7 @@ impl Env {
             send_path_changed: Arc::default(),
             installed_routes: Arc::new(watch::Sender::default()),
             source_filter_of: Arc::default(),
+            source_owners: Default::default(),
             tracker_inputs: Arc::default(),
             network_up: Arc::new(tokio::sync::Mutex::new(true)),
             clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),

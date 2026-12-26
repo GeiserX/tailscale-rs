@@ -349,7 +349,8 @@ mod tests {
                 let pump = dataplane.ask(PacketPumpAbortHandle).await.unwrap();
                 guard.packet_pump(pump.clone());
                 let (_, up, down) = dataplane.ask(NewOverlayTransport).await.unwrap();
-                let forwarder = ForwarderActor::spawn((env.clone(), Default::default(), up, down));
+                let forwarder =
+                    ForwarderActor::spawn((env.clone(), Default::default(), None, up, down));
                 guard.watch(&forwarder);
                 guard.ready(&forwarder).await.unwrap();
                 let (seen, _rx) = mpsc::unbounded_channel();

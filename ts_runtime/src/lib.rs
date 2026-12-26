@@ -49,6 +49,7 @@ mod failure;
 /// Fallback TCP handler registry (`tsnet.Server.RegisterFallbackTCPHandler` parity).
 pub mod fallback_tcp;
 mod forwarder_actor;
+mod forwarder_limits;
 /// Client-side Funnel ingress termination (`tsnet`'s `ListenFunnel` data path).
 pub mod funnel;
 pub mod health;
@@ -625,6 +626,7 @@ impl Runtime {
         let forwarder = ForwarderActor::spawn((
             env.clone(),
             netstack_config.clone(),
+            config.forward_memory,
             forwarder_up,
             forwarder_down,
         ));
