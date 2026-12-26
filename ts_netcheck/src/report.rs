@@ -1878,6 +1878,7 @@ mod tests {
                             return Ok(());
                         }
                     }
+                    let sent = Instant::now();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         let packet = stun::encode_binding_response(
@@ -1887,6 +1888,7 @@ mod tests {
                         drop(replies.send(ProbeReply {
                             packet,
                             generation: 1,
+                            sent,
                             received: Instant::now(),
                         }));
                     });
@@ -1975,6 +1977,7 @@ mod tests {
                         home_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
+                    let sent = Instant::now();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         let packet = stun::encode_binding_response(
@@ -1984,6 +1987,7 @@ mod tests {
                         drop(replies.send(ProbeReply {
                             packet,
                             generation: 1,
+                            sent,
                             received: Instant::now(),
                         }));
                     });

@@ -1032,6 +1032,7 @@ mod tests {
                     name: "Blackhole".to_owned(),
                     code: "bh".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![server],
             },
@@ -1120,6 +1121,7 @@ mod tests {
                     name: "R1".to_owned(),
                     code: "r1".to_owned(),
                     no_measure_no_home: false,
+                    avoid: false,
                 },
                 servers: vec![server],
             },
@@ -1228,6 +1230,7 @@ mod tests {
                         name: format!("R{rid}"),
                         code: format!("r{rid}"),
                         no_measure_no_home: false,
+                        avoid: false,
                     },
                     servers: vec![ts_derp::ServerConnInfo {
                         hostname: format!("r{rid}.test"),
