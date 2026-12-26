@@ -57,7 +57,8 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
 - A new certificate takes about 30 seconds longer. The node now gives the DNS records for the CA time to
   spread, as Go does. Check your own time limits around the calls that can order one.
 - A TLS listener now refuses handshakes for a name that control has withdrawn from the node, as in Go.
-  It serves the name again when control gives it back.
+  It serves the name again when control gives it back. A logout withdraws every name, until the first
+  network map of the next login.
 - `CertCache::resolver_for` now also takes the `CertIssuer` that says whether the node may hold the
   certificate. Pass the issuer that you order with. `CertIssuer::owns` is called on every handshake, so
   it must not block.

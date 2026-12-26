@@ -665,6 +665,27 @@ async fn a_certificate_name_outlives_a_lost_control_connection_but_not_its_withd
     assert!(listener.owns(NAME), "given back");
 }
 
+/// A logout ends the permission for every name, as in Go, which drops the network map
+/// (`resetForProfileChangeLocked`, `ipn/ipnlocal/local.go:8975`), until the map of the next login.
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn a_logout_withdraws_the_certificate_names() {
+    use ts_control::{CertError, CertIssuer as _};
+
+    const NAME: &str = "self.example.ts.net";
+    let rig = Rig::start().await;
+    let Issuer(listener) = rig.runner.ask(ListenerIssuer).await.unwrap();
+    rig.names(E0, &[NAME]).await;
+    assert!(listener.owns(NAME));
+
+    let _ = rig.runner.ask(Logout).await;
+    assert!(!listener.owns(NAME), "logged out");
+    assert!(matches!(listener.check_netmap(), Err(CertError::NoNetmap)));
+
+    rig.names(E0.next(), &[NAME]).await;
+    assert!(listener.owns(NAME), "the names of the new login");
+}
+
 /// Go's `ExpireKey` then `ExtendKey` (`ipn/ipnlocal/state_test.go:1041-1080`) and
 /// `TestEngineReconfigOnStateChange` `Expire` (`:1456`, `:1533`), on the tunnel; and the runtime
 /// half of `TestOneNodeExpiredKey` (`tstest/integration/integration_test.go:123-155`): a map with an

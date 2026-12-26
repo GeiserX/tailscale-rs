@@ -3138,6 +3138,9 @@ impl ControlRunner {
         self.legacy.reset();
         // Go `setNetMapLocked(nil)` (`ipn/ipnlocal/local.go:8864,7815`).
         self.params.health.set_control_health(BTreeMap::new());
+        // Without a map this node may hold a certificate for no name.
+        #[cfg(feature = "acme")]
+        self.cert_scope.send_replace(CertScope::default());
     }
 
     /// Submit a login goal (Go `Auto.Login`) through [`Backend::submit_login`], with the
