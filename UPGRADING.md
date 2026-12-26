@@ -41,6 +41,9 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   of an upload any more. So an upload already in progress completes even if the peer's permission is
   withdrawn meanwhile. It still ends if the address moves to another peer, or if no data arrives for 5
   minutes.
+- An upload now fails if the receive folder is replaced while the upload runs, so the sender does not
+  take the file as delivered. This is stricter than Go on purpose. Go uses only the path of the partial
+  file, so it can publish another partial file that is at the same path.
 
 ### Certificates
 

@@ -2903,6 +2903,33 @@ mod tests {
         }
     }
 
+    /// Another file is at the path of the partial file. This runs on every system.
+    #[test]
+    fn another_partial_file_at_the_same_path_is_not_published() {
+        let root = tmp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let (partial, aside) = (root.join("a.txt.partial"), root.join("aside"));
+        std::fs::write(&partial, b"hello").unwrap();
+        let upload = Upload {
+            root: &root,
+            partial: &partial,
+            file: Handle::from_path(&partial).unwrap(),
+        };
+        std::fs::rename(&partial, &aside).unwrap();
+        std::fs::write(&partial, b"other").unwrap();
+
+        assert!(finalize_rename_or_dedup(&upload, "a.txt", 5).is_err());
+        assert!(!root.join("a.txt").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"other");
+
+        // The file of the upload is back.
+        std::fs::rename(&aside, &partial).unwrap();
+        finalize_rename_or_dedup(&upload, "a.txt", 5).unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// The link to the receive folder gets another target while the bytes of a waiting copy are
     /// compared. The waiting copy is still there, or taken.
     #[cfg(unix)]
