@@ -1811,10 +1811,13 @@ fn allow_write(
     winner == Some(kind)
 }
 
-/// Bounded queue of relayed disco pong replies for one connection: at most one waiting reply per
-/// peer and at most [`DERP_REPLY_QUEUE`] (32) peers total. A newer reply for the same peer
-/// replaces the older one in place so one peer pinging faster than the uplink cannot evict other
-/// peers' waiting replies.
+/// Bounded queue of relayed disco pong replies for one connection. Each reply waits for its turn, as
+/// in Go. When all [`DERP_REPLY_QUEUE`] places are taken, a new reply takes the place of the oldest
+/// one for the same peer, or of the oldest of all if that peer has none. So one peer pinging faster
+/// than the uplink cannot evict other peers' waiting replies.
+///
+/// The place per peer is on purpose and differs from Go, where one queue of 32 for the whole region
+/// drops its oldest entry, whoever it is for (`wgengine/magicsock/magicsock.go:1772-1793`).
 #[derive(Default)]
 struct ReplyQueue {
     entries: std::collections::VecDeque<(Stamp, NodePublicKey, Vec<u8>)>,
@@ -1826,12 +1829,9 @@ impl ReplyQueue {
     }
 
     fn push(&mut self, at: Stamp, to: NodePublicKey, frame: Vec<u8>) {
-        if let Some(slot) = self.entries.iter_mut().find(|(_, k, _)| *k == to) {
-            *slot = (at, to, frame);
-            return;
-        }
         if self.entries.len() >= DERP_REPLY_QUEUE {
-            self.entries.pop_front();
+            let same_peer = self.entries.iter().position(|(_, k, _)| *k == to);
+            self.entries.remove(same_peer.unwrap_or(0));
         }
         self.entries.push_back((at, to, frame));
     }
@@ -8740,30 +8740,43 @@ mod tests {
         );
     }
 
-    /// `ReplyQueue` holds at most one waiting reply per peer (replacing older replies in place)
-    /// and at most `DERP_REPLY_QUEUE` peers total, so one peer cannot evict another peer's reply.
+    /// Each reply to a peer is sent, in order: an answer to an earlier ping is not replaced by the
+    /// answer to a later one.
     #[test]
-    fn reply_queue_replaces_same_peer_in_place_without_evicting_others() {
+    fn reply_queue_keeps_every_reply_to_a_peer() {
         let mut q = ReplyQueue::default();
-        let peer_a = ts_keys::NodePrivateKey::random().public_key();
-        let peer_b = ts_keys::NodePrivateKey::random().public_key();
+        let peer = ts_keys::NodePrivateKey::random().public_key();
+        for i in 0u8..3 {
+            q.push(Stamp::now(), peer, vec![i]);
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| q.pop()).map(|(_, _, f)| f).collect();
+        assert_eq!(sent, [[0], [1], [2]]);
+    }
+
+    /// In a full `ReplyQueue` a peer that keeps pinging loses its own oldest replies, not the reply
+    /// of another peer, and a peer with none waiting still gets a place.
+    #[test]
+    fn a_full_reply_queue_does_not_evict_other_peers() {
+        let mut q = ReplyQueue::default();
+        let quiet = ts_keys::NodePrivateKey::random().public_key();
+        let flood = ts_keys::NodePrivateKey::random().public_key();
+        let late = ts_keys::NodePrivateKey::random().public_key();
         let now = Stamp::now();
 
-        q.push(now, peer_b, vec![1]);
-        // Pushing many replies for peer_a must replace peer_a's single slot in place and never
-        // evict peer_b.
+        q.push(now, quiet, vec![1]);
         for i in 0u8..50 {
-            q.push(now, peer_a, vec![i]);
+            q.push(now, flood, vec![i]);
         }
+        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
+        let (_, first, _) = q.entries.front().unwrap();
+        assert_eq!(*first, quiet, "the quiet peer keeps its place");
+        assert_eq!(q.entries.back().unwrap().2, [49], "the newest reply waits");
 
-        let (_, k1, f1) = q.pop().expect("peer_b reply must remain");
-        assert_eq!((k1, f1), (peer_b, vec![1]));
-        let (_, k2, f2) = q.pop().expect("peer_a latest reply must remain");
-        assert_eq!((k2, f2), (peer_a, vec![49]));
-        assert!(
-            q.pop().is_none(),
-            "each peer holds at most one waiting reply"
-        );
+        q.pop();
+        q.push(now, flood, vec![50]);
+        q.push(now, late, vec![2]);
+        assert_eq!(q.entries.len(), DERP_REPLY_QUEUE);
+        assert_eq!(q.entries.back().unwrap().1, late);
     }
 }
 
