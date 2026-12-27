@@ -14,6 +14,7 @@ use tokio::{
 };
 use ts_control::complete_connection;
 use ts_control_noise::ChaCha20Poly1305BigEndian;
+use ts_http_util::{ClientExt as _, ResponseExt as _};
 use ts_keys::MachineKeyPair;
 use url::Url;
 use zeroize::Zeroizing;
@@ -63,7 +64,6 @@ async fn serve_slow_upgrade(
     mut stream: tokio::io::DuplexStream,
     control_keys: MachineKeyPair,
     handshake_started: tokio::sync::oneshot::Sender<Instant>,
-    closed_tx: tokio::sync::oneshot::Sender<()>,
 ) {
     let mut reader = BufReader::new(&mut stream);
     let mut head = String::new();
@@ -137,7 +137,6 @@ async fn serve_slow_upgrade(
             .serve_connection(hyper_util::rt::TokioIo::new(http), service)
             .await,
     );
-    let _ = closed_tx.send(());
 }
 
 /// A slow but working server that completes the HTTP upgrade, Noise handshake, and HTTP/2 setup
@@ -171,13 +170,7 @@ async fn slow_server_within_limit_succeeds_and_connection_outlives_handshake_lim
 
     let (client_io, server_io) = duplex(1 << 16);
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
-    let upgrade_server = tokio::spawn(serve_slow_upgrade(
-        server_io,
-        control_keys,
-        started_tx,
-        closed_tx,
-    ));
+    let upgrade_server = tokio::spawn(serve_slow_upgrade(server_io, control_keys, started_tx));
 
     let machine_keys = MachineKeyPair::new();
     let h2 = complete_connection(&url, &machine_keys, client_io, true)
@@ -190,13 +183,14 @@ async fn slow_server_within_limit_succeeds_and_connection_outlives_handshake_lim
         "expected ~7s slow handshake within the 10s limit, got {elapsed:?}"
     );
 
-    // Advance well past the 10 s handshake limit: the established HTTP/2 connection stays open.
+    // Well past the 10 s handshake limit, the connection still carries a request and its answer.
     sleep(Duration::from_secs(30)).await;
-    assert!(
-        closed_rx.try_recv().is_err(),
-        "live connection must not be closed after the handshake limit"
-    );
-    drop(h2);
+    let response = tokio::time::timeout(Duration::from_secs(5), h2.get(&url, None))
+        .await
+        .expect("the live connection must still answer")
+        .expect("the live connection must still take a request");
+    let body = response.collect_bytes_limited(16).await.unwrap();
+    assert_eq!(body.as_ref(), b"ok");
     key_server.abort();
     upgrade_server.abort();
 }
