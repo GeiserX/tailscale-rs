@@ -200,6 +200,11 @@ where
 /// Starts the next server immediately if the most recently started server fails, or after
 /// [`TLS_FALLBACK_DELAY`] while keeping earlier handshakes running. The first TLS success wins and
 /// dropping `in_flight` closes every losing socket (and closes every socket if the caller cancels).
+///
+/// Known limit: the choice is made when TLS completes, before the HTTP upgrade and the DERP
+/// handshake. If one server is slow and another one completes TLS but then fails those steps, the
+/// slow server is already dropped and the attempt fails. The complete fix is to choose the server
+/// after the whole DERP setup.
 async fn dial_region_tls_with<'c, C, T, FD, FT>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
     mut dial_tcp: impl FnMut(&'c ServerConnInfo) -> FD,
