@@ -1,6 +1,7 @@
 pub use audit_log::{AUDIT_LOG_TIMEOUT, AuditLogError, AuditLogInternalErrorKind, send_audit_log};
 pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
 use connect::connect;
+pub(crate) use connect::{CONNECT_TIMEOUT, KEY_FETCH_TIMEOUT};
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, fetch_control_key, read_challenge_packet, upgrade_ts2021,
 };

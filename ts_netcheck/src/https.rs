@@ -113,21 +113,15 @@ pub async fn measure_https_latency<'c>(
         return None;
     }
 
-    // We `.into_iter()` here so that we can pass a `&mut` iter ref into dial_region_tls below: if a
-    // server fails in `measure_server_latency`, this means we can resume trying untested
-    // servers by passing what's left in the iterator into `dial_region_tls` on the next loop
-    // iteration.
-    let mut servers = servers.into_iter();
-
-    loop {
-        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
+    // One server at a time: `dial_region_tls` starts the next one of its list when one is slow, and
+    // the region would then be judged by another server than in Go, whose probe stays with the first
+    // one that accepts TCP (`net/netcheck/netcheck.go:1161`).
+    for server in servers {
+        let (conn, server, remote) = match ts_derp::dial::dial_region_tls([server]).await {
             Ok(Some(x)) => x,
-            Ok(None) => {
-                tracing::warn!("ran out of servers to dial");
-                return None;
-            }
+            Ok(None) => continue,
             Err(e) => {
-                tracing::error!(error = %e, "dialing tls");
+                tracing::error!(error = %e, %server.hostname, "dialing tls");
                 continue;
             }
         };
@@ -139,6 +133,9 @@ pub async fn measure_https_latency<'c>(
             }
         }
     }
+
+    tracing::warn!("ran out of servers to dial");
+    None
 }
 
 /// Measure the round-trip time (RTT) to a DERP server over a previously-established connection
