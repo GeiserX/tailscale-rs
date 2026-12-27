@@ -40,8 +40,8 @@ const MAX_STREAMS: usize = 100;
 /// dials, and takes the first connection that is ready.
 const DIAL_SHARE: Duration = Duration::from_millis(300);
 
-/// The most servers that are kept. A tailnet names a few; only names of many zones, each with a server
-/// of its own, get here.
+/// The most servers that are kept, besides those with a query under way. A tailnet names a few;
+/// only names of many zones, each with a server of its own, get here.
 pub(super) const MAX_SERVERS: usize = 32;
 
 /// A connection that does not answer a PING while a query waits is dead: 2 seconds in all, which
@@ -101,13 +101,16 @@ impl Connections {
         // Those of an earlier configuration go here.
         let in_use = |server: &Arc<Server>| Arc::strong_count(server) > 1;
         servers.retain(|(_, s)| in_use(s) || s.kept.borrow().is_some());
-        if servers.len() >= MAX_SERVERS {
-            // Queries under way on it finish.
+        // One with a query under way stays: the query has to hear of a change of network. MagicDNS
+        // and the PeerAPI limit the queries under way, and so how many those are.
+        while servers.len() >= MAX_SERVERS {
             let idle = (servers.iter().enumerate())
-                .min_by_key(|(_, (_, s))| (in_use(s), *lock(&s.last_used)));
-            if let Some((idle, _)) = idle {
-                servers.remove(idle);
-            }
+                .filter(|(_, (_, s))| !in_use(s))
+                .min_by_key(|(_, (_, s))| *lock(&s.last_used));
+            let Some((idle, _)) = idle else {
+                break;
+            };
+            servers.remove(idle);
         }
         let server = Arc::new(Server::default());
         servers.push((key, server.clone()));
@@ -420,10 +423,39 @@ mod tests {
         let newer = server(100).0;
         assert_eq!(lock(&connections.0.servers).len(), MAX_SERVERS);
         assert!(!has(2) && (0..MAX_SERVERS).filter(|n| *n != 2).all(has) && has(100));
-        // With a query on each, the limit still counts, and the queries keep their server.
-        let all: Vec<_> = (0..2 * MAX_SERVERS).map(|n| server(n).0).collect();
+        // Those with a query under way all stay, and the limit counts again after that.
+        let all: Vec<_> = (0..2 * MAX_SERVERS).map(server).collect();
+        for (server, to) in &all {
+            let (io, peer) = tokio::io::duplex(4096);
+            peers.push(peer);
+            server.keep(open(io).await.unwrap(), *to).await;
+        }
+        assert_eq!(lock(&connections.0.servers).len(), 2 * MAX_SERVERS + 1);
+        drop((all, busy, newer));
+        server(200);
         assert_eq!(lock(&connections.0.servers).len(), MAX_SERVERS);
-        assert!(all.iter().chain([&busy, &newer]).all(|s| !*s.left.borrow()));
+    }
+
+    /// Each query hears of a change of network, also when more servers than the limit have one.
+    #[test]
+    fn a_change_of_network_reaches_every_query_under_way() {
+        let connections = Connections::default();
+        let view = DnsView::default();
+        let servers = (0..=MAX_SERVERS).map(|n| {
+            let resolver = ts_control::DnsResolver {
+                transport: ts_control::ResolverTransport::Doh {
+                    url: format!("https://192.0.2.{n}/dns-query"),
+                    bootstrap_resolution: vec![],
+                },
+                use_with_exit_node: false,
+            };
+            let up = super::super::resolve_encrypted_upstream(None, &resolver).unwrap();
+            connections.server(&view, &up)
+        });
+        let servers: Vec<_> = servers.collect();
+        connections.network_changed();
+        let missed = servers.iter().filter(|s| !*s.left.borrow()).count();
+        assert_eq!(missed, 0);
     }
 
     #[tokio::test(start_paused = true)]
