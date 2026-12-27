@@ -27,16 +27,19 @@ pub const BOUNDED_OVERLAY_INPUT_CAPACITY: usize = 1;
 /// data plane. All transports share it.
 ///
 /// The data plane waits for no consumer, so this holds only what arrives while it is busy: about 2800
-/// packets of 1500 bytes. Go counts slots here, 1024 of them (`DefaultQueueInboundSize`, wireguard-go
-/// `device/queueconstants_default.go:15`). What does not fit waits in the kernel's socket buffer or at
-/// the DERP server.
+/// packets of 1500 bytes. What does not fit waits in the kernel's socket buffer or at the DERP server,
+/// as in Go. The number is ours. Go v1.106.8 counts batches of packets: `min(1024, GOMAXPROCS * 4)` in
+/// one queue for all peers and as many in one for each peer (`wgengine/wgcfg/mem_notios.go:34-41`,
+/// wireguard-go `device/device.go:565`, `device/peer.go:331`).
 pub const UNDERLAY_INPUT_BYTES: usize = 4 << 20;
 
 /// The most memory, in bytes, that decrypted packets hold while one overlay transport does not take
 /// them. Every transport has its own share.
 ///
-/// Go has no queue here: a slow TUN device makes its reader of the socket wait, and the kernel holds
-/// up to `socketBufferSize` = 7 MiB (`wgengine/magicsock/magicsock.go:90`). This is no less than that.
+/// The number is ours, and so is the drop. In Go v1.106.8 a slow TUN device fills the queue of the peer
+/// that sends. Then the routine that reads that receive path waits (wireguard-go `device/peer.go:443`),
+/// and with it every peer whose packets arrive on the same path. The kernel holds up to
+/// `socketBufferSize` = 7 MiB (`wgengine/magicsock/magicsock.go:90`). This is no less than that.
 pub const OVERLAY_OUTPUT_BYTES: usize = 8 << 20;
 
 /// Queue for packets leaving the data plane "up" into an overlay transport.
