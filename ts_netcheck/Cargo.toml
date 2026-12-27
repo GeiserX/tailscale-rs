@@ -31,11 +31,15 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+# `tests/https_server_order.rs`: TLS servers with a self-signed certificate.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 # `test-util` provides the paused virtual clock (`#[tokio::test(start_paused = true)]`) the
 # report/probe-deadline tests use to fire the timeouts in virtual time; `macros` for `#[tokio::test]`.
 tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tracing-test.workspace = true
 ts_control_serde.workspace = true
 ts_netns = { workspace = true, features = ["test-util"] }
