@@ -1,8 +1,8 @@
 //! A queue of packet batches with a fixed limit on the memory that its packets hold.
 //!
 //! In Go each queue on the way in has a fixed number of slots, and the reader of a socket or of a
-//! DERP connection waits while they are taken (`DefaultQueueInboundSize`, wireguard-go
-//! `device/queueconstants_default.go:15`; `derpRecvCh`, `wgengine/magicsock/derp.go:629-639`). Go's
+//! DERP connection waits while they are taken (v1.106.8: `wgengine/wgcfg/mem_notios.go:34-41`,
+//! wireguard-go `device/peer.go:443`; `derpRecvCh`, `wgengine/magicsock/derp.go:629-639`). Go's
 //! slots have buffers of one size. Here each packet has its own allocation, and one that came over
 //! DERP can be large, so the limit counts bytes. Each packet counts as at least [`MIN_PACKET_COST`], which limits the number of packets too.
 //!

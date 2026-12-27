@@ -5420,10 +5420,10 @@ impl AsRef<MagicSock> for MagicSock {
 /// One receive-pump turn: a datagram or kernel batch, or `None` once the socket is closed.
 type PumpReceived = Result<Option<crate::receive_batch::Received<ReceivedData>>, Error>;
 
-/// Most datagrams that wait between the receive pump and the reader of [`DirectTransport`], as many as
-/// wireguard-go's inbound queues have slots (`DefaultQueueInboundSize`,
-/// `device/queueconstants_default.go:15`). The receive buffer limits the size of each one, so this
-/// limits the memory too.
+/// Most datagrams that wait between the receive pump and the reader of [`DirectTransport`]. The receive
+/// buffer limits the size of each one, so this limits the memory too. The number is ours: Go v1.106.8
+/// has no such queue, and its receive function gives each batch to the queues of wireguard-go
+/// (`device/receive.go:215-218`).
 const INBOX_DATAGRAMS: usize = 1024;
 
 /// The entries of the inbox: a kernel batch is one entry, and it can be full.

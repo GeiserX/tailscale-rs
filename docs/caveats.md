@@ -222,6 +222,25 @@ sockets, and the kernel gets all others. The packet filter and `block_incoming` 
   `accept_dns` off, `dial` finds only the names of nodes.
 - **Not available:** `listen_service` and `register_fallback_tcp_handler`.
 
+### Packets that wait in the node
+
+The node limits the memory for received packets that it has not handled yet. The numbers are our own. Go
+counts batches of packets instead of bytes.
+
+| Where packets wait | Limit | At the limit | Counter |
+| --- | --- | --- | --- |
+| Read from a UDP socket | 1024 datagrams | The node stops reading. The kernel holds what comes, and drops what does not fit | None in the node |
+| Before decryption, all peers and relays together | 4 MiB | The node stops reading from the sockets and the relays. It drops nothing for lack of room | None needed |
+| For the TUN device | 8 MiB | The newest packets for the device are dropped | `tun_device_queue_full_dropped_packets` |
+| For the sockets of the program, beside a TUN device | 8 MiB | The newest packets for these sockets are dropped | `tun_netstack_queue_full_dropped_packets` |
+| After decryption, for each network stack and for the TUN mode | 8 MiB each | The newest packets for that one are dropped | `dataplane_overlay_queue_full_dropped_packets` |
+
+A packet counts as at least 512 bytes. A single packet over the limit still passes if the queue is empty.
+
+- **A slow TUN device loses packets.** Go does not drop a packet for the device. When the queue of one
+  peer is full, the routine that reads that receive path waits, and every other peer whose packets
+  arrive on the same path waits with it. Here the other packets go on.
+
 ### macOS: one node in TUN mode
 
 Only one node on a Mac can run in TUN mode. Every node routes the MagicDNS address,
