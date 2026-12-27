@@ -1,3 +1,8 @@
+---
+title: "Mini PC, VPS and DNS tools for running Tailscale nodes"
+description: "Mini PCs, a VPS with a discount code and encrypted DNS filtering for always-on tailnet nodes. Some links may be affiliate links that pay the author."
+---
+
 # Useful tools & discounts
 
 Tools and discounts that pair well with tailscale-rs — from a small box or a VPS to run always-on tailnet nodes to filtered DNS for the rest of your network.

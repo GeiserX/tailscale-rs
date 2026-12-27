@@ -1,3 +1,8 @@
+---
+title: "How a Rust Tailscale node connects: WireGuard and DERP"
+description: "A Device logs in to the control plane over Noise, then moves data over in-process WireGuard: directly to peers, or through DERP relays. With a diagram."
+---
+
 # How it works
 
 A `Device` joins the tailnet by authenticating to the **control plane** over Tailscale's
