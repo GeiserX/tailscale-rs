@@ -239,8 +239,8 @@ pub(crate) struct DnsView {
     pub(crate) accept_routes: bool,
     /// Whether queries over the overlay may use IPv6 (from [`Env::enable_ipv6`], default `false`).
     /// Without it no query goes there to an IPv6 upstream, except in TUN mode to one in the tailnet
-    /// or behind a subnet route. A server on the local network is not asked over the overlay. Set once
-    /// from the runtime `Env` when the actor starts; never changes for the life of the runtime.
+    /// or behind a subnet route. A server that the host asks on the local network does not need it. Set
+    /// once from the runtime `Env` when the actor starts; never changes for the life of the runtime.
     pub(crate) enable_ipv6: bool,
     /// Whether this host uses IPv6 inside the tailnet (from [`Env::tailnet_ipv6`]). Without it, an
     /// AAAA query for a tailnet name gets no address (NODATA), because the host could not use one.
