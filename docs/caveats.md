@@ -1,3 +1,8 @@
+---
+title: "Tailscale in Rust: security caveats, MSRV and platforms"
+description: "The cryptography is unaudited and the API can change. Minimum Rust version, supported Linux, macOS and Windows targets, and the limits of TUN mode."
+---
+
 # Caveats, versioning and platform support
 
 ## Caveats
