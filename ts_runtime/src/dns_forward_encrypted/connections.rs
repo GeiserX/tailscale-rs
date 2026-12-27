@@ -288,6 +288,15 @@ pub(super) struct Connection {
     last_used: Mutex<Instant>,
 }
 
+/// Notes when a query ended, also when it was cancelled.
+struct InUse<'a>(&'a Mutex<Instant>);
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = Instant::now();
+    }
+}
+
 /// Why a query on a [`Connection`] has no answer.
 pub(super) enum Failed {
     /// The connection or the stream ended. The query can go out again: it changes nothing.
@@ -311,9 +320,8 @@ impl Connection {
         query: &[u8],
     ) -> Result<Vec<u8>, Failed> {
         let _stream = self.streams.acquire().await.map_err(|_| Failed::Lost)?;
-        let answer = self.exchange_now(up, query).await;
-        *lock(&self.last_used) = Instant::now();
-        answer
+        let _in_use = InUse(&self.last_used);
+        self.exchange_now(up, query).await
     }
 
     async fn exchange_now(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>, Failed> {
@@ -456,6 +464,35 @@ mod tests {
         connections.network_changed();
         let missed = servers.iter().filter(|s| !*s.left.borrow()).count();
         assert_eq!(missed, 0);
+    }
+
+    /// The time without a query starts at the end of the last one, however it ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_keeps_the_connection_open() {
+        let resolver = ts_control::DnsResolver {
+            transport: ts_control::ResolverTransport::Doh {
+                url: "https://192.0.2.1/dns-query".to_owned(),
+                bootstrap_resolution: vec![],
+            },
+            use_with_exit_node: false,
+        };
+        let up = super::super::resolve_encrypted_upstream(None, &resolver).unwrap();
+        let server = Connections::default().server(&DnsView::default(), &up);
+        let (io, _peer) = tokio::io::duplex(4096);
+        drop(server.keep(open(io).await.unwrap(), up.dial_addrs[0]).await);
+
+        tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        let kept = server.kept().await.unwrap();
+        let cancelled = timeout(Duration::from_millis(1), kept.exchange(&up, b"query")).await;
+        assert!(cancelled.is_err());
+        drop(kept);
+        tokio::time::sleep(IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(
+            server.kept.borrow().is_some(),
+            "the query was 9 seconds ago"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(server.kept.borrow().is_none());
     }
 
     #[tokio::test(start_paused = true)]
