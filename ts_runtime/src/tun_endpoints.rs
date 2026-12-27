@@ -346,6 +346,8 @@ mod tests {
         let mut tun = Tun::new(&[listener(None, 80)]);
         let limit = OVERLAY_OUTPUT_BYTES / MIN_PACKET_COST;
         let (own, other) = (tcp((OWN, 80)), tcp((OWN, 81)));
+        let dropped = metric_netstack_queue_full_dropped();
+        let before = dropped.value();
         for _ in 0..limit + 100 {
             let batch = [&own, &other].map(|p| PacketMut::from(&p[..]));
             let device = tun.to_netstack.divert(batch.into());
@@ -353,7 +355,9 @@ mod tests {
         }
         let held = std::iter::from_fn(|| tun.netstack.try_recv().ok());
         assert_eq!(held.count(), limit);
+        assert_eq!(dropped.value(), before + 100);
         assert!(tun.takes(&own));
+        assert_eq!(dropped.value(), before + 100, "there is room again");
     }
 
     #[test]

@@ -1400,6 +1400,27 @@ mod tests {
             ))
         }
 
+        /// What the peer sends for a datagram, with a session.
+        fn encrypted(&mut self) -> Vec<PacketMut> {
+            let datagram = self.datagram(0, b"data");
+            let sent = self.peer.process_outbound(vec![datagram]).to_peers;
+            let sent: Vec<_> = sent.into_values().flatten().collect();
+            assert!(!sent.is_empty());
+            sent
+        }
+
+        /// `packets` arrive from `from`, and the node takes all that waits. Then all room is free.
+        async fn take(&mut self, from: PeerId, packets: Vec<PacketMut>) {
+            self.from_peer.send((from, packets)).unwrap();
+            assert!(self.from_peer.tx.room() < UNDERLAY_INPUT_BYTES);
+            while !self.node.poll_state.lock().await.from_underlay.is_empty() {
+                tokio::time::timeout(Duration::from_secs(1), self.node.step())
+                    .await
+                    .expect("the data plane goes on");
+            }
+            assert_eq!(self.from_peer.tx.room(), UNDERLAY_INPUT_BYTES);
+        }
+
         /// The peer sends `packets`, and the node takes what comes. Then the peer takes the answers.
         async fn send(&mut self, packets: Vec<PacketMut>) {
             let mut out = self.peer.process_outbound(packets).to_peers;
@@ -1507,6 +1528,58 @@ mod tests {
         drops.send((peer, packet())).unwrap();
         assert!(waiting.as_mut().poll(&mut cx).is_ready(), "it was first");
         assert_eq!(dp.poll_state.lock().await.from_underlay.len(), 4096);
+
+        // With room again, the one that does not wait loses nothing.
+        while !dp.poll_state.lock().await.from_underlay.is_empty() {
+            dp.step().await;
+        }
+        let before = metric_underlay_queue_full_dropped().value();
+        drops.send((peer, packet())).unwrap();
+        assert_eq!(metric_underlay_queue_full_dropped().value(), before);
+        assert_eq!(dp.poll_state.lock().await.from_underlay.len(), 1);
+    }
+
+    /// A packet gives its room back when the data plane takes it from the queue, whatever comes of it
+    /// then. A packet that kept its room would, in the end, stop all transports for good.
+    #[tokio::test(start_paused = true)]
+    async fn every_packet_gives_the_underlay_room_back() {
+        let mut pair = Pair::new().await;
+        let first = pair.datagram(0, b"handshake");
+        pair.send(vec![first]).await;
+        assert!(pair.overlays[0].1.try_recv().is_ok());
+
+        let (peer, stranger) = (PeerId(1), PeerId(99));
+        let garbage = |len| vec![PacketMut::from(vec![0xff; len])];
+        pair.take(peer, garbage(1024)).await;
+        // More than the limit in total, one after the other.
+        for _ in 0..UNDERLAY_INPUT_BYTES / (64 * 1024) + 2 {
+            pair.take(peer, garbage(64 * 1024)).await;
+        }
+        let mut forged = pair.encrypted();
+        let last = forged[0].as_ref().len() - 1;
+        forged[0].as_mut()[last] ^= 1;
+        pair.take(peer, forged).await;
+        pair.take(stranger, garbage(1024)).await;
+        {
+            let mut core = pair.node.core_state.lock().await;
+            assert!(core.sync.wireguard.remove_peer(ts_tunnel::PeerId(1)));
+        }
+        let late = pair.encrypted();
+        pair.take(peer, late).await;
+        let delivered = pair.overlays[0].1.try_recv();
+        assert!(delivered.is_err(), "none of them is valid: {delivered:?}");
+
+        // A transport that is stopped while it waits for room.
+        let full = garbage(UNDERLAY_INPUT_BYTES);
+        pair.from_peer.send((peer, full.clone())).unwrap();
+        let transport = pair.from_peer.clone();
+        let waits =
+            tokio::spawn(async move { transport.send_when_room(peer, None, full).await.is_ok() });
+        tokio::task::yield_now().await;
+        assert!(!waits.is_finished());
+        waits.abort();
+        assert!(waits.await.unwrap_err().is_cancelled());
+        pair.take(peer, vec![]).await;
     }
 
     /// A transport that waits for room ends when the data plane goes away.
