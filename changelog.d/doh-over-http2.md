@@ -2,8 +2,9 @@
   Shield refuse HTTP/1.1. A tailnet with one of them as its global nameserver, and no exit node in use,
   got SERVFAIL for every public name. Servers without HTTP/2 still get HTTP/1.1.
 * **dns:** Queries to the same HTTP/2 server share a connection. It closes after 10 seconds without a
-  query, and when the node moves to another network. If it turns out to be dead, the query goes out once
-  more on a new one.
+  query. If it turns out to be dead, the query goes out once more on a new one. With the
+  `network-monitor` feature and `Config::network_monitor`, which are both off by default, it also
+  closes when the node moves to another network.
 * **dns:** DNS over HTTPS needs TLS 1.3, as in Go. A custom `https://` nameserver that has only TLS 1.2
   is no longer asked.
 * **dns:** A warning in the log says when the plain DNS of a public provider answered because its DNS
