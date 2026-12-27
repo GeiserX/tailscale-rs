@@ -152,6 +152,11 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   IPv6 DNS server needs it, except public ones that are asked over HTTPS. In TUN mode an IPv6 DNS
   server on the local network is asked directly while an exit node is in use and LAN access is on. In
   netstack mode that is so only if the exit node does not carry IPv6.
+- **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS
+  server outside the tunnel only while the address is in a subnet of one of its interfaces. The node
+  checks that before it connects, and again before it sends the question over TCP. A moment remains
+  between the check and the sending. If the host changes to another network in that moment, one question
+  can go out there. This is so for IPv4 too.
 
 ### Carrying IPv6 for other nodes
 

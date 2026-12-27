@@ -263,7 +263,7 @@ pub(crate) struct DnsView {
     pub(crate) doh_connections: crate::dns_forward_encrypted::Connections,
     /// The subnets of this host's interfaces, in place of the real ones.
     #[cfg(test)]
-    pub(crate) attached_subnets: Option<Vec<ipnet::IpNet>>,
+    pub(crate) attached_subnets: Option<Arc<std::sync::Mutex<Vec<ipnet::IpNet>>>>,
 }
 
 impl DnsView {
@@ -1784,10 +1784,12 @@ pub(crate) fn is_soft_error(msg: &[u8]) -> bool {
 /// upstream is bounded by [`UPSTREAM_TIMEOUT`] per hop. `client` names the transport the *client* we
 /// answer used, not the one we fetched over — it sets how long the UDP hop runs alone before TCP
 /// joins it ([`UDP_RACE_TIMEOUT`]) as well as how the answer is capped; `retry` says whether the
-/// upstream hop may use TCP at all ([`DnsView::upstream_tcp_retry`]).
+/// upstream hop may use TCP at all ([`DnsView::upstream_tcp_retry`]). `allowed` says whether the
+/// host may still ask the resolver outside the overlay, see [`ask_upstream_tcp`].
 ///
 /// The socket work is all this function does; which response is relayed to the client is
 /// [`forward_walk`]'s decision.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_query(
     channel: &OverlayDialer,
     via: DialTransport,
@@ -1796,9 +1798,11 @@ pub(crate) async fn forward_query(
     fallback: Vec<u8>,
     client: ClientTransport,
     retry: TcpRetry,
+    allowed: impl Fn() -> bool,
 ) -> Vec<u8> {
+    let allowed = &allowed;
     forward_walk(upstreams, query, fallback, client, |upstream| {
-        ask_upstream(channel, via, upstream, query, client, retry)
+        ask_upstream(channel, via, upstream, query, client, retry, allowed)
     })
     .await
 }
@@ -1929,6 +1933,7 @@ async fn ask_upstream(
     query: &[u8],
     client: ClientTransport,
     retry: TcpRetry,
+    allowed: &impl Fn() -> bool,
 ) -> Result<UpstreamAnswer, UpstreamFailure> {
     race_udp_and_tcp(
         upstream,
@@ -1936,7 +1941,7 @@ async fn ask_upstream(
         client,
         retry,
         || ask_upstream_udp(channel, via, upstream, query),
-        || ask_upstream_tcp(channel, via, upstream, query),
+        || ask_upstream_tcp(channel, via, upstream, query, allowed),
     )
     .await
 }
@@ -2250,15 +2255,28 @@ async fn ask_host_udp(
 /// The timeout covers connect **and** transfer together, so a resolver that accepts the connection
 /// and then stalls cannot hold the forward open for longer than a resolver that never answers at
 /// all.
+///
+/// The hop can start seconds after the UDP hop, and connecting takes time too. The host may have left
+/// the resolver's network by then, which no change of the DNS view reports. So a host socket needs
+/// `allowed` before it connects, and again before the question goes out.
 async fn ask_upstream_tcp(
     channel: &OverlayDialer,
     via: DialTransport,
     upstream: SocketAddr,
     query: &[u8],
+    allowed: &impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let exchange = async {
         if via == DialTransport::Host {
+            let check = || match allowed() {
+                true => Ok(()),
+                false => Err(std::io::Error::other(
+                    "the resolver is not to be asked any more",
+                )),
+            };
+            check()?;
             let mut stream = tokio::net::TcpStream::connect(upstream).await?;
+            check()?;
             return tcp_exchange(&mut stream, query).await;
         }
         let mut stream = channel.tcp_connect(upstream).await?;

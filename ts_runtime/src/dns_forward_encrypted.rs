@@ -762,7 +762,7 @@ fn overlay_carries(view: &DnsView, ip: IpAddr) -> bool {
 pub(crate) fn select_dial_transport(view: Option<&DnsView>, ip: IpAddr) -> Option<DialTransport> {
     #[cfg(test)]
     if let Some(subnets) = view.and_then(|view| view.attached_subnets.clone()) {
-        return select_dial_transport_with(view, ip, || subnets.clone());
+        return select_dial_transport_with(view, ip, || subnets.lock().unwrap().clone());
     }
     select_dial_transport_with(view, ip, attached_subnets)
 }
@@ -1072,7 +1072,6 @@ pub(crate) async fn forward_scheduled(
             UpstreamTarget::Udp(addr) => {
                 let udp_slice = [*addr];
                 let via = udp_transport(plan.view(), addr.ip());
-                let ask = forward_query(channel, via, &udp_slice, query, Vec::new(), client, retry);
                 let attempt = Attempt {
                     server: Server::Plain,
                     to: DialTarget {
@@ -1080,6 +1079,11 @@ pub(crate) async fn forward_scheduled(
                         transport: via,
                     },
                 };
+                let allowed = || plan.holds(&attempt);
+                let none = Vec::new();
+                let ask = forward_query(
+                    channel, via, &udp_slice, query, none, client, retry, allowed,
+                );
                 let resp = plan.run(attempt, ask).await.unwrap_or_default();
                 if resp.is_empty() {
                     Err(EncryptedAttemptError::Other)
@@ -1741,7 +1745,7 @@ mod tests {
     mod over_tls;
 
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
 
@@ -2286,7 +2290,7 @@ mod tests {
             exit_node_id: Some(exit.stable_id.clone()),
             exit_selector: some_exit_node(),
             live_exit_node_allow_lan_access: Some(lan_access),
-            attached_subnets: Some(vec!["::/64".parse().unwrap()]),
+            attached_subnets: Some(Arc::new(Mutex::new(vec!["::/64".parse().unwrap()]))),
             ..DnsView::default()
         };
         view.cfg.resolvers = vec![
@@ -2335,6 +2339,107 @@ mod tests {
         assert!(ask().await.0.is_empty());
         let nothing = server.try_recv_from(&mut [0; 512]).unwrap_err();
         assert_eq!(nothing.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// A server on the local network that does not answer over UDP, or not in full, is asked over TCP
+    /// too, but no longer once the host has left that network. Nothing reports that to a query under
+    /// way.
+    #[tokio::test]
+    async fn a_lan_server_gets_no_tcp_retry_after_the_host_left_the_lan() {
+        for truncated in [false, true] {
+            tokio::join!(
+                lan_query("127.0.0.1", "127.0.0.0/8", truncated, false),
+                lan_query("127.0.0.1", "127.0.0.0/8", truncated, true),
+                lan_query("::1", "::/64", truncated, false),
+                lan_query("::1", "::/64", truncated, true),
+            );
+        }
+    }
+
+    async fn lan_query(ip: &str, subnet: &str, truncated: bool, leaves: bool) {
+        use netstack::HasChannel as _;
+
+        let ip: IpAddr = ip.parse().unwrap();
+        let tcp = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let lan = tcp.local_addr().unwrap();
+        let udp = tokio::net::UdpSocket::bind(lan).await.unwrap();
+        let subnets = Arc::new(Mutex::new(vec![subnet.parse().unwrap()]));
+        let mut view = DnsView {
+            accept_dns: true,
+            tun: true,
+            exit_selector: some_exit_node(),
+            live_exit_node_allow_lan_access: Some(watch::channel(true).1),
+            attached_subnets: Some(subnets.clone()),
+            ..DnsView::default()
+        };
+        view.cfg.resolvers = vec![udp_resolver(&lan.to_string())];
+        let (stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = stack.command_channel().into();
+        let query = a_query();
+        let mut cut_answer = query.clone();
+        cut_answer[2] |= 0x82;
+        let (_, scheduled) = plan_question(&view, &query);
+        let view = Arc::new(view);
+        let plan = LivePlan::new(view.clone(), watch::channel(view).1, query.clone());
+        let (client, servfail) = (ClientTransport::Udp, b"servfail".to_vec());
+        let start = Instant::now();
+        let ask = forward_scheduled(&channel, &scheduled, &[], &query, servfail, client, &plan);
+        let server = async {
+            let (_, from) = udp.recv_from(&mut [0; 512]).await.unwrap();
+            if leaves {
+                subnets.lock().unwrap().clear();
+            }
+            if truncated {
+                udp.send_to(&cut_answer, from).await.unwrap();
+            }
+            udp.recv_from(&mut [0; 512]).await.unwrap();
+        };
+        let result = tokio::select! {
+            () = server => panic!("asked twice over UDP"),
+            _ = tcp.accept() => None,
+            (response, _) = ask => Some(response),
+        };
+        // The host has no other way to the server, so the query fails, in time.
+        let failure = match truncated {
+            true => cut_answer.clone(),
+            false => b"servfail".to_vec(),
+        };
+        assert_eq!(result, leaves.then_some(failure), "{ip}");
+        assert!(start.elapsed() < DNS_QUERY_TIMEOUT);
+    }
+
+    /// The host can also leave the network while the connection opens. The question then stays here.
+    #[tokio::test]
+    async fn a_question_does_not_follow_a_connection_that_opened_too_late() {
+        use netstack::HasChannel as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan = [tcp.local_addr().unwrap()];
+        let (stack, _pipe) = netstack::piped(netstack::netcore::Config::default());
+        let channel = stack.command_channel().into();
+        let checks = AtomicUsize::new(0);
+        let allowed = || checks.fetch_add(1, Ordering::SeqCst) == 0;
+        let query = a_query();
+        // For a client that asks over TCP the TCP hop starts at once.
+        let ask = forward_query(
+            &channel,
+            DialTransport::Host,
+            &lan,
+            &query,
+            Vec::new(),
+            ClientTransport::Tcp,
+            crate::magic_dns::TcpRetry::Enabled,
+            allowed,
+        );
+        let server = async {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            received
+        };
+        let (received, _) = tokio::join!(server, ask);
+        assert!(received.is_empty());
     }
 
     #[test]
