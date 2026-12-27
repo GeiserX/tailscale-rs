@@ -2325,7 +2325,10 @@ mod tests {
         };
         let answer = async {
             let mut buf = [0; 512];
-            let (len, from) = server.recv_from(&mut buf).await.unwrap();
+            let (len, from) = tokio::time::timeout(DNS_QUERY_TIMEOUT, server.recv_from(&mut buf))
+                .await
+                .expect("no UDP query reached the LAN server")
+                .unwrap();
             // The same message as a response.
             buf[2] |= 0x80;
             server.send_to(&buf[..len], from).await.unwrap();
@@ -2433,9 +2436,15 @@ mod tests {
             allowed,
         );
         let server = async {
-            let (mut stream, _) = tcp.accept().await.unwrap();
+            let (mut stream, _) = tokio::time::timeout(DNS_QUERY_TIMEOUT, tcp.accept())
+                .await
+                .expect("no TCP connection reached the LAN server")
+                .unwrap();
             let mut received = Vec::new();
-            stream.read_to_end(&mut received).await.unwrap();
+            tokio::time::timeout(DNS_QUERY_TIMEOUT, stream.read_to_end(&mut received))
+                .await
+                .expect("the TCP connection was not closed")
+                .unwrap();
             received
         };
         let (received, _) = tokio::join!(server, ask);
