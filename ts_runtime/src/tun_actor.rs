@@ -2127,6 +2127,12 @@ async fn up_pump(
     }
 }
 
+/// Packets dropped because the device did not take the ones before them.
+static DEVICE_QUEUE_FULL_DROPPED: std::sync::LazyLock<&ts_metrics::Metric> =
+    std::sync::LazyLock::new(|| {
+        ts_metrics::Metric::new_counter("tun_device_queue_full_dropped_packets")
+    });
+
 /// The TUN downlink pump: gives the packets from peers to the sockets of this process and to the
 /// device. The dataplane has checked their source and applied the packet filter.
 async fn down_pump(
@@ -2155,11 +2161,7 @@ async fn down_pump(
             match to_device.try_send(bufs) {
                 Ok(0) => {}
                 Ok(dropped) => {
-                    static DROPPED: std::sync::LazyLock<&ts_metrics::Metric> =
-                        std::sync::LazyLock::new(|| {
-                            ts_metrics::Metric::new_counter("tun_device_queue_full_dropped_packets")
-                        });
-                    DROPPED.add(dropped as i64);
+                    DEVICE_QUEUE_FULL_DROPPED.add(dropped as i64);
                     tracing::trace!(dropped, "TUN device queue full, dropped packets");
                 }
                 Err(_) => return,
@@ -7999,13 +8001,19 @@ pub(crate) mod tests {
         );
 
         // Only a full device queue drops the next host packet. Unblock it and drain in order.
+        let before = super::DEVICE_QUEUE_FULL_DROPPED.value();
         assert_eq!(dataplane.try_send(vec![packet(82)]).unwrap(), 0);
         assert!(futures::poll!(&mut pump).is_pending());
-        drop(dataplane);
+        assert_eq!(super::DEVICE_QUEUE_FULL_DROPPED.value(), before + 1);
         assert!(device.try_recv().unwrap().is_empty());
         tokio::join!(pump, async {
             assert_eq!(device.recv().await.unwrap(), [packet(81)]);
             assert_eq!(device.recv().await.unwrap().len(), limit);
+            // There is room again.
+            assert_eq!(dataplane.try_send(vec![packet(83)]).unwrap(), 0);
+            assert_eq!(device.recv().await.unwrap(), [packet(83)]);
+            assert_eq!(super::DEVICE_QUEUE_FULL_DROPPED.value(), before + 1);
+            drop(dataplane);
             assert!(device.recv().await.is_none());
         });
     }
