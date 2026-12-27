@@ -154,9 +154,11 @@ outside the tunnel. On Windows the backend also sets the address, but see the se
   netstack mode that is so only if the exit node does not carry IPv6.
 - **DNS servers on the local network.** With an exit node in use and LAN access on, the host asks a DNS
   server outside the tunnel only while the address is in a subnet of one of its interfaces. The node
-  checks that before it connects, and again before it sends the question over TCP. A moment remains
-  between the check and the sending. If the host changes to another network in that moment, one question
-  can go out there. This is so for IPv4 too.
+  checks that before it connects, and again before it sends the question over TCP. The check looks only
+  at the addresses. It does not identify the network. If the host changes to another network that has
+  the same subnet, questions go to that address on the new network, and so can a question that still
+  waits for its TCP retry. A moment also remains between the check and the sending, and a question can
+  go out on another network in that moment. This is so for IPv4 too.
 
 ### Carrying IPv6 for other nodes
 
