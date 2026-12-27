@@ -68,6 +68,9 @@ impl<B> Http2<B> {
     }
 }
 
+/// The largest flow-control window (RFC 9113 section 6.9.1).
+const MAX_WINDOW: u32 = (1 << 31) - 1;
+
 /// How a connection finds out that the server is gone, and how much the server can send.
 ///
 /// Start from the [default](Self::default), which is what [`connect`] uses.
@@ -80,9 +83,10 @@ pub struct Settings {
     pub keep_alive_timeout: Duration,
     /// Send PINGs also while no request is under way.
     pub keep_alive_while_idle: bool,
-    /// How many bytes of one response can wait here unread. `None` is the default of `hyper`.
+    /// How many bytes of one response can wait here unread, up to 2^31 - 1 (RFC 9113 section
+    /// 6.9.1). `None` is the default of `hyper`.
     pub stream_window: Option<u32>,
-    /// The same for all responses together.
+    /// The same for all responses together, with the same limit.
     pub connection_window: Option<u32>,
     /// The longest header block of a response, counted as in RFC 9113 section 6.5.2. A longer one
     /// fails the request.
@@ -131,6 +135,8 @@ where
 }
 
 /// Like [`connect`], with `settings`.
+///
+/// Fails with [`Error::InvalidInput`] if a window is larger than HTTP/2 allows.
 pub async fn connect_with<B>(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     settings: Settings,
@@ -140,6 +146,12 @@ where
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
+    // `h2` panics on a connection window that is too large, and sends such a stream window to the
+    // server.
+    let mut windows = [settings.stream_window, settings.connection_window].into_iter();
+    if windows.any(|window| window > Some(MAX_WINDOW)) {
+        return Err(Error::InvalidInput);
+    }
     let (client, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .keep_alive_interval(settings.keep_alive_interval)
@@ -201,6 +213,24 @@ mod tests {
 
     use super::*;
     use crate::ClientExt;
+
+    #[tokio::test]
+    async fn a_window_that_http2_does_not_allow_is_an_error() {
+        let connect = async |stream_window, connection_window| {
+            let settings = Settings {
+                stream_window,
+                connection_window,
+                ..Settings::default()
+            };
+            let (io, _server) = tokio::io::duplex(4096);
+            connect_with::<Empty<Bytes>>(io, settings).await.map(drop)
+        };
+        let most = Some(MAX_WINDOW);
+        assert_eq!(connect(most, most).await, Ok(()));
+        let more = Some(MAX_WINDOW + 1);
+        assert_eq!(connect(more, None).await, Err(Error::InvalidInput));
+        assert_eq!(connect(None, more).await, Err(Error::InvalidInput));
+    }
 
     #[tokio::test]
     #[traced_test]
