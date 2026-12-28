@@ -764,7 +764,7 @@ mod imp {
         /// until it succeeds or an apply commits a new configuration.
         fallback_throws: Vec<IpNet>,
         /// `throw` routes that a rollback put back without an answer in time. Table 52 has either them
-        /// or the TUN route for the prefix, which stays tracked. They go before the next change.
+        /// or the TUN route for the prefix, which stays tracked.
         throws_in_doubt: Vec<IpNet>,
         /// Whether the kernel has policy routing, probed on the first route apply.
         policy_routing: Option<bool>,
@@ -1230,7 +1230,6 @@ mod imp {
             // matter in table 52 (Go addThrowRoute returns early without rules, :1220-1222).
             // The old throws stay until the routes are in, so a failed route update keeps the
             // previous LAN exceptions next to the previous routes.
-            self.remove_throws_in_doubt(ops);
             let installed_throws = self.throw_routes.installed().to_vec();
             if policy_routing {
                 // Retry any displaced throw whose rollback restore failed while it remains
@@ -1310,7 +1309,9 @@ mod imp {
                         match &res {
                             Ok(()) => restored_throws.push(*net),
                             // A timeout also makes `apply_sets` add the TUN route again if it stays.
-                            Err(e) if e.is_timeout() => throws_in_doubt.push(*net),
+                            Err(e) if e.is_timeout() && !throws_in_doubt.contains(net) => {
+                                throws_in_doubt.push(*net);
+                            }
                             Err(_) => {}
                         }
                         res
@@ -1458,6 +1459,7 @@ mod imp {
                             |_, net| ops.throw_del(net),
                         );
                         if routes_in {
+                            self.settle_throws_in_doubt(ops);
                             self.pending_throw_restores.retain(|net| {
                                 local.contains(net) && !self.throw_routes.installed().contains(net)
                             });
@@ -1594,15 +1596,23 @@ mod imp {
             self.families.push(Family::V6);
         }
 
-        /// Take out the `throw` routes that may be there instead of a tracked TUN route. The TUN route is
-        /// unverified then, so an apply that wants it adds it right after this. What cannot go now stays
-        /// on the list, unless its prefix has a tracked `throw` route again.
-        fn remove_throws_in_doubt(&mut self, ops: &impl IpOps) {
-            let tracked = self.throw_routes.installed();
+        /// Forget the `throw` routes in doubt whose prefix has its route again, and take out the others.
+        ///
+        /// This comes after the routes went in. `ip route replace` puts the TUN route over the `throw`
+        /// in one step, for IPv4 and IPv6, and also works if the `throw` is not there. Taking it out
+        /// first would leave the prefix without a route for a moment, and its traffic could then leave
+        /// the host directly or go to an exit node.
+        fn settle_throws_in_doubt(&mut self, ops: &impl IpOps) {
+            let throws = self.throw_routes.installed();
+            let tun = self.installed_routes.installed();
+            let verified = self.installed_routes.verified();
             self.throws_in_doubt.retain(|net| {
-                let stays = !tracked.contains(net) && ops.throw_del(net).is_err();
+                if throws.contains(net) || verified.contains(net) {
+                    return false;
+                }
+                let stays = tun.contains(net) || ops.throw_del(net).is_err();
                 if stays {
-                    tracing::warn!(%net, "a throw route may still be there");
+                    tracing::debug!(%net, "a throw route may still be there");
                 }
                 stays
             });
@@ -1635,7 +1645,7 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
-            self.remove_throws_in_doubt(ops);
+            self.settle_throws_in_doubt(ops);
             self.address.teardown(|iface, net| ops.addr_del(iface, net));
             if let Some((iface, net)) = &self.own_v4 {
                 match ops.addr_del(iface, net) {
@@ -4722,11 +4732,14 @@ mod tests {
 
             fake.fail_route = None;
             fake.late_throw.set(None);
+            *fake.watch.borrow_mut() = Some((lan.to_owned(), false));
             match next {
                 Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
                 None => host.teardown_routes_with(&fake),
             }
             assert_eq!(fake.kernel_entry(lan), want, "{next:?}");
+            let gap = fake.watch.borrow().as_ref().unwrap().1;
+            assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
             fake.check(&host);
         }
     }
