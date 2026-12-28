@@ -1163,6 +1163,8 @@ mod imp {
                 for family in self.families.clone() {
                     for (idx, argv) in policy_rules_add_argvs(family).iter().enumerate() {
                         if let Err(e) = ops.rule_add(argv) {
+                            // The kernel can have it all the same, so it goes too.
+                            self.rules_installed[family.index()][idx] = e.is_timeout();
                             self.delete_rules(ops);
                             return Err(e);
                         }
@@ -1587,6 +1589,7 @@ mod imp {
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
+                    self.rules_installed[v6][idx] = e.is_timeout();
                     self.delete_family_rules(Family::V6, ops);
                     return self.v6_rules_failed(&e);
                 }
@@ -3078,6 +3081,8 @@ mod tests {
         fail_claim: bool,
         fail_rule_pref: Option<&'static str>,
         fail_rule_del_pref: Option<&'static str>,
+        /// The kernel adds this rule, but the program does not end in time.
+        late_rule_pref: Option<&'static str>,
         fail_route: Option<&'static str>,
         /// The kernel adds this route, but the program does not end in time.
         late_route: std::cell::Cell<Option<&'static str>>,
@@ -3319,6 +3324,12 @@ mod tests {
                 .is_some_and(|p| argv.iter().any(|a| a == p))
             {
                 return Err(HostNetError::Route("permission denied".into()));
+            }
+            if self
+                .late_rule_pref
+                .is_some_and(|p| argv.iter().any(|a| a == p))
+            {
+                return Err(late());
             }
             Ok(())
         }
@@ -4749,6 +4760,37 @@ mod tests {
             let gap = fake.watch.borrow().as_ref().unwrap().1;
             assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
             fake.check(&host);
+        }
+    }
+
+    /// `ip` adds a policy rule and does not end in time. The rollback takes that rule out too.
+    #[test]
+    fn a_policy_rule_that_goes_in_too_late_is_taken_out() {
+        let mut both = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        both.routed_v6 = vec!["fd7a:115c:a1e0::/48".parse().unwrap()];
+        for family in ["-4", "-6"] {
+            let mut fake = FakeIp {
+                policy_v6: true,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            if family == "-6" {
+                host.apply_routes_with(&both, false, &fake).unwrap();
+            }
+            fake.late_rule_pref = Some("5250");
+            fake.log.borrow_mut().clear();
+            host.apply_routes_with(&both, family == "-6", &fake)
+                .unwrap_err();
+            let log = fake.log.borrow();
+            let last = |verb: &str| {
+                let rule = format!("{family} rule {verb} pref 5250");
+                log.iter().rposition(|line| line.starts_with(&rule))
+            };
+            assert!(
+                last("add").is_some() && last("del") > last("add"),
+                "{log:?}"
+            );
         }
     }
 
