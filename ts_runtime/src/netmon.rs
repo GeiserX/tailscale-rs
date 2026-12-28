@@ -891,12 +891,18 @@ mod tests {
 /// when it restarts (Go v1.106.8 `wgengine/router/osrouter/router_linux.go:334-373`). Ends when
 /// `restore` returns `false`. Independent of the opt-in link monitor: without these rules a TUN device
 /// does not work.
+///
+/// It sees every deletion from this call on, also before the future is polled. So call it before the
+/// rules go in.
 #[cfg(all(target_os = "linux", feature = "tun"))]
-pub(crate) async fn restore_deleted_rules(restore: impl AsyncFnMut() -> bool) {
+pub(crate) fn restore_deleted_rules<R: AsyncFnMut() -> bool>(
+    restore: R,
+) -> impl Future<Output = ()> + use<R> {
     // One waiting hint is enough: it covers everything before the next call.
     let (tx, deleted) = tokio::sync::mpsc::channel(1);
+    let watching = system::deleted_rules(tx);
     let watch = async {
-        let result = match system::deleted_rules(tx) {
+        let result = match watching {
             Ok(watch) => watch.await,
             Err(e) => Err(e),
         };
@@ -904,7 +910,7 @@ pub(crate) async fn restore_deleted_rules(restore: impl AsyncFnMut() -> bool) {
             tracing::warn!(%error, "cannot see whether other programs delete the policy rules");
         }
     };
-    restore_while(watch, deleted, restore).await;
+    restore_while(watch, deleted, restore)
 }
 
 /// [`pace_restores`] beside the `watch` that sends the hints. It ends when `restore` returns `false`,
@@ -945,7 +951,7 @@ async fn pace_restores(
         tokio::time::sleep((full - now).saturating_sub(EVERY * BURST) + SETTLE).await;
         // Those that came while waiting are part of this one.
         while deleted.try_recv().is_ok() {}
-        tracing::warn!("another program deleted policy rules; restoring them");
+        tracing::warn!("policy rules were deleted; restoring them");
         if !restore().await {
             return;
         }
@@ -1485,6 +1491,29 @@ mod system {
             tokio::time::timeout(limit, watch_links())
                 .await
                 .expect("both changes, from kernel messages");
+        }
+
+        /// The watch starts before the rules go in, and nobody polls it until the node is up. A rule
+        /// that goes in between must count.
+        #[cfg(all(target_os = "linux", feature = "tun"))]
+        #[tokio::test]
+        #[ignore = "needs root"]
+        async fn root_a_rule_that_goes_before_the_first_poll_counts() {
+            use ts_test_util::sh;
+
+            if !ts_test_util::in_new_netns(
+                "netmon::system::tests::root_a_rule_that_goes_before_the_first_poll_counts",
+            ) {
+                return;
+            }
+            for family in ["-4", "-6"] {
+                sh(&format!("ip {family} rule add pref 5270 table 52"));
+                let restored = super::super::restore_deleted_rules(async || false);
+                sh(&format!("ip {family} rule del pref 5270"));
+                tokio::time::timeout(std::time::Duration::from_secs(5), restored)
+                    .await
+                    .expect(family);
+            }
         }
 
         /// The datagram that the kernel sent for `ip -4 rule del pref 5210`, cut to the priority and
