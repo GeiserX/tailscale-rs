@@ -753,6 +753,8 @@ pub(crate) struct Firewall {
     #[cfg(target_os = "linux")]
     v6_unknown: bool,
     installed: Vec<Table>,
+    /// Tables whose last write did not end in time. They can have the old rules or the new ones.
+    in_doubt: Vec<(Family, &'static str)>,
     /// Whether the rules an earlier process left have been replaced or removed. Until then every
     /// table is visited, not only the ones this process knows.
     swept: bool,
@@ -780,7 +782,7 @@ impl Firewall {
     /// Whether none of our rules are left.
     #[cfg(target_os = "linux")]
     pub(crate) fn is_empty(&self) -> bool {
-        self.installed.is_empty()
+        self.installed.is_empty() && self.in_doubt.is_empty()
     }
 
     // Track each commit, including successful parts of a failed rollback.
@@ -798,21 +800,26 @@ impl Firewall {
                 let old = self.installed.iter().position(matches);
                 let was = old.map(|i| &self.installed[i]);
                 let want = target.iter().find(|t| matches(t));
-                if was == want && self.swept {
+                let in_doubt = self.in_doubt.contains(&(family, name));
+                if was == want && self.swept && !in_doubt {
                     continue;
                 }
                 // A rollback or a teardown takes out what this process put in. Rules of an earlier
                 // one that are not replaced yet stay: its spoofing guard is better than none.
-                if cleanup && was.is_none() && want.is_none() {
+                if cleanup && was.is_none() && want.is_none() && !in_doubt {
                     continue;
                 }
-                if let Err(error) = commit(family, name, was.is_some(), want) {
+                if let Err(error) = commit(family, name, was.is_some() || in_doubt, want) {
+                    if error.is_timeout() && !in_doubt {
+                        self.in_doubt.push((family, name));
+                    }
                     if !cleanup {
                         return Err(error);
                     }
                     failure = Some(error);
                     continue;
                 }
+                self.in_doubt.retain(|table| *table != (family, name));
                 if let Some(i) = old {
                     self.installed.remove(i);
                 }
@@ -925,9 +932,13 @@ mod system {
         }
     }
 
+    /// Only a write that does not end in time is a [timeout](HostNetError::is_timeout): a table can
+    /// then have changed.
     fn run(program: &str, args: &[&str], script: &str) -> Result<(), HostNetError> {
-        let output = output(program, args, script)
-            .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
+        let output = output(program, args, script).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => HostNetError::Io(e),
+            _ => HostNetError::Route(format!("{program}: {e}")),
+        })?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
                 "{program}: {}",
@@ -1139,7 +1150,7 @@ mod system {
             }
             // Without rules to remove, the next apply looks for the tools again: they may have
             // been installed or changed since.
-            if self.installed.is_empty() {
+            if self.is_empty() {
                 self.driver = None;
             }
         }
@@ -2128,6 +2139,55 @@ flush chain ip filter ts-input
         firewall
             .reconcile(&tables, false, |_, _, _, _| panic!("redundant write"))
             .unwrap();
+    }
+
+    /// A program that was stopped can have done its work. So nobody takes the table for unchanged: not
+    /// the rollback, not the next try, and not the stop of the node.
+    #[test]
+    fn a_table_that_changes_after_its_time_is_written_again() {
+        let late = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let old = IPT.tables(&routes()).unwrap();
+        let mut new = old.clone();
+        new[0].rules.pop();
+        let mut firewall = Firewall::default();
+        firewall
+            .reconcile(&old, false, |_, _, _, _| Ok(()))
+            .unwrap();
+        firewall.swept = true;
+        assert!(
+            firewall
+                .reconcile(&new, false, |_, _, _, _| late())
+                .is_err()
+        );
+        // The rollback does not end in time either.
+        for cleanup in [true, false] {
+            let mut written = vec![];
+            let result = firewall.reconcile(&old, cleanup, |family, table, _, _| {
+                written.push((family, table.to_owned()));
+                if cleanup { late() } else { Ok(()) }
+            });
+            assert_eq!(result.is_err(), cleanup);
+            assert_eq!(written, [(Family::V4, "filter".to_owned())]);
+        }
+        firewall
+            .reconcile(&old, false, |_, _, _, _| panic!("redundant write"))
+            .unwrap();
+
+        // The first table of a new node, which stops before the next try.
+        let mut firewall = Firewall::default();
+        assert!(
+            firewall
+                .reconcile(&old, false, |_, _, _, _| late())
+                .is_err()
+        );
+        let mut taken_out = vec![];
+        firewall
+            .reconcile(&[], true, |family, table, tracked, _| {
+                taken_out.push((family, table.to_owned(), tracked));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(taken_out, [(Family::V4, "filter".to_owned(), true)]);
     }
 
     /// Tests against the packet filter of the running kernel. They need root and a network
