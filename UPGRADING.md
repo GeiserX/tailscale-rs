@@ -262,8 +262,9 @@ The `Device` API is unchanged. For direct users of the async packet engine:
 - `ts_host_net::LinuxNetfilter` has the new fields `udp_port_v4` and `udp_port_v6`. Set them to the port
   of your WireGuard socket if the firewall must let it in, or to `None`. `Device` does this for you.
 - `ts_host_net::HostRoutes` has the new field `service_addrs`. Set it to the addresses of the Tailscale
-  Services that the node hosts. An apply then takes other Tailscale addresses that an earlier process left
-  off the interface. With `None`, it takes nothing off.
+  Services that the node hosts. An apply then takes every other address in the Tailscale ranges off the
+  interface, whoever put it there, because an earlier process can have left it. With `None`, it takes
+  nothing off.
 
 ## 0.70.0
 
