@@ -8,8 +8,8 @@
   is over, or when its recording fails under a policy that then ends the session. In Go, neither ends
   a shell once its connection has ended. An end that comes while the last output of an exited shell is still
   read now also reaches the processes that the shell left in its process group.
-* **ssh:** A login shell starts with the default signal actions and no blocked signal, whatever the daemon
-  was started with. Under a daemon that ignored the hangup, for example one started with `nohup`, a
+* **ssh:** A login shell starts with no blocked signal and with the default actions of `SIGHUP`, `SIGINT`,
+  `SIGQUIT`, `SIGTERM` and `SIGPIPE`, whatever the daemon was started with. Under a daemon that ignored the hangup, for example one started with `nohup`, a
   shell ran on after its client had left.
 * **ssh:** `TS_SSH_LOGIN_GRACE_TIME`, `TS_SSH_IDLE_TIMEOUT`, `TS_SSH_DISABLE_PTY`,
   `TS_SSH_IO_DRAIN_TIMEOUT` and `TS_SSH_HUP_ESCALATION` work as in Go.
