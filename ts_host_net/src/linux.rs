@@ -1288,6 +1288,8 @@ mod imp {
             };
             // Old throws a TUN route replaced in table 52 during this apply (`route replace`).
             let replaced_throws = std::cell::RefCell::new(Vec::new());
+            // Those among them that can still be there: the call for the TUN route did not end in time.
+            let mut late_replaced = Vec::new();
             // Throws (fallback or displaced committed) restored atomically during rollback of a
             // newly added TUN route.
             let mut restored_throws = Vec::new();
@@ -1307,6 +1309,9 @@ mod imp {
                             .map_or_else(HostNetError::is_timeout, |()| true);
                         if policy_routing && maybe_in && installed_throws.contains(net) {
                             replaced_throws.borrow_mut().push(*net);
+                            if res.is_err() {
+                                late_replaced.push(*net);
+                            }
                         }
                         res
                     }
@@ -1343,6 +1348,11 @@ mod imp {
                 self.throw_routes.record(&routes.if_name, *net);
             }
             replaced_throws.retain(|net| !restored_throws.contains(net));
+            for net in late_replaced {
+                if !restored_throws.contains(&net) && !self.throws_in_doubt.contains(&net) {
+                    self.throws_in_doubt.push(net);
+                }
+            }
             // A cleanup failure leaves the new routes in, as a success does.
             let routes_in = matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_)));
             match result {
@@ -1641,7 +1651,8 @@ mod imp {
         ///
         /// # Errors
         ///
-        /// If one cannot go. It could still keep its prefix out of the tunnel, so the caller tries again.
+        /// If one cannot go, or can still be there instead of its TUN route. It could keep its prefix out of
+        /// the tunnel, so the caller tries again.
         fn settle_throws_in_doubt(&mut self, ops: &impl IpOps) -> Result<(), HostNetError> {
             let mut result = Ok(());
             let throws = self.throw_routes.installed();
@@ -1652,6 +1663,9 @@ mod imp {
                     return false;
                 }
                 if tun.contains(net) {
+                    result = Err(HostNetError::RouteCleanup(format!(
+                        "throw route {net} can still be there instead of the TUN route"
+                    )));
                     return true;
                 }
                 let error = ops.throw_del(net).err();
@@ -3125,7 +3139,9 @@ mod tests {
         fail_route: Option<&'static str>,
         /// The kernel adds this route, but the program does not end in time.
         late_route: std::cell::Cell<Option<&'static str>>,
-        /// The same for a delete, a `throw` route, and the list of the addresses.
+        /// The program does not end in time, and the kernel does not add this route.
+        lost_route: std::cell::Cell<Option<&'static str>>,
+        /// Like `late_route`, for a delete, a `throw` route, and the list of the addresses.
         late_route_del: std::cell::Cell<Option<&'static str>>,
         late_throw: std::cell::Cell<Option<&'static str>>,
         late_addrs: std::cell::Cell<bool>,
@@ -3283,6 +3299,9 @@ mod tests {
             drop(allow);
             if self.fail_route == Some(&*s) || self.fail_routes.borrow().iter().any(|&p| p == s) {
                 return Err(HostNetError::Route("no such device".into()));
+            }
+            if self.lost_route.get() == Some(&*s) {
+                return Err(late());
             }
             self.set52(table, net, Some("unicast"), "");
             if self.late_route.get() == Some(&*s) {
@@ -4882,6 +4901,49 @@ mod tests {
                 let gap = fake.watch.borrow().as_ref().unwrap().1;
                 assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
                 fake.check(&host);
+            }
+        }
+    }
+
+    /// A TUN route should replace a `throw` route. `ip` does not end in time and changes nothing. The
+    /// `throw` route still keeps its prefix out of the tunnel, so it is not forgotten.
+    #[test]
+    fn a_throw_route_that_was_not_replaced_is_not_forgotten() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut best_effort = exit_routes();
+        best_effort.lan_routes = vec![lan.parse().unwrap()];
+        let mut required = exit_routes();
+        required.routed.push(lan.parse().unwrap());
+        for tun in [&best_effort, &required] {
+            for (next, want) in [
+                (Some(tun), Some("unicast")),
+                (Some(&local), Some("throw")),
+                (Some(&exit_routes()), None),
+                (None, None),
+            ] {
+                let mut fake = FakeIp::default();
+                fake.policy.set(true);
+                let mut host = LinuxHostNet::new();
+                host.apply_routes_with(&local, false, &fake).unwrap();
+                fake.lost_route.set(Some(lan));
+                // The rollback of a required route cannot put the `throw` route back.
+                fake.fail_throw = Some(lan);
+                let result = host.apply_routes_with(tun, false, &fake);
+                assert_eq!(fake.kernel_entry(lan), Some("throw"));
+
+                fake.lost_route.set(None);
+                fake.fail_throw = None;
+                match next {
+                    Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
+                    None => host.teardown_routes_with(&fake),
+                }
+                assert_eq!(fake.kernel_entry(lan), want, "{tun:?} {next:?}");
+                fake.check(&host);
+                let error = result.expect_err("the prefix can still be out of the tunnel");
+                assert!(error.should_retry(), "{error}");
+                assert_eq!(error.routes_in_place(), tun == &best_effort, "{error}");
             }
         }
     }
