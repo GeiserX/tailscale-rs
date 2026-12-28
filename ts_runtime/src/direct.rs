@@ -261,6 +261,16 @@ async fn bind_unspecified_with_fallback(
     }
 }
 
+/// The address of the socket that is bound now, if one is.
+fn bound_addr(sock: &MagicSock) -> Option<SocketAddr> {
+    sock.is_bound().then(|| sock.local_addr().ok()).flatten()
+}
+
+fn publish_underlay_addr(env: &Env, addr: Option<SocketAddr>) {
+    env.underlay_addr
+        .send_if_modified(|held| std::mem::replace(held, addr) != addr);
+}
+
 /// Choose the underlay UDP socket and the address it bound to, honoring the (default-off)
 /// `enable_ipv6` overlay gate and the (default-ephemeral) `listen_port` pin.
 ///
@@ -279,13 +289,8 @@ async fn bind_unspecified_with_fallback(
 ///
 /// A successful pinned port carries across a later [`MagicSock::rebind`], which tries it first.
 ///
-/// NOTE (dep gap reported to the architect): [`MagicSock::bind`] takes only a [`SocketAddr`] and
-/// constructs the `tokio::net::UdpSocket` itself, so this site cannot set `IPV6_V6ONLY` explicitly
-/// (that would require `socket2::Socket`/`libc`, neither of which is a dependency of `ts_runtime`,
-/// or a change to `ts_magicsock`). The dual-stack socket therefore relies on the kernel's
-/// `IPV6_V6ONLY` default, which is dual-stack on Linux (our deployment) but v6-only on macOS. To
-/// force `set_only_v6(false)` portably, either `socket2` must become a dependency or `MagicSock`
-/// must expose a bind that accepts a pre-configured socket.
+/// A socket on `[::]` serves both families: every bind clears `IPV6_V6ONLY` first (see
+/// `ts_netns::bind_udp`), so the default of the host does not matter.
 async fn bind_underlay_addr(
     enable_ipv6: bool,
     listen_port: u16,
@@ -505,7 +510,7 @@ impl DirectManager {
         match self.sock.as_ref() {
             Some(sock) => {
                 let r = sock.rebind().await;
-                self.portmap_note_rebind(sock);
+                self.note_rebind(sock);
                 if r.is_ok() {
                     self.notify_derp_rebind().await;
                     if let Err(e) = self.env.publish(crate::derp_latency::MeasureNow).await {
@@ -600,7 +605,7 @@ impl DirectManager {
         //    The port mapping is invalidated (or, same network and port, re-installed) before
         //    anything else runs.
         let rebound = rebind(sock).await;
-        self.portmap_note_rebind(sock);
+        self.note_rebind(sock);
         rebound?;
 
         // 2. Check active DERP connections against the default-route interface IPs (or ping them
@@ -683,20 +688,17 @@ impl DirectManager {
         Ok(())
     }
 
-    /// Tell the port mapper about a rebind, synchronously: the port of whatever socket is bound
-    /// now, or that nothing is. A failed rebind does not mean "no socket": with connected sockets
-    /// on (`SO_REUSEPORT`) the old socket keeps serving, and its mapping stays valid.
-    fn portmap_note_rebind(&self, sock: &MagicSock) {
+    /// Tell the port mapper and the host firewall about a rebind, synchronously: the address of
+    /// whatever socket is bound now, or that nothing is. A failed rebind does not mean "no socket":
+    /// with connected sockets on (`SO_REUSEPORT`) the old socket keeps serving, and its mapping stays
+    /// valid.
+    fn note_rebind(&self, sock: &MagicSock) {
+        let addr = bound_addr(sock);
         #[cfg(feature = "portmapper")]
         if let Some(pm) = &self.portmap {
-            let port = sock
-                .is_bound()
-                .then(|| sock.local_addr().ok().map(|a| a.port()))
-                .flatten();
-            pm.note_rebind(port);
+            pm.note_rebind(addr.map(|a| a.port()));
         }
-        #[cfg(not(feature = "portmapper"))]
-        let _ = sock;
+        publish_underlay_addr(&self.env, addr);
     }
 
     /// Ask [`Multiderp`] to close DERP connections bound to an IP that left the default-route
@@ -1865,6 +1867,8 @@ impl kameo::Actor for DirectManager {
                 });
             }
         };
+
+        publish_underlay_addr(&env, bound_addr(&sock));
 
         let (transport_id, from_dataplane, to_dataplane) =
             dataplane.ask(NewUnderlayTransport).await?;
@@ -5185,9 +5189,14 @@ mod tests {
         let dataplane = DataplaneActor::spawn(env.clone());
         let (_home, home_rx) = tokio::sync::watch::channel(None);
         let multiderp = Multiderp::spawn((env.clone(), dataplane.clone(), home_rx));
-        let direct = DirectManager::spawn((env, dataplane, multiderp));
+        let direct = DirectManager::spawn((env.clone(), dataplane, multiderp));
         let sock = direct.ask(SockHandle).await.unwrap().expect("bound");
-        let port = || sock.local_addr().unwrap().port();
+        // The firewall hears of the same port.
+        let port = || {
+            let addr = sock.local_addr().unwrap();
+            assert_eq!(*env.underlay_addr.borrow(), Some(addr));
+            addr.port()
+        };
         assert_eq!(port(), fixed);
 
         let plain = node_with_keys(

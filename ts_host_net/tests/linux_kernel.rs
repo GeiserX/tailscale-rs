@@ -2,7 +2,13 @@
 //! namespace of its own. They need root, so CI runs them in a step of its own.
 #![cfg(target_os = "linux")]
 
-use ts_host_net::{HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
+use std::{
+    net::UdpSocket,
+    os::unix::fs::PermissionsExt as _,
+    time::{Duration, Instant},
+};
+
+use ts_host_net::{HostDns, HostNetError, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
 use ts_test_util::{firewall_rules, in_new_netns, sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
@@ -32,6 +38,7 @@ fn routes(routed: &[&str]) -> HostRoutes {
         lan_routes_v6: vec![],
         local_routes: vec![],
         local_routes_v6: vec![],
+        service_addrs: None,
         netfilter: LinuxNetfilter::default(),
         new_exit_node: false,
     }
@@ -49,6 +56,14 @@ fn state() -> String {
         state += &sh(command);
     }
     state + &firewall_rules()
+}
+
+/// `state` without the address of the node, which goes with the node.
+fn without_address(state: &str) -> String {
+    let lines = state.split_inclusive('\n');
+    lines
+        .filter(|line| !line.starts_with("local 100.64.0.1 dev ts0 "))
+        .collect()
 }
 
 /// The interface the kernel picks for a packet to `to`; `mark` is a firewall mark.
@@ -98,7 +113,7 @@ fn root_routes_steer_packets_until_teardown() {
     assert_eq!(device("192.0.2.9", "0"), "lan0");
 
     host.teardown();
-    assert_eq!(state(), before);
+    assert_eq!(state(), without_address(&before));
 }
 
 #[test]
@@ -117,6 +132,83 @@ fn root_a_failed_apply_leaves_nothing_behind() {
     assert_eq!(state(), before);
 }
 
+/// The IPv4 addresses on the interface that stands for the TUN.
+fn addresses() -> Vec<String> {
+    let listing = sh("ip -4 -oneline addr show dev ts0");
+    let address = |line: &str| line.split_whitespace().nth(3).unwrap().to_owned();
+    listing.lines().map(address).collect()
+}
+
+/// Making the device can leave it without the node's address: the interface was there before and has
+/// the same address with another prefix. The node must have its own at any time, and none afterwards.
+#[test]
+#[ignore = "needs root"]
+fn root_the_nodes_address_comes_and_goes() {
+    if !in_new_netns("root_the_nodes_address_comes_and_goes") {
+        return;
+    }
+    links();
+    sh("ip addr del 100.64.0.1/32 dev ts0");
+    sh("ip addr add 100.64.0.1/24 dev ts0");
+    sh("ip addr add 192.0.2.50/32 dev ts0");
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.service_addrs = Some(vec![]);
+    host.apply_routes(&routes).unwrap();
+    assert_eq!(addresses(), ["192.0.2.50/32", "100.64.0.1/32"]);
+    host.teardown();
+    assert_eq!(addresses(), ["192.0.2.50/32"]);
+
+    // Also when nobody told this node about the Services.
+    sh("ip addr add 100.64.0.1/32 dev ts0");
+    let mut host = host_net().unwrap();
+    routes.service_addrs = None;
+    host.apply_routes(&routes).unwrap();
+    host.teardown();
+    assert_eq!(addresses(), ["192.0.2.50/32"]);
+}
+
+/// A systemd-resolved that answers late holds the node up only for a short time.
+#[test]
+#[ignore = "needs root"]
+fn root_slow_dns_programs_share_one_time_limit() {
+    if !in_new_netns("root_slow_dns_programs_share_one_time_limit") {
+        return;
+    }
+    links();
+    // In the place of the real one, in the mount namespace of this test.
+    let real = sh("which resolvectl");
+    sh("mount -t tmpfs tmpfs /mnt");
+    let slow = "/mnt/resolvectl";
+    std::fs::write(slow, "#!/bin/sh\necho \"$@\" >> /mnt/calls\nexec sleep 3\n").unwrap();
+    std::fs::set_permissions(slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sh(&format!("mount --bind {slow} {}", real.trim()));
+
+    let mut host = host_net().unwrap();
+    let dns = HostDns {
+        if_name: "ts0".to_owned(),
+        nameservers: vec!["100.100.100.100".parse().unwrap()],
+        search_domains: vec!["example.ts.net".to_owned()],
+        match_domains: vec![],
+    };
+    let start = Instant::now();
+    let error = host.apply_dns(&dns).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(9), "{error}");
+    let calls = std::fs::read_to_string("/mnt/calls").unwrap();
+    assert_eq!(calls.lines().last(), Some("revert ts0"), "{calls}");
+}
+
+/// Whether the firewall lets a datagram to this port of this machine in.
+fn comes_in(ip: &str, port: u16) -> bool {
+    let socket = UdpSocket::bind((ip, port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let from = UdpSocket::bind((ip, 0)).unwrap();
+    from.send_to(b"x", (ip, port)).unwrap();
+    socket.recv(&mut [0]).is_ok()
+}
+
 #[test]
 #[ignore = "needs root"]
 fn root_firewall_rules_go_in_and_out() {
@@ -124,7 +216,9 @@ fn root_firewall_rules_go_in_and_out() {
         return;
     }
     links();
-    // Rules of the administrator, in both tools, which have to survive.
+    // Rules of the administrator, in both tools, which have to survive. Nothing else comes in.
+    sh("iptables -P INPUT DROP");
+    sh("ip6tables -P INPUT DROP");
     sh("iptables -A INPUT -s 203.0.113.1 -j DROP");
     sh("nft add table inet admin");
     sh("nft add chain inet admin input");
@@ -137,8 +231,24 @@ fn root_firewall_rules_go_in_and_out() {
         snat_subnet_routes: true,
         stateful_filtering: true,
         remove_cgnat_drop_rule: false,
+        udp_port_v4: None,
+        udp_port_v6: None,
     };
     host.apply_routes(&routes).unwrap();
+    for ip in ["127.0.0.1", "::1"] {
+        assert!(!comes_in(ip, 41641), "{ip}");
+    }
+
+    // The WireGuard port comes in, and the firewall follows it to another one.
+    for (v4, v6) in [(41641, 41642), (41643, 41644)] {
+        routes.netfilter.udp_port_v4 = Some(v4);
+        routes.netfilter.udp_port_v6 = Some(v6);
+        host.apply_routes(&routes).unwrap();
+        for port in 41641..=41644 {
+            assert_eq!(comes_in("127.0.0.1", port), port == v4, "{port}");
+            assert_eq!(comes_in("::1", port), port == v6, "{port}");
+        }
+    }
     let rules = state();
     // The engine picks iptables or nftables, and `TS_DEBUG_FIREWALL_MODE` can change its choice.
     for (iptables, nftables) in [
@@ -153,5 +263,263 @@ fn root_firewall_rules_go_in_and_out() {
     assert!(rules.contains("ip saddr 203.0.113.2 drop"), "{rules}");
 
     host.teardown();
-    assert_eq!(state(), before);
+    assert_eq!(state(), without_address(&before));
+}
+
+/// A crashed node leaves the rule that drops spoofed tailnet addresses. If the firewall of the next one
+/// fails halfway, the routes stay in use, so a rule like it must be there at any time.
+#[test]
+#[ignore = "needs root"]
+fn root_a_failed_first_firewall_keeps_the_spoofing_guard() {
+    if !in_new_netns("root_a_failed_first_firewall_keeps_the_spoofing_guard") {
+        return;
+    }
+    links();
+    for command in [
+        "iptables -N ts-input",
+        "iptables -A ts-input ! -i ts0 -s 100.64.0.0/10 -j DROP",
+        "iptables -I INPUT -m comment --comment ts-host-net -j ts-input",
+        // No rule can jump to a chain with a hook, so the `nat` table refuses the new rules.
+        "nft add table ip nat",
+        "nft add chain ip nat ts-postrouting { type nat hook postrouting priority 100 ; }",
+    ] {
+        sh(command);
+    }
+    let guarded = || {
+        // From another interface than the TUN.
+        let rules = sh("iptables -S");
+        rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+    };
+    assert!(guarded(), "{}", sh("iptables -S"));
+
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter = LinuxNetfilter {
+        mode: NetfilterMode::On,
+        snat_subnet_routes: true,
+        ..Default::default()
+    };
+    let error = host.apply_routes(&routes).unwrap_err();
+    assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+    assert_eq!(device("100.64.0.9", "0"), "ts0");
+    assert!(guarded(), "{}", sh("iptables -S"));
+
+    // The next try completes it.
+    sh("nft delete chain ip nat ts-postrouting");
+    host.apply_routes(&routes).unwrap();
+    assert!(guarded(), "{}", sh("iptables -S"));
+    assert!(sh("iptables -t nat -S").contains("MASQUERADE"));
+    host.teardown();
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+}
+
+/// An `ip6tables` that hangs is no host without an IPv6 firewall, and does not keep the IPv4 rules out,
+/// however long it hangs. The node says what is missing, and puts it in when the program works.
+#[test]
+#[ignore = "needs root"]
+fn root_ip6tables_that_hangs_is_asked_again() {
+    if !in_new_netns("root_ip6tables_that_hangs_is_asked_again") {
+        return;
+    }
+    links();
+    hang(&["ip6tables"]);
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter.mode = NetfilterMode::On;
+    let error = host.apply_routes(&routes).unwrap_err();
+    assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+    assert!(error.to_string().contains("did not end in time"), "{error}");
+    assert!(sh("iptables -S").contains("-s 100.64.0.0/10 ! -i ts0"));
+    assert_eq!(device("100.64.0.9", "0"), "ts0");
+
+    sh("umount /usr/local/sbin");
+    assert!(!sh("ip6tables -S").contains("-j ts-input"));
+    host.apply_routes(&routes).unwrap();
+    assert!(sh("ip6tables -S").contains("-j ts-input"));
+    host.teardown();
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+}
+
+/// IPv6 can be off on the TUN device alone. The WireGuard socket still has its IPv6 port then.
+#[test]
+#[ignore = "needs root"]
+fn root_the_ipv6_port_comes_in_without_ipv6_on_the_tun() {
+    if !in_new_netns("root_the_ipv6_port_comes_in_without_ipv6_on_the_tun") {
+        return;
+    }
+    links();
+    std::fs::write("/proc/sys/net/ipv6/conf/ts0/disable_ipv6", "1").unwrap();
+    sh("ip6tables -P INPUT DROP");
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter.mode = NetfilterMode::On;
+    host.apply_routes(&routes).unwrap();
+    assert!(!comes_in("::1", 41641));
+    routes.netfilter.udp_port_v6 = Some(41641);
+    host.apply_routes(&routes).unwrap();
+    assert!(comes_in("::1", 41641));
+    assert!(!comes_in("::1", 41642));
+    host.teardown();
+    assert!(!comes_in("::1", 41641));
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+}
+
+/// A rollback puts the `throw` routes of the LAN back, and `ip` hangs after it did so. The next apply that
+/// wants the prefixes in the tunnel puts its routes over them. At no time is there none.
+#[test]
+#[ignore = "needs root"]
+fn root_a_rollback_in_doubt_leaves_no_moment_without_a_route() {
+    if !in_new_netns("root_a_rollback_in_doubt_leaves_no_moment_without_a_route") {
+        return;
+    }
+    let nets = ["198.51.100.0/24", "2001:db8:51::/48"];
+    let table = || sh("ip -4 route show table 52") + &sh("ip -6 route show table 52");
+    links();
+    let mut host = host_net().unwrap();
+    let mut local = routes(&["100.64.0.0/10"]);
+    local.routed_v6 = vec!["fd7a:115c:a1e0::/48".parse().unwrap()];
+    let mut tun = local.clone();
+    local.local_routes = vec![nets[0].parse().unwrap()];
+    local.local_routes_v6 = vec![nets[1].parse().unwrap()];
+    tun.routed.push(nets[0].parse().unwrap());
+    tun.routed_v6.push(nets[1].parse().unwrap());
+    host.apply_routes(&local).unwrap();
+    let before = table();
+    for net in nets {
+        assert!(before.contains(&format!("throw {net} ")), "{before}");
+    }
+
+    // The last route is refused, and each `throw` goes in without an answer.
+    let ip = sh("which ip");
+    let ip = ip.trim();
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*2001:db8:9::/48*) echo refused >&2; exit 2;;\n\
+         *\"replace throw\"*) {ip} \"$@\"; exec sleep 98765;;\nesac\nexec {ip} \"$@\"\n"
+    );
+    std::fs::write("/usr/local/sbin/ip", script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions("/usr/local/sbin/ip", mode).unwrap();
+    let mut refused = tun.clone();
+    refused.routed_v6.push("2001:db8:9::/48".parse().unwrap());
+    let error = host.apply_routes(&refused).unwrap_err();
+    assert!(!error.routes_in_place(), "{error}");
+    sh("umount /usr/local/sbin");
+    let in_doubt = table();
+    for net in nets {
+        assert!(in_doubt.contains(&format!("throw {net} ")), "{in_doubt}");
+    }
+
+    // The kernel reports each change. A route of the test marks the begin and the end.
+    let log = format!("/tmp/routes-{}", std::process::id());
+    let file = std::fs::File::create(&log).unwrap();
+    let mut monitor = std::process::Command::new("ip")
+        .args(["monitor", "route"])
+        .stdout(file)
+        .spawn()
+        .unwrap();
+    let changes = |marker: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            sh(&format!("ip route replace {marker} dev lan0 table 99"));
+            std::thread::sleep(Duration::from_millis(50));
+            let seen = std::fs::read_to_string(&log).unwrap();
+            if seen.contains(marker) {
+                return seen;
+            }
+            assert!(Instant::now() < end, "no {marker} in:\n{seen}");
+        }
+    };
+    changes("203.0.113.1");
+    let result = host.apply_routes(&tun);
+    let seen = changes("203.0.113.2");
+    monitor.kill().unwrap();
+    monitor.wait().unwrap();
+    std::fs::remove_file(&log).unwrap();
+    result.unwrap();
+    let after = table();
+    for net in nets {
+        assert!(after.contains(&format!("{net} dev ts0 ")), "{after}");
+        assert!(!after.contains(&format!("throw {net} ")), "{after}");
+        let of_net: Vec<_> = seen.lines().filter(|line| line.contains(net)).collect();
+        assert!(of_net.iter().any(|line| line.contains("dev ts0")), "{seen}");
+        assert!(!of_net.iter().any(|l| l.contains("Deleted")), "{seen}");
+    }
+    host.teardown();
+    assert_eq!(table(), "");
+}
+
+/// Put programs that hang before the real ones in `PATH`, in the mount namespace of this test, until
+/// `umount /usr/local/sbin`.
+fn hang(names: &[&str]) {
+    sh("mount -t tmpfs tmpfs /usr/local/sbin");
+    for name in names {
+        let program = format!("/usr/local/sbin/{name}");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 98765\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(sh(&format!("which {name}")).trim(), program);
+    }
+}
+
+/// If every program hangs, a change of many routes does not wait for each of them, and neither does the
+/// stop. The next start cleans up what such a stop leaves, as after a crash.
+#[test]
+#[ignore = "needs root"]
+fn root_a_start_cleans_up_after_a_stop_whose_programs_all_hang() {
+    if !in_new_netns("root_a_start_cleans_up_after_a_stop_whose_programs_all_hang") {
+        return;
+    }
+    links();
+    // The interface of a node goes with it, and the next start makes a new one. With the same hardware
+    // address it gets the same IPv6 routes.
+    let remake = || {
+        for command in [
+            "ip link del ts0",
+            "ip link add ts0 address 02:00:00:00:00:01 type dummy",
+            "ip addr add 100.64.0.1/32 dev ts0",
+            "ip link set ts0 up",
+        ] {
+            sh(command);
+        }
+    };
+    remake();
+    let before = state();
+    let many: Vec<_> = (0..100).map(|n| format!("198.51.100.{n}/32")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    let mut wanted = routes(&many);
+    wanted.netfilter.mode = NetfilterMode::On;
+    // It stays in table 52 when the interface goes.
+    wanted.local_routes = vec!["192.0.2.0/24".parse().unwrap()];
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    let complete = state();
+
+    hang(&[
+        "ip",
+        "iptables",
+        "ip6tables",
+        "iptables-restore",
+        "ip6tables-restore",
+        "nft",
+    ]);
+    let start = Instant::now();
+    host.apply_routes(&routes(&[])).unwrap_err();
+    let apply = start.elapsed();
+    host.teardown();
+    let teardown = start.elapsed() - apply;
+    for took in [apply, teardown] {
+        assert!(took < Duration::from_secs(45), "{apply:?} {teardown:?}");
+    }
+    drop(host);
+    sh("umount /usr/local/sbin");
+    assert_eq!(state(), complete, "nothing went");
+
+    remake();
+    assert!(sh("ip rule").contains("5270:"), "{}", sh("ip rule"));
+    assert!(firewall_rules().contains("ts-input"));
+    let mut host = host_net().unwrap();
+    host.apply_routes(&wanted).unwrap();
+    assert_eq!(state(), complete);
+    host.teardown();
+    assert_eq!(state(), without_address(&before));
 }

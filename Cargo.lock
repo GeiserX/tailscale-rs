@@ -2189,6 +2189,7 @@ dependencies = [
  "if-addrs",
  "ipnet",
  "libc",
+ "rustix",
  "serde_json",
  "socket2",
  "thiserror 2.0.21",
@@ -6646,6 +6647,7 @@ name = "ts_test_util"
 version = "0.70.0"
 dependencies = [
  "tokio",
+ "tracing",
 ]
 
 [[package]]

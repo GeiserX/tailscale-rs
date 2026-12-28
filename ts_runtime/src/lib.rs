@@ -3107,9 +3107,12 @@ impl Runtime {
     /// stopped and joined its Tailnet-Lock task, and, with a profile directory, that its lease has
     /// been released, any chain write that task was admitted to finished, so a new runtime can take
     /// the directory at once, and that the actors have closed their sockets, so it can also bind the
-    /// same ports. In TUN mode it also means that the removal of the host's routes and DNS settings
-    /// has ended; what could not be removed is logged. On macOS that can wait 30 seconds for another
-    /// process. After a timeout the lease is released when the last of those ends.
+    /// same ports. In TUN mode it also means that the removal of the host's routes, firewall rules
+    /// and DNS settings has ended; what could not be removed is logged. On macOS that can wait 30
+    /// seconds for another process, and on Linux it can take about 41 seconds if every host program
+    /// hangs. After a timeout it goes on in the background, but the end of the process cuts it off.
+    /// The lease does not wait for it: it is released when the control runner, the chain writes and
+    /// a write of the netmap cache that has begun have ended.
     pub async fn graceful_shutdown(self, timeout: Option<Duration>) -> bool {
         self.begin_teardown(timeout);
         self.stopped(timeout).await

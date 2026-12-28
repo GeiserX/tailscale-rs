@@ -561,6 +561,9 @@ pub struct Env {
     /// while there is none.
     pub(crate) firewall_mode: Arc<watch::Sender<&'static str>>,
 
+    /// The address that the underlay UDP socket is bound to, `None` while there is no socket.
+    pub(crate) underlay_addr: Arc<watch::Sender<Option<core::net::SocketAddr>>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -833,6 +836,7 @@ impl Env {
             tun_iface: Arc::new(watch::Sender::new(None)),
             last_netcheck_report: Arc::new(watch::Sender::new(None)),
             firewall_mode: Arc::default(),
+            underlay_addr: Arc::default(),
         };
 
         (

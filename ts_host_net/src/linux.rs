@@ -258,7 +258,8 @@ pub(crate) fn throw_del_argv(net: &IpNet) -> Vec<String> {
 /// Like Go v1.106.0 wgengine/router/osrouter/router_linux.go:1321-1361,
 /// verify the exact route after a failed delete. Only a successful empty
 /// lookup proves it is already gone. Preserve the delete error otherwise.
-/// `argv` is a `route del` argv; the lookup reuses it with `show`.
+/// `argv` is a `route del` argv; the lookup reuses it with `show`. A lookup that does not end in time
+/// makes the whole delete one that did not: the route can be gone.
 #[cfg(any(target_os = "linux", test))]
 fn delete_route(
     mut argv: Vec<String>,
@@ -272,9 +273,11 @@ fn delete_route(
         if argv[3] == "throw" {
             argv.insert(3, "type".to_owned());
         }
-        if !matches!(show(&argv), Ok(output) if output.is_empty()) {
-            return Err(error);
-        }
+        return match show(&argv) {
+            Ok(output) if output.is_empty() => Ok(()),
+            Err(late) if late.is_timeout() => Err(late),
+            _ => Err(error),
+        };
     }
     Ok(())
 }
@@ -375,7 +378,8 @@ impl InstalledRoutes {
     /// before deleting and forget a prefix only after a successful delete.
     ///
     /// A failed `required` add rolls back this call's additions and returns the error. A failed
-    /// `best_effort` add is logged and skipped. A failed delete of a route no longer wanted keeps
+    /// `best_effort` add is logged and skipped, but one that did not end in time is an error too: all
+    /// the others are in, and the next apply has to try that one again. A failed delete of a route no longer wanted keeps
     /// the new routes and the old route tracked, and returns [`HostNetError::RouteCleanup`], as
     /// Go's `cidrDiff` returns its delete failures (router_linux.go:1901-1918).
     pub(crate) fn apply_sets(
@@ -427,6 +431,7 @@ impl InstalledRoutes {
                 &mut self.prefixes,
                 &keep,
                 &mut delete,
+                &mut self.unverified,
             ));
             self.unverified.retain(|net| self.prefixes.contains(net));
             return Err(e);
@@ -437,6 +442,12 @@ impl InstalledRoutes {
                 continue;
             }
             if let Err(e) = add(&self.if_name, net) {
+                // The kernel can still finish the call of a program that was killed. So this one goes
+                // too, and as long as nobody knows that it is gone, it stays on the list.
+                let late = e.is_timeout();
+                if late {
+                    added.push(*net);
+                }
                 // HostNet requires rollback of this call's additions. Keep
                 // failed rollbacks alongside the untouched old routes.
                 // Failed rollbacks are logged; the add error is what the caller needs.
@@ -445,7 +456,11 @@ impl InstalledRoutes {
                     &mut added,
                     &[],
                     &mut delete,
+                    &mut self.unverified,
                 ));
+                if late && added.contains(net) && !self.unverified.contains(net) {
+                    self.unverified.push(*net);
+                }
                 self.prefixes.extend(added);
                 return Err(e);
             }
@@ -453,12 +468,37 @@ impl InstalledRoutes {
         }
 
         self.refused.retain(|net| best_effort.contains(net));
+        let mut open = None;
         for net in best_effort {
-            if self.prefixes.contains(net) || added.contains(net) || self.refused.contains(net) {
+            let in_doubt = self.unverified.contains(net);
+            if self.prefixes.contains(net) && !in_doubt
+                || added.contains(net)
+                || self.refused.contains(net)
+            {
                 continue;
             }
-            match add(&self.if_name, net) {
+            let result = add(&self.if_name, net);
+            // Not refused, only without an answer. Without an error nobody would try again.
+            if let Err(e) = &result
+                && e.is_timeout()
+            {
+                open.get_or_insert_with(|| {
+                    format!("it is not known whether the LAN route {net} is in: {e}")
+                });
+            }
+            match result {
+                Ok(()) if in_doubt => self.unverified.retain(|other| other != net),
                 Ok(()) => added.push(*net),
+                // It can be in, or go in later. The next apply adds it again, or takes it out.
+                Err(e) if in_doubt => {
+                    // Already in the log. "File exists" comes each time if the route is in `main`.
+                    tracing::debug!(if_name = %self.if_name, %net, error = %e, "a LAN route is still in doubt");
+                }
+                Err(e) if e.is_timeout() => {
+                    tracing::warn!(if_name = %self.if_name, %net, error = %e, "a LAN route may be missing");
+                    added.push(*net);
+                    self.unverified.push(*net);
+                }
                 Err(e) => {
                     tracing::warn!(
                         if_name = %self.if_name,
@@ -472,39 +512,53 @@ impl InstalledRoutes {
         }
 
         let keep: Vec<IpNet> = required.iter().chain(best_effort).copied().collect();
-        let failed = Self::remove_except(&self.if_name, &mut self.prefixes, &keep, delete);
+        let failed = Self::remove_except(
+            &self.if_name,
+            &mut self.prefixes,
+            &keep,
+            delete,
+            &mut self.unverified,
+        );
         self.prefixes.extend(added);
         self.unverified.retain(|net| self.prefixes.contains(net));
         match failed.as_slice() {
-            [] => Ok(()),
+            [] => open.map_or(Ok(()), |open| Err(HostNetError::RouteCleanup(open))),
             [only] => Err(HostNetError::RouteCleanup(only.clone())),
             [first, ..] => Err(HostNetError::RouteCleanup(format!(
-                "{} route deletes failed; first was: {first}",
+                "{} routes are left over; the first: {first}",
                 failed.len()
             ))),
         }
     }
 
-    /// Delete every installed prefix not in `desired`. A prefix whose delete fails stays
-    /// installed so a later call retries it; the failures are returned.
+    /// Delete every installed prefix not in `desired`, the ones of an exit node first: without an exit
+    /// node behind them they take the host off the network. A prefix whose delete fails stays
+    /// installed so a later call retries it; the failures are returned. After a delete that did not end
+    /// in time the route can be gone all the same, so it is `unverified` then.
     fn remove_except(
         if_name: &str,
         installed: &mut Vec<IpNet>,
         desired: &[IpNet],
         mut delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
+        unverified: &mut Vec<IpNet>,
     ) -> Vec<String> {
         let mut failed = Vec::new();
-        installed.retain(|net| {
-            if desired.contains(net) {
-                return true;
-            }
-            if let Err(e) = delete(if_name, net) {
-                tracing::warn!(%if_name, %net, error = %e, "failed to delete host route");
-                failed.push(format!("{net}: {e}"));
-                return true;
-            }
-            false
-        });
+        for exit in [true, false] {
+            installed.retain(|net| {
+                if desired.contains(net) || crate::is_exit_route(net) != exit {
+                    return true;
+                }
+                if let Err(e) = delete(if_name, net) {
+                    tracing::warn!(%if_name, %net, error = %e, "failed to delete host route");
+                    failed.push(format!("could not delete {net}: {e}"));
+                    if e.is_timeout() && !unverified.contains(net) {
+                        unverified.push(*net);
+                    }
+                    return true;
+                }
+                false
+            });
+        }
         failed
     }
 
@@ -513,14 +567,16 @@ impl InstalledRoutes {
         delete: impl FnMut(&str, &IpNet) -> Result<(), HostNetError>,
     ) {
         self.refused.clear();
-        self.unverified.clear();
-        // Teardown is best effort: a failed delete is logged and stays tracked.
+        // Teardown is best effort: a failed delete is logged and stays tracked, and so does the doubt
+        // about its route.
         drop(Self::remove_except(
             &self.if_name,
             &mut self.prefixes,
             &[],
             delete,
+            &mut self.unverified,
         ));
+        self.unverified.retain(|net| self.prefixes.contains(net));
     }
 
     /// Whether nothing is installed.
@@ -551,14 +607,24 @@ impl InstalledRoutes {
         self.unverified.retain(|net| !prefixes.contains(net));
     }
 
+    /// Have the next apply that wants `net` add it again.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn doubt(&mut self, net: IpNet) {
+        if !self.unverified.contains(&net) {
+            self.unverified.push(net);
+        }
+    }
+
     /// Have the next apply add the routes of an exit node again.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn recheck_exit_routes(&mut self) {
+        self.unverified.retain(|net| !crate::is_exit_route(net));
         let exit = self.prefixes.iter().filter(|net| crate::is_exit_route(net));
-        self.unverified = exit.copied().collect();
+        self.unverified.extend(exit);
     }
 
-    /// The installed prefixes that no other program can have deleted since the last recheck.
+    /// The installed prefixes that are known to be there: no other program can have deleted them since
+    /// the last recheck, and the last call about them ended in time.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn verified(&self) -> Vec<IpNet> {
         let mut routes = self.prefixes.clone();
@@ -593,7 +659,12 @@ impl InstalledRoutes {
 
 #[cfg(any(target_os = "linux", test))]
 mod imp {
-    use std::process::Command;
+    use std::{
+        ffi::OsStr,
+        io::ErrorKind,
+        process::{Command, Output},
+        time::Instant,
+    };
 
     use ipnet::IpNet;
 
@@ -606,7 +677,7 @@ mod imp {
     };
     use crate::{
         HostDns, HostNet, HostNetError, HostRoutes, expand_all_routes, expand_best_effort,
-        primary_and_domains, valid_dns_name, valid_if_name,
+        primary_and_domains, process, valid_dns_name, valid_if_name,
     };
 
     /// `ip(8)` binary (iproute2).
@@ -659,7 +730,8 @@ mod imp {
     pub(super) trait IpOps {
         /// Whether `ip <family> rule` works, i.e. the kernel has policy routing for that family
         /// (Go `wgengine/router/osrouter/router_linux.go:157-158`).
-        fn policy_routing(&self, family: Family) -> bool;
+        /// An error means that it is not known.
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError>;
         /// Claim policy routing in this network namespace and inspect table 52 for each of
         /// `families`. Returns the `throw` routes a crashed run left there.
         fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError>;
@@ -681,6 +753,8 @@ mod imp {
         fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError>;
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError>;
+        /// The addresses on the interface.
+        fn addrs(&self, if_name: &str) -> Result<Vec<IpNet>, HostNetError>;
     }
 
     /// Linux host-networking implementation.
@@ -692,6 +766,11 @@ mod imp {
         installed_routes: InstalledRoutes,
         /// The node's IPv6 address on the TUN, while it is there.
         address: InstalledRoutes,
+        /// The interface and the IPv4 address that the device came with, from the first claim until the
+        /// teardown took the address off. The interface can outlive the node.
+        own_v4: Option<(String, IpNet)>,
+        /// Whether the interface has no stale addresses ([`Self::sweep_addrs`]).
+        swept: bool,
         #[cfg(target_os = "linux")]
         firewall: crate::linux_netfilter::Firewall,
         /// `throw` routes in table 52 for `HostRoutes::local_routes`.
@@ -709,16 +788,22 @@ mod imp {
         /// so subsequent failed applies preserve the fallback and keep retrying the TUN restore
         /// until it succeeds or an apply commits a new configuration.
         fallback_throws: Vec<IpNet>,
+        /// `throw` routes that can be in table 52 although a TUN route should have replaced them, or can
+        /// have replaced a TUN route that stays tracked: a call for one of the two did not end in time.
+        throws_in_doubt: Vec<IpNet>,
         /// Whether the kernel has policy routing, probed on the first route apply.
         policy_routing: Option<bool>,
         /// Whether the kernel has IPv6 policy routing, probed the first time IPv6 is usable.
         policy_routing_v6: Option<bool>,
+        /// Why the IPv6 rules are not in, as the log has it already.
+        v6_rules_failure: Option<String>,
         /// Families whose rules this instance installs. Chosen when no rule is installed.
         families: Vec<Family>,
         /// Track each successful add, per family, until its delete succeeds,
         /// including any rollback that teardown must retry.
         rules_installed: [[bool; 4]; 2],
-        /// Another program can have deleted a rule: the next apply adds the missing ones.
+        /// A rule in `rules_installed` can be missing: another program can have deleted it, or a delete
+        /// did not work for sure. The next apply adds the missing ones.
         recheck_rules: bool,
         /// Held through rollback and until the last route is removed.
         policy_lease: Option<PolicyLease>,
@@ -734,14 +819,18 @@ mod imp {
             Self {
                 installed_routes: InstalledRoutes::default(),
                 address: InstalledRoutes::default(),
+                own_v4: None,
+                swept: false,
                 #[cfg(target_os = "linux")]
                 firewall: Default::default(),
                 throw_routes: InstalledRoutes::default(),
                 applied_throws: Vec::new(),
                 pending_throw_restores: Vec::new(),
                 fallback_throws: Vec::new(),
+                throws_in_doubt: Vec::new(),
                 policy_routing: None,
                 policy_routing_v6: None,
+                v6_rules_failure: None,
                 families: Vec::new(),
                 rules_installed: [[false; 4]; 2],
                 recheck_rules: false,
@@ -808,12 +897,71 @@ mod imp {
                 |iface, net| ops.addr_add(iface, net),
                 |iface, net| ops.addr_del(iface, net),
             );
-            let result = result.and(address.map_err(|e| HostNetError::Address(e.to_string())));
+            let swept = self.sweep_addrs(routes, ops);
+            let result = result
+                .and(address.map_err(|e| HostNetError::Address(e.to_string())))
+                .and(swept);
             self.name_ipv6_around_exit(result, routes, v6_usable)
         }
 
-        /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use. A
-        /// failed apply can leave the exit routes from before in use.
+        /// Take the Tailscale addresses off the interface that an earlier process left there (Go
+        /// v1.106.8 `wgengine/router/osrouter/router_linux.go:487-545`). Once is enough: from then on
+        /// this process knows its own.
+        ///
+        /// The node's own IPv4 address goes on first if it is not there with this prefix. Only then can
+        /// the same address with another one go.
+        fn sweep_addrs(
+            &mut self,
+            routes: &HostRoutes,
+            ops: &impl IpOps,
+        ) -> Result<(), HostNetError> {
+            let (false, Some(services), Some((if_name, own_v4))) =
+                (self.swept, &routes.service_addrs, &self.own_v4)
+            else {
+                return Ok(());
+            };
+            let found = match ops.addrs(if_name) {
+                Ok(found) => found,
+                Err(error) if error.is_timeout() => {
+                    return Err(HostNetError::Address(error.to_string()));
+                }
+                // As in Go, only the next apply looks again.
+                Err(error) => {
+                    tracing::warn!(%error, "cannot look for stale addresses on the TUN");
+                    return Ok(());
+                }
+            };
+            if !found.contains(own_v4) {
+                (ops.addr_add(if_name, own_v4))
+                    .map_err(|e| HostNetError::Address(e.to_string()))?;
+            }
+            let own = [Some(*own_v4), routes.self_v6.map(IpNet::from)];
+            let mut failed = Vec::new();
+            for net in found {
+                // The node's address from before stays while the new one is refused. `apply_sets` takes
+                // it off later.
+                if own.contains(&Some(net))
+                    || self.address.installed().contains(&net)
+                    || !crate::is_tailscale_ip(net.addr())
+                    || services.contains(&net.addr())
+                {
+                    continue;
+                }
+                match ops.addr_del(if_name, &net) {
+                    Ok(()) => tracing::info!(%net, "took a stale address off the TUN"),
+                    Err(error) => failed.push(format!("{net} of an earlier node stays: {error}")),
+                }
+            }
+            self.swept = failed.is_empty();
+            match self.swept {
+                true => Ok(()),
+                false => Err(HostNetError::Address(failed.join("; "))),
+            }
+        }
+
+        /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use, or
+        /// stays out of the tunnel for a reason that can pass. A failed apply can leave the exit routes
+        /// from before in use.
         fn name_ipv6_around_exit(
             &self,
             result: Result<(), HostNetError>,
@@ -821,25 +969,35 @@ mod imp {
             v6_usable: bool,
         ) -> Result<(), HostNetError> {
             // Another program can have deleted the others.
-            let installed = &self.installed_routes.verified();
+            let verified = &self.installed_routes.verified();
             let failed = result.as_ref().is_err_and(|e| !e.routes_in_place());
             let reason = match self.ipv6_around_exit(routes, v6_usable) {
-                Some(reason)
-                    if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(installed) =>
+                Some((reason, retry))
+                    if !failed || !routes.new_exit_node && crate::has_v4_exit_routes(verified) =>
                 {
-                    Some(reason)
+                    Some((reason.to_owned(), retry))
                 }
-                _ if failed => crate::family_without_exit_routes(installed, routes, v6_usable)
-                    .map(|(reason, _)| (reason, true)),
+                _ if failed => {
+                    let installed = self.installed_routes.installed();
+                    crate::exit_routes_in_doubt(installed, verified, routes, v6_usable)
+                        .map(|reason| (reason, true))
+                }
+                // Without an exit node: nothing goes around it, but peers are out of reach over IPv6.
+                _ if !routes.routed_v6.is_empty()
+                    && v6_usable
+                    && !self.v6_routed(v6_usable)
+                    && self.policy_routing_v6 != Some(false) =>
+                {
+                    let reason = "the IPv6 policy rules are not installed, so IPv6 traffic does not go \
+                                  into the tunnel";
+                    Some((reason.to_owned(), true))
+                }
                 _ => None,
             };
             match reason {
-                Some((reason, retry)) => Err(HostNetError::partial_family(
-                    result,
-                    reason.to_owned(),
-                    retry,
-                    false,
-                )),
+                Some((reason, retry)) => {
+                    Err(HostNetError::partial_family(result, reason, retry, false))
+                }
                 None => result,
             }
         }
@@ -918,6 +1076,9 @@ mod imp {
                     routes.if_name
                 )));
             }
+            // Before all that can fail.
+            self.own_v4
+                .get_or_insert_with(|| (routes.if_name.clone(), routes.self_v4.into()));
             for tracked in [&self.installed_routes, &self.throw_routes] {
                 if !tracked.is_empty() && tracked.if_name() != routes.if_name {
                     return Err(HostNetError::Route(format!(
@@ -927,16 +1088,19 @@ mod imp {
                     )));
                 }
             }
-            let policy_routing = *self.policy_routing.get_or_insert_with(|| {
-                let available = ops.policy_routing(Family::V4);
-                if !available {
-                    tracing::warn!(
-                        "kernel has no policy routing; TUN routes go in the main table \
-                         and underlay sockets are not kept out of the tunnel"
-                    );
+            let policy_routing = match self.policy_routing {
+                Some(available) => available,
+                None => {
+                    let available = ops.policy_routing(Family::V4)?;
+                    if !available {
+                        tracing::warn!(
+                            "kernel has no policy routing; TUN routes go in the main table \
+                             and underlay sockets are not kept out of the tunnel"
+                        );
+                    }
+                    *self.policy_routing.insert(available)
                 }
-                available
-            });
+            };
 
             if policy_routing && !self.rules_complete() {
                 if !self.any_rule_installed() {
@@ -1026,6 +1190,8 @@ mod imp {
                 for family in self.families.clone() {
                     for (idx, argv) in policy_rules_add_argvs(family).iter().enumerate() {
                         if let Err(e) = ops.rule_add(argv) {
+                            // The kernel can have it all the same, so it goes too.
+                            self.rules_installed[family.index()][idx] = e.is_timeout();
                             self.delete_rules(ops);
                             return Err(e);
                         }
@@ -1120,7 +1286,7 @@ mod imp {
                     |_, net| ops.throw_del(net),
                 ) {
                     Err(HostNetError::RouteCleanup(e)) => {
-                        tracing::warn!(error = %e, "failed to delete throw routes");
+                        tracing::warn!(error = %e, "failed to update throw routes, will retry");
                     }
                     result => result?,
                 }
@@ -1138,9 +1304,12 @@ mod imp {
             };
             // Old throws a TUN route replaced in table 52 during this apply (`route replace`).
             let replaced_throws = std::cell::RefCell::new(Vec::new());
+            // Those among them that can still be there: the call for the TUN route did not end in time.
+            let mut late_replaced = Vec::new();
             // Throws (fallback or displaced committed) restored atomically during rollback of a
             // newly added TUN route.
             let mut restored_throws = Vec::new();
+            let throws_in_doubt = &mut self.throws_in_doubt;
             let fallback_throws = &self.fallback_throws;
             let applied_throws = &self.applied_throws;
             let result = self.installed_routes.apply(
@@ -1151,8 +1320,14 @@ mod imp {
                         ops.route_add_new(iface, net, table)
                     } else {
                         let res = ops.route_add(iface, net, table);
-                        if policy_routing && res.is_ok() && installed_throws.contains(net) {
+                        let maybe_in = res
+                            .as_ref()
+                            .map_or_else(HostNetError::is_timeout, |()| true);
+                        if policy_routing && maybe_in && installed_throws.contains(net) {
                             replaced_throws.borrow_mut().push(*net);
+                            if res.is_err() {
+                                late_replaced.push(*net);
+                            }
                         }
                         res
                     }
@@ -1170,8 +1345,13 @@ mod imp {
                                 && replaced_throws.borrow().contains(net)))
                     {
                         let res = ops.throw_add(net);
-                        if res.is_ok() {
-                            restored_throws.push(*net);
+                        match &res {
+                            Ok(()) => restored_throws.push(*net),
+                            // A timeout also makes `apply_sets` add the TUN route again if it stays.
+                            Err(e) if e.is_timeout() && !throws_in_doubt.contains(net) => {
+                                throws_in_doubt.push(*net);
+                            }
+                            Err(_) => {}
                         }
                         res
                     } else {
@@ -1184,6 +1364,11 @@ mod imp {
                 self.throw_routes.record(&routes.if_name, *net);
             }
             replaced_throws.retain(|net| !restored_throws.contains(net));
+            for net in late_replaced {
+                if !restored_throws.contains(&net) && !self.throws_in_doubt.contains(&net) {
+                    self.throws_in_doubt.push(net);
+                }
+            }
             // A cleanup failure leaves the new routes in, as a success does.
             let routes_in = matches!(result, Ok(()) | Err(HostNetError::RouteCleanup(_)));
             match result {
@@ -1196,7 +1381,8 @@ mod imp {
                     // Any remaining tracked throw that is also a tracked TUN route is a new
                     // throw that overwrote it in table 52; teardown deletes the throw, so stop
                     // tracking the TUN route.
-                    self.installed_routes.forget(self.throw_routes.installed());
+                    let throws = self.throw_routes.installed().to_vec();
+                    self.forget_replaced_routes(&throws);
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
                     self.applied_throws.clear();
                     self.pending_throw_restores.clear();
@@ -1216,12 +1402,7 @@ mod imp {
                             // tracking the overwritten TUN route so a later switch back to TUN
                             // re-adds it instead of deleting the throw and leaving table 52
                             // empty for that prefix.
-                            let replaced_routes: Vec<IpNet> = local
-                                .iter()
-                                .filter(|net| self.throw_routes.installed().contains(net))
-                                .copied()
-                                .collect();
-                            self.installed_routes.forget(&replaced_routes);
+                            self.forget_replaced_routes(&local);
                             // Drop a fallback entry only once its TUN route is confirmed installed
                             // or the committed configuration no longer routes that prefix into the
                             // TUN. Every remaining fallback prefix keeps its throw in table 52.
@@ -1246,6 +1427,8 @@ mod imp {
                             // whose rollback kept a fallback throw.
                             let mut restored = Vec::new();
                             let mut remaining_fallbacks = Vec::new();
+                            // Either route can be there. The next apply puts the wanted one over it.
+                            let mut late = Vec::new();
                             for net in std::mem::take(&mut self.fallback_throws) {
                                 if self.installed_routes.installed().contains(&net) {
                                     continue;
@@ -1258,6 +1441,10 @@ mod imp {
                                     Ok(()) => {
                                         self.installed_routes.record(&routes.if_name, net);
                                         restored.push(net);
+                                    }
+                                    Err(e) if e.is_timeout() => {
+                                        self.installed_routes.record(&routes.if_name, net);
+                                        late.push(net);
                                     }
                                     Err(e) => {
                                         tracing::warn!(%net, error = %e, "failed to restore TUN route");
@@ -1280,11 +1467,12 @@ mod imp {
                                     continue;
                                 }
                                 if self.pending_throw_restores.contains(&net) {
-                                    self.installed_routes.forget(&[net]);
+                                    self.forget_replaced_routes(&[net]);
                                     continue;
                                 }
                                 match ops.route_add(&routes.if_name, &net, table) {
                                     Ok(()) => restored.push(net),
+                                    Err(e) if e.is_timeout() => late.push(net),
                                     Err(e) => {
                                         tracing::warn!(%net, error = %e, "failed to restore TUN route");
                                         self.installed_routes.forget(&[net]);
@@ -1295,6 +1483,13 @@ mod imp {
                                 }
                             }
                             self.throw_routes.forget(&restored);
+                            self.throw_routes.forget(&late);
+                            for net in late {
+                                self.installed_routes.doubt(net);
+                                if !self.throws_in_doubt.contains(&net) {
+                                    self.throws_in_doubt.push(net);
+                                }
+                            }
                             // Keep throws from the last applied configuration (including pending
                             // rollback restores that belong to it) and active fallback throws,
                             // while never overwriting a TUN route that survived rollback, and
@@ -1310,7 +1505,7 @@ mod imp {
                         };
                         // Only fails on an interface name already accepted above, or on a failed
                         // throw delete (`RouteCleanup`).
-                        let throw_result = self.throw_routes.apply_sets(
+                        let mut throw_result = self.throw_routes.apply_sets(
                             &routes.if_name,
                             &[],
                             &keep,
@@ -1318,6 +1513,7 @@ mod imp {
                             |_, net| ops.throw_del(net),
                         );
                         if routes_in {
+                            throw_result = throw_result.and(self.settle_throws_in_doubt(ops));
                             self.pending_throw_restores.retain(|net| {
                                 local.contains(net) && !self.throw_routes.installed().contains(net)
                             });
@@ -1391,15 +1587,24 @@ mod imp {
 
         /// Whether the kernel has IPv6 policy routing (`ip -6 rule` works), probed once.
         fn v6_policy_routing(&mut self, ops: &impl IpOps) -> bool {
-            *self.policy_routing_v6.get_or_insert_with(|| {
-                let available = ops.policy_routing(Family::V6);
-                if !available {
-                    tracing::warn!(
-                        "kernel has no IPv6 policy routing; IPv6 routes are not installed on the TUN"
-                    );
+            if let Some(available) = self.policy_routing_v6 {
+                return available;
+            }
+            match ops.policy_routing(Family::V6) {
+                Ok(available) => {
+                    if !available {
+                        tracing::warn!(
+                            "kernel has no IPv6 policy routing; IPv6 routes are not installed on \
+                             the TUN"
+                        );
+                    }
+                    *self.policy_routing_v6.insert(available)
                 }
-                available
-            })
+                Err(error) => {
+                    self.v6_rules_failed(&error);
+                    false
+                }
+            }
         }
 
         /// Add the IPv6 rules next to IPv4 rules that are already in, once IPv6 is usable on
@@ -1407,41 +1612,109 @@ mod imp {
         /// router_linux.go:1502-1507), but installs rules only in `Up`. Without this, IPv6
         /// routes would stay out of the TUN until a restart.
         ///
-        /// On failure the IPv4 rules stay, IPv6 routes stay out, and the next apply retries.
+        /// On failure the IPv4 rules stay, IPv6 routes stay out, and [`Self::name_ipv6_around_exit`] has
+        /// the apply tried again.
         fn add_v6_rules(&mut self, ops: &impl IpOps) {
             if !self.v6_policy_routing(ops) {
                 return;
             }
             let stale = match ops.inspect(Family::V6) {
                 Ok(stale) => stale,
-                Err(e) => {
-                    tracing::warn!(error = %e, "IPv6 routes are not installed on the TUN");
-                    return;
-                }
+                Err(e) => return self.v6_rules_failed(&e),
             };
             for net in &stale {
                 if let Err(e) = ops.throw_del(net) {
-                    tracing::warn!(%net, error = %e, "failed to delete stale throw route");
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
             }
             let v6 = Family::V6.index();
             for (idx, argv) in policy_rules_del_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_del(argv) {
-                    tracing::warn!(error = %e, "failed to replace IPv6 policy rules");
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
                 self.rules_installed[v6][idx] = false;
             }
             for (idx, argv) in policy_rules_add_argvs(Family::V6).iter().enumerate() {
                 if let Err(e) = ops.rule_add(argv) {
-                    tracing::warn!(error = %e, "failed to add IPv6 policy rules");
+                    self.rules_installed[v6][idx] = e.is_timeout();
                     self.delete_family_rules(Family::V6, ops);
-                    return;
+                    return self.v6_rules_failed(&e);
                 }
                 self.rules_installed[v6][idx] = true;
             }
             self.families.push(Family::V6);
+            self.v6_rules_failure = None;
+        }
+
+        /// Log why the IPv6 rules are not in. The apply is tried again until they are, so the same
+        /// reason is logged only once.
+        fn v6_rules_failed(&mut self, error: &HostNetError) {
+            if error.is_new(&mut self.v6_rules_failure) {
+                tracing::warn!(%error, "IPv6 routes are not installed on the TUN yet");
+            }
+        }
+
+        /// Stop tracking the TUN routes among `nets` that a tracked `throw` route replaced in table 52.
+        ///
+        /// If the call for the `throw` route did not end in time, either of the two can be there. Then the
+        /// TUN route stays tracked and the `throw` route is in doubt: the next apply puts the one that it
+        /// wants over it, and a stop takes out both.
+        fn forget_replaced_routes(&mut self, nets: &[IpNet]) {
+            let verified = self.throw_routes.verified();
+            for net in nets {
+                if !self.throw_routes.installed().contains(net)
+                    || !self.installed_routes.installed().contains(net)
+                {
+                    continue;
+                }
+                if verified.contains(net) {
+                    self.installed_routes.forget(&[*net]);
+                    continue;
+                }
+                self.throw_routes.forget(&[*net]);
+                self.installed_routes.doubt(*net);
+                if !self.throws_in_doubt.contains(net) {
+                    self.throws_in_doubt.push(*net);
+                }
+            }
+        }
+
+        /// Forget the `throw` routes in doubt whose prefix has its route again, and take out the others.
+        ///
+        /// This comes after the routes went in. `ip route replace` puts the TUN route over the `throw`
+        /// in one step, for IPv4 and IPv6, and also works if the `throw` is not there. Taking it out
+        /// first would leave the prefix without a route for a moment, and its traffic could then leave
+        /// the host directly or go to an exit node.
+        ///
+        /// # Errors
+        ///
+        /// If one cannot go, or can still be there instead of its TUN route. It could keep its prefix out of
+        /// the tunnel, so the caller tries again.
+        fn settle_throws_in_doubt(&mut self, ops: &impl IpOps) -> Result<(), HostNetError> {
+            let mut result = Ok(());
+            let throws = self.throw_routes.installed();
+            let tun = self.installed_routes.installed();
+            let verified = self.installed_routes.verified();
+            self.throws_in_doubt.retain(|net| {
+                if throws.contains(net) || verified.contains(net) {
+                    return false;
+                }
+                if tun.contains(net) {
+                    result = Err(HostNetError::RouteCleanup(format!(
+                        "it is not known whether {net} has its throw route or its TUN route"
+                    )));
+                    return true;
+                }
+                let error = ops.throw_del(net).err();
+                let stays = error.is_some();
+                if let Some(e) = error {
+                    result = Err(HostNetError::RouteCleanup(format!(
+                        "could not delete the throw route {net}: {e}"
+                    )));
+                }
+                stays
+            });
+            result
         }
 
         /// Withdraw table 52 first, then the bypass rules in reverse order.
@@ -1458,7 +1731,12 @@ mod imp {
                 }
                 match ops.rule_del(argv) {
                     Ok(()) => self.rules_installed[family.index()][idx] = false,
-                    Err(e) => tracing::warn!(error = %e, "failed to delete ip policy rule"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to delete ip policy rule");
+                        // It can be gone all the same, or was never in. A later stop tries again,
+                        // and an apply must not count on it.
+                        self.recheck_rules = true;
+                    }
                 }
             }
         }
@@ -1471,16 +1749,77 @@ mod imp {
             self.installed_routes
                 .teardown(|iface, net| ops.route_del(iface, net, table));
             self.throw_routes.teardown(|_, net| ops.throw_del(net));
+            if let Err(error) = self.settle_throws_in_doubt(ops) {
+                tracing::warn!(%error, "a throw route may still be there");
+            }
             self.address.teardown(|iface, net| ops.addr_del(iface, net));
+            if let Some((iface, net)) = &self.own_v4 {
+                match ops.addr_del(iface, net) {
+                    Ok(()) => self.own_v4 = None,
+                    Err(error) => {
+                        tracing::warn!(%error, %net, "the node's address stays on the TUN");
+                    }
+                }
+            }
             self.applied_throws.clear();
             self.pending_throw_restores.clear();
             self.fallback_throws.clear();
             if self.installed_routes.is_empty()
                 && self.throw_routes.is_empty()
+                && self.throws_in_doubt.is_empty()
                 && !self.any_rule_installed()
             {
                 self.policy_lease = None;
             }
+        }
+
+        /// Take everything off the host. Best effort.
+        pub(super) fn teardown_with(
+            &mut self,
+            ops: &impl IpOps,
+            resolvectl: impl FnMut(&[String]) -> Result<(), HostNetError>,
+        ) {
+            // Keep the namespace claimed until all of ours is out. A new router could put its own rules
+            // under the same names in between, or its DNS settings on an interface of the same name.
+            // This one goes at the end of the function.
+            #[cfg(target_os = "linux")]
+            let lease = self.policy_lease.clone();
+            process::change(process::REST_LIMIT, || {
+                self.teardown_routes_with(ops);
+                #[cfg(target_os = "linux")]
+                {
+                    self.firewall.restore(&Default::default());
+                    if !self.firewall.is_empty() {
+                        self.policy_lease = lease.clone();
+                    }
+                }
+            });
+            if let Err(e) = self.clear_dns(resolvectl) {
+                tracing::debug!(error = %e, "ignoring resolvectl revert failure");
+            }
+        }
+
+        /// What a stop could not take off the host.
+        pub(super) fn left_behind(&self) -> Vec<&'static str> {
+            #[cfg(target_os = "linux")]
+            let (firewall, late) = (!self.firewall.is_empty(), self.firewall.late().is_some());
+            #[cfg(not(target_os = "linux"))]
+            let (firewall, late) = (false, false);
+            let routes = !self.installed_routes.is_empty()
+                || !self.throw_routes.is_empty()
+                || !self.throws_in_doubt.is_empty();
+            let addresses = !self.address.is_empty() || self.own_v4.is_some();
+            [
+                (self.any_rule_installed(), "policy rules"),
+                (routes, "routes"),
+                (addresses, "addresses"),
+                (firewall, "firewall rules"),
+                (late, "perhaps firewall rules of an earlier process"),
+                (self.dns_if.is_some(), "DNS settings"),
+            ]
+            .into_iter()
+            .filter_map(|(left, name)| left.then_some(name))
+            .collect()
         }
 
         /// An IPv6 nameserver needs the node's IPv6 address on the TUN.
@@ -1539,7 +1878,16 @@ mod imp {
                 Err(HostNetError::Dns(msg)) if is_unknown_verb(&msg) => {
                     tracing::debug!("resolvectl has no default-route verb; skipping");
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // It can have worked all the same.
+                    if e.is_timeout() {
+                        self.dns_if = Some(iface.clone());
+                        if let Err(e) = self.clear_dns(run) {
+                            tracing::warn!(error = %e, "failed to roll back link DNS");
+                        }
+                    }
+                    return Err(e);
+                }
             }
             self.dns_if = Some(iface.clone());
             let mut domain_argv = resolvectl_domain_argv(iface, &dns.search_domains, &domains);
@@ -1583,41 +1931,41 @@ mod imp {
         }
     }
 
-    /// Run `ip` with `argv`, returning `Err(Route)` on non-zero exit.
-    fn run_ip(argv: &[String]) -> Result<(), HostNetError> {
-        let status = Command::new(IP_BIN).args(argv).status()?;
-        if status.success() {
-            Ok(())
+    /// Run `ip` with `argv` and read its messages in English.
+    fn ip<A: AsRef<OsStr>>(argv: impl IntoIterator<Item = A>) -> Result<Output, HostNetError> {
+        let mut command = Command::new(IP_BIN);
+        command.env("LC_ALL", "C").args(argv);
+        Ok(process::output(&mut command, "", process::LIMIT)?)
+    }
+
+    fn ip_failure(argv: &[String], output: &Output) -> String {
+        format!(
+            "{IP_BIN} {} exited with {}: {}",
+            argv.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    /// Run `ip` with `argv`, returning what it printed, or `Err(Route)` on non-zero exit.
+    fn run_ip(argv: &[String]) -> Result<Vec<u8>, HostNetError> {
+        let output = ip(argv)?;
+        if output.status.success() {
+            Ok(output.stdout)
         } else {
-            Err(HostNetError::Route(format!(
-                "{IP_BIN} {} exited with {status}",
-                argv.join(" ")
-            )))
+            Err(HostNetError::Route(ip_failure(argv, &output)))
         }
     }
 
     /// Delete a route with `argv`, accepting a failure only once `show` proves it is gone.
     fn delete_ip_route(argv: Vec<String>) -> Result<(), HostNetError> {
-        delete_route(argv, run_ip, |argv| {
-            let output = Command::new(IP_BIN).args(argv).output()?;
-            if !output.status.success() {
-                return Err(HostNetError::Route(format!(
-                    "{IP_BIN} {} exited with {}",
-                    argv.join(" "),
-                    output.status
-                )));
-            }
-            Ok(output.stdout)
-        })
+        delete_route(argv, |argv| run_ip(argv).map(drop), run_ip)
     }
 
     /// Take an address off with `argv`. One that is already gone, alone or with its interface, is
     /// what was asked for.
     fn run_ip_addr_del(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         if output.status.success()
             || stderr.contains("Cannot assign requested address")
@@ -1625,19 +1973,21 @@ mod imp {
         {
             return Ok(());
         }
-        Err(HostNetError::Address(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            stderr.trim()
-        )))
+        Err(HostNetError::Address(ip_failure(argv, &output)))
     }
 
-    fn run_resolvectl(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(RESOLVECTL_BIN).args(argv).output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
+    /// Runs `resolvectl` for one change of the DNS settings, with one time limit for all calls.
+    fn resolvectl() -> impl FnMut(&[String]) -> Result<(), HostNetError> {
+        let end = Instant::now() + process::DNS_LIMIT;
+        move |argv| {
+            let mut limit = end.saturating_duration_since(Instant::now());
+            if argv.first().is_some_and(|verb| verb == "revert") {
+                limit = limit.max(process::UNDO_LIMIT);
+            }
+            let output = process::output(Command::new(RESOLVECTL_BIN).args(argv), "", limit)?;
+            if output.status.success() {
+                return Ok(());
+            }
             Err(HostNetError::Dns(format!(
                 "{RESOLVECTL_BIN} {} exited with {}: {}",
                 argv.join(" "),
@@ -1672,16 +2022,8 @@ mod imp {
 
     /// Dump table 52 for `family` and decide with [`check_policy_table`].
     fn inspect_policy_table(family: Family) -> Result<Vec<IpNet>, HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args([
-                family.flag(),
-                "route",
-                "show",
-                "table",
-                TAILSCALE_ROUTE_TABLE,
-            ])
-            .output()?;
+        let show = ["route", "show", "table", TAILSCALE_ROUTE_TABLE];
+        let output = ip([family.flag()].iter().chain(&show))?;
         check_policy_table(
             family,
             output.status.success(),
@@ -1749,10 +2091,7 @@ mod imp {
     /// Run `ip rule add`, ignoring a duplicate rule (`File exists`, Go
     /// `wgengine/router/osrouter/router_linux.go:1688`).
     fn run_ip_rule_add(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         if output.status.success() {
             return Ok(());
         }
@@ -1760,12 +2099,7 @@ mod imp {
         if stderr.contains("File exists") {
             return Ok(());
         }
-        Err(HostNetError::Route(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            stderr.trim()
-        )))
+        Err(HostNetError::Route(ip_failure(argv, &output)))
     }
 
     /// Whether a failed `ip rule del` means the rule is already gone.
@@ -1780,10 +2114,7 @@ mod imp {
 
     /// Run `ip rule del`, accepting a rule that is already gone ([`rule_already_gone`]).
     fn run_ip_rule_del(argv: &[String]) -> Result<(), HostNetError> {
-        let output = Command::new(IP_BIN)
-            .env("LC_ALL", "C")
-            .args(argv)
-            .output()?;
+        let output = ip(argv)?;
         if output.status.success()
             || rule_already_gone(
                 output.status.code(),
@@ -1792,23 +2123,18 @@ mod imp {
         {
             return Ok(());
         }
-        Err(HostNetError::Route(format!(
-            "{IP_BIN} {} exited with {}: {}",
-            argv.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+        Err(HostNetError::Route(ip_failure(argv, &output)))
     }
 
     /// [`IpOps`] backed by the `ip(8)` binary.
     struct SystemIp;
 
     impl IpOps for SystemIp {
-        fn policy_routing(&self, family: Family) -> bool {
-            Command::new(IP_BIN)
-                .args([family.flag(), "rule"])
-                .output()
-                .is_ok_and(|o| o.status.success())
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+            match ip([family.flag(), "rule"]) {
+                Err(HostNetError::Io(e)) if e.kind() == ErrorKind::TimedOut => Err(e.into()),
+                output => Ok(output.is_ok_and(|o| o.status.success())),
+            }
         }
 
         fn claim(&self, families: &[Family]) -> Result<(PolicyLease, Vec<IpNet>), HostNetError> {
@@ -1820,7 +2146,7 @@ mod imp {
         }
 
         fn route_add(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
-            run_ip(&route_replace_argv(if_name, net, table))
+            run_ip(&route_replace_argv(if_name, net, table)).map(drop)
         }
 
         fn route_add_new(
@@ -1829,7 +2155,7 @@ mod imp {
             net: &IpNet,
             table: &str,
         ) -> Result<(), HostNetError> {
-            run_ip(&route_add_argv(if_name, net, table))
+            run_ip(&route_add_argv(if_name, net, table)).map(drop)
         }
 
         fn route_del(&self, if_name: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
@@ -1837,7 +2163,7 @@ mod imp {
         }
 
         fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
-            run_ip(&throw_replace_argv(net))
+            run_ip(&throw_replace_argv(net)).map(drop)
         }
 
         fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
@@ -1853,12 +2179,33 @@ mod imp {
         }
 
         fn addr_add(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
-            run_ip(&addr_replace_argv(if_name, net))
+            run_ip(&addr_replace_argv(if_name, net)).map(drop)
         }
 
         fn addr_del(&self, if_name: &str, net: &IpNet) -> Result<(), HostNetError> {
             run_ip_addr_del(&addr_del_argv(if_name, net))
         }
+
+        fn addrs(&self, if_name: &str) -> Result<Vec<IpNet>, HostNetError> {
+            let output = ip(["-oneline", "addr", "show", "dev", if_name])?;
+            if !output.status.success() {
+                return Err(HostNetError::Address(
+                    String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                ));
+            }
+            Ok(parse_addrs(&String::from_utf8_lossy(&output.stdout)))
+        }
+    }
+
+    /// The addresses in what `ip -oneline addr show` prints: one on each line, as `inet <cidr>` or
+    /// `inet6 <cidr>`.
+    pub(super) fn parse_addrs(listing: &str) -> Vec<IpNet> {
+        let addr = |line: &str| {
+            let mut words = line.split_whitespace();
+            words.find(|w| matches!(*w, "inet" | "inet6"))?;
+            words.next()?.parse().ok()
+        };
+        listing.lines().filter_map(addr).collect()
     }
 
     #[cfg(target_os = "linux")]
@@ -1878,9 +2225,16 @@ mod imp {
             }
             let previous = self.firewall.clone();
             let firewall = match self.claim_firewall_with(routes, ops) {
-                Ok(true) => {
-                    apply(&mut self.firewall).inspect_err(|_| self.firewall.restore(&previous))
-                }
+                Ok(true) => apply(&mut self.firewall).inspect_err(|_| {
+                    // Without a configuration to go back to, the tables that took their rules keep
+                    // them, as in Go, which goes on after an error (router_linux.go:457-471). They
+                    // replaced the rules of a crashed node, and the routes go in all the same: it
+                    // must not be possible to spoof tailnet addresses until the next try.
+                    // Without any rules, the next try looks for a tool that works.
+                    if !previous.is_empty() || self.firewall.is_empty() {
+                        self.firewall.restore(&previous);
+                    }
+                }),
                 Ok(false) => return self.apply_routes_with(routes, v6, ops),
                 Err(e) => Err(e),
             };
@@ -1894,8 +2248,16 @@ mod imp {
             let Err(error) = firewall else {
                 if result.as_ref().is_err_and(|e| !e.routes_in_place()) {
                     self.firewall.restore(&previous);
+                    return result;
                 }
-                return result;
+                let Some(late) = self.firewall.late() else {
+                    return result;
+                };
+                // The new rules and routes stay. An error makes the caller try the rest again, also
+                // where the error of the routes would not.
+                let routes = result.err().map(|e| format!("\n{e}"));
+                let routes = routes.unwrap_or_default();
+                return Err(HostNetError::Firewall(format!("{late}{routes}")));
             };
             // Netfilter commands use Route for command errors. Report the failing program
             // without implying that the routes themselves failed.
@@ -1909,6 +2271,7 @@ mod imp {
                     Err(HostNetError::Firewall(format!("{message}\n{e}")))
                 }
                 Err(e) => {
+                    self.firewall.restore(&previous);
                     let routes = match e {
                         HostNetError::Route(routes) => routes,
                         e => e.to_string(),
@@ -1925,13 +2288,15 @@ mod imp {
             let v6 = super::interface_v6_usable(&routes.if_name);
             self.forget_dropped_address(v6);
             #[cfg(target_os = "linux")]
-            return self.apply_with_firewall(routes, v6, &SystemIp, |fw| fw.apply(routes, v6));
+            return process::change(process::REST_LIMIT, || {
+                self.apply_with_firewall(routes, v6, &SystemIp, |fw| fw.apply(routes, v6))
+            });
             #[cfg(not(target_os = "linux"))]
             self.apply_routes_with(routes, v6, &SystemIp)
         }
 
         fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
-            self.apply_dns_with(dns, run_resolvectl)
+            self.apply_dns_with(dns, resolvectl())
         }
 
         fn reachable_dns(&self, dns: &HostDns) -> HostDns {
@@ -1953,21 +2318,16 @@ mod imp {
         }
 
         fn teardown(&mut self) {
-            // Keep the namespace claimed until our rules are out, so that a new router cannot
-            // put its own under the same names in between.
-            #[cfg(target_os = "linux")]
-            let lease = self.policy_lease.clone();
-            self.teardown_routes_with(&SystemIp);
-            #[cfg(target_os = "linux")]
-            {
-                self.firewall.restore(&Default::default());
-                if !self.firewall.is_empty() {
-                    self.policy_lease = lease;
-                }
-            }
-
-            if let Err(e) = self.clear_dns(run_resolvectl) {
-                tracing::debug!(error = %e, "ignoring resolvectl revert failure");
+            // The time limit starts with the call, after all the rest.
+            self.teardown_with(&SystemIp, |argv| resolvectl()(argv));
+            // Nobody tries again after this.
+            let left = self.left_behind();
+            if !left.is_empty() {
+                tracing::error!(
+                    left = left.join(", "),
+                    "the node stopped, but this stays on the host; what belongs to the TUN interface \
+                     goes with it, and the next start of the node replaces the rest"
+                );
             }
         }
     }
@@ -2372,6 +2732,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, ["revert tun0"]);
+    }
+
+    /// The first step can have worked although its program did not end in time.
+    #[test]
+    fn a_first_dns_step_that_ends_too_late_is_reverted() {
+        let mut host = LinuxHostNet::new();
+        let mut calls = Vec::new();
+        let result = host.apply_dns_with(&scoped_dns(), |args| {
+            calls.push(args.join(" "));
+            Err(late())
+        });
+        assert!(result.unwrap_err().is_timeout());
+        assert_eq!(calls, ["default-route tun0 false", "revert tun0"]);
+        calls.clear();
+        host.apply_dns_with(&HostDns::default(), |args| {
+            calls.push(args.join(" "));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, ["revert tun0"], "the first revert failed too");
     }
 
     fn routes(routed: Vec<ipnet::Ipv4Net>) -> HostRoutes {
@@ -2797,6 +3177,11 @@ mod tests {
         );
     }
 
+    /// The error of a program that did not end in time.
+    fn late() -> HostNetError {
+        std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+    }
+
     /// Records every host call of a fake `LinuxHostNet` run.
     #[derive(Default)]
     struct FakeIp {
@@ -2806,10 +3191,24 @@ mod tests {
         policy_v6: bool,
         /// Whether IPv6 is enabled on the TUN.
         v6_usable: bool,
+        probe_hangs: std::cell::Cell<bool>,
         fail_claim: bool,
         fail_rule_pref: Option<&'static str>,
         fail_rule_del_pref: Option<&'static str>,
+        /// The kernel adds this rule, but the program does not end in time.
+        late_rule_pref: Option<&'static str>,
         fail_route: Option<&'static str>,
+        /// The kernel adds this route, but the program does not end in time.
+        late_route: std::cell::Cell<Option<&'static str>>,
+        /// The program does not end in time, and the kernel does not add this route.
+        lost_route: std::cell::Cell<Option<&'static str>>,
+        /// Like `late_route`, for a delete, a `throw` route, and the list of the addresses.
+        late_route_del: std::cell::Cell<Option<&'static str>>,
+        late_throw: std::cell::Cell<Option<&'static str>>,
+        late_addrs: std::cell::Cell<bool>,
+        /// What the first claim gets instead of a lease that claims nothing.
+        #[cfg(target_os = "linux")]
+        lease: std::cell::RefCell<Option<imp::PolicyLease>>,
         fail_routes: std::cell::RefCell<Vec<&'static str>>,
         allow_route_once: std::cell::RefCell<Vec<&'static str>>,
         fail_route_del: std::cell::Cell<Option<&'static str>>,
@@ -2818,6 +3217,9 @@ mod tests {
         fail_addr_add: std::cell::Cell<bool>,
         fail_addr_del: std::cell::Cell<bool>,
         table_dump: &'static [u8],
+        /// What is on the interface.
+        addrs: &'static [&'static str],
+        fail_addrs: bool,
         /// Model of table 52: prefix -> `"unicast"` (a TUN route) or `"throw"`. Each successful
         /// add replaces the entry, as `ip route replace` does; a successful delete removes only
         /// a route of its own kind.
@@ -2898,8 +3300,11 @@ mod tests {
     }
 
     impl imp::IpOps for FakeIp {
-        fn policy_routing(&self, family: Family) -> bool {
-            match family {
+        fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+            if self.probe_hangs.get() {
+                return Err(late());
+            }
+            Ok(match family {
                 Family::V4 => {
                     self.log.borrow_mut().push("probe".into());
                     self.policy.get()
@@ -2908,7 +3313,7 @@ mod tests {
                     self.log.borrow_mut().push("probe -6".into());
                     self.policy_v6
                 }
-            }
+            })
         }
 
         fn claim(
@@ -2922,6 +3327,10 @@ mod tests {
             let mut stale = Vec::new();
             for &family in families {
                 stale.extend(imp::check_policy_table(family, true, self.table_dump, "")?);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(lease) = self.lease.take() {
+                return Ok((lease, stale));
             }
             Ok((imp::PolicyLease::fake(), stale))
         }
@@ -2959,7 +3368,13 @@ mod tests {
             if self.fail_route == Some(&*s) || self.fail_routes.borrow().iter().any(|&p| p == s) {
                 return Err(HostNetError::Route("no such device".into()));
             }
+            if self.lost_route.get() == Some(&*s) {
+                return Err(late());
+            }
             self.set52(table, net, Some("unicast"), "");
+            if self.late_route.get() == Some(&*s) {
+                return Err(late());
+            }
             Ok(())
         }
 
@@ -2971,6 +3386,9 @@ mod tests {
                 return Err(HostNetError::Route("operation not permitted".into()));
             }
             self.set52(table, net, None, "unicast");
+            if self.late_route_del.get() == Some(&*net.to_string()) {
+                return Err(late());
+            }
             Ok(())
         }
 
@@ -2980,6 +3398,9 @@ mod tests {
                 return Err(HostNetError::Route("invalid argument".into()));
             }
             self.set52("52", net, Some("throw"), "");
+            if self.late_throw.get() == Some(&*net.to_string()) {
+                return Err(late());
+            }
             Ok(())
         }
 
@@ -3002,6 +3423,16 @@ mod tests {
             Ok(())
         }
 
+        fn addrs(&self, _: &str) -> Result<Vec<IpNet>, HostNetError> {
+            if self.late_addrs.get() {
+                return Err(late());
+            }
+            if self.fail_addrs {
+                return Err(HostNetError::Address("no answer".into()));
+            }
+            Ok(self.addrs.iter().map(|a| a.parse().unwrap()).collect())
+        }
+
         fn addr_del(&self, iface: &str, net: &IpNet) -> Result<(), HostNetError> {
             self.log
                 .borrow_mut()
@@ -3019,6 +3450,12 @@ mod tests {
                 .is_some_and(|p| argv.iter().any(|a| a == p))
             {
                 return Err(HostNetError::Route("permission denied".into()));
+            }
+            if self
+                .late_rule_pref
+                .is_some_and(|p| argv.iter().any(|a| a == p))
+            {
+                return Err(late());
             }
             Ok(())
         }
@@ -3055,7 +3492,10 @@ mod tests {
         }
 
         fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.log.borrow_mut())
+            let mut log = std::mem::take(&mut *self.log.borrow_mut());
+            // Most tests have routes without an address of the node.
+            log.retain(|call| call != "addr-del tun0 0.0.0.0/0");
+            log
         }
     }
 
@@ -3218,6 +3658,60 @@ mod tests {
             );
             fake.teardown(&mut host);
             assert!(fake.kernel().is_empty());
+        }
+    }
+
+    /// The tool chosen for a first apply that put nothing in can be the wrong one: the next try looks
+    /// again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_tool_that_did_nothing_is_forgotten() {
+        let fake = FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        for _ in 0..2 {
+            host.apply_with_firewall(&desired, false, &fake, |firewall| {
+                assert!(firewall.chooses_for_test());
+                Err(HostNetError::Route("iptables failed".into()))
+            })
+            .unwrap_err();
+        }
+    }
+
+    /// Rules of an earlier process that a hanging program left keep the routes in, in every mode, but
+    /// the caller hears of them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_sweep_that_hangs_is_tried_again() {
+        use crate::NetfilterMode;
+
+        for mode in [
+            NetfilterMode::On,
+            NetfilterMode::NoDivert,
+            NetfilterMode::Off,
+        ] {
+            let fake = FakeIp {
+                policy: true.into(),
+                ..FakeIp::default()
+            };
+            let mut host = LinuxHostNet::new();
+            let mut desired = exit_routes();
+            desired.netfilter.mode = mode;
+            let mut apply = |hangs| {
+                host.apply_with_firewall(&desired, false, &fake, |firewall| {
+                    firewall.hangs_in_sweep_for_test(hangs);
+                    Ok(())
+                })
+            };
+            let error = apply(true).unwrap_err();
+            assert!(matches!(error, HostNetError::Firewall(_)), "{error}");
+            assert!(error.routes_in_place(), "{error}");
+            assert_eq!(fake.kernel_entry("0.0.0.0/1"), Some("unicast"));
+            apply(false).unwrap();
         }
     }
 
@@ -3493,9 +3987,11 @@ mod tests {
     /// named, whichever comes first.
     #[test]
     fn lost_exit_routes_are_named_for_each_ip_version() {
-        let v4 = "IPv4 traffic goes around the exit node";
-        let v6 = "IPv6 traffic goes around the exit node";
-        let both = "; also, traffic goes around the exit node";
+        let v4 =
+            "; also, the IPv4 routes of the exit node could not be checked, so IPv4 traffic may";
+        let v6 =
+            "; also, the IPv6 routes of the exit node could not be checked, so IPv6 traffic may";
+        let both = "; also, the routes of the exit node could not be checked, so traffic may";
         for (lost, named) in [
             (&["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"][..], both),
             (&["128.0.0.0/1", "8000::/1"], both),
@@ -3518,6 +4014,8 @@ mod tests {
                 for text in [v4, v6, both] {
                     assert_eq!(error.contains(text), text == named, "{lost:?}: {error}");
                 }
+                // The kernel may still have them.
+                assert!(!error.contains("goes around"), "{error}");
             }
             fake.fail_routes.borrow_mut().clear();
             fake.apply(&mut host, &exit_routes(), true).unwrap();
@@ -4119,6 +4617,717 @@ mod tests {
 
         fake.teardown(&mut host);
         assert_eq!(addr_calls(&fake), ["addr-del tun0 fd7a::2/128"]);
+    }
+
+    /// An interface that outlives the node loses the addresses of an earlier process, but not those of
+    /// the Services of this node, which the operator put there, nor those of the operator (Go v1.106.8
+    /// `TestSetRemovesOrphanedTailscaleAddrs`, `TestSetKeepsServiceAddrs`).
+    #[test]
+    fn stale_addresses_go_and_service_addresses_stay() {
+        let fake = FakeIp {
+            policy_v6: true,
+            addrs: &[
+                "100.64.0.1/32",
+                "100.99.1.1/32",
+                "100.64.0.99/32",
+                "192.0.2.1/24",
+                "fe80::1/64",
+                "fd7a:115c:a1e0::1/128",
+                "fd7a:115c:a1e0::9901/128",
+                "fd7a:115c:a1e0::99/128",
+            ],
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        let deleted = |fake: &FakeIp| -> Vec<String> {
+            let log = fake.take();
+            log.into_iter().filter(|c| c.contains("addr-del")).collect()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            ..v6_node("fd7a:115c:a1e0::1")
+        };
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert!(deleted(&fake).is_empty(), "the Services are not known");
+
+        routes.service_addrs = Some(vec![
+            "100.99.1.1".parse().unwrap(),
+            "fd7a:115c:a1e0::9901".parse().unwrap(),
+        ]);
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert_eq!(
+            deleted(&fake),
+            [
+                "addr-del tun0 100.64.0.99/32",
+                "addr-del tun0 fd7a:115c:a1e0::99/128"
+            ]
+        );
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert!(deleted(&fake).is_empty(), "once");
+
+        fake.teardown(&mut host);
+        assert_eq!(
+            deleted(&fake),
+            [
+                "addr-del tun0 fd7a:115c:a1e0::1/128",
+                "addr-del tun0 100.64.0.1/32"
+            ]
+        );
+    }
+
+    /// The address that the device came with goes, also if the node stopped before it looked for stale
+    /// ones or could not (Go v1.106.8 router_linux.go:391-421,482-487).
+    #[test]
+    fn the_nodes_ipv4_address_goes_whatever_happened_before() {
+        let good = || FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let withdrawn = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            ..routes(vec![])
+        };
+        let services = HostRoutes {
+            service_addrs: Some(vec![]),
+            ..withdrawn.clone()
+        };
+        let claimed = FakeIp {
+            fail_claim: true,
+            ..good()
+        };
+        let hangs = good();
+        hangs.probe_hangs.set(true);
+        let unlisted = FakeIp {
+            fail_addrs: true,
+            ..good()
+        };
+        for (fake, routes, works) in [
+            (good(), &withdrawn, true),
+            (claimed, &services, false),
+            (hangs, &services, false),
+            (unlisted, &services, true),
+        ] {
+            let mut host = LinuxHostNet::new();
+            assert_eq!(host.apply_routes_with(routes, false, &fake).is_ok(), works);
+            fake.take();
+            host.teardown_routes_with(&fake);
+            assert!(fake.take().contains(&"addr-del tun0 100.64.0.1/32".into()));
+            host.teardown_routes_with(&fake);
+            assert!(fake.take().is_empty(), "once");
+        }
+    }
+
+    /// The kernel can refuse the node's address while the same one with another prefix is there. That
+    /// one goes only once the node has its own.
+    #[test]
+    fn an_address_with_another_prefix_is_not_the_nodes() {
+        let fake = FakeIp {
+            policy: true.into(),
+            addrs: &["100.64.0.1/24"],
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        fake.fail_addr_add.set(true);
+        let error = host.apply_routes_with(&routes, false, &fake).unwrap_err();
+        assert!(matches!(error, HostNetError::Address(_)), "{error}");
+        assert_eq!(
+            fake.take().last().unwrap(),
+            "addr-add tun0 100.64.0.1/32",
+            "nothing is deleted"
+        );
+
+        fake.fail_addr_add.set(false);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert_eq!(
+            fake.take(),
+            ["addr-add tun0 100.64.0.1/32", "addr-del tun0 100.64.0.1/24"]
+        );
+    }
+
+    /// Go v1.106.8 router_linux.go:532-536 reports it too.
+    #[test]
+    fn a_stale_address_that_stays_is_reported_and_tried_again() {
+        let fake = FakeIp {
+            policy: true.into(),
+            addrs: &["100.64.0.1/32", "100.64.0.98/32", "100.64.0.99/32"],
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        let both = [
+            "addr-del tun0 100.64.0.98/32",
+            "addr-del tun0 100.64.0.99/32",
+        ];
+        fake.fail_addr_del.set(true);
+        let error = host.apply_routes_with(&routes, false, &fake).unwrap_err();
+        assert!(error.routes_in_place() && error.should_retry());
+        for ip in ["100.64.0.98/32", "100.64.0.99/32"] {
+            assert!(error.to_string().contains(ip), "{error}");
+        }
+        assert!(fake.take().ends_with(&both.map(String::from)));
+
+        fake.fail_addr_del.set(false);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert_eq!(fake.take(), both);
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert!(fake.take().is_empty());
+    }
+
+    /// The route of an `ip` that was killed can go in after all. Without an exit node behind it, it takes
+    /// the host off the network, so it must go, also if that does not work at once.
+    #[test]
+    fn a_route_that_goes_in_after_its_time_is_not_forgotten() {
+        for late in ["0.0.0.0/1", "128.0.0.0/1"] {
+            let fake = FakeIp::default();
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            let tailnet = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+            host.apply_routes_with(&tailnet, false, &fake).unwrap();
+            let kernel = fake.kernel();
+
+            let mut exit = tailnet.clone();
+            exit.routed.push("0.0.0.0/0".parse().unwrap());
+            exit.new_exit_node = true;
+            fake.late_route.set(Some(late));
+            host.apply_routes_with(&exit, false, &fake).unwrap_err();
+            assert_eq!(fake.kernel(), kernel, "gone at once");
+
+            // The delete does not work either.
+            fake.fail_route_del.set(Some(late));
+            host.apply_routes_with(&exit, false, &fake).unwrap_err();
+            assert_eq!(fake.kernel_entry(late), Some("unicast"));
+            assert!(!host.has_exit_routes_with(false));
+            let error = host.apply_routes_with(&tailnet, false, &fake).unwrap_err();
+            assert!(
+                error.should_retry() && error.to_string().contains(late),
+                "{error}"
+            );
+            fake.fail_route_del.set(None);
+            host.apply_routes_with(&tailnet, false, &fake).unwrap();
+            assert_eq!(fake.kernel(), kernel);
+
+            // If the exit node is still wanted, nobody takes the route for installed.
+            fake.fail_route_del.set(Some(late));
+            host.apply_routes_with(&exit, false, &fake).unwrap_err();
+            fake.late_route.set(None);
+            fake.take();
+            host.apply_routes_with(&exit, false, &fake).unwrap();
+            assert!(
+                fake.take()
+                    .contains(&format!("route-add tun0 {late} table 52"))
+            );
+            assert!(host.has_exit_routes_with(false));
+        }
+    }
+
+    /// A delete that did not end in time can have worked. A route that is wanted again goes in again.
+    #[test]
+    fn a_route_that_goes_out_after_its_time_goes_in_again() {
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        let one = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        let mut two = one.clone();
+        two.routed.push("10.8.0.0/16".parse().unwrap());
+        host.apply_routes_with(&two, false, &fake).unwrap();
+        fake.late_route_del.set(Some("10.8.0.0/16"));
+        host.apply_routes_with(&one, false, &fake).unwrap_err();
+        fake.late_route_del.set(None);
+        host.apply_routes_with(&two, false, &fake).unwrap();
+        assert_eq!(fake.kernel_entry("10.8.0.0/16"), Some("unicast"));
+        fake.check(&host);
+    }
+
+    /// A `throw` route that did not go in on time can be in. The next apply adds it again, and it goes
+    /// when nobody wants it any more.
+    #[test]
+    fn a_throw_that_goes_in_after_its_time_is_not_forgotten() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        for stop in [false, true] {
+            let fake = FakeIp::default();
+            fake.policy.set(true);
+            fake.late_throw.set(Some(lan));
+            let mut host = LinuxHostNet::new();
+            let error = host.apply_routes_with(&local, false, &fake).unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
+            fake.late_throw.set(None);
+            fake.take();
+            host.apply_routes_with(&local, false, &fake).unwrap();
+            assert_eq!(fake.take(), [format!("throw-add {lan}")]);
+            host.apply_routes_with(&local, false, &fake).unwrap();
+            assert!(fake.take().is_empty(), "it is known to be there");
+
+            let mut host = LinuxHostNet::new();
+            fake.late_throw.set(Some(lan));
+            host.apply_routes_with(&local, false, &fake).unwrap_err();
+            fake.late_throw.set(None);
+            match stop {
+                true => host.teardown_routes_with(&fake),
+                false => host
+                    .apply_routes_with(&exit_routes(), false, &fake)
+                    .unwrap(),
+            }
+            assert_eq!(fake.kernel_entry(lan), None, "stop: {stop}");
+        }
+    }
+
+    /// The rollback of a failed update puts a `throw` route back, and `ip` does not end in time. Then
+    /// nobody knows which of the two routes is there.
+    #[test]
+    fn a_rollback_that_ends_too_late_is_not_trusted() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut tun = exit_routes();
+        tun.routed.push(lan.parse().unwrap());
+        for (next, want) in [
+            (Some(&tun), Some("unicast")),
+            (Some(&local), Some("throw")),
+            (Some(&exit_routes()), None),
+            (None, None),
+        ] {
+            let mut fake = FakeIp::default();
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            host.apply_routes_with(&local, false, &fake).unwrap();
+            fake.fail_route = Some("10.9.0.0/16");
+            fake.late_throw.set(Some(lan));
+            let mut fails = tun.clone();
+            fails.routed.push("10.9.0.0/16".parse().unwrap());
+            host.apply_routes_with(&fails, false, &fake).unwrap_err();
+            assert_eq!(fake.kernel_entry(lan), Some("throw"));
+
+            fake.fail_route = None;
+            fake.late_throw.set(None);
+            *fake.watch.borrow_mut() = Some((lan.to_owned(), false));
+            match next {
+                Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
+                None => host.teardown_routes_with(&fake),
+            }
+            assert_eq!(fake.kernel_entry(lan), want, "{next:?}");
+            let gap = fake.watch.borrow().as_ref().unwrap().1;
+            assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
+            fake.check(&host);
+        }
+    }
+
+    /// A `throw` route in doubt that nobody wants keeps its prefix out of the tunnel. While it cannot go,
+    /// the apply says so and is tried again.
+    #[test]
+    fn a_throw_route_in_doubt_that_cannot_go_is_tried_again() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut fails = exit_routes();
+        fails.routed.push(lan.parse().unwrap());
+        fails.routed.push("10.9.0.0/16".parse().unwrap());
+        let mut fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        host.apply_routes_with(&local, false, &fake).unwrap();
+        fake.fail_route = Some("10.9.0.0/16");
+        fake.late_throw.set(Some(lan));
+        host.apply_routes_with(&fails, false, &fake).unwrap_err();
+
+        fake.fail_route = None;
+        fake.late_throw.set(None);
+        fake.fail_throw_del = Some(lan);
+        for _ in 0..2 {
+            let error = host
+                .apply_routes_with(&exit_routes(), false, &fake)
+                .unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
+            assert!(error.to_string().contains(lan), "{error}");
+        }
+        fake.fail_throw_del = None;
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        assert_eq!(fake.kernel_entry(lan), None);
+        fake.check(&host);
+    }
+
+    /// A failed update put a `throw` route over a TUN route, and the rollback puts the TUN route back.
+    /// `ip` does not end in time. Then nobody knows which of the two is there. The same goes for a later
+    /// rollback, which tries again after the first one was refused.
+    #[test]
+    fn a_tun_route_that_comes_back_too_late_is_not_trusted() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut tun = exit_routes();
+        tun.routed.push(lan.parse().unwrap());
+        let mut fails = local.clone();
+        fails.routed.push("10.9.0.0/16".parse().unwrap());
+        for refused_first in [false, true] {
+            for (next, want) in [
+                (Some(&tun), Some("unicast")),
+                (Some(&local), Some("throw")),
+                (Some(&exit_routes()), None),
+                (None, None),
+            ] {
+                let mut fake = FakeIp::default();
+                fake.policy.set(true);
+                let mut host = LinuxHostNet::new();
+                host.apply_routes_with(&tun, false, &fake).unwrap();
+                fake.fail_route = Some("10.9.0.0/16");
+                if refused_first {
+                    fake.fail_routes.borrow_mut().push(lan);
+                    host.apply_routes_with(&fails, false, &fake).unwrap_err();
+                    assert_eq!(fake.kernel_entry(lan), Some("throw"));
+                    fake.fail_routes.borrow_mut().clear();
+                }
+                fake.late_route.set(Some(lan));
+                host.apply_routes_with(&fails, false, &fake).unwrap_err();
+                assert_eq!(fake.kernel_entry(lan), Some("unicast"));
+
+                fake.fail_route = None;
+                fake.late_route.set(None);
+                *fake.watch.borrow_mut() = Some((lan.to_owned(), false));
+                match next {
+                    Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
+                    None => host.teardown_routes_with(&fake),
+                }
+                assert_eq!(fake.kernel_entry(lan), want, "{refused_first} {next:?}");
+                let gap = fake.watch.borrow().as_ref().unwrap().1;
+                assert_eq!(gap, want.is_none(), "a moment without a route: {next:?}");
+                fake.check(&host);
+            }
+        }
+    }
+
+    /// A TUN route should replace a `throw` route. `ip` does not end in time and changes nothing. The
+    /// `throw` route still keeps its prefix out of the tunnel, so it is not forgotten.
+    #[test]
+    fn a_throw_route_that_was_not_replaced_is_not_forgotten() {
+        let lan = "192.168.1.0/24";
+        let mut local = exit_routes();
+        local.local_routes = vec![lan.parse().unwrap()];
+        let mut best_effort = exit_routes();
+        best_effort.lan_routes = vec![lan.parse().unwrap()];
+        let mut required = exit_routes();
+        required.routed.push(lan.parse().unwrap());
+        for tun in [&best_effort, &required] {
+            for (next, want) in [
+                (Some(tun), Some("unicast")),
+                (Some(&local), Some("throw")),
+                (Some(&exit_routes()), None),
+                (None, None),
+            ] {
+                let mut fake = FakeIp::default();
+                fake.policy.set(true);
+                let mut host = LinuxHostNet::new();
+                host.apply_routes_with(&local, false, &fake).unwrap();
+                fake.lost_route.set(Some(lan));
+                // The rollback of a required route cannot put the `throw` route back.
+                fake.fail_throw = Some(lan);
+                let result = host.apply_routes_with(tun, false, &fake);
+                assert_eq!(fake.kernel_entry(lan), Some("throw"));
+
+                fake.lost_route.set(None);
+                fake.fail_throw = None;
+                match next {
+                    Some(next) => host.apply_routes_with(next, false, &fake).unwrap(),
+                    None => host.teardown_routes_with(&fake),
+                }
+                assert_eq!(fake.kernel_entry(lan), want, "{tun:?} {next:?}");
+                fake.check(&host);
+                let error = result.expect_err("the prefix can still be out of the tunnel");
+                assert!(error.should_retry(), "{error}");
+                assert_eq!(error.routes_in_place(), tun == &best_effort, "{error}");
+            }
+        }
+    }
+
+    /// `ip` adds a policy rule and does not end in time. The rollback takes that rule out too.
+    #[test]
+    fn a_policy_rule_that_goes_in_too_late_is_taken_out() {
+        let mut both = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        both.routed_v6 = vec!["fd7a:115c:a1e0::/48".parse().unwrap()];
+        for family in ["-4", "-6"] {
+            let mut fake = FakeIp {
+                policy_v6: true,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            if family == "-6" {
+                host.apply_routes_with(&both, false, &fake).unwrap();
+            }
+            fake.late_rule_pref = Some("5250");
+            fake.log.borrow_mut().clear();
+            host.apply_routes_with(&both, family == "-6", &fake)
+                .unwrap_err();
+            let log = fake.log.borrow();
+            let last = |verb: &str| {
+                let rule = format!("{family} rule {verb} pref 5250");
+                log.iter().rposition(|line| line.starts_with(&rule))
+            };
+            assert!(
+                last("add").is_some() && last("del") > last("add"),
+                "{log:?}"
+            );
+        }
+    }
+
+    /// IPv6 comes up on the interface while `ip` does not say whether there are IPv6 rules. Without an
+    /// exit node, only the error makes somebody try again.
+    #[test]
+    fn ipv6_routes_that_stay_out_are_tried_again() {
+        let net = "fd7a:115c:a1e0::/48";
+        let mut tailnet = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        tailnet.routed_v6 = vec![net.parse().unwrap()];
+        for policy_v6 in [true, false] {
+            let fake = FakeIp {
+                policy_v6,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            host.apply_routes_with(&tailnet, false, &fake).unwrap();
+            fake.probe_hangs.set(true);
+            let error = host.apply_routes_with(&tailnet, true, &fake).unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
+            assert_eq!(fake.kernel_entry("100.64.0.0/10"), Some("unicast"));
+            // The next tries fail in the same way, and the log does not say so again.
+            let (guard, messages) = ts_test_util::log_messages();
+            for _ in 0..2 {
+                host.apply_routes_with(&tailnet, true, &fake).unwrap_err();
+            }
+            drop(guard);
+            let messages = std::mem::take(&mut *messages.lock().unwrap());
+            assert!(!messages.iter().any(|m| m.contains("IPv6 routes are not")));
+            // A kernel without IPv6 rules is no error, as before.
+            fake.probe_hangs.set(false);
+            host.apply_routes_with(&tailnet, true, &fake).unwrap();
+            assert_eq!(fake.kernel_entry(net), policy_v6.then_some("unicast"));
+        }
+    }
+
+    /// Without the list, a stale address stays and the node's own can have the wrong prefix.
+    #[test]
+    fn a_list_of_addresses_that_comes_too_late_is_asked_for_again() {
+        let fake = FakeIp {
+            policy: true.into(),
+            addrs: &["100.64.0.1/32", "100.64.0.99/32"],
+            late_addrs: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        let error = host.apply_routes_with(&routes, false, &fake).unwrap_err();
+        assert!(error.routes_in_place() && error.should_retry(), "{error}");
+        fake.late_addrs.set(false);
+        fake.take();
+        host.apply_routes_with(&routes, false, &fake).unwrap();
+        assert_eq!(fake.take(), ["addr-del tun0 100.64.0.99/32"]);
+    }
+
+    /// The node gets another IPv6 address, and the host refuses it while the list of addresses is still
+    /// due. Then the address from before stays, and only the one of an earlier node goes.
+    #[test]
+    fn the_address_from_before_stays_while_the_new_one_is_refused() {
+        let (old, new) = ("fd7a:115c:a1e0::1/128", "fd7a:115c:a1e0::2/128");
+        let mut fake = FakeIp {
+            policy: true.into(),
+            policy_v6: true,
+            addrs: &["100.64.0.1/32", "fd7a:115c:a1e0::1/128", "100.64.0.99/32"],
+            late_addrs: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut routes = HostRoutes {
+            self_v4: "100.64.0.1/32".parse().unwrap(),
+            self_v6: Some(old.parse().unwrap()),
+            service_addrs: Some(vec![]),
+            ..routes(vec![])
+        };
+        host.apply_routes_with(&routes, true, &fake).unwrap_err();
+        fake.late_addrs.set(false);
+        fake.fail_addr_add.set(true);
+        fake.take();
+        routes.self_v6 = Some(new.parse().unwrap());
+        host.apply_routes_with(&routes, true, &fake).unwrap_err();
+        let dels = |log: Vec<String>| -> Vec<String> {
+            log.into_iter()
+                .filter(|l| l.starts_with("addr-del"))
+                .collect()
+        };
+        assert_eq!(dels(fake.take()), ["addr-del tun0 100.64.0.99/32"]);
+
+        fake.fail_addr_add.set(false);
+        fake.addrs = &["100.64.0.1/32", "fd7a:115c:a1e0::1/128"];
+        host.apply_routes_with(&routes, true, &fake).unwrap();
+        assert_eq!(dels(fake.take()), [format!("addr-del tun0 {old}")]);
+    }
+
+    /// A change that is cut off gives the host its own network back first.
+    #[test]
+    fn the_routes_of_an_exit_node_go_first() {
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        let nets = ["198.51.100.0/24", "203.0.113.0/24", "0.0.0.0/0"];
+        let all = routes(nets.map(|net| net.parse().unwrap()).to_vec());
+        host.apply_routes_with(&all, false, &fake).unwrap();
+        fake.take();
+        let none = routes(vec![]);
+        host.apply_routes_with(&none, false, &fake).unwrap();
+        let log = fake.take();
+        let deleted: Vec<_> = log.iter().filter(|c| c.starts_with("route-del")).collect();
+        assert_eq!(deleted.len(), 4);
+        for (call, net) in deleted.iter().zip(["0.0.0.0/1", "128.0.0.0/1"]) {
+            assert_eq!(**call, format!("route-del tun0 {net} table 52"));
+        }
+    }
+
+    #[test]
+    fn a_stop_knows_what_it_leaves() {
+        let mut fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        let nets = vec!["100.64.0.0/10".parse().unwrap()];
+        host.apply_routes_with(&routes(nets), false, &fake).unwrap();
+        fake.fail_rule_del_pref = Some("5270");
+        fake.fail_route_del.set(Some("100.64.0.0/10"));
+        host.teardown_routes_with(&fake);
+        assert_eq!(host.left_behind(), ["policy rules", "routes"]);
+        fake.fail_route_del.set(None);
+        host.teardown_routes_with(&fake);
+        assert_eq!(host.left_behind(), ["policy rules"]);
+    }
+
+    /// A TUN route should have replaced a `throw` route, but `ip` did not end in time and changed
+    /// nothing. The stop cannot delete the TUN route. The next one can, and still takes out the `throw`.
+    #[test]
+    fn a_stop_that_fails_does_not_forget_a_route_in_doubt() {
+        let lan = "192.168.1.0/24";
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.local_routes = vec![lan.parse().unwrap()];
+        host.apply_routes_with(&desired, false, &fake).unwrap();
+        std::mem::swap(&mut desired.local_routes, &mut desired.lan_routes);
+        fake.lost_route.set(Some(lan));
+        host.apply_routes_with(&desired, false, &fake).unwrap_err();
+        assert_eq!(fake.kernel_entry(lan), Some("throw"));
+
+        fake.fail_route_del.set(Some(lan));
+        host.teardown_routes_with(&fake);
+        assert!(host.left_behind().contains(&"routes"));
+        fake.fail_route_del.set(None);
+        host.teardown_routes_with(&fake);
+        assert_eq!(fake.kernel_entry(lan), None);
+    }
+
+    /// A new router can use an interface of the same name, and the revert goes by the name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_namespace_stays_claimed_until_the_dns_settings_are_out() {
+        let claim = || imp::PolicyLease::bind(b"tailscale-rs.test.dns-before-lease");
+        let fake = FakeIp {
+            lease: Some(claim().unwrap()).into(),
+            ..FakeIp::default()
+        };
+        fake.policy.set(true);
+        let mut host = LinuxHostNet::new();
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        host.apply_dns_with(&scoped_dns(), |_| Ok(())).unwrap();
+        let mut reverts = 0;
+        host.teardown_with(&fake, |argv| {
+            assert_eq!(argv[0], "revert");
+            assert!(claim().is_err(), "another router can start already");
+            reverts += 1;
+            Ok(())
+        });
+        assert_eq!(reverts, 1);
+        assert_eq!(host.left_behind(), [""; 0]);
+        claim().unwrap();
+    }
+
+    /// The kernel has no IPv6 policy routing, which nobody tries again. What is left of the firewall
+    /// rules is tried again all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firewall_that_is_not_done_is_tried_again_next_to_another_error() {
+        let fake = FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        let mut apply = |hangs| {
+            host.apply_with_firewall(&desired, true, &fake, |firewall| {
+                firewall.hangs_in_sweep_for_test(hangs);
+                Ok(())
+            })
+            .unwrap_err()
+        };
+        assert!(!apply(false).should_retry());
+        let error = apply(true);
+        assert!(error.should_retry() && error.routes_in_place(), "{error}");
+        assert!(error.to_string().contains("IPv6 policy routing"), "{error}");
+    }
+
+    /// The route was gone already, so the delete fails, and `ip` hangs when it has to list it.
+    #[test]
+    fn a_delete_whose_lookup_hangs_is_in_doubt() {
+        let argv = route_del_argv("tun0", &"10.0.0.0/8".parse().unwrap(), "52");
+        let gone = |_: &[String]| Err(HostNetError::Route("No such process".into()));
+        let error = delete_route(argv, gone, |_| Err(late())).unwrap_err();
+        assert!(error.is_timeout(), "{error}");
+    }
+
+    /// An `ip` that hangs says nothing about the kernel. Without policy rules the traffic of the node
+    /// itself could go into the tunnel.
+    #[test]
+    fn a_probe_that_hangs_is_tried_again() {
+        let fake = FakeIp::default();
+        fake.policy.set(true);
+        fake.probe_hangs.set(true);
+        let mut host = LinuxHostNet::new();
+        let error = host
+            .apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap_err();
+        assert!(!error.routes_in_place(), "{error}");
+        fake.probe_hangs.set(false);
+        host.apply_routes_with(&exit_routes(), false, &fake)
+            .unwrap();
+        assert!(fake.take().contains(&ADD_RULES[0].to_owned()));
+    }
+
+    #[test]
+    fn addresses_are_read_from_ip() {
+        let listing = "\
+7: tun0    inet 100.64.0.1/32 scope global tun0\\       valid_lft forever preferred_lft forever
+7: tun0    inet 192.0.2.1 peer 192.0.2.2/32 scope global tun0\\       valid_lft forever
+7: tun0    inet6 fd7a:115c:a1e0::1/128 scope global \\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            imp::parse_addrs(listing),
+            [
+                "100.64.0.1/32".parse::<IpNet>().unwrap(),
+                "fd7a:115c:a1e0::1/128".parse().unwrap()
+            ]
+        );
     }
 
     /// No address where the IPv6 routes stay out: IPv6 off on the TUN, or no IPv6 policy routing.
@@ -5500,6 +6709,28 @@ mod tests {
         );
     }
 
+    /// The route went in, but its program did not end in time. In `main` each later try then answers
+    /// "File exists", and the log does not say each time that the route may be missing.
+    #[test]
+    fn a_lan_route_in_doubt_is_logged_once() {
+        let lan: IpNet = "192.168.1.0/24".parse().unwrap();
+        let mut installed = InstalledRoutes::default();
+        let (_guard, messages) = ts_test_util::log_messages();
+        for late in [true, false, false] {
+            let add = |_: &str, _: &IpNet| match late {
+                true => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                false => Err(HostNetError::Route("File exists".into())),
+            };
+            let result = installed.apply_sets("tun0", &[], &[lan], add, |_, _| Ok(()));
+            // An answer ends the tries, also this one.
+            assert_eq!(result.is_err_and(|e| e.should_retry()), late);
+            assert_eq!(installed.installed(), [lan]);
+        }
+        let messages = messages.lock().unwrap();
+        let missing = |m: &&String| m.contains("a LAN route may be missing");
+        assert_eq!(messages.iter().filter(missing).count(), 1, "{messages:?}");
+    }
+
     /// macOS answers `EEXIST` for an interface route over an on-link LAN subnet. A refused
     /// LAN route must not fail the apply or roll back the required routes, and is not retried
     /// while it stays desired (Go router_userspace_bsd.go:177-195, router_linux.go:1254-1263).
@@ -5619,5 +6850,593 @@ mod tests {
             resolvectl_revert_argv("tailscale0"),
             vec!["revert", "tailscale0"]
         );
+    }
+
+    /// Every `ip` call of an update or a stop hangs once, in each way that a caller cannot tell apart. The
+    /// model is the host: its routes, policy rules and addresses.
+    mod hanging {
+        use std::{
+            cell::{Cell, RefCell},
+            collections::{BTreeMap, BTreeSet},
+        };
+
+        use super::*;
+
+        /// Which calls do not end in time, counted from 1, and whether the kernel does their work.
+        #[derive(Clone, Copy, Debug)]
+        enum Hang {
+            /// One call, and nothing changed.
+            Lost(usize),
+            /// One call, and the change is in.
+            Late(usize),
+            /// This call and all later ones, as when `ip` has used up its time.
+            AllLost(usize),
+            AllLate(usize),
+            /// The change of the first one is in, those of the later ones are not.
+            LateThenLost(usize),
+            /// The same, but only the next one hangs too.
+            LateAndLost(usize),
+        }
+
+        const HANGS: [fn(usize) -> Hang; 6] = [
+            Hang::Lost,
+            Hang::Late,
+            Hang::AllLost,
+            Hang::AllLate,
+            Hang::LateThenLost,
+            Hang::LateAndLost,
+        ];
+
+        impl Hang {
+            /// Whether call `n` hangs, and then whether its change is in.
+            fn at(self, n: usize) -> Option<bool> {
+                match self {
+                    Self::Lost(k) => (n == k).then_some(false),
+                    Self::Late(k) => (n == k).then_some(true),
+                    Self::AllLost(k) => (n >= k).then_some(false),
+                    Self::AllLate(k) => (n >= k).then_some(true),
+                    Self::LateThenLost(k) => (n >= k).then_some(n == k),
+                    Self::LateAndLost(k) => (n == k || n == k + 1).then_some(n == k),
+                }
+            }
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct State {
+            /// By table and prefix: a prefix has one route in a table.
+            routes: BTreeMap<(String, IpNet), &'static str>,
+            rules: BTreeSet<String>,
+            addrs: BTreeSet<IpNet>,
+        }
+
+        /// The host as `ip` sees it.
+        struct Model {
+            state: RefCell<State>,
+            policy: bool,
+            policy_v6: bool,
+            calls: Cell<usize>,
+            hang: Cell<Option<Hang>>,
+        }
+
+        impl Model {
+            fn call<T: Default>(
+                &self,
+                work: impl FnOnce(&mut State) -> Result<T, HostNetError>,
+            ) -> Result<T, HostNetError> {
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                let hangs = self.hang.get().and_then(|hang| hang.at(n));
+                match hangs {
+                    None => work(&mut self.state.borrow_mut()),
+                    Some(works) => {
+                        if works {
+                            drop(work(&mut self.state.borrow_mut()));
+                        }
+                        Err(super::late())
+                    }
+                }
+            }
+
+            fn stale(state: &State, family: Family) -> Result<Vec<IpNet>, HostNetError> {
+                let v6 = family == Family::V6;
+                let mut throws = Vec::new();
+                for ((table, net), kind) in &state.routes {
+                    if table == "52" && net.addr().is_ipv6() == v6 {
+                        match *kind {
+                            "throw" => throws.push(*net),
+                            _ => return Err(HostNetError::Route("table 52 is in use".into())),
+                        }
+                    }
+                }
+                Ok(throws)
+            }
+        }
+
+        impl imp::IpOps for Model {
+            fn policy_routing(&self, family: Family) -> Result<bool, HostNetError> {
+                let has = match family {
+                    Family::V4 => self.policy,
+                    Family::V6 => self.policy_v6,
+                };
+                self.call(|_| Ok(has))
+            }
+
+            fn claim(
+                &self,
+                families: &[Family],
+            ) -> Result<(imp::PolicyLease, Vec<IpNet>), HostNetError> {
+                let mut stale = Vec::new();
+                for &family in families {
+                    stale.extend(self.inspect(family)?);
+                }
+                Ok((imp::PolicyLease::fake(), stale))
+            }
+
+            fn inspect(&self, family: Family) -> Result<Vec<IpNet>, HostNetError> {
+                self.call(|s| Self::stale(s, family))
+            }
+
+            fn route_add_new(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| match s.routes.contains_key(&(table.to_owned(), *net)) {
+                    true => Err(HostNetError::Route("File exists".into())),
+                    false => {
+                        s.routes.insert((table.to_owned(), *net), "tun");
+                        Ok(())
+                    }
+                })
+            }
+
+            fn route_add(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.routes.insert((table.to_owned(), *net), "tun");
+                    Ok(())
+                })
+            }
+
+            fn route_del(&self, _: &str, net: &IpNet, table: &str) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    let key = (table.to_owned(), *net);
+                    if s.routes.get(&key) == Some(&"tun") {
+                        s.routes.remove(&key);
+                    }
+                    Ok(())
+                })
+            }
+
+            fn throw_add(&self, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.routes.insert(("52".to_owned(), *net), "throw");
+                    Ok(())
+                })
+            }
+
+            fn throw_del(&self, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    let key = ("52".to_owned(), *net);
+                    if s.routes.get(&key) == Some(&"throw") {
+                        s.routes.remove(&key);
+                    }
+                    Ok(())
+                })
+            }
+
+            fn rule_add(&self, argv: &[String]) -> Result<(), HostNetError> {
+                let rule = format!("{} {}", argv[0], argv[4]);
+                self.call(|s| {
+                    s.rules.insert(rule.clone());
+                    Ok(())
+                })
+            }
+
+            fn rule_del(&self, argv: &[String]) -> Result<(), HostNetError> {
+                let rule = format!("{} {}", argv[0], argv[4]);
+                self.call(|s| {
+                    s.rules.remove(&rule);
+                    Ok(())
+                })
+            }
+
+            fn addr_add(&self, _: &str, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.addrs.insert(*net);
+                    Ok(())
+                })
+            }
+
+            fn addr_del(&self, _: &str, net: &IpNet) -> Result<(), HostNetError> {
+                self.call(|s| {
+                    s.addrs.remove(net);
+                    Ok(())
+                })
+            }
+
+            fn addrs(&self, _: &str) -> Result<Vec<IpNet>, HostNetError> {
+                self.call(|s| Ok(s.addrs.iter().copied().collect()))
+            }
+        }
+
+        const LAN: &str = "192.168.1.0/24";
+
+        const STALE_ADDR: &str = "100.99.9.9/32";
+        const STALE_THROW: &str = "192.168.9.0/24";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Lan {
+            Nowhere,
+            /// Into the tunnel, best effort.
+            Blocked,
+            /// Around the tunnel.
+            Allowed,
+            /// A subnet route of a peer.
+            Required,
+        }
+
+        /// What a node wants. `address` picks one of two IPv6 addresses.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Want {
+            exit: bool,
+            lan: Lan,
+            address: u8,
+        }
+
+        const WANTS: [Want; 7] = [
+            want(false, Lan::Nowhere, 1),
+            want(false, Lan::Required, 1),
+            want(true, Lan::Nowhere, 1),
+            want(true, Lan::Blocked, 1),
+            want(true, Lan::Allowed, 1),
+            want(true, Lan::Required, 1),
+            want(true, Lan::Nowhere, 2),
+        ];
+
+        const fn want(exit: bool, lan: Lan, address: u8) -> Want {
+            Want { exit, lan, address }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Kind {
+            policy: bool,
+            policy_v6: bool,
+            /// Whether the interface has IPv6 at the start, and from the update on that hangs.
+            v6: [bool; 2],
+            /// Another program deletes the policy rules and the exit routes before that update.
+            wiped: bool,
+        }
+
+        struct Node {
+            host: LinuxHostNet,
+            model: Model,
+            v6: bool,
+        }
+
+        impl Node {
+            fn new(kind: Kind) -> Self {
+                let mut state = State::default();
+                state.addrs.insert("100.64.0.1/32".parse().unwrap());
+                state.addrs.insert(STALE_ADDR.parse().unwrap());
+                if kind.policy {
+                    let key = ("52".to_owned(), STALE_THROW.parse().unwrap());
+                    state.routes.insert(key, "throw");
+                }
+                Self {
+                    host: LinuxHostNet::new(),
+                    model: Model {
+                        state: RefCell::new(state),
+                        policy: kind.policy,
+                        policy_v6: kind.policy_v6,
+                        calls: Cell::new(0),
+                        hang: Cell::new(None),
+                    },
+                    v6: kind.v6[0],
+                }
+            }
+
+            /// The kernel takes the IPv6 addresses and routes of an interface without IPv6 away.
+            fn set_v6(&mut self, v6: bool) {
+                self.v6 = v6;
+                if !v6 {
+                    let mut state = self.model.state.borrow_mut();
+                    state.addrs.retain(|net| net.addr().is_ipv4());
+                    let gone = |net: &IpNet, kind: &str| net.addr().is_ipv6() && kind == "tun";
+                    state.routes.retain(|(_, net), kind| !gone(net, kind));
+                }
+            }
+
+            fn wipe(&mut self) {
+                let mut state = self.model.state.borrow_mut();
+                state.rules.clear();
+                state.routes.retain(|(_, net), _| net.prefix_len() != 1);
+                drop(state);
+                crate::HostNet::restore_exit_routes(&mut self.host);
+            }
+
+            fn hang(&self, hang: Option<Hang>) {
+                self.model.calls.set(0);
+                self.model.hang.set(hang);
+            }
+
+            fn apply(&mut self, want: Want, hang: Option<Hang>) -> Result<(), HostNetError> {
+                self.hang(hang);
+                let lan = vec![LAN.parse().unwrap()];
+                let mut routes = HostRoutes {
+                    if_name: "tun0".into(),
+                    self_v4: "100.64.0.1/32".parse().unwrap(),
+                    self_v6: Some(match want.address {
+                        1 => "fd7a:115c:a1e0::1/128".parse().unwrap(),
+                        _ => "fd7a:115c:a1e0::2/128".parse().unwrap(),
+                    }),
+                    routed: vec!["100.64.0.0/10".parse().unwrap()],
+                    routed_v6: vec!["fd7a:115c:a1e0::/48".parse().unwrap()],
+                    service_addrs: Some(vec![]),
+                    new_exit_node: want.exit && !self.host.has_exit_routes_with(self.v6),
+                    ..Default::default()
+                };
+                if want.exit {
+                    routes.routed.push("0.0.0.0/0".parse().unwrap());
+                    routes.routed_v6.push("::/0".parse().unwrap());
+                }
+                match want.lan {
+                    Lan::Nowhere => {}
+                    Lan::Blocked => routes.lan_routes = lan,
+                    Lan::Allowed => routes.local_routes = lan,
+                    // First, so that a rollback starts with it.
+                    Lan::Required => routes.routed.insert(0, lan[0]),
+                }
+                self.host.apply_routes_with(&routes, self.v6, &self.model)
+            }
+
+            fn stop(&mut self, hang: Option<Hang>) {
+                self.hang(hang);
+                self.host.teardown_routes_with(&self.model);
+            }
+
+            fn state(&self) -> State {
+                self.model.state.borrow().clone()
+            }
+        }
+
+        /// Up to the update that hangs.
+        fn before(kind: Kind, from: Option<Want>) -> Node {
+            let mut node = Node::new(kind);
+            if let Some(from) = from {
+                drop(node.apply(from, None));
+            }
+            node.set_v6(kind.v6[1]);
+            if kind.wiped {
+                node.wipe();
+            }
+            node
+        }
+
+        /// What the host must have after an update to `want`.
+        fn expected(kind: Kind, v6: bool, want: Want) -> State {
+            let table = if kind.policy { "52" } else { "main" };
+            let v6_routed = v6 && (!kind.policy || kind.policy_v6);
+            let mut state = State::default();
+            let mut nets = vec!["100.64.0.0/10"];
+            if v6_routed {
+                nets.push("fd7a:115c:a1e0::/48");
+            }
+            if want.exit {
+                nets.extend(["0.0.0.0/1", "128.0.0.0/1"]);
+                if v6_routed {
+                    nets.extend(["::/1", "8000::/1"]);
+                }
+            }
+            if matches!(want.lan, Lan::Blocked | Lan::Required) {
+                nets.push(LAN);
+            }
+            for net in nets {
+                state
+                    .routes
+                    .insert((table.to_owned(), net.parse().unwrap()), "tun");
+            }
+            if want.lan == Lan::Allowed && kind.policy {
+                state
+                    .routes
+                    .insert((table.to_owned(), LAN.parse().unwrap()), "throw");
+            }
+            if kind.policy {
+                let families = if v6_routed {
+                    &Family::ALL[..]
+                } else {
+                    &Family::ALL[..1]
+                };
+                for family in families {
+                    for argv in policy_rules_add_argvs(*family) {
+                        state.rules.insert(format!("{} {}", argv[0], argv[4]));
+                    }
+                }
+            }
+            state.addrs.insert("100.64.0.1/32".parse().unwrap());
+            if v6_routed {
+                let own = if want.address == 1 {
+                    "fd7a:115c:a1e0::1/128"
+                } else {
+                    "fd7a:115c:a1e0::2/128"
+                };
+                state.addrs.insert(own.parse().unwrap());
+            }
+            state
+        }
+
+        /// Whether `node` has what it must have. That includes a LAN route: only the kernel can refuse
+        /// it, and here it never does.
+        fn is_right(node: &Node, kind: Kind, want: Want) -> bool {
+            let mut have = node.state();
+            // IPv6 rules without IPv6 on the interface do nothing.
+            if !node.v6 {
+                have.rules.retain(|rule| rule.starts_with("-4"));
+            }
+            have == expected(kind, node.v6, want)
+        }
+
+        /// The next update or the stop, in which nothing hangs. Then the host must be right.
+        fn finish(mut node: Node, kind: Kind, next: Option<Want>, why: &str) {
+            let Some(next) = next else {
+                node.stop(None);
+                let mut left = node.state();
+                // Those of an earlier node, if this one never got to them.
+                left.addrs.remove(&STALE_ADDR.parse().unwrap());
+                left.routes
+                    .remove(&("52".into(), STALE_THROW.parse().unwrap()));
+                assert_eq!(left, State::default(), "{why}, then a stop");
+                return;
+            };
+            let result = node.apply(next, None);
+            // A new exit node is refused if IPv6 would go around it.
+            if kind.policy && !kind.policy_v6 && node.v6 && next.exit && !in_place(&result) {
+                return;
+            }
+            let state = node.state();
+            assert!(!retries(&result), "{why}, then {next:?}: {result:?}");
+            assert!(
+                is_right(&node, kind, next),
+                "{why}, then {next:?}: {state:?}"
+            );
+        }
+
+        fn in_place(result: &Result<(), HostNetError>) -> bool {
+            result
+                .as_ref()
+                .map_or_else(|e| e.routes_in_place(), |()| true)
+        }
+
+        fn retries(result: &Result<(), HostNetError>) -> bool {
+            result.as_ref().is_err_and(HostNetError::should_retry)
+        }
+
+        const fn kind(policy: [bool; 2], v6: [bool; 2], wiped: bool) -> Kind {
+            let [policy, policy_v6] = policy;
+            Kind {
+                policy,
+                policy_v6,
+                v6,
+                wiped,
+            }
+        }
+
+        const KINDS: [Kind; 6] = [
+            kind([true, true], [true, true], false),
+            kind([true, true], [true, true], true),
+            kind([true, true], [false, true], false),
+            kind([true, true], [true, false], false),
+            kind([true, false], [true, true], false),
+            kind([false, false], [true, true], false),
+        ];
+
+        /// Runs `check` with each hang, until there are no more calls: `check` returns how many there were.
+        /// Returns how often something hung.
+        fn each_hang(mut check: impl FnMut(Hang) -> usize) -> usize {
+            let mut hung = 0;
+            for hang in HANGS {
+                hung += (1..).take_while(|n| check(hang(*n)) >= *n).count();
+            }
+            hung
+        }
+
+        /// One call of an update hangs, or all from one on. If the update says that it needs no other
+        /// try, the host is right. In any case it is after the next update, and empty after a stop.
+        #[test]
+        fn the_host_is_right_after_an_update_that_hangs() {
+            let mut hung = 0;
+            for kind in KINDS {
+                for from in [None].into_iter().chain(WANTS.map(Some)) {
+                    for to in WANTS {
+                        hung += each_hang(|hang| {
+                            let update = || {
+                                let mut node = before(kind, from);
+                                let result = node.apply(to, Some(hang));
+                                (node, result)
+                            };
+                            let (node, result) = update();
+                            let why = format!("{kind:?}: {from:?} to {to:?}, {hang:?}: {result:?}");
+                            let calls = node.model.calls.get();
+                            assert!(
+                                retries(&result) || is_right(&node, kind, to),
+                                "{why}: {:?}",
+                                node.state()
+                            );
+                            for next in WANTS.map(Some).into_iter().chain([None]) {
+                                finish(update().0, kind, next, &why);
+                            }
+                            calls
+                        });
+                    }
+                }
+            }
+            assert!(hung > 10_000, "{hung}");
+        }
+
+        /// The same with a second update that hangs too, for a prefix that changes between the two kinds
+        /// of routes.
+        #[test]
+        fn the_host_is_right_after_two_updates_that_hang() {
+            let allowed = want(true, Lan::Allowed, 1);
+            let mut hung = 0;
+            let blocked = want(true, Lan::Blocked, 1);
+            let required = want(false, Lan::Required, 1);
+            for (kind, from, to, back) in [
+                (KINDS[1], Some(allowed), blocked, allowed),
+                (KINDS[1], Some(blocked), allowed, blocked),
+                (KINDS[1], Some(allowed), required, allowed),
+                (KINDS[1], Some(required), allowed, required),
+                // Without an update before, the policy rules are new and go again.
+                (KINDS[0], None, required, allowed),
+            ] {
+                each_hang(|first| {
+                    let mut calls = 0;
+                    hung += each_hang(|second| {
+                        let updates = || {
+                            let mut node = before(kind, from);
+                            drop(node.apply(to, Some(first)));
+                            let calls = node.model.calls.get();
+                            drop(node.apply(back, Some(second)));
+                            (node, calls)
+                        };
+                        let (node, of_first) = updates();
+                        calls = of_first;
+                        let why = format!("{from:?} to {to:?} {first:?} to {back:?} {second:?}");
+                        for next in [Some(back), Some(to), Some(WANTS[0]), None] {
+                            finish(updates().0, kind, next, &why);
+                        }
+                        node.model.calls.get()
+                    });
+                    calls
+                });
+            }
+            assert!(hung > 1_000, "{hung}");
+        }
+
+        /// The stop of a node hangs. Nobody tries again, so it must name what stays.
+        #[test]
+        fn a_stop_that_hangs_names_what_stays() {
+            let mut hung = 0;
+            for kind in KINDS {
+                for from in WANTS {
+                    hung += each_hang(|hang| {
+                        let mut node = before(kind, Some(from));
+                        node.stop(Some(hang));
+                        let (state, left) = (node.state(), node.host.left_behind());
+                        // The stale address stays if the only update was refused.
+                        let stale = STALE_ADDR.parse().unwrap();
+                        for (stays, name) in [
+                            (!state.rules.is_empty(), "policy rules"),
+                            (!state.routes.is_empty(), "routes"),
+                            (state.addrs.iter().any(|net| *net != stale), "addresses"),
+                        ] {
+                            assert!(
+                                !stays || left.contains(&name),
+                                "{kind:?} {from:?} {hang:?}: {state:?}, but only {left:?}"
+                            );
+                        }
+                        let calls = node.model.calls.get();
+                        finish(node, kind, None, &format!("{kind:?} {from:?} {hang:?}"));
+                        calls
+                    });
+                }
+            }
+            assert!(hung > 1_000, "{hung}");
+        }
     }
 }

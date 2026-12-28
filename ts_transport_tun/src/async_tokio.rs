@@ -38,6 +38,10 @@ impl AsyncTunTransport {
         {
             builder = builder.mtu(mtu);
             builder = match config.prefix {
+                // Below, because the builder takes every other IPv4 address off the device.
+                #[cfg(target_os = "linux")]
+                ipnet::IpNet::V4(_) => builder,
+                #[cfg(not(target_os = "linux"))]
                 ipnet::IpNet::V4(v4net) => builder.ipv4(v4net.addr(), v4net.prefix_len(), None),
                 ipnet::IpNet::V6(v6net) => builder.ipv6(v6net.addr(), v6net.prefix_len()),
             };
@@ -52,6 +56,14 @@ impl AsyncTunTransport {
         };
         #[cfg(windows)]
         configure(&tun, mtu, config.prefix)?;
+        #[cfg(target_os = "linux")]
+        if let ipnet::IpNet::V4(net) = config.prefix {
+            tun.add_address_v4(net.addr(), net.prefix_len())?;
+            // The call above does not tell whether the kernel took the address.
+            if !tun.addresses()?.contains(&net.addr().into()) {
+                return Err(io::Error::from(ErrorKind::AddrNotAvailable).into());
+            }
+        }
 
         Ok(Self {
             device: tun,

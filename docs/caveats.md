@@ -243,6 +243,33 @@ A packet counts as at least 512 bytes. A single packet over the limit still pass
 - **A relay connection can close after a network change.** If the data plane takes nothing for 3 s after
   the change, the connection closes, as in Go. Packets that were not read yet are lost. The home
   connection is opened again at once, the others when they are needed.
+- **A waiting relay reader sees everything later, as in Go.** The node can go on sending to a peer that
+  has left that relay. It can also choose another home relay if it reads nothing from its own for 8 s
+  and a network check gets no answer from it either.
+
+### Linux: after a node stops
+
+A node in TUN mode removes its routes, policy rules, firewall rules and DNS settings when it stops.
+This is short unless a host program such as `ip` or `iptables` hangs. Each program has a time limit,
+so the removal ends after about 41 seconds if every program hangs. Programs that are slow but do not
+hang can take longer together.
+
+`Device::shutdown` waits for this, but not longer than its timeout. After that the removal goes on in
+the background, and the end of the process cuts it off. If you end the process after it, call it
+without a timeout. The Python, Elixir and C bindings wait 5 seconds at most, and the Python binding 6
+seconds if its runtime is stuck.
+
+If the removal is cut off, policy rules, firewall rules and `throw` routes can stay on the host, as
+after a crash. The next start of a node in TUN mode replaces them. A new node cannot start in TUN mode
+while the old removal still runs. It ends with an error, so start it again later.
+
+On a persistent TUN interface, other routes of the node can stay too, because the interface does not go
+away with the node. The next start then refuses to use route table 52, since it cannot tell whose
+routes these are. This can also happen when the removal ended but a program hung. Look at the table with
+`ip route show table 52` and `ip -6 route show table 52`. Take out only the routes that name the TUN
+interface of the old node, with `ip route del` or `ip -6 route del`, the line that the table shows, and
+`table 52`. Its `throw` routes can stay. If another program has routes in this table, the node cannot
+start until that program uses another table.
 
 ### macOS: one node in TUN mode
 

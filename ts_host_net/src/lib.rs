@@ -25,6 +25,8 @@ mod macos;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod linux_netfilter;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod process;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows;
@@ -53,6 +55,10 @@ pub struct LinuxNetfilter {
     pub stateful_filtering: bool,
     /// Control's disable-linux-cgnat-drop-rule node attribute.
     pub remove_cgnat_drop_rule: bool,
+    /// The UDP port on which WireGuard traffic comes in over IPv4, if any. The firewall accepts it.
+    pub udp_port_v4: Option<u16>,
+    /// The same for IPv6.
+    pub udp_port_v6: Option<u16>,
 }
 
 /// Host-FIB routes to steer into the TUN interface (IPv4 and IPv6).
@@ -60,7 +66,9 @@ pub struct LinuxNetfilter {
 pub struct HostRoutes {
     /// Name of the TUN interface routes are steered into (e.g. `utun9`).
     pub if_name: String,
-    /// This node's own tailnet IPv4 address, as a host prefix.
+    /// This node's own tailnet IPv4 address, as a host prefix. The device comes with it. On Linux
+    /// [`HostNet::teardown`] takes it off the interface, which can outlive the node, also if no apply
+    /// succeeded.
     pub self_v4: Ipv4Net,
     /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
     /// apply and rolls it back.
@@ -95,6 +103,13 @@ pub struct HostRoutes {
     pub local_routes: Vec<Ipv4Net>,
     /// IPv6 prefixes that must stay on the host network. Same rules as `local_routes`.
     pub local_routes_v6: Vec<Ipv6Net>,
+    /// The addresses of the Tailscale Services that this node hosts. Only Linux needs them.
+    ///
+    /// The first apply that has a list takes the Tailscale addresses off the interface that are
+    /// neither here nor the node's own: an earlier process can have left them on an interface that
+    /// outlives it. The operator may have put the ones in this list there, so they stay. `None` means
+    /// that they are not known, and then nothing is taken off.
+    pub service_addrs: Option<Vec<IpAddr>>,
     /// Linux firewall rules for this route set. Defaults to off.
     pub netfilter: LinuxNetfilter,
     /// Whether these routes are for an exit node where none was in use before. The apply then
@@ -219,15 +234,16 @@ pub enum HostNetError {
     /// A route programming command failed.
     #[error("route program command failed: {0}")]
     Route(String),
-    /// The new routes are in place, but routes that are no longer wanted could not be deleted.
-    /// They stay tracked, and the next apply or the teardown deletes them again. Go returns these
+    /// The new routes are in place, but routes that are no longer wanted could not be deleted, or the
+    /// program for a best-effort LAN route did not end in time, so that route can be missing.
+    /// They stay tracked, and the next apply tries again, or the teardown deletes them. Go returns these
     /// delete failures from `router.Set` too (v1.106.0
     /// `wgengine/router/osrouter/router_linux.go:1901-1918`,
     /// `wgengine/router/osrouter/router_userspace_bsd.go:170-174`).
-    #[error("route cleanup failed: {0}")]
+    #[error("not all host routes are right yet: {0}")]
     RouteCleanup(String),
-    /// The routes are in place, but the node's own IPv6 address on the interface is not. IPv4 and
-    /// the routes work, and the next apply tries the address again.
+    /// The routes are in place, but the addresses on the interface are not right: one of the node is
+    /// missing, or one of an earlier node is still there. The next apply tries again.
     #[error("setting the interface address failed: {0}")]
     Address(String),
     /// Linux installed the routes but could not configure netfilter. The next apply retries it.
@@ -295,6 +311,21 @@ impl HostNetError {
         )
     }
 
+    /// Whether a program was stopped because it did not end in time. It can still have done its work.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
+    /// Whether this error reads differently from the `last` one, which it then replaces. A caller that
+    /// tries again logs only a new one.
+    pub fn is_new(&self, last: &mut Option<String>) -> bool {
+        let this = Some(self.to_string());
+        let new = *last != this;
+        *last = this;
+        new
+    }
+
     /// Whether the runtime should schedule retries for this error.
     ///
     /// [`PartialFamily`](Self::PartialFamily) mostly lasts until somebody changes the host's
@@ -345,7 +376,8 @@ pub trait HostNet: Send + Sync {
         ""
     }
 
-    /// Reverse everything previously installed via `apply_*`.
+    /// Reverse everything previously installed via `apply_*`. On Linux it also takes
+    /// [`HostRoutes::self_v4`] off the interface.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.
@@ -361,9 +393,9 @@ pub trait HostNet: Send + Sync {
         false
     }
 
-    /// Another program can have deleted routes of an exit node. Make sure that the next
-    /// [`apply_routes`](Self::apply_routes) does not take them for installed, but puts them back or
-    /// fails. Nothing to do where it always compares with the real route table (Windows).
+    /// Another program can have deleted routes of an exit node or, on Linux, policy rules. Make sure
+    /// that the next [`apply_routes`](Self::apply_routes) does not take them for installed, but puts
+    /// them back or fails. Nothing to do where it always compares with the real route table (Windows).
     fn restore_exit_routes(&mut self) {}
 }
 
@@ -386,13 +418,7 @@ pub(crate) fn family_without_exit_routes(
     routes: &HostRoutes,
     v6: bool,
 ) -> Option<(&'static str, bool)> {
-    if routes.new_exit_node {
-        return None;
-    }
-    let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
-    let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
-    let v4_around = wants_v4 && !has_v4_exit_routes(installed);
-    let v6_around = v6 && wants_v6 && !has_v6_exit_routes(installed);
+    let (v4_around, v6_around) = families_without_exit_routes(installed, routes, v6);
     let reason = match (v4_around, v6_around) {
         (true, true) => "traffic goes around the exit node until the host has its routes",
         (true, false) => {
@@ -404,6 +430,50 @@ pub(crate) fn family_without_exit_routes(
         (false, false) => return None,
     };
     Some((reason, v4_around))
+}
+
+/// Whether the exit node in use lacks its IPv4 and its IPv6 routes in `installed`.
+#[cfg(any(target_os = "linux", windows, test))]
+fn families_without_exit_routes(
+    installed: &[IpNet],
+    routes: &HostRoutes,
+    v6: bool,
+) -> (bool, bool) {
+    let in_use = !routes.new_exit_node;
+    let wants_v4 = routes.routed.iter().any(|net| net.prefix_len() == 0);
+    let wants_v6 = routes.routed_v6.iter().any(|net| net.prefix_len() == 0);
+    (
+        in_use && wants_v4 && !has_v4_exit_routes(installed),
+        in_use && v6 && wants_v6 && !has_v6_exit_routes(installed),
+    )
+}
+
+/// Like [`family_without_exit_routes`], for a host that cannot tell whether all `installed` routes are
+/// still there. The ones in `verified` are. An unknown route is not a missing one, so the text for it
+/// does not say that traffic goes around the exit node.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn exit_routes_in_doubt(
+    installed: &[IpNet],
+    verified: &[IpNet],
+    routes: &HostRoutes,
+    v6: bool,
+) -> Option<String> {
+    let missing = family_without_exit_routes(installed, routes, v6).map(|(reason, _)| reason);
+    let (no_v4, no_v6) = families_without_exit_routes(installed, routes, v6);
+    let (not_v4, not_v6) = families_without_exit_routes(verified, routes, v6);
+    let family = match (not_v4 && !no_v4, not_v6 && !no_v6) {
+        (true, true) => "",
+        (true, false) => "IPv4 ",
+        (false, true) => "IPv6 ",
+        (false, false) => return missing.map(str::to_owned),
+    };
+    let doubt = format!(
+        "the {family}routes of the exit node could not be checked, so {family}traffic may go around it"
+    );
+    Some(match missing {
+        Some(missing) => format!("{missing}; also, {doubt}"),
+        None => doubt,
+    })
 }
 
 /// Whether `nets` contains both halves of an IPv4 exit route, `0.0.0.0/1` and `128.0.0.0/1`. A
@@ -865,6 +935,41 @@ mod tests {
         }
     }
 
+    /// Routes that are missing and routes that nobody could check are two different reports.
+    #[test]
+    fn a_route_in_doubt_is_not_called_missing() {
+        let nets =
+            |nets: &[&str]| -> Vec<IpNet> { nets.iter().map(|n| n.parse().unwrap()).collect() };
+        let (v4, v6) = (["0.0.0.0/1", "128.0.0.0/1"], ["::/1", "8000::/1"]);
+        let (v4, all) = (nets(&v4), [nets(&v4), nets(&v6)].concat());
+        let routes = HostRoutes {
+            routed: vec!["0.0.0.0/0".parse().unwrap()],
+            routed_v6: vec!["::/0".parse().unwrap()],
+            ..Default::default()
+        };
+        let text = |installed: &[IpNet], verified: &[IpNet]| {
+            exit_routes_in_doubt(installed, verified, &routes, true).unwrap_or_default()
+        };
+        assert_eq!(text(&all, &all), "");
+        assert_eq!(
+            text(&all, &v4),
+            "the IPv6 routes of the exit node could not be checked, so IPv6 traffic may go around it"
+        );
+        assert_eq!(
+            text(&all, &[]),
+            "the routes of the exit node could not be checked, so traffic may go around it"
+        );
+        assert_eq!(
+            text(&v4, &[]),
+            "IPv6 traffic goes around the exit node until the host has its IPv6 routes; also, the \
+             IPv4 routes of the exit node could not be checked, so IPv4 traffic may go around it"
+        );
+        assert_eq!(
+            text(&[], &[]),
+            "traffic goes around the exit node until the host has its routes"
+        );
+    }
+
     #[test]
     fn types_construct() {
         let routes = HostRoutes {
@@ -879,6 +984,7 @@ mod tests {
             lan_routes_v6: vec!["2001:db8:2::/64".parse().unwrap()],
             local_routes: vec!["192.168.1.0/24".parse().unwrap()],
             local_routes_v6: vec!["2001:db8:1::/64".parse().unwrap()],
+            service_addrs: Some(vec!["100.64.0.9".parse().unwrap()]),
         };
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.routed.len(), 1);

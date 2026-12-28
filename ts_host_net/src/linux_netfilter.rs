@@ -40,6 +40,26 @@ fn choose(
     }
 }
 
+/// Whether this host has an IPv6 table, from what `ip6tables` said when it had to list it. An error
+/// if that says nothing about the host: the program did not end in time, or another one kept the lock.
+/// Go waits for both without a limit (go-iptables v0.8.0 `runWithOutput`).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn has_table(listing: std::io::Result<std::process::Output>) -> Result<bool, HostNetError> {
+    let unknown = |why: &str| {
+        let why = format!("ip6tables: {why}; the IPv6 rules are not in place");
+        Err(HostNetError::Route(why))
+    };
+    match listing {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => unknown(&e.to_string()),
+        Err(_) => Ok(false),
+        Ok(o) if o.status.success() => Ok(true),
+        Ok(o) => match String::from_utf8_lossy(&o.stderr).trim() {
+            why if why.contains("xtables lock") => unknown(why),
+            _ => Ok(false),
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Driver {
     backend: Backend,
@@ -134,6 +154,23 @@ impl Driver {
                     external(CHROMEOS_VM_RANGE, "RETURN");
                     external(CGNAT_RANGE, "DROP");
                 }
+            }
+            // iptables_runner.go:640-662, nftables_runner.go:1500-1545. Behind the rules above, so
+            // the port does not let in the addresses that they drop.
+            let port = if v4 {
+                prefs.udp_port_v4
+            } else {
+                prefs.udp_port_v6
+            };
+            // A socket that is not bound yet has port 0.
+            if let Some(port) = port.filter(|port| *port != 0) {
+                filter.rules.push((
+                    input,
+                    rule(
+                        format!("-p udp --dport {port} -j ACCEPT"),
+                        format!("udp dport {port} accept"),
+                    ),
+                ));
             }
             let mut forward = |expr| filter.rules.push(("ts-forward", expr));
             forward(rule(
@@ -712,10 +749,25 @@ pub(crate) struct Firewall {
     /// The mode of the last `driver`. It outlives one that `restore` forgets.
     #[cfg(target_os = "linux")]
     mode: &'static str,
+    /// Whether `driver` does not know yet which IPv6 tables there are.
+    #[cfg(target_os = "linux")]
+    v6_unknown: bool,
     installed: Vec<Table>,
+    /// Tables whose last write did not end in time. They can have the old rules or the new ones.
+    in_doubt: Vec<(Family, &'static str)>,
     /// Whether the rules an earlier process left have been replaced or removed. Until then every
     /// table is visited, not only the ones this process knows.
     swept: bool,
+    /// Whether the last apply could not find out which IPv6 tables there are. It leaves them as they
+    /// are then: the rules of an earlier process are better than none. This process has none there itself
+    /// then: it gets some only after the answer, and forgets the answer only when it has no rules left.
+    leave_v6: bool,
+    /// What the last apply left to do after it put its rules in.
+    #[cfg(target_os = "linux")]
+    late: Option<String>,
+    /// Whether `src_valid_mark` was turned on for the rules that need it.
+    #[cfg(target_os = "linux")]
+    valid_mark: bool,
 }
 
 impl Firewall {
@@ -725,10 +777,35 @@ impl Firewall {
         self.mode
     }
 
+    /// Choose a tool as an apply does. Returns whether there was none.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn chooses_for_test(&mut self) -> bool {
+        let driver = Driver {
+            backend: Backend::Nft,
+            mode: "nft",
+            v6_filter: true,
+            v6_nat: true,
+        };
+        self.driver.replace(driver).is_none()
+    }
+
+    /// Why the caller has to apply again although the last apply worked: the IPv6 rules are not in, or
+    /// rules of an earlier process can still act.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn late(&self) -> Option<&str> {
+        self.late.as_deref()
+    }
+
+    /// An apply in which a program hung after the new rules were in.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hangs_in_sweep_for_test(&mut self, hangs: bool) {
+        self.late = hangs.then(|| "a program hung".into());
+    }
+
     /// Whether none of our rules are left.
     #[cfg(target_os = "linux")]
     pub(crate) fn is_empty(&self) -> bool {
-        self.installed.is_empty()
+        self.installed.is_empty() && self.in_doubt.is_empty()
     }
 
     // Track each commit, including successful parts of a failed rollback.
@@ -741,26 +818,39 @@ impl Firewall {
     ) -> Result<(), HostNetError> {
         let mut failure = None;
         for family in Family::ALL {
+            if self.leave_v6 && family == Family::V6 {
+                let mut ours = self.installed.iter().map(|t| t.family);
+                debug_assert!(
+                    ours.all(|f| f != family) && self.in_doubt.iter().all(|(f, _)| *f != family),
+                    "our own IPv6 rules would stay"
+                );
+                continue;
+            }
             for name in TABLES {
                 let matches = |t: &Table| t.family == family && t.name == name;
                 let old = self.installed.iter().position(matches);
                 let was = old.map(|i| &self.installed[i]);
                 let want = target.iter().find(|t| matches(t));
-                if was == want && self.swept {
+                let in_doubt = self.in_doubt.contains(&(family, name));
+                if was == want && self.swept && !in_doubt {
                     continue;
                 }
                 // A rollback or a teardown takes out what this process put in. Rules of an earlier
                 // one that are not replaced yet stay: its spoofing guard is better than none.
-                if cleanup && was.is_none() && want.is_none() {
+                if cleanup && was.is_none() && want.is_none() && !in_doubt {
                     continue;
                 }
-                if let Err(error) = commit(family, name, was.is_some(), want) {
+                if let Err(error) = commit(family, name, was.is_some() || in_doubt, want) {
+                    if error.is_timeout() && !in_doubt {
+                        self.in_doubt.push((family, name));
+                    }
                     if !cleanup {
                         return Err(error);
                     }
                     failure = Some(error);
                     continue;
                 }
+                self.in_doubt.retain(|table| *table != (family, name));
                 if let Some(i) = old {
                     self.installed.remove(i);
                 }
@@ -773,20 +863,31 @@ impl Firewall {
     }
 }
 
+/// Whether the IPv6 tables need our rules. Without IPv6 on the TUN (`on_tun`), the WireGuard socket can
+/// still have an IPv6 port to let in. Go looks only at the host for that port too (`getV6FilteringAvailable`,
+/// v1.106.8 `wgengine/router/osrouter/router_linux.go:927-934`).
+#[cfg(any(target_os = "linux", test))]
+fn needs_v6(routes: &HostRoutes, on_tun: bool) -> bool {
+    on_tun || routes.netfilter.udp_port_v6.is_some_and(|port| port != 0)
+}
+
 #[cfg(target_os = "linux")]
 mod system {
     use std::{
-        io::Write,
+        io,
         path::Path,
-        process::{Command, Stdio},
+        process::{Command, Output},
     };
 
     use super::*;
+    use crate::process;
+
+    fn output(program: &str, args: &[&str], input: &str) -> io::Result<Output> {
+        process::output(Command::new(program).args(args), input, process::LIMIT)
+    }
 
     pub(super) fn nft_objects() -> Result<Vec<Value>, HostNetError> {
-        let output = Command::new("nft")
-            .args(["-j", "-a", "list", "ruleset"])
-            .output()
+        let output = output("nft", &["-j", "-a", "list", "ruleset"], "")
             .map_err(|e| HostNetError::Route(format!("nft list ruleset: {e}")))?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
@@ -817,7 +918,7 @@ mod system {
         } else if mode == "nftables" {
             choose(&mode, false, None, None)
         } else {
-            let probe = |bin: &str| Command::new(bin).arg("-S").output();
+            let probe = |bin: &str| output(bin, &["-S"], "");
             let v4 = probe("iptables");
             let v6 = probe("ip6tables");
             let mut results = [&v4, &v6]
@@ -845,38 +946,44 @@ mod system {
             };
             choose(&mode, missing, ipt, nft)
         };
-        let available = |table| {
-            backend == Backend::Nft
-                || Command::new("ip6tables")
-                    .args(["-t", table, "-S"])
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-        };
-        let v6_filter = available("filter");
         Driver {
             backend,
             mode,
-            v6_filter,
-            v6_nat: v6_filter && available("nat"),
+            v6_filter: false,
+            v6_nat: false,
         }
     }
 
+    impl Driver {
+        /// Find out which IPv6 tables there are.
+        fn probe_v6(&mut self) -> Result<(), HostNetError> {
+            let has = |table| match self.backend {
+                Backend::Nft => Ok(true),
+                Backend::Ipt => {
+                    let args = ["--wait", "5", "-t", table, "-S"];
+                    has_table(output("ip6tables", &args, ""))
+                }
+            };
+            let filter = has("filter")?;
+            let nat = filter && has("nat")?;
+            (self.v6_filter, self.v6_nat) = (filter, nat);
+            Ok(())
+        }
+    }
+
+    /// Only a write that does not end in time is a [timeout](HostNetError::is_timeout): a table can
+    /// then have changed.
     fn run(program: &str, args: &[&str], script: &str) -> Result<(), HostNetError> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
-        let written = child.stdin.take().unwrap().write_all(script.as_bytes());
-        let output = child.wait_with_output()?;
+        let output = output(program, args, script).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => HostNetError::Io(e),
+            _ => HostNetError::Route(format!("{program}: {e}")),
+        })?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
                 "{program}: {}",
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        written?;
         Ok(())
     }
 
@@ -910,7 +1017,7 @@ mod system {
             let mut before = nft_objects()?;
             // Without the nf_tables variant for this family there is no listing, and no rules of it
             // to find. A host can have `iptables` and not `ip6tables`.
-            if !iptables_is_nft(family) {
+            if iptables_is_nft(family) != Some(true) {
                 return nft_live(family, table, &before);
             }
             for _ in 0..5 {
@@ -946,9 +1053,7 @@ mod system {
 
     pub(super) fn ipt_listing(family: Family, table: &str) -> Result<String, HostNetError> {
         let program = iptables(family);
-        let output = Command::new(program)
-            .args(["--wait", "5", "-t", table, "-S"])
-            .output()
+        let output = output(program, &["--wait", "5", "-t", table, "-S"], "")
             .map_err(|e| HostNetError::Route(format!("{program}: {e}")))?;
         if !output.status.success() {
             return Err(HostNetError::Route(format!(
@@ -962,20 +1067,31 @@ mod system {
     /// Remove what an earlier process left where this one does not write. Best effort, as Go's
     /// cleanup of both backends at start (wgengine/router/osrouter/router_linux.go:1944-1955,
     /// util/linuxfw/iptables.go:206-245, nftables_runner.go:2391-2446).
-    fn sweep_other_stores(used: Option<Backend>) {
+    fn sweep_other_stores(used: Option<Backend>, families: &[Family]) {
         // A host can have the nf_tables variant for one family and the legacy one for the other.
-        for family in Family::ALL {
-            for backend in other_stores(used, iptables_is_nft(family)) {
+        for &family in families {
+            let is_nft = match used {
+                // Both stores then, so an iptables that hangs does not keep the rules of nft in.
+                None => false,
+                // Without an answer, the other store can be the one with the new rules.
+                Some(_) => match iptables_is_nft(family) {
+                    Some(is_nft) => is_nft,
+                    None => continue,
+                },
+            };
+            for backend in other_stores(used, is_nft) {
                 sweep(backend, family, &TABLES, used.is_some());
             }
         }
     }
 
-    fn iptables_is_nft(family: Family) -> bool {
-        Command::new(iptables(family))
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("nf_tables"))
+    /// `None` if iptables did not answer in time. A missing one has no rules in the tables of nft.
+    fn iptables_is_nft(family: Family) -> Option<bool> {
+        match output(iptables(family), &["--version"], "") {
+            Ok(o) => Some(String::from_utf8_lossy(&o.stdout).contains("nf_tables")),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
+            Err(_) => Some(false),
+        }
     }
 
     /// The nf_tables variant of iptables and nft share their tables, but neither reads all that the
@@ -984,20 +1100,26 @@ mod system {
     /// iptables, the rules of nft have to go first, as Go cleans up before it starts
     /// (wgengine/router/osrouter/router_linux.go:1944-1955). When the earlier process used the same
     /// one, this changes nothing.
-    fn sweep_unreadable(used: Backend) {
+    fn sweep_unreadable(used: Backend, families: &[Family]) {
         if used != Backend::Ipt {
             return;
         }
         // Without nft, the sweep could not remove anything either.
         let objects = nft_objects().unwrap_or_default();
-        for family in Family::ALL {
-            if iptables_is_nft(family) {
+        for &family in families {
+            if iptables_is_nft(family) == Some(true) {
                 let readable = |table: &str| Backend::Ipt.live(family, table).is_ok();
                 let ours = |table: &str| {
                     let mut marks = nft_marks(family, table, &objects).into_iter();
                     marks.any(|m| m.tagged)
                 };
-                sweep(Backend::Nft, family, &tables_to_sweep(readable, ours), true);
+                let tables = tables_to_sweep(readable, ours);
+                // A table is not unreadable because iptables hung. Its old drops stay until the new
+                // rules can go in.
+                if process::hung() {
+                    return;
+                }
+                sweep(Backend::Nft, family, &tables, true);
             }
         }
     }
@@ -1012,33 +1134,50 @@ mod system {
 
     impl Firewall {
         pub(crate) fn apply(&mut self, routes: &HostRoutes, v6: bool) -> Result<(), HostNetError> {
+            self.late = None;
+            self.leave_v6 = false;
             // router_linux.go:1929-1943. Do not even probe on Synology.
             if Path::new("/usr/syno").is_dir() {
                 return Ok(());
             }
             if routes.netfilter.mode == NetfilterMode::Off {
                 self.replace(&[], false)?;
-                if !std::mem::replace(&mut self.swept, true) {
-                    sweep_other_stores(None);
-                }
+                self.valid_mark = false;
+                self.finish_sweep(None);
                 return Ok(());
             }
-            let mut driver = *self.driver.get_or_insert_with(detect);
+            let driver = self.driver.get_or_insert_with(|| {
+                self.v6_unknown = true;
+                detect()
+            });
+            let v6 = needs_v6(routes, v6);
+            // An answer that did not come must not keep the IPv4 rules out, and must not count as
+            // "no IPv6" either. So the rest goes in, and the caller has to try again.
+            let mut unknown = None;
+            if v6 && self.v6_unknown {
+                unknown = driver.probe_v6().err().map(|e| match e {
+                    HostNetError::Route(why) => why,
+                    e => e.to_string(),
+                });
+                self.v6_unknown = unknown.is_some();
+                self.leave_v6 = self.v6_unknown;
+            }
+            let mut driver = *driver;
             self.mode = driver.mode;
             driver.v6_filter &= v6;
             let tables = driver.tables(routes)?;
-            let enabling = routes.netfilter.mode == NetfilterMode::On
-                && !self.installed.iter().any(|t| t.name == "mangle");
+            // Not from the tables: a failed apply can leave `mangle` in without the setting.
+            let on = routes.netfilter.mode == NetfilterMode::On;
+            self.valid_mark &= on;
             if !self.swept {
-                sweep_unreadable(driver.backend);
+                sweep_unreadable(driver.backend, self.families());
             }
             self.replace(&tables, false)?;
             // Only now: the new rules are in, so removing old ones elsewhere opens no gap.
-            if !std::mem::replace(&mut self.swept, true) {
-                sweep_other_stores(Some(driver.backend));
-            }
+            self.finish_sweep(Some(driver.backend));
             // Go router_linux.go:573-582 leaves the shared sysctl enabled on shutdown.
-            if enabling
+            if on
+                && !std::mem::replace(&mut self.valid_mark, true)
                 && !std::env::var("TS_DEBUG_DISABLE_SRC_VALID_MARK")
                     .is_ok_and(|s| matches!(s.as_str(), "1" | "t" | "T" | "true" | "True" | "TRUE"))
                 && let Err(error) =
@@ -1046,7 +1185,30 @@ mod system {
             {
                 tracing::warn!(%error, "cannot enable src_valid_mark");
             }
+            self.late = unknown.or(self.late.take());
             Ok(())
+        }
+
+        /// The families whose tables this apply may change.
+        fn families(&self) -> &'static [Family] {
+            match self.leave_v6 {
+                true => &[Family::V4],
+                false => &Family::ALL,
+            }
+        }
+
+        /// Remove the rules of an earlier process, once. If a program hung in this change, it is not
+        /// known whether they are gone, and the next apply has to look again. Any other failure stays
+        /// best effort, as in Go.
+        fn finish_sweep(&mut self, used: Option<Backend>) {
+            if !self.swept {
+                sweep_other_stores(used, self.families());
+                self.swept = !self.leave_v6 && !process::hung();
+                self.late = (!self.swept).then(|| {
+                    "a program did not end in time, so rules of an earlier process can still be there"
+                        .into()
+                });
+            }
         }
 
         fn replace(&mut self, target: &[Table], cleanup: bool) -> Result<(), HostNetError> {
@@ -1075,7 +1237,7 @@ mod system {
             }
             // Without rules to remove, the next apply looks for the tools again: they may have
             // been installed or changed since.
-            if self.installed.is_empty() {
+            if self.is_empty() {
                 self.driver = None;
             }
         }
@@ -1085,7 +1247,7 @@ mod system {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::{BTreeMap, BTreeSet},
     };
 
@@ -1143,6 +1305,19 @@ mod tests {
         chains: RefCell<Chains>,
         /// The state after each transaction.
         history: RefCell<Vec<Chains>>,
+        calls: Cell<usize>,
+        hang: Cell<Option<Hang>>,
+    }
+
+    /// Which call of a program does not end in time.
+    #[derive(Clone, Copy)]
+    struct Hang {
+        /// Counted from 1.
+        call: usize,
+        /// Whether the later ones hang too.
+        all: bool,
+        /// Whether the change is in all the same.
+        works: bool,
     }
 
     type Chains = BTreeMap<(&'static str, String, String), Vec<String>>;
@@ -1171,6 +1346,28 @@ mod tests {
             })
         }
 
+        fn cleanup(&self, f: &mut Firewall, to: &[Table]) -> Result<(), HostNetError> {
+            f.reconcile(to, true, |family, table, tracked, new| {
+                let managed = !to.is_empty();
+                commit(self, Backend::Ipt, family, table, tracked, managed, new)
+            })
+        }
+
+        /// If this call hangs, whether its change is in.
+        fn hangs(&self) -> Option<bool> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            let hang = self.hang.get()?;
+            (n == hang.call || hang.all && n > hang.call).then_some(hang.works)
+        }
+
+        /// The rules without the chains that are empty: those do nothing.
+        fn acting(&self) -> Chains {
+            let mut chains = self.rules();
+            chains.retain(|_, rules| !rules.is_empty());
+            chains
+        }
+
         /// Only what is not an empty built-in chain.
         fn rules(&self) -> Chains {
             let mut chains = self.chains.borrow().clone();
@@ -1181,6 +1378,9 @@ mod tests {
 
     impl Kernel for FakeKernel {
         fn live(&self, family: Family, table: &str) -> Result<Live, HostNetError> {
+            if self.hangs().is_some() {
+                return Err(HostNetError::Route("the listing hangs".into()));
+            }
             let mut listing = String::new();
             for ((f, t, chain), rules) in self.chains.borrow().iter() {
                 if *f != family.flag() || t != table {
@@ -1197,6 +1397,11 @@ mod tests {
         }
 
         fn run(&self, family: Family, script: &str) -> Result<(), HostNetError> {
+            let hangs = self.hangs();
+            let late = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            if hangs == Some(false) {
+                return late();
+            }
             let fail = |line: &str| Err(HostNetError::Route(format!("line failed: {line}")));
             let mut next = self.chains.borrow().clone();
             let mut lines = script.lines();
@@ -1245,7 +1450,7 @@ mod tests {
             }
             self.history.borrow_mut().push(next.clone());
             *self.chains.borrow_mut() = next;
-            Ok(())
+            hangs.map_or(Ok(()), |_| late())
         }
     }
 
@@ -1747,11 +1952,39 @@ mod tests {
             netfilter: LinuxNetfilter {
                 mode: NetfilterMode::On,
                 snat_subnet_routes: true,
+                udp_port_v4: Some(41641),
+                udp_port_v6: Some(41642),
                 stateful_filtering: true,
                 ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    /// Before the underlay socket has a port, no rule for one goes in (Go v1.106.8
+    /// `wgengine/router/osrouter/router_linux.go:710-766`).
+    #[test]
+    fn port_zero_gets_no_rule() {
+        let mut routes = routes();
+        let rules = |routes: &HostRoutes| {
+            let mut all = String::new();
+            for backend in [Backend::Ipt, Backend::Nft] {
+                let driver = Driver {
+                    backend,
+                    mode: "test",
+                    v6_filter: true,
+                    v6_nat: true,
+                };
+                for table in driver.tables(routes).unwrap() {
+                    all += &install(backend, &table);
+                }
+            }
+            all.matches("dport").count()
+        };
+        assert_eq!(rules(&routes), 4);
+        routes.netfilter.udp_port_v4 = Some(0);
+        routes.netfilter.udp_port_v6 = Some(0);
+        assert_eq!(rules(&routes), 0);
     }
 
     /// The script for one table when nothing of ours is there yet.
@@ -1761,6 +1994,35 @@ mod tests {
             Backend::Nft => nft_live(table.family, table.name, &[]).unwrap(),
         };
         batch(backend, table.family, table.name, &live, Some(table))
+    }
+
+    /// Only an answer of the host itself says that it has no IPv6 firewall.
+    #[cfg(unix)]
+    #[test]
+    fn an_ip6tables_without_an_answer_is_asked_again() {
+        use std::{
+            io::{Error, ErrorKind},
+            os::unix::process::ExitStatusExt as _,
+            process::{ExitStatus, Output},
+        };
+        let ended = |code: i32, stderr: &str| {
+            Ok(Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            })
+        };
+        assert!(has_table(ended(0, "")).unwrap());
+        assert!(!has_table(Err(Error::from(ErrorKind::NotFound))).unwrap());
+        let no_table = "ip6tables: can't initialize ip6tables table `filter': Table does not exist";
+        assert!(!has_table(ended(3, no_table)).unwrap());
+
+        let hangs = Error::new(ErrorKind::TimedOut, "ip6tables did not end in time");
+        let error = has_table(Err(hangs)).unwrap_err().to_string();
+        assert!(error.contains("did not end in time; the IPv6"), "{error}");
+        let busy = "Another app is currently holding the xtables lock; waited 5s";
+        let error = has_table(ended(4, busy)).unwrap_err().to_string();
+        assert!(error.contains("waited 5s; the IPv6"), "{error}");
     }
 
     #[test]
@@ -1810,6 +2072,7 @@ mod tests {
 -A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.115.92.0/23 -j RETURN
 -A ts-input -m comment --comment ts-host-net ! -i tailscale0 -s 100.64.0.0/10 -j DROP
+-A ts-input -m comment --comment ts-host-net -p udp --dport 41641 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 -A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -o tailscale0 -s 100.64.0.0/10 -j DROP
@@ -1826,6 +2089,7 @@ COMMIT
 -I INPUT 1 -m comment --comment ts-host-net -j ts-input
 -I FORWARD 1 -m comment --comment ts-host-net -j ts-forward
 -A ts-input -m comment --comment ts-host-net -i tailscale0 -j ACCEPT
+-A ts-input -m comment --comment ts-host-net -p udp --dport 41642 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -i tailscale0 -j MARK --set-mark 0x40000/0xff0000
 -A ts-forward -m comment --comment ts-host-net -m mark --mark 0x40000/0xff0000 -j ACCEPT
 -A ts-forward -m comment --comment ts-host-net -o tailscale0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
@@ -2007,6 +2271,175 @@ flush chain ip filter ts-input
             .unwrap();
     }
 
+    #[test]
+    fn an_ipv6_port_needs_the_ipv6_tables_without_ipv6_on_the_tun() {
+        let mut routes = routes();
+        for (port, on_tun, want) in [
+            (Some(41641), false, true),
+            (Some(0), false, false),
+            (None, false, false),
+            (None, true, true),
+        ] {
+            routes.netfilter.udp_port_v6 = port;
+            assert_eq!(needs_v6(&routes, on_tun), want, "{port:?} {on_tun}");
+        }
+    }
+
+    /// A program that was stopped can have done its work. So nobody takes the table for unchanged: not
+    /// the rollback, not the next try, and not the stop of the node.
+    #[test]
+    fn a_table_that_changes_after_its_time_is_written_again() {
+        let late = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let old = IPT.tables(&routes()).unwrap();
+        let mut new = old.clone();
+        new[0].rules.pop();
+        let mut firewall = Firewall::default();
+        firewall
+            .reconcile(&old, false, |_, _, _, _| Ok(()))
+            .unwrap();
+        firewall.swept = true;
+        assert!(
+            firewall
+                .reconcile(&new, false, |_, _, _, _| late())
+                .is_err()
+        );
+        // The rollback does not end in time either.
+        for cleanup in [true, false] {
+            let mut written = vec![];
+            let result = firewall.reconcile(&old, cleanup, |family, table, _, _| {
+                written.push((family, table.to_owned()));
+                if cleanup { late() } else { Ok(()) }
+            });
+            assert_eq!(result.is_err(), cleanup);
+            assert_eq!(written, [(Family::V4, "filter".to_owned())]);
+        }
+        firewall
+            .reconcile(&old, false, |_, _, _, _| panic!("redundant write"))
+            .unwrap();
+
+        // The first table of a new node, which stops before the next try.
+        let mut firewall = Firewall::default();
+        assert!(
+            firewall
+                .reconcile(&old, false, |_, _, _, _| late())
+                .is_err()
+        );
+        let mut taken_out = vec![];
+        firewall
+            .reconcile(&[], true, |family, table, tracked, _| {
+                taken_out.push((family, table.to_owned(), tracked));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(taken_out, [(Family::V4, "filter".to_owned(), true)]);
+    }
+
+    /// Each program of an update hangs once, and also all that follow. The change can be in or not. Then
+    /// comes the rollback or not, and the next update or the stop. In the end the rules are the wanted
+    /// ones, and an update that says it worked has them too.
+    #[test]
+    fn the_rules_are_right_after_any_program_that_hangs() {
+        let mut other = routes();
+        other.netfilter.udp_port_v4 = Some(5000);
+        other.netfilter.udp_port_v6 = None;
+        let mut no_divert = routes();
+        no_divert.netfilter.mode = NetfilterMode::NoDivert;
+        let mut targets = vec![vec![]];
+        targets.extend([routes(), other, no_divert].map(|r| IPT.tables(&r).unwrap()));
+        let want = |target: &[Table]| {
+            let kernel = FakeKernel::default();
+            kernel.install(target);
+            kernel.acting()
+        };
+        let hanging = |from: &[Table], to: &[Table], swept, hang| {
+            let kernel = FakeKernel::default();
+            let mut firewall = Firewall::default();
+            kernel.reconcile(&mut firewall, from).unwrap();
+            firewall.swept = swept;
+            kernel.calls.set(0);
+            kernel.hang.set(Some(hang));
+            let result = kernel.reconcile(&mut firewall, to);
+            (kernel, firewall, result)
+        };
+        let mut hangs = 0;
+        for (from, to) in targets
+            .iter()
+            .flat_map(|a| targets.iter().map(move |b| (a, b)))
+        {
+            for (swept, all, works) in (0..8).map(|n| (n & 1 == 0, n & 2 == 0, n & 4 == 0)) {
+                for call in 1.. {
+                    let hang = Hang { call, all, works };
+                    let (kernel, _, result) = hanging(from, to, swept, hang);
+                    if kernel.calls.get() < call {
+                        break;
+                    }
+                    hangs += 1;
+                    if result.is_ok() {
+                        assert_eq!(kernel.acting(), want(to), "{call} {all} {works}");
+                    }
+                    for (rollback, next) in [false, true]
+                        .iter()
+                        .flat_map(|r| targets.iter().map(move |t| (*r, t)))
+                    {
+                        let (kernel, mut firewall, _) = hanging(from, to, swept, hang);
+                        if rollback {
+                            drop(kernel.cleanup(&mut firewall, from));
+                        }
+                        kernel.hang.set(None);
+                        // An empty target is the stop.
+                        match next.is_empty() {
+                            true => kernel.cleanup(&mut firewall, next).unwrap(),
+                            false => kernel.reconcile(&mut firewall, next).unwrap(),
+                        }
+                        assert_eq!(
+                            kernel.acting(),
+                            want(next),
+                            "{call} {all} {works} rollback: {rollback}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(hangs > 500, "{hangs}");
+    }
+
+    /// `ip6tables` did not say which tables there are. The IPv6 rules of an earlier process stay until
+    /// it does. Then they are replaced, or go if the host has no use for them.
+    #[test]
+    fn ipv6_rules_stay_until_it_is_known_what_the_host_has() {
+        let all = IPT.tables(&routes()).unwrap();
+        let v4: Vec<Table> = (all.iter().filter(|t| t.family == Family::V4))
+            .cloned()
+            .collect();
+        let old = {
+            let mut old = routes();
+            old.netfilter.udp_port_v6 = Some(4999);
+            IPT.tables(&old).unwrap()
+        };
+        let v6_of = |mut chains: Chains| {
+            chains.retain(|key, _| key.0 == Family::V6.flag());
+            chains
+        };
+        for next in [&all, &v4] {
+            let kernel = FakeKernel::default();
+            kernel.install(&old);
+            let before = v6_of(kernel.acting());
+            assert!(!before.is_empty());
+            let mut firewall = Firewall {
+                leave_v6: true,
+                ..Firewall::default()
+            };
+            kernel.reconcile(&mut firewall, &v4).unwrap();
+            assert_eq!(v6_of(kernel.acting()), before);
+
+            firewall.leave_v6 = false;
+            kernel.reconcile(&mut firewall, next).unwrap();
+            let clean = FakeKernel::default();
+            clean.install(next);
+            assert_eq!(kernel.acting(), clean.acting());
+        }
+    }
+
     /// Tests against the packet filter of the running kernel. They need root and a network
     /// namespace of their own, because they rewrite every table in it:
     /// `sudo unshare -n <test binary> --ignored --test-threads=1 on_a_real_kernel`.
@@ -2018,6 +2451,7 @@ flush chain ip filter ts-input
             super::system::{OverIptables, ipt_listing, nft_objects},
             *,
         };
+        use crate::process;
 
         fn sh(script: &str) -> String {
             let out = Command::new("sh").args(["-ec", script]).output().unwrap();
@@ -2424,8 +2858,10 @@ flush chain ip filter ts-input
             };
             assert_eq!(hooks(), [1, 1]);
 
-            // To iptables without IPv6: its old rules go as well.
-            firewall(Backend::Ipt).apply(&on, false).unwrap();
+            // To iptables without IPv6 and without an IPv6 port: its old rules go as well.
+            let mut without_v6 = on.clone();
+            without_v6.netfilter.udp_port_v6 = None;
+            firewall(Backend::Ipt).apply(&without_v6, false).unwrap();
             assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 0] });
             let ip6 = sh("nft list ruleset ip6; ip6tables-save");
             assert!(!ip6.contains("ts-"), "{ip6}");
@@ -2436,6 +2872,180 @@ flush chain ip filter ts-input
             firewall(Backend::Ipt).apply(&on, true).unwrap();
             assert!(sh(&list).contains("ts-forward"));
             assert_eq!(hooks(), if nft_is_v4 { [1, 0] } else { [0, 1] });
+        }
+
+        // The first apply gets the IPv4 rules in, but not the IPv6 ones. Without `src_valid_mark`, a
+        // host with a strict `rp_filter` drops the replies to the marked traffic of the node.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_retry_after_half_of_the_rules_sets_src_valid_mark() {
+            const CHILD: &str = "TS_TEST_SRC_VALID_MARK";
+            const MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
+            let Some(dir) = std::env::var_os(CHILD) else {
+                reset();
+                let dir = sh("mktemp -d").trim().to_owned();
+                sh(&format!(
+                    "for i in sh mv nft iptables iptables-restore ip6tables; do
+                        ln -s \"$(command -v $i)\" {dir}/$i; done
+                    ln -s \"$(command -v ip6tables-restore)\" {dir}/later"
+                ));
+                let name = std::thread::current().name().unwrap().to_owned();
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "--test-threads=1", &name])
+                    .env("PATH", &dir)
+                    .env(CHILD, &dir)
+                    .output()
+                    .unwrap();
+                sh(&format!("rm -r {dir}"));
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("1 passed; 0 failed"), "{out:?}");
+                return;
+            };
+            let dir = dir.into_string().unwrap();
+            std::fs::write(MARK, "0").unwrap();
+            let on = with_mode(NetfilterMode::On);
+            let mut firewall = firewall(Backend::Ipt);
+            firewall.apply(&on, true).unwrap_err();
+            assert!(sh("iptables -t mangle -S").contains("CONNMARK"));
+
+            sh(&format!("mv {dir}/later {dir}/ip6tables-restore"));
+            firewall.apply(&on, true).unwrap();
+            assert_eq!(std::fs::read_to_string(MARK).unwrap().trim(), "1");
+        }
+
+        // The clean-up hangs after the new rules are in. The next apply has to do it, or the old drops
+        // stay in force until the node restarts.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_sweep_that_hangs_is_done_by_the_next_apply() {
+            const CHILD: &str = "TS_TEST_SWEEP_HANGS";
+            let Some(dir) = std::env::var_os(CHILD) else {
+                for variant in ["legacy", "nft"] {
+                    reset();
+                    let dir = sh("mktemp -d").trim().to_owned();
+                    sh(&format!(
+                        "for i in sh nft sleep mv; do ln -s \"$(command -v $i)\" {dir}/$i; done
+                        for i in '' -restore -save; do
+                            ln -s \"$(command -v iptables-{variant}$i)\" {dir}/iptables$i
+                            ln -s \"$(command -v ip6tables-{variant}$i)\" {dir}/ip6tables$i
+                        done
+                        printf '#!/bin/sh\nexec sleep 98765\n' > {dir}/hangs
+                        chmod +x {dir}/hangs"
+                    ));
+                    let name = std::thread::current().name().unwrap().to_owned();
+                    let out = Command::new(std::env::current_exe().unwrap())
+                        .args(["--ignored", "--exact", "--test-threads=1", &name])
+                        .env("PATH", &dir)
+                        .env(CHILD, &dir)
+                        .output()
+                        .unwrap();
+                    sh(&format!(
+                        "for i in iptables ip6tables; do for t in filter nat mangle; do
+                            {dir}/$i -t $t -F; {dir}/$i -t $t -X; done; done; rm -r {dir}"
+                    ));
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    assert!(text.contains("1 passed; 0 failed"), "{variant}: {out:?}");
+                }
+                return;
+            };
+            let dir = dir.into_string().unwrap();
+            let on = with_mode(NetfilterMode::On);
+            let legacy = !sh("ip6tables --version").contains("nf_tables");
+            let old = || sh("ip6tables -t filter -S").contains("ts-forward");
+            let hooks = || {
+                ["ip", "ip6"].map(|family| {
+                    let table = sh(&format!("nft list table {family} filter"));
+                    table.matches("jump ts-input").count()
+                })
+            };
+
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            assert!(old());
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/works; mv {dir}/hangs {dir}/ip6tables"
+            ));
+            let mut nft = firewall(Backend::Nft);
+            process::change(process::REST_LIMIT, || nft.apply(&on, true)).unwrap();
+            // Beside the old ones, if iptables could not tell what they are.
+            assert!(hooks().iter().all(|n| *n > 0), "the new rules are in");
+            let late = nft.late().is_some();
+
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/hangs; mv {dir}/works {dir}/ip6tables"
+            ));
+            assert!(!legacy || old(), "nothing removed them yet");
+            process::change(process::REST_LIMIT, || nft.apply(&on, true)).unwrap();
+            assert!(!legacy || !old(), "the old rules stay");
+            assert_eq!(hooks(), [1, 1]);
+            assert!(late, "the caller has to know that it must try again");
+            assert_eq!(nft.late(), None);
+
+            // Without firewall management, the rules of nft go although ip6tables hangs.
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/works; mv {dir}/hangs {dir}/ip6tables"
+            ));
+            let mut off = Firewall::default();
+            process::change(process::REST_LIMIT, || {
+                off.apply(&with_mode(NetfilterMode::Off), true)
+            })
+            .unwrap();
+            assert_eq!(hooks(), [0, 0]);
+            assert!(off.late().is_some(), "ip6tables can still have some");
+            sh(&format!(
+                "mv {dir}/ip6tables {dir}/hangs; mv {dir}/works {dir}/ip6tables"
+            ));
+        }
+
+        // One hang of ip6tables, at the first question of the new process. All later calls work, so it
+        // could take the old IPv6 rules out.
+        #[test]
+        #[ignore = "needs root in its own network namespace"]
+        fn a_probe_that_hangs_leaves_the_ipv6_rules_of_an_earlier_process() {
+            const CHILD: &str = "TS_TEST_V6_PROBE_HANGS";
+            let Some(dir) = std::env::var_os(CHILD) else {
+                reset();
+                let dir = sh("mktemp -d").trim().to_owned();
+                sh(&format!(
+                    "for i in sh nft sleep mv iptables iptables-restore ip6tables-restore; do
+                        ln -s \"$(command -v $i)\" {dir}/$i; done
+                    mkdir {dir}/real
+                    ln -s \"$(command -v ip6tables)\" {dir}/real/ip6tables
+                    printf '#!/bin/sh\nif [ -e {dir}/once ]; then mv {dir}/once {dir}/done; exec sleep 98765; fi\nexec {dir}/real/ip6tables \"$@\"\n' > {dir}/ip6tables
+                    chmod +x {dir}/ip6tables"
+                ));
+                let name = std::thread::current().name().unwrap().to_owned();
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "--test-threads=1", &name])
+                    .env("PATH", &dir)
+                    .env(CHILD, &dir)
+                    .output()
+                    .unwrap();
+                sh(&format!("rm -r {dir}"));
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("1 passed; 0 failed"), "{out:?}");
+                return;
+            };
+            let dir = dir.into_string().unwrap();
+            let mut on = with_mode(NetfilterMode::On);
+            firewall(Backend::Ipt).apply(&on, true).unwrap();
+            let v6 = || sh("for t in filter nat mangle; do ip6tables -t $t -S; done");
+            let old = v6();
+            assert!(old.contains("ts-forward"));
+
+            sh(&format!(": > {dir}/once"));
+            on.netfilter.udp_port_v4 = Some(5001);
+            on.netfilter.udp_port_v6 = Some(5002);
+            let mut new = firewall(Backend::Ipt);
+            new.v6_unknown = true;
+            process::change(process::REST_LIMIT, || new.apply(&on, true)).unwrap();
+            assert!(new.late().unwrap().contains("ip6tables"));
+            assert_eq!(v6(), old);
+            assert!(sh("iptables -S").contains("--dport 5001"));
+
+            process::change(process::REST_LIMIT, || new.apply(&on, true)).unwrap();
+            assert_eq!(new.late(), None);
+            assert!(v6().contains("--dport 5002"));
+            assert_eq!(v6().matches("-j ts-input").count(), 1);
         }
 
         // With legacy iptables the two backends hold separate rules, and the kernel applies both.

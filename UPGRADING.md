@@ -180,6 +180,14 @@ These changes are in `ts_control_serde`, `ts_packetfilter_serde`, `ts_nodecapabi
   server makes them. End a pattern that lists its fields with `..`.
 - An `inactivity_timeout` of 10 minutes in the `russh` server config counts as not set, because it is the
   default of `russh`. For a limit of 10 minutes, set the environment variable `TS_SSH_IDLE_TIMEOUT=10m`.
+- A login shell can now outlive its client. Before, the server killed the shell when the client left or
+  its connection was lost. Now the shell gets a hangup, as in Go, and a shell that ignores the hangup
+  runs on.
+  - Once the whole connection has ended, removing the user's access in the policy no longer stops such a
+    shell. While the connection is open, it still does.
+  - To limit how long such a shell can run, set a session duration (`sessionDuration`) in the policy. It
+    also counts after the client has left.
+  - To stop such a shell at once, end its processes on the host.
 - If you have your own `TailnetServer`, keep the sender that `set_login_deadline` gets until the client
   has logged in, then drop it. If you do not keep it, all open connections of a peer count against the
   limit for connections that have not logged in.
@@ -248,6 +256,18 @@ The `Device` API is unchanged. For direct users of the async packet engine:
 - `ts_netcheck::ProbeReply` has the new field `sent`. If you implement `ts_netcheck::ProbeSocket`, set
   it to the time at which you hand the probe to the socket, after any wait for the socket.
   `ts_magicsock::NetcheckReply` has the same field, so you can copy it from there.
+
+### Host networking on Linux
+
+- `ts_host_net::LinuxNetfilter` has the new fields `udp_port_v4` and `udp_port_v6`. Set them to the port
+  of your WireGuard socket if the firewall must let it in, or to `None`. `Device` does this for you.
+- `ts_host_net::HostRoutes` has the new field `service_addrs`. Set it to the addresses of the Tailscale
+  Services that the node hosts. The first apply that succeeds with a list takes every other address in the
+  Tailscale ranges off the interface, whoever put it there, because an earlier process can have left it.
+  Later applies do not look again, also if the list changes. With `None`, nothing that an earlier process
+  left is taken off.
+- `ts_host_net::HostNet::teardown` also takes `HostRoutes::self_v4` off the interface, also if no apply
+  succeeded. If you go on using an interface that outlives the node, put that address on it again.
 
 ## 0.70.0
 

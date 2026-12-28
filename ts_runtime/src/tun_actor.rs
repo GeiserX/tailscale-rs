@@ -198,6 +198,8 @@ pub struct TunActor {
 
     /// Exponential backoff attempt counter for pending withdrawal cleanup / live-recovery retries.
     withdrawal_cleanup_attempt: u32,
+    /// The last failure of a route apply that is in the log, until an apply succeeds.
+    logged_route_failure: Option<String>,
 
     /// Generation counter for [`WithdrawalCleanupRetry`] messages so a retry already queued in
     /// the actor mailbox when cleanup succeeds or the tunnel becomes live is ignored.
@@ -303,7 +305,7 @@ impl HostGuard {
         routes: &ts_host_net::HostRoutes,
         router_health_tx: &FailureTx,
     ) -> Result<(), ts_host_net::HostNetError> {
-        let result = self.host.apply_routes(routes);
+        let result = off_worker(|| self.host.apply_routes(routes));
         set_router_health(router_health_tx, result.as_ref().err());
         result
     }
@@ -375,7 +377,7 @@ impl HostGuard {
             tracing::warn!(?skipped, "skipping invalid host DNS domains");
         }
         let withdraws = config.is_withdrawal();
-        match self.host.apply_dns(&config) {
+        match off_worker(|| self.host.apply_dns(&config)) {
             Ok(()) => {
                 self.last_applied_dns = Some(self.host.reachable_dns(&desired));
                 self.dns_gaps.invalid_domains = skipped;
@@ -410,6 +412,16 @@ impl HostGuard {
 impl Drop for HostGuard {
     fn drop(&mut self) {
         self.host.teardown();
+    }
+}
+
+/// Do `work` that waits for other programs. The other tasks of this worker thread go to another one,
+/// except on a current-thread runtime, which has no other.
+fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -795,6 +807,7 @@ pub(crate) fn host_routes_from_node(
         lan_routes_v6,
         local_routes,
         local_routes_v6,
+        service_addrs: Some(node.service_addresses()),
     }
 }
 
@@ -823,6 +836,8 @@ fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_ne
         lan_routes_v6: Vec::new(),
         local_routes: Vec::new(),
         local_routes_v6: Vec::new(),
+        // Go sends an empty config here, which skips the search for stale addresses.
+        service_addrs: None,
     }
 }
 
@@ -2513,6 +2528,9 @@ impl TunActor {
         // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
         self.if_name = Some(if_name);
         self.host_guard = Some(HostGuard::new(host));
+        // From before the routes go in, so that no change of the port is missed.
+        #[cfg(any(target_os = "linux", test))]
+        self.follow_underlay(slf.clone());
         // Host-route gating is read live from `Env` on every apply: subnet routes are gated on
         // `--accept-routes`, and the host `/0` is installed whenever an exit node is configured
         // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list arrives, so
@@ -2526,6 +2544,42 @@ impl TunActor {
         self.reconcile_host_dns();
         self.sync_withdrawal_cleanup_retry(slf);
         Ok(())
+    }
+
+    /// Apply the routes again whenever the underlay socket moves.
+    #[cfg(any(target_os = "linux", test))]
+    fn follow_underlay(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        let mut addr = self.env.underlay_addr.subscribe();
+        self.joinset.spawn(async move {
+            while addr.changed().await.is_ok() {
+                let Some(slf) = slf.upgrade() else {
+                    return;
+                };
+                if slf.tell(UnderlayMoved).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// [`log_resteer_failure`], but not again for each retry that fails for the same reason.
+    fn log_route_failure(&mut self, error: &ts_host_net::HostNetError) {
+        if error.is_new(&mut self.logged_route_failure) {
+            log_resteer_failure(error);
+        }
+    }
+
+    /// Apply the routes again. When they come back after a failed try, DNS comes back with them: no
+    /// retry is left that could do it.
+    #[cfg(any(target_os = "linux", test))]
+    fn apply_routes_and_dns(&mut self) {
+        let exit_node_configured = self.env.exit_node().is_some();
+        if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+            self.log_route_failure(&e);
+        }
+        if !self.routes_withdrawn {
+            self.reconcile_host_dns();
+        }
     }
 
     /// Recompute the host routes from the live preferences and the retained peers, and apply
@@ -2573,6 +2627,7 @@ impl TunActor {
             // Go v1.106.0 ipn/ipnlocal/local.go:6929-6945,7199-7204.
             // Withdrawal above uses the empty router config, including mode off.
             let prefs = *self.env.linux_netfilter_rx.borrow();
+            let (udp_port_v4, udp_port_v6) = udp_ports(*self.env.underlay_addr.borrow());
             routes.new_exit_node = new_exit_node;
             routes.netfilter = ts_host_net::LinuxNetfilter {
                 mode: match prefs.mode {
@@ -2583,6 +2638,8 @@ impl TunActor {
                 snat_subnet_routes: prefs.snat_subnet_routes,
                 stateful_filtering: prefs.stateful_filtering,
                 remove_cgnat_drop_rule: self_node.has_node_attr("disable-linux-cgnat-drop-rule"),
+                udp_port_v4,
+                udp_port_v6,
             };
             routes
         };
@@ -2597,6 +2654,9 @@ impl TunActor {
             if exit_node_configured && !self.withdrawn {
                 self.exit_node_applied = true;
             }
+        }
+        if result.is_ok() {
+            self.logged_route_failure = None;
         }
         self.route_apply_pending = result
             .as_ref()
@@ -2672,6 +2732,7 @@ impl kameo::Actor for TunActor {
             withdrawal_cleanup_retry: None,
             withdrawal_cleanup_for_withdrawn: None,
             withdrawal_cleanup_attempt: 0,
+            logged_route_failure: None,
             withdrawal_cleanup_gen: 0,
             dns_view,
             queries: Queries::default(),
@@ -2779,7 +2840,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         {
             // The caller is told that the routes are there, and an apply skips those that it takes
             // for installed.
-            guard.host.restore_exit_routes();
+            off_worker(|| guard.host.restore_exit_routes());
         }
         let new_exit_node = !self.exit_node_applied;
         let result = self.apply_host_routes(exit_node_configured);
@@ -2797,7 +2858,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         );
         if (routes_went_in(&result) && !without_v4) || self.withdrawn {
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             select();
             self.reconcile_host_dns();
@@ -2816,13 +2877,13 @@ impl Message<ApplyHostRoutesNow> for TunActor {
             // its exit routes (such as IPv4 disabled on the Windows TUN adapter), `has_exit_routes`
             // returns false and we fail closed below.
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             select();
             Ok(())
         } else {
             if let Err(ref e) = result {
-                log_resteer_failure(e);
+                self.log_route_failure(e);
             }
             Err(Error {
                 kind: crate::ErrorKind::HostRoutesFailed,
@@ -2925,7 +2986,7 @@ impl TunActor {
             let routes = state.and_then(|_| self.apply_host_routes(exit_node_configured));
             self.reconcile_host_dns();
             if let Some(Err(e)) = routes {
-                log_resteer_failure(&e);
+                self.log_route_failure(&e);
             }
         }
         if self.host_guard.is_some() || new_self.is_none() {
@@ -2964,16 +3025,24 @@ impl TunActor {
 
         // Program host routes/DNS before any packet flows. Host networking that cannot start is
         // fatal, as Go's router creation and first `router.Set(nil)` are (v1.106.0
-        // `wgengine/userspace.go:580-584`). `apply_*`/`teardown` are synchronous (they shell out
-        // via `std::process`); called directly here rather than via `block_in_place` because the
-        // commands are fast (device creation above is likewise effectively blocking) and
-        // `block_in_place` would panic under a current-thread runtime.
+        // `wgengine/userspace.go:580-584`). `apply_*` wait for the programs they start, so they
+        // go through [`off_worker`].
         let host = match ts_host_net::host_net() {
             Ok(h) => h,
             Err(e) => {
                 stop_on_start_failure(ctx, "host networking is unavailable", &e);
                 return;
             }
+        };
+        #[cfg(target_os = "linux")]
+        let restore_rules = {
+            let actor = ctx.actor_ref().downgrade();
+            crate::netmon::restore_deleted_rules(async move || {
+                let Some(actor) = actor.upgrade() else {
+                    return false;
+                };
+                actor.tell(RulesDeleted).await.is_ok()
+            })
         };
         if let Err(e) = self.start_host(host, device.name(), ctx.actor_ref().downgrade()) {
             stop_on_start_failure(ctx, "host route programming failed", &e);
@@ -2985,6 +3054,9 @@ impl TunActor {
             index,
         });
         self.env.tun_iface.send_replace(tun_identity);
+
+        #[cfg(target_os = "linux")]
+        self.joinset.spawn(restore_rules);
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -3049,7 +3121,7 @@ impl Message<crate::MajorLinkChange> for TunActor {
         if (rescan_lan || retry_recovery || self.route_apply_pending)
             && let Some(Err(e)) = self.apply_host_routes(exit_node_configured)
         {
-            log_resteer_failure(&e);
+            self.log_route_failure(&e);
         }
 
         // DNS after the routes, as on every other path: which nameservers the host can reach depends
@@ -3070,6 +3142,50 @@ impl Message<crate::MajorLinkChange> for TunActor {
         }
         self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
     }
+}
+
+/// Another program deleted policy rules of this device: put back what is missing (Go v1.106.8
+/// `wgengine/router/osrouter/router_linux.go:334-373`).
+#[cfg(target_os = "linux")]
+struct RulesDeleted;
+
+#[cfg(target_os = "linux")]
+impl Message<RulesDeleted> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: RulesDeleted, ctx: &mut Context<Self, Self::Reply>) {
+        let Some(guard) = self.host_guard.as_mut() else {
+            return;
+        };
+        guard.host.restore_exit_routes();
+        self.apply_routes_and_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// The underlay socket is at another port: let the firewall accept that one instead (Go v1.106.8
+/// `wgengine/router/osrouter/router_linux.go:710-766`).
+#[cfg(any(target_os = "linux", test))]
+struct UnderlayMoved;
+
+#[cfg(any(target_os = "linux", test))]
+impl Message<UnderlayMoved> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: UnderlayMoved, ctx: &mut Context<Self, Self::Reply>) {
+        self.apply_routes_and_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// The UDP ports of the underlay socket for IPv4 and IPv6. A socket on `[::]` serves both.
+fn udp_ports(underlay: Option<SocketAddr>) -> (Option<u16>, Option<u16>) {
+    let port = |serves: bool| underlay.filter(|_| serves).map(|a| a.port());
+    let ip = underlay.map(|a| a.ip());
+    (
+        port(ip.is_some_and(|ip| ip.is_ipv4() || ip.is_unspecified())),
+        port(ip.is_some_and(|ip| ip.is_ipv6())),
+    )
 }
 
 /// Stop the TUN actor after its data path failed to start.
@@ -3173,7 +3289,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             if self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
                 if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-                    log_resteer_failure(&e);
+                    self.log_route_failure(&e);
                 }
             }
             if self.dns_retry_pending.is_some() {
@@ -3189,7 +3305,7 @@ impl Message<WithdrawalCleanupRetry> for TunActor {
             if self.routes_withdrawn || self.route_apply_pending {
                 let exit_node_configured = self.env.exit_node().is_some();
                 if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
-                    log_resteer_failure(&e);
+                    self.log_route_failure(&e);
                 }
             }
             if !self.routes_withdrawn || self.dns_retry_pending == Some(PendingDnsRetry::Withdraw) {
@@ -8383,6 +8499,39 @@ pub(crate) mod tests {
             assert_eq!(*env.firewall_mode.borrow(), "ipt-default");
         }
 
+        /// The firewall accepts the UDP port of the node, and follows it to another one.
+        #[tokio::test(start_paused = true)]
+        async fn the_firewall_follows_the_underlay_port() {
+            let (actor, env, _prefs, _health, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let v4 = |port| core::net::SocketAddr::from(([0; 4], port));
+            let v6 = |port| core::net::SocketAddr::from(([0; 16], port));
+            env.underlay_addr.send_replace(Some(v4(41641)));
+            actor
+                .ask(super::super::StartHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let ports = || {
+                let log = log.lock().unwrap();
+                let netfilter = log.route_calls.last().unwrap().netfilter;
+                (netfilter.udp_port_v4, netfilter.udp_port_v6)
+            };
+            assert_eq!(ports(), (Some(41641), None));
+            for (addr, expected) in [
+                (Some(v4(41642)), (Some(41642), None)),
+                (Some(v6(41643)), (Some(41643), Some(41643))),
+                (None, (None, None)),
+            ] {
+                env.underlay_addr.send_replace(addr);
+                tokio::time::sleep(core::time::Duration::from_secs(1)).await;
+                assert_eq!(ports(), expected);
+            }
+        }
+
         /// The retry after a refused address brings the IPv6 nameserver along.
         #[tokio::test(start_paused = true)]
         async fn a_retried_ipv6_address_brings_its_nameserver() {
@@ -9687,6 +9836,36 @@ pub(crate) mod tests {
             assert_eq!(l.dns_calls.last().unwrap().nameservers, magic_dns());
         }
 
+        /// The routes come back after a failed try, because the firewall follows a new port or because
+        /// rules are put back. DNS must come back with them, since nothing is left to retry then.
+        #[tokio::test]
+        async fn routes_that_come_back_for_another_reason_bring_dns_back() {
+            for rules in [false, true] {
+                if rules && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let (actor, log, _keep) = start_with_dns(false).await;
+                let peer = super::tailnet_peer("peer", 3, "100.64.0.3", &[]);
+                let live = peer_state_with(&[&peer]);
+                let withdrawn = Arc::new(PeerState {
+                    withdrawn: true,
+                    ..(*live).clone()
+                });
+                actor.ask(withdrawn).await.unwrap();
+                assert_eq!(registered(&log), Vec::<std::net::IpAddr>::new());
+                let busy = Err("route busy".to_owned());
+                log.lock().unwrap().route_results.push_back(busy);
+                actor.ask(live).await.unwrap();
+                assert_eq!(registered(&log), Vec::<std::net::IpAddr>::new());
+                match rules {
+                    #[cfg(target_os = "linux")]
+                    true => actor.ask(super::super::RulesDeleted).await.unwrap(),
+                    _ => actor.ask(super::super::UnderlayMoved).await.unwrap(),
+                }
+                assert_eq!(registered(&log), magic_dns(), "rules: {rules}");
+            }
+        }
+
         // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
         // Go reconfigures DNS with an empty dns.Config{}, so no exit-node DoH is active even when
         // the withdrawn PeerState retains peer rows for status. Neither the withdrawn PeerState nor
@@ -9883,7 +10062,7 @@ pub(crate) mod tests {
             actor.ask(withdrawn).await.unwrap();
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: busy")
             );
             assert!(!dns_on(&log));
 
@@ -10036,7 +10215,7 @@ pub(crate) mod tests {
             actor.ask(withdrawn.clone()).await.unwrap();
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: busy")
             );
             assert!(!dns_on(&log));
             let after_withdraw = log.lock().unwrap().route_calls.len();
@@ -10054,7 +10233,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
             assert!(!dns_on(&log));
 
@@ -10158,7 +10337,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
             let after_recovery = log.lock().unwrap().route_calls.len();
 
@@ -10252,7 +10431,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 router_health_rx.borrow().as_deref(),
-                Some("route cleanup failed: 0.0.0.0/1: still busy")
+                Some("not all host routes are right yet: 0.0.0.0/1: still busy")
             );
 
             // Backoff doubles to 2s: 1s later is too early.
@@ -11537,6 +11716,109 @@ pub(crate) mod tests {
             assert_eq!(result, (true, true));
         }
 
+        /// `iptables-restore` hangs in the middle of the first setup. The node stops waiting, says so in
+        /// router health, keeps the rule that drops spoofed addresses, and completes the setup by itself.
+        #[cfg(target_os = "linux")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root"]
+        async fn root_a_firewall_program_that_hangs_is_killed_and_tried_again() {
+            use std::{
+                os::unix::fs::PermissionsExt as _,
+                time::{Duration, Instant},
+            };
+
+            use ts_test_util::{firewall_rules, sh};
+
+            let path = module_path!().split_once("::").unwrap().1;
+            let name = "root_a_firewall_program_that_hangs_is_killed_and_tried_again";
+            if !ts_test_util::in_new_netns(&format!("{path}::{name}")) {
+                return;
+            }
+            for command in [
+                "ip link set lo up",
+                "ip link add ts0 type dummy",
+                "ip addr add 100.64.0.1/32 dev ts0",
+                "ip link set ts0 up",
+                // What a crashed node left.
+                "iptables -N ts-input",
+                "iptables -A ts-input ! -i ts0 -s 100.64.0.0/10 -j DROP",
+                "iptables -I INPUT -m comment --comment ts-host-net -j ts-input",
+            ] {
+                sh(command);
+            }
+            // Before the real one in `PATH`, in the mount namespace of this test. It hangs once, in the
+            // `nat` table, which comes after `filter`.
+            let real = sh("which iptables-restore");
+            sh("mount -t tmpfs tmpfs /usr/local/sbin");
+            let program = "/usr/local/sbin/iptables-restore";
+            let script = format!(
+                "#!/bin/sh\nrules=$(cat)\ncase \"$rules\" in *'*nat'*)\n\
+                 if rm /usr/local/sbin/hang 2>/dev/null; then\n\
+                 echo $$ > /usr/local/sbin/pid\nexec sleep 98765\nfi ;;\nesac\n\
+                 printf '%s\\n' \"$rules\" | {} \"$@\"\n",
+                real.trim()
+            );
+            std::fs::write(program, script).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write("/usr/local/sbin/hang", "").unwrap();
+            assert_eq!(sh("which iptables-restore").trim(), program);
+            let guarded = || {
+                let rules = sh("iptables -S");
+                rules.contains("-j ts-input") && rules.contains("-s 100.64.0.0/10 ! -i ts0")
+            };
+            assert!(guarded(), "{}", sh("iptables -S"));
+
+            let (actor, _env, prefs, _dns_health_rx, mut router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(false).await;
+            prefs
+                .linux_netfilter
+                .send_replace(ts_control::LinuxNetfilter {
+                    mode: ts_control::NetfilterMode::On,
+                    snat_subnet_routes: true,
+                    ..Default::default()
+                });
+            actor
+                .ask(AttachHostForTest {
+                    host: ts_host_net::host_net().unwrap(),
+                    if_name: "ts0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let start = Instant::now();
+            actor.ask(peer_state_with(&[])).await.unwrap();
+            let took = start.elapsed();
+            assert!(took > Duration::from_secs(9), "{took:?}: nothing hung");
+            assert!(took < Duration::from_secs(20), "{took:?}");
+            let health = router_health_rx
+                .borrow_and_update()
+                .as_deref()
+                .map(str::to_owned);
+            let health = health.expect("the error");
+            assert!(
+                health.contains("iptables-restore did not end in time"),
+                "{health}"
+            );
+            assert!(guarded(), "{}", sh("iptables -S"));
+
+            // Without anything from outside.
+            let clears = router_health_rx.wait_for(Option::is_none);
+            tokio::time::timeout(Duration::from_secs(20), clears)
+                .await
+                .expect("a later try works")
+                .unwrap();
+            assert!(guarded(), "{}", sh("iptables -S"));
+            let nat = sh("iptables -t nat -S");
+            assert!(nat.contains("MASQUERADE"), "{nat}");
+            // Killed and reaped.
+            let pid = std::fs::read_to_string("/usr/local/sbin/pid").unwrap();
+            let process = std::path::Path::new("/proc").join(pid.trim());
+            assert!(!process.exists(), "{pid} is still there");
+
+            TunActor::stop(&actor).await;
+            assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+        }
+
         fn peer_state_with(peers: &[&ts_control::Node]) -> Arc<PeerState> {
             Arc::new(PeerState {
                 peers: Arc::new(super::peer_db_from(peers)),
@@ -12480,6 +12762,27 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert!(router_health_rx.borrow().is_none());
+
+            // The same failure again is logged once. A different one is logged, and so is the first
+            // one after a success.
+            let (guard, messages) = ts_test_util::log_messages();
+            let apply = async |result: Result<(), &str>| {
+                let result = result.map_err(str::to_owned);
+                log.lock().unwrap().route_results.push_back(result);
+                actor
+                    .ask(crate::tun_actor::ApplyHostRoutesNow::default())
+                    .await
+                    .ok();
+                let messages = messages.lock().unwrap();
+                let failed = |m: &&String| m.starts_with("host route re-steer failed");
+                messages.iter().filter(failed).count()
+            };
+            assert_eq!(apply(Err("one")).await, 1);
+            assert_eq!(apply(Err("one")).await, 1);
+            assert_eq!(apply(Err("two")).await, 2);
+            assert_eq!(apply(Ok(())).await, 2);
+            assert_eq!(apply(Err("two")).await, 3);
+            drop(guard);
         }
     }
 
