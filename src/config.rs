@@ -547,7 +547,9 @@ pub struct Config {
     ///
     /// The cached frame carries the tailnet's peer list (with public keys and endpoints), the DNS
     /// configuration and the packet filter, so the directory is created `0700` and the file `0600`
-    /// on Unix. `tsnet::Server::dir` fills this in as `<dir>/netmap-cache`.
+    /// on Unix. On Windows the permissions of the folder are not checked, so it must be one that only
+    /// the user of the program can read and write. `tsnet::Server::dir` fills this in as
+    /// `<dir>/netmap-cache`.
     pub netmap_cache_dir: Option<std::path::PathBuf>,
 
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
