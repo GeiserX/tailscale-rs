@@ -9,8 +9,12 @@ use std::{
     time::Duration,
 };
 
+use crypto_box::aead::Aead as _;
 use ring::digest::{SHA256, digest};
-use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -18,11 +22,14 @@ use tokio_rustls::{
         crypto::ring::default_provider,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     },
+    server::TlsStream,
 };
 use ts_derp::{
-    IpUsage, ServerConnInfo, TlsValidationConfig,
+    Client, IpUsage, ServerConnInfo, TlsValidationConfig,
     dial::{Error as DialError, TLS_FALLBACK_DELAY, dial_region_tls},
+    frame::{FrameType, Magic},
 };
+use ts_keys::NodeKeyPair;
 
 struct SelfSignedServer {
     addr: SocketAddr,
@@ -38,6 +45,20 @@ impl Drop for SelfSignedServer {
 }
 
 async fn start_tls_server_with_delay(delay: Duration) -> SelfSignedServer {
+    start_server(delay, async |mut tls: TlsStream<TcpStream>| {
+        drop(tls.shutdown().await);
+    })
+    .await
+}
+
+/// A server that starts TLS after `delay` and then does `serve`.
+async fn start_server<F>(
+    delay: Duration,
+    serve: impl Fn(TlsStream<TcpStream>) -> F + Clone + Send + 'static,
+) -> SelfSignedServer
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     let cert_der: CertificateDer<'static> = cert.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
@@ -64,13 +85,13 @@ async fn start_tls_server_with_delay(delay: Duration) -> SelfSignedServer {
                 break;
             };
             accepts_bg.fetch_add(1, Ordering::SeqCst);
-            let acceptor = acceptor.clone();
+            let (acceptor, serve) = (acceptor.clone(), serve.clone());
             tokio::spawn(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                if let Ok(mut tls) = acceptor.accept(stream).await {
-                    drop(tls.shutdown().await);
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    serve(tls).await;
                 }
             });
         }
@@ -229,4 +250,207 @@ async fn only_stun_only_servers_are_never_dialed() {
     assert!(matches!(res, Ok(None)));
     assert_eq!(s1.accepts.load(Ordering::SeqCst), 0);
     assert_eq!(s2.accepts.load(Ordering::SeqCst), 0);
+}
+
+/// What a fake DERP server does once TLS is up.
+#[derive(Clone, Copy, PartialEq)]
+enum Derp {
+    /// Complete the handshake and keep the connection.
+    Works,
+    /// Answer the upgrade with an error.
+    RefusesUpgrade,
+    /// Upgrade, then close without a server key.
+    ClosesBeforeKey,
+    /// Never answer the upgrade.
+    HangsInUpgrade,
+    /// Upgrade, then never send a server key.
+    HangsBeforeKey,
+}
+
+/// What the clients of a fake DERP server did.
+#[derive(Default)]
+struct Seen {
+    /// Client infos that arrived: sessions registered here.
+    registered: AtomicUsize,
+    /// Connections that the client closed.
+    closed: AtomicUsize,
+}
+
+async fn start_derp(delay: Duration, derp: Derp) -> (SelfSignedServer, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
+    let seen_bg = Arc::clone(&seen);
+    let server = start_server(delay, move |tls| {
+        let seen = Arc::clone(&seen_bg);
+        async move {
+            // An error is the client hanging up.
+            drop(serve_derp(tls, derp, &seen).await);
+        }
+    })
+    .await;
+    (server, seen)
+}
+
+async fn serve_derp(mut tls: TlsStream<TcpStream>, derp: Derp, seen: &Seen) -> std::io::Result<()> {
+    let frame = |typ: FrameType, body: &[u8]| {
+        [&[typ as u8][..], &(body.len() as u32).to_be_bytes(), body].concat()
+    };
+
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tls.read_u8().await?);
+    }
+    if derp == Derp::RefusesUpgrade {
+        tls.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return tls.shutdown().await;
+    }
+    if derp != Derp::HangsInUpgrade {
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await?;
+        tls.flush().await?;
+    }
+    if derp == Derp::ClosesBeforeKey {
+        return tls.shutdown().await;
+    }
+
+    if derp == Derp::Works {
+        let key = NodeKeyPair::new();
+        let hello = [Magic::MAGIC.as_ref(), &key.public.to_bytes()[..]].concat();
+        tls.write_all(&frame(FrameType::ServerKey, &hello)).await?;
+        tls.flush().await?;
+
+        let typ = tls.read_u8().await?;
+        assert_eq!(typ, FrameType::ClientInfo as u8);
+        let mut info = vec![0; tls.read_u32().await? as usize];
+        tls.read_exact(&mut info).await?;
+        seen.registered.fetch_add(1, Ordering::SeqCst);
+
+        let client = crypto_box::PublicKey::from_slice(&info[..32]).unwrap();
+        let nonce = [7; 24];
+        let sealed = crypto_box::SalsaBox::new(&client, &key.private.into())
+            .encrypt(&nonce.into(), br#"{"version":2}"#.as_slice())
+            .unwrap();
+        tls.write_all(&frame(
+            FrameType::ServerInfo,
+            &[&nonce[..], &sealed].concat(),
+        ))
+        .await?;
+        tls.flush().await?;
+    }
+
+    // A client that this server did not get to answer must send nothing more, and hang up.
+    let mut rest = Vec::new();
+    tls.read_to_end(&mut rest).await.ok();
+    assert!(rest.is_empty(), "unexpected data from the client: {rest:?}");
+    seen.closed.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn connect(region: &[ServerConnInfo]) -> Result<ts_derp::DefaultClient, ts_derp::Error> {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        Client::connect(region, &NodeKeyPair::new()),
+    )
+    .await
+    .expect("the connect has its own limit of 10 s")
+}
+
+/// The first server needs longer than `TLS_FALLBACK_DELAY` for TLS but works. The second one is
+/// quick with TLS and then fails. The attempt must go on to the first.
+#[tokio::test]
+async fn a_server_that_fails_after_tls_does_not_end_the_attempt_of_a_slow_one() {
+    for broken in [Derp::RefusesUpgrade, Derp::ClosesBeforeKey] {
+        let (slow, slow_seen) = start_derp(Duration::from_millis(3500), Derp::Works).await;
+        let (quick, _) = start_derp(Duration::ZERO, broken).await;
+
+        let client = connect(&[
+            pinned_server(slow.addr, slow.pin),
+            pinned_server(quick.addr, quick.pin),
+        ])
+        .await
+        .expect("the slow server works");
+
+        assert_eq!(slow_seen.registered.load(Ordering::SeqCst), 1);
+        assert_eq!(slow.accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(quick.accepts.load(Ordering::SeqCst), 1);
+        drop(client);
+    }
+}
+
+/// A first server that fails after TLS makes the next one start at once, as one that fails in TLS.
+#[tokio::test]
+async fn a_server_that_fails_after_tls_makes_the_next_one_start_at_once() {
+    let (broken, _) = start_derp(Duration::ZERO, Derp::RefusesUpgrade).await;
+    let (good, good_seen) = start_derp(Duration::ZERO, Derp::Works).await;
+
+    let start = tokio::time::Instant::now();
+    let client = connect(&[
+        pinned_server(broken.addr, broken.pin),
+        pinned_server(good.addr, good.pin),
+    ])
+    .await
+    .expect("the second server works");
+
+    assert!(start.elapsed() < TLS_FALLBACK_DELAY);
+    assert_eq!(good_seen.registered.load(Ordering::SeqCst), 1);
+    assert_eq!(broken.accepts.load(Ordering::SeqCst), 1);
+    drop(client);
+}
+
+/// A server that hangs after TLS loses to the next one. Its connection closes, and the node never
+/// registers there: one node key must not have two sessions in a region.
+#[tokio::test]
+async fn a_server_that_hangs_after_tls_loses_and_gets_no_client_info() {
+    for hangs in [Derp::HangsInUpgrade, Derp::HangsBeforeKey] {
+        let (hung, hung_seen) = start_derp(Duration::ZERO, hangs).await;
+        let (good, good_seen) = start_derp(Duration::ZERO, Derp::Works).await;
+
+        let client = connect(&[
+            pinned_server(hung.addr, hung.pin),
+            pinned_server(good.addr, good.pin),
+        ])
+        .await
+        .expect("the second server works");
+
+        assert_eq!(good_seen.registered.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hung_seen.closed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection of the loser must close without any more data");
+        assert_eq!(good_seen.closed.load(Ordering::SeqCst), 0);
+        drop(client);
+    }
+}
+
+/// Two healthy servers: the first one is used, and the second one is never dialed.
+#[tokio::test]
+async fn a_healthy_first_server_is_the_only_one_dialed() {
+    let (first, first_seen) = start_derp(Duration::ZERO, Derp::Works).await;
+    let (second, _) = start_derp(Duration::ZERO, Derp::Works).await;
+
+    let client = connect(&[
+        pinned_server(first.addr, first.pin),
+        pinned_server(second.addr, second.pin),
+    ])
+    .await
+    .expect("the first server works");
+
+    assert_eq!(first_seen.registered.load(Ordering::SeqCst), 1);
+    assert_eq!(second.accepts.load(Ordering::SeqCst), 0);
+    drop(client);
+}
+
+/// The error of a region whose only server refuses the upgrade names that, not the TLS dial.
+#[tokio::test]
+async fn a_failure_after_tls_keeps_its_own_error() {
+    let (broken, _) = start_derp(Duration::ZERO, Derp::RefusesUpgrade).await;
+    let error = connect(&[pinned_server(broken.addr, broken.pin)])
+        .await
+        .expect_err("the only server refuses the upgrade");
+    assert!(!error.to_string().contains("TLS dial failed"), "{error}");
 }
