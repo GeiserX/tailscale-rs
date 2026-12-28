@@ -942,6 +942,11 @@ struct Shell {
     _serve: JoinSet<Result<(), tailscale::Error>>,
 }
 
+/// `path` as one word of a shell.
+fn quoted(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 impl Shell {
     /// Start one under the policy `action`.
     async fn start(fixture: &Fixture, action: Value, script: &str) -> Self {
@@ -953,7 +958,7 @@ impl Shell {
         let dir = std::env::temp_dir().join(format!("ts-ssh-shell-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("script");
-        let script = format!("DIR='{}'\necho \"ready:$$.\"\n{script}\n", dir.display());
+        let script = format!("DIR={}\necho \"ready:$$.\"\n{script}\n", quoted(&dir));
         std::fs::write(&file, script).unwrap();
         let mut ssh = fixture.connect_to(2222).await;
         let login = within("the login", ssh.authenticate_none("visitor")).await;
@@ -961,7 +966,7 @@ impl Shell {
         let mut channel = within("a session", ssh.channel_open_session())
             .await
             .unwrap();
-        let line = format!("exec /bin/sh {}\n", file.display());
+        let line = format!("exec /bin/sh {}\n", quoted(&file));
         channel.data(line.as_bytes()).await.unwrap();
         let pid = within("the shell", async {
             let mut seen = String::new();
