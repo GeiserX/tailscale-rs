@@ -476,12 +476,14 @@ impl InstalledRoutes {
                 Ok(()) if in_doubt => self.unverified.retain(|other| other != net),
                 Ok(()) => added.push(*net),
                 // It can be in, or go in later. The next apply adds it again, or takes it out.
-                Err(e) if in_doubt || e.is_timeout() => {
+                Err(e) if in_doubt => {
+                    // Already in the log. "File exists" comes each time if the route is in `main`.
+                    tracing::debug!(if_name = %self.if_name, %net, error = %e, "a LAN route is still in doubt");
+                }
+                Err(e) if e.is_timeout() => {
                     tracing::warn!(if_name = %self.if_name, %net, error = %e, "a LAN route may be missing");
-                    if !in_doubt {
-                        added.push(*net);
-                        self.unverified.push(*net);
-                    }
+                    added.push(*net);
+                    self.unverified.push(*net);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -6254,6 +6256,28 @@ mod tests {
                 "82"
             ]
         );
+    }
+
+    /// The route went in, but its program did not end in time. In `main` each later try then answers
+    /// "File exists", and the log does not say each time that the route may be missing.
+    #[test]
+    fn a_lan_route_in_doubt_is_logged_once() {
+        let lan: IpNet = "192.168.1.0/24".parse().unwrap();
+        let mut installed = InstalledRoutes::default();
+        let (_guard, messages) = ts_test_util::log_messages();
+        for late in [true, false, false] {
+            let add = |_: &str, _: &IpNet| match late {
+                true => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                false => Err(HostNetError::Route("File exists".into())),
+            };
+            installed
+                .apply_sets("tun0", &[], &[lan], add, |_, _| Ok(()))
+                .unwrap();
+            assert_eq!(installed.installed(), [lan]);
+        }
+        let messages = messages.lock().unwrap();
+        let missing = |m: &&String| m.contains("a LAN route may be missing");
+        assert_eq!(messages.iter().filter(missing).count(), 1, "{messages:?}");
     }
 
     /// macOS answers `EEXIST` for an interface route over an on-link LAN subnet. A refused
