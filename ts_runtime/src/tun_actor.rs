@@ -303,7 +303,7 @@ impl HostGuard {
         routes: &ts_host_net::HostRoutes,
         router_health_tx: &FailureTx,
     ) -> Result<(), ts_host_net::HostNetError> {
-        let result = self.host.apply_routes(routes);
+        let result = off_worker(|| self.host.apply_routes(routes));
         set_router_health(router_health_tx, result.as_ref().err());
         result
     }
@@ -375,7 +375,7 @@ impl HostGuard {
             tracing::warn!(?skipped, "skipping invalid host DNS domains");
         }
         let withdraws = config.is_withdrawal();
-        match self.host.apply_dns(&config) {
+        match off_worker(|| self.host.apply_dns(&config)) {
             Ok(()) => {
                 self.last_applied_dns = Some(self.host.reachable_dns(&desired));
                 self.dns_gaps.invalid_domains = skipped;
@@ -410,6 +410,16 @@ impl HostGuard {
 impl Drop for HostGuard {
     fn drop(&mut self) {
         self.host.teardown();
+    }
+}
+
+/// Do `work` that waits for other programs. The other tasks of this worker thread go to another one,
+/// except on a current-thread runtime, which has no other.
+fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -2779,7 +2789,7 @@ impl Message<ApplyHostRoutesNow> for TunActor {
         {
             // The caller is told that the routes are there, and an apply skips those that it takes
             // for installed.
-            guard.host.restore_exit_routes();
+            off_worker(|| guard.host.restore_exit_routes());
         }
         let new_exit_node = !self.exit_node_applied;
         let result = self.apply_host_routes(exit_node_configured);
@@ -2964,10 +2974,8 @@ impl TunActor {
 
         // Program host routes/DNS before any packet flows. Host networking that cannot start is
         // fatal, as Go's router creation and first `router.Set(nil)` are (v1.106.0
-        // `wgengine/userspace.go:580-584`). `apply_*`/`teardown` are synchronous (they shell out
-        // via `std::process`); called directly here rather than via `block_in_place` because the
-        // commands are fast (device creation above is likewise effectively blocking) and
-        // `block_in_place` would panic under a current-thread runtime.
+        // `wgengine/userspace.go:580-584`). `apply_*` wait for the programs they start, so they
+        // go through [`off_worker`].
         let host = match ts_host_net::host_net() {
             Ok(h) => h,
             Err(e) => {

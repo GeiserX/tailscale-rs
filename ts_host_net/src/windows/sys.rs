@@ -6,11 +6,12 @@ use std::{
     io,
     os::windows::{ffi::OsStringExt as _, process::CommandExt as _},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use ipnet::IpNet;
@@ -53,7 +54,7 @@ use super::{
     Adapter, DnsSettings, Families, Interface, OwnRoutes, Registry, RouteRow, Value, apply_dns,
     apply_routes, is_public_ipv6_route, next_hop, reachable_dns,
 };
-use crate::{HostDns, HostNet, HostNetError, HostRoutes};
+use crate::{HostDns, HostNet, HostNetError, HostRoutes, process};
 
 /// Windows host-networking implementation.
 pub(crate) struct WindowsHostNet {
@@ -703,14 +704,12 @@ fn refresh_dns_client() {
         let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         WAITING.store(false, Ordering::Release);
         for arg in ["/registerdns", "/flushdns"] {
+            // In the background, so there is time.
+            const LIMIT: Duration = Duration::from_secs(60);
             let status = system_directory().and_then(|dir| {
-                Command::new(dir.join("ipconfig.exe"))
-                    .arg(arg)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(DETACHED_PROCESS)
-                    .status()
+                let mut command = Command::new(dir.join("ipconfig.exe"));
+                command.arg(arg).creation_flags(DETACHED_PROCESS);
+                process::output(&mut command, "", LIMIT).map(|output| output.status)
             });
             match status {
                 Ok(status) if status.success() => {}

@@ -2,7 +2,12 @@
 //! namespace of its own. They need root, so CI runs them in a step of its own.
 #![cfg(target_os = "linux")]
 
-use ts_host_net::{HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    time::{Duration, Instant},
+};
+
+use ts_host_net::{HostDns, HostRoutes, LinuxNetfilter, NetfilterMode, host_net};
 use ts_test_util::{firewall_rules, in_new_netns, sh};
 
 /// A LAN with a default route, and an interface that stands for the TUN.
@@ -117,6 +122,35 @@ fn root_a_failed_apply_leaves_nothing_behind() {
     assert_eq!(state(), before);
 }
 
+/// A systemd-resolved that answers late holds the node up only for a short time.
+#[test]
+#[ignore = "needs root"]
+fn root_slow_dns_programs_share_one_time_limit() {
+    if !in_new_netns("root_slow_dns_programs_share_one_time_limit") {
+        return;
+    }
+    links();
+    // In the place of the real one, in the mount namespace of this test.
+    let real = sh("which resolvectl");
+    sh("mount -t tmpfs tmpfs /mnt");
+    let slow = "/mnt/resolvectl";
+    std::fs::write(slow, "#!/bin/sh\necho \"$@\" >> /mnt/calls\nexec sleep 3\n").unwrap();
+    std::fs::set_permissions(slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sh(&format!("mount --bind {slow} {}", real.trim()));
+
+    let mut host = host_net().unwrap();
+    let dns = HostDns {
+        if_name: "ts0".to_owned(),
+        nameservers: vec!["100.100.100.100".parse().unwrap()],
+        search_domains: vec!["example.ts.net".to_owned()],
+        match_domains: vec![],
+    };
+    let start = Instant::now();
+    let error = host.apply_dns(&dns).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(9), "{error}");
+    let calls = std::fs::read_to_string("/mnt/calls").unwrap();
+    assert_eq!(calls.lines().last(), Some("revert ts0"), "{calls}");
+}
 #[test]
 #[ignore = "needs root"]
 fn root_firewall_rules_go_in_and_out() {

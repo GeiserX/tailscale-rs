@@ -31,6 +31,8 @@ tracing.workspace = true
 # `O_NOFOLLOW` and `geteuid` for the lock files on macOS. Already there through `if-addrs`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Reads the output of programs without blocking, without `unsafe` here. Already in the graph.
+rustix = { version = "1.1", features = ["event"] }
 
 [target.'cfg(windows)'.dependencies]
 ts_netmon.workspace = true
