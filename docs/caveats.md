@@ -240,6 +240,9 @@ A packet counts as at least 512 bytes. A single packet over the limit still pass
 - **A slow TUN device loses packets.** Go does not drop a packet for the device. When the queue of one
   peer is full, the routine that reads that receive path waits, and every other peer whose packets
   arrive on the same path waits with it. Here the other packets go on.
+- **A relay connection can close after a network change.** If the data plane takes nothing for 3 s after
+  the change, the connection closes, as in Go. Packets that were not read yet are lost. The home
+  connection is opened again at once, the others when they are needed.
 
 ### macOS: one node in TUN mode
 
