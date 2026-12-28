@@ -3178,6 +3178,12 @@ impl Device {
     /// Reports whether the device was fully shut down before the timeout. It is still shut
     /// down if it timed out, just more violently and with potential resource leaks.
     ///
+    /// In TUN mode, `true` also means that the removal of the host's routes, firewall rules and DNS
+    /// settings has ended. After a timeout it goes on in the background, and it is cut off if the
+    /// process ends first. It is short unless a host program hangs: on Linux it can then take about
+    /// 41 seconds, and on macOS it can wait 30 seconds for another process. See "After a node
+    /// stops" and "DNS settings that stay after a node stops" in `docs/caveats.md`.
+    ///
     /// If `timeout` is `None`, then shutdown will never time-out.
     pub async fn shutdown(self, timeout: Option<Duration>) -> bool {
         self.runtime.graceful_shutdown(timeout).await
