@@ -340,6 +340,30 @@ fn root_ip6tables_that_hangs_is_asked_again() {
     assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
 }
 
+/// IPv6 can be off on the TUN device alone. The WireGuard socket still has its IPv6 port then.
+#[test]
+#[ignore = "needs root"]
+fn root_the_ipv6_port_comes_in_without_ipv6_on_the_tun() {
+    if !in_new_netns("root_the_ipv6_port_comes_in_without_ipv6_on_the_tun") {
+        return;
+    }
+    links();
+    std::fs::write("/proc/sys/net/ipv6/conf/ts0/disable_ipv6", "1").unwrap();
+    sh("ip6tables -P INPUT DROP");
+    let mut host = host_net().unwrap();
+    let mut routes = routes(&["100.64.0.0/10"]);
+    routes.netfilter.mode = NetfilterMode::On;
+    host.apply_routes(&routes).unwrap();
+    assert!(!comes_in("::1", 41641));
+    routes.netfilter.udp_port_v6 = Some(41641);
+    host.apply_routes(&routes).unwrap();
+    assert!(comes_in("::1", 41641));
+    assert!(!comes_in("::1", 41642));
+    host.teardown();
+    assert!(!comes_in("::1", 41641));
+    assert!(!firewall_rules().contains("ts-"), "{}", firewall_rules());
+}
+
 /// Put programs that hang before the real ones in `PATH`, in the mount namespace of this test, until
 /// `umount /usr/local/sbin`.
 fn hang(names: &[&str]) {

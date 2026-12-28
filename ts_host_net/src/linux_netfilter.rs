@@ -832,6 +832,14 @@ impl Firewall {
     }
 }
 
+/// Whether the IPv6 tables need our rules. Without IPv6 on the TUN (`on_tun`), the WireGuard socket can
+/// still have an IPv6 port to let in. Go looks only at the host for that port too (`getV6FilteringAvailable`,
+/// v1.106.8 `wgengine/router/osrouter/router_linux.go:927-934`).
+#[cfg(any(target_os = "linux", test))]
+fn needs_v6(routes: &HostRoutes, on_tun: bool) -> bool {
+    on_tun || routes.netfilter.udp_port_v6.is_some_and(|port| port != 0)
+}
+
 #[cfg(target_os = "linux")]
 mod system {
     use std::{
@@ -1091,6 +1099,7 @@ mod system {
                 self.v6_unknown = true;
                 detect()
             });
+            let v6 = needs_v6(routes, v6);
             // An answer that did not come must not keep the IPv4 rules out, and must not count as
             // "no IPv6" either. So the rest goes in, and the error makes the caller try again.
             let mut unknown = None;
@@ -2139,6 +2148,20 @@ flush chain ip filter ts-input
         firewall
             .reconcile(&tables, false, |_, _, _, _| panic!("redundant write"))
             .unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_port_needs_the_ipv6_tables_without_ipv6_on_the_tun() {
+        let mut routes = routes();
+        for (port, on_tun, want) in [
+            (Some(41641), false, true),
+            (Some(0), false, false),
+            (None, false, false),
+            (None, true, true),
+        ] {
+            routes.netfilter.udp_port_v6 = port;
+            assert_eq!(needs_v6(&routes, on_tun), want, "{port:?} {on_tun}");
+        }
     }
 
     /// A program that was stopped can have done its work. So nobody takes the table for unchanged: not
