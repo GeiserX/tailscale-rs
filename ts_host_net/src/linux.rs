@@ -773,8 +773,8 @@ mod imp {
         /// so subsequent failed applies preserve the fallback and keep retrying the TUN restore
         /// until it succeeds or an apply commits a new configuration.
         fallback_throws: Vec<IpNet>,
-        /// `throw` routes that a rollback put back without an answer in time. Table 52 has either them
-        /// or the TUN route for the prefix, which stays tracked.
+        /// `throw` routes that can be in table 52 although a TUN route should have replaced them, or can
+        /// have replaced a TUN route that stays tracked: a call for one of the two did not end in time.
         throws_in_doubt: Vec<IpNet>,
         /// Whether the kernel has policy routing, probed on the first route apply.
         policy_routing: Option<bool>,
@@ -1366,7 +1366,8 @@ mod imp {
                     // Any remaining tracked throw that is also a tracked TUN route is a new
                     // throw that overwrote it in table 52; teardown deletes the throw, so stop
                     // tracking the TUN route.
-                    self.installed_routes.forget(self.throw_routes.installed());
+                    let throws = self.throw_routes.installed().to_vec();
+                    self.forget_replaced_routes(&throws);
                     self.throw_routes.teardown(|_, net| ops.throw_del(net));
                     self.applied_throws.clear();
                     self.pending_throw_restores.clear();
@@ -1386,12 +1387,7 @@ mod imp {
                             // tracking the overwritten TUN route so a later switch back to TUN
                             // re-adds it instead of deleting the throw and leaving table 52
                             // empty for that prefix.
-                            let replaced_routes: Vec<IpNet> = local
-                                .iter()
-                                .filter(|net| self.throw_routes.installed().contains(net))
-                                .copied()
-                                .collect();
-                            self.installed_routes.forget(&replaced_routes);
+                            self.forget_replaced_routes(&local);
                             // Drop a fallback entry only once its TUN route is confirmed installed
                             // or the committed configuration no longer routes that prefix into the
                             // TUN. Every remaining fallback prefix keeps its throw in table 52.
@@ -1456,7 +1452,7 @@ mod imp {
                                     continue;
                                 }
                                 if self.pending_throw_restores.contains(&net) {
-                                    self.installed_routes.forget(&[net]);
+                                    self.forget_replaced_routes(&[net]);
                                     continue;
                                 }
                                 match ops.route_add(&routes.if_name, &net, table) {
@@ -1643,6 +1639,31 @@ mod imp {
             }
         }
 
+        /// Stop tracking the TUN routes among `nets` that a tracked `throw` route replaced in table 52.
+        ///
+        /// If the call for the `throw` route did not end in time, either of the two can be there. Then the
+        /// TUN route stays tracked and the `throw` route is in doubt: the next apply puts the one that it
+        /// wants over it, and a stop takes out both.
+        fn forget_replaced_routes(&mut self, nets: &[IpNet]) {
+            let verified = self.throw_routes.verified();
+            for net in nets {
+                if !self.throw_routes.installed().contains(net)
+                    || !self.installed_routes.installed().contains(net)
+                {
+                    continue;
+                }
+                if verified.contains(net) {
+                    self.installed_routes.forget(&[*net]);
+                    continue;
+                }
+                self.throw_routes.forget(&[*net]);
+                self.installed_routes.doubt(*net);
+                if !self.throws_in_doubt.contains(net) {
+                    self.throws_in_doubt.push(*net);
+                }
+            }
+        }
+
         /// Forget the `throw` routes in doubt whose prefix has its route again, and take out the others.
         ///
         /// This comes after the routes went in. `ip route replace` puts the TUN route over the `throw`
@@ -1665,7 +1686,7 @@ mod imp {
                 }
                 if tun.contains(net) {
                     result = Err(HostNetError::RouteCleanup(format!(
-                        "throw route {net} can still be there instead of the TUN route"
+                        "it is not known whether {net} has its throw route or its TUN route"
                     )));
                     return true;
                 }
