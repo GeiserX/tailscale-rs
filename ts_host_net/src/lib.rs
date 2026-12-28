@@ -66,7 +66,9 @@ pub struct LinuxNetfilter {
 pub struct HostRoutes {
     /// Name of the TUN interface routes are steered into (e.g. `utun9`).
     pub if_name: String,
-    /// This node's own tailnet IPv4 address, as a host prefix.
+    /// This node's own tailnet IPv4 address, as a host prefix. The device comes with it. On Linux
+    /// [`HostNet::teardown`] takes it off the interface, which can outlive the node, also if no apply
+    /// succeeded.
     pub self_v4: Ipv4Net,
     /// Tailnet/subnet/exit IPv4 prefixes to route into the interface. A failed install fails the
     /// apply and rolls it back.
@@ -374,7 +376,8 @@ pub trait HostNet: Send + Sync {
         ""
     }
 
-    /// Reverse everything previously installed via `apply_*`.
+    /// Reverse everything previously installed via `apply_*`. On Linux it also takes
+    /// [`HostRoutes::self_v4`] off the interface.
     ///
     /// On macOS this can wait up to 30 seconds for another process that changes the DNS settings, so
     /// do not call it on an async worker thread.
