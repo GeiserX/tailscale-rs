@@ -787,7 +787,8 @@ mod imp {
         /// Track each successful add, per family, until its delete succeeds,
         /// including any rollback that teardown must retry.
         rules_installed: [[bool; 4]; 2],
-        /// Another program can have deleted a rule: the next apply adds the missing ones.
+        /// A rule in `rules_installed` can be missing: another program can have deleted it, or a delete
+        /// did not work for sure. The next apply adds the missing ones.
         recheck_rules: bool,
         /// Held through rollback and until the last route is removed.
         policy_lease: Option<PolicyLease>,
@@ -1694,7 +1695,12 @@ mod imp {
                 }
                 match ops.rule_del(argv) {
                     Ok(()) => self.rules_installed[family.index()][idx] = false,
-                    Err(e) => tracing::warn!(error = %e, "failed to delete ip policy rule"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to delete ip policy rule");
+                        // It can be gone all the same, or was never in. A later stop tries again,
+                        // and an apply must not count on it.
+                        self.recheck_rules = true;
+                    }
                 }
             }
         }
