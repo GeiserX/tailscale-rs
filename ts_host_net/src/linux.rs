@@ -1799,7 +1799,7 @@ mod imp {
             }
         }
 
-        /// What a stop could not take off the host.
+        /// What a stop could not take off the host, for [`stop_error`].
         pub(super) fn left_behind(&self) -> Vec<&'static str> {
             #[cfg(target_os = "linux")]
             let (firewall, late) = (!self.firewall.is_empty(), self.firewall.late().is_some());
@@ -1813,8 +1813,8 @@ mod imp {
                 (self.any_rule_installed(), "policy rules"),
                 (routes, "routes"),
                 (addresses, "addresses"),
-                (firewall, "firewall rules"),
-                (late, "perhaps firewall rules of an earlier process"),
+                (firewall, FIREWALL_LEFT),
+                (late, OLD_FIREWALL_LEFT),
                 (self.dns_if.is_some(), "DNS settings"),
             ]
             .into_iter()
@@ -2283,6 +2283,31 @@ mod imp {
         }
     }
 
+    const FIREWALL_LEFT: &str = "firewall rules";
+    const OLD_FIREWALL_LEFT: &str = "perhaps firewall rules of an earlier process";
+
+    /// What the log says when a stop left something on the host. An open port can let traffic in to
+    /// another program, so the message names it, and says how to close it.
+    pub(super) fn stop_error(left: &[&str]) -> Option<String> {
+        if left.is_empty() {
+            return None;
+        }
+        let mut message = format!(
+            "the node stopped, but this stays on the host: {}. What belongs to the TUN interface goes \
+             with it. The next start in TUN mode replaces the rest, except in the cases that \
+             docs/caveats.md names.",
+            left.join(", ")
+        );
+        if left.contains(&FIREWALL_LEFT) || left.contains(&OLD_FIREWALL_LEFT) {
+            message.push_str(
+                " One of the firewall rules can still let in the UDP port of the node. To take it out \
+                 by hand, look for the port in `iptables -S ts-input`, `ip6tables -S ts-input` or \
+                 `nft -a list ruleset`, and delete that rule.",
+            );
+        }
+        Some(message)
+    }
+
     impl HostNet for LinuxHostNet {
         fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
             let v6 = super::interface_v6_usable(&routes.if_name);
@@ -2321,13 +2346,8 @@ mod imp {
             // The time limit starts with the call, after all the rest.
             self.teardown_with(&SystemIp, |argv| resolvectl()(argv));
             // Nobody tries again after this.
-            let left = self.left_behind();
-            if !left.is_empty() {
-                tracing::error!(
-                    left = left.join(", "),
-                    "the node stopped, but this stays on the host; what belongs to the TUN interface \
-                     goes with it, and the next start of the node replaces the rest"
-                );
+            if let Some(message) = stop_error(&self.left_behind()) {
+                tracing::error!("{message}");
             }
         }
     }
@@ -5260,6 +5280,39 @@ mod tests {
         assert_eq!(reverts, 1);
         assert_eq!(host.left_behind(), [""; 0]);
         claim().unwrap();
+    }
+
+    /// A rule that stays can hold the UDP port open for another program, so the user has to see it.
+    #[test]
+    fn a_stop_names_the_open_port_if_firewall_rules_stay() {
+        assert_eq!(imp::stop_error(&[]), None);
+        let routes = imp::stop_error(&["policy rules", "routes"]).unwrap();
+        assert!(routes.contains("policy rules, routes."), "{routes}");
+        assert!(!routes.contains("UDP port"), "{routes}");
+        let firewall = imp::stop_error(&["policy rules", "firewall rules"]).unwrap();
+        assert!(firewall.contains("UDP port"), "{firewall}");
+    }
+
+    /// The same with what a stop really leaves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_names_the_open_port_of_an_earlier_process() {
+        let fake = FakeIp {
+            policy: true.into(),
+            ..FakeIp::default()
+        };
+        let mut host = LinuxHostNet::new();
+        let mut desired = exit_routes();
+        desired.netfilter.mode = crate::NetfilterMode::On;
+        host.apply_with_firewall(&desired, true, &fake, |firewall| {
+            firewall.hangs_in_sweep_for_test(true);
+            Ok(())
+        })
+        .unwrap_err();
+        let error = imp::stop_error(&host.left_behind()).unwrap();
+        for part in ["UDP port", "iptables -S ts-input", "nft -a list ruleset"] {
+            assert!(error.contains(part), "{error}");
+        }
     }
 
     /// The kernel has no IPv6 policy routing, which nobody tries again. What is left of the firewall
