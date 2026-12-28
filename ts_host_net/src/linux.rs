@@ -927,8 +927,9 @@ mod imp {
             }
         }
 
-        /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use. A
-        /// failed apply can leave the exit routes from before in use.
+        /// The `result` of an apply, which also says so when IPv6 goes around the exit node in use, or
+        /// stays out of the tunnel for a reason that can pass. A failed apply can leave the exit routes
+        /// from before in use.
         fn name_ipv6_around_exit(
             &self,
             result: Result<(), HostNetError>,
@@ -948,6 +949,16 @@ mod imp {
                     let installed = self.installed_routes.installed();
                     crate::exit_routes_in_doubt(installed, verified, routes, v6_usable)
                         .map(|reason| (reason, true))
+                }
+                // Without an exit node: nothing goes around it, but peers are out of reach over IPv6.
+                _ if !routes.routed_v6.is_empty()
+                    && v6_usable
+                    && !self.v6_routed(v6_usable)
+                    && self.policy_routing_v6 != Some(false) =>
+                {
+                    let reason = "the IPv6 policy rules are not installed, so IPv6 traffic does not go \
+                                  into the tunnel";
+                    Some((reason.to_owned(), true))
                 }
                 _ => None,
             };
@@ -1545,7 +1556,8 @@ mod imp {
         /// router_linux.go:1502-1507), but installs rules only in `Up`. Without this, IPv6
         /// routes would stay out of the TUN until a restart.
         ///
-        /// On failure the IPv4 rules stay, IPv6 routes stay out, and the next apply retries.
+        /// On failure the IPv4 rules stay, IPv6 routes stay out, and [`Self::name_ipv6_around_exit`] has
+        /// the apply tried again.
         fn add_v6_rules(&mut self, ops: &impl IpOps) {
             if !self.v6_policy_routing(ops) {
                 return;
@@ -4716,6 +4728,32 @@ mod tests {
             }
             assert_eq!(fake.kernel_entry(lan), want, "{next:?}");
             fake.check(&host);
+        }
+    }
+
+    /// IPv6 comes up on the interface while `ip` does not say whether there are IPv6 rules. Without an
+    /// exit node, only the error makes somebody try again.
+    #[test]
+    fn ipv6_routes_that_stay_out_are_tried_again() {
+        let net = "fd7a:115c:a1e0::/48";
+        let mut tailnet = routes(vec!["100.64.0.0/10".parse().unwrap()]);
+        tailnet.routed_v6 = vec![net.parse().unwrap()];
+        for policy_v6 in [true, false] {
+            let fake = FakeIp {
+                policy_v6,
+                ..FakeIp::default()
+            };
+            fake.policy.set(true);
+            let mut host = LinuxHostNet::new();
+            host.apply_routes_with(&tailnet, false, &fake).unwrap();
+            fake.probe_hangs.set(true);
+            let error = host.apply_routes_with(&tailnet, true, &fake).unwrap_err();
+            assert!(error.routes_in_place() && error.should_retry(), "{error}");
+            assert_eq!(fake.kernel_entry("100.64.0.0/10"), Some("unicast"));
+            // A kernel without IPv6 rules is no error, as before.
+            fake.probe_hangs.set(false);
+            host.apply_routes_with(&tailnet, true, &fake).unwrap();
+            assert_eq!(fake.kernel_entry(net), policy_v6.then_some("unicast"));
         }
     }
 
