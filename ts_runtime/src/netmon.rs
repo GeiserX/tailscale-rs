@@ -1508,11 +1508,17 @@ mod system {
             }
             for family in ["-4", "-6"] {
                 sh(&format!("ip {family} rule add pref 5270 table 52"));
-                let restored = super::super::restore_deleted_rules(async || false);
+                let mut restores = 0;
+                let restored = super::super::restore_deleted_rules(async || {
+                    restores += 1;
+                    false
+                });
                 sh(&format!("ip {family} rule del pref 5270"));
                 tokio::time::timeout(std::time::Duration::from_secs(5), restored)
                     .await
                     .expect(family);
+                // Without a watch it ends too, but restores nothing.
+                assert_eq!(restores, 1, "{family}");
             }
         }
 
